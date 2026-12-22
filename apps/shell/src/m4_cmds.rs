@@ -438,7 +438,7 @@ fn write_http_response(resp: &CallResponse, out: &mut Vec<u8>) {
     }
 }
 
-/// Executes `pkg <install|rollback|list> ...` over `RBus`.
+/// Executes `pkg <install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback> ...` over `RBus`.
 pub fn cmd_pkg(
     cwd: &str,
     args: &[String],
@@ -447,7 +447,9 @@ pub fn cmd_pkg(
 ) -> Result<(), String> {
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err(String::from("usage: pkg <install|rollback|list> ..."));
+        return Err(String::from(
+            "usage: pkg <install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback> ...",
+        ));
     };
     let rest = &args[1..];
     match sub {
@@ -573,8 +575,279 @@ pub fn cmd_pkg(
             out.extend_from_slice(text.as_bytes());
             Ok(())
         }
+        "repo-list" => {
+            if rest.len() < 3 || rest.len() > 4 {
+                return Err(String::from(
+                    "usage: pkg repo-list <host> <port> <index_path> [ip]",
+                ));
+            }
+            let port = parse_port(&rest[1], "pkg repo-list")?;
+            let mut call_args = vec![
+                (String::from("host"), Value::Str(rest[0].clone())),
+                (String::from("port"), Value::U64(u64::from(port))),
+                (String::from("path"), Value::Str(rest[2].clone())),
+            ];
+            if let Some(ip) = rest.get(3) {
+                call_args.push((String::from("ip"), Value::Str(ip.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("repo_list"),
+                resource: String::from("service:pkg"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("pkg repo-list: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("pkg repo-list: {}", call_error_detail(&resp, err)));
+            }
+            let channel = resp
+                .payload
+                .get("channel")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let mut text = format!("repo channel={channel}\n");
+            if let Some(Value::List(items)) = resp.payload.get("entries") {
+                for item in items {
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("-");
+                    let version = item.get("version").and_then(Value::as_str).unwrap_or("-");
+                    let path = item.get("path").and_then(Value::as_str).unwrap_or("-");
+                    let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+                    let _ = writeln!(text, "  {name} {version} {path} ({size} B)");
+                }
+            }
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        "fetch" => {
+            if rest.len() < 4 || rest.len() > 5 {
+                return Err(String::from(
+                    "usage: pkg fetch <host> <port> <index_path> <name> [ip]",
+                ));
+            }
+            let port = parse_port(&rest[1], "pkg fetch")?;
+            let mut call_args = vec![
+                (String::from("host"), Value::Str(rest[0].clone())),
+                (String::from("port"), Value::U64(u64::from(port))),
+                (String::from("index_path"), Value::Str(rest[2].clone())),
+                (String::from("name"), Value::Str(rest[3].clone())),
+            ];
+            if let Some(ip) = rest.get(4) {
+                call_args.push((String::from("ip"), Value::Str(ip.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("fetch"),
+                resource: String::from("service:pkg"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("pkg fetch: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("pkg fetch: {}", call_error_detail(&resp, err)));
+            }
+            let name = resp
+                .payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let version = resp
+                .payload
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let dest = resp
+                .payload
+                .get("dest")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let bytes = resp
+                .payload
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("fetched {name} {version} -> {dest} ({bytes} B)\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "slots" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: pkg slots"));
+            }
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("slots"),
+                resource: String::from("service:pkg"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("pkg slots: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("pkg slots: {}", call_error_detail(&resp, err)));
+            }
+            let active = resp
+                .payload
+                .get("active_slot")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let version = resp
+                .payload
+                .get("active_version")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let pending = resp
+                .payload
+                .get("pending_slot")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let snap = resp
+                .payload
+                .get("rollback_snapshot")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let healthy = resp
+                .payload
+                .get("health_confirmed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let health = if healthy { "confirmed" } else { "pending" };
+            let line = format!(
+                "slots active={active} version={version} health={health} pending={pending} rollback={snap}\n"
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "upgrade" => {
+            if rest.len() != 1 {
+                return Err(String::from("usage: pkg upgrade <rpkg_path>"));
+            }
+            let target = resolve_path(cwd, &rest[0])
+                .map_err(|e| format!("pkg upgrade: {}: {e}", rest[0]))?;
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("upgrade"),
+                resource: String::from("service:pkg"),
+                args: vec![(String::from("path"), Value::Str(target.clone()))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("pkg upgrade: {target}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "pkg upgrade: {target}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let active = resp
+                .payload
+                .get("active_slot")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let version = resp
+                .payload
+                .get("active_version")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let snap = resp
+                .payload
+                .get("rollback_snapshot")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let line = format!(
+                "upgraded slot={active} version={version} health=pending rollback={snap}\n"
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "health-confirm" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: pkg health-confirm"));
+            }
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("health_confirm"),
+                resource: String::from("service:pkg"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("pkg health-confirm: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "pkg health-confirm: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let active = resp
+                .payload
+                .get("active_slot")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let version = resp
+                .payload
+                .get("active_version")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let line = format!("health confirmed slot={active} version={version}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "slot-rollback" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: pkg slot-rollback"));
+            }
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("slot_rollback"),
+                resource: String::from("service:pkg"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("pkg slot-rollback: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "pkg slot-rollback: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let active = resp
+                .payload
+                .get("active_slot")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let version = resp
+                .payload
+                .get("active_version")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let snap = resp
+                .payload
+                .get("rolled_snapshot")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let line =
+                format!("slot rolled back active={active} version={version} snapshot={snap}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
         _ => Err(format!(
-            "pkg: unknown subcommand '{sub}' (use install|rollback|list)"
+            "pkg: unknown subcommand '{sub}' (use install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback)"
         )),
     }
 }

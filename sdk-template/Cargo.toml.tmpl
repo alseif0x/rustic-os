@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Standalone RusticOS external Ring-3 application template (outside the monorepo).
+[package]
+name = "__APP_NAME__"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+rustic-sdk = { path = "__RUSTIC_SDK_PATH__" }
+
+[[bin]]
+name = "__APP_NAME__"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

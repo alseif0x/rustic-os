@@ -10,6 +10,8 @@ extern crate alloc;
 pub mod error;
 pub mod format;
 pub mod manager;
+pub mod repo;
+pub mod slots;
 
 pub use error::PkgError;
 pub use format::{
@@ -17,3 +19,5 @@ pub use format::{
     PkgFile, VERSION, validate_pkg_name, validate_pkg_path, validate_pkg_version,
 };
 pub use manager::{InstallReceipt, PkgFs, PkgManager, RECEIPT_DIR};
+pub use repo::{MAX_REPO_ENTRIES, REPO_MAGIC, RepoEntry, RepoIndex};
+pub use slots::{BASELINE_VERSION, SLOTS_META_PATH, SlotId, SystemSlots};
