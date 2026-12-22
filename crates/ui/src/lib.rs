@@ -13,6 +13,7 @@ pub mod font;
 pub mod input;
 pub mod semantic;
 pub mod surface;
+pub mod ttf;
 
 pub use color::{Color, PixelFormat};
 pub use compositor::{
@@ -24,9 +25,11 @@ pub use font::{
     measure_text,
 };
 pub use input::{
-    ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, EV_ABS, EV_KEY,
-    EV_REL, EV_SYN, InputEvent, KEY_PAGEDOWN, KEY_PAGEUP, KeyKind, Modifiers, MouseButton,
-    PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor, evdev_key_to_kind,
+    ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, DeadKey, EV_ABS,
+    EV_KEY, EV_REL, EV_SYN, InputEvent, KEY_PAGEDOWN, KEY_PAGEUP, KeyKind, Keymap, Modifiers,
+    MouseButton, PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor,
+    evdev_key_to_kind, translate_key,
 };
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};
+pub use ttf::{RasterizedGlyph, TtfError, TtfFont, build_demo_sfnt_font, draw_ttf_text};

@@ -30,6 +30,7 @@ NATIVE_APPS = (
     ("e1000e-drv", "e1000e-drv.manifest"),
     ("xhci-drv", "xhci-drv.manifest"),
     ("virtio-gpu-drv", "virtio-gpu-drv.manifest"),
+    ("virtio-snd-drv", "virtio-snd-drv.manifest"),
 )
 STANDALONE_APPS = (
     "disk-probe",
@@ -40,6 +41,8 @@ STANDALONE_APPS = (
     "files",
     "approvals",
     "assistant",
+    "sysmon",
+    "settings",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

@@ -62,6 +62,11 @@ pub trait VfsBackend {
     ) -> Result<Vec<DiffEntry>, VfsError> {
         Err(VfsError::Unsupported)
     }
+
+    /// Exports raw ciphertext container bytes for encrypted vault backends.
+    fn export_encrypted_image(&mut self) -> Result<Option<Vec<u8>>, VfsError> {
+        Ok(None)
+    }
 }
 
 /// `VfsBackend` adapter wrapping a mounted `RusticFs<D>`.

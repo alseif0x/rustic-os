@@ -165,6 +165,7 @@ impl Manager {
                         | E1000E_DRV
                         | XHCI_DRV
                         | VIRTIO_GPU_DRV
+                        | VIRTIO_SND_DRV
                 ) {
                     return Err(Error::Invalid);
                 }

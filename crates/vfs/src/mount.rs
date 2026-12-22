@@ -188,6 +188,33 @@ impl Vfs {
         self.mounts.keys().cloned().collect()
     }
 
+    pub(crate) fn is_mounted(&self, mount_point: &str) -> bool {
+        self.mounts.contains_key(mount_point)
+    }
+
+    pub(crate) fn root_backend(&self) -> Option<&(dyn VfsBackend + 'static)> {
+        self.mounts.get("/").map(|b| &**b)
+    }
+
+    pub(crate) fn root_backend_mut(&mut self) -> Option<&mut (dyn VfsBackend + 'static)> {
+        self.mounts.get_mut("/").map(|b| &mut **b)
+    }
+
+    pub(crate) fn backend_at(&self, mount_point: &str) -> Option<&(dyn VfsBackend + 'static)> {
+        self.mounts.get(mount_point).map(|b| &**b)
+    }
+
+    pub(crate) fn backend_at_mut(
+        &mut self,
+        mount_point: &str,
+    ) -> Option<&mut (dyn VfsBackend + 'static)> {
+        self.mounts.get_mut(mount_point).map(|b| &mut **b)
+    }
+
+    pub(crate) fn client_root(&self, client: ClientId) -> Option<&CapabilityRoot> {
+        self.clients.get(&client).map(|s| &s.root)
+    }
+
     /// Registers a client session confined to `root`.
     pub fn register_client(&mut self, id: ClientId, root: CapabilityRoot) -> Result<(), VfsError> {
         if self.clients.contains_key(&id) {
@@ -527,7 +554,11 @@ impl Vfs {
     pub fn sync_path(&mut self, client: ClientId, path: &str) -> Result<(), VfsError> {
         let abs = self.authorize_path(client, path, VfsRights::WRITE)?;
         let (mp, _) = self.resolve_mount(&abs)?;
-        self.mounts.get_mut(&mp).ok_or(VfsError::NotFound)?.sync()
+        self.mounts.get_mut(&mp).ok_or(VfsError::NotFound)?.sync()?;
+        if mp == crate::vault::VAULT_MOUNT_PATH {
+            self.persist_vault_if_mounted(0)?;
+        }
+        Ok(())
     }
 
     /// Queries filesystem statistics for the mount covering `path`.

@@ -36,6 +36,40 @@ const HEADER_AAD_LEN: usize = 56;
 const HEADER_TAG_OFF: usize = 56;
 const HKDF_INFO_HDR: &[u8] = b"rusticfs-enc-v1-header";
 const HKDF_INFO_DATA: &[u8] = b"rusticfs-enc-v1-data";
+const HKDF_INFO_PASSPHRASE: &[u8] = b"rusticfs-vault-passphrase-v1";
+const HKDF_INFO_SALT: &[u8] = b"rusticfs-vault-salt-v1";
+
+/// Default iterated HKDF-SHA256 stretching rounds for passphrase-derived vault master keys.
+pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 1024;
+
+/// Derives a 32-byte master volume key from a UTF-8 passphrase and 32-byte salt using
+/// iterated RFC 5869 `HKDF-SHA256` key stretching (`rounds >= 1`).
+pub fn derive_passphrase_key(passphrase: &str, salt: &[u8; 32], rounds: u32) -> [u8; 32] {
+    let iters = rounds.max(1);
+    let mut prk = hkdf_extract(salt, passphrase.as_bytes());
+    let mut acc = [0u8; 32];
+    for r in 0..iters {
+        let mut info = [0u8; 32];
+        let tag_len = HKDF_INFO_PASSPHRASE.len().min(28);
+        info[..tag_len].copy_from_slice(&HKDF_INFO_PASSPHRASE[..tag_len]);
+        info[28..32].copy_from_slice(&r.to_le_bytes());
+        let okm = hkdf_expand(&prk, &info, 32).expect("32-byte HKDF-SHA256 output");
+        for (dst, src) in acc.iter_mut().zip(okm.iter()) {
+            *dst ^= *src;
+        }
+        prk = hkdf_extract(&prk, &okm);
+    }
+    acc
+}
+
+/// Derives a deterministic 32-byte volume salt from caller-supplied seed bytes.
+pub fn derive_vault_salt(seed: &[u8]) -> [u8; 32] {
+    let prk = hkdf_extract(HKDF_INFO_SALT, seed);
+    let okm = hkdf_expand(&prk, HKDF_INFO_SALT, 32).expect("32-byte HKDF-SHA256 output");
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&okm);
+    salt
+}
 
 /// Authenticated ChaCha20-Poly1305 encrypted 4 KiB [`BlockDevice`] wrapper.
 #[derive(Clone, Debug)]
@@ -50,6 +84,21 @@ impl<D: BlockDevice> EncryptedBlockDevice<D> {
     /// Returns `true` if physical block 0 carries the [`ENC_MAGIC`] encrypted volume header.
     pub fn is_encrypted_header(block0: &[u8; BLOCK_SIZE]) -> bool {
         block0[..8] == ENC_MAGIC
+    }
+
+    /// Reads the 32-byte HKDF volume salt from physical block 0 after checking magic/version.
+    pub fn read_header_salt(block0: &[u8; BLOCK_SIZE]) -> Result<[u8; 32], Error> {
+        if block0[..8] != ENC_MAGIC {
+            return Err(Error::Corrupt);
+        }
+        let version = u32::from_le_bytes([block0[8], block0[9], block0[10], block0[11]]);
+        let flags = u32::from_le_bytes([block0[12], block0[13], block0[14], block0[15]]);
+        if version != ENC_VERSION || flags != 0 {
+            return Err(Error::Corrupt);
+        }
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&block0[24..56]);
+        Ok(salt)
     }
 
     /// Computes how many logical 4 KiB `RusticFS` blocks fit on a physical device of

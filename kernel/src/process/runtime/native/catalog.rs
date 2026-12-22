@@ -5,7 +5,7 @@ use crate::arch::memory::Memory;
 use rustic_abi::runtime::{
     AHCI_DRV, COMPOSITOR, E1000E_DRV, Error, MCP_ADAPTER, NET_SRV, NVME_DRV, RBUS_BROKER, SHELL,
     SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV, VIRTIO_GPU_DRV, VIRTIO_INPUT_DRV, VIRTIO_NET_DRV,
-    VIRTIO_RNG_DRV, VIRTIO_VSOCK_DRV, XHCI_DRV,
+    VIRTIO_RNG_DRV, VIRTIO_SND_DRV, VIRTIO_VSOCK_DRV, XHCI_DRV,
 };
 use rustic_kernel::process::lifecycle::Pid;
 
@@ -111,6 +111,11 @@ pub(in super::super) fn launch(
             "virtio-gpu-drv.elf",
             image!("virtio-gpu-drv", ".elf"),
         ),
+        VIRTIO_SND_DRV => (
+            image!("virtio-snd-drv", ".manifest"),
+            "virtio-snd-drv.elf",
+            image!("virtio-snd-drv", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
     let available = match program {
@@ -134,6 +139,7 @@ pub(in super::super) fn launch(
             | E1000E_DRV
             | XHCI_DRV
             | VIRTIO_GPU_DRV
+            | VIRTIO_SND_DRV
     ) {
         manager.grant_device_cap(pid).map_err(|_| Error::Invalid)?;
     }

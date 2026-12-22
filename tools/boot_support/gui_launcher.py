@@ -117,6 +117,8 @@ def prepare_gui_disk(
     files_elf=None,
     approvals_elf=None,
     assistant_elf=None,
+    sysmon_elf=None,
+    settings_elf=None,
     llm_url=None,
     ca_bundle_pem_text=None,
     valid_port=None,
@@ -145,6 +147,10 @@ def prepare_gui_disk(
         rel_paths.append(desktop_runner.APPROVALS_REL_PATH)
     if assistant_elf is not None:
         rel_paths.append(desktop_runner.ASSISTANT_REL_PATH)
+    if sysmon_elf is not None:
+        rel_paths.append(desktop_runner.SYSMON_REL_PATH)
+    if settings_elf is not None:
+        rel_paths.append(desktop_runner.SETTINGS_REL_PATH)
     if llm_url is not None or valid_port is not None:
         rel_paths.append(desktop_runner.ASSISTANT_ENDPOINT_REL_PATH)
     if ca_bundle_pem_text is not None:
@@ -160,6 +166,10 @@ def prepare_gui_disk(
         shutil.copyfile(approvals_elf, staging / desktop_runner.APPROVALS_REL_PATH)
     if assistant_elf is not None:
         shutil.copyfile(assistant_elf, staging / desktop_runner.ASSISTANT_REL_PATH)
+    if sysmon_elf is not None:
+        shutil.copyfile(sysmon_elf, staging / desktop_runner.SYSMON_REL_PATH)
+    if settings_elf is not None:
+        shutil.copyfile(settings_elf, staging / desktop_runner.SETTINGS_REL_PATH)
     if llm_url is not None:
         (staging / desktop_runner.ASSISTANT_ENDPOINT_REL_PATH).write_text(
             f"{llm_url.strip()}\n", encoding="utf-8"
@@ -329,6 +339,8 @@ def run(
     files_elf = shell_runner.locate_standalone_elf("files", ROOT)
     approvals_elf = shell_runner.locate_standalone_elf("approvals", ROOT)
     assistant_elf = shell_runner.locate_standalone_elf("assistant", ROOT)
+    sysmon_elf = shell_runner.locate_standalone_elf("sysmon", ROOT)
+    settings_elf = shell_runner.locate_standalone_elf("settings", ROOT)
     browser_tab_elf = shell_runner.locate_standalone_elf("browser-tab", ROOT)
     edit_elf = shell_runner.locate_standalone_elf("edit", ROOT)
 
@@ -373,6 +385,8 @@ def run(
                 files_elf=files_elf,
                 approvals_elf=approvals_elf,
                 assistant_elf=assistant_elf,
+                sysmon_elf=sysmon_elf,
+                settings_elf=settings_elf,
                 llm_url=llm_url,
                 ca_bundle_pem_text=ca_bundle_text,
                 valid_port=valid_srv.port,
@@ -418,6 +432,7 @@ def run(
                 + extra_storage
                 + net_runner.virtio_net_and_rng_args()
                 + desktop_runner.virtio_input_args()
+                + desktop_runner.virtio_sound_args()
             )
 
             if backend == "vnc":

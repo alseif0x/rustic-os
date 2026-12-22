@@ -49,6 +49,15 @@ static GPU_MANIFEST: &[u8] = include_bytes!(concat!(
     "/virtio-gpu-drv.manifest"
 ));
 
+static SND_ELF: &[u8] = include_bytes!(concat!(
+    env!("RUSTIC_APPLICATION_DIRECTORY"),
+    "/virtio-snd-drv.elf"
+));
+static SND_MANIFEST: &[u8] = include_bytes!(concat!(
+    env!("RUSTIC_APPLICATION_DIRECTORY"),
+    "/virtio-snd-drv.manifest"
+));
+
 const CLIENT_OWNER: u64 = u64::MAX - 3;
 const PAGE_BYTES: usize = 4096;
 const SECTOR_BYTES: usize = 512;
@@ -77,6 +86,11 @@ const GPU_OP_ATTACH_VMO: u64 = 1;
 const GPU_OP_INFO: u64 = 2;
 const GPU_OP_PRESENT: u64 = 3;
 const GPU_OP_EXIT: u64 = 4;
+
+const SND_OP_SET_VOLUME: u64 = 1;
+const SND_OP_INFO: u64 = 2;
+const SND_OP_PLAY_TONE: u64 = 3;
+const SND_OP_EXIT: u64 = 4;
 
 const AHCI_SENTINEL_MAGIC: &[u8; 16] = b"RUSTIC_AHCI_OK\0\0";
 const EXPECTED_E1000E_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
@@ -707,6 +721,67 @@ fn verify_virtio_gpu(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u
     (width, height, flushes)
 }
 
+fn verify_virtio_snd(manager: &mut Manager, memory: &mut Memory) -> (u64, u64) {
+    let (pid, ep) = spawn_with_cap(
+        manager,
+        memory,
+        SND_MANIFEST,
+        "virtio-snd-drv.elf",
+        SND_ELF,
+        0,
+    );
+
+    let mut corr = 1u64;
+    let info = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_INFO, 0, 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(info[0], 0, "virtio-snd SND_OP_INFO failed");
+    let streams = info[1];
+    assert!(streams >= 1, "expected >= 1 virtio-snd PCM stream");
+
+    let vol = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_SET_VOLUME, 75, 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(vol[0], 0, "virtio-snd SND_OP_SET_VOLUME failed");
+    assert_eq!(vol[1], 75);
+
+    let tone = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_PLAY_TONE, 440, 25, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(tone[0], 0, "virtio-snd SND_OP_PLAY_TONE failed");
+    let tones = tone[2];
+    assert_eq!(tones, 1);
+
+    let ex = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(ex[0], 0);
+    assert_eq!(drive_to_exit(manager, memory, pid), Exit::Code(0));
+    manager.broker.close(CLIENT_OWNER, ep).unwrap();
+    assert_eq!(manager.wait(memory, pid).unwrap(), Some(Exit::Code(0)));
+    (streams, tones)
+}
+
 pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     let (acpi_pm1a, acpi_s5, acpi_reset) = power::status();
     assert!(
@@ -724,6 +799,7 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     let e1000e_dhcp = verify_e1000e(&mut manager, memory);
     let (xhci_kbds, xhci_ptrs) = verify_xhci(&mut manager, memory);
     let (gpu_w, gpu_h, gpu_flushes) = verify_virtio_gpu(&mut manager, memory);
+    let (snd_streams, snd_tones) = verify_virtio_snd(&mut manager, memory);
 
     manager.broker.close_owner(CLIENT_OWNER);
     assert_eq!(manager.broker.counts(), (0, 0));
@@ -739,7 +815,7 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     let mut serial = Serial::take().expect("hardware diagnostic owner");
     writeln!(
         serial,
-        "RUSTIC HARDWARE verified=1 acpi_pm1a={acpi_pm1a} acpi_s5={} acpi_reset={} ahci_sectors={ahci_sectors} e1000e_dhcp={} xhci_kbds={xhci_kbds} xhci_ptrs={xhci_ptrs} gpu_w={gpu_w} gpu_h={gpu_h} gpu_flushes={gpu_flushes} reclaimed=1 free_before={before} free_after={}",
+        "RUSTIC HARDWARE verified=1 acpi_pm1a={acpi_pm1a} acpi_s5={} acpi_reset={} ahci_sectors={ahci_sectors} e1000e_dhcp={} xhci_kbds={xhci_kbds} xhci_ptrs={xhci_ptrs} gpu_w={gpu_w} gpu_h={gpu_h} gpu_flushes={gpu_flushes} snd_streams={snd_streams} snd_tones={snd_tones} reclaimed=1 free_before={before} free_after={}",
         u8::from(acpi_s5),
         u8::from(acpi_reset),
         u8::from(e1000e_dhcp),

@@ -67,7 +67,7 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: ui <info|cursor|clip|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture> ...",
+            "usage: ui <info|cursor|clip|keymap|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture> ...",
         ));
     };
     let rest = &args[1..];
@@ -190,6 +190,30 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
                 out.extend_from_slice(line.as_bytes());
                 Ok(())
             }
+        }
+        "keymap" => {
+            if rest.len() > 1 {
+                return Err(String::from("usage: ui keymap [us|es]"));
+            }
+            let call_args = if let Some(layout) = rest.first() {
+                vec![(String::from("layout"), Value::Str(layout.clone()))]
+            } else {
+                Vec::new()
+            };
+            let resp = rbus
+                .call(&ui_request("keymap", call_args))
+                .map_err(|e| format!("ui keymap: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("ui keymap: {}", ui_error_detail(&resp, err)));
+            }
+            let active = resp
+                .payload
+                .get("keymap")
+                .and_then(Value::as_str)
+                .unwrap_or("us");
+            let line = format!("keymap={active}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
         }
         "windows" => {
             if !rest.is_empty() {
@@ -535,7 +559,7 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             Ok(())
         }
         _ => Err(format!(
-            "ui: unknown subcommand '{sub}' (use info|cursor|clip|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture)"
+            "ui: unknown subcommand '{sub}' (use info|cursor|clip|keymap|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture)"
         )),
     }
 }
@@ -1023,6 +1047,423 @@ pub fn cmd_files(
         out.extend_from_slice(line.as_bytes());
         Ok(())
     }
+}
+
+/// Manages the Ring-3 VirtIO 1.0 Sound service (`audio <info|volume [0..100]|tone [freq] [ms]>`).
+pub fn cmd_audio(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: audio <info|volume [0..100]|tone [freq_hz] [duration_ms]>",
+        ));
+    }
+    match args[0].as_str() {
+        "info" => {
+            if args.len() != 1 {
+                return Err(String::from("usage: audio info"));
+            }
+            let resp = call_service(rbus, "audio", "info", "service:audio", Vec::new())?;
+            let streams = resp
+                .payload
+                .get("streams")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let vol = resp
+                .payload
+                .get("volume")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rate = resp
+                .payload
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ch = resp
+                .payload
+                .get("channels")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tones = resp
+                .payload
+                .get("tones")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let frames = resp
+                .payload
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!(
+                "audio streams={streams} rate={rate}Hz ch={ch} volume={vol}% tones={tones} frames={frames}\n"
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "volume" => {
+            if args.len() > 2 {
+                return Err(String::from("usage: audio volume [0..100]"));
+            }
+            let mut call_args = Vec::new();
+            if args.len() == 2 {
+                let lvl = parse_u64_arg(&args[1], "level")?;
+                call_args.push((String::from("level"), Value::U64(lvl)));
+            }
+            let resp = call_service(rbus, "audio", "volume", "service:audio", call_args)?;
+            let vol = resp
+                .payload
+                .get("volume")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("audio volume={vol}%\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "tone" => {
+            if args.len() > 3 {
+                return Err(String::from("usage: audio tone [freq_hz] [duration_ms]"));
+            }
+            let mut call_args = Vec::new();
+            if args.len() >= 2 {
+                call_args.push((
+                    String::from("freq_hz"),
+                    Value::U64(parse_u64_arg(&args[1], "freq_hz")?),
+                ));
+            }
+            if args.len() == 3 {
+                call_args.push((
+                    String::from("duration_ms"),
+                    Value::U64(parse_u64_arg(&args[2], "duration_ms")?),
+                ));
+            }
+            let resp = call_service(rbus, "audio", "tone", "service:audio", call_args)?;
+            let freq = resp
+                .payload
+                .get("freq_hz")
+                .and_then(Value::as_u64)
+                .unwrap_or(440);
+            let ms = resp
+                .payload
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(120);
+            let frames = resp
+                .payload
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tones = resp
+                .payload
+                .get("tones")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("audio tone {freq}Hz {ms}ms ok frames={frames} tones={tones}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        other => Err(format!("audio: unknown subcommand '{other}'")),
+    }
+}
+
+/// Manages the ChaCha20-Poly1305 encrypted `/vault` container (`vault <status|unlock <pass>|lock>`).
+pub fn cmd_vault(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: vault <status|unlock <passphrase>|lock>",
+        ));
+    }
+    match args[0].as_str() {
+        "status" => {
+            if args.len() != 1 {
+                return Err(String::from("usage: vault status"));
+            }
+            let resp = call_service(rbus, "vfs", "vault_status", "/vault", Vec::new())?;
+            let unlocked = resp
+                .payload
+                .get("unlocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exists = resp
+                .payload
+                .get("exists")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let blocks = resp
+                .payload
+                .get("blocks")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let state = if unlocked { "unlocked" } else { "locked" };
+            let line = format!(
+                "vault state={state} exists={} blocks={blocks} mount=/vault\n",
+                u8::from(exists)
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "unlock" => {
+            if args.len() != 2 || args[1].is_empty() {
+                return Err(String::from("usage: vault unlock <passphrase>"));
+            }
+            let resp = call_service(
+                rbus,
+                "vfs",
+                "vault_unlock",
+                "/vault",
+                vec![(String::from("passphrase"), Value::Str(args[1].clone()))],
+            )?;
+            let created = resp
+                .payload
+                .get("created")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let blocks = resp
+                .payload
+                .get("blocks")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!(
+                "vault unlocked created={} blocks={blocks} mount=/vault\n",
+                u8::from(created)
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "lock" => {
+            if args.len() != 1 {
+                return Err(String::from("usage: vault lock"));
+            }
+            let resp = call_service(rbus, "vfs", "vault_lock", "/vault", Vec::new())?;
+            let bytes = resp
+                .payload
+                .get("persisted_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("vault locked persisted_bytes={bytes}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        other => Err(format!("vault: unknown subcommand '{other}'")),
+    }
+}
+
+/// Launches the standalone Ring-3 System Monitor (`/bin/sysmon.elf`) with read-only telemetry grants.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_sysmon(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    launch_scoped_gui_app(
+        "sysmon",
+        "/bin/sysmon.elf",
+        cwd,
+        args,
+        &[
+            (
+                ResourceScope::service("ui").expect("valid ui scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ),
+            (
+                ResourceScope::service("net").expect("valid net scope"),
+                ActionMask::READ,
+            ),
+            (
+                ResourceScope::service("audio").expect("valid audio scope"),
+                ActionMask::READ,
+            ),
+            (
+                ResourceScope::workspace("/vault").expect("valid vault scope"),
+                ActionMask::READ,
+            ),
+        ],
+        jobs,
+        sup,
+        vfs,
+        rbus,
+        out,
+    )
+}
+
+/// Launches the standalone Ring-3 RusticOS Settings (`/bin/settings.elf`) with scoped UI/audio/vault grants.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_settings(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    launch_scoped_gui_app(
+        "settings",
+        "/bin/settings.elf",
+        cwd,
+        args,
+        &[
+            (
+                ResourceScope::service("ui").expect("valid ui scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ),
+            (
+                ResourceScope::service("audio").expect("valid audio scope"),
+                ActionMask::READ | ActionMask::WRITE,
+            ),
+            (
+                ResourceScope::workspace("/vault").expect("valid vault scope"),
+                ActionMask::READ | ActionMask::WRITE,
+            ),
+        ],
+        jobs,
+        sup,
+        vfs,
+        rbus,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_scoped_gui_app(
+    label_name: &str,
+    default_elf: &str,
+    cwd: &str,
+    args: &[String],
+    grants: &[(ResourceScope, ActionMask)],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !vfs.available() {
+        return Err(format!("{label_name}: filesystem unavailable"));
+    }
+    require_rbus(rbus)?;
+
+    let (elf_path, rest) = match args.first() {
+        Some(first) if !first.contains('=') => (
+            resolve_path(cwd, first).map_err(|e| format!("{label_name}: {first}: {e}"))?,
+            &args[1..],
+        ),
+        _ => (String::from(default_elf), args),
+    };
+
+    let mut background = false;
+    let mut app_args: Vec<&str> = Vec::new();
+    for tok in rest {
+        match tok.as_str() {
+            "bg=1" | "bg=true" => background = true,
+            "bg=0" | "bg=false" => background = false,
+            other => app_args.push(other),
+        }
+    }
+    let arg_str = app_args.join(" ");
+    let arg_bytes = (!arg_str.is_empty()).then_some(arg_str.as_bytes());
+    let bundle = vfs
+        .prepare_exec_vmos(&elf_path, arg_bytes)
+        .map_err(|e| format!("{label_name}: {elf_path}: {e}"))?;
+
+    let child_pid = sup
+        .spawn_rbus(bundle)
+        .map_err(|_| format!("{label_name}: supervisor refused to spawn {elf_path}"))?;
+    let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
+
+    for (scope, actions) in grants {
+        let grant = GrantIssuePayload {
+            subject,
+            scope: scope.clone(),
+            actions: *actions,
+            autonomy: AutonomyMode::Delegated,
+            confirmation: ConfirmationPolicy::None,
+            expires_tick: None,
+            snapshot_name: None,
+        };
+        if let Err(err) = rbus.grant_issue(&grant) {
+            let _ = rbus.revoke_subject(subject);
+            let _ = sup.kill_child(child_pid);
+            return Err(format!(
+                "{label_name}: failed to issue scoped grants: {err}"
+            ));
+        }
+    }
+
+    if background {
+        if sup.start_wait(child_pid, 0).is_err() {
+            let _ = rbus.revoke_subject(subject);
+            let _ = sup.kill_child(child_pid);
+            return Err(format!("{label_name}: failed to start pid={child_pid}"));
+        }
+        let label = if arg_str.is_empty() {
+            elf_path
+        } else {
+            format!("{elf_path} {arg_str}")
+        };
+        jobs.record(child_pid, label);
+        let line = format!("started {label_name} pid={child_pid}\n");
+        out.extend_from_slice(line.as_bytes());
+        Ok(())
+    } else {
+        let flags = supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE;
+        let outcome = match sup.start_wait(child_pid, flags) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let _ = rbus.revoke_subject(subject);
+                let _ = sup.kill_child(child_pid);
+                return Err(format!("{label_name}: failed to start pid={child_pid}"));
+            }
+        };
+        let _ = rbus.revoke_subject(subject);
+        let line = format!(
+            "{label_name} pid={} exited ({})\n",
+            outcome.pid,
+            format_exit(outcome.exit_kind, outcome.exit_code)
+        );
+        out.extend_from_slice(line.as_bytes());
+        Ok(())
+    }
+}
+
+fn call_service(
+    rbus: &mut impl ShellRBus,
+    service: &str,
+    action: &str,
+    resource: &str,
+    args: Vec<(String, Value)>,
+) -> Result<rustic_sdk::rbus::CallResponse, String> {
+    let req = CallRequest {
+        service: String::from(service),
+        action: String::from(action),
+        resource: String::from(resource),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus
+        .call(&req)
+        .map_err(|err| format!("{service}: rbus error: {err}"))?;
+    if let Err(err) = resp.status {
+        let detail = resp
+            .payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or(err.as_str());
+        return Err(format!("{service} {action} failed ({err}): {detail}"));
+    }
+    Ok(resp)
 }
 
 #[cfg(test)]

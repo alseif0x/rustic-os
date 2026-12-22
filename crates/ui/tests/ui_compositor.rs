@@ -1141,3 +1141,130 @@ fn pointer_scroll_clipboard_shortcuts_and_aa_text_rendering() {
     });
     assert!(has_aa_gray, "2x AA text should emit blended edge pixels");
 }
+
+#[test]
+fn spanish_iso_es_keymap_alt_tab_maximize_minimize_and_ttf_vector_rasterizer() {
+    use rustic_ui::input::{
+        KEY_2, KEY_A, KEY_APOSTROPHE, KEY_E, KEY_EQUAL, KEY_LEFTALT, KEY_LEFTSHIFT, KEY_O,
+        KEY_RIGHTALT, KEY_SEMICOLON, KEY_TAB,
+    };
+    use rustic_ui::{Keymap, TtfFont, build_demo_sfnt_font, draw_ttf_text};
+
+    let mut desktop = Desktop::new(800, 600);
+    let w1 = desktop
+        .open_window(1, String::from("Editor"), Rect::new(40, 40, 320, 220))
+        .unwrap();
+    let w2 = desktop
+        .open_window(2, String::from("Notes"), Rect::new(100, 80, 300, 200))
+        .unwrap();
+
+    // Alt+Tab cycles focus from w2 back to w1.
+    assert_eq!(desktop.active_window_id(), Some(w2));
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTALT,
+        pressed: true,
+    });
+    let cycled = desktop.handle_input(InputEvent::Key {
+        code: KEY_TAB,
+        pressed: true,
+    });
+    assert_eq!(cycled, vec![DesktopOutcome::WindowActivated(w1)]);
+    assert_eq!(desktop.active_window_id(), Some(w1));
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTALT,
+        pressed: false,
+    });
+
+    // Maximize toggle expands w1 to full workspace, second toggle restores exact bounds.
+    let max_b = desktop.toggle_maximize_window(w1).unwrap();
+    assert_eq!(
+        max_b,
+        Rect::new(0, 0, 800, 600 - WindowChrome::STATUS_BAR_HEIGHT)
+    );
+    let restored = desktop.toggle_maximize_window(w1).unwrap();
+    assert_eq!(restored, Rect::new(40, 40, 320, 220));
+
+    // Minimize hides w1 and activates w2; activating w1 (e.g. taskbar pill) restores visibility.
+    desktop.minimize_window(w1).unwrap();
+    assert!(!desktop.window(w1).unwrap().visible);
+    assert_eq!(desktop.active_window_id(), Some(w2));
+    desktop.activate_window(w1).unwrap();
+    assert!(desktop.window(w1).unwrap().visible);
+    assert_eq!(desktop.active_window_id(), Some(w1));
+
+    // Spanish ISO-ES keymap: ñ, ¡, dead-key ´+a=á, ´+o=ó, AltGr+2=@, AltGr+e=€.
+    let mut tree = SemanticTree::for_window("Editor", Rect::new(0, 0, 316, 192));
+    let mut input = SemanticNode::new(1, Role::TextInput, "box", Rect::new(8, 8, 280, 24));
+    input.focused = true;
+    input.actions = vec![String::from("set_value")];
+    tree.add_node(0, input);
+    desktop.set_window_tree(w1, tree).unwrap();
+
+    desktop.set_keymap(Keymap::Es);
+    assert_eq!(desktop.keymap(), Keymap::Es);
+    for &code in &[
+        KEY_EQUAL,
+        KEY_SEMICOLON,
+        KEY_APOSTROPHE,
+        KEY_A,
+        KEY_APOSTROPHE,
+        KEY_O,
+    ] {
+        let _ = desktop.handle_input(InputEvent::Key {
+            code,
+            pressed: true,
+        });
+    }
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_SEMICOLON,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: false,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_RIGHTALT,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_2,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_E,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_RIGHTALT,
+        pressed: false,
+    });
+    assert_eq!(
+        desktop.window(w1).unwrap().tree.get(1).unwrap().value,
+        "¡ñáóÑ@€"
+    );
+
+    // Pure `#![no_std]` SFNT TrueType vector font parses and rasterizes at 16px and 28px with AA.
+    let ttf_bytes = build_demo_sfnt_font();
+    let font = TtfFont::parse(&ttf_bytes).expect("valid SFNT TrueType binary");
+    assert_eq!(font.units_per_em(), 1000);
+    assert!(font.glyph_id('O') > 0);
+    let g16 = font.rasterize(font.glyph_id('O'), 16).unwrap();
+    let g28 = font.rasterize(font.glyph_id('O'), 28).unwrap();
+    assert!(g28.width > g16.width && g28.height > g16.height);
+    assert!(g28.alpha.contains(&255));
+    assert!(g28.alpha.iter().any(|&a| a > 0 && a < 255));
+
+    let mut surf = Surface::new(240, 64, Color::BLACK);
+    let drawn = draw_ttf_text(&mut surf, &font, 24, 6, 8, Color::WHITE, "RUST OS ñ", None);
+    assert_eq!(drawn, 9);
+    assert!(
+        surf.pixels()
+            .iter()
+            .any(|&px| px != Color::BLACK.to_argb_u32())
+    );
+}

@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod audio_client;
 pub mod engine;
 pub mod net_client;
 pub mod server;
