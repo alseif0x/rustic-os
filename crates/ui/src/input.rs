@@ -14,6 +14,7 @@ pub const EV_ABS: u16 = 3;
 /// Standard Linux evdev relative pointer axes (`REL_*`).
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
+pub const REL_WHEEL: u16 = 8;
 
 /// Standard Linux evdev absolute tablet axes (`ABS_*`) and QEMU `virtio-tablet` upper bound.
 pub const ABS_X: u16 = 0;
@@ -86,9 +87,11 @@ pub const KEY_KPENTER: u16 = 96;
 pub const KEY_RIGHTCTRL: u16 = 97;
 pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_UP: u16 = 103;
+pub const KEY_PAGEUP: u16 = 104;
 pub const KEY_LEFT: u16 = 105;
 pub const KEY_RIGHT: u16 = 106;
 pub const KEY_DOWN: u16 = 108;
+pub const KEY_PAGEDOWN: u16 = 109;
 
 /// Software pointer arrow sprite width in pixels.
 pub const CURSOR_W: u32 = 12;
@@ -123,6 +126,8 @@ pub enum KeyKind {
     Down,
     Left,
     Right,
+    PageUp,
+    PageDown,
 }
 
 /// Normalized pointer or keyboard event consumed by [`crate::Desktop::handle_input`].
@@ -130,6 +135,7 @@ pub enum KeyKind {
 pub enum InputEvent {
     PointerMoveAbs { x_norm: u16, y_norm: u16 },
     PointerMoveRel { dx: i32, dy: i32 },
+    PointerScroll { delta: i32 },
     PointerButton { button: MouseButton, pressed: bool },
     Key { code: u16, pressed: bool },
 }
@@ -208,6 +214,9 @@ pub const fn decode_evdev(ev_type: u16, code: u16, value: u32) -> Option<InputEv
                 dx: 0,
                 dy: value as i32,
             }),
+            REL_WHEEL => Some(InputEvent::PointerScroll {
+                delta: value as i32,
+            }),
             _ => None,
         },
         _ => None,
@@ -222,7 +231,9 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
         KEY_TAB => Some(KeyKind::Tab),
         KEY_ENTER | KEY_KPENTER => Some(KeyKind::Enter),
         KEY_UP => Some(KeyKind::Up),
+        KEY_PAGEUP => Some(KeyKind::PageUp),
         KEY_DOWN => Some(KeyKind::Down),
+        KEY_PAGEDOWN => Some(KeyKind::PageDown),
         KEY_LEFT => Some(KeyKind::Left),
         KEY_RIGHT => Some(KeyKind::Right),
         KEY_SPACE => Some(KeyKind::Char(' ')),

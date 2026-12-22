@@ -85,6 +85,7 @@ struct LauncherSpec<'a> {
     elf_path: &'a str,
     args: &'a str,
     grants: &'a [(ResourceScope, ActionMask)],
+    admin_rbus: bool,
 }
 
 struct RuntimeControl<'a> {
@@ -1602,9 +1603,19 @@ fn spawn_launcher_elf(
         kill_and_reap(child_pid);
         return;
     };
-    let Ok(child_rbus_ep) = connect_unprivileged_rbus(rbus, child_pid) else {
-        kill_and_reap(child_pid);
-        return;
+    let child_rbus_ep = if spec.admin_rbus {
+        let ep = connect_shell_rbus(rbus, child_pid);
+        if ep == 0 {
+            kill_and_reap(child_pid);
+            return;
+        }
+        ep
+    } else {
+        let Ok(ep) = connect_unprivileged_rbus(rbus, child_pid) else {
+            kill_and_reap(child_pid);
+            return;
+        };
+        ep
     };
 
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
@@ -1687,6 +1698,7 @@ fn launch_browser_app(
             elf_path: "/bin/browser-tab.elf",
             args: &args,
             grants: &grants,
+            admin_rbus: false,
         },
     );
 }
@@ -1879,6 +1891,7 @@ fn poll_and_launch_gui_app(
                     elf_path: "/bin/desktop-term.elf",
                     args: "win_x=48 win_y=44 win_w=620 win_h=420",
                     grants: &grants,
+                    admin_rbus: false,
                 },
             );
         }
@@ -1908,6 +1921,22 @@ fn poll_and_launch_gui_app(
                     elf_path: "/bin/files.elf",
                     args: "win_x=120 win_y=64 win_w=620 win_h=440",
                     grants: &grants,
+                    admin_rbus: false,
+                },
+            );
+        }
+        "guard" => {
+            spawn_launcher_elf(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                LauncherSpec {
+                    elf_path: "/bin/approvals.elf",
+                    args: "win_x=180 win_y=96 win_w=580 win_h=360",
+                    grants: &[],
+                    admin_rbus: true,
                 },
             );
         }

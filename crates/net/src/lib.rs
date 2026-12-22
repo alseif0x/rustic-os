@@ -7,13 +7,17 @@
 
 extern crate alloc;
 
+pub mod cookie;
 pub mod dhcp;
 pub mod dns;
 pub mod error;
 pub mod frame;
 pub mod http;
+pub mod inflate;
 pub mod policy;
 pub mod stack;
+
+pub use crate::cookie::{Cookie, CookieJar, MAX_COOKIE_FIELD_BYTES, MAX_COOKIES};
 
 pub use crate::dhcp::{
     DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_MAGIC_COOKIE, DHCP_NAK, DHCP_OFFER,
@@ -32,7 +36,10 @@ pub use crate::frame::{
 };
 pub use crate::http::{
     HttpMethod, HttpRequest, HttpResponse, ParsedUrl, encode_http_request, parse_http_response,
-    parse_http_response_streaming, parse_url, validate_redirect,
+    parse_http_response_streaming, parse_url, resolve_redirect, validate_redirect,
+};
+pub use crate::inflate::{
+    InflateError, adler32, crc32_ieee, inflate_gzip, inflate_raw, inflate_zlib,
 };
 pub use crate::policy::{EgressPolicy, EgressRule, Protocol};
 pub use crate::stack::{NetConfig, NetStack, TcpConnId, TcpState};

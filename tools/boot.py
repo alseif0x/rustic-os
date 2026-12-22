@@ -34,6 +34,11 @@ if __name__ == "__main__":
         help="optional host FAT32 disk image attached via PCIe NVMe and auto-mounted at `/mnt/fat` in `gui`",
     )
     parser.add_argument(
+        "--public-web",
+        action="store_true",
+        help="seed `/etc/ssl/ca-bundle.pem` with host public Root CAs (ISRG/DigiCert/GTS) and enable CMOS/RTC TLS validation in `gui`",
+    )
+    parser.add_argument(
         "--memory",
         type=int,
         default=DEFAULT_MEMORY_MIB,
@@ -71,6 +76,7 @@ if __name__ == "__main__":
                 memory=args.memory,
                 disk=args.disk,
                 fat_disk=args.fat_disk,
+                public_web=args.public_web,
             )
         )
     else:

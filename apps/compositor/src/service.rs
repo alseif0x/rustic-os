@@ -483,6 +483,45 @@ impl<S: BlitSink> CompositorService<S> {
                 out_offset,
                 out_cap,
             } => self.handle_poll_launch(out_offset, out_cap, vmo),
+            Request::ClipboardSet { in_offset, in_len } => {
+                if in_len == 0 {
+                    self.desktop.set_clipboard("");
+                    return Reply::ok();
+                }
+                if in_len > rustic_ui::MAX_CLIPBOARD_BYTES as u64 {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let Ok(text) = core::str::from_utf8(&buf[start..start + len]) else {
+                    return Reply::error(UI_STATUS_INVALID);
+                };
+                self.desktop.set_clipboard(text);
+                Reply::list_ok(self.desktop.clipboard().len() as u64, 1)
+            }
+            Request::ClipboardGet {
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let bytes = self.desktop.clipboard().as_bytes();
+                if bytes.len() > cap {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                buf[start..start + bytes.len()].copy_from_slice(bytes);
+                Reply::list_ok(bytes.len() as u64, 1)
+            }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }

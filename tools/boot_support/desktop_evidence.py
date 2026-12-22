@@ -73,6 +73,9 @@ def verify_desktop_evidence(checks, servers):
         "m6_files_cow_rollback",
         "m6_files_clean_close",
         "m6_browser_toolbar_nav",
+        "m10_clipboard_ok",
+        "m10_guard_app_ok",
+        "m10_gzip_png_web_ok",
         "trust_loaded",
         "w1_rendered_and_isolated",
         "w1_capture_ok",
@@ -103,6 +106,8 @@ def verify_desktop_evidence(checks, servers):
     for expected in (
         ("GET", "/w1"),
         ("GET", "/img/logo.ppm"),
+        ("GET", "/m10"),
+        ("GET", "/img/badge.png"),
         ("GET", "/w2"),
         ("GET", "/w3"),
         ("GET", "/w4"),
@@ -192,6 +197,8 @@ def verified(serial, records):
         "rollback:gui-snap-1",
         "Rolled back to gui-snap-1",
         "Welcome to RusticOS",
+        "clip=hello-m10",
+        "title=Agent Guard",
     ):
         if marker not in d1_section:
             return False
@@ -219,6 +226,8 @@ def verified(serial, records):
     if any(rx.search(post_trust) is None for rx in _W1_ROLE_RES):
         return False
     if "RusticOS W1" not in post_trust or "Styled Box" not in post_trust:
+        return False
+    if "M10 Gzip PNG" not in post_trust:
         return False
     w1_captures = [
         m

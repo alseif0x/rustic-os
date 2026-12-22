@@ -194,6 +194,8 @@ pub trait UiBackend {
     fn cursor(&mut self) -> Result<CursorInfo, UiCallError>;
     fn resize_window(&mut self, window_id: u32, w: u32, h: u32) -> Result<(u32, u32), UiCallError>;
     fn poll_launch(&mut self) -> Result<Option<String>, UiCallError>;
+    fn clipboard_set(&mut self, text: &str) -> Result<u64, UiCallError>;
+    fn clipboard_get(&mut self) -> Result<String, UiCallError>;
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -212,6 +214,8 @@ pub const UI_OP_EXIT: u64 = 12;
 pub const UI_OP_CURSOR: u64 = 13;
 pub const UI_OP_RESIZE_WINDOW: u64 = 14;
 pub const UI_OP_POLL_LAUNCH: u64 = 15;
+pub const UI_OP_CLIPBOARD_SET: u64 = 16;
+pub const UI_OP_CLIPBOARD_GET: u64 = 17;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -1115,6 +1119,61 @@ mod guest {
             let app = core::str::from_utf8(&raw)
                 .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
             Ok(Some(String::from(app)))
+        }
+
+        fn clipboard_set(&mut self, text: &str) -> Result<u64, UiCallError> {
+            let bytes = text.as_bytes();
+            if bytes.len() > IN_CAP {
+                return Err(UiCallError::new(RBusError::TooLarge, "bounds"));
+            }
+            if !bytes.is_empty() {
+                self.write_in(bytes)?;
+            }
+            let reply = self.rpc(
+                [
+                    UI_OP_CLIPBOARD_SET,
+                    IN_OFF as u64,
+                    bytes.len() as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            Ok(reply[1])
+        }
+
+        fn clipboard_get(&mut self) -> Result<String, UiCallError> {
+            let reply = self.rpc(
+                [
+                    UI_OP_CLIPBOARD_GET,
+                    OUT_OFF as u64,
+                    OUT_CAP as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            let byte_len = usize::try_from(reply[1])
+                .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+            if byte_len == 0 {
+                return Ok(String::new());
+            }
+            let raw = self.read_out(byte_len)?;
+            let text = core::str::from_utf8(&raw)
+                .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+            Ok(String::from(text))
         }
     }
 

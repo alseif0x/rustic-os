@@ -18,8 +18,11 @@ pub mod error;
 pub mod forms;
 pub mod html;
 pub mod image;
+mod inflate;
+mod jpeg;
 pub mod js;
 pub mod layout;
+mod png;
 pub mod url;
 
 pub use crate::css::{

@@ -31,8 +31,11 @@ pub struct LauncherButton {
     pub w: u32,
 }
 
+/// Maximum UTF-8 bytes stored in the desktop clipboard.
+pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+
 /// Locked desktop taskbar launcher buttons rendered on the left side of the status bar.
-pub const LAUNCHER_BUTTONS: [LauncherButton; 4] = [
+pub const LAUNCHER_BUTTONS: [LauncherButton; 5] = [
     LauncherButton {
         id: "terminal",
         label: "Terminal",
@@ -57,9 +60,15 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 4] = [
         x: 230,
         w: 60,
     },
+    LauncherButton {
+        id: "guard",
+        label: "Guard",
+        x: 294,
+        w: 60,
+    },
 ];
 
-const TASKBAR_PILL_START_X: i32 = 298;
+const TASKBAR_PILL_START_X: i32 = 362;
 const TASKBAR_PILL_WIDTH: u32 = 116;
 const TASKBAR_PILL_GAP: i32 = 4;
 
@@ -271,6 +280,7 @@ pub struct Desktop {
     modifiers: Modifiers,
     drag: Option<DragMode>,
     cursor_prev_rect: Option<Rect>,
+    clipboard: String,
 }
 
 impl Desktop {
@@ -289,6 +299,23 @@ impl Desktop {
             modifiers: Modifiers::default(),
             drag: None,
             cursor_prev_rect: None,
+            clipboard: String::new(),
+        }
+    }
+
+    /// Returns the current desktop clipboard UTF-8 text.
+    pub fn clipboard(&self) -> &str {
+        &self.clipboard
+    }
+
+    /// Replaces the desktop clipboard text (truncated cleanly to [`MAX_CLIPBOARD_BYTES`]).
+    pub fn set_clipboard(&mut self, text: &str) {
+        self.clipboard.clear();
+        for ch in text.chars() {
+            if self.clipboard.len() + ch.len_utf8() > MAX_CLIPBOARD_BYTES {
+                break;
+            }
+            self.clipboard.push(ch);
         }
     }
 
@@ -564,6 +591,26 @@ impl Desktop {
                 let py = self.pointer.y.saturating_add(dy).clamp(0, max_y);
                 self.update_pointer_pos(px, py, &mut outcomes);
             }
+            InputEvent::PointerScroll { delta } => {
+                if delta != 0 {
+                    let (px, py) = (self.pointer.x, self.pointer.y);
+                    let target = self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.visible && w.bounds.contains_point(px, py))
+                        .map(|w| w.id)
+                        .or_else(|| self.active_window_id());
+                    if let Some(win_id) = target {
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: win_id,
+                            node_id: 0,
+                            action: String::from("scroll"),
+                            arg: format!("{delta}"),
+                        }));
+                    }
+                }
+            }
             InputEvent::PointerButton {
                 button: MouseButton::Left,
                 pressed: true,
@@ -809,6 +856,63 @@ impl Desktop {
                             outcomes.push(DesktopOutcome::Action(ev));
                         }
                     }
+                    KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'c' | 'C') => {
+                        let focused = self
+                            .window(win_id)
+                            .and_then(|w| w.tree.focused_node())
+                            .unwrap_or(0);
+                        let copied = self
+                            .window(win_id)
+                            .and_then(|w| w.tree.get(focused))
+                            .filter(|n| n.role == Role::TextInput)
+                            .map(|n| n.value.clone());
+                        if let Some(text) = copied {
+                            self.set_clipboard(&text);
+                        }
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: win_id,
+                            node_id: focused,
+                            action: String::from("clipboard_copy"),
+                            arg: self.clipboard.clone(),
+                        }));
+                    }
+                    KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'v' | 'V') => {
+                        let clip_text = self.clipboard.clone();
+                        let mut dirty_bounds = None;
+                        let event =
+                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
+                                let focused = win.tree.focused_node();
+                                if let Some(node_id) = focused
+                                    && let Some(node) = win.tree.get_mut(node_id)
+                                    && node.role == Role::TextInput
+                                {
+                                    node.value.push_str(&clip_text);
+                                    let new_val = node.value.clone();
+                                    dirty_bounds = Some(win.bounds);
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("set_value"),
+                                        arg: new_val,
+                                    })
+                                } else {
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: focused.unwrap_or(0),
+                                        action: String::from("clipboard_paste"),
+                                        arg: clip_text,
+                                    })
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(bounds) = dirty_bounds {
+                            self.mark_clamped_dirty(bounds);
+                        }
+                        if let Some(ev) = event {
+                            outcomes.push(DesktopOutcome::Action(ev));
+                        }
+                    }
                     KeyKind::Char(ch) => {
                         let mut dirty_bounds = None;
                         let event =
@@ -851,13 +955,17 @@ impl Desktop {
                     | KeyKind::Up
                     | KeyKind::Down
                     | KeyKind::Left
-                    | KeyKind::Right => {
+                    | KeyKind::Right
+                    | KeyKind::PageUp
+                    | KeyKind::PageDown => {
                         let label = match kind {
                             KeyKind::Escape => "Escape",
                             KeyKind::Up => "Up",
                             KeyKind::Down => "Down",
                             KeyKind::Left => "Left",
                             KeyKind::Right => "Right",
+                            KeyKind::PageUp => "PageUp",
+                            KeyKind::PageDown => "PageDown",
                             _ => "",
                         };
                         let node_id = self

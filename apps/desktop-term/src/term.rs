@@ -217,6 +217,7 @@ pub struct TermState {
     client_w: u32,
     client_h: u32,
     output_lines: Vec<String>,
+    scroll_offset: usize,
     input_buf: String,
     cmd_history: Vec<String>,
     history_idx: Option<usize>,
@@ -231,6 +232,7 @@ impl TermState {
             client_w,
             client_h,
             output_lines: vec![String::from("Ready. Type 'help' for commands.")],
+            scroll_offset: 0,
             input_buf: String::new(),
             cmd_history: Vec::new(),
             history_idx: None,
@@ -243,11 +245,44 @@ impl TermState {
         &self.input_buf
     }
 
-    /// Returns all currently visible output lines (tail of scrollback, clamped to `4..=40`).
+    /// Adjusts scrollback offset (`delta > 0` scrolls up into history; `< 0` scrolls down).
+    pub fn scroll_by(&mut self, delta: i32) -> bool {
+        let cap = self.max_visible_lines();
+        let max_off = self.output_lines.len().saturating_sub(cap);
+        let prev = self.scroll_offset;
+        if delta > 0 {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_off);
+        } else {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_sub(delta.unsigned_abs() as usize);
+        }
+        self.scroll_offset != prev
+    }
+
+    /// Pastes printable text into the active command input buffer.
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        let prev_len = self.input_buf.len();
+        self.scroll_offset = 0;
+        for ch in text.chars() {
+            if !ch.is_control() && self.input_buf.len() < 240 {
+                self.input_buf.push(ch);
+            }
+        }
+        self.input_buf.len() != prev_len
+    }
+
+    /// Returns all currently visible output lines (honoring scrollback offset, clamped to `4..=40`).
     pub fn visible_lines(&self) -> &[String] {
         let cap = self.max_visible_lines();
-        let start = self.output_lines.len().saturating_sub(cap);
-        &self.output_lines[start..]
+        let max_off = self.output_lines.len().saturating_sub(cap);
+        let off = self.scroll_offset.min(max_off);
+        let end = self.output_lines.len().saturating_sub(off);
+        let start = end.saturating_sub(cap);
+        &self.output_lines[start..end]
     }
 
     /// Updates client dimensions after a compositor `"resize"` event.
@@ -1061,6 +1096,35 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                             return Err(err);
                         }
                     }
+                }
+            }
+            "scroll" => {
+                if let Ok(delta) = arg.trim().parse::<i32>()
+                    && state.scroll_by(delta.saturating_mul(3))
+                    && let Ok(ScenePushOutcome::WindowClosed) =
+                        push_term_scene(window_id, &state, bus)
+                {
+                    close_term_window(window_id, bus);
+                    break;
+                }
+            }
+            "clipboard_paste" => {
+                if state.paste_text(arg)
+                    && let Ok(ScenePushOutcome::WindowClosed) =
+                        push_term_scene(window_id, &state, bus)
+                {
+                    close_term_window(window_id, bus);
+                    break;
+                }
+            }
+            "key" if matches!(arg, "PageUp" | "PageDown") => {
+                let delta = if arg == "PageUp" { 6 } else { -6 };
+                if state.scroll_by(delta)
+                    && let Ok(ScenePushOutcome::WindowClosed) =
+                        push_term_scene(window_id, &state, bus)
+                {
+                    close_term_window(window_id, bus);
+                    break;
                 }
             }
             "key" => match state.handle_key(arg, bus) {

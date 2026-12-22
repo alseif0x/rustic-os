@@ -7,6 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::error::NetError;
+use crate::inflate::{inflate_gzip, inflate_raw, inflate_zlib};
 use crate::policy::{EgressPolicy, Protocol, normalize_host, parse_ipv4_literal};
 
 /// Maximum accepted HTTP response header block size (64 KiB).
@@ -86,6 +87,14 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Yields every header value matching `name` (ASCII case-insensitive), e.g. `Set-Cookie`.
+    pub fn headers_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     /// Returns `true` for standard HTTP 3xx redirect status codes.
     pub const fn is_redirect(&self) -> bool {
         matches!(self.status, 301 | 302 | 303 | 307 | 308)
@@ -132,6 +141,14 @@ pub fn encode_http_request(req: &HttpRequest) -> Vec<u8> {
         .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
     if !has_conn {
         out.extend_from_slice(b"Connection: close\r\n");
+    }
+
+    let has_accept_enc = req
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
+    if !has_accept_enc {
+        out.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
     }
 
     let has_len = req
@@ -189,6 +206,7 @@ pub fn parse_http_response_streaming(
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut content_encoding: Option<&str> = None;
 
     for line in lines {
         if line.is_empty() {
@@ -223,6 +241,8 @@ pub fn parse_http_response_streaming(
                 .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
         {
             is_chunked = true;
+        } else if name.eq_ignore_ascii_case("content-encoding") {
+            content_encoding = Some(val);
         }
 
         headers.push((name.to_string(), val.to_string()));
@@ -239,39 +259,52 @@ pub fn parse_http_response_streaming(
         }));
     }
 
-    if is_chunked {
+    let wire_body = if is_chunked {
         let Some(body) = decode_chunked_body(body_raw)? else {
             return Ok(None);
         };
-        return Ok(Some(HttpResponse {
-            status,
-            headers,
-            body,
-        }));
-    }
-
-    if let Some(expected) = content_length {
+        body
+    } else if let Some(expected) = content_length {
         if body_raw.len() < expected {
             return Ok(None);
         }
-        return Ok(Some(HttpResponse {
-            status,
-            headers,
-            body: body_raw[..expected].to_vec(),
-        }));
-    }
+        body_raw[..expected].to_vec()
+    } else {
+        if !eof {
+            return Ok(None);
+        }
+        if body_raw.len() > MAX_HTTP_BODY_BYTES {
+            return Err(NetError::HttpFormat);
+        }
+        body_raw.to_vec()
+    };
 
-    if !eof {
-        return Ok(None);
-    }
-    if body_raw.len() > MAX_HTTP_BODY_BYTES {
-        return Err(NetError::HttpFormat);
-    }
+    let body = decode_content_encoding(&wire_body, content_encoding)?;
     Ok(Some(HttpResponse {
         status,
         headers,
-        body: body_raw.to_vec(),
+        body,
     }))
+}
+
+fn decode_content_encoding(raw: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, NetError> {
+    let Some(enc_raw) = encoding else {
+        return Ok(raw.to_vec());
+    };
+    let enc = enc_raw.trim();
+    if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
+        return Ok(raw.to_vec());
+    }
+    if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+        return inflate_gzip(raw, MAX_HTTP_BODY_BYTES).map_err(|_| NetError::HttpFormat);
+    }
+    if enc.eq_ignore_ascii_case("deflate") {
+        // Real HTTP servers emit either RFC 1950 zlib or raw RFC 1951 DEFLATE for `deflate`.
+        return inflate_zlib(raw, MAX_HTTP_BODY_BYTES)
+            .or_else(|_| inflate_raw(raw, MAX_HTTP_BODY_BYTES))
+            .map_err(|_| NetError::HttpFormat);
+    }
+    Err(NetError::HttpFormat)
 }
 
 /// Parses an `http://` or `https://` URL into protocol, host, optional IPv4 literal, port, and path.
@@ -340,6 +373,35 @@ pub fn validate_redirect(policy: &EgressPolicy, location: &str) -> Result<Parsed
         .check(Some(&parsed.host), parsed.ip, parsed.protocol, parsed.port)
         .map_err(|_| NetError::RedirectBlocked)?;
     Ok(parsed)
+}
+
+/// Resolves either a relative (`/...`) or absolute (`https://...`) `Location` redirect
+/// relative to `(current_host, current_port)` and strictly validates it against `policy`.
+pub fn resolve_redirect(
+    policy: &EgressPolicy,
+    current_host: &str,
+    current_port: u16,
+    location: &str,
+) -> Result<ParsedUrl, NetError> {
+    if location.starts_with('/') && !location.starts_with("//") {
+        let norm = normalize_host(current_host).ok_or(NetError::RedirectBlocked)?;
+        let ip = parse_ipv4_literal(norm);
+        policy
+            .check(Some(norm), ip, Protocol::Https, current_port)
+            .map_err(|_| NetError::RedirectBlocked)?;
+        let path = location.split('#').next().unwrap_or(location);
+        if path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            return Err(NetError::RedirectBlocked);
+        }
+        return Ok(ParsedUrl {
+            protocol: Protocol::Https,
+            host: norm.to_string(),
+            ip,
+            port: current_port,
+            path: path.to_string(),
+        });
+    }
+    validate_redirect(policy, location)
 }
 
 fn strip_scheme_ci<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
