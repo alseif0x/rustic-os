@@ -135,20 +135,61 @@ def _send_paced_bytes(stream, data):
             time.sleep(delay)
 
 
+GUI_HOME_HTML = (
+    "<!DOCTYPE html><html><head><title>RusticOS Browser</title>"
+    "<style>"
+    "body { color: #1a202c; }"
+    "h1 { color: #1e40af; }"
+    ".hero { width: 480px; height: 44px; background-color: #1e3a8a; color: #ffffff; margin: 8px; padding: 8px; }"
+    ".card { width: 480px; background-color: #eef2ff; margin: 6px; padding: 6px; }"
+    "</style></head><body>"
+    "<h1>RusticOS Native Browser (TLS 1.3)</h1>"
+    "<div class=\"hero\">Isolated Ring-3 Process-Per-Tab Engine</div>"
+    "<p>Click any link below to browse live HTTPS pages:</p>"
+    "<a href=\"/w1\">W1: HTML/CSS + Local Logo Image</a>"
+    "<a href=\"/w2\">W2: Unicode (Spanish, Greek, CJK)</a>"
+    "<a href=\"/w3\">W3: Live JavaScript Click Counter</a>"
+    "<a href=\"/w4\">W4: Interactive Forms (GET and POST)</a>"
+    "<div class=\"card\">Zero VFS access, zero device caps, strict X.509 CA verification.</div>"
+    "</body></html>"
+)
+
+
+def _gui_web_handler(fixture_app):
+    """Wrap `DesktopFixtureApp` with a `/home` portal and Back links for interactive GUI use."""
+
+    def handle(method, path, headers, body):
+        if method == "GET" and path in ("/", "/home"):
+            return "200 OK", ["Content-Type: text/html; charset=utf-8"], GUI_HOME_HTML.encode("utf-8")
+        status, resp_headers, resp_body = fixture_app.handle(method, path, headers, body)
+        if any("text/html" in h.lower() for h in resp_headers) and b"</body>" in resp_body:
+            nav = b'<a href="/home">&lt;-- Back to Browser Home</a></body>'
+            resp_body = resp_body.replace(b"</body>", nav, 1)
+        return status, resp_headers, resp_body
+
+    return handle
+
+
 def _bootstrap_desktop(shell, valid_port, deadline):
-    """Configure TLS trust/egress, open a demo Notes window, and start `/bin/desktop-term.elf`."""
+    """Configure TLS trust/egress, open Terminal, Notes, and live HTTPS Browser windows."""
     shell.wait_for(SHELL_PROMPT, deadline)
     shell.run_command("net load-trust", deadline)
     shell.run_command(f"net allow fixture.rustic.test https {valid_port}", deadline)
 
-    open_notes = shell.run_command("ui open Notes 720 48 420 260", deadline)
+    open_notes = shell.run_command("ui open Notes 28 474 420 260", deadline)
     m_notes = desktop_runner._OPEN_WIN_RE.search(open_notes)
     if m_notes is not None:
         shell.run_command(f"ui demo {m_notes.group('id')}", deadline)
 
     shell.run_command(
         f"term {desktop_runner.DESKTOP_TERM_GUEST_PATH} bg=1 "
-        "win_x=40 win_y=36 win_w=640 win_h=420",
+        "win_x=28 win_y=32 win_w=620 win_h=420",
+        deadline,
+    )
+    shell.run_command(
+        f"browse {desktop_runner.BROWSER_TAB_GUEST_PATH} bg=1 mode=interactive "
+        "max_events=0 timeout_ticks=0 win_x=668 win_y=32 win_w=584 win_h=680 "
+        f"url=https://fixture.rustic.test:{valid_port}/home ip=10.0.2.2",
         deadline,
     )
 
@@ -210,7 +251,7 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
         pki = net_runner.generate_test_pki(temp_root / "pki")
         fixture_app = desktop_runner.DesktopFixtureApp()
         valid_srv = net_runner.LocalHttpsServer(
-            pki["valid_pem"], pki["leaf_key"], fixture_app.handle
+            pki["valid_pem"], pki["leaf_key"], _gui_web_handler(fixture_app)
         )
 
         try:

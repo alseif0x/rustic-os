@@ -113,17 +113,13 @@ impl TabConfig {
                 }
                 "max_events" => {
                     let parsed = value.parse::<usize>().map_err(|_| "invalid_max_events")?;
-                    if parsed == 0 || parsed > MAX_ALLOWED_EVENTS {
+                    if parsed > MAX_ALLOWED_EVENTS {
                         return Err("invalid_max_events");
                     }
                     max_events = parsed;
                 }
                 "timeout_ticks" => {
-                    let parsed = value.parse::<u64>().map_err(|_| "invalid_timeout_ticks")?;
-                    if parsed == 0 {
-                        return Err("invalid_timeout_ticks");
-                    }
-                    timeout_ticks = parsed;
+                    timeout_ticks = value.parse::<u64>().map_err(|_| "invalid_timeout_ticks")?;
                 }
                 "win_x" => {
                     win_x = value.parse::<u64>().map_err(|_| "invalid_win_x")?;
@@ -848,10 +844,11 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
 
     let mut events_handled = 0usize;
     if config.mode == TabMode::Interactive {
-        let deadline = bus.clock_ticks().saturating_add(config.timeout_ticks);
+        let deadline = (config.timeout_ticks > 0)
+            .then(|| bus.clock_ticks().saturating_add(config.timeout_ticks));
         let mut closed_cleanly = false;
 
-        while events_handled < config.max_events {
+        while config.max_events == 0 || events_handled < config.max_events {
             let poll_req = CallRequest {
                 service: String::from("ui"),
                 action: String::from("poll_event"),
@@ -884,7 +881,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !has_event {
-                if bus.clock_ticks() >= deadline {
+                if deadline.is_some_and(|limit| bus.clock_ticks() >= limit) {
                     break;
                 }
                 bus.sleep_briefly();
