@@ -26,6 +26,7 @@ pub enum BootMode {
     Net,
     Nvme,
     Desktop,
+    Hardware,
 }
 
 impl BootMode {
@@ -56,6 +57,7 @@ impl BootMode {
             b"mode=net" => Some(Self::Net),
             b"mode=nvme" => Some(Self::Nvme),
             b"mode=desktop" => Some(Self::Desktop),
+            b"mode=hardware" => Some(Self::Hardware),
             _ => None,
         }
     }

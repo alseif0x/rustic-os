@@ -117,6 +117,30 @@ mod session {
             }
         }
 
+        fn request_power_off(&mut self) -> Result<(), ClientError> {
+            let reply = self
+                .rpc
+                .words([supervisor::POWER_OFF, 0, 0, 0, 0, 0, 0, 0])
+                .map_err(|_| ClientError)?;
+            if reply[0] == supervisor::OK {
+                Ok(())
+            } else {
+                Err(ClientError)
+            }
+        }
+
+        fn request_reboot(&mut self) -> Result<(), ClientError> {
+            let reply = self
+                .rpc
+                .words([supervisor::REBOOT, 0, 0, 0, 0, 0, 0, 0])
+                .map_err(|_| ClientError)?;
+            if reply[0] == supervisor::OK {
+                Ok(())
+            } else {
+                Err(ClientError)
+            }
+        }
+
         fn exec_vmo(
             &mut self,
             bundle: ExecVmoBundle,

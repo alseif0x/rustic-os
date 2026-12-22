@@ -26,6 +26,10 @@ NATIVE_APPS = (
     ("nvme-drv", "nvme-drv.manifest"),
     ("compositor", "compositor.manifest"),
     ("virtio-input-drv", "virtio-input-drv.manifest"),
+    ("ahci-drv", "ahci-drv.manifest"),
+    ("e1000e-drv", "e1000e-drv.manifest"),
+    ("xhci-drv", "xhci-drv.manifest"),
+    ("virtio-gpu-drv", "virtio-gpu-drv.manifest"),
 )
 STANDALONE_APPS = (
     "disk-probe",

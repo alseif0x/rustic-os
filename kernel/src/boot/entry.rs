@@ -75,6 +75,24 @@ pub(crate) fn run() -> ! {
             }
             arch::test_exit(0x10)
         }
+        BootMode::Hardware => {
+            let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
+            if let Some(ref madt) = madt {
+                let _ = arch::apic::initialize(&mut memory, madt);
+                let _ = arch::rtc::initialize();
+            }
+            crate::process::verify_hardware(&mut memory, mcfg_entries);
+            if let Some(mut serial) = Serial::take() {
+                writeln!(
+                    serial,
+                    "RUSTIC SUCCESS component=boot build={}",
+                    diagnostic::BUILD
+                )
+                .unwrap();
+                serial.flush();
+            }
+            arch::test_exit(0x10)
+        }
         BootMode::BlockRing3 => {
             let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
             if let Some(ref madt) = madt {
@@ -219,6 +237,7 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
 
     let mut madt = None;
     let mut mcfg = None;
+    let mut fadt = None;
     for addr in sdt_addresses {
         if addr == 0 {
             continue;
@@ -235,7 +254,24 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
         } else if header.signature == *b"MCFG" && mcfg.is_none() {
             let table = read_acpi_table(memory, addr).expect("read ACPI MCFG");
             mcfg = Some(acpi::parse_mcfg(&table).expect("parse ACPI MCFG"));
+        } else if header.signature == *b"FACP"
+            && fadt.is_none()
+            && let Ok(table) = read_acpi_table(memory, addr)
+            && let Ok(parsed) = acpi::parse_fadt(&table)
+        {
+            fadt = Some(parsed);
         }
+    }
+
+    if let Some(parsed_fadt) = fadt {
+        let s5 = if parsed_fadt.dsdt_addr != 0 {
+            read_acpi_table(memory, parsed_fadt.dsdt_addr)
+                .ok()
+                .and_then(|dsdt| acpi::parse_dsdt_s5(&dsdt).ok())
+        } else {
+            None
+        };
+        arch::power::initialize(acpi::AcpiPowerInfo::from_fadt(parsed_fadt, s5));
     }
 
     (madt, mcfg.unwrap_or_default())
@@ -272,10 +308,11 @@ fn verify_platform(memory: &mut Memory) {
         "SMP verification failed: {smp_report:?}"
     );
 
+    let (acpi_pm1a, acpi_s5, acpi_reset) = arch::power::status();
     if let Some(mut serial) = Serial::take() {
         let _ = writeln!(
             serial,
-            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={}",
+            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={}",
             u8::from(smp_report.verified),
             smp_report.total_cpus,
             smp_report.online,
@@ -286,6 +323,9 @@ fn verify_platform(memory: &mut Memory) {
             arch::apic::tsc_khz(),
             smp_report.ping_acks,
             smp_report.tlb_shootdowns,
+            acpi_pm1a,
+            u8::from(acpi_s5),
+            u8::from(acpi_reset),
         );
         serial.flush();
     }

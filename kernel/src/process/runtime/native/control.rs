@@ -3,6 +3,7 @@
 use super::{
     super::{manager::Manager, syscall::Action},
     catalog,
+    session::ShutdownMode,
 };
 use crate::arch::{interrupts, memory::Memory};
 use alloc::vec::Vec;
@@ -160,6 +161,10 @@ impl Manager {
                         | NVME_DRV
                         | COMPOSITOR
                         | VIRTIO_INPUT_DRV
+                        | AHCI_DRV
+                        | E1000E_DRV
+                        | XHCI_DRV
+                        | VIRTIO_GPU_DRV
                 ) {
                     return Err(Error::Invalid);
                 }
@@ -268,7 +273,13 @@ impl Manager {
                 }
             }
             SHUTDOWN => {
-                self.session.shutdown = true;
+                self.session.shutdown = Some(ShutdownMode::TestExit);
+            }
+            POWER_OFF => {
+                self.session.shutdown = Some(ShutdownMode::PowerOff);
+            }
+            REBOOT => {
+                self.session.shutdown = Some(ShutdownMode::Reboot);
             }
             DEVICE => {
                 let g = self.block.geometry().map_err(|_| Error::NotFound)?;

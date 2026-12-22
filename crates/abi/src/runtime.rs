@@ -26,6 +26,10 @@ pub const CLOSE_ENDPOINT: u64 = 12;
 pub const MOVE_ENDPOINT: u64 = 13;
 /// Spawn a dormant process from a validated ELF64 image held in a supervisor-owned VMO.
 pub const SPAWN_ELF_VMO: u64 = 14;
+/// Trigger ACPI S5 soft power-off after clean supervisor/kernel teardown.
+pub const POWER_OFF: u64 = 15;
+/// Trigger ACPI / 8042 hardware reboot after clean supervisor/kernel teardown.
+pub const REBOOT: u64 = 16;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
@@ -40,6 +44,10 @@ pub const NET_SRV: u64 = 9;
 pub const NVME_DRV: u64 = 10;
 pub const COMPOSITOR: u64 = 11;
 pub const VIRTIO_INPUT_DRV: u64 = 12;
+pub const AHCI_DRV: u64 = 13;
+pub const E1000E_DRV: u64 = 14;
+pub const XHCI_DRV: u64 = 15;
+pub const VIRTIO_GPU_DRV: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -89,7 +97,7 @@ impl Error {
 /// Strict shape validation is shared with host contract tests.
 pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     let end = match w[0] {
-        INFO | IPC_INFO | SHUTDOWN | DEVICE => 1,
+        INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT => 1,
         SPAWN | CONSOLE_GRANT | PROCESS | KILL | REAP => 2,
         CONNECT | CLOSE_ENDPOINT => 3,
         SPAWN_ELF_VMO => {

@@ -46,6 +46,7 @@ def run(image, timeout, memory=None):
     from . import (
         block_runner,
         desktop_runner,
+        hardware_runner,
         net_runner,
         nvme_runner,
         rbus_runner,
@@ -64,6 +65,8 @@ def run(image, timeout, memory=None):
         return desktop_runner.run(
             image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
         )
+    if metadata["mode"] == "hardware":
+        return hardware_runner.run(image, timeout, run_once)
     if metadata["mode"] == "net":
         return net_runner.run(
             image, timeout, classify=classify, guest_memory=guest_memory, memory=memory

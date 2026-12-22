@@ -99,6 +99,18 @@ pub const SPAWN_RBUS: u64 = 9;
 /// Background reply: `[OK, child_pid, 0, 0, 0, 0, 0, 0]`
 pub const START_WAIT: u64 = 10;
 
+/// Request clean teardown followed by real ACPI S5 hardware power-off.
+///
+/// Request: `[POWER_OFF, 0, ..]`
+/// Reply: `[OK, 0, ..]`
+pub const POWER_OFF: u64 = 11;
+
+/// Request clean teardown followed by real ACPI / 8042 hardware reboot.
+///
+/// Request: `[REBOOT, 0, ..]`
+/// Reply: `[OK, 0, ..]`
+pub const REBOOT: u64 = 12;
+
 /// Grant interactive console ownership to the foreground child until it exits.
 pub const EXEC_FLAG_CONSOLE: u64 = 1;
 /// Connect the child to `vfs-srv` and pass the client endpoint in bootstrap arg 0.
@@ -130,7 +142,7 @@ pub const PROGRAM_DISK_APP: u64 = u64::MAX;
 /// Verify that a request carries a known opcode, valid field invariants, and zeroed trailing words.
 pub fn validate_request(words: [u64; 8]) -> bool {
     let end = match words[0] {
-        INFO | EXIT | GET_SERVICES => 1,
+        INFO | EXIT | GET_SERVICES | POWER_OFF | REBOOT => 1,
         PROCESS => 2,
         KILL_CHILD | POLL_CHILD | WAIT_CHILD => {
             if words[1] == 0 {

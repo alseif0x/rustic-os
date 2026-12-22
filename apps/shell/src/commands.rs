@@ -48,6 +48,12 @@ pub trait SupervisorClient {
     fn info(&mut self) -> Result<[u64; 8], ClientError>;
     fn process(&mut self, slot: u64) -> Result<[u64; 8], ClientError>;
     fn request_exit(&mut self) -> Result<(), ClientError>;
+    fn request_power_off(&mut self) -> Result<(), ClientError> {
+        self.request_exit()
+    }
+    fn request_reboot(&mut self) -> Result<(), ClientError> {
+        self.request_exit()
+    }
     fn exec_vmo(&mut self, bundle: ExecVmoBundle, flags: u64) -> Result<ExecOutcome, ClientError>;
     fn spawn_rbus(&mut self, bundle: ExecVmoBundle) -> Result<u64, ClientError>;
     fn start_wait(&mut self, pid: u64, flags: u64) -> Result<ExecOutcome, ClientError>;
@@ -348,6 +354,30 @@ fn execute_stage(
             out.extend_from_slice(b"shutting down...\n");
             Ok(true)
         }
+        "poweroff" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: poweroff"));
+            }
+            if !is_single {
+                return Err(String::from("poweroff: cannot run inside a pipeline"));
+            }
+            sup.request_power_off()
+                .map_err(|_| String::from("error: poweroff refused"))?;
+            out.extend_from_slice(b"powering off (ACPI S5)...\n");
+            Ok(true)
+        }
+        "reboot" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: reboot"));
+            }
+            if !is_single {
+                return Err(String::from("reboot: cannot run inside a pipeline"));
+            }
+            sup.request_reboot()
+                .map_err(|_| String::from("error: reboot refused"))?;
+            out.extend_from_slice(b"rebooting (ACPI reset)...\n");
+            Ok(true)
+        }
         "history" => {
             if !args.is_empty() {
                 return Err(String::from("usage: history"));
@@ -576,7 +606,7 @@ fn write_help(out: &mut Vec<u8>) {
         "  term <elf> [bg=1] [args]     Launch interactive graphical terminal over RBus\n",
         "  files <elf> [bg=1] [args]    Launch graphical file & CoW snapshot manager over RBus\n",
         "  date                         Show UTC date/time from hardware CMOS RTC\n",
-        "  exit                         Shut down cleanly\n",
+        "  poweroff / reboot / exit     Clean ACPI S5 power-off, ACPI reset, or session exit\n",
     );
     out.extend_from_slice(text.as_bytes());
 }
@@ -760,6 +790,10 @@ fn program_name(program: u64) -> &'static str {
         runtime::NVME_DRV => "nvme-drv",
         runtime::COMPOSITOR => "compositor",
         runtime::VIRTIO_INPUT_DRV => "virtio-input-drv",
+        runtime::AHCI_DRV => "ahci-drv",
+        runtime::E1000E_DRV => "e1000e-drv",
+        runtime::XHCI_DRV => "xhci-drv",
+        runtime::VIRTIO_GPU_DRV => "virtio-gpu-drv",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }

@@ -2,6 +2,7 @@
 mod block_ring3;
 mod execution;
 mod faults;
+mod hardware;
 mod ipc;
 mod loading;
 mod nvme;
@@ -13,6 +14,7 @@ use super::{Error, manager::Manager};
 use crate::arch::{Serial, memory::Memory};
 pub(crate) use block_ring3::verify as verify_block_ring3;
 use core::fmt::Write;
+pub(crate) use hardware::verify as verify_hardware;
 pub(crate) use nvme::verify as verify_nvme;
 use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
 pub(crate) use vfs::verify as verify_vfs;
