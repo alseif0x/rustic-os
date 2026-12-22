@@ -806,8 +806,15 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     }
 
     fn next_ephemeral_port(&mut self, salt: u16) -> u16 {
-        self.ephemeral_seq = self.ephemeral_seq.wrapping_add(1);
-        49_152u16 + (self.ephemeral_seq.wrapping_add(salt & 0x0FFF) & 0x3FFF)
+        if self.ephemeral_seq == 0 {
+            self.ephemeral_seq = (salt & 0x3FFF).max(1);
+        } else {
+            self.ephemeral_seq = self.ephemeral_seq.wrapping_add(1);
+            if self.ephemeral_seq == 0 {
+                self.ephemeral_seq = 1;
+            }
+        }
+        49_152u16 + (self.ephemeral_seq & 0x3FFF)
     }
 }
 
@@ -1464,5 +1471,21 @@ mod tests {
         assert!(!no_dhcp.dhcp_acquired());
         assert_eq!(no_dhcp.net_config().ip, GUEST_IP);
         assert_eq!(no_dhcp.net_config().gateway, GUEST_GATEWAY);
+    }
+
+    #[test]
+    fn ephemeral_ports_are_collision_free_across_consecutive_connections() {
+        use alloc::collections::BTreeSet;
+        let mut svc = NetService::new(MockDnsNic::new(), MockRng::new(), MockClock { ticks: 0 });
+        let mut seen = BTreeSet::new();
+        for i in 0u16..1024 {
+            // Even adversarial colliding salts must never repeat a port within the 16k window.
+            let port = svc.next_ephemeral_port(i.wrapping_neg());
+            assert!(port >= 49_152);
+            assert!(
+                seen.insert(port),
+                "ephemeral port {port} collided at iteration {i}"
+            );
+        }
     }
 }

@@ -682,6 +682,10 @@ def _wait_for_tree(shell, win_id, predicate, desc, deadline):
     last_nodes = []
     while time.monotonic() < deadline:
         last_out = shell.run_command(f"ui tree {win_id}", deadline)
+        if "ui tree: not_found" in last_out:
+            raise RuntimeError(
+                f"window {win_id} closed unexpectedly while waiting for {desc}:\n{last_out}"
+            )
         last_nodes = parse_tree_nodes(last_out)
         if predicate(last_nodes):
             return last_nodes, last_out
