@@ -7,8 +7,13 @@ use super::{
 use alloc::vec::Vec;
 use rustic_abi::ipc::{ALL, READ, WRITE};
 
+struct ChannelSlot {
+    channel: Channel,
+    owners: [Option<u64>; 2],
+}
+
 pub struct Broker {
-    channels: Vec<Option<Channel>>,
+    channels: Vec<Option<ChannelSlot>>,
     handles: Table,
     next_channel: u64,
 }
@@ -28,7 +33,7 @@ impl Broker {
     fn slot(&self, endpoint: Endpoint) -> usize {
         self.channels
             .iter()
-            .position(|c| c.as_ref().is_some_and(|c| c.id == endpoint.channel))
+            .position(|c| c.as_ref().is_some_and(|c| c.channel.id == endpoint.channel))
             .expect("live handle owns channel")
     }
     pub fn connect(&mut self, a: u64, b: u64) -> Result<(u64, u64), Error> {
@@ -56,7 +61,10 @@ impl Broker {
                 return Err(error.into());
             }
         };
-        let channel = Some(Channel::new(self.next_channel));
+        let channel = Some(ChannelSlot {
+            channel: Channel::new(self.next_channel),
+            owners: [Some(a), Some(b)],
+        });
         match existing {
             Some(slot) => self.channels[slot] = channel,
             None => self.channels.push(channel),
@@ -70,6 +78,13 @@ impl Broker {
             .map(|_| ())
             .map_err(Into::into)
     }
+    /// Return the peer endpoint's current owner PID if `owner` holds `handle`
+    /// with `WRITE` right and the peer endpoint is still open.
+    pub fn peer_of(&self, owner: u64, handle: u64) -> Option<u64> {
+        let endpoint = self.handles.resolve(owner, handle, WRITE).ok()?;
+        let slot = self.slot(endpoint);
+        self.channels[slot].as_ref()?.owners[1 - endpoint.side]
+    }
     pub fn send(&mut self, owner: u64, handle: u64, bytes: &[u8]) -> Result<(), Error> {
         let endpoint = self.handles.resolve(owner, handle, WRITE)?;
         let message = Message::decode(bytes, owner)?;
@@ -77,6 +92,7 @@ impl Broker {
         self.channels[slot]
             .as_mut()
             .unwrap()
+            .channel
             .send(endpoint.side, message)
     }
     pub fn peek(&self, owner: u64, handle: u64) -> Result<Message, Error> {
@@ -84,6 +100,7 @@ impl Broker {
         self.channels[self.slot(endpoint)]
             .as_ref()
             .unwrap()
+            .channel
             .peek(endpoint.side)
             .copied()
     }
@@ -91,14 +108,24 @@ impl Broker {
     pub fn consume(&mut self, owner: u64, handle: u64) -> Result<(), Error> {
         let endpoint = self.handles.resolve(owner, handle, READ)?;
         let slot = self.slot(endpoint);
-        self.channels[slot].as_ref().unwrap().peek(endpoint.side)?;
-        self.channels[slot].as_mut().unwrap().pop(endpoint.side);
+        self.channels[slot]
+            .as_ref()
+            .unwrap()
+            .channel
+            .peek(endpoint.side)?;
+        self.channels[slot]
+            .as_mut()
+            .unwrap()
+            .channel
+            .pop(endpoint.side);
         Ok(())
     }
     pub fn close(&mut self, owner: u64, handle: u64) -> Result<(), Error> {
         let endpoint = self.handles.remove(owner, handle)?;
         let slot = self.slot(endpoint);
-        if self.channels[slot].as_mut().unwrap().close(endpoint.side) {
+        let entry = self.channels[slot].as_mut().unwrap();
+        entry.owners[endpoint.side] = None;
+        if entry.channel.close(endpoint.side) {
             self.channels[slot] = None;
         }
         Ok(())
@@ -116,9 +143,14 @@ impl Broker {
         target: u64,
         rights: u8,
     ) -> Result<u64, Error> {
-        self.handles
-            .transfer(owner, handle, target, rights)
-            .map_err(Into::into)
+        let moved = self.handles.transfer(owner, handle, target, rights)?;
+        let endpoint = self
+            .handles
+            .resolve(target, moved, 0)
+            .expect("transferred handle resolves for new owner");
+        let slot = self.slot(endpoint);
+        self.channels[slot].as_mut().unwrap().owners[endpoint.side] = Some(target);
+        Ok(moved)
     }
     pub fn counts(&self) -> (usize, usize) {
         (self.channels.iter().flatten().count(), self.handles.count())

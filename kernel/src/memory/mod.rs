@@ -3,6 +3,7 @@
 mod frames;
 pub mod kheap;
 mod page;
+pub mod vmo;
 
 pub use frames::{FrameAllocator, FrameError};
 pub use page::{PAGE_SIZE, PagePermissions, VirtualPage, canonical};

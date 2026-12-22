@@ -2,9 +2,11 @@
 mod block;
 mod ipc;
 mod memory;
+mod thread;
+mod vmo;
 use super::record::Process;
 use crate::arch::memory::Memory;
-use rustic_kernel::{ipc::Broker, process::abi};
+use rustic_kernel::{ipc::Broker, memory::vmo::VmoTable, process::abi};
 
 pub(super) enum Action {
     Resume,
@@ -16,6 +18,7 @@ pub(super) fn dispatch(
     process: &mut Process,
     broker: &mut Broker,
     block_service: &mut super::block::Service,
+    vmos: &mut VmoTable,
     owner: u64,
     memory: &mut Memory,
 ) -> Action {
@@ -34,6 +37,18 @@ pub(super) fn dispatch(
         4..=8 => return ipc::dispatch(number, process, broker, owner, memory),
         9..=14 => return block::dispatch(number, process, block_service, owner, memory),
         21..=23 => return memory::dispatch(number, process, memory),
+        24..=29 => {
+            return Action::Return(vmo::dispatch(
+                number,
+                process.frame.arguments(),
+                owner,
+                &mut process.space,
+                broker,
+                vmos,
+                memory,
+            ));
+        }
+        30..=35 => return thread::dispatch(number, process, memory),
         _ => abi::NOT_SUPPORTED,
     };
     Action::Return(result)

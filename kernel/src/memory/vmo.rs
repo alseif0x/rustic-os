@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure Virtual Memory Object (VMO) capability and reference-count owner.
+//!
+//! Tracks physical frame lists, owner-bound capability handles (domain `2`),
+//! and per-owner virtual mappings inside [`WINDOW_BASE`]..[`WINDOW_END`].
+//! Performs no CPU instructions, page-table writes, or pointer dereferences:
+//! callers execute frame allocation/release and PTE mapping in the arch layer.
+
+use super::PAGE_SIZE;
+use alloc::vec::Vec;
+use rustic_abi::vmo::{self as abi, RIGHT_ALL, RIGHT_MAP, RIGHT_TRANSFER, RIGHT_WRITE};
+
+/// First virtual address of the per-process 512 MiB VMO mapping window.
+pub const WINDOW_BASE: u64 = 0x2000_0000;
+/// Exclusive upper bound of the per-process VMO mapping window.
+pub const WINDOW_END: u64 = 0x4000_0000;
+
+/// Maximum live VMO objects tracked across the kernel.
+pub const MAX_VMOS: usize = 512;
+/// Maximum live VMO capability handles across all owners.
+pub const MAX_HANDLES: usize = 512;
+/// Maximum live VMO capability handles per owner.
+pub const HANDLES_PER_OWNER: usize = 64;
+/// Maximum active VMO mappings across all owners.
+pub const MAX_MAPPINGS: usize = 512;
+/// Maximum active VMO mappings per owner.
+pub const MAX_MAPPINGS_PER_OWNER: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmoError {
+    Handle,
+    Denied,
+    Size,
+    Address,
+    Invalid,
+    Full,
+    NotMapped,
+}
+
+impl From<crate::handles::Error> for VmoError {
+    fn from(error: crate::handles::Error) -> Self {
+        match error {
+            crate::handles::Error::Handle => Self::Handle,
+            crate::handles::Error::Denied => Self::Denied,
+            crate::handles::Error::Quota => Self::Full,
+        }
+    }
+}
+
+impl From<VmoError> for rustic_abi::runtime::Error {
+    fn from(error: VmoError) -> Self {
+        match error {
+            VmoError::Handle | VmoError::NotMapped => Self::NotFound,
+            VmoError::Denied => Self::Denied,
+            VmoError::Size => Self::Size,
+            VmoError::Address => Self::Address,
+            VmoError::Invalid => Self::Invalid,
+            VmoError::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VmoId(u64);
+
+struct VmoObject {
+    id: VmoId,
+    frames: Vec<u64>,
+    handle_refs: usize,
+    mapping_refs: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MappingRecord {
+    owner: u64,
+    vmo: VmoId,
+    base_va: u64,
+    pages: u64,
+    writable: bool,
+}
+
+pub struct VmoTable {
+    vmos: Vec<Option<VmoObject>>,
+    handles: crate::handles::Table<VmoId, MAX_HANDLES, HANDLES_PER_OWNER>,
+    owner_handles: Vec<(u64, usize)>,
+    mappings: Vec<MappingRecord>,
+    next_id: u64,
+}
+
+impl Default for VmoTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VmoTable {
+    pub const fn new() -> Self {
+        Self {
+            vmos: Vec::new(),
+            handles: crate::handles::Table::new(2, RIGHT_ALL, RIGHT_TRANSFER),
+            owner_handles: Vec::new(),
+            mappings: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// Pre-validates size and quota before physical frames are allocated.
+    pub fn can_create(&self, owner: u64, pages: u64) -> Result<(), VmoError> {
+        if !abi::pages_valid(pages) {
+            return Err(VmoError::Size);
+        }
+        if self.live_vmos() >= MAX_VMOS
+            || self.handles.count() >= MAX_HANDLES
+            || self.owner_handle_count(owner) >= HANDLES_PER_OWNER
+            || self.next_id == u64::MAX
+        {
+            return Err(VmoError::Full);
+        }
+        Ok(())
+    }
+
+    /// Registers a newly allocated physical frame list and returns a full-rights
+    /// capability handle for `owner`.
+    pub fn create(&mut self, owner: u64, frames: Vec<u64>) -> Result<u64, VmoError> {
+        self.create_or_return(owner, frames).map_err(|(err, _)| err)
+    }
+
+    /// Like [`Self::create`], but returns ownership of `frames` on failure so the
+    /// syscall layer can release them back to the physical allocator without leaks.
+    pub fn create_or_return(
+        &mut self,
+        owner: u64,
+        frames: Vec<u64>,
+    ) -> Result<u64, (VmoError, Vec<u64>)> {
+        let pages = frames.len() as u64;
+        if let Err(err) = self.can_create(owner, pages) {
+            return Err((err, frames));
+        }
+        let existing = self.vmos.iter().position(Option::is_none);
+        if existing.is_none() && self.vmos.len() >= MAX_VMOS {
+            return Err((VmoError::Full, frames));
+        }
+        let Some(next) = self.next_id.checked_add(1) else {
+            return Err((VmoError::Full, frames));
+        };
+        let id = VmoId(self.next_id);
+        let handle = match self.handles.grant(owner, id, RIGHT_ALL) {
+            Ok(handle) => handle,
+            Err(error) => return Err((error.into(), frames)),
+        };
+        let object = Some(VmoObject {
+            id,
+            frames,
+            handle_refs: 1,
+            mapping_refs: 0,
+        });
+        match existing {
+            Some(slot) => self.vmos[slot] = object,
+            None => self.vmos.push(object),
+        }
+        self.next_id = next;
+        self.inc_owner_handle(owner);
+        Ok(handle)
+    }
+
+    /// Duplicates `handle` for `peer` with attenuated `rights`.
+    ///
+    /// Requires `RIGHT_TRANSFER` on `handle` and enforces that `rights` is a
+    /// non-empty subset of the caller's existing rights.
+    pub fn share(
+        &mut self,
+        owner: u64,
+        handle: u64,
+        peer: u64,
+        rights: u8,
+    ) -> Result<u64, VmoError> {
+        if rights == 0 || rights & !RIGHT_ALL != 0 {
+            return Err(VmoError::Denied);
+        }
+        let id = self
+            .handles
+            .resolve(owner, handle, RIGHT_TRANSFER | rights)?;
+        let peer_handle = self.handles.grant(peer, id, rights)?;
+        let slot = self.vmo_slot(id);
+        self.vmos[slot]
+            .as_mut()
+            .expect("live handle owns VMO")
+            .handle_refs += 1;
+        self.inc_owner_handle(peer);
+        Ok(peer_handle)
+    }
+
+    /// Reserves a non-overlapping virtual range inside [`WINDOW_BASE`]..[`WINDOW_END`],
+    /// increments the VMO's mapping count, and returns `(base_va, frames)` for the
+    /// arch layer to install into `owner`'s address space.
+    pub fn prepare_map(
+        &mut self,
+        owner: u64,
+        handle: u64,
+        hint: Option<u64>,
+        writable: bool,
+    ) -> Result<(u64, &[u64]), VmoError> {
+        let required = RIGHT_MAP | if writable { RIGHT_WRITE } else { 0 };
+        let id = self.handles.resolve(owner, handle, required)?;
+        if self.mappings.len() >= MAX_MAPPINGS
+            || self.owner_mapping_count(owner) >= MAX_MAPPINGS_PER_OWNER
+        {
+            return Err(VmoError::Full);
+        }
+        let slot = self.vmo_slot(id);
+        let pages = self.vmos[slot]
+            .as_ref()
+            .expect("live handle owns VMO")
+            .frames
+            .len() as u64;
+        let base_va = self.allocate_va(owner, hint, pages)?;
+        self.mappings.push(MappingRecord {
+            owner,
+            vmo: id,
+            base_va,
+            pages,
+            writable,
+        });
+        let vmo = self.vmos[slot].as_mut().expect("live handle owns VMO");
+        vmo.mapping_refs += 1;
+        Ok((base_va, &vmo.frames))
+    }
+
+    /// Reverts a [`Self::prepare_map`] reservation when page-table mapping fails.
+    pub fn rollback_map(&mut self, owner: u64, base: u64) {
+        if let Some(pos) = self
+            .mappings
+            .iter()
+            .position(|m| m.owner == owner && m.base_va == base)
+        {
+            let record = self.mappings.swap_remove(pos);
+            let slot = self.vmo_slot(record.vmo);
+            let vmo = self.vmos[slot].as_mut().expect("mapped VMO exists");
+            vmo.mapping_refs -= 1;
+        }
+    }
+
+    /// Removes the active mapping at `base` owned by `owner`.
+    ///
+    /// Returns `(base, pages, Some(frames))` when removing this mapping drops both
+    /// `handle_refs` and `mapping_refs` to zero; the caller must unmap PTEs first
+    /// and then release the returned frames.
+    pub fn unmap(
+        &mut self,
+        owner: u64,
+        base: u64,
+    ) -> Result<(u64, u64, Option<Vec<u64>>), VmoError> {
+        let pos = self
+            .mappings
+            .iter()
+            .position(|m| m.owner == owner && m.base_va == base)
+            .ok_or(VmoError::NotMapped)?;
+        let record = self.mappings.swap_remove(pos);
+        let freed = self.release_mapping_ref(record.vmo);
+        Ok((record.base_va, record.pages, freed))
+    }
+
+    /// Closes `handle` owned by `owner`. Returns `Some(frames)` only if no handles
+    /// and no mappings still reference the underlying VMO.
+    pub fn close(&mut self, owner: u64, handle: u64) -> Result<Option<Vec<u64>>, VmoError> {
+        let id = self.handles.remove(owner, handle)?;
+        self.dec_owner_handle(owner);
+        let slot = self.vmo_slot(id);
+        let vmo = self.vmos[slot].as_mut().expect("live handle owns VMO");
+        vmo.handle_refs -= 1;
+        if vmo.handle_refs == 0 && vmo.mapping_refs == 0 {
+            return Ok(self.vmos[slot].take().map(|obj| obj.frames));
+        }
+        Ok(None)
+    }
+
+    /// Returns the page count of the VMO named by `handle`.
+    pub fn info(&self, owner: u64, handle: u64) -> Result<u64, VmoError> {
+        let id = self.handles.resolve(owner, handle, 0)?;
+        let slot = self.vmo_slot(id);
+        Ok(self.vmos[slot]
+            .as_ref()
+            .expect("live handle owns VMO")
+            .frames
+            .len() as u64)
+    }
+
+    /// Returns whether `owner` holds an active mapping at `base` and if it is writable.
+    pub fn mapping_writable(&self, owner: u64, base: u64) -> Option<bool> {
+        self.mappings
+            .iter()
+            .find(|m| m.owner == owner && m.base_va == base)
+            .map(|m| m.writable)
+    }
+
+    /// Releases every VMO handle and mapping owned by `owner`.
+    ///
+    /// Returns `(ranges_to_unmap, frame_lists_to_free)`. The caller MUST unmap every
+    /// `(base_va, pages)` from `owner`'s address space with `unmap_vmo_pages` BEFORE
+    /// destroying the address space, and then release each frame list in `frame_lists_to_free`.
+    pub fn close_owner(&mut self, owner: u64) -> (Vec<(u64, u64)>, Vec<Vec<u64>>) {
+        let mut ranges = Vec::new();
+        let mut freed = Vec::new();
+        while let Some(handle) = self.handles.first(owner) {
+            if let Some(frames) = self.close(owner, handle).expect("owned live VMO handle") {
+                freed.push(frames);
+            }
+        }
+        let mut index = 0;
+        while index < self.mappings.len() {
+            if self.mappings[index].owner == owner {
+                let record = self.mappings.swap_remove(index);
+                ranges.push((record.base_va, record.pages));
+                if let Some(frames) = self.release_mapping_ref(record.vmo) {
+                    freed.push(frames);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        (ranges, freed)
+    }
+
+    /// Live `(vmos, handles, mappings)` counts for leak assertions.
+    pub fn live_counts(&self) -> (usize, usize, usize) {
+        (self.live_vmos(), self.handles.count(), self.mappings.len())
+    }
+
+    fn live_vmos(&self) -> usize {
+        self.vmos.iter().flatten().count()
+    }
+
+    fn vmo_slot(&self, id: VmoId) -> usize {
+        self.vmos
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|obj| obj.id == id))
+            .expect("live reference owns VMO")
+    }
+
+    fn release_mapping_ref(&mut self, id: VmoId) -> Option<Vec<u64>> {
+        let slot = self.vmo_slot(id);
+        let vmo = self.vmos[slot].as_mut().expect("mapped VMO exists");
+        vmo.mapping_refs -= 1;
+        if vmo.handle_refs == 0 && vmo.mapping_refs == 0 {
+            return self.vmos[slot].take().map(|obj| obj.frames);
+        }
+        None
+    }
+
+    fn owner_handle_count(&self, owner: u64) -> usize {
+        self.owner_handles
+            .iter()
+            .find(|(o, _)| *o == owner)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    fn inc_owner_handle(&mut self, owner: u64) {
+        if let Some((_, count)) = self.owner_handles.iter_mut().find(|(o, _)| *o == owner) {
+            *count += 1;
+        } else {
+            self.owner_handles.push((owner, 1));
+        }
+    }
+
+    fn dec_owner_handle(&mut self, owner: u64) {
+        if let Some(pos) = self.owner_handles.iter().position(|(o, _)| *o == owner) {
+            self.owner_handles[pos].1 -= 1;
+            if self.owner_handles[pos].1 == 0 {
+                self.owner_handles.swap_remove(pos);
+            }
+        }
+    }
+
+    fn owner_mapping_count(&self, owner: u64) -> usize {
+        self.mappings.iter().filter(|m| m.owner == owner).count()
+    }
+
+    fn allocate_va(&self, owner: u64, hint: Option<u64>, pages: u64) -> Result<u64, VmoError> {
+        let byte_len = pages.checked_mul(PAGE_SIZE).ok_or(VmoError::Size)?;
+        if let Some(addr) = hint {
+            if !addr.is_multiple_of(PAGE_SIZE) || addr < WINDOW_BASE {
+                return Err(VmoError::Address);
+            }
+            let end = addr.checked_add(byte_len).ok_or(VmoError::Address)?;
+            if end > WINDOW_END || self.overlaps(owner, addr, end).is_some() {
+                return Err(VmoError::Address);
+            }
+            return Ok(addr);
+        }
+        let mut candidate = WINDOW_BASE;
+        loop {
+            let end = candidate.checked_add(byte_len).ok_or(VmoError::Address)?;
+            if end > WINDOW_END {
+                return Err(VmoError::Address);
+            }
+            match self.overlaps(owner, candidate, end) {
+                Some(conflict_end) => candidate = conflict_end,
+                None => return Ok(candidate),
+            }
+        }
+    }
+
+    fn overlaps(&self, owner: u64, start: u64, end: u64) -> Option<u64> {
+        let mut highest_end: Option<u64> = None;
+        for m in &self.mappings {
+            if m.owner != owner {
+                continue;
+            }
+            let m_end = m.base_va + m.pages * PAGE_SIZE;
+            if start < m_end && end > m.base_va {
+                highest_end = Some(highest_end.map_or(m_end, |cur| cur.max(m_end)));
+            }
+        }
+        highest_end
+    }
+}

@@ -75,6 +75,43 @@ impl AddressSpace {
             return Err(Error::AlreadyMapped);
         }
         let frame = memory.allocate_zeroed()?;
+        let result = self.insert_frame(memory, address, frame, permissions);
+        if result.is_err() {
+            memory.release(frame)?;
+        }
+        result
+    }
+
+    /// Maps an already-allocated physical frame (e.g. a shared VMO page) at
+    /// `page` without taking ownership of `physical_frame`: rollback on error
+    /// releases only newly created page-table levels, never `physical_frame`.
+    pub(super) fn map_existing_frame(
+        &mut self,
+        memory: &mut Physical,
+        page: VirtualPage,
+        physical_frame: u64,
+        permissions: PagePermissions,
+    ) -> Result<(), Error> {
+        if self.root == 0 || !memory.frames.is_allocated(physical_frame) {
+            return Err(Error::InvalidAddress);
+        }
+        if !permissions.valid() {
+            return Err(Error::WritableExecutable);
+        }
+        let address = page.address();
+        if self.lookup(memory, address).is_some() {
+            return Err(Error::AlreadyMapped);
+        }
+        self.insert_frame(memory, address, physical_frame, permissions)
+    }
+
+    fn insert_frame(
+        &mut self,
+        memory: &mut Physical,
+        address: u64,
+        frame: u64,
+        permissions: PagePermissions,
+    ) -> Result<(), Error> {
         let mut created = [(0, 0, 0); 3];
         let mut count = 0;
         let result = (|| {
@@ -107,7 +144,6 @@ impl AddressSpace {
                 memory.write(parent, slot, 0);
                 memory.release(child)?;
             }
-            memory.release(frame)?;
         }
         if cpu::root() == self.root {
             cpu::invalidate(address);
@@ -115,7 +151,13 @@ impl AddressSpace {
         result
     }
 
-    pub(super) fn unmap(&mut self, memory: &mut Physical, page: VirtualPage) -> Result<(), Error> {
+    /// Removes the leaf PTE for `page` and frees empty lower page-table levels
+    /// WITHOUT releasing the underlying physical data frame. Returns that frame.
+    pub(super) fn unmap_keep_frame(
+        &mut self,
+        memory: &mut Physical,
+        page: VirtualPage,
+    ) -> Result<u64, Error> {
         if self.root == 0 {
             return Err(Error::InvalidAddress);
         }
@@ -140,11 +182,11 @@ impl AddressSpace {
         if entry & PRESENT == 0 {
             return Err(Error::NotMapped);
         }
+        let physical = entry & ADDRESS;
         memory.write(table, slot, 0);
         if cpu::root() == self.root {
             cpu::invalidate(address);
         }
-        memory.release(entry & ADDRESS)?;
         for &(parent, slot, child) in path.iter().rev() {
             if !memory.empty(child) {
                 break;
@@ -159,7 +201,12 @@ impl AddressSpace {
                 cpu::activate(self.root);
             }
         }
-        Ok(())
+        Ok(physical)
+    }
+
+    pub(super) fn unmap(&mut self, memory: &mut Physical, page: VirtualPage) -> Result<(), Error> {
+        let frame = self.unmap_keep_frame(memory, page)?;
+        memory.release(frame)
     }
 
     pub(super) fn destroy(&mut self, memory: &mut Physical) -> Result<(), Error> {

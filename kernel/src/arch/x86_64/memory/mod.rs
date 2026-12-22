@@ -11,6 +11,7 @@ mod space;
 mod tables;
 mod tests;
 mod user;
+mod vmo;
 
 pub(crate) use user::UserSpace;
 

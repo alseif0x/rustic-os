@@ -7,7 +7,7 @@ Updated 2026-12-22. Replace this checkpoint rather than appending historical log
 ## Active Checkpoint — Architecture v2 Reset (M0)
 
 - **Active branch:** `redesign/v2` (Draft PR #122)
-- **Active milestone:** **M1 — Modern Multi-Core Capability Kernel & IPC** (M0 complete; **M1.1 complete**, starting **M1.2**; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
+- **Active milestone:** **M1 — Modern Multi-Core Capability Kernel & IPC** (M0, **M1.1**, and **M1.2** complete; starting **M1.3**; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -43,10 +43,15 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - `cargo xtask check`: passed (host + guest Clippy `-D warnings`, all unit tests including `kheap`, `handles`, `ipc`, `process_heap`, `process_lifecycle`, `sdk` memory allocator).
   - `python3 -m unittest discover -s tools/tests`: 53/53 passed in 0.04 s.
   - `python3 tools/boot.py test --timeout 30`: all 19 UEFI/QEMU boot scenarios verified in **2m 33.8s** (`syscall=1 fpu=1 slots=256`, `sdk-probe` `alloc::Vec`/`String` multi-page growth and full reclamation `heap_final_pages=0`, interactive `shell` over `SYSCALL` with zero leaked frames).
-- **Honest scope boundary:** M1.2 (VMOs, zero-copy shared-memory IPC rings, user threads), M1.3 (ACPI/LAPIC/IOAPIC/SMP, PCIe ECAM/MSI-X, Ring-3 `virtio-blk`), and M2–M5 remain pending.
+- **Observed local M1.2 checks (Ubuntu 26.04, QEMU 10.2.1, OVMF 2025.11-3ubuntu7.4):**
+  - Implemented refcounted kernel `VmoTable` (`0x2000_0000..0x4000_0000` shared mapping window, syscalls `24..=29`, capability-attenuated `VMO_SHARE` over IPC peer lookup, lock-free SPSC `SharedRing` in `crates/abi` + `crates/sdk`) and user threads (`Process`/`Thread` separation, 31 worker stack slots with guard pages in `0x7000_0000..0x7F00_0000`, `IA32_FS_BASE` TLS context switching, syscalls `30..=35`).
+  - `cargo xtask check` + `python3 -m unittest discover -s tools/tests`: passed (host unit tests for `vmo`, `ring`, `thread`, `sdk` concurrent 256 KiB ring, and 53/53 Python tests).
+  - Real QEMU UEFI boot (`ok` + `shell` + full 19-scenario suite): verified `vmo=1 ring_bytes=65536 threads=2` across two isolated Ring-3 processes with FNV-1a verification, `FS_BASE` TLS + `AtomicU64` + `join`, `vmos.live_counts() == (0, 0, 0)`, and `free_before == free_after` (zero leaked frames).
+  - Remote GitHub Actions CI on M1.1 (`ac8f5b2`, PR #122): passed 2/2 (`check` 32s, `boot` 2m35s on Ubuntu 24.04).
+- **Honest scope boundary:** M1.3 (ACPI `MADT`/`MCFG`, `LAPIC`/`IOAPIC`/`TSC`, multi-vCPU SMP `-smp 2`, PCIe `ECAM` + `MSI-X`, Ring-3 hardware capabilities & modern VirtIO 1.0 `virtio-blk` driver) and M2–M5 remain pending.
 
-## Next Increment — M1.2
+## Next Increment — M1.3
 
-1. Add kernel `Vmo` objects with refcounted physical frames, capability handles (`VmoRights`), cross-process mapping (`0x2000_0000..0x4000_0000`), and lock-free SPSC shared-memory IPC rings (`crates/abi` + `crates/sdk`).
-2. Split `Process` (address space, quotas, handles) from `Thread` (per-thread `Frame`, `FpuState`, stack, `FS_BASE` TLS) with `THREAD_SPAWN`/`THREAD_EXIT`/`THREAD_JOIN` syscalls.
-3. Verify zero-copy VMO transfer + shared-memory ring throughput and multi-threaded execution in QEMU UEFI before moving to M1.3 (ACPI, LAPIC/IOAPIC, SMP, PCIe ECAM, Ring-3 `virtio-blk`).
+1. Parse ACPI `RSDP` -> `XSDT`/`RSDT` -> `MADT` and `MCFG` via Limine `RsdpRequest`; replace 8259 PIC/PIT with per-CPU `LAPIC` + `IOAPIC` + calibrated `TSC`/LAPIC timer.
+2. Bring up secondary CPUs via Limine `MpRequest` with per-CPU `CpuLocal`/GDT/TSS/IST/kernel stacks, spinlock-safe memory/scheduler synchronization, IPI TLB shootdowns, and `-smp 2` QEMU verification.
+3. Implement PCIe `ECAM` bus discovery + MSI-X/capability walking, Ring-3 hardware-capability handles (`MmioCap`, `IrqCap`, `DmaCap`), and the first Ring-3 isolated modern VirtIO 1.0 `virtio-blk` driver (`apps/virtio-blk-drv`) with crash-containment/restart verification.

@@ -13,10 +13,14 @@ pub mod ipc;
 pub mod memory;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod process;
+pub mod ring;
 pub mod rpc;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod runtime;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod startup;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod thread;
+pub mod vmo;
 pub use error::Error;
 pub use rustic_abi as abi;

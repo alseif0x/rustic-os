@@ -3,7 +3,11 @@ use crate::arch::{
     interrupts::{FpuState, Frame},
     memory::UserSpace,
 };
-use rustic_kernel::process::heap::Region;
+use alloc::vec::Vec;
+use rustic_kernel::process::{
+    heap::Region,
+    threads::{StackPool, StackSlot},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Pending {
@@ -20,23 +24,144 @@ pub(super) enum Pending {
     },
 }
 
+/// Per-thread scheduling state.
+///
+/// Kernel wait blocking (`Pending`) is stored in `pending` rather than as a
+/// duplicate enum variant so unowned readiness wakeups (`waiters.rs`,
+/// `ipc_control.rs`) clearing `process.pending = None` immediately restore
+/// readiness without drifting out of sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ThreadState {
+    /// Runnable when this thread's `pending` is `None`; otherwise waiting on `pending`.
+    Active,
+    /// Blocked waiting for sibling thread `tid` to exit (`pending` is always `None`).
+    Joining(u64),
+    /// Worker thread exited with `code`; stack and TCB remain until joined or reaped.
+    Exited(u64),
+}
+
+pub(super) struct Thread {
+    pub(super) tid: u64,
+    /// Saved register frame when this thread is not `Process::active_thread`.
+    pub(super) frame: Frame,
+    /// Per-thread 16-byte aligned FXSAVE64/FXRSTOR64 area.
+    pub(super) fpu: FpuState,
+    /// Per-thread x86_64 `IA32_FS_BASE` TLS pointer (zero or canonical user address).
+    pub(super) fs_base: u64,
+    /// Saved wait state when this thread is not `Process::active_thread`.
+    pub(super) pending: Option<Pending>,
+    pub(super) state: ThreadState,
+    /// `None` for the main thread (index 0); `Some(slot)` for worker threads.
+    pub(super) stack_slot: Option<StackSlot>,
+}
+
 pub(super) struct Process {
     pub(super) parent: u64,
     pub(super) program: u64,
     pub(super) space: UserSpace,
     /// Heap window pages this process owns; dropped with the record on reap.
     pub(super) heap: Region,
+    /// Live register frame of `threads[active_thread]`.
     pub(super) frame: Frame,
-    pub(super) fpu: FpuState,
+    /// Live pending wait of `threads[active_thread]`.
+    pub(super) pending: Option<Pending>,
+    /// Live and unjoined-exited threads; index 0 is always the main thread.
+    pub(super) threads: Vec<Thread>,
+    /// Index in `threads` whose live `frame` and `pending` currently reside in `Process`.
+    pub(super) active_thread: usize,
+    /// Round-robin cursor of the last thread executed in this process.
+    pub(super) thread_cursor: usize,
+    /// Worker stack slot allocator inside `0x7000_0000..0x7F00_0000`.
+    pub(super) thread_stacks: StackPool,
+    /// Next monotonic thread identifier to assign on `THREAD_SPAWN`.
+    pub(super) next_tid: u64,
     pub(super) preemptions: u64,
     pub(super) reports: u64,
     pub(super) last_report: u64,
-    pub(super) pending: Option<Pending>,
     pub(super) calls: u64,
 }
 
 impl Process {
     pub(super) fn fixture_progress(&self) -> u64 {
         self.frame.registers[3]
+    }
+
+    /// Swap `Process::frame` and `Process::pending` so `next` becomes `active_thread`.
+    pub(super) fn switch_thread(&mut self, next: usize) {
+        debug_assert!(next < self.threads.len());
+        if next == self.active_thread {
+            return;
+        }
+        core::mem::swap(&mut self.frame, &mut self.threads[self.active_thread].frame);
+        core::mem::swap(
+            &mut self.pending,
+            &mut self.threads[self.active_thread].pending,
+        );
+        core::mem::swap(&mut self.frame, &mut self.threads[next].frame);
+        core::mem::swap(&mut self.pending, &mut self.threads[next].pending);
+        self.active_thread = next;
+    }
+
+    /// Remove a non-main, non-active worker thread while keeping `active_thread`
+    /// and `thread_cursor` aligned with the shifted vector.
+    pub(super) fn remove_thread(&mut self, index: usize) -> Thread {
+        assert!(index != 0 && index != self.active_thread);
+        let removed = self.threads.remove(index);
+        if index < self.active_thread {
+            self.active_thread -= 1;
+        }
+        if index < self.thread_cursor {
+            self.thread_cursor -= 1;
+        } else if self.thread_cursor >= self.threads.len() {
+            self.thread_cursor = self.threads.len() - 1;
+        }
+        removed
+    }
+
+    pub(super) fn thread_pending(&self, index: usize) -> Option<Pending> {
+        if index == self.active_thread {
+            self.pending
+        } else {
+            self.threads[index].pending
+        }
+    }
+
+    pub(super) fn is_thread_ready(&self, index: usize) -> bool {
+        self.threads[index].state == ThreadState::Active && self.thread_pending(index).is_none()
+    }
+
+    pub(super) fn has_ready_thread(&self) -> bool {
+        (0..self.threads.len()).any(|index| self.is_thread_ready(index))
+    }
+
+    /// Pick the next ready thread in round-robin order starting strictly after
+    /// `thread_cursor` (wrapping to `thread_cursor` itself last).
+    pub(super) fn pick_next_ready_thread(&self) -> Option<usize> {
+        let len = self.threads.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.thread_cursor % len;
+        for distance in 1..=len {
+            let index = (start + distance) % len;
+            if self.is_thread_ready(index) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Find an active thread that currently owns a kernel `Pending` wait.
+    pub(super) fn first_pending_thread(&self) -> Option<usize> {
+        (0..self.threads.len()).find(|&index| {
+            self.threads[index].state == ThreadState::Active && self.thread_pending(index).is_some()
+        })
+    }
+
+    pub(super) fn clear_all_pending(&mut self) {
+        self.pending = None;
+        for thread in &mut self.threads {
+            thread.pending = None;
+        }
     }
 }

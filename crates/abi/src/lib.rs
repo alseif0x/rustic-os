@@ -7,5 +7,8 @@ pub mod block;
 pub mod ipc;
 pub mod memory;
 pub mod process;
+pub mod ring;
 pub mod runtime;
 pub mod supervisor;
+pub mod thread;
+pub mod vmo;

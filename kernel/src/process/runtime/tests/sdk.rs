@@ -2,7 +2,7 @@
 use super::super::application::{self, Error};
 use super::{Exit, Manager, Memory, State};
 use alloc::vec::Vec;
-use rustic_abi::application as abi;
+use rustic_abi::{application as abi, thread as thread_abi};
 use sha2::{Digest, Sha256};
 
 static ELF: &[u8] = include_bytes!(concat!(
@@ -97,9 +97,9 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     let (ha, hb) = manager.connect(a, b).unwrap();
     manager.bootstrap(a, [ha, 0, b.0]);
     manager.bootstrap(b, [hb, 1, a.0]);
-    // The exchange is followed by an independent bounded-memory phase in each
-    // application, so the event budget covers more than the four exchanges.
-    for _ in 0..1024 {
+    // Covers IPC exchange, 64 KiB VMO+SharedRing streaming, 2-worker TLS threads,
+    // and the bounded-memory + global-allocator phase in each application.
+    for _ in 0..8192 {
         if [a, b]
             .iter()
             .all(|pid| matches!(manager.state(*pid).unwrap(), State::Exited(_)))
@@ -108,9 +108,26 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         }
         assert!(manager.step(memory).unwrap().is_some());
     }
-    let mut summary = None;
     for pid in [a, b] {
         assert_eq!(manager.state(pid).unwrap(), State::Exited(Exit::Code(0)));
+    }
+    let spawned_workers = {
+        let process_a = manager.process(a).unwrap();
+        assert_eq!(
+            process_a.threads.len(),
+            1,
+            "all worker thread TCBs must be joined before exit"
+        );
+        assert_eq!(
+            process_a.thread_stacks.active_count(),
+            0,
+            "all worker stack slots must be reclaimed on join"
+        );
+        process_a.next_tid - (thread_abi::MAIN_TID + 1)
+    };
+    assert_eq!(spawned_workers, 2);
+    let mut summary = None;
+    for pid in [a, b] {
         let process = manager.process(pid).unwrap();
         // The exchange marker first, the bounded memory summary last.
         assert_eq!(process.reports, 2);
@@ -120,11 +137,12 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     }
     let heap = summary.expect("memory summary from both applications");
     assert_eq!(manager.broker.counts(), (0, 0));
-    // Both applications mapped and released user pages; nothing may remain.
+    assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
+    // Both applications mapped and released VMO, thread-stack, and heap pages; nothing may remain.
     assert_eq!(memory.free_frames(), before);
     let mut serial = crate::arch::Serial::take().unwrap();
     use core::fmt::Write;
-    writeln!(serial, "RUSTIC SDK verified=1 ring=3 applications=2 exchanges=4 admission_rejected=12 parameters_rejected=4 reports=4 reclaimed=1 elf_bytes={} peak_frames={peak_frames} heap_limit={} heap_peak_pages={} heap_peak_bytes={} heap_full=1 heap_reuse=1 heap_zeroed=1 heap_guarded=1 heap_final_pages=0 free_before={before} free_after={}", ELF.len(), heap.limit, heap.peak_pages, heap.peak_bytes, memory.free_frames()).unwrap();
+    writeln!(serial, "RUSTIC SDK verified=1 ring=3 applications=2 exchanges=4 admission_rejected=12 parameters_rejected=4 reports=4 reclaimed=1 vmo=1 ring_bytes=65536 threads={spawned_workers} elf_bytes={} peak_frames={peak_frames} heap_limit={} heap_peak_pages={} heap_peak_bytes={} heap_full=1 heap_reuse=1 heap_zeroed=1 heap_guarded=1 heap_final_pages=0 free_before={before} free_after={}", ELF.len(), heap.limit, heap.peak_pages, heap.peak_bytes, memory.free_frames()).unwrap();
     serial.flush();
 }
 

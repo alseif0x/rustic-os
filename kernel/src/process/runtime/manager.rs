@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
     Error, loader,
-    record::Process,
+    record::{Pending, Process, Thread, ThreadState},
     syscall::{self, Action},
 };
 use crate::arch::{
     interrupts::{FpuState, Frame, Mask, UserEvent},
     memory::Memory,
+    msr,
 };
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
+use rustic_abi::thread::MAIN_TID;
 use rustic_kernel::{
     ipc::Broker,
+    memory::vmo::VmoTable,
     process::{
         elf,
         heap::Region,
-        lifecycle::{Exit, Pid, State, Table},
+        lifecycle::{CAPACITY, Exit, Pid, State, Table},
+        threads::StackPool,
     },
 };
 
@@ -24,6 +28,7 @@ pub(super) struct Manager {
     pub(super) processes: Vec<Option<Process>>,
     pub(super) broker: Broker,
     pub(super) block: super::block::Service,
+    pub(super) vmos: VmoTable,
 }
 
 impl Manager {
@@ -34,6 +39,7 @@ impl Manager {
             processes: Vec::new(),
             broker: Broker::new(),
             block: super::block::Service::new(),
+            vmos: VmoTable::new(),
         }
     }
 
@@ -55,17 +61,30 @@ impl Manager {
         if self.processes.len() <= slot {
             self.processes.resize_with(slot + 1, || None);
         }
+        let main_thread = Thread {
+            tid: MAIN_TID,
+            frame: Frame::default(),
+            fpu: FpuState::initial(),
+            fs_base: 0,
+            pending: None,
+            state: ThreadState::Active,
+            stack_slot: None,
+        };
         self.processes[slot] = Some(Process {
             parent: 0,
             program: 0,
             space: loaded.space,
             heap: Region::new(),
             frame: Frame::user(loaded.entry, elf::STACK_TOP, args),
-            fpu: FpuState::initial(),
+            pending: None,
+            threads: vec![main_thread],
+            active_thread: 0,
+            thread_cursor: 0,
+            thread_stacks: StackPool::new(),
+            next_tid: MAIN_TID + 1,
             preemptions: 0,
             reports: 0,
             last_report: 0,
-            pending: None,
             calls: 0,
         });
         Ok(pid)
@@ -81,14 +100,93 @@ impl Manager {
             .expect("live slot owns process"))
     }
 
+    /// Wake any blocked thread (across both `Ready` and `Blocked` processes)
+    /// whose kernel wait has become ready, waking the process if it was blocked.
+    fn refresh_thread_waiters(&mut self) {
+        for slot in 0..CAPACITY {
+            let Some(pid) = self.table.pid_at(slot) else {
+                continue;
+            };
+            let state = self.table.state(pid).unwrap();
+            if !matches!(state, State::Ready | State::Blocked) {
+                continue;
+            }
+            let process = self.processes[slot].as_mut().unwrap();
+            let mut woke_any = false;
+            for index in 0..process.threads.len() {
+                if process.threads[index].state != ThreadState::Active {
+                    continue;
+                }
+                let Some(pending) = process.thread_pending(index) else {
+                    continue;
+                };
+                let result = match pending {
+                    Pending::Console => {
+                        if self.session.console != pid.0 {
+                            rustic_abi::runtime::Error::Denied.code()
+                        } else if super::native::console::readiness() {
+                            0
+                        } else {
+                            continue;
+                        }
+                    }
+                    Pending::Any {
+                        handles,
+                        count,
+                        deadline,
+                    } => {
+                        let Some(value) = super::native::wait::readiness(
+                            &self.broker,
+                            pid.0,
+                            &handles[..count],
+                            deadline,
+                        ) else {
+                            continue;
+                        };
+                        value
+                    }
+                    Pending::Ipc(handle) => match self.broker.peek(pid.0, handle) {
+                        Ok(_) => 0,
+                        Err(rustic_abi::ipc::Error::WouldBlock) => continue,
+                        Err(error) => error.code(),
+                    },
+                    Pending::Block { handle, id } => {
+                        match self.block.broker.wait(pid.0, handle, id) {
+                            Ok(()) => 0,
+                            Err(rustic_abi::block::Error::WouldBlock) => continue,
+                            Err(error) => error.code(),
+                        }
+                    }
+                };
+                if index == process.active_thread {
+                    process.pending = None;
+                    process.frame.result(result);
+                } else {
+                    process.threads[index].pending = None;
+                    process.threads[index].frame.result(result);
+                }
+                woke_any = true;
+            }
+            if woke_any && state == State::Blocked {
+                self.table.wake(pid).unwrap();
+            }
+        }
+    }
+
     /// Execute one event outside IRQ context, then apply lifecycle policy.
     pub(super) fn step(&mut self, memory: &mut Memory) -> Result<Option<Pid>, Error> {
         self.block.tick(memory);
+        self.refresh_thread_waiters();
         self.refresh_waiters();
         let Some((slot, pid)) = self.table.schedule()? else {
             return Ok(None);
         };
         let process = self.processes[slot].as_mut().expect("scheduled process");
+        let next_thread = process
+            .pick_next_ready_thread()
+            .expect("scheduled ready process owns a ready thread");
+        process.switch_thread(next_thread);
+        process.thread_cursor = next_thread;
         let event = run_with_fpu(memory, process);
         let action = match event.vector {
             32..=47 => {
@@ -108,7 +206,14 @@ impl Manager {
                 self.session.console,
                 memory,
             ),
-            128 => syscall::dispatch(process, &mut self.broker, &mut self.block, pid.0, memory),
+            128 => syscall::dispatch(
+                process,
+                &mut self.broker,
+                &mut self.block,
+                &mut self.vmos,
+                pid.0,
+                memory,
+            ),
             vector => {
                 let exit = Exit::Fault {
                     vector,
@@ -128,7 +233,6 @@ impl Manager {
             Action::Return(value) => process.frame.result(value),
             Action::Block(handle) => {
                 process.pending = Some(handle);
-                self.table.block(pid)?;
             }
             Action::Resume => {}
         }
@@ -142,8 +246,17 @@ impl Manager {
                 },
             )?;
         } else if self.table.state(pid)? == State::Running {
-            self.table.suspend(pid)?;
+            if process.has_ready_thread() {
+                self.table.suspend(pid)?;
+            } else {
+                let waiter = process
+                    .first_pending_thread()
+                    .expect("blocked process owns at least one pending wait");
+                process.switch_thread(waiter);
+                self.table.block(pid)?;
+            }
         }
+        self.refresh_thread_waiters();
         self.refresh_waiters();
         Ok(Some(pid))
     }
@@ -156,9 +269,10 @@ impl Manager {
         self.processes[self.table.slot(pid)?]
             .as_mut()
             .unwrap()
-            .pending = None;
+            .clear_all_pending();
         self.broker.close_owner(pid.0);
         self.block.broker.close_owner(pid.0);
+        self.refresh_thread_waiters();
         self.refresh_waiters();
         Ok(())
     }
@@ -173,6 +287,17 @@ impl Manager {
         }
         let slot = self.table.slot(pid)?;
         let process = self.processes[slot].as_mut().expect("exited process");
+        // Unmap all shared VMO pages BEFORE `destroy_user` so shared physical
+        // frames still mapped by a peer are never prematurely freed.
+        let (ranges, freed_frames) = self.vmos.close_owner(pid.0);
+        for (base, pages) in ranges {
+            memory
+                .unmap_vmo_pages(&mut process.space, base, pages)
+                .map_err(Error::Memory)?;
+        }
+        for frames in freed_frames {
+            memory.release_vmo_frames(&frames);
+        }
         memory
             .destroy_user(&mut process.space)
             .map_err(Error::Memory)?;
@@ -181,17 +306,24 @@ impl Manager {
     }
 }
 
-/// Run one user execution slice with interrupts masked around FPU/SSE restore and save.
+/// Run one user execution slice with interrupts masked around `IA32_FS_BASE`
+/// and FPU/SSE restore and save.
 fn run_with_fpu(memory: &Memory, process: &mut Process) -> UserEvent {
     let _mask = Mask::acquire();
-    // SAFETY: Single CPU with IF=0 held by `_mask` across restore, user execution,
-    // and save. Hardware FXSR was enabled in `interrupts::initialize()`, and Ring-0
-    // kernel code is compiled soft-float/no-SIMD so nothing between restore/run/save
-    // clobbers x87/SSE registers.
+    let thread = &mut process.threads[process.active_thread];
+    let fs_base = thread.fs_base;
+    debug_assert!(rustic_kernel::process::threads::canonical_user(fs_base));
+    // SAFETY: Single CPU with IF=0 held by `_mask` across MSR/FPU restore, user
+    // execution, and save. `fs_base` was validated as canonical user or zero on
+    // `THREAD_SPAWN`/`THREAD_SET_FS`. Hardware FXSR was enabled in
+    // `interrupts::initialize()`, and Ring-0 kernel code is compiled soft-float/
+    // no-SIMD so nothing between restore/run/save clobbers x87/SSE registers.
     unsafe {
-        process.fpu.restore();
+        msr::write(msr::IA32_FS_BASE, fs_base);
+        thread.fpu.restore();
         let event = memory.run_user(&process.space, &mut process.frame);
-        process.fpu.save();
+        thread.fpu.save();
+        msr::write(msr::IA32_FS_BASE, 0);
         event
     }
 }
