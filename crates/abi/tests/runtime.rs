@@ -133,4 +133,102 @@ fn supervisor_request_shapes_reject_unknown_opcodes_and_trailing_words() {
         0
     ]));
     assert!(!supervisor::validate_request([99, 0, 0, 0, 0, 0, 0, 0]));
+
+    // M2.3 supervisor opcodes: EXEC_VMO, KILL_CHILD, POLL_CHILD, WAIT_CHILD.
+    let fg_flags = supervisor::EXEC_FLAG_FOREGROUND
+        | supervisor::EXEC_FLAG_CONSOLE
+        | supervisor::EXEC_FLAG_VFS;
+    assert!(supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        fg_flags,
+        0x0200_0002,
+        16,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        supervisor::EXEC_FLAG_VFS,
+        0,
+        0,
+        0,
+        0
+    ]));
+    for invalid_exec in [
+        // Zero elf_vmo or elf_len
+        [supervisor::EXEC_VMO, 0, 8192, fg_flags, 0, 0, 0, 0],
+        [supervisor::EXEC_VMO, 0x0200_0001, 0, fg_flags, 0, 0, 0, 0],
+        // Unknown flag bit
+        [supervisor::EXEC_VMO, 0x0200_0001, 8192, 8, 0, 0, 0, 0],
+        // CONSOLE without FOREGROUND
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            supervisor::EXEC_FLAG_CONSOLE,
+            0,
+            0,
+            0,
+            0,
+        ],
+        // Mismatched arg_vmo / arg_len
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0x0200_0002,
+            0,
+            0,
+            0,
+        ],
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0,
+            12,
+            0,
+            0,
+        ],
+        // Non-zero trailing padding
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0,
+            0,
+            1,
+            0,
+        ],
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0,
+            0,
+            0,
+            1,
+        ],
+    ] {
+        assert!(!supervisor::validate_request(invalid_exec));
+    }
+
+    for op in [
+        supervisor::KILL_CHILD,
+        supervisor::POLL_CHILD,
+        supervisor::WAIT_CHILD,
+    ] {
+        assert!(supervisor::validate_request([op, 5, 0, 0, 0, 0, 0, 0]));
+        assert!(!supervisor::validate_request([op, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!supervisor::validate_request([op, 5, 1, 0, 0, 0, 0, 0]));
+    }
+    assert_eq!(supervisor::PROGRAM_DISK_APP, u64::MAX);
 }

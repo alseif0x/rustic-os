@@ -13,6 +13,7 @@ members = [
     "apps/virtio-blk-drv",
     "apps/vfs-srv",
     "apps/disk-probe",
+    "apps/edit",
     "tools/xtask",
     "tools/mkfs",
 ]

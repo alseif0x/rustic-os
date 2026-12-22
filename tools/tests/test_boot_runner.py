@@ -75,8 +75,32 @@ class OutcomeTests(unittest.TestCase):
                 "PID  STATE    PREEMPT  PROGRAM",
                 "1    running  0        supervisor",
                 "2    blocked  0        shell",
+                "3    blocked  0        virtio-blk-drv",
+                "4    blocked  0        vfs-srv",
                 "rustic> uptime",
                 "uptime: 42 ticks",
+                "rustic> mkdir /work",
+                "rustic> echo alpha > /work/notes.txt",
+                "rustic> echo beta >> /work/notes.txt",
+                "rustic> cat /work/notes.txt | grep beta",
+                "beta",
+                "rustic> snap create v1",
+                "snapshot 'v1' created (id=1 generation=4)",
+                "rustic> echo mutated > /work/notes.txt",
+                "rustic> snap rollback v1",
+                "rolled back to snapshot 'v1'",
+                "rustic> cat /work/notes.txt",
+                "alpha",
+                "beta",
+                "rustic> edit /work/edited.txt",
+                "\x1b[2J\x1b[H\x1b[7mRusticEdit | /work/edited.txt | 1L | ^S Save ^Q Quit\x1b[0m",
+                "\x1b[7mRusticEdit | /work/edited.txt | 1L | ^S Save ^Q Quit | [saved 30 bytes]\x1b[0m",
+                "\x1b[0m\x1b[2J\x1b[Hrustic> cat /work/edited.txt",
+                "Saved from RusticOS TUI editor",
+                "rustic> history",
+                "   1  help",
+                "   2  echo hello-v2",
+                "  11  snap rollback v1",
                 "rustic> exit",
                 "shutting down...",
                 "RUSTIC SHELL stopped=1 reclaimed=1 free_before=60000 free_after=60000",
@@ -90,9 +114,42 @@ class OutcomeTests(unittest.TestCase):
             ("reclaimed=1", "reclaimed=0"),
             ("free_after=60000", "free_after=59999"),
             ("supervisor", "init"),
+            ("virtio-blk-drv", "blk"),
+            ("vfs-srv", "fs"),
+            ("snapshot 'v1' created", "snapshot skipped"),
+            ("rolled back to snapshot 'v1'", "rollback skipped"),
+            ("\nalpha\nbeta\n", "\nmutated\n"),
+            ("RusticEdit | /work/edited.txt", "OtherEditor"),
+            ("[saved 30 bytes]", "[unsaved]"),
+            ("Saved from RusticOS TUI editor", "wrong editor content"),
+            ("11  snap rollback v1", "11  noop"),
         ]:
-            self.assertFalse(reached("shell", good.replace(before, after, 1)), before)
+            self.assertFalse(reached("shell", good.replace(before, after)), before)
         self.assertFalse(reached("shell", good + "\nRUSTIC PANIC"))
+
+    def test_shell_runner_interactions_and_staging(self):
+        import tempfile
+
+        commands = [payload for _, payload in shell_runner.SHELL_INTERACTIONS]
+        self.assertIn(b"cat /work/notes.txt | grep beta\n", commands)
+        self.assertIn(b"snap rollback v1\n", commands)
+        self.assertIn(b"edit /work/edited.txt\n", commands)
+        self.assertIn(shell_runner.EDITED_TEXT.encode("ascii") + b"\x13", commands)
+        self.assertIn(b"\x11", commands)
+        self.assertIn(b"history\n", commands)
+        self.assertEqual(commands[-1], b"exit\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            edit_elf = root / "edit.elf"
+            probe_elf = root / "disk-probe.elf"
+            edit_elf.write_bytes(b"\x7fELFedit")
+            probe_elf.write_bytes(b"\x7fELFprobe")
+            staging = root / "stage"
+            shell_runner.stage_shell_seed_tree(staging, edit_elf, probe_elf)
+            self.assertEqual((staging / "bin/edit.elf").read_bytes(), b"\x7fELFedit")
+            self.assertEqual((staging / "bin/disk-probe.elf").read_bytes(), b"\x7fELFprobe")
+            self.assertEqual((staging / "seed/readme.txt").read_bytes(), shell_runner.SEED_README_BYTES)
 
     def test_qemu_runners_request_two_vcpus(self):
         self.assertEqual(SMP_CPUS, 2)

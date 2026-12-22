@@ -100,20 +100,53 @@ def smp_verified(serial):
 
 
 def shell_verified(serial):
-    """Require real interactive v2 shell output plus full kernel resource reclamation."""
+    """Require full M2.3 interactive shell, VFS/CoW rollback, RusticEdit, and clean reclaim."""
     if any(marker in serial for marker in ("RUSTIC PANIC", "RUSTIC FATAL", "RUSTIC EXCEPTION")):
         return False
     lines = [line.strip() for line in serial.splitlines()]
+    required_substrings = (
+        "RusticOS v2 shell",
+        "Commands:",
+        "supervisor",
+        "shell",
+        "virtio-blk-drv",
+        "vfs-srv",
+        "uptime:",
+        "snapshot 'v1' created",
+        "rolled back to snapshot 'v1'",
+        "RusticEdit | /work/edited.txt",
+        "[saved ",
+        "shutting down...",
+    )
+    if any(marker not in serial for marker in required_substrings):
+        return False
+    if "hello-v2" not in lines or "beta" not in lines:
+        return False
+
+    # Verify post-rollback `cat /work/notes.txt` restored alpha + beta and dropped mutated.
+    rollback_idx = serial.find("rolled back to snapshot 'v1'")
+    edit_idx = serial.find("RusticEdit | /work/edited.txt", rollback_idx)
+    if rollback_idx == -1 or edit_idx == -1:
+        return False
+    post_rollback_lines = [line.strip() for line in serial[rollback_idx:edit_idx].splitlines()]
     if (
-        "RusticOS v2 shell" not in serial
-        or "Commands:" not in serial
-        or "hello-v2" not in lines
-        or "supervisor" not in serial
-        or "shell" not in serial
-        or "uptime:" not in serial
-        or "shutting down..." not in serial
+        "alpha" not in post_rollback_lines
+        or "beta" not in post_rollback_lines
+        or "mutated" in post_rollback_lines
     ):
         return False
+
+    # Verify `cat /work/edited.txt` and `history` output after RusticEdit saved & exited.
+    saved_idx = serial.find("[saved ", edit_idx)
+    if saved_idx == -1:
+        return False
+    post_edit = serial[saved_idx:]
+    post_edit_lines = [line.strip() for line in post_edit.splitlines()]
+    if "Saved from RusticOS TUI editor" not in post_edit_lines:
+        return False
+    if "snap rollback v1" not in post_edit:
+        return False
+
     try:
         shell_records = records(serial, "RUSTIC SHELL ")
         if len(shell_records) != 1:

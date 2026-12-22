@@ -53,6 +53,10 @@ class ApplicationTests(unittest.TestCase):
         self.assertNotIn("disk-probe", [name for name, _ in NATIVE_APPS])
         self.assertFalse((ROOT / "apps/disk-probe/app.toml").exists())
 
+        self.assertIn("edit", STANDALONE_APPS)
+        self.assertNotIn("edit", [name for name, _ in NATIVE_APPS])
+        self.assertFalse((ROOT / "apps/edit/app.toml").exists())
+
     def test_manifest_rejects_bad_contract_and_paths(self):
         original = tomllib.loads((ROOT / "apps/sdk-probe/app.toml").read_text())
         for key, value in [("schema", 1), ("schema", True), ("process_abi", 1), ("ipc_version", 2),

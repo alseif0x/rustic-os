@@ -18,7 +18,7 @@ NATIVE_APPS = (
     ("virtio-blk-drv", "virtio-blk-drv.manifest"),
     ("vfs-srv", "vfs-srv.manifest"),
 )
-STANDALONE_APPS = ("disk-probe",)
+STANDALONE_APPS = ("disk-probe", "edit")
 MAX_ELF_BYTES = 16 * 1024 * 1024
 
 

@@ -73,6 +73,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-vfs-srv",
             "-p",
             "rustic-disk-probe",
+            "-p",
+            "rustic-edit",
             "--features",
             "native",
             "--target",

@@ -22,6 +22,8 @@ pub mod runtime;
 mod startup;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod thread;
+#[forbid(unsafe_code)]
+pub mod vfs;
 pub mod vmo;
 pub use error::Error;
 pub use rustic_abi as abi;

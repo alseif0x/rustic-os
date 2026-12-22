@@ -7,6 +7,7 @@ use core::fmt;
 
 use rustic_rusticfs::{DiffEntry, DiffKind, DirEntry, FileKind, FsStats, SnapshotInfo, Stat};
 
+use crate::cap::VfsRights;
 use crate::error::VfsError;
 use crate::mount::{Fd, OpenFlags, SeekFrom};
 
@@ -91,6 +92,8 @@ pub enum VfsOp {
     SnapRollback = 17,
     SnapDelete = 18,
     SnapDiff = 19,
+    AddClient = 20,
+    SyncPath = 21,
 }
 
 impl VfsOp {
@@ -116,6 +119,8 @@ impl VfsOp {
             17 => Some(Self::SnapRollback),
             18 => Some(Self::SnapDelete),
             19 => Some(Self::SnapDiff),
+            20 => Some(Self::AddClient),
+            21 => Some(Self::SyncPath),
             _ => None,
         }
     }
@@ -256,6 +261,17 @@ pub enum RequestPayload {
         out_offset: u64,
         out_capacity: u64,
     },
+    AddClient {
+        endpoint_token: u64,
+        client_pid: u64,
+        rights: u64,
+        prefix_offset: u64,
+        prefix_len: u64,
+    },
+    SyncPath {
+        path_offset: u64,
+        path_len: u64,
+    },
 }
 
 impl RequestPayload {
@@ -281,6 +297,8 @@ impl RequestPayload {
             Self::SnapRollback { .. } => VfsOp::SnapRollback,
             Self::SnapDelete { .. } => VfsOp::SnapDelete,
             Self::SnapDiff { .. } => VfsOp::SnapDiff,
+            Self::AddClient { .. } => VfsOp::AddClient,
+            Self::SyncPath { .. } => VfsOp::SyncPath,
         }
     }
 }
@@ -418,6 +436,23 @@ impl VfsRequest {
                     0,
                 )
             }
+            RequestPayload::AddClient {
+                endpoint_token,
+                client_pid,
+                rights,
+                prefix_offset,
+                prefix_len,
+            } => {
+                let prefix = VmoSlice32 {
+                    offset: prefix_offset as u32,
+                    len: prefix_len as u32,
+                };
+                (0, endpoint_token, client_pid, rights, prefix.pack(), 0, 0)
+            }
+            RequestPayload::SyncPath {
+                path_offset,
+                path_len,
+            } => (0, path_offset, path_len, 0, 0, 0, 0),
         };
         let header = (VFS_WIRE_VERSION as u64) | (op << 16) | ((flags as u64) << 32);
         [header, self.request_id, a0, a1, a2, a3, a4, a5]
@@ -656,6 +691,38 @@ impl VfsRequest {
                     true,
                 )
             }
+            VfsOp::AddClient => {
+                let endpoint_token = words[2];
+                let client_pid = words[3];
+                let rights = words[4];
+                let prefix = VmoSlice32::unpack(words[5]);
+                let rights_ok = u32::try_from(rights)
+                    .ok()
+                    .and_then(VfsRights::from_bits)
+                    .is_some();
+                if endpoint_token == 0 || client_pid == 0 || !rights_ok || prefix.len == 0 {
+                    return Err(WireError::InvalidValue);
+                }
+                (
+                    RequestPayload::AddClient {
+                        endpoint_token,
+                        client_pid,
+                        rights,
+                        prefix_offset: u64::from(prefix.offset),
+                        prefix_len: u64::from(prefix.len),
+                    },
+                    4,
+                    false,
+                )
+            }
+            VfsOp::SyncPath => (
+                RequestPayload::SyncPath {
+                    path_offset: words[2],
+                    path_len: words[3],
+                },
+                2,
+                false,
+            ),
         };
 
         if !allow_flags && flags != 0 {

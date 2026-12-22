@@ -5,8 +5,8 @@ use alloc::string::String;
 use core::ops::Range;
 
 use rustic_vfs::{
-    ClientId, RequestPayload, Vfs, VfsError, VfsReply, VfsRequest, encode_diff_entries,
-    encode_dir_entries, encode_fs_stats, encode_snapshot_list, encode_stat,
+    CapabilityRoot, ClientId, RequestPayload, Vfs, VfsError, VfsReply, VfsRequest, VfsRights,
+    encode_diff_entries, encode_dir_entries, encode_fs_stats, encode_snapshot_list, encode_stat,
 };
 
 /// Default byte quota for the `/tmp` in-memory filesystem (4 MiB).
@@ -52,8 +52,39 @@ fn write_vmo_out(
     Ok(encoded.len() as u64)
 }
 
-/// Dispatches all 18 non-`AttachVmo` VFS wire operations against `vfs` and the client's
-/// attached shared VMO slice.
+/// Validates and registers a dynamically added VFS client on behalf of the
+/// primary bootstrap client (`BOOTSTRAP_CLIENT`).
+///
+/// Only `BOOTSTRAP_CLIENT` (`ClientId(1)`) is authorized to add clients; any
+/// other caller receives [`VfsError::Denied`].
+pub fn register_dynamic_client(
+    vfs: &mut Vfs,
+    caller: ClientId,
+    client_pid: u64,
+    rights_bits: u64,
+    prefix_offset: u64,
+    prefix_len: u64,
+    vmo_buf: Option<&[u8]>,
+) -> Result<ClientId, VfsError> {
+    if caller != BOOTSTRAP_CLIENT {
+        return Err(VfsError::Denied);
+    }
+    if client_pid == 0 || client_pid == BOOTSTRAP_CLIENT.0 {
+        return Err(VfsError::InvalidArg);
+    }
+    let rights = u32::try_from(rights_bits)
+        .ok()
+        .and_then(VfsRights::from_bits)
+        .ok_or(VfsError::InvalidArg)?;
+    let prefix = read_vmo_str(vmo_buf, prefix_offset, prefix_len, VfsError::InvalidPath)?;
+    let cap = CapabilityRoot::new(&prefix, rights)?;
+    let id = ClientId(client_pid);
+    vfs.register_client(id, cap)?;
+    Ok(id)
+}
+
+/// Dispatches all per-client VFS wire operations (excluding session-control
+/// `AttachVmo` and `AddClient`) against `vfs` and the client's attached VMO.
 pub fn dispatch_request(
     vfs: &mut Vfs,
     client: ClientId,
@@ -74,6 +105,7 @@ fn dispatch_inner(
 ) -> Result<(u64, u64), VfsError> {
     match payload {
         RequestPayload::AttachVmo { .. } => Err(VfsError::InvalidArg),
+        RequestPayload::AddClient { .. } => Err(VfsError::Denied),
         RequestPayload::Open {
             path_offset,
             path_len,
@@ -355,6 +387,19 @@ fn dispatch_inner(
             let written = write_vmo_out(vmo_buf, out_offset, out_capacity, &encoded)?;
             Ok((written, diffs.len() as u64))
         }
+        RequestPayload::SyncPath {
+            path_offset,
+            path_len,
+        } => {
+            let path = read_vmo_str(
+                vmo_buf.as_deref(),
+                path_offset,
+                path_len,
+                VfsError::InvalidPath,
+            )?;
+            vfs.sync_path(client, &path)?;
+            Ok((0, 0))
+        }
     }
 }
 
@@ -362,15 +407,18 @@ fn dispatch_inner(
 mod guest {
     use super::*;
     use crate::blk_client::IpcBlockClient;
-    use alloc::boxed::Box;
+    use alloc::{boxed::Box, vec::Vec};
     use rustic_rusticfs::RusticFs;
     use rustic_sdk::{
-        abi::ipc as ipc_abi,
+        abi::{ipc as ipc_abi, runtime as rt_abi},
         ipc::{Endpoint, Message},
         runtime as sdk_runtime,
         vmo::{Vmo, VmoMapping},
     };
-    use rustic_vfs::{CapabilityRoot, RusticFsBackend, TmpFs, VfsRights};
+    use rustic_vfs::{RusticFsBackend, TmpFs};
+
+    const MAX_CLIENTS: usize = rt_abi::MAX_WAIT_HANDLES;
+    const POLL_TIMEOUT_TICKS: u64 = 50;
 
     struct AttachedVmo {
         vmo: Vmo,
@@ -384,22 +432,30 @@ mod guest {
             let _ = self.vmo.close();
         }
 
+        fn slice(&self) -> Option<&[u8]> {
+            self.mapping.as_slice().get(..self.active_bytes)
+        }
+
         fn slice_mut(&mut self) -> Option<&mut [u8]> {
             let len = self.active_bytes;
-            self.mapping.as_mut_slice().map(|buf| &mut buf[..len])
+            self.mapping
+                .as_mut_slice()
+                .and_then(|buf| buf.get_mut(..len))
         }
     }
 
-    struct ClientConnection {
+    struct ClientSlot {
         id: ClientId,
+        expected_pid: u64,
         endpoint: Endpoint,
         vmo: Option<AttachedVmo>,
     }
 
-    impl ClientConnection {
-        fn new(id: ClientId, channel_token: u64) -> Self {
+    impl ClientSlot {
+        fn new(id: ClientId, expected_pid: u64, channel_token: u64) -> Self {
             Self {
                 id,
+                expected_pid,
                 endpoint: Endpoint::from_bootstrap(channel_token),
                 vmo: None,
             }
@@ -474,13 +530,13 @@ mod guest {
             return 1;
         }
 
-        let mut client = ClientConnection::new(BOOTSTRAP_CLIENT, client_channel);
+        let primary = ClientSlot::new(BOOTSTRAP_CLIENT, 0, client_channel);
         let Ok(blk_client) = IpcBlockClient::new(blk_channel, blk_pid) else {
-            client.close();
+            primary.close();
             return 2;
         };
         let Ok(rusticfs) = RusticFs::mount(blk_client) else {
-            client.close();
+            primary.close();
             return 3;
         };
 
@@ -493,59 +549,159 @@ mod guest {
                 .is_err()
         {
             drop(vfs);
-            client.close();
+            primary.close();
             return 4;
         }
         let Ok(root_cap) = CapabilityRoot::new("/", VfsRights::ALL) else {
             drop(vfs);
-            client.close();
+            primary.close();
             return 5;
         };
-        if vfs.register_client(client.id, root_cap).is_err() {
+        if vfs.register_client(primary.id, root_cap).is_err() {
             drop(vfs);
-            client.close();
+            primary.close();
             return 5;
         }
 
+        let mut clients: Vec<ClientSlot> = Vec::with_capacity(MAX_CLIENTS);
+        clients.push(primary);
+        let mut tokens: Vec<u64> = Vec::with_capacity(MAX_CLIENTS);
+
         loop {
-            let msg = match client.endpoint.receive() {
-                Ok(message) => message,
-                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    if sdk_runtime::wait_set(&[client.endpoint.token()], 100).is_ok() {
+            let mut idx = 0usize;
+            let mut primary_closed = false;
+            let mut made_progress = false;
+
+            while idx < clients.len() {
+                let msg = match clients[idx].endpoint.receive() {
+                    Ok(message) => message,
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        idx += 1;
                         continue;
                     }
-                    break;
-                }
-                Err(_) => break,
-            };
-
-            let correlation = msg.correlation();
-            let reply = match VfsRequest::decode(msg.payload()) {
-                Ok(request) => match request.payload {
-                    RequestPayload::AttachVmo {
-                        vmo_handle,
-                        vmo_bytes,
-                    } => client.attach_vmo(request.request_id, vmo_handle, vmo_bytes),
-                    _ => {
-                        let vmo_slice = client.vmo.as_mut().and_then(AttachedVmo::slice_mut);
-                        dispatch_request(&mut vfs, client.id, request, vmo_slice)
+                    Err(_) => {
+                        made_progress = true;
+                        if clients[idx].id == BOOTSTRAP_CLIENT {
+                            primary_closed = true;
+                            break;
+                        }
+                        let removed = clients.swap_remove(idx);
+                        let _ = vfs.remove_client(removed.id);
+                        removed.close();
+                        continue;
                     }
-                },
-                Err(_) => VfsReply::err(0, VfsError::InvalidArg),
-            };
+                };
 
-            if client.send_reply(correlation, reply).is_err() {
+                made_progress = true;
+                let correlation = msg.correlation();
+                let sender_ok =
+                    clients[idx].expected_pid == 0 || msg.sender() == clients[idx].expected_pid;
+                let reply = if !sender_ok {
+                    VfsReply::err(0, VfsError::Denied)
+                } else {
+                    match VfsRequest::decode(msg.payload()) {
+                        Ok(request) => match request.payload {
+                            RequestPayload::AttachVmo {
+                                vmo_handle,
+                                vmo_bytes,
+                            } => clients[idx].attach_vmo(request.request_id, vmo_handle, vmo_bytes),
+                            RequestPayload::AddClient {
+                                endpoint_token,
+                                client_pid,
+                                rights,
+                                prefix_offset,
+                                prefix_len,
+                            } => {
+                                if clients[idx].id != BOOTSTRAP_CLIENT {
+                                    VfsReply::err(request.request_id, VfsError::Denied)
+                                } else if clients.len() >= MAX_CLIENTS {
+                                    VfsReply::err(request.request_id, VfsError::NoSpace)
+                                } else {
+                                    let registered = {
+                                        let caller = clients[idx].id;
+                                        let vmo_slice =
+                                            clients[idx].vmo.as_ref().and_then(AttachedVmo::slice);
+                                        register_dynamic_client(
+                                            &mut vfs,
+                                            caller,
+                                            client_pid,
+                                            rights,
+                                            prefix_offset,
+                                            prefix_len,
+                                            vmo_slice,
+                                        )
+                                    };
+                                    match registered {
+                                        Ok(new_id) => {
+                                            clients.push(ClientSlot::new(
+                                                new_id,
+                                                client_pid,
+                                                endpoint_token,
+                                            ));
+                                            VfsReply::ok(request.request_id, client_pid, 0)
+                                        }
+                                        Err(err) => VfsReply::err(request.request_id, err),
+                                    }
+                                }
+                            }
+                            _ => {
+                                let client_id = clients[idx].id;
+                                let vmo_slice =
+                                    clients[idx].vmo.as_mut().and_then(AttachedVmo::slice_mut);
+                                dispatch_request(&mut vfs, client_id, request, vmo_slice)
+                            }
+                        },
+                        Err(_) => VfsReply::err(0, VfsError::InvalidArg),
+                    }
+                };
+
+                if clients[idx].send_reply(correlation, reply).is_err() {
+                    if clients[idx].id == BOOTSTRAP_CLIENT {
+                        primary_closed = true;
+                        break;
+                    }
+                    let removed = clients.swap_remove(idx);
+                    let _ = vfs.remove_client(removed.id);
+                    removed.close();
+                    continue;
+                }
+                idx += 1;
+            }
+
+            if primary_closed {
                 break;
+            }
+
+            if !made_progress {
+                tokens.clear();
+                for slot in &clients {
+                    tokens.push(slot.endpoint.token());
+                }
+                match sdk_runtime::wait_set(&tokens, POLL_TIMEOUT_TICKS) {
+                    Ok(()) | Err(rt_abi::Error::Closed) => {}
+                    Err(_) => break,
+                }
             }
         }
 
-        // Clean shutdown: detach client VMO, flush RusticFS, remove client, and drop VFS
-        // (which sends `OP_EXIT` to `virtio-blk-drv` and releases the shared block VMO).
-        client.detach_vmo();
-        let _ = vfs.sync_path(client.id, "/");
-        let _ = vfs.remove_client(client.id);
-        drop(vfs);
-        client.close();
+        // Clean shutdown: drop all remaining non-primary clients first, then detach the
+        // primary VMO, flush `/`, remove the primary client, and drop VFS (which sends
+        // `OP_EXIT` to `virtio-blk-drv` and releases the shared block VMO).
+        while clients.len() > 1 {
+            if let Some(slot) = clients.pop() {
+                let _ = vfs.remove_client(slot.id);
+                slot.close();
+            }
+        }
+        if let Some(mut primary) = clients.pop() {
+            primary.detach_vmo();
+            let _ = vfs.sync_path(primary.id, "/");
+            let _ = vfs.remove_client(primary.id);
+            drop(vfs);
+            primary.close();
+        } else {
+            drop(vfs);
+        }
         0
     }
 }
@@ -560,9 +716,9 @@ mod tests {
     use alloc::vec;
     use rustic_rusticfs::{DiffKind, MemoryBlockDevice, RusticFs};
     use rustic_vfs::{
-        CapabilityRoot, FS_STATS_ENCODED_LEN, Fd, OpenFlags, RusticFsBackend, STAT_ENCODED_LEN,
-        SeekFrom, TmpFs, VfsRights, VmoSlice32, decode_diff_entries, decode_dir_entries,
-        decode_fs_stats, decode_snapshot_list, decode_stat,
+        FS_STATS_ENCODED_LEN, Fd, OpenFlags, RusticFsBackend, STAT_ENCODED_LEN, SeekFrom, TmpFs,
+        VmoSlice32, decode_diff_entries, decode_dir_entries, decode_fs_stats, decode_snapshot_list,
+        decode_stat,
     };
 
     fn test_vfs() -> Vfs {
@@ -980,5 +1136,134 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(r, VfsReply::err(4, VfsError::NoSpace));
+    }
+
+    #[test]
+    fn dynamic_client_registration_enforces_primary_authority_and_confinement() {
+        let mut vfs = test_vfs();
+        let mut vmo = vec![0u8; 4096];
+
+        // Create `/work` via bootstrap client and flush via SyncPath.
+        let (p_off, p_len) = put_bytes(&mut vmo, 0, b"/work");
+        let r = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 1,
+                payload: RequestPayload::Mkdir {
+                    path_offset: p_off,
+                    path_len: p_len,
+                    tick: 1,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(r.status, Ok(()));
+
+        let (root_off, root_len) = put_bytes(&mut vmo, 64, b"/");
+        let r = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 2,
+                payload: RequestPayload::SyncPath {
+                    path_offset: root_off,
+                    path_len: root_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(r, VfsReply::ok(2, 0, 0));
+
+        // Primary client registers PID 4 confined to `/work` with READ|WRITE|CREATE.
+        let (pref_off, pref_len) = put_bytes(&mut vmo, 0, b"/work");
+        let rights = u64::from((VfsRights::READ | VfsRights::WRITE | VfsRights::CREATE).bits());
+        let child = register_dynamic_client(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            4,
+            rights,
+            pref_off,
+            pref_len,
+            Some(&vmo),
+        )
+        .unwrap();
+        assert_eq!(child, ClientId(4));
+
+        // Non-primary client cannot register another client.
+        assert_eq!(
+            register_dynamic_client(&mut vfs, child, 5, rights, pref_off, pref_len, Some(&vmo)),
+            Err(VfsError::Denied)
+        );
+        // Primary cannot re-register bootstrap id or duplicate client id or invalid rights.
+        assert_eq!(
+            register_dynamic_client(
+                &mut vfs,
+                BOOTSTRAP_CLIENT,
+                1,
+                rights,
+                pref_off,
+                pref_len,
+                Some(&vmo),
+            ),
+            Err(VfsError::InvalidArg)
+        );
+        assert_eq!(
+            register_dynamic_client(
+                &mut vfs,
+                BOOTSTRAP_CLIENT,
+                4,
+                rights,
+                pref_off,
+                pref_len,
+                Some(&vmo),
+            ),
+            Err(VfsError::AlreadyExists)
+        );
+        assert_eq!(
+            register_dynamic_client(
+                &mut vfs,
+                BOOTSTRAP_CLIENT,
+                5,
+                1 << 20,
+                pref_off,
+                pref_len,
+                Some(&vmo),
+            ),
+            Err(VfsError::InvalidArg)
+        );
+
+        // Child can create `/work/note.txt`, cannot touch `/secret.txt`.
+        let (ok_off, ok_len) = put_bytes(&mut vmo, 0, b"/work/note.txt");
+        let r = dispatch_request(
+            &mut vfs,
+            child,
+            VfsRequest {
+                request_id: 3,
+                payload: RequestPayload::Open {
+                    path_offset: ok_off,
+                    path_len: ok_len,
+                    flags: OpenFlags::WRITE | OpenFlags::CREATE,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(r.status, Ok(()));
+
+        let (bad_off, bad_len) = put_bytes(&mut vmo, 0, b"/secret.txt");
+        let r = dispatch_request(
+            &mut vfs,
+            child,
+            VfsRequest {
+                request_id: 4,
+                payload: RequestPayload::Open {
+                    path_offset: bad_off,
+                    path_len: bad_len,
+                    flags: OpenFlags::READ,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(r, VfsReply::err(4, VfsError::Denied));
     }
 }

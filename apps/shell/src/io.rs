@@ -1,21 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded serial line editor (pure) and guest console transport.
+//! Dynamic serial line editor with cursor motion, escape decoding, and ring-buffer history.
 
-pub const MAX_LINE: usize = 128;
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+use core::fmt::Write;
+
+/// Maximum editable line length in bytes.
+pub const MAX_LINE: usize = 512;
+/// Maximum retained command history entries.
+pub const MAX_HISTORY: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEvent {
     Ignore,
     Echo(u8),
     Backspace,
+    Redraw,
     Submit,
 }
 
-/// Fixed-capacity ASCII line buffer with backspace and CRLF normalization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscState {
+    Normal,
+    Esc,
+    Csi { param: u16, has_param: bool },
+    Ss3,
+}
+
+/// Interactive ASCII line editor with cursor movement, Delete/Home/End, and command history.
 pub struct LineEditor {
-    buf: [u8; MAX_LINE],
-    len: usize,
+    buf: Vec<u8>,
+    cursor: usize,
     prev_cr: bool,
+    esc: EscState,
+    history: VecDeque<String>,
+    history_index: Option<usize>,
+    draft: Vec<u8>,
 }
 
 impl Default for LineEditor {
@@ -25,51 +44,290 @@ impl Default for LineEditor {
 }
 
 impl LineEditor {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            buf: [0; MAX_LINE],
-            len: 0,
+            buf: Vec::new(),
+            cursor: 0,
             prev_cr: false,
+            esc: EscState::Normal,
+            history: VecDeque::new(),
+            history_index: None,
+            draft: Vec::new(),
         }
     }
 
+    /// Feeds one raw byte from the serial console and returns the rendering/submit event.
     pub fn feed(&mut self, byte: u8) -> LineEvent {
+        if self.esc != EscState::Normal {
+            self.prev_cr = false;
+            return self.feed_escape(byte);
+        }
+
         if byte == b'\n' && self.prev_cr {
             self.prev_cr = false;
             return LineEvent::Ignore;
         }
         self.prev_cr = byte == b'\r';
+
         match byte {
-            b'\r' | b'\n' => LineEvent::Submit,
-            0x08 | 0x7f => {
-                if self.len > 0 {
-                    self.len -= 1;
-                    LineEvent::Backspace
-                } else {
-                    LineEvent::Ignore
-                }
+            0x1b => {
+                self.esc = EscState::Esc;
+                LineEvent::Ignore
             }
-            0x20..=0x7e => {
-                if self.len < MAX_LINE {
-                    self.buf[self.len] = byte;
-                    self.len += 1;
-                    LineEvent::Echo(byte)
-                } else {
-                    LineEvent::Ignore
-                }
+            b'\r' | b'\n' => {
+                self.record_current_in_history();
+                self.history_index = None;
+                self.draft.clear();
+                LineEvent::Submit
             }
+            0x08 | 0x7f => self.backspace(),
+            0x01 => self.move_home(),
+            0x05 => self.move_end(),
+            0x04 => self.delete(),
+            0x20..=0x7e => self.insert_ascii(byte),
             _ => LineEvent::Ignore,
         }
     }
 
-    pub fn as_str(&self) -> &str {
-        // Every accepted byte is verified printable ASCII (0x20..=0x7e).
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    fn feed_escape(&mut self, byte: u8) -> LineEvent {
+        match self.esc {
+            EscState::Normal => LineEvent::Ignore,
+            EscState::Esc => match byte {
+                b'[' => {
+                    self.esc = EscState::Csi {
+                        param: 0,
+                        has_param: false,
+                    };
+                    LineEvent::Ignore
+                }
+                b'O' => {
+                    self.esc = EscState::Ss3;
+                    LineEvent::Ignore
+                }
+                _ => {
+                    self.esc = EscState::Normal;
+                    LineEvent::Ignore
+                }
+            },
+            EscState::Ss3 => {
+                self.esc = EscState::Normal;
+                match byte {
+                    b'H' => self.move_home(),
+                    b'F' => self.move_end(),
+                    b'A' => self.history_prev(),
+                    b'B' => self.history_next(),
+                    b'C' => self.move_right(),
+                    b'D' => self.move_left(),
+                    _ => LineEvent::Ignore,
+                }
+            }
+            EscState::Csi { param, has_param } => match byte {
+                b'0'..=b'9' => {
+                    let digit = u16::from(byte - b'0');
+                    self.esc = EscState::Csi {
+                        param: param.saturating_mul(10).saturating_add(digit),
+                        has_param: true,
+                    };
+                    LineEvent::Ignore
+                }
+                b';' => LineEvent::Ignore,
+                0x40..=0x7e => {
+                    self.esc = EscState::Normal;
+                    match byte {
+                        b'A' => self.history_prev(),
+                        b'B' => self.history_next(),
+                        b'C' => self.move_right(),
+                        b'D' => self.move_left(),
+                        b'H' => self.move_home(),
+                        b'F' => self.move_end(),
+                        b'~' if has_param => match param {
+                            1 | 7 => self.move_home(),
+                            3 => self.delete(),
+                            4 | 8 => self.move_end(),
+                            _ => LineEvent::Ignore,
+                        },
+                        _ => LineEvent::Ignore,
+                    }
+                }
+                _ => {
+                    self.esc = EscState::Normal;
+                    LineEvent::Ignore
+                }
+            },
+        }
     }
 
-    pub fn clear(&mut self) {
-        self.len = 0;
+    fn insert_ascii(&mut self, byte: u8) -> LineEvent {
+        if self.buf.len() >= MAX_LINE {
+            return LineEvent::Ignore;
+        }
+        self.history_index = None;
+        if self.cursor == self.buf.len() {
+            self.buf.push(byte);
+            self.cursor += 1;
+            LineEvent::Echo(byte)
+        } else {
+            self.buf.insert(self.cursor, byte);
+            self.cursor += 1;
+            LineEvent::Redraw
+        }
     }
+
+    fn backspace(&mut self) -> LineEvent {
+        if self.cursor == 0 {
+            return LineEvent::Ignore;
+        }
+        self.history_index = None;
+        if self.cursor == self.buf.len() {
+            self.buf.pop();
+            self.cursor -= 1;
+            LineEvent::Backspace
+        } else {
+            self.cursor -= 1;
+            self.buf.remove(self.cursor);
+            LineEvent::Redraw
+        }
+    }
+
+    fn delete(&mut self) -> LineEvent {
+        if self.cursor >= self.buf.len() {
+            return LineEvent::Ignore;
+        }
+        self.history_index = None;
+        self.buf.remove(self.cursor);
+        LineEvent::Redraw
+    }
+
+    fn move_left(&mut self) -> LineEvent {
+        if self.cursor == 0 {
+            return LineEvent::Ignore;
+        }
+        self.cursor -= 1;
+        LineEvent::Redraw
+    }
+
+    fn move_right(&mut self) -> LineEvent {
+        if self.cursor >= self.buf.len() {
+            return LineEvent::Ignore;
+        }
+        self.cursor += 1;
+        LineEvent::Redraw
+    }
+
+    fn move_home(&mut self) -> LineEvent {
+        if self.cursor == 0 {
+            return LineEvent::Ignore;
+        }
+        self.cursor = 0;
+        LineEvent::Redraw
+    }
+
+    fn move_end(&mut self) -> LineEvent {
+        if self.cursor == self.buf.len() {
+            return LineEvent::Ignore;
+        }
+        self.cursor = self.buf.len();
+        LineEvent::Redraw
+    }
+
+    fn history_prev(&mut self) -> LineEvent {
+        if self.history.is_empty() {
+            return LineEvent::Ignore;
+        }
+        let next_idx = match self.history_index {
+            None => {
+                self.draft.clear();
+                self.draft.extend_from_slice(&self.buf);
+                self.history.len() - 1
+            }
+            Some(0) => return LineEvent::Ignore,
+            Some(idx) => idx - 1,
+        };
+        self.history_index = Some(next_idx);
+        let bytes = self.history[next_idx].as_bytes();
+        self.buf.clear();
+        self.buf
+            .extend_from_slice(&bytes[..bytes.len().min(MAX_LINE)]);
+        self.cursor = self.buf.len();
+        LineEvent::Redraw
+    }
+
+    fn history_next(&mut self) -> LineEvent {
+        let Some(idx) = self.history_index else {
+            return LineEvent::Ignore;
+        };
+        if idx + 1 < self.history.len() {
+            let next_idx = idx + 1;
+            self.history_index = Some(next_idx);
+            let bytes = self.history[next_idx].as_bytes();
+            self.buf.clear();
+            self.buf
+                .extend_from_slice(&bytes[..bytes.len().min(MAX_LINE)]);
+            self.cursor = self.buf.len();
+        } else {
+            self.history_index = None;
+            let draft = core::mem::take(&mut self.draft);
+            self.load_bytes(&draft);
+        }
+        LineEvent::Redraw
+    }
+
+    fn load_bytes(&mut self, bytes: &[u8]) {
+        self.buf.clear();
+        let take = bytes.len().min(MAX_LINE);
+        self.buf.extend_from_slice(&bytes[..take]);
+        self.cursor = self.buf.len();
+    }
+
+    fn record_current_in_history(&mut self) {
+        let entry = String::from(self.as_str().trim());
+        if entry.is_empty() {
+            return;
+        }
+        if self.history.len() == MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(entry);
+    }
+
+    /// Returns the current buffer contents as a UTF-8 slice.
+    pub fn as_str(&self) -> &str {
+        // Every accepted byte is verified printable ASCII (0x20..=0x7e).
+        core::str::from_utf8(&self.buf).unwrap_or("")
+    }
+
+    /// Returns the current byte/character cursor position within the line.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Clears the active editing buffer while retaining command history.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.cursor = 0;
+        self.history_index = None;
+        self.draft.clear();
+        self.esc = EscState::Normal;
+    }
+
+    /// Lists retained commands from oldest to newest.
+    pub fn history(&self) -> Vec<&str> {
+        self.history.iter().map(String::as_str).collect()
+    }
+}
+
+/// Formats an ANSI line redraw sequence placing the cursor at `editor.cursor()`.
+pub fn format_redraw(prompt: &str, line: &str, cursor: usize) -> String {
+    let mut seq = String::with_capacity(prompt.len() + line.len() + 16);
+    seq.push('\r');
+    seq.push_str(prompt);
+    seq.push_str(line);
+    seq.push_str("\x1b[K");
+    let tail = line.len().saturating_sub(cursor);
+    if tail > 0 {
+        let _ = write!(seq, "\x1b[{tail}D");
+    }
+    seq
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -146,6 +404,11 @@ pub use guest::SerialConsole;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{format, vec};
+
+    fn feed_bytes(editor: &mut LineEditor, bytes: &[u8]) -> Vec<LineEvent> {
+        bytes.iter().map(|&b| editor.feed(b)).collect()
+    }
 
     #[test]
     fn edits_backspace_and_handles_crlf_without_double_submit() {
@@ -157,9 +420,118 @@ mod tests {
         assert_eq!(editor.feed(b's'), LineEvent::Echo(b's'));
         assert_eq!(editor.feed(b'\r'), LineEvent::Submit);
         assert_eq!(editor.as_str(), "ps");
+        assert_eq!(editor.history(), vec!["ps"]);
         editor.clear();
         assert_eq!(editor.feed(b'\n'), LineEvent::Ignore);
         assert_eq!(editor.as_str(), "");
+    }
+
+    #[test]
+    fn cursor_motion_middle_insert_delete_home_and_end() {
+        let mut editor = LineEditor::new();
+        feed_bytes(&mut editor, b"helo");
+        assert_eq!(editor.as_str(), "helo");
+        assert_eq!(editor.cursor(), 4);
+
+        // Move left twice (between 'e' and 'l') and insert 'l'.
+        assert_eq!(
+            feed_bytes(&mut editor, b"\x1b[D\x1b[D"),
+            vec![
+                LineEvent::Ignore,
+                LineEvent::Ignore,
+                LineEvent::Redraw,
+                LineEvent::Ignore,
+                LineEvent::Ignore,
+                LineEvent::Redraw
+            ]
+        );
+        assert_eq!(editor.cursor(), 2);
+        assert_eq!(editor.feed(b'l'), LineEvent::Redraw);
+        assert_eq!(editor.as_str(), "hello");
+        assert_eq!(editor.cursor(), 3);
+
+        // Move right, then backspace removes the second 'l'.
+        feed_bytes(&mut editor, b"\x1b[C");
+        assert_eq!(editor.cursor(), 4);
+        assert_eq!(editor.feed(0x7f), LineEvent::Redraw);
+        assert_eq!(editor.as_str(), "helo");
+        assert_eq!(editor.cursor(), 3);
+
+        // Home, then Delete removes 'h'.
+        feed_bytes(&mut editor, b"\x1b[H");
+        assert_eq!(editor.cursor(), 0);
+        assert_eq!(
+            feed_bytes(&mut editor, b"\x1b[3~"),
+            vec![
+                LineEvent::Ignore,
+                LineEvent::Ignore,
+                LineEvent::Ignore,
+                LineEvent::Redraw
+            ]
+        );
+        assert_eq!(editor.as_str(), "elo");
+        assert_eq!(editor.cursor(), 0);
+
+        // End moves cursor back to end; appending echoes directly.
+        feed_bytes(&mut editor, b"\x1b[F");
+        assert_eq!(editor.cursor(), 3);
+        assert_eq!(editor.feed(b'!'), LineEvent::Echo(b'!'));
+        assert_eq!(editor.as_str(), "elo!");
+
+        // Redraw helper includes cursor-back escape when cursor is before end.
+        assert_eq!(
+            format_redraw("rustic> ", "hello", 2),
+            "\rrustic> hello\x1b[K\x1b[3D"
+        );
+    }
+
+    #[test]
+    fn ring_buffer_history_navigation_and_draft_preservation() {
+        let mut editor = LineEditor::new();
+        for cmd in ["help", "echo one", "ps"] {
+            feed_bytes(&mut editor, cmd.as_bytes());
+            assert_eq!(editor.feed(b'\n'), LineEvent::Submit);
+            editor.clear();
+        }
+        assert_eq!(editor.history(), vec!["help", "echo one", "ps"]);
+
+        // Start typing a draft, then walk up/down through history.
+        feed_bytes(&mut editor, b"mk");
+        feed_bytes(&mut editor, b"\x1b[A");
+        assert_eq!(editor.as_str(), "ps");
+        feed_bytes(&mut editor, b"\x1b[A");
+        assert_eq!(editor.as_str(), "echo one");
+        feed_bytes(&mut editor, b"\x1b[A");
+        assert_eq!(editor.as_str(), "help");
+        // Additional Up at oldest entry is ignored.
+        assert_eq!(editor.feed(0x1b), LineEvent::Ignore);
+        assert_eq!(editor.feed(b'['), LineEvent::Ignore);
+        assert_eq!(editor.feed(b'A'), LineEvent::Ignore);
+        assert_eq!(editor.as_str(), "help");
+
+        // Walk back down and recover draft.
+        feed_bytes(&mut editor, b"\x1b[B");
+        assert_eq!(editor.as_str(), "echo one");
+        feed_bytes(&mut editor, b"\x1b[B");
+        assert_eq!(editor.as_str(), "ps");
+        feed_bytes(&mut editor, b"\x1b[B");
+        assert_eq!(editor.as_str(), "mk");
+        assert_eq!(editor.cursor(), 2);
+    }
+
+    #[test]
+    fn history_evicts_oldest_entries_beyond_capacity() {
+        let mut editor = LineEditor::new();
+        for i in 0..(MAX_HISTORY + 5) {
+            let cmd = format!("cmd-{i}");
+            feed_bytes(&mut editor, cmd.as_bytes());
+            assert_eq!(editor.feed(b'\n'), LineEvent::Submit);
+            editor.clear();
+        }
+        let hist = editor.history();
+        assert_eq!(hist.len(), MAX_HISTORY);
+        assert_eq!(hist[0], "cmd-5");
+        assert_eq!(hist[MAX_HISTORY - 1], format!("cmd-{}", MAX_HISTORY + 4));
     }
 
     #[test]

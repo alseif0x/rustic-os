@@ -551,6 +551,23 @@ fn wire_protocol_frames_and_vmo_payloads_round_trip_and_reject_malformed() {
                 out_capacity: 4096,
             },
         },
+        VfsRequest {
+            request_id: 21,
+            payload: RequestPayload::AddClient {
+                endpoint_token: 0x0001_0007,
+                client_pid: 4,
+                rights: u64::from(VfsRights::ALL.bits()),
+                prefix_offset: 128,
+                prefix_len: 5,
+            },
+        },
+        VfsRequest {
+            request_id: 22,
+            payload: RequestPayload::SyncPath {
+                path_offset: 0,
+                path_len: 1,
+            },
+        },
     ];
 
     for req in requests {
@@ -575,6 +592,43 @@ fn wire_protocol_frames_and_vmo_payloads_round_trip_and_reject_malformed() {
     let mut bad_pad = requests[6].encode();
     bad_pad[56] = 1;
     assert_eq!(VfsRequest::decode(&bad_pad), Err(WireError::NonZeroPadding));
+
+    // Malformed AddClient frames (zero token, zero pid, unknown rights, empty prefix, padding).
+    let valid_add = requests[20].encode_words();
+    for bad_words in [
+        {
+            let mut w = valid_add;
+            w[2] = 0;
+            w
+        },
+        {
+            let mut w = valid_add;
+            w[3] = 0;
+            w
+        },
+        {
+            let mut w = valid_add;
+            w[4] = 1 << 20;
+            w
+        },
+        {
+            let mut w = valid_add;
+            w[5] = VmoSlice32 { offset: 0, len: 0 }.pack();
+            w
+        },
+    ] {
+        assert_eq!(
+            VfsRequest::decode_words(bad_words),
+            Err(WireError::InvalidValue)
+        );
+    }
+    let mut padded_add = valid_add;
+    padded_add[6] = 1;
+    assert_eq!(
+        VfsRequest::decode_words(padded_add),
+        Err(WireError::NonZeroPadding)
+    );
+
     let mut bad_reply_status = err_reply.encode();
     bad_reply_status[4..8].copy_from_slice(&999u32.to_le_bytes());
     assert_eq!(

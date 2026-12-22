@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Lean v2 bootstrap supervisor: launches the shell, serves bounded IPC queries,
-//! reaps children, and coordinates clean shutdown.
+//! Lean v2 bootstrap supervisor: launches core services (`virtio-blk-drv`,
+//! `vfs-srv`, `shell`), serves bounded IPC control requests, manages
+//! disk-loaded child processes, and coordinates clean shutdown.
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod control;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

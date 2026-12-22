@@ -87,6 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-edit"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-fat32"
 version = "0.1.0"
 
@@ -115,6 +122,7 @@ name = "rustic-sdk"
 version = "0.1.0"
 dependencies = [
  "rustic-abi",
+ "rustic-vfs",
 ]
 
 [[package]]

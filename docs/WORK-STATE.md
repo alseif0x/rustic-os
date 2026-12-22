@@ -4,10 +4,10 @@
 
 Updated 2026-12-22. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 (**M0 & M1 COMPLETE; Starting M2**)
+## Active Checkpoint — Architecture v2 (**M0, M1 & M2 COMPLETE; Starting M3**)
 
 - **Active branch:** `redesign/v2` (Draft PR #122)
-- **Active milestone:** **M2 — Ring-3 VFS, `RusticFS` CoW, `FAT32`/`tmpfs`, Disk ELF64, `std` Runtime, Real Shell & Editor** (M0 and **M1** [M1.1, M1.2, M1.3a, M1.3b] complete & verified; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
+- **Active milestone:** **M3 — `RBus`, `ADR-0002` Authority/TTL/O(1) Revocation/Snapshots, MCP over VirtIO & Dual Human/Agent OS** (M0, M1, and **M2** [M2.1, M2.2, M2.3] complete & verified; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -70,10 +70,17 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - Implemented isolated Ring-3 VFS daemon (`apps/vfs-srv`, zero `device` cap, mounting `RusticFS` over `apps/virtio-blk-drv` IPC+VMO and `TmpFs` at `/tmp`) and standalone disk-resident ELF64 utility (`apps/disk-probe`, NOT embedded in kernel, placed at `/bin/disk-probe.elf` by `rustic-mkfs`).
   - `cargo xtask check` + `python3 -m unittest discover -s tools/tests` (68/68 passed): passed.
   - Real `-smp 2` UEFI QEMU 2-boot `mode=vfs` verification (`vfs_runner.py` + `ok` + `shell`): passed in 4.79s across 2 separate VM boots (`RUSTIC VFS verified=1 phase=1/2 disk_elf=1 big_bytes=1048576 snap_rollback=1 tmpfs=1 corrupt_rejected=0/1 free_before=51178 free_after=51178`), including host `rustic-mkfs fsck`, exact 1 MiB SHA-256 verification, and CRC32C refusal on a host-corrupted disk block.
-- **Honest scope boundary:** M2.3 (`targets/x86_64-unknown-rustic.json` target spec + ergonomic `rustic_sdk::vfs` client + upgraded interactive `apps/shell` with pipes/redirection/history/jobs/FS/snapshots + disk-loaded native TUI editor `apps/edit`) and M3–M5 remain pending.
+  - Remote GitHub Actions CI on M2.2 (`e63d561`, PR #122): passed 2/2 (`check` 58s, `boot` 3m09s on Ubuntu 24.04 `-smp 2`, all 21 scenarios including 2-boot `vfs`).
+- **Observed local M2.3 checks — M2 COMPLETE (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4):**
+  - Published `targets/x86_64-unknown-rustic.json` (validated via `rustc --print cfg`) + `targets/README.md`; extended VFS wire (`VfsOp::AddClient = 20`, `VfsOp::SyncPath = 21`) & multi-client `apps/vfs-srv`; added ergonomic zero-copy VMO-backed `rustic_sdk::vfs::VfsClient`.
+  - Upgraded `apps/supervisor` (automatic `virtio-blk-drv` + `vfs-srv` bring-up with graceful no-disk fallback, `EXEC_VMO`/`KILL_CHILD`/`POLL_CHILD`/`WAIT_CHILD` with console handoff & RAII VMO cleanup) and `apps/shell` (ANSI cursor/arrow command history, quotes, pipelines `|` + `grep`/`wc`/`head`/`sort`, redirection `>`/`>>`/`<`, background jobs `&`/`jobs`/`kill`, full VFS & CoW `snap` commands, `exec`, `edit`).
+  - Built standalone disk-resident native Ring-3 TUI editor `apps/edit` (`/bin/edit.elf`, `#![no_std]` + `alloc` + `#![forbid(unsafe_code)]`, NOT embedded in kernel).
+  - `cargo xtask check` + `python3 -m unittest discover -s tools/tests` (68/68 passed): passed.
+  - Real `-smp 2` UEFI QEMU suite (**all 21 scenarios verified in 2m 9s**): `shell` passed in 3.03s exercising live `virtio-blk-drv` + `vfs-srv` + `shell` + pipes + redirects + CoW `snap create`/`rollback` + disk-loaded `/bin/edit.elf` TUI typing/Ctrl-S/Ctrl-Q + `history` + host `rustic-mkfs fsck` & file verification + zero leaked frames (`free_before=51102 free_after=51102`).
+- **Honest scope boundary:** M3 (`RBus` typed binary bus + `ADR-0002` authority/TTL/O(1) revocation/audit + Ring-3 VirtIO vsock/serial transport + external MCP adapter + dual human/agent verification) and M4–M5 remain pending.
 
-## Next Increment — M2.3 (Closes M2!)
+## Next Increment — M3.1 (`RBus` Core + `ADR-0002` Authority/Audit/MCP + Ring-3 VirtIO Channel Driver)
 
-1. Publish `targets/x86_64-unknown-rustic.json` target specification and add ergonomic `rustic_sdk::vfs::VfsClient` (zero-copy VMO-backed file, directory, and CoW snapshot client) plus multi-client `apps/vfs-srv` support.
-2. Upgrade `apps/supervisor` (starting `virtio-blk-drv` + `vfs-srv`, serving `SPAWN_ELF_VMO` disk execution with console handoff & job supervision) and `apps/shell` (ANSI arrow command history, pipelines `|` + `grep`/`wc`/`head`/`sort`, redirection `>`/`>>`/`<`, background jobs `&`/`jobs`/`kill`, full FS & CoW `snap` commands, `exec`, and `edit`).
-3. Build standalone disk-resident native TUI editor `apps/edit` (`/bin/edit.elf`, `#![forbid(unsafe_code)]`) and verify the full interactive shell + disk-loaded editor + CoW snapshot + `rustic-mkfs fsck` workflow live in UEFI QEMU `mode=shell`.
+1. Implement pure `#![no_std]` + `alloc` + `#![forbid(unsafe_code)]` `crates/rbus` (`rustic-rbus`): typed service/action/state schema registry (`list`/`describe`/`call`/`state`/`events`), full `ADR-0002` `AuthorityTable` (kernel-authenticated subjects, explicit resource/action grants without fixed tiers, separate autonomy/confirmation, bounded TTL, O(1) non-revivable revocation, optimistic concurrency, CoW snapshot binding), append-only structured `AuditLog`, binary VMO-backed wire protocol, and zero-dependency edge MCP JSON-RPC 2.0 translator.
+2. Implement isolated Ring-3 modern VirtIO 1.0 host↔guest channel driver (`apps/virtio-vsock-drv`) supporting both modern VirtIO 1.0 `virtio-vsock` (`0x1af4:0x1053`) and unprivileged TCG/CI-compatible modern VirtIO 1.0 `virtio-serial` (`0x1af4:0x1043` + `virtserialport` Unix socket) over M1.3b `rustic_sdk::hw` capabilities.
+3. Next in M3.2: Ring-3 `apps/rbus-broker` + unprivileged Ring-3 `apps/mcp-adapter` bridged over `virtio-vsock-drv`, live `shell` `rbus`/`grant`/`revoke`/`audit` commands, and Tier-2 QEMU `mode=rbus` proving concurrent external MCP client + manual shell editing, scoped workspace denial, optimistic version conflict, instant O(1) revocation, `RusticFS` O(1) snapshot rollback, and full audit log.

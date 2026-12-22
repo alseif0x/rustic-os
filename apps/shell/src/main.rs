@@ -4,8 +4,8 @@
 
 rustic_sdk::entry!(run);
 
-fn run(control: u64, supervisor: u64, _: u64) -> u64 {
-    rustic_shell::run(control, supervisor)
+fn run(control: u64, supervisor: u64, vfs_ep: u64) -> u64 {
+    rustic_shell::run(control, supervisor, vfs_ep)
 }
 
 #[panic_handler]

@@ -1,114 +1,582 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Command execution over a typed supervisor client and output writer.
-use crate::parser::Command;
+//! Shell command execution, pipelines, redirections, builtins, filters, and host tests.
+
+use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 use rustic_sdk::abi::{runtime, supervisor};
 
-/// Failure returned by a supervisor IPC query.
+use crate::{
+    fs_cmds::{self, ExecVmoBundle, ShellVfs, resolve_path},
+    jobs::{self, JobTable},
+    parser::{self, CommandLine, OutputRedirect, Stage},
+};
+
+/// Failure returned by a supervisor IPC query or control request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientError;
 
-/// Minimal supervisor IPC operations needed by shell commands.
+/// Outcome of a `supervisor::EXEC_VMO` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub pid: u64,
+    pub exit_kind: u64,
+    pub exit_code: u64,
+}
+
+/// Live or exited status returned by `supervisor::POLL_CHILD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildStatus {
+    Running,
+    Exited { exit_kind: u64, exit_code: u64 },
+}
+
+/// Supervisor IPC operations needed by shell commands.
 pub trait SupervisorClient {
     fn info(&mut self) -> Result<[u64; 8], ClientError>;
     fn process(&mut self, slot: u64) -> Result<[u64; 8], ClientError>;
     fn request_exit(&mut self) -> Result<(), ClientError>;
+    fn exec_vmo(&mut self, bundle: ExecVmoBundle, flags: u64) -> Result<ExecOutcome, ClientError>;
+    fn kill_child(&mut self, pid: u64) -> Result<(), ClientError>;
+    fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ClientError>;
 }
 
-/// Execute one parsed command. Returns `true` when the shell should exit.
-pub fn execute(
-    command: Command<'_>,
-    out: &mut impl Write,
-    sup: &mut impl SupervisorClient,
-) -> bool {
-    match command {
-        Command::Empty => false,
-        Command::Help => {
-            let _ = writeln!(out, "Commands:");
-            let _ = writeln!(out, "  help         Show available commands");
-            let _ = writeln!(out, "  echo <text>  Echo text back to the console");
-            let _ = writeln!(out, "  ps           List active processes");
-            let _ = writeln!(
-                out,
-                "  mem          Show free physical frames and heap pages"
-            );
-            let _ = writeln!(out, "  uptime       Show kernel ticks since boot");
-            let _ = writeln!(out, "  exit         Shut down cleanly");
-            false
-        }
-        Command::Echo(text) => {
-            let _ = writeln!(out, "{text}");
-            false
-        }
-        Command::Uptime => {
-            match sup.info() {
-                Ok(info) => {
-                    let _ = writeln!(out, "uptime: {} ticks", info[1]);
-                }
-                Err(ClientError) => {
-                    let _ = writeln!(out, "error: supervisor info unavailable");
-                }
-            }
-            false
-        }
-        Command::Mem => {
-            match sup.info() {
-                Ok(info) => {
-                    let _ = writeln!(
-                        out,
-                        "free_frames={} heap_pages={} ipc_channels={}",
-                        info[2], info[6], info[5]
-                    );
-                }
-                Err(ClientError) => {
-                    let _ = writeln!(out, "error: supervisor info unavailable");
-                }
-            }
-            false
-        }
-        Command::Ps => {
-            match sup.info() {
-                Ok(info) => {
-                    let capacity = info[3].min(64);
-                    let _ = writeln!(out, "PID  STATE    PREEMPT  PROGRAM");
-                    for slot in 0..capacity {
-                        let Ok(entry) = sup.process(slot) else {
-                            continue;
-                        };
-                        let pid = entry[1];
-                        if pid == 0 {
-                            continue;
-                        }
-                        let _ = writeln!(
-                            out,
-                            "{:<4} {:<8} {:<8} {}",
-                            pid,
-                            state_name(entry[2]),
-                            entry[5],
-                            program_name(entry[7])
-                        );
-                    }
-                }
-                Err(ClientError) => {
-                    let _ = writeln!(out, "error: supervisor process list unavailable");
-                }
-            }
-            false
-        }
-        Command::Exit => {
-            if sup.request_exit().is_ok() {
-                let _ = writeln!(out, "shutting down...");
-                true
-            } else {
-                let _ = writeln!(out, "error: shutdown refused");
-                false
-            }
-        }
-        Command::Unknown(text) => {
-            let _ = writeln!(out, "unknown command: {text} (try 'help')");
-            false
+/// Mutable shell session state (working directory and background job table).
+pub struct ShellState {
+    pub cwd: String,
+    pub jobs: JobTable,
+}
+
+impl Default for ShellState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShellState {
+    pub fn new() -> Self {
+        Self {
+            cwd: String::from("/"),
+            jobs: JobTable::new(),
         }
     }
+}
+
+/// Result of executing one shell input line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineResult {
+    pub output: Vec<u8>,
+    pub should_exit: bool,
+}
+
+/// Parses and executes one raw input line.
+pub fn execute_line(
+    line: &str,
+    state: &mut ShellState,
+    history: &[&str],
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+) -> LineResult {
+    match parser::parse(line) {
+        Ok(None) => LineResult {
+            output: Vec::new(),
+            should_exit: false,
+        },
+        Ok(Some(cmd_line)) => execute_command_line(&cmd_line, state, history, sup, vfs),
+        Err(err) => LineResult {
+            output: format!("parse error: {err}\n").into_bytes(),
+            should_exit: false,
+        },
+    }
+}
+
+/// Executes a parsed [`CommandLine`] with full pipeline and redirection support.
+pub fn execute_command_line(
+    cmd_line: &CommandLine,
+    state: &mut ShellState,
+    history: &[&str],
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+) -> LineResult {
+    if cmd_line.background {
+        let single = cmd_line.stages.len() == 1
+            && cmd_line.stages[0].stdin_file.is_none()
+            && cmd_line.stages[0].stdout_file.is_none()
+            && cmd_line.stages[0].argv.first().map(String::as_str) == Some("exec");
+        if !single {
+            return LineResult {
+                output: b"error: background '&' is only supported with 'exec'\n".to_vec(),
+                should_exit: false,
+            };
+        }
+        let mut out = Vec::new();
+        if let Err(err) = jobs::cmd_exec(
+            &state.cwd,
+            &cmd_line.stages[0].argv[1..],
+            true,
+            &mut state.jobs,
+            sup,
+            vfs,
+            &mut out,
+        ) {
+            out = format!("{err}\n").into_bytes();
+        }
+        return LineResult {
+            output: out,
+            should_exit: false,
+        };
+    }
+
+    let stage_count = cmd_line.stages.len();
+    let mut pipe_buf = Vec::new();
+
+    if let Some(ref raw_in) = cmd_line.stages[0].stdin_file {
+        if !vfs.available() {
+            return LineResult {
+                output: b"error: filesystem unavailable\n".to_vec(),
+                should_exit: false,
+            };
+        }
+        let path = match resolve_path(&state.cwd, raw_in) {
+            Ok(p) => p,
+            Err(e) => {
+                return LineResult {
+                    output: format!("redirect <: {raw_in}: {e}\n").into_bytes(),
+                    should_exit: false,
+                };
+            }
+        };
+        match vfs.read_to_vec(&path) {
+            Ok(bytes) => pipe_buf = bytes,
+            Err(e) => {
+                return LineResult {
+                    output: format!("redirect <: {path}: {e}\n").into_bytes(),
+                    should_exit: false,
+                };
+            }
+        }
+    }
+
+    let mut should_exit = false;
+    for (idx, stage) in cmd_line.stages.iter().enumerate() {
+        let mut stage_out = Vec::new();
+        let is_single = stage_count == 1;
+        match execute_stage(
+            stage,
+            &pipe_buf,
+            is_single,
+            state,
+            history,
+            sup,
+            vfs,
+            &mut stage_out,
+        ) {
+            Ok(exit_now) => {
+                if exit_now {
+                    should_exit = true;
+                }
+                pipe_buf = stage_out;
+            }
+            Err(err) => {
+                return LineResult {
+                    output: format!("{err}\n").into_bytes(),
+                    should_exit: false,
+                };
+            }
+        }
+
+        if idx + 1 == stage_count
+            && let Some(ref redir) = stage.stdout_file
+        {
+            if !vfs.available() {
+                return LineResult {
+                    output: b"error: filesystem unavailable\n".to_vec(),
+                    should_exit: false,
+                };
+            }
+            let (raw_out, append) = match redir {
+                OutputRedirect::Truncate(p) => (p.as_str(), false),
+                OutputRedirect::Append(p) => (p.as_str(), true),
+            };
+            let path = match resolve_path(&state.cwd, raw_out) {
+                Ok(p) => p,
+                Err(e) => {
+                    return LineResult {
+                        output: format!("redirect >: {raw_out}: {e}\n").into_bytes(),
+                        should_exit: false,
+                    };
+                }
+            };
+            if let Err(e) = vfs.write_all(&path, &pipe_buf, append) {
+                return LineResult {
+                    output: format!("redirect >: {path}: {e}\n").into_bytes(),
+                    should_exit: false,
+                };
+            }
+            pipe_buf.clear();
+        }
+    }
+
+    LineResult {
+        output: pipe_buf,
+        should_exit,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_stage(
+    stage: &Stage,
+    stdin: &[u8],
+    is_single: bool,
+    state: &mut ShellState,
+    history: &[&str],
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<bool, String> {
+    let cmd = stage.argv[0].as_str();
+    let args = &stage.argv[1..];
+
+    match cmd {
+        "help" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: help"));
+            }
+            write_help(out);
+            Ok(false)
+        }
+        "echo" => {
+            for (idx, arg) in args.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(arg.as_bytes());
+            }
+            out.push(b'\n');
+            Ok(false)
+        }
+        "uptime" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: uptime"));
+            }
+            let info = sup
+                .info()
+                .map_err(|_| String::from("error: supervisor info unavailable"))?;
+            let line = format!("uptime: {} ticks\n", info[1]);
+            out.extend_from_slice(line.as_bytes());
+            Ok(false)
+        }
+        "mem" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: mem"));
+            }
+            let info = sup
+                .info()
+                .map_err(|_| String::from("error: supervisor info unavailable"))?;
+            let line = format!(
+                "free_frames={} heap_pages={} ipc_channels={}\n",
+                info[2], info[6], info[5]
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(false)
+        }
+        "ps" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: ps"));
+            }
+            cmd_ps(sup, out)?;
+            Ok(false)
+        }
+        "exit" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: exit"));
+            }
+            if !is_single {
+                return Err(String::from("exit: cannot run inside a pipeline"));
+            }
+            sup.request_exit()
+                .map_err(|_| String::from("error: shutdown refused"))?;
+            out.extend_from_slice(b"shutting down...\n");
+            Ok(true)
+        }
+        "history" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: history"));
+            }
+            let mut text = String::new();
+            for (idx, entry) in history.iter().enumerate() {
+                let _ = writeln!(text, "{:>4}  {entry}", idx + 1);
+            }
+            out.extend_from_slice(text.as_bytes());
+            Ok(false)
+        }
+        "grep" => {
+            cmd_grep(&state.cwd, args, stdin, vfs, out)?;
+            Ok(false)
+        }
+        "wc" => {
+            cmd_wc(&state.cwd, args, stdin, vfs, out)?;
+            Ok(false)
+        }
+        "head" => {
+            cmd_head(&state.cwd, args, stdin, vfs, out)?;
+            Ok(false)
+        }
+        "sort" => {
+            cmd_sort(&state.cwd, args, stdin, vfs, out)?;
+            Ok(false)
+        }
+        "pwd" => {
+            fs_cmds::cmd_pwd(&state.cwd, args, out)?;
+            Ok(false)
+        }
+        "cd" => {
+            fs_cmds::cmd_cd(&mut state.cwd, args, vfs, is_single)?;
+            Ok(false)
+        }
+        "ls" => {
+            fs_cmds::cmd_ls(&state.cwd, args, vfs, out)?;
+            Ok(false)
+        }
+        "cat" => {
+            fs_cmds::cmd_cat(&state.cwd, args, stdin, vfs, out)?;
+            Ok(false)
+        }
+        "mkdir" => {
+            fs_cmds::cmd_mkdir(&state.cwd, args, vfs)?;
+            Ok(false)
+        }
+        "rm" => {
+            fs_cmds::cmd_rm(&state.cwd, args, vfs)?;
+            Ok(false)
+        }
+        "rmdir" => {
+            fs_cmds::cmd_rmdir(&state.cwd, args, vfs)?;
+            Ok(false)
+        }
+        "mv" => {
+            fs_cmds::cmd_mv(&state.cwd, args, vfs)?;
+            Ok(false)
+        }
+        "stat" => {
+            fs_cmds::cmd_stat(&state.cwd, args, vfs, out)?;
+            Ok(false)
+        }
+        "df" => {
+            fs_cmds::cmd_df(&state.cwd, args, vfs, out)?;
+            Ok(false)
+        }
+        "sync" => {
+            fs_cmds::cmd_sync(&state.cwd, args, vfs, out)?;
+            Ok(false)
+        }
+        "snap" => {
+            fs_cmds::cmd_snap(args, vfs, out)?;
+            Ok(false)
+        }
+        "exec" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "exec: pipelines and redirections are not supported",
+                ));
+            }
+            jobs::cmd_exec(&state.cwd, args, false, &mut state.jobs, sup, vfs, out)?;
+            Ok(false)
+        }
+        "edit" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "edit: requires interactive foreground console",
+                ));
+            }
+            jobs::cmd_edit(&state.cwd, args, sup, vfs, out)?;
+            Ok(false)
+        }
+        "jobs" => {
+            jobs::cmd_jobs(args, &mut state.jobs, sup, out)?;
+            Ok(false)
+        }
+        "kill" => {
+            jobs::cmd_kill(args, &mut state.jobs, sup, out)?;
+            Ok(false)
+        }
+        _ => Err(format!("unknown command: {cmd} (try 'help')")),
+    }
+}
+
+fn write_help(out: &mut Vec<u8>) {
+    let text = concat!(
+        "Commands:\n",
+        "  help                         Show available commands\n",
+        "  echo [text...]               Echo text (supports quotes, pipes, >, >>)\n",
+        "  ps                           List active processes\n",
+        "  mem                          Show free physical frames and heap pages\n",
+        "  uptime                       Show kernel ticks since boot\n",
+        "  history                      Show command history\n",
+        "  pwd / cd [path]              Print or change working directory\n",
+        "  ls [path] / cat [path...]    List directory entries or print file contents\n",
+        "  mkdir / rm / rmdir / mv      Create, remove, or rename files and directories\n",
+        "  stat <path> / df / sync      Inspect metadata, usage, or flush RusticFS\n",
+        "  snap <create|list|rollback|delete|diff>  Manage CoW snapshots\n",
+        "  grep / wc / head / sort      Text pipeline filters\n",
+        "  exec <elf> [arg] [&]         Execute disk-resident ELF64 binary\n",
+        "  edit <path>                  Open RusticEdit TUI text editor\n",
+        "  jobs / kill <pid>            List or terminate background jobs\n",
+        "  exit                         Shut down cleanly\n",
+    );
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn cmd_ps(sup: &mut impl SupervisorClient, out: &mut Vec<u8>) -> Result<(), String> {
+    let info = sup
+        .info()
+        .map_err(|_| String::from("error: supervisor process list unavailable"))?;
+    let capacity = info[3].min(64);
+    let mut text = String::new();
+    let _ = writeln!(text, "PID  STATE    PREEMPT  PROGRAM");
+    for slot in 0..capacity {
+        let Ok(entry) = sup.process(slot) else {
+            continue;
+        };
+        let pid = entry[1];
+        if pid == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            text,
+            "{:<4} {:<8} {:<8} {}",
+            pid,
+            state_name(entry[2]),
+            entry[5],
+            program_name(entry[7])
+        );
+    }
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn load_filter_input(
+    cwd: &str,
+    path_arg: Option<&str>,
+    stdin: &[u8],
+    vfs: &mut impl ShellVfs,
+    cmd: &str,
+) -> Result<Vec<u8>, String> {
+    match path_arg {
+        Some(raw) => {
+            if !vfs.available() {
+                return Err(format!("{cmd}: filesystem unavailable"));
+            }
+            let target = resolve_path(cwd, raw).map_err(|e| format!("{cmd}: {raw}: {e}"))?;
+            vfs.read_to_vec(&target)
+                .map_err(|e| format!("{cmd}: {target}: {e}"))
+        }
+        None => Ok(stdin.to_vec()),
+    }
+}
+
+fn cmd_grep(
+    cwd: &str,
+    args: &[String],
+    stdin: &[u8],
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(String::from("usage: grep <pattern> [path]"));
+    }
+    let pattern = args[0].as_str();
+    let bytes = load_filter_input(cwd, args.get(1).map(String::as_str), stdin, vfs, "grep")?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        if line.contains(pattern) {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    Ok(())
+}
+
+fn cmd_wc(
+    cwd: &str,
+    args: &[String],
+    stdin: &[u8],
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.len() > 1 {
+        return Err(String::from("usage: wc [path]"));
+    }
+    let bytes = load_filter_input(cwd, args.first().map(String::as_str), stdin, vfs, "wc")?;
+    let lines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let words = String::from_utf8_lossy(&bytes).split_whitespace().count();
+    let byte_count = bytes.len();
+    let line = format!("{lines} {words} {byte_count}\n");
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
+fn cmd_head(
+    cwd: &str,
+    args: &[String],
+    stdin: &[u8],
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (limit, path_arg): (usize, Option<&str>) = match args {
+        [] => (10, None),
+        [a] => match a.parse::<usize>() {
+            Ok(n) => (n, None),
+            Err(_) => (10, Some(a.as_str())),
+        },
+        [a, b] if a == "-n" => {
+            let n = b
+                .parse::<usize>()
+                .map_err(|_| format!("head: invalid line count '{b}'"))?;
+            (n, None)
+        }
+        [a, b] => {
+            let n = a
+                .parse::<usize>()
+                .map_err(|_| format!("head: invalid line count '{a}'"))?;
+            (n, Some(b.as_str()))
+        }
+        [a, b, c] if a == "-n" => {
+            let n = b
+                .parse::<usize>()
+                .map_err(|_| format!("head: invalid line count '{b}'"))?;
+            (n, Some(c.as_str()))
+        }
+        _ => return Err(String::from("usage: head [n] [path]")),
+    };
+
+    let bytes = load_filter_input(cwd, path_arg, stdin, vfs, "head")?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines().take(limit) {
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    Ok(())
+}
+
+fn cmd_sort(
+    cwd: &str,
+    args: &[String],
+    stdin: &[u8],
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.len() > 1 {
+        return Err(String::from("usage: sort [path]"));
+    }
+    let bytes = load_filter_input(cwd, args.first().map(String::as_str), stdin, vfs, "sort")?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort();
+    for line in lines {
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    Ok(())
 }
 
 fn state_name(state: u64) -> &'static str {
@@ -126,6 +594,9 @@ fn program_name(program: u64) -> &'static str {
     match program {
         runtime::SUPERVISOR => "supervisor",
         runtime::SHELL => "shell",
+        runtime::VIRTIO_BLK_DRV => "virtio-blk-drv",
+        runtime::VFS_SRV => "vfs-srv",
+        supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }
 }
@@ -133,48 +604,426 @@ fn program_name(program: u64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{
+        collections::{BTreeMap, BTreeSet},
+        string::ToString,
+        vec,
+    };
+    use rustic_sdk::vfs::{
+        DiffEntry, DiffKind, DirEntry, FileKind, FsStats, SnapshotInfo, Stat, VfsError,
+    };
 
-    struct Buf {
-        data: [u8; 512],
-        len: usize,
+    #[derive(Clone)]
+    struct MockFsState {
+        dirs: BTreeSet<String>,
+        files: BTreeMap<String, Vec<u8>>,
     }
 
-    impl Buf {
+    struct MockVfs {
+        state: MockFsState,
+        snaps: BTreeMap<String, (u64, u64, MockFsState)>,
+        next_snap_id: u64,
+        generation: u64,
+        synced: usize,
+        next_vmo: u64,
+        last_exec_elf: Option<String>,
+        last_exec_arg: Option<Vec<u8>>,
+    }
+
+    impl MockVfs {
         fn new() -> Self {
+            let mut dirs = BTreeSet::new();
+            dirs.insert(String::from("/"));
+            dirs.insert(String::from("/bin"));
+            let mut files = BTreeMap::new();
+            files.insert(String::from("/bin/edit.elf"), b"\x7fELFedit".to_vec());
+            files.insert(
+                String::from("/bin/disk-probe.elf"),
+                b"\x7fELFprobe".to_vec(),
+            );
             Self {
-                data: [0; 512],
-                len: 0,
+                state: MockFsState { dirs, files },
+                snaps: BTreeMap::new(),
+                next_snap_id: 1,
+                generation: 1,
+                synced: 0,
+                next_vmo: 100,
+                last_exec_elf: None,
+                last_exec_arg: None,
             }
         }
 
-        fn as_str(&self) -> &str {
-            core::str::from_utf8(&self.data[..self.len]).unwrap()
+        fn parent_of(path: &str) -> &str {
+            match path.rfind('/') {
+                Some(0) | None => "/",
+                Some(idx) => &path[..idx],
+            }
+        }
+
+        fn name_of(path: &str) -> &str {
+            match path.rfind('/') {
+                Some(idx) => &path[idx + 1..],
+                None => path,
+            }
         }
     }
 
-    impl Write for Buf {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let bytes = s.as_bytes();
-            let take = bytes.len().min(self.data.len() - self.len);
-            self.data[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-            self.len += take;
+    impl ShellVfs for MockVfs {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn read_to_vec(&mut self, path: &str) -> Result<Vec<u8>, VfsError> {
+            if self.state.dirs.contains(path) {
+                return Err(VfsError::IsDirectory);
+            }
+            self.state
+                .files
+                .get(path)
+                .cloned()
+                .ok_or(VfsError::NotFound)
+        }
+
+        fn write_all(&mut self, path: &str, data: &[u8], append: bool) -> Result<(), VfsError> {
+            if self.state.dirs.contains(path) {
+                return Err(VfsError::IsDirectory);
+            }
+            let parent = Self::parent_of(path);
+            if !self.state.dirs.contains(parent) {
+                return Err(VfsError::NotFound);
+            }
+            let entry = self.state.files.entry(path.to_string()).or_default();
+            if !append {
+                entry.clear();
+            }
+            entry.extend_from_slice(data);
+            self.generation += 1;
             Ok(())
+        }
+
+        fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
+            if self.state.dirs.contains(path) {
+                return Ok(Stat {
+                    ino: 1,
+                    kind: FileKind::Directory,
+                    size: 0,
+                    blocks: 0,
+                    mode: 0o755,
+                    links: 2,
+                    generation: self.generation,
+                    created_tick: 0,
+                    modified_tick: 0,
+                });
+            }
+            let data = self.state.files.get(path).ok_or(VfsError::NotFound)?;
+            Ok(Stat {
+                ino: 2,
+                kind: FileKind::File,
+                size: data.len() as u64,
+                blocks: 1,
+                mode: 0o644,
+                links: 1,
+                generation: self.generation,
+                created_tick: 0,
+                modified_tick: 0,
+            })
+        }
+
+        fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>, VfsError> {
+            if self.state.files.contains_key(path) {
+                return Err(VfsError::NotDirectory);
+            }
+            if !self.state.dirs.contains(path) {
+                return Err(VfsError::NotFound);
+            }
+            let mut entries = Vec::new();
+            for d in &self.state.dirs {
+                if d != "/" && Self::parent_of(d) == path {
+                    entries.push(DirEntry {
+                        name: Self::name_of(d).to_string(),
+                        ino: 10,
+                        kind: FileKind::Directory,
+                        size: 0,
+                    });
+                }
+            }
+            for (f, data) in &self.state.files {
+                if Self::parent_of(f) == path {
+                    entries.push(DirEntry {
+                        name: Self::name_of(f).to_string(),
+                        ino: 20,
+                        kind: FileKind::File,
+                        size: data.len() as u64,
+                    });
+                }
+            }
+            Ok(entries)
+        }
+
+        fn mkdir(&mut self, path: &str) -> Result<u64, VfsError> {
+            if self.state.dirs.contains(path) || self.state.files.contains_key(path) {
+                return Err(VfsError::AlreadyExists);
+            }
+            if !self.state.dirs.contains(Self::parent_of(path)) {
+                return Err(VfsError::NotFound);
+            }
+            self.state.dirs.insert(path.to_string());
+            self.generation += 1;
+            Ok(10)
+        }
+
+        fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
+            if self.state.dirs.contains(path) {
+                return Err(VfsError::IsDirectory);
+            }
+            self.state.files.remove(path).ok_or(VfsError::NotFound)?;
+            self.generation += 1;
+            Ok(())
+        }
+
+        fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
+            if path == "/" {
+                return Err(VfsError::Busy);
+            }
+            if !self.state.dirs.contains(path) {
+                return Err(VfsError::NotFound);
+            }
+            let prefix = format!("{path}/");
+            if self.state.dirs.iter().any(|d| d.starts_with(&prefix))
+                || self.state.files.keys().any(|f| f.starts_with(&prefix))
+            {
+                return Err(VfsError::NotEmpty);
+            }
+            self.state.dirs.remove(path);
+            Ok(())
+        }
+
+        fn rename(&mut self, old: &str, new: &str) -> Result<(), VfsError> {
+            let data = self.state.files.remove(old).ok_or(VfsError::NotFound)?;
+            self.state.files.insert(new.to_string(), data);
+            Ok(())
+        }
+
+        fn sync_path(&mut self, _path: &str) -> Result<(), VfsError> {
+            self.synced += 1;
+            Ok(())
+        }
+
+        fn statfs(&mut self, _path: &str) -> Result<FsStats, VfsError> {
+            Ok(FsStats {
+                block_size: 4096,
+                total_blocks: 16384,
+                used_blocks: 128,
+                free_blocks: 16256,
+                generation: self.generation,
+                snapshot_count: self.snaps.len() as u32,
+            })
+        }
+
+        fn snap_create(&mut self, _path: &str, name: &str) -> Result<(u64, u64), VfsError> {
+            if self.snaps.contains_key(name) {
+                return Err(VfsError::SnapshotExists);
+            }
+            let id = self.next_snap_id;
+            self.next_snap_id += 1;
+            self.snaps
+                .insert(name.to_string(), (id, self.generation, self.state.clone()));
+            Ok((id, self.generation))
+        }
+
+        fn snap_list(&mut self, _path: &str) -> Result<Vec<SnapshotInfo>, VfsError> {
+            Ok(self
+                .snaps
+                .iter()
+                .map(|(name, (id, generation, _))| SnapshotInfo {
+                    id: *id,
+                    name: name.clone(),
+                    root_tree_block: 1,
+                    generation: *generation,
+                    created_tick: 0,
+                })
+                .collect())
+        }
+
+        fn snap_rollback(&mut self, _path: &str, name: &str) -> Result<(), VfsError> {
+            let (_, _, saved) = self
+                .snaps
+                .get(name)
+                .ok_or(VfsError::SnapshotNotFound)?
+                .clone();
+            self.state = saved;
+            self.generation += 1;
+            Ok(())
+        }
+
+        fn snap_delete(&mut self, _path: &str, name: &str) -> Result<(), VfsError> {
+            self.snaps.remove(name).ok_or(VfsError::SnapshotNotFound)?;
+            Ok(())
+        }
+
+        fn snap_diff(
+            &mut self,
+            _path: &str,
+            from: Option<&str>,
+            to: Option<&str>,
+        ) -> Result<Vec<DiffEntry>, VfsError> {
+            let lhs = match from {
+                Some(name) => {
+                    &self
+                        .snaps
+                        .get(name)
+                        .ok_or(VfsError::SnapshotNotFound)?
+                        .2
+                        .files
+                }
+                None => &self.state.files,
+            };
+            let rhs = match to {
+                Some(name) => {
+                    &self
+                        .snaps
+                        .get(name)
+                        .ok_or(VfsError::SnapshotNotFound)?
+                        .2
+                        .files
+                }
+                None => &self.state.files,
+            };
+            let mut out = Vec::new();
+            for (k, v) in rhs {
+                match lhs.get(k) {
+                    None => out.push(DiffEntry {
+                        path: k.clone(),
+                        ino: 2,
+                        kind: DiffKind::Added,
+                        file_kind: FileKind::File,
+                    }),
+                    Some(prev) if prev != v => out.push(DiffEntry {
+                        path: k.clone(),
+                        ino: 2,
+                        kind: DiffKind::Modified,
+                        file_kind: FileKind::File,
+                    }),
+                    _ => {}
+                }
+            }
+            for k in lhs.keys() {
+                if !rhs.contains_key(k) {
+                    out.push(DiffEntry {
+                        path: k.clone(),
+                        ino: 2,
+                        kind: DiffKind::Removed,
+                        file_kind: FileKind::File,
+                    });
+                }
+            }
+            Ok(out)
+        }
+
+        fn prepare_exec_vmos(
+            &mut self,
+            elf_path: &str,
+            arg: Option<&[u8]>,
+        ) -> Result<ExecVmoBundle, VfsError> {
+            let elf = self.state.files.get(elf_path).ok_or(VfsError::NotFound)?;
+            let elf_vmo = self.next_vmo;
+            self.next_vmo += 1;
+            let (arg_vmo, arg_len) = match arg {
+                Some(b) if !b.is_empty() => {
+                    let h = self.next_vmo;
+                    self.next_vmo += 1;
+                    (h, b.len())
+                }
+                _ => (0, 0),
+            };
+            self.last_exec_elf = Some(elf_path.to_string());
+            self.last_exec_arg = arg.map(|b| b.to_vec());
+            Ok(ExecVmoBundle {
+                elf_vmo,
+                elf_len: elf.len(),
+                arg_vmo,
+                arg_len,
+            })
         }
     }
 
     struct FakeSup {
         exited: bool,
+        next_pid: u64,
+        last_flags: Option<u64>,
+        poll_states: BTreeMap<u64, ChildStatus>,
+        killed: Vec<u64>,
+    }
+
+    impl FakeSup {
+        fn new() -> Self {
+            Self {
+                exited: false,
+                next_pid: 10,
+                last_flags: None,
+                poll_states: BTreeMap::new(),
+                killed: Vec::new(),
+            }
+        }
     }
 
     impl SupervisorClient for FakeSup {
         fn info(&mut self) -> Result<[u64; 8], ClientError> {
-            Ok([supervisor::OK, 123, 4096, 4, 2, 1, 0, 0])
+            Ok([supervisor::OK, 123, 4096, 8, 5, 3, 2, 0])
         }
 
         fn process(&mut self, slot: u64) -> Result<[u64; 8], ClientError> {
             match slot {
-                0 => Ok([supervisor::OK, 1, supervisor::STATE_BLOCKED, 0, 0, 5, 0, 0]),
-                1 => Ok([supervisor::OK, 2, supervisor::STATE_RUNNING, 0, 0, 2, 1, 1]),
+                0 => Ok([
+                    supervisor::OK,
+                    1,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    5,
+                    0,
+                    runtime::SUPERVISOR,
+                ]),
+                1 => Ok([
+                    supervisor::OK,
+                    2,
+                    supervisor::STATE_RUNNING,
+                    0,
+                    0,
+                    2,
+                    1,
+                    runtime::SHELL,
+                ]),
+                2 => Ok([
+                    supervisor::OK,
+                    3,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    1,
+                    1,
+                    runtime::VIRTIO_BLK_DRV,
+                ]),
+                3 => Ok([
+                    supervisor::OK,
+                    4,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    1,
+                    1,
+                    runtime::VFS_SRV,
+                ]),
+                4 => Ok([
+                    supervisor::OK,
+                    5,
+                    supervisor::STATE_RUNNING,
+                    0,
+                    0,
+                    0,
+                    1,
+                    supervisor::PROGRAM_DISK_APP,
+                ]),
                 _ => Ok([supervisor::OK, 0, 0, 0, 0, 0, 0, 0]),
             }
         }
@@ -183,35 +1032,249 @@ mod tests {
             self.exited = true;
             Ok(())
         }
+
+        fn exec_vmo(
+            &mut self,
+            _bundle: ExecVmoBundle,
+            flags: u64,
+        ) -> Result<ExecOutcome, ClientError> {
+            let pid = self.next_pid;
+            self.next_pid += 1;
+            self.last_flags = Some(flags);
+            if flags & supervisor::EXEC_FLAG_FOREGROUND == 0 {
+                self.poll_states.insert(pid, ChildStatus::Running);
+                Ok(ExecOutcome {
+                    pid,
+                    exit_kind: 0,
+                    exit_code: 0,
+                })
+            } else {
+                Ok(ExecOutcome {
+                    pid,
+                    exit_kind: supervisor::EXIT_CODE,
+                    exit_code: 0,
+                })
+            }
+        }
+
+        fn kill_child(&mut self, pid: u64) -> Result<(), ClientError> {
+            if pid <= 4 {
+                return Err(ClientError);
+            }
+            self.killed.push(pid);
+            self.poll_states.remove(&pid);
+            Ok(())
+        }
+
+        fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ClientError> {
+            self.poll_states.get(&pid).copied().ok_or(ClientError)
+        }
+    }
+
+    fn run_str(
+        line: &str,
+        state: &mut ShellState,
+        hist: &[&str],
+        sup: &mut FakeSup,
+        vfs: &mut MockVfs,
+    ) -> (String, bool) {
+        let res = execute_line(line, state, hist, sup, vfs);
+        (String::from_utf8(res.output).unwrap(), res.should_exit)
     }
 
     #[test]
-    fn executes_echo_ps_uptime_mem_and_exit() {
-        let mut sup = FakeSup { exited: false };
+    fn executes_existing_builtins_and_ps_programs() {
+        let mut state = ShellState::new();
+        let mut sup = FakeSup::new();
+        let mut vfs = MockVfs::new();
 
-        let mut out = Buf::new();
-        assert!(!execute(Command::Echo("hello-v2"), &mut out, &mut sup));
-        assert_eq!(out.as_str(), "hello-v2\n");
+        let (out, exit) = run_str("echo hello-v2", &mut state, &[], &mut sup, &mut vfs);
+        assert!(!exit);
+        assert_eq!(out, "hello-v2\n");
 
-        let mut out = Buf::new();
-        assert!(!execute(Command::Uptime, &mut out, &mut sup));
-        assert_eq!(out.as_str(), "uptime: 123 ticks\n");
+        let (out, _) = run_str("uptime", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(out, "uptime: 123 ticks\n");
 
-        let mut out = Buf::new();
-        assert!(!execute(Command::Mem, &mut out, &mut sup));
-        assert_eq!(
-            out.as_str(),
-            "free_frames=4096 heap_pages=0 ipc_channels=1\n"
+        let (out, _) = run_str("mem", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(out, "free_frames=4096 heap_pages=2 ipc_channels=3\n");
+
+        let (out, _) = run_str("ps", &mut state, &[], &mut sup, &mut vfs);
+        for name in [
+            "supervisor",
+            "shell",
+            "virtio-blk-drv",
+            "vfs-srv",
+            "disk-app",
+        ] {
+            assert!(out.contains(name), "missing {name} in:\n{out}");
+        }
+
+        let (out, _) = run_str(
+            "history",
+            &mut state,
+            &["help", "echo hello-v2"],
+            &mut sup,
+            &mut vfs,
+        );
+        assert!(out.contains("1  help"));
+        assert!(out.contains("2  echo hello-v2"));
+
+        let (out, exit) = run_str("exit", &mut state, &[], &mut sup, &mut vfs);
+        assert!(exit);
+        assert!(sup.exited);
+        assert!(out.contains("shutting down"));
+    }
+
+    #[test]
+    fn executes_pipelines_redirections_relative_paths_and_snapshots() {
+        let mut state = ShellState::new();
+        let mut sup = FakeSup::new();
+        let mut vfs = MockVfs::new();
+
+        run_str("mkdir /work", &mut state, &[], &mut sup, &mut vfs);
+        run_str("cd work", &mut state, &[], &mut sup, &mut vfs);
+        let (pwd, _) = run_str("pwd", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(pwd, "/work\n");
+
+        run_str("echo zeta > notes.txt", &mut state, &[], &mut sup, &mut vfs);
+        run_str(
+            "echo alpha >> notes.txt",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+        );
+        run_str(
+            "echo beta >> notes.txt",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
         );
 
-        let mut out = Buf::new();
-        assert!(!execute(Command::Ps, &mut out, &mut sup));
-        assert!(out.as_str().contains("supervisor"));
-        assert!(out.as_str().contains("shell"));
+        let (piped, _) = run_str(
+            "cat notes.txt | sort | head 2 | grep alpha | wc",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+        );
+        assert_eq!(piped, "1 1 6\n");
 
-        let mut out = Buf::new();
-        assert!(execute(Command::Exit, &mut out, &mut sup));
-        assert!(sup.exited);
-        assert!(out.as_str().contains("shutting down"));
+        let (from_in, _) = run_str("grep beta < notes.txt", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(from_in, "beta\n");
+
+        let (snap_out, _) = run_str("snap create v1", &mut state, &[], &mut sup, &mut vfs);
+        assert!(snap_out.contains("snapshot 'v1' created"));
+        let (snap_ls, _) = run_str("snap list", &mut state, &[], &mut sup, &mut vfs);
+        assert!(snap_ls.contains("v1"));
+
+        run_str(
+            "echo mutated > notes.txt",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+        );
+        let (diff, _) = run_str("snap diff v1", &mut state, &[], &mut sup, &mut vfs);
+        assert!(diff.contains("M file /work/notes.txt"));
+
+        run_str("snap rollback v1", &mut state, &[], &mut sup, &mut vfs);
+        let (restored, _) = run_str("cat /work/notes.txt", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(restored, "zeta\nalpha\nbeta\n");
+
+        let (snap_del, _) = run_str("snap delete v1", &mut state, &[], &mut sup, &mut vfs);
+        assert!(snap_del.contains("deleted snapshot 'v1'"));
+        let (snap_empty, _) = run_str("snap list", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(snap_empty, "(no snapshots)\n");
+
+        let (ls_out, _) = run_str("ls ..", &mut state, &[], &mut sup, &mut vfs);
+        assert!(ls_out.contains("work/"));
+        assert!(ls_out.contains("bin/"));
+
+        run_str("sync", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(vfs.synced, 1);
+
+        let (df_out, _) = run_str("df", &mut state, &[], &mut sup, &mut vfs);
+        assert!(df_out.contains("total_blocks=16384"));
+
+        run_str(
+            "mv notes.txt moved.txt",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+        );
+        let (stat_out, _) = run_str("stat moved.txt", &mut state, &[], &mut sup, &mut vfs);
+        assert!(stat_out.contains("path: /work/moved.txt"));
+        run_str("rm moved.txt", &mut state, &[], &mut sup, &mut vfs);
+        run_str("cd ..", &mut state, &[], &mut sup, &mut vfs);
+        run_str("rmdir work", &mut state, &[], &mut sup, &mut vfs);
+    }
+
+    #[test]
+    fn executes_edit_background_exec_jobs_and_kill() {
+        let mut state = ShellState::new();
+        let mut sup = FakeSup::new();
+        let mut vfs = MockVfs::new();
+
+        // `edit` launches `/bin/edit.elf` in foreground with console + VFS and resolved path arg.
+        run_str("mkdir /work", &mut state, &[], &mut sup, &mut vfs);
+        run_str("cd /work", &mut state, &[], &mut sup, &mut vfs);
+        let (out, _) = run_str("edit edited.txt", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(out, "");
+        assert_eq!(vfs.last_exec_elf.as_deref(), Some("/bin/edit.elf"));
+        assert_eq!(
+            vfs.last_exec_arg.as_deref(),
+            Some(b"/work/edited.txt".as_slice())
+        );
+        assert_eq!(
+            sup.last_flags,
+            Some(
+                supervisor::EXEC_FLAG_FOREGROUND
+                    | supervisor::EXEC_FLAG_CONSOLE
+                    | supervisor::EXEC_FLAG_VFS
+            )
+        );
+
+        // Background `exec ... &` records job without console flag.
+        let (bg_out, _) = run_str(
+            "exec /bin/disk-probe.elf seed1 &",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+        );
+        assert!(bg_out.contains("[1] pid=11"));
+        assert_eq!(sup.last_flags, Some(supervisor::EXEC_FLAG_VFS));
+
+        let (jobs_running, _) = run_str("jobs", &mut state, &[], &mut sup, &mut vfs);
+        assert!(jobs_running.contains("[1] pid=11 running"));
+
+        // Mark job exited and verify `jobs` reports completion and prunes it.
+        sup.poll_states.insert(
+            11,
+            ChildStatus::Exited {
+                exit_kind: supervisor::EXIT_CODE,
+                exit_code: 0,
+            },
+        );
+        let (jobs_done, _) = run_str("jobs", &mut state, &[], &mut sup, &mut vfs);
+        assert!(jobs_done.contains("exited (code=0)"));
+        let (jobs_empty, _) = run_str("jobs", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(jobs_empty, "(no jobs)\n");
+
+        // Launch another background job and kill it explicitly.
+        run_str(
+            "exec /bin/disk-probe.elf &",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+        );
+        let (kill_out, _) = run_str("kill 12", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(kill_out, "killed pid=12\n");
+        assert_eq!(sup.killed, vec![12]);
+        assert!(state.jobs.entries().is_empty());
     }
 }
