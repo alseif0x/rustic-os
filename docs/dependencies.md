@@ -2,7 +2,7 @@
 
 # Dependency and tool inventory
 
-Date: 2026-09-10. Reviewed by the implementing agent; no independent audit. Complements [LICENSING.md](LICENSING.md).
+Date: 2026-09-10 (tool baselines updated 2026-11-19). Reviewed by the implementing agent; no independent audit. Complements [LICENSING.md](LICENSING.md).
 
 Cargo.lock contains the original workspace packages, limine 0.5.0, bitflags 2.13.1 and the reviewed SHA-256 dependency graph below. Original code is Apache-2.0; dependency crates retain their licenses. The boot image includes Limine's BOOTX64.EFI and the project's ELF with separately linked application images; OVMF firmware remains external.
 

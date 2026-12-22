@@ -149,9 +149,9 @@ jobs:
           retention-days: 14
   v7:
     runs-on: ubuntu-24.04
-    # Disposable V7 workspace harnesses (read, launch, corrupt media, writes,
-    # retention, publication cuts, admissions, authority). They run beside the
-    # reference boot suite instead of after it so neither job outgrows its cap.
+    # All 18 disposable V7 workspace harnesses listed in tools/boot.py
+    # (V7_HARNESSES). They run beside the reference boot suite instead of after
+    # it so neither job outgrows its cap.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

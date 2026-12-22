@@ -2,7 +2,7 @@
 
 # Current work state
 
-Updated 2026-11-19. Replace this checkpoint rather than appending conversation history.
+Updated 2026-12-22. Replace this checkpoint rather than appending conversation history.
 
 ## Active order and authorization
 
@@ -20,8 +20,10 @@ See [STORAGE-POLICY.md](STORAGE-POLICY.md).
 Branch `v7-single-format`; native consumers and owner maintenance were committed
 and pushed as `344b6d7` and `52fca7a`; this default-manual increment follows them.
 Earlier commits: `38cc2ab`, `9b1e937`, `c693cea`, `58bfe10`, `b5f058d` and `5f9bc70`, based on
-`main` at `097b4df`. The block-probe increment is `72bb0d7`. Draft PR #121 was
-opened early so CI runs on this branch; no final-head CI or merge is claimed.
+`main` at `097b4df`. The block-probe increment is `72bb0d7`, followed by nine
+non-Rust CI, baseline, sandbox and policy commits (`af3c7ed..8ffdb0d`). Draft
+PR #121 carries this branch; CI run `44647847355` passed all five jobs on
+`8ffdb0d`, while final-head CI after legacy retirement and merge remain pending.
 #51 is closed; #52 remains open. Terminal parity traces to #22
 and requirement R02; this increment does not close that broader issue.
 
@@ -160,16 +162,64 @@ Native Kimi orchestration now uses K3.1 Pro high for coordination, Luna fast max
 for bounded implementation and Sol high for escalation/review. No quota savings,
 CI on a final head or merge is claimed.
 
+## CI stabilization and branch checkpoint (`af3c7ed..8ffdb0d`)
+
+Nine commits after `72bb0d7` (`af3c7ed..8ffdb0d`, zero `.rs` changes) recorded
+the revised 2026-11-19 parity rule and work order (`af3c7ed`), updated pinned
+Ubuntu 24.04 OVMF (`2024.02-2ubuntu0.10`, `f603644`) and Ubuntu 26.04 QEMU
+(`1:10.2.1+ds-1ubuntu3.3`, `e7b2dc0`), temporarily restored `legacy_disk.py` for
+remaining legacy acceptance harnesses (`8b976e3`), built `rustic-volume` offline
+for isolated `block-user` runs (`dd6b1de`, `e524d68`), aligned the `v7_launch`
+file-access policy-denial expectation and `EXECUTOR.md` margin note (`547c27e`,
+`30571e8`), and added apt download retries plus pull-request `cancel-in-progress`
+concurrency in `.github/workflows/check.yml` (`8ffdb0d`).
+
+Observed CI on `8ffdb0d` (GitHub Actions run `44647847355`, `pull_request`,
+2026-11-20): all five jobs passed — `check` (2m31s), `measurements` (5m34s),
+`sandbox` (18m39s), `boot` (19m06s), and `v7` (27m44s across all 18 V7
+harnesses). Local `python3 -m unittest discover -s tools/tests` passes 363
+runner unit tests. Fourteen stale local branches (and stale remote-tracking
+refs) already merged into `main` were pruned; local unmerged branch
+`jev-harness-evidence` (`77ad709`) was preserved for owner disposition. This
+documentation-and-cleanup commit has not yet completed final-head CI; PR #121
+remains Draft until `RUSTFS1` is removed.
+
 ## Next acceptance target
 
 Default manual behavior and the block probe are V7, but complete legacy-format
-retirement is pending. Classify each remaining legacy consumer (recovery,
-host/measurement and native acceptance) as behavior or legacy-layout only. Port
-the behavior scenarios to V7 with native evidence; record each layout-only
-scenario that is retired and why, instead of porting it. Then remove RUSTFS1.
-Do not claim one format before the implementation is gone, and do not drop a
-behavior scenario without a V7 counterpart. Draft PR #121 carries the branch;
-wait for every authoritative final-head CI job before merging to main. After
-the merge, storage is frozen except for reproduced defects. #22/#52 remain
-open; the COM2 MCP adapter (#39) follows the storage phase, then tasks
-usability on fresh volumes.
+retirement is pending (~11.3k pure-legacy Rust LOC across `crates/fs`,
+`crates/file-service`, and `apps/file-server`, plus small profile/bootstrap
+hooks in `apps/supervisor`, `apps/shell`, and `kernel`). Remaining legacy
+harnesses are classified under the 2026-11-19 parity rule:
+
+- **Port behavior scenarios to V7:** standalone `capacity_topology_test.py`,
+  `latency_test.py`, and `measure.py`; tasks suites (`tasks_write_test.py`,
+  `tasks_owner_test.py`, `tasks_owner_normal_test.py`, `tasks_{cases,preview,lifecycle}.py`);
+  remaining behavior gaps in `terminal-test` (`cases`, `authority_cases`,
+  `management_cases`, `read_cases`, `discovery_cases`, non-upgrade
+  `selection`/`lifecycle`/`negotiation`) and `recovery-test` (`inflight`,
+  `control`, `activity`, `saturation`, `lost_stop`, `scheduling_cases`
+  lost/revoked, `scheduling_authority`, `scheduled_failures`); and retarget
+  `tools/contracts/*-native` plus `tools/sandbox_support/verification.py`.
+- **Retire with `RUSTFS1` (do not port):** v1-to-v2 host recovery upgrades
+  (`provision.py` / `RUSTVOL1`), v2-to-v5 in-layout format upgrades and
+  pre-upgrade compatibility checks, and `RUSTFS1` 174-sector layout fixtures
+  (`legacy_disk.py`, `oracle.py`, `oracle_admission.py`, `failure.py`, 32 legacy
+  Rust test files in `crates/fs` and `crates/file-service`, and
+  `apps/file-server/tests/reply_fencing.rs`).
+- **Technical blockers to resolve during the port:** decouple `tasks_acceptance`
+  from `mode == "terminal-test"`; resolve the `kernel/src/block/observation.rs`
+  `hold-io` `skip <= 16` cap versus V7's 103-command publication; update
+  hardcoded legacy assertions in `contracts/*-native` and `export_failure.py`
+  (`MAX_BUNDLE = 8 MiB` vs 64 MiB V7 prefix); extract shared UART/protocol
+  helpers currently imported from legacy modules by nine `v7_*.py` modules; and
+  resolve `tools/measurement/workload.py`'s 25-file `OBJECTS=32` assumption
+  against V7's 256-node table.
+
+Then remove `RUSTFS1`, verify every authoritative CI job passes on the exact
+final PR #121 head, and merge to `main`. After the merge, storage is frozen
+except for reproduced defects. #22/#52 remain open; the COM2 MCP adapter (#39)
+follows the storage phase, then tasks usability on fresh volumes. Separate
+owner decision remains pending on Issue #1's 2026-11-19 scope proposal (v0.1/v0.2
+split, host serial relay for #23, and formal storage freeze; also audit #49,
+whose acceptance checkboxes are all checked while the issue remains open).

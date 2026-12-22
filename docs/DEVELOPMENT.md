@@ -87,7 +87,7 @@ The selected release and its pins are recorded in image and measurement metadata
 
 ## CI and negative testing
 
-.github/workflows/check.yml runs the same cargo xtask check on ubuntu-24.04 for every pull request and for pushes to `main` only, so a PR branch is not measured twice by a duplicate push run. Actions are pinned by SHA, the token has contents:read permissions, checkout does not persist credentials, and no project secrets are supplied. Toolchain versions, logs and the no_std library are retained as artifacts for 14 days. A separate job installs pinned QEMU/OVMF, tests the runner, boots all twenty-two scenarios, preserving images and evidence. The disposable V7 harnesses run as their own `v7` job (`python3 tools/boot.py v7`) beside that job (`python3 tools/boot.py test --skip-v7`), so neither outgrows its time cap; locally `python3 tools/boot.py test` still runs both in sequence. Ubuntu 24.04 remains the pinned CI reference; the local developer baseline on this machine is Ubuntu 26.04 and is checked against its own recorded package versions.
+.github/workflows/check.yml runs the same cargo xtask check on ubuntu-24.04 for every pull request and for pushes to `main` only, so a PR branch is not measured twice by a duplicate push run; newer pushes to the same pull request cancel superseded in-progress runs, while trunk `main` runs are never cancelled. Actions are pinned by SHA, the token has contents:read permissions, checkout does not persist credentials, and no project secrets are supplied. Toolchain versions, logs and the no_std library are retained as artifacts for 14 days. A separate job installs pinned QEMU/OVMF, tests the runner, boots all twenty-two scenarios, preserving images and evidence. All 18 disposable V7 harnesses run as their own `v7` job (`python3 tools/boot.py v7`) beside that job (`python3 tools/boot.py test --skip-v7`), so neither outgrows its time cap; locally `python3 tools/boot.py test` still runs both in sequence. Ubuntu 24.04 remains the pinned CI reference; the local developer baseline on this machine is Ubuntu 26.04 and is checked against its own recorded package versions.
 
 Next, tools/check-failure.sh introduces a deliberately failing test and requires cargo xtask check to reject it. The check identifies the expected marker so a compilation or tooling error cannot count as evidence. Run it only in a disposable checkout: it formats and temporarily adds the fixture, removing it on exit.
 
@@ -229,6 +229,13 @@ the child control-only with `start-staged PID exit`, reads the variant tag from
 variant digests and the unchanged volume digests in
 `artifacts/boot/terminal-v7-launch/`. `python3 tools/boot.py test` runs it
 after `tools/v7_read_test.py`.
+
+`python3 tools/v7_adopt_test.py` builds `rustic-volume` and the `terminal-v7`
+image once, provisions a fresh disposable V7 volume, adopts a storage-staged
+V7 `file-server` pair as the running file service (verifying manifest-identity
+refusals and service metadata), and verifies recovery back to the embedded file
+service. Evidence is stored in `artifacts/boot/terminal-v7-adopt/`, and
+`python3 tools/boot.py v7` runs it after `tools/v7_launch_test.py`.
 
 `python3 tools/v7_corrupt_test.py` builds the `terminal-v7` image and boots it
 twice on damaged temporary copies of a fresh V7 volume: one with a flipped ELF
@@ -383,10 +390,12 @@ The [measurement guide](MEASUREMENTS.md) defines the separate #20 protocol, metr
 The [native lifecycle negotiation](FILE-NEGOTIATION.md) extends the terminal
 mission with mounted support, exact contract digests, separate rights and current
 responder checks across service restart/reboot. Run `negotiation-native` against
-the resulting `artifacts/terminal-test/terminal.json`; the current host suites
-contain 81 contract tests and 180 runner tests. The direct/isolated VM inventories
-and evidence budgets are unchanged. Rebuild reviewed sandbox infrastructure
-after this harness change. Counts in earlier increment records are historical.
+the resulting `artifacts/terminal-test/terminal.json`. That increment recorded
+81 contract tests and 180 runner tests (the runner suite under `tools/tests` has
+since grown to 363 unit tests on `v7-single-format`). The direct/isolated VM
+inventories and evidence budgets are unchanged. Rebuild reviewed sandbox
+infrastructure after this harness change. Counts in earlier increment records
+below are historical.
 
 The selected-client mission also retains its own admission ID, rejects repeated
 mutation steps, preserves a human edit made between admission and scheduling, and
