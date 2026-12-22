@@ -80,6 +80,13 @@ name = "rustic-abi"
 version = "0.1.0"
 
 [[package]]
+name = "rustic-crypto"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "rustic-disk-probe"
 version = "0.1.0"
 dependencies = [
@@ -119,6 +126,18 @@ name = "rustic-mkfs"
 version = "0.1.0"
 dependencies = [
  "rustic-rusticfs",
+]
+
+[[package]]
+name = "rustic-net"
+version = "0.1.0"
+
+[[package]]
+name = "rustic-pkg"
+version = "0.1.0"
+dependencies = [
+ "rustic-crypto",
+ "sha2",
 ]
 
 [[package]]
@@ -186,6 +205,20 @@ dependencies = [
 
 [[package]]
 name = "rustic-virtio-blk-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-virtio-net-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-virtio-rng-drv"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",

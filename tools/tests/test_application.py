@@ -50,6 +50,11 @@ class ApplicationTests(unittest.TestCase):
 
         self.assertIn(("vfs-srv", "vfs-srv.manifest"), NATIVE_APPS)
         self.assertIn(("virtio-vsock-drv", "virtio-vsock-drv.manifest"), NATIVE_APPS)
+        self.assertIn(("virtio-rng-drv", "virtio-rng-drv.manifest"), NATIVE_APPS)
+        self.assertIn(("virtio-net-drv", "virtio-net-drv.manifest"), NATIVE_APPS)
+        for drv in ("virtio-rng-drv", "virtio-net-drv"):
+            drv_doc = tomllib.loads((ROOT / f"apps/{drv}/app.toml").read_text())
+            self.assertEqual(encode(drv_doc, bytes(32))[24:32], (1 | 2 | 32).to_bytes(8, "little"))
         self.assertIn(("rbus-broker", "rbus-broker.manifest"), NATIVE_APPS)
         self.assertIn(("mcp-adapter", "mcp-adapter.manifest"), NATIVE_APPS)
         vsock_doc = tomllib.loads((ROOT / "apps/virtio-vsock-drv/app.toml").read_text())

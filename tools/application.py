@@ -17,6 +17,8 @@ NATIVE_APPS = (
     ("shell", "shell.manifest"),
     ("virtio-blk-drv", "virtio-blk-drv.manifest"),
     ("virtio-vsock-drv", "virtio-vsock-drv.manifest"),
+    ("virtio-rng-drv", "virtio-rng-drv.manifest"),
+    ("virtio-net-drv", "virtio-net-drv.manifest"),
     ("vfs-srv", "vfs-srv.manifest"),
     ("rbus-broker", "rbus-broker.manifest"),
     ("mcp-adapter", "mcp-adapter.manifest"),
