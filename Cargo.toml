@@ -34,6 +34,7 @@ members = [
     "apps/browser-tab",
     "apps/desktop-term",
     "apps/files",
+    "apps/approvals",
     "tools/xtask",
     "tools/mkfs",
 ]

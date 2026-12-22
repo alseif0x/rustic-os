@@ -279,7 +279,7 @@ pub fn verify_local_text_glyphs(text: &str) -> u32 {
 /// Converts a [`WebPage`]'s semantic tree and painter's-order display list into
 /// the `ui.set_scene` `(nodes, cmds)` `RBus` values, including the top navigation toolbar.
 pub fn encode_page_scene(page: &WebPage, client_w: u32, client_h: u32) -> (Vec<Value>, Vec<Value>) {
-    encode_page_scene_with_toolbar(page, page.base_url(), false, client_w, client_h)
+    encode_page_scene_with_toolbar(page, page.base_url(), false, client_w, client_h, 0)
 }
 
 /// Converts a [`WebPage`] plus editable toolbar URL state into `ui.set_scene` `(nodes, cmds)`.
@@ -289,6 +289,7 @@ pub fn encode_page_scene_with_toolbar(
     url_focused: bool,
     client_w: u32,
     client_h: u32,
+    scroll_y: i32,
 ) -> (Vec<Value>, Vec<Value>) {
     let sem_nodes = page.semantic_nodes();
     let mut child_ids = Vec::with_capacity(sem_nodes.len() + 4);
@@ -366,7 +367,7 @@ pub fn encode_page_scene_with_toolbar(
         &["focus", "click"],
     ));
 
-    let y_offset = TOOLBAR_HEIGHT as i32;
+    let y_offset = (TOOLBAR_HEIGHT as i32).saturating_sub(scroll_y);
     for node in sem_nodes {
         nodes.push(encode_semantic_node(node, y_offset, !url_focused));
     }
@@ -873,6 +874,7 @@ struct TabSession {
     url_focused: bool,
     client_w: u32,
     client_h: u32,
+    scroll_y: i32,
     total_images: usize,
 }
 
@@ -889,7 +891,20 @@ impl TabSession {
             url_focused: false,
             client_w,
             client_h,
+            scroll_y: 0,
             total_images,
+        }
+    }
+
+    fn scroll_by(&mut self, dy: i32) -> bool {
+        let content_h = self.page.layout().content_height as i32;
+        let max_scroll = content_h.saturating_sub(self.page_h() as i32).max(0);
+        let next = self.scroll_y.saturating_add(dy).clamp(0, max_scroll);
+        if next != self.scroll_y {
+            self.scroll_y = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -915,6 +930,7 @@ impl TabSession {
         self.total_images = self.total_images.saturating_add(doc.cached_images.len());
         self.url_input = String::from(doc.page.base_url());
         self.url_focused = false;
+        self.scroll_y = 0;
         self.page = doc.page;
         self.current_html = doc.html;
         self.cached_images = doc.cached_images;
@@ -986,6 +1002,7 @@ fn push_scene(
         session.url_focused,
         session.client_w,
         session.client_h,
+        session.scroll_y,
     );
     let req = CallRequest {
         service: String::from("ui"),
@@ -1277,6 +1294,18 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     } else {
                         false
                     }
+                }
+                "scroll" => {
+                    if let Ok(delta) = arg.trim().parse::<i32>() {
+                        // Positive wheel delta scrolls up (decreases scroll_y); negative scrolls down.
+                        session.scroll_by(delta.saturating_mul(-32))
+                    } else {
+                        false
+                    }
+                }
+                "key" if matches!(arg, "PageUp" | "PageDown") => {
+                    let step = (session.page_h() as i32 / 2).max(64);
+                    session.scroll_by(if arg == "PageUp" { -step } else { step })
                 }
                 "focus" => {
                     if node_id == NODE_URL {

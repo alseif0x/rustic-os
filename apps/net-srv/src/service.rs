@@ -11,10 +11,10 @@ use alloc::vec::Vec;
 
 use rustic_crypto::{CryptoError, Tls13Client, parse_ca_bundle};
 use rustic_net::{
-    DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER, DHCP_SERVER_PORT, DhcpLease, EgressPolicy, EgressRule,
-    HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, Protocol, TcpState,
-    build_a_query, build_dhcp_discover, build_dhcp_request, encode_http_request, parse_a_response,
-    parse_dhcp_reply, parse_http_response_streaming, validate_redirect,
+    CookieJar, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER, DHCP_SERVER_PORT, DhcpLease, EgressPolicy,
+    EgressRule, HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, Protocol,
+    TcpState, build_a_query, build_dhcp_discover, build_dhcp_request, encode_http_request,
+    parse_a_response, parse_dhcp_reply, parse_http_response_streaming, resolve_redirect,
 };
 
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
@@ -58,6 +58,7 @@ pub struct NetService<N: NicTransport, R: RngTransport, C: ClockSource> {
     trust_anchors_der: Vec<Vec<u8>>,
     now_unix_secs: i64,
     dns_cache: BTreeMap<String, [u8; 4]>,
+    cookies: CookieJar,
     dns_server: [u8; 4],
     dhcp_acquired: bool,
     rx_scratch: Vec<u8>,
@@ -81,6 +82,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             trust_anchors_der: Vec::new(),
             now_unix_secs: 0,
             dns_cache: BTreeMap::new(),
+            cookies: CookieJar::new(),
             dns_server: GUEST_DNS,
             dhcp_acquired: false,
             rx_scratch: vec![0u8; MAX_ETH_FRAME_BYTES],
@@ -301,6 +303,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             Request::ClearEgress => {
                 self.policy.clear();
                 self.dns_cache.clear();
+                self.cookies.clear();
                 Reply::ok()
             }
             Request::DnsResolve {
@@ -480,6 +483,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
 
             let resp =
                 self.https_once(method, &host, target_ip, port, &path, &body, now_unix_secs)?;
+            for set_cookie in resp.headers_all("set-cookie") {
+                self.cookies
+                    .store_set_cookie(&host, &path, set_cookie, now_unix_secs);
+            }
 
             if !resp.is_redirect() {
                 return Ok(resp);
@@ -490,8 +497,8 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             let Some(location) = resp.header("location") else {
                 return Err(STATUS_REDIRECT_BLOCKED);
             };
-            let parsed =
-                validate_redirect(&self.policy, location).map_err(|_| STATUS_REDIRECT_BLOCKED)?;
+            let parsed = resolve_redirect(&self.policy, &host, port, location)
+                .map_err(|_| STATUS_REDIRECT_BLOCKED)?;
             if parsed.protocol != Protocol::Https {
                 return Err(STATUS_REDIRECT_BLOCKED);
             }
@@ -500,8 +507,9 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 method = HttpMethod::Get;
                 body.clear();
             }
+            let same_host = parsed.host == host;
             host = parsed.host;
-            explicit_ip = parsed.ip;
+            explicit_ip = parsed.ip.or(if same_host { Some(target_ip) } else { None });
             port = parsed.port;
             path = parsed.path;
         }
@@ -599,12 +607,18 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             }
 
             // 3. Encrypt and transmit HTTP/1.1 request (coalesced with Client Finished).
-            let http_req = match method {
+            let mut http_req = match method {
                 HttpMethod::Get => HttpRequest::get(host, path),
                 HttpMethod::Post => {
                     HttpRequest::post(host, path, "application/json", body.to_vec())
                 }
             };
+            if let Some(cookie_hdr) =
+                self.cookies
+                    .cookie_header_for(host, path, true, now_unix_secs)
+            {
+                http_req.headers.push((String::from("Cookie"), cookie_hdr));
+            }
             let raw_req = encode_http_request(&http_req);
             tls.write_app_data(&raw_req).map_err(map_crypto_error)?;
             let flight = tls.take_outgoing();

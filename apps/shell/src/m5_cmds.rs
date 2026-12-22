@@ -154,6 +154,43 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
+        "clip" => {
+            if rest.is_empty() {
+                let resp = rbus
+                    .call(&ui_request("clipboard_get", Vec::new()))
+                    .map_err(|e| format!("ui clip: {e}"))?;
+                if let Err(err) = resp.status {
+                    return Err(format!("ui clip: {}", ui_error_detail(&resp, err)));
+                }
+                let text = resp
+                    .payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let line = format!("clip={text}\n");
+                out.extend_from_slice(line.as_bytes());
+                Ok(())
+            } else {
+                let text = rest.join(" ");
+                let resp = rbus
+                    .call(&ui_request(
+                        "clipboard_set",
+                        vec![(String::from("text"), Value::Str(text))],
+                    ))
+                    .map_err(|e| format!("ui clip: {e}"))?;
+                if let Err(err) = resp.status {
+                    return Err(format!("ui clip: {}", ui_error_detail(&resp, err)));
+                }
+                let bytes = resp
+                    .payload
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let line = format!("clip set bytes={bytes}\n");
+                out.extend_from_slice(line.as_bytes());
+                Ok(())
+            }
+        }
         "windows" => {
             if !rest.is_empty() {
                 return Err(String::from("usage: ui windows"));

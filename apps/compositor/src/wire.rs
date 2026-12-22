@@ -24,6 +24,8 @@ pub const UI_OP_EXIT: u64 = 12;
 pub const UI_OP_CURSOR: u64 = 13;
 pub const UI_OP_RESIZE_WINDOW: u64 = 14;
 pub const UI_OP_POLL_LAUNCH: u64 = 15;
+pub const UI_OP_CLIPBOARD_SET: u64 = 16;
+pub const UI_OP_CLIPBOARD_GET: u64 = 17;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -194,6 +196,14 @@ pub enum Request {
         out_offset: u64,
         out_cap: u64,
     },
+    ClipboardSet {
+        in_offset: u64,
+        in_len: u64,
+    },
+    ClipboardGet {
+        out_offset: u64,
+        out_cap: u64,
+    },
     Exit,
 }
 
@@ -335,6 +345,13 @@ impl Request {
                 out_offset,
                 out_cap,
             } => [UI_OP_POLL_LAUNCH, out_offset, out_cap, 0, 0, 0, 0, 0],
+            Self::ClipboardSet { in_offset, in_len } => {
+                [UI_OP_CLIPBOARD_SET, in_offset, in_len, 0, 0, 0, 0, 0]
+            }
+            Self::ClipboardGet {
+                out_offset,
+                out_cap,
+            } => [UI_OP_CLIPBOARD_GET, out_offset, out_cap, 0, 0, 0, 0, 0],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -462,6 +479,20 @@ impl Request {
             }
             UI_OP_POLL_LAUNCH if words[2] != 0 => (
                 Self::PollLaunch {
+                    out_offset: words[1],
+                    out_cap: words[2],
+                },
+                3,
+            ),
+            UI_OP_CLIPBOARD_SET => (
+                Self::ClipboardSet {
+                    in_offset: words[1],
+                    in_len: words[2],
+                },
+                3,
+            ),
+            UI_OP_CLIPBOARD_GET if words[2] != 0 => (
+                Self::ClipboardGet {
                     out_offset: words[1],
                     out_cap: words[2],
                 },

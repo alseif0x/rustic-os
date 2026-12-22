@@ -1022,12 +1022,13 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         (800 - WindowChrome::STATUS_BAR_HEIGHT) as i32
     );
 
-    // Click each of the 4 locked taskbar launcher buttons at exact documented centers.
+    // Click each of the 5 locked taskbar launcher buttons at exact documented centers.
     let expected_clicks = [
         ("terminal", 44, 788),
         ("browser", 125, 788),
         ("files", 196, 788),
         ("notes", 260, 788),
+        ("guard", 324, 788),
     ];
     assert_eq!(LAUNCHER_BUTTONS.len(), expected_clicks.len());
     for (expected_id, cx, cy) in expected_clicks {
@@ -1050,12 +1051,12 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         });
     }
 
-    // Open window switcher pills start at x >= 298 and still activate windows cleanly.
+    // Open window switcher pills start at x >= 362 and still activate windows cleanly.
     let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 pill");
     let pill2 = desktop.taskbar_pill_rect(w2).expect("w2 pill");
-    assert_eq!(pill1.x, 298);
+    assert_eq!(pill1.x, 362);
     assert_eq!(pill1.w, 116);
-    assert_eq!(pill2.x, 298 + 116 + 4);
+    assert_eq!(pill2.x, 362 + 116 + 4);
     assert_eq!(desktop.active_window_id(), Some(w1));
 
     let cur = desktop.pointer();
@@ -1069,4 +1070,73 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     });
     assert_eq!(activated, vec![DesktopOutcome::WindowActivated(w2)]);
     assert_eq!(desktop.active_window_id(), Some(w2));
+}
+
+#[test]
+fn pointer_scroll_clipboard_shortcuts_and_aa_text_rendering() {
+    use rustic_ui::{
+        EV_REL, REL_WHEEL, decode_evdev, draw_text_aa,
+        input::{KEY_C, KEY_LEFTCTRL, KEY_V},
+    };
+
+    assert_eq!(
+        decode_evdev(EV_REL, REL_WHEEL, (-2i32) as u32),
+        Some(InputEvent::PointerScroll { delta: -2 })
+    );
+
+    let mut desktop = Desktop::new(800, 600);
+    let w1 = desktop
+        .open_window(10, String::from("Editor"), Rect::new(40, 40, 320, 200))
+        .unwrap();
+    let mut tree = SemanticTree::for_window("Editor", Rect::new(0, 0, 316, 172));
+    let mut input = SemanticNode::new(1, Role::TextInput, "url", Rect::new(8, 8, 280, 24));
+    input.value = String::from("https://rustic.test");
+    input.focused = true;
+    input.actions = vec![String::from("set_value")];
+    tree.add_node(0, input);
+    desktop.set_window_tree(w1, tree).unwrap();
+
+    // Scroll event routes to active window.
+    let scroll_out = desktop.handle_input(InputEvent::PointerScroll { delta: -3 });
+    assert_eq!(scroll_out.len(), 1);
+    assert!(matches!(
+        &scroll_out[0],
+        DesktopOutcome::Action(ev) if ev.window_id == w1 && ev.action == "scroll" && ev.arg == "-3"
+    ));
+
+    // Ctrl+C copies focused TextInput value; Ctrl+V pastes it back.
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTCTRL,
+        pressed: true,
+    });
+    let copy_out = desktop.handle_input(InputEvent::Key {
+        code: KEY_C,
+        pressed: true,
+    });
+    assert_eq!(desktop.clipboard(), "https://rustic.test");
+    assert!(matches!(
+        &copy_out[0],
+        DesktopOutcome::Action(ev) if ev.action == "clipboard_copy" && ev.arg == "https://rustic.test"
+    ));
+
+    let paste_out = desktop.handle_input(InputEvent::Key {
+        code: KEY_V,
+        pressed: true,
+    });
+    assert!(matches!(
+        &paste_out[0],
+        DesktopOutcome::Action(ev) if ev.action == "set_value" && ev.arg == "https://rustic.testhttps://rustic.test"
+    ));
+
+    // 2x anti-aliased rendering produces blended half-alpha edge pixels in addition to solid pixels.
+    let mut surface = Surface::new(128, 64, Color::BLACK);
+    let stats = draw_text_aa(&mut surface, 4, 4, Color::WHITE, "A/X", 2, None);
+    assert_eq!(stats.width, 3 * GLYPH_WIDTH * 2);
+    assert_eq!(stats.height, GLYPH_HEIGHT * 2);
+    assert_eq!(stats.replaced_count, 0);
+    let has_aa_gray = surface.pixels().iter().any(|&px| {
+        let r = (px >> 16) & 0xFF;
+        r > 10 && r < 245
+    });
+    assert!(has_aa_gray, "2x AA text should emit blended edge pixels");
 }

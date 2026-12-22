@@ -207,6 +207,132 @@ fn stats_only(text: &str) -> TextStats {
     }
 }
 
+/// Renders UTF-8 `text` at `scale` (`1` = 8x16 crisp bitmap; `2` = 16x32 edge-smoothed
+/// anti-aliased alpha-blended typography) onto `surface` at `(x, y)` clipped to `clip`.
+pub fn draw_text_aa(
+    surface: &mut Surface,
+    x: i32,
+    y: i32,
+    color: Color,
+    text: &str,
+    scale: u32,
+    clip: Option<Rect>,
+) -> TextStats {
+    let eff_scale = scale.clamp(1, 2);
+    if eff_scale == 1 {
+        return draw_text(surface, x, y, color, text, clip);
+    }
+    if text.is_empty() {
+        return TextStats::default();
+    }
+    let eff_clip = match clip {
+        Some(c) => match c.intersect(surface.bounds()) {
+            Some(vis) => vis,
+            None => {
+                let mut s = stats_only(text);
+                s.width = s.width.saturating_mul(eff_scale);
+                s.height = s.height.saturating_mul(eff_scale);
+                return s;
+            }
+        },
+        None => surface.bounds(),
+    };
+
+    let cell_w = GLYPH_WIDTH * eff_scale;
+    let cell_h = GLYPH_HEIGHT * eff_scale;
+    let mut cur_col: u32 = 0;
+    let mut max_col: u32 = 0;
+    let mut line: u32 = 0;
+    let mut codepoints: u32 = 0;
+    let mut replaced_count: u32 = 0;
+
+    for ch in text.chars() {
+        match ch {
+            '\r' => {}
+            '\n' => {
+                line = line.saturating_add(1);
+                cur_col = 0;
+            }
+            '\t' => {
+                cur_col = (cur_col / 4 + 1).saturating_mul(4);
+                max_col = max_col.max(cur_col);
+                codepoints = codepoints.saturating_add(1);
+            }
+            _ => {
+                codepoints = codepoints.saturating_add(1);
+                let glyph = lookup_glyph(ch);
+                if glyph.replaced {
+                    replaced_count = replaced_count.saturating_add(1);
+                }
+                let gx = x.saturating_add_unsigned(cur_col.saturating_mul(cell_w));
+                let gy = y.saturating_add_unsigned(line.saturating_mul(cell_h));
+                draw_glyph_aa2x(surface, gx, gy, color, &glyph.rows, eff_clip);
+                cur_col = cur_col.saturating_add(1);
+                max_col = max_col.max(cur_col);
+            }
+        }
+    }
+
+    TextStats {
+        width: max_col.saturating_mul(cell_w),
+        height: line.saturating_add(1).saturating_mul(cell_h),
+        codepoints,
+        replaced_count,
+    }
+}
+
+fn glyph_bit(rows: &[u8; 16], row: i32, col: i32) -> bool {
+    if !(0..16).contains(&row) || !(0..8).contains(&col) {
+        return false;
+    }
+    (rows[row as usize] & (0x80 >> col)) != 0
+}
+
+/// 2x supersampled edge-smoothing glyph rasterizer: fills solid interior sub-pixels at full
+/// alpha and alpha-blends diagonal staircase corners at 50% alpha for smooth anti-aliased edges.
+fn draw_glyph_aa2x(
+    surface: &mut Surface,
+    gx: i32,
+    gy: i32,
+    color: Color,
+    rows: &[u8; 16],
+    clip: Rect,
+) {
+    let cell = Rect::new(gx, gy, GLYPH_WIDTH * 2, GLYPH_HEIGHT * 2);
+    if cell.intersect(clip).is_none() {
+        return;
+    }
+    let half = Color::rgba(color.r, color.g, color.b, color.a / 2);
+    for r in 0..16i32 {
+        for c in 0..8i32 {
+            let center = glyph_bit(rows, r, c);
+            let up = glyph_bit(rows, r - 1, c);
+            let down = glyph_bit(rows, r + 1, c);
+            let left = glyph_bit(rows, r, c - 1);
+            let right = glyph_bit(rows, r, c + 1);
+            for sy in 0..2i32 {
+                let py = gy.saturating_add(r * 2 + sy);
+                if !(clip.y..clip.bottom()).contains(&py) {
+                    continue;
+                }
+                let v_edge = if sy == 0 { up } else { down };
+                for sx in 0..2i32 {
+                    let px = gx.saturating_add(c * 2 + sx);
+                    if !(clip.x..clip.right()).contains(&px) {
+                        continue;
+                    }
+                    let h_edge = if sx == 0 { left } else { right };
+                    if center {
+                        surface.set_pixel(px, py, color);
+                    } else if v_edge && h_edge {
+                        surface.set_pixel(px, py, half);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn draw_glyph_bitmap(
     surface: &mut Surface,
     gx: i32,

@@ -562,6 +562,18 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 required_action: ActionMask::ADMIN,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("clipboard_set"),
+                description: String::from("Store UTF-8 text in the desktop clipboard"),
+                required_action: ActionMask::WRITE,
+                params: vec![param("text", ParamType::Str, true, "Clipboard UTF-8 text")],
+            },
+            ActionDesc {
+                name: String::from("clipboard_get"),
+                description: String::from("Read current UTF-8 text from the desktop clipboard"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
         ],
     });
 
@@ -1172,6 +1184,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "cursor") => self.exec_ui_cursor(),
             ("ui", "resize") => self.exec_ui_resize(req),
             ("ui", "poll_launch") => self.exec_ui_poll_launch(caller),
+            ("ui", "clipboard_set") => self.exec_ui_clipboard_set(req),
+            ("ui", "clipboard_get") => self.exec_ui_clipboard_get(),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
@@ -2094,6 +2108,32 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("has_launch"), Value::Bool(has_launch)),
             (String::from("app"), Value::Str(app_name)),
         ]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    fn exec_ui_clipboard_set(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let text = match req.arg("text") {
+            Some(Value::Str(s)) => s.as_str(),
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_text"));
+            }
+        };
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let bytes = ui.clipboard_set(text).map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![(String::from("bytes"), Value::U64(bytes))]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    fn exec_ui_clipboard_get(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let text = ui.clipboard_get().map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![(String::from("text"), Value::Str(text))]);
         Ok((None, payload, String::from("service:ui")))
     }
 
@@ -3378,6 +3418,8 @@ mod tests {
                 "cursor",
                 "resize",
                 "poll_launch",
+                "clipboard_set",
+                "clipboard_get",
             ]
         );
     }
@@ -4176,6 +4218,7 @@ mod tests {
         trees: BTreeMap<u32, Vec<UiNode>>,
         events: BTreeMap<u32, Vec<(u32, String, String)>>,
         launches: Vec<String>,
+        clipboard: String,
         next_id: u32,
         blits: u64,
     }
@@ -4187,6 +4230,7 @@ mod tests {
                 trees: BTreeMap::new(),
                 events: BTreeMap::new(),
                 launches: Vec::new(),
+                clipboard: String::new(),
                 next_id: 1,
                 blits: 1,
             }
@@ -4421,6 +4465,15 @@ mod tests {
             } else {
                 Ok(Some(self.launches.remove(0)))
             }
+        }
+
+        fn clipboard_set(&mut self, text: &str) -> Result<u64, UiCallError> {
+            self.clipboard = String::from(text);
+            Ok(self.clipboard.len() as u64)
+        }
+
+        fn clipboard_get(&mut self) -> Result<String, UiCallError> {
+            Ok(self.clipboard.clone())
         }
     }
 

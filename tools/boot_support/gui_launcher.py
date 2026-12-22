@@ -85,6 +85,25 @@ def display_args_for(backend, vnc_port):
     raise ValueError(f"unsupported display backend: {backend!r}")
 
 
+def build_public_web_ca_bundle(local_ca_pem_path, max_bytes=30_000):
+    """Combine local test CA with common host public Root CAs (ISRG/DigiCert/GTS) up to `max_bytes`."""
+    out = Path(local_ca_pem_path).read_text(encoding="utf-8")
+    preferred = (
+        "/etc/ssl/certs/ISRG_Root_X1.pem",
+        "/etc/ssl/certs/ISRG_Root_X2.pem",
+        "/etc/ssl/certs/DigiCert_Global_Root_G2.pem",
+        "/etc/ssl/certs/GTS_Root_R1.pem",
+        "/etc/ssl/certs/GTS_Root_R4.pem",
+    )
+    for cert_path in preferred:
+        p = Path(cert_path)
+        if p.is_file():
+            pem = p.read_text(encoding="utf-8")
+            if len((out + pem).encode("utf-8")) <= max_bytes:
+                out += pem
+    return out
+
+
 def prepare_gui_disk(
     disk_path,
     mkfs_bin,
@@ -96,6 +115,8 @@ def prepare_gui_disk(
     staging_dir,
     *,
     files_elf=None,
+    approvals_elf=None,
+    ca_bundle_pem_text=None,
     valid_port=None,
     update_existing=False,
 ):
@@ -118,6 +139,10 @@ def prepare_gui_disk(
         rel_paths.append(WELCOME_REL_PATH)
     if files_elf is not None:
         rel_paths.append(desktop_runner.FILES_REL_PATH)
+    if approvals_elf is not None:
+        rel_paths.append(desktop_runner.APPROVALS_REL_PATH)
+    if ca_bundle_pem_text is not None:
+        rel_paths.append("etc/ssl/ca-bundle.pem")
     if valid_port is not None:
         rel_paths.append(desktop_runner.BROWSER_HOME_REL_PATH)
     for rel in rel_paths:
@@ -125,6 +150,10 @@ def prepare_gui_disk(
     shutil.copyfile(desktop_term_elf, staging / desktop_runner.DESKTOP_TERM_REL_PATH)
     if files_elf is not None:
         shutil.copyfile(files_elf, staging / desktop_runner.FILES_REL_PATH)
+    if approvals_elf is not None:
+        shutil.copyfile(approvals_elf, staging / desktop_runner.APPROVALS_REL_PATH)
+    if ca_bundle_pem_text is not None:
+        (staging / "etc/ssl/ca-bundle.pem").write_text(ca_bundle_pem_text, encoding="utf-8")
     shutil.copyfile(browser_tab_elf, staging / desktop_runner.BROWSER_TAB_REL_PATH)
     shutil.copyfile(edit_elf, staging / shell_runner.EDIT_REL_PATH)
     if not update_existing:
@@ -196,10 +225,13 @@ def _gui_web_handler(fixture_app):
     return handle
 
 
-def _bootstrap_desktop(shell, valid_port, deadline):
+def _bootstrap_desktop(shell, valid_port, deadline, *, public_web=False):
     """Configure TLS trust/egress and open Terminal, Files, and live HTTPS Browser side-by-side."""
     shell.wait_for(SHELL_PROMPT, deadline)
-    shell.run_command("net load-trust", deadline)
+    if public_web:
+        shell.run_command("net load-trust /etc/ssl/ca-bundle.pem rtc", deadline)
+    else:
+        shell.run_command("net load-trust", deadline)
     shell.run_command(f"net allow fixture.rustic.test https {valid_port}", deadline)
 
     shell.run_command(
@@ -263,12 +295,14 @@ def run(
     memory=image.DEFAULT_MEMORY_MIB,
     disk=None,
     fat_disk=None,
+    public_web=False,
 ):
     """Build `mode=desktop`, seed RusticFS + TLS fixture, and launch an interactive GUI VM."""
     uefi_image = Path(image.build("desktop", memory)).resolve()
     mkfs_path = vfs_runner.ensure_mkfs(ROOT)
     desktop_term_elf = shell_runner.locate_standalone_elf("desktop-term", ROOT)
     files_elf = shell_runner.locate_standalone_elf("files", ROOT)
+    approvals_elf = shell_runner.locate_standalone_elf("approvals", ROOT)
     browser_tab_elf = shell_runner.locate_standalone_elf("browser-tab", ROOT)
     edit_elf = shell_runner.locate_standalone_elf("edit", ROOT)
 
@@ -297,6 +331,9 @@ def run(
             else:
                 disk_path = temp_root / "rusticfs-gui.raw"
                 update_existing = False
+            ca_bundle_text = (
+                build_public_web_ca_bundle(pki["ca_bundle_pem"]) if public_web else None
+            )
             staging = temp_root / "seed"
             prepare_gui_disk(
                 disk_path,
@@ -308,6 +345,8 @@ def run(
                 pki["epoch_secs"],
                 staging,
                 files_elf=files_elf,
+                approvals_elf=approvals_elf,
+                ca_bundle_pem_text=ca_bundle_text,
                 valid_port=valid_srv.port,
                 update_existing=update_existing,
             )
@@ -383,7 +422,12 @@ def run(
             )
             shell = rbus_runner.SerialShellDriver(process.stdin, process.stdout.fileno())
             try:
-                _bootstrap_desktop(shell, valid_srv.port, time.monotonic() + BOOTSTRAP_TIMEOUT_SECS)
+                _bootstrap_desktop(
+                    shell,
+                    valid_srv.port,
+                    time.monotonic() + BOOTSTRAP_TIMEOUT_SECS,
+                    public_web=public_web,
+                )
                 print(
                     "RusticOS Interactive Desktop ready! Interact in the GUI window or type "
                     "serial shell commands below (Ctrl-C to shut down cleanly).",

@@ -115,6 +115,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-desktop-term",
             "-p",
             "rustic-files",
+            "-p",
+            "rustic-approvals",
             "--features",
             "native",
             "--target",

@@ -16,16 +16,17 @@ pub mod surface;
 
 pub use color::{Color, PixelFormat};
 pub use compositor::{
-    ActionEvent, Desktop, DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_WINDOWS,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, UiError, Window, WindowChrome, WindowSummary,
+    ActionEvent, Desktop, DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES,
+    MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, UiError, Window, WindowChrome, WindowSummary,
 };
 pub use font::{
-    GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, lookup_glyph, measure_text,
+    GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, draw_text_aa, lookup_glyph,
+    measure_text,
 };
 pub use input::{
     ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, EV_ABS, EV_KEY,
-    EV_REL, EV_SYN, InputEvent, KeyKind, Modifiers, MouseButton, PointerState, REL_X, REL_Y,
-    decode_evdev, draw_cursor, evdev_key_to_kind,
+    EV_REL, EV_SYN, InputEvent, KEY_PAGEDOWN, KEY_PAGEUP, KeyKind, Modifiers, MouseButton,
+    PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor, evdev_key_to_kind,
 };
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};

@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Live `-smp 2` UEFI QEMU `mode=desktop` verifier: GOP compositor (D1), VirtIO input (I1), M6 desktop UX & browser (W1-W5)."""
+import gzip
 import json
 from pathlib import Path
 import re
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import time
+import zlib
 from urllib.parse import parse_qs, urlsplit
 
 import environment
@@ -27,6 +30,8 @@ DESKTOP_TERM_REL_PATH = "bin/desktop-term.elf"
 DESKTOP_TERM_GUEST_PATH = "/bin/desktop-term.elf"
 FILES_REL_PATH = "bin/files.elf"
 FILES_GUEST_PATH = "/bin/files.elf"
+APPROVALS_REL_PATH = "bin/approvals.elf"
+APPROVALS_GUEST_PATH = "/bin/approvals.elf"
 WELCOME_REL_PATH = "work/welcome.txt"
 WELCOME_TEXT = (
     "Welcome to RusticOS Interactive Desktop!\n"
@@ -417,12 +422,42 @@ W4_HTML = (
 )
 
 
+def build_badge_png():
+    """Build a valid 8x8 RGB PNG using only Python stdlib (`zlib` + `struct`)."""
+    def chunk(ctype, data):
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    raw_rows = bytearray()
+    for _y in range(8):
+        raw_rows.append(0)  # Filter None
+        for x in range(8):
+            raw_rows.extend((220, 40, 60) if x < 4 else (30, 180, 90))
+    ihdr = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw_rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+M10_HTML = (
+    "<!DOCTYPE html><html><head><title>M10 Real Web</title></head><body>"
+    "<h1>M10 Gzip PNG</h1>"
+    "<p id=\"m10note\">Compressed HTTP/1.1 with PNG image</p>"
+    "<img src=\"/img/badge.png\" width=\"8\" height=\"8\" alt=\"PNG Badge\">"
+    "</body></html>"
+)
+
+
 class DesktopFixtureApp:
-    """Thread-safe local TLS 1.3 fixture handler for W1-W4 browser verification."""
+    """Thread-safe local TLS 1.3 fixture handler for W1-W4 and M10 browser verification."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._logo = build_logo_ppm_p3()
+        self._badge_png = build_badge_png()
         self.post_submissions = []
         self.get_queries = []
 
@@ -431,6 +466,19 @@ class DesktopFixtureApp:
         route = split.path
         if method == "GET" and route == "/img/logo.ppm":
             return "200 OK", ["Content-Type: image/x-portable-pixmap"], self._logo
+        if method == "GET" and route == "/img/badge.png":
+            return "200 OK", ["Content-Type: image/png"], self._badge_png
+        if method == "GET" and route == "/m10":
+            gz_body = gzip.compress(M10_HTML.encode("utf-8"))
+            return (
+                "200 OK",
+                [
+                    "Content-Type: text/html; charset=utf-8",
+                    "Content-Encoding: gzip",
+                    "Set-Cookie: rustic_session=m10ok; Path=/; Secure",
+                ],
+                gz_body,
+            )
         if method == "GET" and route == "/w1":
             return "200 OK", ["Content-Type: text/html; charset=utf-8"], W1_HTML.encode("utf-8")
         if method == "GET" and route == "/w2":
@@ -476,6 +524,7 @@ def prepare_desktop_disk(
     staging_dir,
     desktop_term_elf=None,
     files_elf=None,
+    approvals_elf=None,
     valid_port=None,
 ):
     """Format a 64 MiB RusticFS image containing desktop apps, seed files, and test TLS trust."""
@@ -490,6 +539,8 @@ def prepare_desktop_disk(
         rel_paths.append(DESKTOP_TERM_REL_PATH)
     if files_elf is not None:
         rel_paths.append(FILES_REL_PATH)
+    if approvals_elf is not None:
+        rel_paths.append(APPROVALS_REL_PATH)
     if valid_port is not None:
         rel_paths.append(BROWSER_HOME_REL_PATH)
     for rel in rel_paths:
@@ -499,6 +550,8 @@ def prepare_desktop_disk(
         shutil.copyfile(desktop_term_elf, staging / DESKTOP_TERM_REL_PATH)
     if files_elf is not None:
         shutil.copyfile(files_elf, staging / FILES_REL_PATH)
+    if approvals_elf is not None:
+        shutil.copyfile(approvals_elf, staging / APPROVALS_REL_PATH)
     (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
     if valid_port is not None:
         (staging / BROWSER_HOME_REL_PATH).write_text(
@@ -955,6 +1008,46 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     )
     checks["m6_files_clean_close"] = True
 
+    # --- M10: Desktop clipboard round-trip & taskbar [Guard] -> /bin/approvals.elf ---
+    clip_set = shell.run_command("ui clip hello-m10", deadline)
+    if "clip set bytes=9" not in clip_set:
+        raise RuntimeError(f"M10 ui clip set failed:\n{clip_set}")
+    clip_get = shell.run_command("ui clip", deadline)
+    if "clip=hello-m10" not in clip_get:
+        raise RuntimeError(f"M10 ui clip get failed:\n{clip_get}")
+    checks["m10_clipboard_ok"] = True
+
+    qmp.click(324, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    guard_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "Agent Guard" for w in wins),
+        "M10 taskbar [Guard] click spawning /bin/approvals.elf",
+        deadline,
+    )
+    guard_win = next(w for w in guard_wins if w["title"] == "Agent Guard")
+    _wait_for_tree(
+        shell,
+        guard_win["id"],
+        lambda nodes: any(n["role"] == "button" and n["name"] == "refresh" for n in nodes),
+        "M10 Agent Guard semantic controls",
+        deadline,
+    )
+    qmp.click(
+        guard_win["x"] + guard_win["w"] - 13,
+        guard_win["y"] + 14,
+        fb_w,
+        fb_h,
+        deadline=deadline,
+        pump=pump,
+    )
+    _wait_for_windows(
+        shell,
+        lambda wins: all(w["id"] != guard_win["id"] for w in wins),
+        "M10 Agent Guard [X] close click",
+        deadline,
+    )
+    checks["m10_guard_app_ok"] = True
+
     # --- Net trust & egress allow rules for valid + bad-cert fixtures ---
     trust_out = shell.run_command("net load-trust", deadline)
     if f"trust loaded epoch={epoch_secs}" not in trust_out:
@@ -1049,6 +1142,25 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         deadline,
     )
     checks["m6_browser_toolbar_nav"] = True
+
+    # --- M10: Navigate live tab to gzip-compressed HTML + PNG image + Set-Cookie (/m10) ---
+    m10_set = shell.run_command(
+        f"ui action {w1_win['id']} 9003 set_value {valid_base}/m10", deadline
+    )
+    if "action ok" not in m10_set:
+        raise RuntimeError(f"M10 browser URL set_value failed:\n{m10_set}")
+    m10_go = shell.run_command(f"ui action {w1_win['id']} 9004 click", deadline)
+    if "action ok" not in m10_go:
+        raise RuntimeError(f"M10 browser [Go] click failed:\n{m10_go}")
+    _wait_for_tree(
+        shell,
+        w1_win["id"],
+        lambda nodes: any("M10 Gzip PNG" in n["text"] for n in nodes)
+        and any(n["role"] == "image" and n["w"] == 8 and n["h"] == 8 for n in nodes),
+        "M10 gzip HTML + PNG image render",
+        deadline,
+    )
+    checks["m10_gzip_png_web_ok"] = True
 
     _close_and_wait_tab(shell, w1_win["id"], w1_pid, deadline)
 
@@ -1257,6 +1369,7 @@ def run(
         if files_elf is not None
         else shell_runner.locate_standalone_elf("files", ROOT)
     )
+    approvals_path = shell_runner.locate_standalone_elf("approvals", ROOT)
 
     config = environment.CONFIG
     memory = memory or guest_memory(metadata)
@@ -1316,6 +1429,7 @@ def run(
                 staging,
                 desktop_term_elf=term_path,
                 files_elf=files_path,
+                approvals_elf=approvals_path,
                 valid_port=valid_srv.port,
             )
 
