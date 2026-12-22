@@ -4,11 +4,16 @@
 //! Operates exclusively on validated byte slices with zero `unsafe` code;
 //! physical-to-virtual mapping belongs to the architecture memory owner.
 
+mod fadt;
 mod madt;
 mod mcfg;
 mod rsdp;
 mod tables;
 
+pub use fadt::{
+    AcpiPowerInfo, FADT_FLAG_RESET_REG_SUP, Fadt, GAS_SPACE_SYSTEM_IO, GAS_SPACE_SYSTEM_MEMORY,
+    GenericAddress, PM1_CNT_SLP_EN, S5SleepType, parse_aml_s5, parse_dsdt_s5, parse_fadt,
+};
 pub use madt::{IoApicEntry, IsoEntry, LocalApicEntry, Madt, parse_madt};
 pub use mcfg::{McfgEntry, parse_mcfg};
 pub use rsdp::{RSDP_V1_LEN, RSDP_V2_LEN, Rsdp, parse_rsdp};

@@ -10,7 +10,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 
 use crate::control::{
     self, ChildStatus, ControlError, ExecOutcome, ExecRequest, KernelControl, ProtectedPids,
-    ServiceEndpoints, SpawnRBusRequest, is_protected_pid,
+    ServiceEndpoints, ShutdownAction, SpawnRBusRequest, is_protected_pid,
 };
 use rustic_sdk::{
     Error,
@@ -575,7 +575,7 @@ pub fn run() -> u64 {
 
     let mut jobs = Vec::new();
     let mut pending_rbus = Vec::new();
-    serve(
+    let shutdown_action = serve(
         me,
         shell_pid,
         &channel,
@@ -599,6 +599,7 @@ pub fn run() -> u64 {
         vfs,
         jobs,
         pending_rbus,
+        shutdown_action,
     );
     0
 }
@@ -817,14 +818,27 @@ fn try_mount_secondary_fat32(me: u64, stack: &mut VfsStack, driver_id: u64) {
 }
 
 fn start_vfs_stack(me: u64) -> Option<VfsStack> {
-    let (mut stack, secondary_driver) =
-        if let Some(s) = try_start_primary_vfs(me, abi::VIRTIO_BLK_DRV) {
-            (s, abi::NVME_DRV)
-        } else {
-            let s = try_start_primary_vfs(me, abi::NVME_DRV)?;
-            (s, abi::VIRTIO_BLK_DRV)
-        };
-    try_mount_secondary_fat32(me, &mut stack, secondary_driver);
+    let candidates = [abi::VIRTIO_BLK_DRV, abi::NVME_DRV, abi::AHCI_DRV];
+    let mut primary_idx = None;
+    let mut stack = None;
+    for (idx, &driver_id) in candidates.iter().enumerate() {
+        if let Some(s) = try_start_primary_vfs(me, driver_id) {
+            primary_idx = Some(idx);
+            stack = Some(s);
+            break;
+        }
+    }
+    let mut stack = stack?;
+    let primary_idx = primary_idx?;
+    for (idx, &driver_id) in candidates.iter().enumerate() {
+        if idx == primary_idx {
+            continue;
+        }
+        try_mount_secondary_fat32(me, &mut stack, driver_id);
+        if stack.fat_blk_pid.is_some() {
+            break;
+        }
+    }
     Some(stack)
 }
 
@@ -1039,6 +1053,32 @@ fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack> {
     Some(McpStack { vsock_pid, mcp_pid })
 }
 
+fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64)> {
+    for driver_id in [abi::VIRTIO_NET_DRV, abi::E1000E_DRV] {
+        let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
+            continue;
+        };
+        let pid = spawned[0];
+        let Ok(pair) = runtime::control([abi::CONNECT, me, pid, 0, 0, 0, 0, 0]) else {
+            kill_and_reap(pid);
+            continue;
+        };
+        let (sup_ep, drv_ep) = (pair[0], pair[1]);
+        if runtime::control([abi::START, pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+            let _ = Endpoint::from_bootstrap(sup_ep).close();
+            kill_and_reap(pid);
+            continue;
+        }
+        let probe = Endpoint::from_bootstrap(sup_ep);
+        if probe_driver_info(&probe, pid) {
+            return Some((pid, sup_ep));
+        }
+        let _ = probe.close();
+        reap_with_grace(pid, SHUTDOWN_GRACE_TICKS);
+    }
+    None
+}
+
 fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
     // 1. Probe modern VirtIO 1.0 entropy driver (`virtio-rng-drv`, 0x1af4:0x1044).
     let rng_pid = runtime::control([abi::SPAWN, abi::VIRTIO_RNG_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
@@ -1059,40 +1099,14 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
         return None;
     }
 
-    // 2. Probe modern VirtIO 1.0 Ethernet driver (`virtio-net-drv`, 0x1af4:0x1041).
-    let Ok(net_drv_spawned) = runtime::control([abi::SPAWN, abi::VIRTIO_NET_DRV, 0, 0, 0, 0, 0, 0])
-    else {
+    // 2. Probe Ethernet NIC driver (`virtio-net-drv` or Intel `e1000e-drv`).
+    let Some((net_drv_pid, sup_net_ep)) = spawn_and_probe_net_driver(me) else {
         send_driver_exit(&rng_probe, RNG_OP_EXIT);
         let _ = rng_probe.close();
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
-    let net_drv_pid = net_drv_spawned[0];
-    let Ok(net_pair) = runtime::control([abi::CONNECT, me, net_drv_pid, 0, 0, 0, 0, 0]) else {
-        kill_and_reap(net_drv_pid);
-        send_driver_exit(&rng_probe, RNG_OP_EXIT);
-        let _ = rng_probe.close();
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    };
-    let (sup_net_ep, net_ep) = (net_pair[0], net_pair[1]);
-    if runtime::control([abi::START, net_drv_pid, net_ep, 0, 0, 0, 0, 0]).is_err() {
-        let _ = Endpoint::from_bootstrap(sup_net_ep).close();
-        kill_and_reap(net_drv_pid);
-        send_driver_exit(&rng_probe, RNG_OP_EXIT);
-        let _ = rng_probe.close();
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    }
     let net_probe = Endpoint::from_bootstrap(sup_net_ep);
-    if !probe_driver_info(&net_probe, net_drv_pid) {
-        let _ = net_probe.close();
-        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
-        send_driver_exit(&rng_probe, RNG_OP_EXIT);
-        let _ = rng_probe.close();
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    }
 
     // 3. Spawn isolated `net-srv` (no device capability), move both private driver endpoints
     //    exclusively to `net-srv`, and connect `(rbus-broker, net-srv)`.
@@ -1226,33 +1240,36 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
 }
 
 fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
-    let input_pid =
-        runtime::control([abi::SPAWN, abi::VIRTIO_INPUT_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
-    let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
-        kill_and_reap(input_pid);
-        return None;
-    };
-    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+    for driver_id in [abi::VIRTIO_INPUT_DRV, abi::XHCI_DRV] {
+        let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
+            continue;
+        };
+        let input_pid = spawned[0];
+        let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
+            kill_and_reap(input_pid);
+            continue;
+        };
+        let (sup_ep, drv_ep) = (pair[0], pair[1]);
 
-    // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
-    // the private endpoint exclusively to `compositor`.
-    if runtime::control([abi::START, input_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
-        let _ = Endpoint::from_bootstrap(sup_ep).close();
-        kill_and_reap(input_pid);
-        return None;
-    }
+        // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
+        // the private endpoint exclusively to `compositor`.
+        if runtime::control([abi::START, input_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+            let _ = Endpoint::from_bootstrap(sup_ep).close();
+            kill_and_reap(input_pid);
+            continue;
+        }
 
-    let probe_ep = Endpoint::from_bootstrap(sup_ep);
-    if !probe_driver_info(&probe_ep, input_pid) {
+        let probe_ep = Endpoint::from_bootstrap(sup_ep);
+        if probe_driver_info(&probe_ep, input_pid) {
+            return Some(InputDriverProbe {
+                pid: input_pid,
+                sup_ep,
+            });
+        }
         let _ = probe_ep.close();
         reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
     }
-
-    Some(InputDriverProbe {
-        pid: input_pid,
-        sup_ep,
-    })
+    None
 }
 
 fn teardown_input_probe(probe: InputDriverProbe) {
@@ -1441,7 +1458,7 @@ fn serve(
     services: ServiceEndpoints,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &mut Vec<PendingRBusChild>,
-) {
+) -> ShutdownAction {
     loop {
         match channel.receive() {
             Ok(message) => {
@@ -1449,7 +1466,7 @@ fn serve(
                 let response = if message.sender() != shell_pid {
                     control::Response {
                         reply: control::status(supervisor::DENIED),
-                        shutdown: false,
+                        shutdown: None,
                     }
                 } else if let Ok(words) = abi::decode(message.payload()) {
                     if !supervisor::validate_request(words) {
@@ -1464,7 +1481,7 @@ fn serve(
                         }
                         control::Response {
                             reply: control::status(supervisor::INVALID),
-                            shutdown: false,
+                            shutdown: None,
                         }
                     } else {
                         let mut ctrl = RuntimeControl {
@@ -1487,23 +1504,23 @@ fn serve(
                 } else {
                     control::Response {
                         reply: control::status(supervisor::INVALID),
-                        shutdown: false,
+                        shutdown: None,
                     }
                 };
                 if shell_dead {
-                    break;
+                    return ShutdownAction::Exit;
                 }
                 let encoded = abi::encode(response.reply);
                 if let Ok(reply) = Message::new(message.correlation(), &encoded) {
                     let _ = channel.send(&reply);
                 }
-                if response.shutdown {
-                    break;
+                if let Some(action) = response.shutdown {
+                    return action;
                 }
             }
             Err(Error::Ipc(ipc::Error::WouldBlock)) => {
                 if try_reap(shell_pid) {
-                    break;
+                    return ShutdownAction::Exit;
                 }
                 reap_launcher_jobs(jobs, rbus);
                 let gui_input_live = services.compositor_pid != 0 && input_drv_pid.is_some();
@@ -1519,10 +1536,10 @@ fn serve(
                     runtime::wait_set(&[channel.token()], wait_ticks),
                     Err(abi::Error::Closed)
                 ) {
-                    break;
+                    return ShutdownAction::Exit;
                 }
             }
-            Err(_) => break,
+            Err(_) => return ShutdownAction::Exit,
         }
     }
 }
@@ -1959,6 +1976,7 @@ fn shutdown(
     vfs: Option<VfsStack>,
     mut jobs: Vec<TrackedJob>,
     mut pending_rbus: Vec<PendingRBusChild>,
+    action: ShutdownAction,
 ) {
     let deadline = runtime::clock().saturating_add(SHUTDOWN_GRACE_TICKS);
     while !try_reap(shell_pid) {
@@ -1988,7 +2006,12 @@ fn shutdown(
     shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
     shutdown_vfs_stack(vfs);
     reap_remaining(me);
-    let _ = runtime::control([abi::SHUTDOWN, 0, 0, 0, 0, 0, 0, 0]);
+    let control_op = match action {
+        ShutdownAction::Exit => abi::SHUTDOWN,
+        ShutdownAction::PowerOff => abi::POWER_OFF,
+        ShutdownAction::Reboot => abi::REBOOT,
+    };
+    let _ = runtime::control([control_op, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 fn reap_with_grace(pid: u64, grace_ticks: u64) {

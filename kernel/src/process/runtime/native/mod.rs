@@ -10,7 +10,7 @@ use super::{manager::Manager, record::Process, smp_sched, syscall::Action};
 use crate::arch::{interrupts, memory::Memory, pcie};
 use alloc::vec::Vec;
 use rustic_kernel::{acpi::McfgEntry, hw::FramebufferDesc};
-pub(super) use session::Session;
+pub(super) use session::{Session, ShutdownMode};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch(
@@ -51,7 +51,7 @@ pub(crate) fn run(
     manager.session.supervisor = pid.0;
     manager.bootstrap(pid, [0, 0, 0]);
     let smp_stats = smp_sched::run_until(&mut manager, memory, |mgr| {
-        if mgr.session.shutdown {
+        if mgr.session.shutdown.is_some() {
             return true;
         }
         if matches!(
@@ -99,5 +99,9 @@ pub(crate) fn run(
         .unwrap();
         serial.flush();
     }
-    crate::arch::test_exit(0x10)
+    match manager.session.shutdown.unwrap_or(ShutdownMode::TestExit) {
+        ShutdownMode::TestExit => crate::arch::test_exit(0x10),
+        ShutdownMode::PowerOff => crate::arch::power::power_off(),
+        ShutdownMode::Reboot => crate::arch::power::reboot(),
+    }
 }

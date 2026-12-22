@@ -8,6 +8,7 @@ pub(crate) mod msr;
 pub(crate) mod pci;
 pub(crate) mod pcie;
 pub(crate) mod percpu;
+pub(crate) mod power;
 pub(crate) mod rtc;
 mod serial;
 pub(crate) mod smp;

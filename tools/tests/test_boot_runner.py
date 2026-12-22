@@ -177,7 +177,8 @@ class OutcomeTests(unittest.TestCase):
     def test_smp_evidence_requires_two_online_cpus_acpi_pcie_tsc_and_ipis(self):
         good = (
             "RUSTIC SMP verified=1 cpus=2 online=2 bsp_apic=0 lapic=1 ioapic=1 "
-            "madt_cpus=2 mcfg=1 pci_devices=4 tsc_khz=1000000 ipi_acks=1 tlb_shootdowns=2"
+            "madt_cpus=2 mcfg=1 pci_devices=4 tsc_khz=1000000 ipi_acks=1 tlb_shootdowns=2 "
+            "acpi_pm1a=1540 acpi_s5=1 acpi_reset=1"
         )
         self.assertTrue(smp_verified(good))
         self.assertFalse(smp_verified("RUSTIC SUCCESS component=boot build=abc"))
@@ -195,6 +196,8 @@ class OutcomeTests(unittest.TestCase):
             ("tsc_khz=1000000", "tsc_khz=0"),
             ("ipi_acks=1", "ipi_acks=0"),
             ("tlb_shootdowns=2", "tlb_shootdowns=0"),
+            ("acpi_pm1a=1540", "acpi_pm1a=0"),
+            ("acpi_s5=1", "acpi_s5=0"),
         ]:
             self.assertFalse(smp_verified(good.replace(before, after, 1)), before)
 

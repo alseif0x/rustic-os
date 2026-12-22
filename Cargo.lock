@@ -80,6 +80,13 @@ name = "rustic-abi"
 version = "0.1.0"
 
 [[package]]
+name = "rustic-ahci-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-approvals"
 version = "0.1.0"
 dependencies = [
@@ -121,6 +128,13 @@ dependencies = [
 
 [[package]]
 name = "rustic-disk-probe"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-e1000e-drv"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
@@ -295,6 +309,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-virtio-gpu-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-virtio-input-drv"
 version = "0.1.0"
 dependencies = [
@@ -325,6 +346,13 @@ dependencies = [
 [[package]]
 name = "rustic-web"
 version = "0.1.0"
+
+[[package]]
+name = "rustic-xhci-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
 
 [[package]]
 name = "sha2"

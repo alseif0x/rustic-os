@@ -3,11 +3,19 @@
 //! testable on host.
 use rustic_sdk::abi::supervisor;
 
+/// Requested terminal action after supervisor cleanly tears down all services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownAction {
+    Exit,
+    PowerOff,
+    Reboot,
+}
+
 /// Outcome of handling one authenticated shell IPC request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Response {
     pub reply: [u64; 8],
-    pub shutdown: bool,
+    pub shutdown: Option<ShutdownAction>,
 }
 
 /// Validated parameters for an [`supervisor::EXEC_VMO`] request.
@@ -177,7 +185,7 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
     if !supervisor::validate_request(words) {
         return Response {
             reply: status(supervisor::INVALID),
-            shutdown: false,
+            shutdown: None,
         };
     }
     match words[0] {
@@ -194,11 +202,11 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     info[7],
                     0,
                 ],
-                shutdown: false,
+                shutdown: None,
             },
             Err(err) => Response {
                 reply: error_status(err),
-                shutdown: false,
+                shutdown: None,
             },
         },
         supervisor::PROCESS => match kernel.process(words[1]) {
@@ -214,16 +222,24 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     info[5],
                     info[6],
                 ],
-                shutdown: false,
+                shutdown: None,
             },
             Err(err) => Response {
                 reply: error_status(err),
-                shutdown: false,
+                shutdown: None,
             },
         },
         supervisor::EXIT => Response {
             reply: status(supervisor::OK),
-            shutdown: true,
+            shutdown: Some(ShutdownAction::Exit),
+        },
+        supervisor::POWER_OFF => Response {
+            reply: status(supervisor::OK),
+            shutdown: Some(ShutdownAction::PowerOff),
+        },
+        supervisor::REBOOT => Response {
+            reply: status(supervisor::OK),
+            shutdown: Some(ShutdownAction::Reboot),
         },
         supervisor::EXEC_VMO => {
             let req = ExecRequest {
@@ -245,28 +261,28 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                         0,
                         0,
                     ],
-                    shutdown: false,
+                    shutdown: None,
                 },
                 Err(err) => Response {
                     reply: error_status(err),
-                    shutdown: false,
+                    shutdown: None,
                 },
             }
         }
         supervisor::KILL_CHILD => match kernel.kill_child(words[1]) {
             Ok(()) => Response {
                 reply: status(supervisor::OK),
-                shutdown: false,
+                shutdown: None,
             },
             Err(err) => Response {
                 reply: error_status(err),
-                shutdown: false,
+                shutdown: None,
             },
         },
         supervisor::POLL_CHILD => match kernel.poll_child(words[1]) {
             Ok(ChildStatus::Running) => Response {
                 reply: [supervisor::OK, supervisor::STATE_RUNNING, 0, 0, 0, 0, 0, 0],
-                shutdown: false,
+                shutdown: None,
             },
             Ok(ChildStatus::Exited { kind, code }) => Response {
                 reply: [
@@ -279,11 +295,11 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     0,
                     0,
                 ],
-                shutdown: false,
+                shutdown: None,
             },
             Err(err) => Response {
                 reply: error_status(err),
-                shutdown: false,
+                shutdown: None,
             },
         },
         supervisor::WAIT_CHILD => match kernel.wait_child(words[1]) {
@@ -298,11 +314,11 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     0,
                     0,
                 ],
-                shutdown: false,
+                shutdown: None,
             },
             Err(err) => Response {
                 reply: error_status(err),
-                shutdown: false,
+                shutdown: None,
             },
         },
         supervisor::GET_SERVICES => match kernel.services() {
@@ -317,11 +333,11 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     svc.compositor_pid,
                     0,
                 ],
-                shutdown: false,
+                shutdown: None,
             },
             Err(err) => Response {
                 reply: error_status(err),
-                shutdown: false,
+                shutdown: None,
             },
         },
         supervisor::SPAWN_RBUS => {
@@ -334,11 +350,11 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
             match kernel.spawn_rbus(req) {
                 Ok(child_pid) => Response {
                     reply: [supervisor::OK, child_pid, 0, 0, 0, 0, 0, 0],
-                    shutdown: false,
+                    shutdown: None,
                 },
                 Err(err) => Response {
                     reply: error_status(err),
-                    shutdown: false,
+                    shutdown: None,
                 },
             }
         }
@@ -354,16 +370,16 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     0,
                     0,
                 ],
-                shutdown: false,
+                shutdown: None,
             },
             Err(err) => Response {
                 reply: error_status(err),
-                shutdown: false,
+                shutdown: None,
             },
         },
         _ => Response {
             reply: status(supervisor::INVALID),
-            shutdown: false,
+            shutdown: None,
         },
     }
 }
@@ -498,21 +514,29 @@ mod tests {
         let mut kernel = FakeKernel::new();
 
         let info = handle([supervisor::INFO, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
-        assert!(!info.shutdown);
+        assert!(info.shutdown.is_none());
         assert_eq!(info.reply, [supervisor::OK, 42, 900, 16, 2, 1, 3, 0]);
 
         let proc_reply = handle([supervisor::PROCESS, 1, 0, 0, 0, 0, 0, 0], &mut kernel);
-        assert!(!proc_reply.shutdown);
+        assert!(proc_reply.shutdown.is_none());
         let expected_proc = [supervisor::OK, 2, supervisor::STATE_RUNNING, 0, 0, 7, 1, 1];
         assert_eq!(proc_reply.reply, expected_proc);
 
         let svc_reply = handle([supervisor::GET_SERVICES, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
-        assert!(!svc_reply.shutdown);
+        assert!(svc_reply.shutdown.is_none());
         assert_eq!(svc_reply.reply, [supervisor::OK, 77, 6, 5, 7, 10, 13, 0]);
 
         let exit = handle([supervisor::EXIT, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
-        assert!(exit.shutdown);
+        assert_eq!(exit.shutdown, Some(ShutdownAction::Exit));
         assert_eq!(exit.reply, status(supervisor::OK));
+
+        let poweroff = handle([supervisor::POWER_OFF, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
+        assert_eq!(poweroff.shutdown, Some(ShutdownAction::PowerOff));
+        assert_eq!(poweroff.reply, status(supervisor::OK));
+
+        let reboot = handle([supervisor::REBOOT, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
+        assert_eq!(reboot.shutdown, Some(ShutdownAction::Reboot));
+        assert_eq!(reboot.reply, status(supervisor::OK));
     }
 
     #[test]
@@ -526,7 +550,7 @@ mod tests {
             [supervisor::EXEC_VMO, 100, 4096, flags, 200, 14, 0, 0],
             &mut kernel,
         );
-        assert!(!exec.shutdown);
+        assert!(exec.shutdown.is_none());
         assert_eq!(
             exec.reply,
             [supervisor::OK, 9, supervisor::EXIT_CODE, 0, 0, 0, 0, 0]
@@ -662,35 +686,35 @@ mod tests {
             handle([99, 0, 0, 0, 0, 0, 0, 0], &mut kernel),
             Response {
                 reply: status(supervisor::INVALID),
-                shutdown: false,
+                shutdown: None,
             }
         );
         assert_eq!(
             handle([supervisor::INFO, 1, 0, 0, 0, 0, 0, 0], &mut kernel),
             Response {
                 reply: status(supervisor::INVALID),
-                shutdown: false,
+                shutdown: None,
             }
         );
         assert_eq!(
             handle([supervisor::GET_SERVICES, 1, 0, 0, 0, 0, 0, 0], &mut kernel),
             Response {
                 reply: status(supervisor::INVALID),
-                shutdown: false,
+                shutdown: None,
             }
         );
         assert_eq!(
             handle([supervisor::INFO, 0, 0, 0, 0, 0, 0, 0], &mut kernel),
             Response {
                 reply: status(supervisor::FAILED),
-                shutdown: false,
+                shutdown: None,
             }
         );
         assert_eq!(
             handle([supervisor::PROCESS, 16, 0, 0, 0, 0, 0, 0], &mut kernel),
             Response {
                 reply: status(supervisor::INVALID),
-                shutdown: false,
+                shutdown: None,
             }
         );
         assert_eq!(
@@ -709,7 +733,7 @@ mod tests {
             ),
             Response {
                 reply: status(supervisor::INVALID),
-                shutdown: false,
+                shutdown: None,
             }
         );
     }

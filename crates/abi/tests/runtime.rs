@@ -18,6 +18,8 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         (REAP, 2),
         (SHUTDOWN, 1),
         (DEVICE, 1),
+        (POWER_OFF, 1),
+        (REBOOT, 1),
     ] {
         let mut w = [0; 8];
         w[0] = op;
@@ -40,7 +42,15 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(VIRTIO_NET_DRV, 8);
     assert_eq!(NET_SRV, 9);
     assert_eq!(NVME_DRV, 10);
+    assert_eq!(COMPOSITOR, 11);
+    assert_eq!(VIRTIO_INPUT_DRV, 12);
+    assert_eq!(AHCI_DRV, 13);
+    assert_eq!(E1000E_DRV, 14);
+    assert_eq!(XHCI_DRV, 15);
+    assert_eq!(VIRTIO_GPU_DRV, 16);
     assert_eq!(SPAWN_ELF_VMO, 14);
+    assert_eq!(POWER_OFF, 15);
+    assert_eq!(REBOOT, 16);
 
     // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.
     let valid_elf_vmo = [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 0];
@@ -59,7 +69,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         assert_eq!(validate_control(invalid), Err(Error::Invalid));
     }
 
-    for unknown in [15, 16, 20, u64::MAX] {
+    for unknown in [17, 18, 20, u64::MAX] {
         assert_eq!(
             validate_control([unknown, 0, 0, 0, 0, 0, 0, 0]),
             Err(Error::Invalid)

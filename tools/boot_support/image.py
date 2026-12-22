@@ -123,6 +123,10 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
                 "nvme-drv",
                 "compositor",
                 "virtio-input-drv",
+                "ahci-drv",
+                "e1000e-drv",
+                "xhci-drv",
+                "virtio-gpu-drv",
             )
         },
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),

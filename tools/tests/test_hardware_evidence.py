@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for M11 bare-metal hardware driver evidence and host SATA oracle."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from boot_support.hardware_evidence import verified
+from boot_support.hardware_runner import (
+    SATA_SENTINEL,
+    SATA_SIZE,
+    hardware_device_args,
+    inspect_sata_disk,
+    pattern,
+)
+from boot_support.scenarios import EXPECTED, reached, records
+
+
+class HardwareEvidenceTests(unittest.TestCase):
+    def test_mode_hardware_registered_and_evidence_validated(self):
+        self.assertEqual(EXPECTED["hardware"], "success")
+        good = (
+            "RUSTIC HARDWARE verified=1 acpi_pm1a=1540 acpi_s5=1 acpi_reset=1 "
+            "ahci_sectors=65536 e1000e_dhcp=1 xhci_kbds=1 xhci_ptrs=1 "
+            "gpu_w=1280 gpu_h=800 gpu_flushes=1 reclaimed=1 "
+            "free_before=55000 free_after=55000"
+        )
+        self.assertTrue(verified(good, records))
+        self.assertTrue(reached("hardware", good))
+        self.assertFalse(verified(good + "\nRUSTIC PANIC boom", records))
+        for old, new in [
+            ("verified=1", "verified=0"),
+            ("acpi_pm1a=1540", "acpi_pm1a=0"),
+            ("acpi_s5=1", "acpi_s5=0"),
+            ("ahci_sectors=65536", "ahci_sectors=128"),
+            ("e1000e_dhcp=1", "e1000e_dhcp=0"),
+            ("xhci_kbds=1", "xhci_kbds=0"),
+            ("xhci_ptrs=1", "xhci_ptrs=0"),
+            ("gpu_flushes=1", "gpu_flushes=0"),
+            ("free_after=55000", "free_after=54999"),
+        ]:
+            self.assertFalse(verified(good.replace(old, new, 1), records), old)
+
+    def test_sata_disk_oracle_and_qemu_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = Path(tmp) / "sata.raw"
+            with disk.open("xb") as f:
+                f.truncate(SATA_SIZE)
+            inspect_sata_disk(disk, False)
+            with disk.open("r+b") as f:
+                f.seek(0)
+                f.write(SATA_SENTINEL)
+                for sec in range(8, 16):
+                    f.seek(sec * 512)
+                    f.write(pattern(sec))
+            inspect_sata_disk(disk, True)
+            args = hardware_device_args(disk)
+            self.assertIn("e1000e,netdev=hw_net0,mac=52:54:00:11:22:33", args)
+            self.assertIn("qemu-xhci,id=xhci0", args)
+            self.assertIn("virtio-gpu-pci,disable-legacy=on,disable-modern=off", args)
+
+
+if __name__ == "__main__":
+    unittest.main()
