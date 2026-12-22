@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
-    arch::{self, Serial},
+    arch::{self, Serial, memory::Memory},
     diagnostic,
 };
+use alloc::vec::Vec;
 use core::fmt::Write;
-use rustic_kernel::boot::BootMode;
+use rustic_kernel::{acpi, boot::BootMode};
 
 #[path = "limine.rs"]
 mod adapter;
@@ -78,6 +79,7 @@ pub(crate) fn run() -> ! {
         BootMode::Ok => {
             interrupts.verify();
             memory.verify();
+            verify_platform(&mut memory);
             crate::process::verify(&mut memory);
             if let Some(mut serial) = Serial::take() {
                 let _ = writeln!(
@@ -92,5 +94,128 @@ pub(crate) fn run() -> ! {
         BootMode::Exception | BootMode::GeneralProtection | BootMode::DoubleFault => {
             interrupts.fault(mode)
         }
+    }
+}
+
+const MAX_ACPI_TABLE_BYTES: usize = 1024 * 1024;
+const MAX_RSDP_BYTES: usize = 4096;
+
+fn read_acpi_table(memory: &mut Memory, physical: u64) -> Result<Vec<u8>, &'static str> {
+    let header_bytes = memory
+        .read_physical_bytes(physical, acpi::SDT_HEADER_LEN)
+        .map_err(|_| "acpi_header_read")?;
+    let header = acpi::sdt_header_unchecked(&header_bytes).map_err(|_| "acpi_header_invalid")?;
+    let length = header.length as usize;
+    if !(acpi::SDT_HEADER_LEN..=MAX_ACPI_TABLE_BYTES).contains(&length) {
+        return Err("acpi_table_length");
+    }
+    let table = memory
+        .read_physical_bytes(physical, length)
+        .map_err(|_| "acpi_table_read")?;
+    acpi::validate_sdt(&table).map_err(|_| "acpi_table_checksum")?;
+    Ok(table)
+}
+
+fn verify_platform(memory: &mut Memory) {
+    let raw_rsdp = adapter::rsdp_address().expect("missing Limine RSDP response");
+    let rsdp_phys = if raw_rsdp >= memory.hhdm() {
+        raw_rsdp - memory.hhdm()
+    } else {
+        raw_rsdp
+    };
+    let rsdp_v1 = memory
+        .read_physical_bytes(rsdp_phys, acpi::RSDP_V1_LEN)
+        .expect("read ACPI RSDP v1");
+    let rsdp_bytes = if rsdp_v1[15] >= 2 {
+        let v2 = memory
+            .read_physical_bytes(rsdp_phys, acpi::RSDP_V2_LEN)
+            .expect("read ACPI RSDP v2");
+        let declared = u32::from_le_bytes([v2[20], v2[21], v2[22], v2[23]]) as usize;
+        if (acpi::RSDP_V2_LEN + 1..=MAX_RSDP_BYTES).contains(&declared) {
+            memory
+                .read_physical_bytes(rsdp_phys, declared)
+                .expect("read ACPI extended RSDP")
+        } else {
+            v2
+        }
+    } else {
+        rsdp_v1
+    };
+    let rsdp = acpi::parse_rsdp(&rsdp_bytes).expect("parse ACPI RSDP");
+
+    let sdt_addresses = if let Some(xsdt_addr) = rsdp.xsdt_addr.filter(|&addr| addr != 0) {
+        let xsdt = read_acpi_table(memory, xsdt_addr).expect("read ACPI XSDT");
+        acpi::parse_xsdt_entries(&xsdt).expect("parse ACPI XSDT")
+    } else {
+        let rsdt = read_acpi_table(memory, rsdp.rsdt_addr).expect("read ACPI RSDT");
+        acpi::parse_rsdt_entries(&rsdt).expect("parse ACPI RSDT")
+    };
+
+    let mut madt = None;
+    let mut mcfg = None;
+    for addr in sdt_addresses {
+        if addr == 0 {
+            continue;
+        }
+        let Ok(header_bytes) = memory.read_physical_bytes(addr, acpi::SDT_HEADER_LEN) else {
+            continue;
+        };
+        let Ok(header) = acpi::sdt_header_unchecked(&header_bytes) else {
+            continue;
+        };
+        if header.signature == *b"APIC" && madt.is_none() {
+            let table = read_acpi_table(memory, addr).expect("read ACPI MADT");
+            madt = Some(acpi::parse_madt(&table).expect("parse ACPI MADT"));
+        } else if header.signature == *b"MCFG" && mcfg.is_none() {
+            let table = read_acpi_table(memory, addr).expect("read ACPI MCFG");
+            mcfg = Some(acpi::parse_mcfg(&table).expect("parse ACPI MCFG"));
+        }
+    }
+
+    let madt = madt.expect("missing ACPI MADT");
+    let madt_cpus = madt
+        .local_apics
+        .iter()
+        .filter(|entry| entry.usable())
+        .count();
+    let mcfg_entries = mcfg.unwrap_or_default();
+    let has_mcfg = !mcfg_entries.is_empty();
+
+    let apic_info = arch::apic::initialize(memory, &madt).expect("APIC initialization");
+    assert!(
+        apic_info.lapic_version != 0
+            && apic_info.ioapic_version != 0
+            && apic_info.ioapic_redirections >= 1
+            && apic_info.tsc_hz > 0,
+        "unexpected APIC hardware probe: id={} ver={} redirs={}",
+        apic_info.ioapic_id,
+        apic_info.ioapic_version,
+        apic_info.ioapic_redirections
+    );
+
+    let pci_devices = arch::pcie::enumerate(memory, &mcfg_entries);
+    let mp = adapter::mp_response().expect("missing Limine MP response");
+    let smp_report = arch::smp::bring_up(memory.kernel_root(), mp).expect("SMP bring-up");
+    assert!(
+        smp_report.verified && smp_report.concurrent_work > 0,
+        "SMP verification failed: {smp_report:?}"
+    );
+
+    if let Some(mut serial) = Serial::take() {
+        let _ = writeln!(
+            serial,
+            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={}",
+            u8::from(smp_report.verified),
+            smp_report.total_cpus,
+            smp_report.online,
+            apic_info.bsp_apic_id,
+            madt_cpus,
+            u8::from(has_mcfg),
+            pci_devices.len(),
+            arch::apic::tsc_khz(),
+            smp_report.ping_acks,
+            smp_report.tlb_shootdowns,
+        );
+        serial.flush();
     }
 }

@@ -2,10 +2,10 @@
 use super::{
     Error, cpu,
     physical::Physical,
-    tables::{self, ADDRESS, HUGE, PRESENT, USER, WRITE},
+    tables::{self, ADDRESS, HUGE, NX, PCD, PRESENT, PWT, USER, WRITE},
 };
 use core::marker::PhantomData;
-use rustic_kernel::memory::{PagePermissions, VirtualPage};
+use rustic_kernel::memory::{PAGE_SIZE, PagePermissions, VirtualPage, canonical};
 
 /// Owns its root and lower-half tables/data. Higher-half kernel tables are shared
 /// and must outlive every child. No borrowed data references escape this interface.
@@ -16,6 +16,10 @@ pub(super) struct AddressSpace {
 }
 
 impl AddressSpace {
+    pub(super) fn root(&self) -> u64 {
+        self.root
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.root == cpu::root()
     }
@@ -151,6 +155,71 @@ impl AddressSpace {
         result
     }
 
+    /// Maps one uncached (`PWT | PCD | NX`), writable MMIO page at `address`
+    /// backed by `physical` without allocating or owning `physical`.
+    /// On error, rolls back only newly allocated page-table levels.
+    pub(super) fn map_mmio_page(
+        &mut self,
+        memory: &mut Physical,
+        address: u64,
+        physical: u64,
+        user: bool,
+    ) -> Result<(), Error> {
+        if self.root == 0
+            || !canonical(address)
+            || !address.is_multiple_of(PAGE_SIZE)
+            || !physical.is_multiple_of(PAGE_SIZE)
+            || (physical & !ADDRESS) != 0
+        {
+            return Err(Error::InvalidAddress);
+        }
+        let valid_domain = if user {
+            !self.kernel && VirtualPage::new(address).is_some()
+        } else {
+            self.kernel && address >= 0xffff_8000_0000_0000
+        };
+        if !valid_domain {
+            return Err(Error::InvalidAddress);
+        }
+        if self.lookup(memory, address).is_some() {
+            return Err(Error::AlreadyMapped);
+        }
+        let branch_flags = PRESENT | WRITE | if user { USER } else { NX };
+        let leaf_flags = PRESENT | WRITE | PWT | PCD | NX | if user { USER } else { 0 };
+        let mut created = [(0, 0, 0); 3];
+        let mut count = 0;
+        let result = (|| {
+            let mut table = self.root;
+            for level in (2..=4).rev() {
+                let slot = tables::index(address, level);
+                let entry = memory.read(table, slot);
+                if entry & PRESENT == 0 {
+                    let child = memory.allocate_zeroed()?;
+                    memory.write(table, slot, child | branch_flags);
+                    created[count] = (table, slot, child);
+                    count += 1;
+                    table = child;
+                } else {
+                    if entry & HUGE != 0 {
+                        return Err(Error::CorruptTable);
+                    }
+                    table = entry & ADDRESS;
+                }
+            }
+            memory.write(table, tables::index(address, 1), physical | leaf_flags);
+            Ok(())
+        })();
+        if result.is_err() {
+            for &(parent, slot, child) in created[..count].iter().rev() {
+                memory.write(parent, slot, 0);
+                memory.release(child)?;
+            }
+        } else if cpu::root() == self.root {
+            cpu::invalidate(address);
+        }
+        result
+    }
+
     /// Removes the leaf PTE for `page` and frees empty lower page-table levels
     /// WITHOUT releasing the underlying physical data frame. Returns that frame.
     pub(super) fn unmap_keep_frame(
@@ -158,10 +227,19 @@ impl AddressSpace {
         memory: &mut Physical,
         page: VirtualPage,
     ) -> Result<u64, Error> {
-        if self.root == 0 {
+        self.unmap_address_keep_frame(memory, page.address())
+    }
+
+    /// Removes the leaf PTE at a canonical page-aligned `address` and frees
+    /// empty lower page-table levels WITHOUT releasing the mapped physical frame.
+    pub(super) fn unmap_address_keep_frame(
+        &mut self,
+        memory: &mut Physical,
+        address: u64,
+    ) -> Result<u64, Error> {
+        if self.root == 0 || !canonical(address) || !address.is_multiple_of(PAGE_SIZE) {
             return Err(Error::InvalidAddress);
         }
-        let address = page.address();
         let mut path = [(0, 0, 0); 3];
         let mut table = self.root;
         for (depth, level) in (2..=4).rev().enumerate() {

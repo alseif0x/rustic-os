@@ -13,6 +13,7 @@ import environment
 
 SHELL_PROMPT = "rustic> "
 SHELL_SCRIPT = ("help", "echo hello-v2", "ps", "uptime", "exit")
+SMP_CPUS = 2
 
 
 def run(image, timeout, *, classify, guest_memory, memory=None):
@@ -44,7 +45,7 @@ def run(image, timeout, *, classify, guest_memory, memory=None):
             "-cpu",
             config["cpu"],
             "-smp",
-            "1",
+            str(SMP_CPUS),
             "-m",
             f"{memory}M",
             "-drive",

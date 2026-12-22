@@ -47,6 +47,9 @@ unsafe extern "C" {
     fn rustic_isr_default();
     fn rustic_isr_128();
     fn rustic_isr_129();
+    fn rustic_isr_253();
+    fn rustic_isr_254();
+    fn rustic_isr_255();
 }
 
 /// Unique bootstrap caller, IF=0, owned GDT/TSS already loaded.
@@ -66,10 +69,26 @@ pub(super) unsafe fn initialize() {
         syscall.flags = 0xee; // Interrupt gate DPL=3, the only user-callable gate.
         core::ptr::addr_of_mut!(IDT[128]).write(syscall);
         core::ptr::addr_of_mut!(IDT[129]).write(Gate::new(rustic_isr_129 as *const () as u64, 0));
-        let descriptor = Descriptor {
-            limit: (size_of::<[Gate; 256]>() - 1) as u16,
-            base: core::ptr::addr_of!(IDT) as u64,
-        };
+        core::ptr::addr_of_mut!(IDT[253]).write(Gate::new(rustic_isr_253 as *const () as u64, 0));
+        core::ptr::addr_of_mut!(IDT[254]).write(Gate::new(rustic_isr_254 as *const () as u64, 0));
+        core::ptr::addr_of_mut!(IDT[255]).write(Gate::new(rustic_isr_255 as *const () as u64, 0));
+        load_idt();
+    }
+}
+
+/// Load the shared resident IDT into the calling CPU's IDTR.
+///
+/// # Safety
+/// Caller executes at ring 0 with IF=0 after BSP `initialize()` populated `IDT`
+/// and after this CPU's owned GDT/TSS are installed.
+pub(crate) unsafe fn load_idt() {
+    let descriptor = Descriptor {
+        limit: (size_of::<[Gate; 256]>() - 1) as u16,
+        base: core::ptr::addr_of!(IDT) as u64,
+    };
+    // SAFETY: `IDT` is resident for the kernel lifetime, read-only after BSP
+    // initialization, and every gate points to valid ring-0 stub code.
+    unsafe {
         core::arch::asm!("lidt [{}]", in(reg) &descriptor, options(readonly, nostack));
     }
 }

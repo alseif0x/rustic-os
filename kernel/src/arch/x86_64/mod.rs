@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
+pub(crate) mod apic;
 pub(crate) mod fpu;
 pub(crate) mod interrupts;
 mod io;
 pub(crate) mod memory;
 pub(crate) mod msr;
 pub(crate) mod pci;
+pub(crate) mod pcie;
 pub(crate) mod percpu;
 mod serial;
+pub(crate) mod smp;
 
 pub(crate) use serial::Serial;
 

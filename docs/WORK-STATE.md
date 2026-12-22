@@ -7,7 +7,7 @@ Updated 2026-12-22. Replace this checkpoint rather than appending historical log
 ## Active Checkpoint — Architecture v2 Reset (M0)
 
 - **Active branch:** `redesign/v2` (Draft PR #122)
-- **Active milestone:** **M1 — Modern Multi-Core Capability Kernel & IPC** (M0, **M1.1**, and **M1.2** complete; starting **M1.3**; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
+- **Active milestone:** **M1 — Modern Multi-Core Capability Kernel & IPC** (M0, M1.1, M1.2, and **M1.3a** complete; starting **M1.3b**; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -48,10 +48,15 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - `cargo xtask check` + `python3 -m unittest discover -s tools/tests`: passed (host unit tests for `vmo`, `ring`, `thread`, `sdk` concurrent 256 KiB ring, and 53/53 Python tests).
   - Real QEMU UEFI boot (`ok` + `shell` + full 19-scenario suite): verified `vmo=1 ring_bytes=65536 threads=2` across two isolated Ring-3 processes with FNV-1a verification, `FS_BASE` TLS + `AtomicU64` + `join`, `vmos.live_counts() == (0, 0, 0)`, and `free_before == free_after` (zero leaked frames).
   - Remote GitHub Actions CI on M1.1 (`ac8f5b2`, PR #122): passed 2/2 (`check` 32s, `boot` 2m35s on Ubuntu 24.04).
-- **Honest scope boundary:** M1.3 (ACPI `MADT`/`MCFG`, `LAPIC`/`IOAPIC`/`TSC`, multi-vCPU SMP `-smp 2`, PCIe `ECAM` + `MSI-X`, Ring-3 hardware capabilities & modern VirtIO 1.0 `virtio-blk` driver) and M2–M5 remain pending.
+- **Observed local M1.3a checks (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4):**
+  - Implemented pure `#![forbid(unsafe_code)]` ACPI parser (`RSDP`/`XSDT`/`RSDT`/`MADT`/`MCFG`), pure PCIe config/BAR/capability decoder (`VirtioPciCap`, `MsixCap`, `MsiCap`), uncached kernel/user MMIO mapping (`PWT|PCD|NX`, PML4 slot 480 window), PCIe `ECAM` enumerator with legacy fallback, Limine `RsdpRequest`/`MpRequest`, per-CPU `CpuLocal`/GDT/TSS/IST, `LAPIC`/`IOAPIC`/`TSC`, and real AP SMP bring-up with directed ping (`0xFD`) and broadcast TLB shootdown (`0xFE`) IPIs.
+  - `cargo xtask check` + `python3 -m unittest discover -s tools/tests` (55/55 passed): passed.
+  - Real `-smp 2` QEMU UEFI suite (all 19 scenarios): verified `RUSTIC SMP verified=1 cpus=2 online=2 bsp_apic=0 lapic=1 ioapic=1 madt_cpus=2 mcfg=1 pci_devices=6 tsc_khz>0 ipi_acks=1 tlb_shootdowns=2`, plus `shell` on `-smp 2` with zero leaked frames.
+  - Remote GitHub Actions CI on M1.2 (`80001e9`, PR #122): passed 2/2 (`check` 33s, `boot` 2m43s on Ubuntu 24.04).
+- **Honest scope boundary:** M1.3b (Ring-3 hardware-capability isolation `MmioCap`/`IrqCap`/`DmaCap` and isolated Ring-3 modern VirtIO 1.0 `virtio-blk` driver with crash-containment/restart) and M2–M5 remain pending.
 
-## Next Increment — M1.3
+## Next Increment — M1.3b (Closes M1!)
 
-1. Parse ACPI `RSDP` -> `XSDT`/`RSDT` -> `MADT` and `MCFG` via Limine `RsdpRequest`; replace 8259 PIC/PIT with per-CPU `LAPIC` + `IOAPIC` + calibrated `TSC`/LAPIC timer.
-2. Bring up secondary CPUs via Limine `MpRequest` with per-CPU `CpuLocal`/GDT/TSS/IST/kernel stacks, spinlock-safe memory/scheduler synchronization, IPI TLB shootdowns, and `-smp 2` QEMU verification.
-3. Implement PCIe `ECAM` bus discovery + MSI-X/capability walking, Ring-3 hardware-capability handles (`MmioCap`, `IrqCap`, `DmaCap`), and the first Ring-3 isolated modern VirtIO 1.0 `virtio-blk` driver (`apps/virtio-blk-drv`) with crash-containment/restart verification.
+1. Add kernel Ring-3 hardware-capability syscalls (`36..=41`, `crates/abi/src/hw.rs`): scoped PCIe device discovery, uncached user MMIO BAR mapping (`MmioCap`), contiguous DMA VMO allocation returning `(va, phys)` (`DmaCap`), and device bus-master/command control — gated by explicit `CAP_DEVICE` manifest/supervisor capability.
+2. Implement the first isolated Ring-3 modern **VirtIO 1.0 PCI MMIO `virtio-blk` driver** (`apps/virtio-blk-drv`): multi-sector reads/writes + flush over modern VirtIO 1.0 common/notify/device MMIO caps and shared-memory DMA VMOs, serving clients over zero-copy VMO IPC rings.
+3. Verify real QEMU UEFI persistence across boots AND driver crash-containment/restart (killing `virtio-blk-drv` leaves kernel & supervisor alive; restarted driver resumes disk I/O cleanly).

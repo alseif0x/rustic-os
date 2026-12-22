@@ -13,8 +13,9 @@ from boot_support.image import (
     image_directory,
     memory_supported,
 )
-from boot_support.runner import classify, guest_memory
-from boot_support.scenarios import MODES, reached
+from boot_support.runner import SMP_CPUS, classify, guest_memory
+from boot_support.scenarios import MODES, reached, smp_verified
+from boot_support import shell_runner
 
 
 class OutcomeTests(unittest.TestCase):
@@ -92,6 +93,34 @@ class OutcomeTests(unittest.TestCase):
         ]:
             self.assertFalse(reached("shell", good.replace(before, after, 1)), before)
         self.assertFalse(reached("shell", good + "\nRUSTIC PANIC"))
+
+    def test_qemu_runners_request_two_vcpus(self):
+        self.assertEqual(SMP_CPUS, 2)
+        self.assertEqual(shell_runner.SMP_CPUS, 2)
+
+    def test_smp_evidence_requires_two_online_cpus_acpi_pcie_tsc_and_ipis(self):
+        good = (
+            "RUSTIC SMP verified=1 cpus=2 online=2 bsp_apic=0 lapic=1 ioapic=1 "
+            "madt_cpus=2 mcfg=1 pci_devices=4 tsc_khz=1000000 ipi_acks=1 tlb_shootdowns=2"
+        )
+        self.assertTrue(smp_verified(good))
+        self.assertFalse(smp_verified("RUSTIC SUCCESS component=boot build=abc"))
+        self.assertFalse(smp_verified(good + "\n" + good))
+        for before, after in [
+            ("verified=1", "verified=0"),
+            ("cpus=2", "cpus=1"),
+            ("online=2", "online=1"),
+            ("bsp_apic=0", "bsp_apic=-1"),
+            ("lapic=1", "lapic=0"),
+            ("ioapic=1", "ioapic=0"),
+            ("madt_cpus=2", "madt_cpus=1"),
+            ("mcfg=1", "mcfg=0"),
+            ("pci_devices=4", "pci_devices=1"),
+            ("tsc_khz=1000000", "tsc_khz=0"),
+            ("ipi_acks=1", "ipi_acks=0"),
+            ("tlb_shootdowns=2", "tlb_shootdowns=0"),
+        ]:
+            self.assertFalse(smp_verified(good.replace(before, after, 1)), before)
 
 
 if __name__ == "__main__":

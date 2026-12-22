@@ -17,9 +17,9 @@ unsafe extern "C" {
 /// Enable `SYSCALL` targeting `rustic_syscall_entry` and keep `SYSENTER` disabled.
 ///
 /// # Safety
-/// Unique bootstrap CPU at ring 0, IF=0, after owned GDT and per-CPU GS base are
-/// installed.
-pub(super) unsafe fn initialize() {
+/// Calling CPU executes at ring 0 with IF=0, after its owned GDT and per-CPU GS
+/// base are installed.
+pub(crate) unsafe fn initialize() {
     let cr4: u64;
     // SAFETY: Unique bootstrap CPU at ring 0, IF=0. EFER/STAR/LSTAR/FMASK exist
     // in x86_64 long mode. Preserving LME/NXE while setting SCE enables SYSCALL

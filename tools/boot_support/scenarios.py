@@ -39,6 +39,7 @@ def reached(mode, serial):
             in serial
             and memory_verified(serial)
             and frames_verified(serial)
+            and smp_verified(serial)
             and process_verified(serial, records)
             and ipc_verified(serial, records)
             and sdk_verified(serial, records)
@@ -67,6 +68,31 @@ def records(serial, prefix):
         for line in serial.splitlines()
         if line.startswith(prefix)
     ]
+
+
+def smp_verified(serial):
+    """Require live multi-vCPU bring-up, ACPI/APIC/PCIe discovery, TSC, and IPIs."""
+    try:
+        smp_records = records(serial, "RUSTIC SMP ")
+        if len(smp_records) != 1:
+            return False
+        values = {key: int(value) for key, value in smp_records[0].items()}
+        return (
+            values.get("verified") == 1
+            and values.get("cpus") == 2
+            and values.get("online") == 2
+            and values.get("bsp_apic", -1) >= 0
+            and values.get("lapic") == 1
+            and values.get("ioapic") == 1
+            and values.get("madt_cpus", 0) >= 2
+            and values.get("mcfg") == 1
+            and values.get("pci_devices", 0) >= 2
+            and values.get("tsc_khz", 0) > 0
+            and values.get("ipi_acks", 0) >= 1
+            and values.get("tlb_shootdowns", 0) >= 1
+        )
+    except (KeyError, ValueError):
+        return False
 
 
 def shell_verified(serial):

@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Multi-vCPU SMP bring-up, per-AP initialization, and TLB shootdown IPI barrier.
+use super::{
+    apic, fpu,
+    interrupts::{
+        self,
+        dispatch::{self, VECTOR_PING, VECTOR_TLB_SHOOTDOWN},
+        segments, table, user_cpu,
+    },
+    msr,
+    percpu::{self, MAX_CPUS},
+};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use limine::{mp::Cpu, response::MpResponse};
+
+const CR0_WP: u64 = 1 << 16;
+const CR4_PGE: u64 = 1 << 7;
+const EFER_NXE: u64 = 1 << 11;
+
+const AP_WORK_ITERS: u64 = 1_024;
+const WAIT_TICKS: u64 = 200;
+const TLB_FLUSH_ALL: u64 = u64::MAX;
+
+static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
+static ONLINE_CPUS: AtomicUsize = AtomicUsize::new(1);
+static CONCURRENT_WORK: AtomicU64 = AtomicU64::new(0);
+
+static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
+static SHOOTDOWN_ADDR: AtomicU64 = AtomicU64::new(TLB_FLUSH_ALL);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SmpReport {
+    pub(crate) verified: bool,
+    pub(crate) total_cpus: usize,
+    pub(crate) online: usize,
+    pub(crate) ping_acks: u64,
+    pub(crate) tlb_shootdowns: u64,
+    pub(crate) concurrent_work: u64,
+}
+
+/// Bring up all secondary CPUs reported by Limine, verify concurrent per-CPU work,
+/// and exercise real directed ping (`0xFD`) and broadcast TLB shootdown (`0xFE`) IPIs.
+pub(crate) fn bring_up(
+    kernel_cr3: u64,
+    mp: &'static MpResponse,
+) -> Result<SmpReport, &'static str> {
+    if kernel_cr3 == 0 {
+        return Err("invalid_kernel_cr3");
+    }
+    KERNEL_CR3.store(kernel_cr3, Ordering::Release);
+    ONLINE_CPUS.store(1, Ordering::Release);
+    CONCURRENT_WORK.store(0, Ordering::Release);
+
+    let bsp_apic = mp.bsp_lapic_id();
+    percpu::set_bsp_apic_id(bsp_apic);
+
+    let cpus = mp.cpus();
+    let total_cpus = cpus.len();
+    let mut started_aps = 0usize;
+    let mut ap_apic_ids = [0u32; MAX_CPUS];
+
+    for cpu in cpus {
+        if cpu.lapic_id == bsp_apic {
+            continue;
+        }
+        let cpu_index = 1 + started_aps;
+        if cpu_index >= MAX_CPUS {
+            break;
+        }
+        ap_apic_ids[started_aps] = cpu.lapic_id;
+        cpu.extra.store(cpu_index as u64, Ordering::Release);
+        cpu.goto_address.write(ap_entry);
+        started_aps += 1;
+    }
+
+    let expected_online = 1 + started_aps;
+    let deadline = interrupts::ticks().saturating_add(WAIT_TICKS);
+    let mut bsp_iters = 0u64;
+    while ONLINE_CPUS.load(Ordering::Acquire) < expected_online || !all_aps_worked(started_aps) {
+        if bsp_iters < AP_WORK_ITERS {
+            CONCURRENT_WORK.fetch_add(1, Ordering::Relaxed);
+            if let Some(local) = percpu::current() {
+                local.work_done.fetch_add(1, Ordering::Relaxed);
+            }
+            bsp_iters += 1;
+        }
+        if interrupts::ticks() >= deadline {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    while bsp_iters < AP_WORK_ITERS {
+        CONCURRENT_WORK.fetch_add(1, Ordering::Relaxed);
+        if let Some(local) = percpu::current() {
+            local.work_done.fetch_add(1, Ordering::Relaxed);
+        }
+        bsp_iters += 1;
+    }
+
+    let online = ONLINE_CPUS.load(Ordering::Acquire);
+    let ping_acks = if started_aps > 0 && online == expected_online {
+        let before = dispatch::PING_ACKS.load(Ordering::Acquire);
+        let expected = before + started_aps as u64;
+        for &target_apic in &ap_apic_ids[..started_aps] {
+            apic::send_ipi(target_apic, VECTOR_PING);
+        }
+        let ipi_deadline = interrupts::ticks().saturating_add(WAIT_TICKS);
+        while dispatch::PING_ACKS.load(Ordering::Acquire) < expected {
+            if interrupts::ticks() >= ipi_deadline {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        dispatch::PING_ACKS
+            .load(Ordering::Acquire)
+            .saturating_sub(before)
+    } else {
+        0
+    };
+
+    let tlb_shootdowns = if started_aps > 0 && online == expected_online {
+        let page_va = core::ptr::addr_of!(ONLINE_CPUS) as u64 & !0xfff;
+        tlb_shootdown(Some(page_va)) + tlb_shootdown(None)
+    } else {
+        0
+    };
+
+    let concurrent_work = CONCURRENT_WORK.load(Ordering::Acquire);
+    let per_ap_ok = (1..=started_aps).all(|idx| {
+        percpu::cpu(idx).is_some_and(|slot| {
+            slot.online.load(Ordering::Acquire)
+                && slot.cpu_id.load(Ordering::Acquire) == idx as u32
+                && slot.apic_id.load(Ordering::Acquire) == ap_apic_ids[idx - 1]
+                && slot.work_done.load(Ordering::Acquire) >= AP_WORK_ITERS
+                && slot.ping_ipis.load(Ordering::Acquire) >= 1
+                && slot.tlb_shootdowns.load(Ordering::Acquire) >= 2
+        })
+    });
+
+    let verified = total_cpus >= 2
+        && online == expected_online
+        && online == total_cpus.min(MAX_CPUS)
+        && started_aps >= 1
+        && concurrent_work >= AP_WORK_ITERS * expected_online as u64
+        && ping_acks >= started_aps as u64
+        && tlb_shootdowns >= (started_aps as u64) * 2
+        && per_ap_ok;
+
+    Ok(SmpReport {
+        verified,
+        total_cpus,
+        online,
+        ping_acks,
+        tlb_shootdowns,
+        concurrent_work,
+    })
+}
+
+fn all_aps_worked(started_aps: usize) -> bool {
+    (1..=started_aps).all(|idx| {
+        percpu::cpu(idx).is_some_and(|slot| slot.work_done.load(Ordering::Acquire) >= AP_WORK_ITERS)
+    })
+}
+
+/// Broadcast a synchronous TLB shootdown IPI (`0xFE`) to all other online CPUs.
+///
+/// Passing `Some(va)` executes `invlpg [va]` on each remote CPU; passing `None`
+/// forces a full non-global TLB flush via `CR3` reload. Returns the ack count.
+pub(crate) fn tlb_shootdown(address: Option<u64>) -> u64 {
+    let remote = ONLINE_CPUS.load(Ordering::Acquire).saturating_sub(1);
+    if remote == 0 {
+        return 0;
+    }
+    while SHOOTDOWN_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    SHOOTDOWN_ADDR.store(address.unwrap_or(TLB_FLUSH_ALL), Ordering::Release);
+    let before = dispatch::SHOOTDOWN_ACKS.load(Ordering::Acquire);
+    let expected = before + remote as u64;
+    apic::broadcast_ipi_others(VECTOR_TLB_SHOOTDOWN);
+    let deadline = interrupts::ticks().saturating_add(WAIT_TICKS);
+    while dispatch::SHOOTDOWN_ACKS.load(Ordering::Acquire) < expected {
+        if interrupts::ticks() >= deadline {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let acks = dispatch::SHOOTDOWN_ACKS
+        .load(Ordering::Acquire)
+        .saturating_sub(before);
+    SHOOTDOWN_LOCK.store(false, Ordering::Release);
+    acks
+}
+
+/// Execute the pending TLB invalidation requested by the current shootdown IPI.
+pub(crate) fn handle_tlb_shootdown_ipi() {
+    let address = SHOOTDOWN_ADDR.load(Ordering::Acquire);
+    if address == TLB_FLUSH_ALL {
+        let cr3: u64;
+        // SAFETY: Ring 0, IF=0; reloading the active CR3 flushes all non-global
+        // TLB entries without altering the active kernel address space.
+        unsafe {
+            core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+        }
+    } else {
+        // SAFETY: Ring 0, IF=0; `invlpg` invalidates any cached translation for
+        // `address` on the calling CPU and never faults even if unmapped.
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// Enable `EFER.NXE`, `CR0.WP`, and clear `CR4.PGE` on an AP before switching
+/// to the BSP's owned kernel page tables (which set NX on non-code pages).
+///
+/// # Safety
+/// Calling AP executes at ring 0 with IF=0; BSP already validated CPU NX support.
+unsafe fn configure_ap_paging_protection() {
+    let cr4: u64;
+    let cr0: u64;
+    // SAFETY: Ring-0 AP startup with IF=0. BSP already confirmed NX support and
+    // 4-level non-PCID paging; enabling EFER.NXE before loading `KERNEL_CR3`
+    // ensures NX bits in the shared kernel page tables never cause RSVD #PF.
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov cr4, {}", in(reg) (cr4 & !CR4_PGE), options(nostack));
+        let efer = msr::read(msr::IA32_EFER);
+        msr::write(msr::IA32_EFER, efer | EFER_NXE);
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov cr0, {}", in(reg) (cr0 | CR0_WP), options(nostack));
+    }
+}
+
+/// Entry point for every secondary CPU launched via Limine `MpRequest`.
+///
+/// # Safety
+/// Invoked directly by Limine's AP trampoline in 64-bit ring 0 with IF=0, a
+/// higher-half stack, and `cpu.extra` populated with a unique `1..MAX_CPUS` ID.
+unsafe extern "C" fn ap_entry(cpu: &Cpu) -> ! {
+    let cpu_index = cpu.extra.load(Ordering::Acquire) as usize;
+    let lapic_id = cpu.lapic_id;
+    let kernel_cr3 = KERNEL_CR3.load(Ordering::Acquire);
+    assert!(
+        kernel_cr3 != 0 && (1..MAX_CPUS).contains(&cpu_index),
+        "invalid AP startup parameters"
+    );
+
+    // SAFETY: Unique AP at ring 0 with IF=0. `configure_ap_paging_protection`
+    // enables NXE/WP/!PGE before switching CR3 to the BSP's owned kernel page
+    // tables (which preserve Limine's higher-half AP stack and map LAPIC MMIO).
+    // Per-CPU GDT/TSS, shared IDT, per-CPU GS base, SYSCALL MSRs, FPU/SSE, and
+    // Local APIC are initialized strictly in order before enabling interrupts.
+    unsafe {
+        configure_ap_paging_protection();
+        core::arch::asm!("mov cr3, {}", in(reg) kernel_cr3, options(nostack));
+        segments::initialize_ap(cpu_index);
+        table::load_idt();
+        percpu::initialize_ap(cpu_index, lapic_id);
+        user_cpu::initialize();
+        fpu::enable_hardware();
+    }
+    apic::enable_local();
+    assert_eq!(
+        apic::lapic_id(),
+        lapic_id,
+        "AP hardware LAPIC ID disagrees with Limine MP entry"
+    );
+
+    ONLINE_CPUS.fetch_add(1, Ordering::Release);
+    for _ in 0..AP_WORK_ITERS {
+        CONCURRENT_WORK.fetch_add(1, Ordering::Relaxed);
+        if let Some(local) = percpu::current() {
+            local.work_done.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    // SAFETY: AP GDT, TSS, IDT, per-CPU state, and Local APIC are initialized;
+    // enabling IF lets this AP receive and acknowledge IPIs while halted.
+    unsafe { core::arch::asm!("sti", options(nostack)) };
+    loop {
+        // SAFETY: Ring 0 idle wait for IPIs (`0xFD` ping, `0xFE` TLB shootdown).
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+    }
+}

@@ -13,6 +13,7 @@ from .image import OUTPUT, build, memory_supported
 from .scenarios import EXPECTED, reached
 
 MODE_FLOOR = {}
+SMP_CPUS = 2
 
 
 def classify(returncode, timed_out, serial, build_id):
@@ -87,7 +88,7 @@ def run_once(image, timeout, storage=(), output=None, on_start=None, memory=None
             "-cpu",
             config["cpu"],
             "-smp",
-            "1",
+            str(SMP_CPUS),
             "-m",
             f"{memory}M",
             "-drive",

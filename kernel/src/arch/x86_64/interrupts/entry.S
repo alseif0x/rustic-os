@@ -60,6 +60,9 @@ ISR 46, 0
 ISR 47, 0
 ISR 128, 0
 ISR 129, 0
+ISR 253, 0
+ISR 254, 0
+ISR 255, 0
 .global rustic_user_roundtrip
 rustic_user_roundtrip:
     int 129
@@ -81,7 +84,7 @@ rustic_syscall_entry:
 .global rustic_isr_default
 rustic_isr_default:
     push 0
-    push 255
+    push 256
     jmp rustic_isr_common
 rustic_isr_common:
     push rax

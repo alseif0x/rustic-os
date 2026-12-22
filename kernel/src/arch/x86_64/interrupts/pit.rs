@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::super::io;
 
-pub(super) const INPUT_HZ: u32 = 1_193_182;
-pub(super) const DIVISOR: u16 = 11_932;
+pub(crate) const INPUT_HZ: u32 = 1_193_182;
+pub(crate) const DIVISOR: u16 = 11_932;
 
 pub(super) fn initialize() {
     // SAFETY: IF=0; exclusive channel 0 ownership. Mode 2, binary, low/high bytes.

@@ -6,7 +6,7 @@ use limine::{
     memory_map::EntryType,
     request::{
         ExecutableAddressRequest, ExecutableCmdlineRequest, HhdmRequest, MemoryMapRequest,
-        RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
+        MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest, StackSizeRequest,
     },
 };
 use rustic_kernel::boot::{BootMode, MapSummary, validate_map};
@@ -39,6 +39,14 @@ static HHDM: HhdmRequest = HhdmRequest::new();
 // SAFETY: Resident protocol request supplies the loaded ELF's physical base.
 #[unsafe(link_section = ".limine_requests")]
 static ADDRESS: ExecutableAddressRequest = ExecutableAddressRequest::new();
+#[used]
+// SAFETY: Resident protocol request supplies the firmware RSDP address.
+#[unsafe(link_section = ".limine_requests")]
+static RSDP: RsdpRequest = RsdpRequest::new();
+#[used]
+// SAFETY: Resident protocol request boots secondary processors in xAPIC mode.
+#[unsafe(link_section = ".limine_requests")]
+static MP: MpRequest = MpRequest::new();
 #[used]
 // SAFETY: Linker retains this marker after all request records.
 #[unsafe(link_section = ".limine_requests_end")]
@@ -87,4 +95,13 @@ pub(super) fn memory_regions() -> impl Iterator<Item = (u64, u64, bool)> + Clone
                 entry.entry_type == EntryType::USABLE,
             )
         })
+}
+
+pub(super) fn rsdp_address() -> Option<u64> {
+    let addr = RSDP.get_response()?.address() as u64;
+    (addr != 0).then_some(addr)
+}
+
+pub(super) fn mp_response() -> Option<&'static limine::response::MpResponse> {
+    MP.get_response()
 }

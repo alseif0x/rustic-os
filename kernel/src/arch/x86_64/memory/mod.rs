@@ -6,6 +6,7 @@ mod dma;
 pub(crate) use dma::DmaRegion;
 mod cpu;
 mod kheap;
+mod mmio;
 mod physical;
 mod space;
 mod tables;
@@ -51,6 +52,8 @@ pub(crate) struct Memory {
     physical: Physical,
     kernel: AddressSpace,
     layout: BootMemory,
+    /// Bump cursor for uncached kernel MMIO mappings in PML4 slot 480.
+    mmio_next: u64,
     /// Firmware-reported usable bytes, kept for the boot report so the managed
     /// count and the amount left reserved can be compared truthfully.
     usable: u64,
@@ -78,9 +81,18 @@ impl Memory {
             physical,
             kernel,
             layout,
+            mmio_next: mmio::KERNEL_MMIO_BASE,
             usable,
             _local: PhantomData,
         })
+    }
+
+    pub(crate) fn kernel_root(&self) -> u64 {
+        self.kernel.root()
+    }
+
+    pub(crate) fn hhdm(&self) -> u64 {
+        self.layout.hhdm
     }
 
     pub(crate) fn verify(&mut self) {
