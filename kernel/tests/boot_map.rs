@@ -42,6 +42,8 @@ fn unknown_or_ambiguous_modes_cannot_report_success() {
     );
     assert_eq!(BootMode::parse(b"mode=vfs"), Some(BootMode::Vfs));
     assert_eq!(BootMode::parse(b"mode=rbus"), Some(BootMode::Rbus));
+    assert_eq!(BootMode::parse(b"mode=net"), Some(BootMode::Net));
+    assert_eq!(BootMode::parse(b"mode=nvme"), Some(BootMode::Nvme));
     assert_eq!(BootMode::parse(b"mode=terminal"), None);
     assert_eq!(BootMode::parse(b"mode=terminal-v7"), None);
     assert_eq!(BootMode::parse(b"mode=block-user"), None);

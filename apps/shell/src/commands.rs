@@ -8,6 +8,7 @@ use rustic_sdk::abi::{runtime, supervisor};
 use crate::{
     fs_cmds::{self, ExecVmoBundle, ShellVfs, resolve_path},
     jobs::{self, JobTable},
+    m4_cmds,
     parser::{self, CommandLine, OutputRedirect, Stage},
     rbus_cmds::{self, ShellRBus},
 };
@@ -38,6 +39,7 @@ pub struct ServiceInfo {
     pub mcp_pid: u64,
     pub rbus_pid: u64,
     pub vsock_pid: u64,
+    pub net_srv_pid: u64,
 }
 
 /// Supervisor IPC operations needed by shell commands.
@@ -46,6 +48,8 @@ pub trait SupervisorClient {
     fn process(&mut self, slot: u64) -> Result<[u64; 8], ClientError>;
     fn request_exit(&mut self) -> Result<(), ClientError>;
     fn exec_vmo(&mut self, bundle: ExecVmoBundle, flags: u64) -> Result<ExecOutcome, ClientError>;
+    fn spawn_rbus(&mut self, bundle: ExecVmoBundle) -> Result<u64, ClientError>;
+    fn start_wait(&mut self, pid: u64, flags: u64) -> Result<ExecOutcome, ClientError>;
     fn kill_child(&mut self, pid: u64) -> Result<(), ClientError>;
     fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ClientError>;
     fn services(&mut self) -> Result<ServiceInfo, ClientError>;
@@ -434,6 +438,32 @@ fn execute_stage(
             rbus_cmds::cmd_audit(args, rbus, out)?;
             Ok(false)
         }
+        "net" => {
+            m4_cmds::cmd_net(args, rbus, out)?;
+            Ok(false)
+        }
+        "pkg" => {
+            m4_cmds::cmd_pkg(&state.cwd, args, rbus, out)?;
+            Ok(false)
+        }
+        "agent" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "agent: pipelines and redirections are not supported",
+                ));
+            }
+            m4_cmds::cmd_agent(&state.cwd, false, args, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
+        "agent-run" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "agent-run: pipelines and redirections are not supported",
+                ));
+            }
+            m4_cmds::cmd_agent(&state.cwd, true, args, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
@@ -459,6 +489,9 @@ fn write_help(out: &mut Vec<u8>) {
         "  rbus <list|describe|read|write>  Interact with typed RBus services\n",
         "  grant / grants / revoke      Manage scoped ADR-0002 capability grants\n",
         "  audit [limit]                Inspect append-only RBus audit log\n",
+        "  net <load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
+        "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
+        "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
         "  exit                         Shut down cleanly\n",
     );
     out.extend_from_slice(text.as_bytes());
@@ -637,6 +670,10 @@ fn program_name(program: u64) -> &'static str {
         runtime::VIRTIO_VSOCK_DRV => "virtio-vsock-drv",
         runtime::RBUS_BROKER => "rbus-broker",
         runtime::MCP_ADAPTER => "mcp-adapter",
+        runtime::VIRTIO_RNG_DRV => "virtio-rng-drv",
+        runtime::VIRTIO_NET_DRV => "virtio-net-drv",
+        runtime::NET_SRV => "net-srv",
+        runtime::NVME_DRV => "nvme-drv",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }
@@ -1015,7 +1052,7 @@ mod tests {
 
     impl SupervisorClient for FakeSup {
         fn info(&mut self) -> Result<[u64; 8], ClientError> {
-            Ok([supervisor::OK, 123, 4096, 8, 5, 3, 2, 0])
+            Ok([supervisor::OK, 123, 4096, 12, 12, 3, 2, 0])
         }
 
         fn process(&mut self, slot: u64) -> Result<[u64; 8], ClientError> {
@@ -1100,6 +1137,46 @@ mod tests {
                     1,
                     supervisor::PROGRAM_DISK_APP,
                 ]),
+                8 => Ok([
+                    supervisor::OK,
+                    9,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    0,
+                    1,
+                    runtime::VIRTIO_RNG_DRV,
+                ]),
+                9 => Ok([
+                    supervisor::OK,
+                    10,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    0,
+                    1,
+                    runtime::VIRTIO_NET_DRV,
+                ]),
+                10 => Ok([
+                    supervisor::OK,
+                    11,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    0,
+                    1,
+                    runtime::NET_SRV,
+                ]),
+                11 => Ok([
+                    supervisor::OK,
+                    12,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    0,
+                    1,
+                    runtime::NVME_DRV,
+                ]),
                 _ => Ok([supervisor::OK, 0, 0, 0, 0, 0, 0, 0]),
             }
         }
@@ -1133,6 +1210,21 @@ mod tests {
             }
         }
 
+        fn spawn_rbus(&mut self, _bundle: ExecVmoBundle) -> Result<u64, ClientError> {
+            let pid = self.next_pid;
+            self.next_pid += 1;
+            Ok(pid)
+        }
+
+        fn start_wait(&mut self, pid: u64, flags: u64) -> Result<ExecOutcome, ClientError> {
+            self.last_flags = Some(flags);
+            Ok(ExecOutcome {
+                pid,
+                exit_kind: supervisor::EXIT_CODE,
+                exit_code: 0,
+            })
+        }
+
         fn kill_child(&mut self, pid: u64) -> Result<(), ClientError> {
             if pid <= 4 {
                 return Err(ClientError);
@@ -1152,6 +1244,7 @@ mod tests {
                 mcp_pid: 7,
                 rbus_pid: 6,
                 vsock_pid: 5,
+                net_srv_pid: 11,
             })
         }
     }
@@ -1341,6 +1434,10 @@ mod tests {
             "virtio-vsock-drv",
             "rbus-broker",
             "mcp-adapter",
+            "virtio-rng-drv",
+            "virtio-net-drv",
+            "net-srv",
+            "nvme-drv",
             "disk-app",
         ] {
             assert!(out.contains(name), "missing {name} in:\n{out}");

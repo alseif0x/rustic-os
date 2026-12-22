@@ -44,9 +44,23 @@ pub(crate) fn run() -> ! {
     let mut memory = arch::memory::Memory::initialize(layout, adapter::memory_regions())
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
     match mode {
-        BootMode::Shell | BootMode::Rbus => {
+        BootMode::Shell | BootMode::Rbus | BootMode::Net => {
             let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
             crate::process::shell(&mut memory, &mut interrupts, mcfg_entries)
+        }
+        BootMode::Nvme => {
+            let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
+            crate::process::verify_nvme(&mut memory, mcfg_entries);
+            if let Some(mut serial) = Serial::take() {
+                writeln!(
+                    serial,
+                    "RUSTIC SUCCESS component=boot build={}",
+                    diagnostic::BUILD
+                )
+                .unwrap();
+                serial.flush();
+            }
+            arch::test_exit(0x10)
         }
         BootMode::BlockRing3 => {
             let (_, mcfg_entries) = parse_acpi_tables(&mut memory);

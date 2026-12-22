@@ -105,6 +105,14 @@ name = "rustic-fat32"
 version = "0.1.0"
 
 [[package]]
+name = "rustic-guest-agent"
+version = "0.1.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-kernel"
 version = "0.1.0"
 dependencies = [
@@ -125,12 +133,30 @@ dependencies = [
 name = "rustic-mkfs"
 version = "0.1.0"
 dependencies = [
+ "rustic-crypto",
+ "rustic-pkg",
  "rustic-rusticfs",
 ]
 
 [[package]]
 name = "rustic-net"
 version = "0.1.0"
+
+[[package]]
+name = "rustic-net-srv"
+version = "0.1.0"
+dependencies = [
+ "rustic-crypto",
+ "rustic-net",
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-nvme-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
 
 [[package]]
 name = "rustic-pkg"
@@ -148,6 +174,8 @@ version = "0.1.0"
 name = "rustic-rbus-broker"
 version = "0.1.0"
 dependencies = [
+ "rustic-net",
+ "rustic-pkg",
  "rustic-rbus",
  "rustic-sdk",
 ]

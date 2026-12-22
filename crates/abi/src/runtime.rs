@@ -34,6 +34,10 @@ pub const VFS_SRV: u64 = 3;
 pub const VIRTIO_VSOCK_DRV: u64 = 4;
 pub const RBUS_BROKER: u64 = 5;
 pub const MCP_ADAPTER: u64 = 6;
+pub const VIRTIO_RNG_DRV: u64 = 7;
+pub const VIRTIO_NET_DRV: u64 = 8;
+pub const NET_SRV: u64 = 9;
+pub const NVME_DRV: u64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::error::MkfsError;
-use crate::ops;
+use crate::ops::{self, PkgFileSpec};
 
 const USAGE: &str = "\
 Usage:
@@ -17,6 +17,8 @@ Usage:
   rustic-mkfs populate <image> --src <host-dir> [--dest /]
   rustic-mkfs cat <image> <path>
   rustic-mkfs snap-create <image> <name>
+  rustic-mkfs pubkey --seed-hex <64hex> --out <path>
+  rustic-mkfs pkg-sign <out.rpkg> --seed-hex <64hex> --name <name> --version <ver> --file <guest>=<host> [--exec-file <guest>=<host>]...
 ";
 
 /// Parsed `rustic-mkfs` CLI command.
@@ -45,6 +47,17 @@ pub enum Command {
     SnapCreate {
         image: PathBuf,
         name: String,
+    },
+    Pubkey {
+        seed_hex: String,
+        out: PathBuf,
+    },
+    PkgSign {
+        out: PathBuf,
+        seed_hex: String,
+        name: String,
+        version: String,
+        files: Vec<PkgFileSpec>,
     },
 }
 
@@ -75,6 +88,8 @@ where
                 name,
             })
         }
+        "pubkey" => parse_pubkey(&rest),
+        "pkg-sign" => parse_pkg_sign(&rest),
         other => Err(MkfsError::Usage(format!("unknown subcommand '{other}'"))),
     }
 }
@@ -180,6 +195,163 @@ fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, MkfsError> {
         .map_err(|_| MkfsError::Usage(format!("invalid integer for {flag}: '{val}'")))
 }
 
+fn parse_pubkey(args: &[String]) -> Result<Command, MkfsError> {
+    let mut seed_hex: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--seed-hex" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--seed-hex requires a value")))?;
+            seed_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--seed-hex=") {
+            seed_hex = Some(String::from(val));
+            idx += 1;
+        } else if arg == "--out" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--out requires a path")))?;
+            out = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--out=") {
+            out = Some(PathBuf::from(val));
+            idx += 1;
+        } else {
+            return Err(MkfsError::Usage(format!(
+                "unexpected argument '{arg}' for pubkey"
+            )));
+        }
+    }
+
+    let seed_hex = seed_hex
+        .ok_or_else(|| MkfsError::Usage(String::from("pubkey requires --seed-hex <64hex>")))?;
+    let out = out.ok_or_else(|| MkfsError::Usage(String::from("pubkey requires --out <path>")))?;
+    Ok(Command::Pubkey { seed_hex, out })
+}
+
+fn parse_file_spec(flag: &str, raw: &str, executable: bool) -> Result<PkgFileSpec, MkfsError> {
+    let Some((guest_path, host_path)) = raw.split_once('=') else {
+        return Err(MkfsError::Usage(format!(
+            "{flag} expects <guest_path>=<host_path>, got '{raw}'"
+        )));
+    };
+    if guest_path.is_empty() || host_path.is_empty() {
+        return Err(MkfsError::Usage(format!(
+            "{flag} requires non-empty guest and host paths: '{raw}'"
+        )));
+    }
+    Ok(PkgFileSpec {
+        guest_path: String::from(guest_path),
+        host_path: PathBuf::from(host_path),
+        executable,
+    })
+}
+
+fn parse_pkg_sign(args: &[String]) -> Result<Command, MkfsError> {
+    let mut out: Option<PathBuf> = None;
+    let mut seed_hex: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut files: Vec<PkgFileSpec> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--seed-hex" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--seed-hex requires a value")))?;
+            seed_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--seed-hex=") {
+            seed_hex = Some(String::from(val));
+            idx += 1;
+        } else if arg == "--name" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--name requires a value")))?;
+            name = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--name=") {
+            name = Some(String::from(val));
+            idx += 1;
+        } else if arg == "--version" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--version requires a value")))?;
+            version = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--version=") {
+            version = Some(String::from(val));
+            idx += 1;
+        } else if arg == "--file" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from("--file requires <guest_path>=<host_path>"))
+            })?;
+            files.push(parse_file_spec("--file", val, false)?);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--file=") {
+            files.push(parse_file_spec("--file", val, false)?);
+            idx += 1;
+        } else if arg == "--exec-file" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from(
+                    "--exec-file requires <guest_path>=<host_path>",
+                ))
+            })?;
+            files.push(parse_file_spec("--exec-file", val, true)?);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--exec-file=") {
+            files.push(parse_file_spec("--exec-file", val, true)?);
+            idx += 1;
+        } else if arg == "--out" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--out requires a path")))?;
+            out = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--out=") {
+            out = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(MkfsError::Usage(format!(
+                "unknown flag '{arg}' for pkg-sign"
+            )));
+        } else if out.is_none() {
+            out = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(MkfsError::Usage(format!(
+                "unexpected positional argument '{arg}' for pkg-sign"
+            )));
+        }
+    }
+
+    let out = out.ok_or_else(|| MkfsError::Usage(String::from("pkg-sign requires <out.rpkg>")))?;
+    let seed_hex = seed_hex
+        .ok_or_else(|| MkfsError::Usage(String::from("pkg-sign requires --seed-hex <64hex>")))?;
+    let name =
+        name.ok_or_else(|| MkfsError::Usage(String::from("pkg-sign requires --name <name>")))?;
+    let version = version
+        .ok_or_else(|| MkfsError::Usage(String::from("pkg-sign requires --version <ver>")))?;
+    if files.is_empty() {
+        return Err(MkfsError::Usage(String::from(
+            "pkg-sign requires at least one --file <guest_path>=<host_path>",
+        )));
+    }
+    Ok(Command::PkgSign {
+        out,
+        seed_hex,
+        name,
+        version,
+        files,
+    })
+}
+
 /// Executes a parsed [`Command`], writing human-readable or raw output to `out`.
 pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
     match cmd {
@@ -240,6 +412,39 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
                 out,
                 "snapshot created: id={} name={} gen={} root_block={}",
                 snap.id, snap.name, snap.generation, snap.root_tree_block
+            )?;
+            Ok(())
+        }
+        Command::Pubkey {
+            seed_hex,
+            out: path,
+        } => {
+            let pubkey = ops::write_pubkey(&seed_hex, &path)?;
+            writeln!(
+                out,
+                "pubkey written: path={} pubkey={}",
+                path.display(),
+                ops::encode_hex(&pubkey)
+            )?;
+            Ok(())
+        }
+        Command::PkgSign {
+            out: path,
+            seed_hex,
+            name,
+            version,
+            files,
+        } => {
+            let report = ops::sign_package(&path, &seed_hex, &name, &version, &files)?;
+            writeln!(
+                out,
+                "package signed: path={} name={} version={} files={} bytes={} sha256={}",
+                path.display(),
+                report.name,
+                report.version,
+                report.file_count,
+                report.archive_bytes,
+                ops::encode_hex(&report.payload_sha256)
             )?;
             Ok(())
         }

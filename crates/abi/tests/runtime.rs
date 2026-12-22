@@ -36,6 +36,10 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(VIRTIO_VSOCK_DRV, 4);
     assert_eq!(RBUS_BROKER, 5);
     assert_eq!(MCP_ADAPTER, 6);
+    assert_eq!(VIRTIO_RNG_DRV, 7);
+    assert_eq!(VIRTIO_NET_DRV, 8);
+    assert_eq!(NET_SRV, 9);
+    assert_eq!(NVME_DRV, 10);
     assert_eq!(SPAWN_ELF_VMO, 14);
 
     // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.
@@ -166,7 +170,7 @@ fn supervisor_request_shapes_reject_unknown_opcodes_and_trailing_words() {
         [supervisor::EXEC_VMO, 0, 8192, fg_flags, 0, 0, 0, 0],
         [supervisor::EXEC_VMO, 0x0200_0001, 0, fg_flags, 0, 0, 0, 0],
         // Unknown flag bit
-        [supervisor::EXEC_VMO, 0x0200_0001, 8192, 8, 0, 0, 0, 0],
+        [supervisor::EXEC_VMO, 0x0200_0001, 8192, 16, 0, 0, 0, 0],
         // CONSOLE without FOREGROUND
         [
             supervisor::EXEC_VMO,
@@ -233,5 +237,72 @@ fn supervisor_request_shapes_reject_unknown_opcodes_and_trailing_words() {
         assert!(!supervisor::validate_request([op, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!supervisor::validate_request([op, 5, 1, 0, 0, 0, 0, 0]));
     }
+
+    // M4.2 RBus child launch opcodes and mutual exclusion of VFS/RBUS arg 0 flags.
+    assert_eq!(supervisor::EXEC_FLAG_RBUS, 8);
+    assert_eq!(supervisor::SPAWN_RBUS, 9);
+    assert_eq!(supervisor::START_WAIT, 10);
+    assert!(supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        supervisor::EXEC_FLAG_RBUS
+            | supervisor::EXEC_FLAG_FOREGROUND
+            | supervisor::EXEC_FLAG_CONSOLE,
+        0x0200_0002,
+        32,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        supervisor::EXEC_FLAG_VFS | supervisor::EXEC_FLAG_RBUS,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::SPAWN_RBUS,
+        0x0200_0001,
+        8192,
+        0,
+        0x0200_0002,
+        32,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::SPAWN_RBUS,
+        0x0200_0001,
+        8192,
+        1,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::START_WAIT,
+        7,
+        supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::START_WAIT,
+        7,
+        supervisor::EXEC_FLAG_CONSOLE,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
     assert_eq!(supervisor::PROGRAM_DISK_APP, u64::MAX);
 }

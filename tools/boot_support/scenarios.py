@@ -2,6 +2,8 @@
 """Reference fixture contract for Tier-2 UEFI boot, memory, block, and shell checks."""
 from .block_evidence import MODES as BLOCK_MODES, verified as block_verified
 from .ipc_evidence import verified as ipc_verified
+from .net_evidence import verified as net_verified
+from .nvme_evidence import verified as nvme_verified
 from .process_evidence import verified as process_verified
 from .rbus_evidence import verified as rbus_verified
 from .sdk_evidence import verified as sdk_verified
@@ -29,10 +31,16 @@ EXPECTED.update({mode: "success" for mode in BLOCK_MODES})
 EXPECTED["vfs"] = "success"
 EXPECTED["shell"] = "success"
 EXPECTED["rbus"] = "success"
+EXPECTED["net"] = "success"
+EXPECTED["nvme"] = "success"
 MODES = tuple(EXPECTED)
 
 
 def reached(mode, serial):
+    if mode == "net":
+        return net_verified(serial, records)
+    if mode == "nvme":
+        return nvme_verified(serial, records)
     if mode == "rbus":
         return rbus_verified(serial, records)
     if mode == "shell":

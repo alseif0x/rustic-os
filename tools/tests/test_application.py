@@ -57,11 +57,19 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(encode(drv_doc, bytes(32))[24:32], (1 | 2 | 32).to_bytes(8, "little"))
         self.assertIn(("rbus-broker", "rbus-broker.manifest"), NATIVE_APPS)
         self.assertIn(("mcp-adapter", "mcp-adapter.manifest"), NATIVE_APPS)
+        self.assertIn(("net-srv", "net-srv.manifest"), NATIVE_APPS)
+        self.assertIn(("nvme-drv", "nvme-drv.manifest"), NATIVE_APPS)
+        nvme_doc = tomllib.loads((ROOT / "apps/nvme-drv/app.toml").read_text())
+        nvme_wire = encode(nvme_doc, bytes(32))
+        self.assertEqual(nvme_wire[24:32], (1 | 2 | 32).to_bytes(8, "little"))
+        self.assertEqual(nvme_wire[32:64], b"nvme-drv".ljust(32, b"\0"))
+        self.assertEqual(nvme_wire[64:96], b"nvme-drv.elf".ljust(32, b"\0"))
+
         vsock_doc = tomllib.loads((ROOT / "apps/virtio-vsock-drv/app.toml").read_text())
         vsock_wire = encode(vsock_doc, bytes(32))
         self.assertEqual(vsock_wire[24:32], (1 | 2 | 32).to_bytes(8, "little"))
 
-        for unprivileged in ("rbus-broker", "mcp-adapter"):
+        for unprivileged in ("rbus-broker", "mcp-adapter", "net-srv"):
             doc = tomllib.loads((ROOT / f"apps/{unprivileged}/app.toml").read_text())
             encoded = encode(doc, bytes(32))
             # Only ipc (1) + diagnostic (2); strictly zero device (32) capability!
@@ -75,6 +83,10 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("edit", STANDALONE_APPS)
         self.assertNotIn("edit", [name for name, _ in NATIVE_APPS])
         self.assertFalse((ROOT / "apps/edit/app.toml").exists())
+
+        self.assertIn("guest-agent", STANDALONE_APPS)
+        self.assertNotIn("guest-agent", [name for name, _ in NATIVE_APPS])
+        self.assertFalse((ROOT / "apps/guest-agent/app.toml").exists())
 
     def test_manifest_rejects_bad_contract_and_paths(self):
         original = tomllib.loads((ROOT / "apps/sdk-probe/app.toml").read_text())

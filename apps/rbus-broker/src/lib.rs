@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod engine;
+pub mod net_client;
 pub mod server;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

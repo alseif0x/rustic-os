@@ -187,3 +187,114 @@ fn cli_fsck_exits_nonzero_on_corrupt_image_and_missing_cat() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn cli_pubkey_and_pkg_sign_produce_verifiable_ed25519_packages() {
+    let tmp = TempDir::new("pkg_sign");
+    let seed_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let pubkey_path = tmp.path().join("keys/trusted.pub");
+    let pkg_path = tmp.path().join("out/demo.rpkg");
+    let version_src = tmp.path().join("version.txt");
+    let helper_src = tmp.path().join("helper.bin");
+    fs::write(&version_src, b"v2.0\n").unwrap();
+    fs::write(&helper_src, b"\x7fELFdemo").unwrap();
+
+    // 1. pubkey writes exact 32-byte raw Ed25519 public key.
+    let out = Command::new(mkfs_bin())
+        .args([
+            "pubkey",
+            "--seed-hex",
+            seed_hex,
+            "--out",
+            pubkey_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run pubkey");
+    assert!(
+        out.status.success(),
+        "pubkey failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pubkey_bytes = fs::read(&pubkey_path).unwrap();
+    assert_eq!(pubkey_bytes.len(), 32);
+    let pubkey: [u8; 32] = pubkey_bytes.try_into().unwrap();
+    let expected_seed = rustic_mkfs::parse_seed_hex(seed_hex).unwrap();
+    assert_eq!(
+        pubkey,
+        rustic_crypto::ed25519_public_from_seed(&expected_seed)
+    );
+
+    // 2. pkg-sign builds a canonical RUSTPKG1 archive verified by rustic-pkg.
+    let file_arg = format!("/opt/demo/version.txt={}", version_src.display());
+    let exec_arg = format!("/bin/helper={}", helper_src.display());
+    let out = Command::new(mkfs_bin())
+        .args([
+            "pkg-sign",
+            pkg_path.to_str().unwrap(),
+            "--seed-hex",
+            seed_hex,
+            "--name",
+            "demo",
+            "--version",
+            "2.0.0",
+            "--file",
+            &file_arg,
+            "--exec-file",
+            &exec_arg,
+        ])
+        .output()
+        .expect("run pkg-sign");
+    assert!(
+        out.status.success(),
+        "pkg-sign failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("package signed:"));
+
+    let archive = fs::read(&pkg_path).unwrap();
+    let verified = rustic_pkg::Package::decode_and_verify(&archive, &[pubkey])
+        .expect("signed package must verify");
+    assert_eq!(verified.name, "demo");
+    assert_eq!(verified.version, "2.0.0");
+    assert_eq!(verified.files.len(), 2);
+    assert_eq!(verified.files[0].path, "/opt/demo/version.txt");
+    assert!(!verified.files[0].executable);
+    assert_eq!(verified.files[0].bytes, b"v2.0\n");
+    assert_eq!(verified.files[1].path, "/bin/helper");
+    assert!(verified.files[1].executable);
+    assert_eq!(verified.files[1].bytes, b"\x7fELFdemo");
+
+    // 3. Flipping one bit causes verification failure.
+    let mut tampered = archive.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(rustic_pkg::Package::decode_and_verify(&tampered, &[pubkey]).is_err());
+
+    // 4. Invalid seed or missing --file exits non-zero.
+    let bad_seed = Command::new(mkfs_bin())
+        .args([
+            "pubkey",
+            "--seed-hex",
+            "abcd",
+            "--out",
+            pubkey_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_seed.status.success());
+
+    let missing_file = Command::new(mkfs_bin())
+        .args([
+            "pkg-sign",
+            pkg_path.to_str().unwrap(),
+            "--seed-hex",
+            seed_hex,
+            "--name",
+            "demo",
+            "--version",
+            "1.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_file.status.success());
+}

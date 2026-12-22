@@ -23,6 +23,8 @@ pub enum BootMode {
     BlockRing3,
     Vfs,
     Rbus,
+    Net,
+    Nvme,
 }
 
 impl BootMode {
@@ -50,6 +52,8 @@ impl BootMode {
             b"mode=block-ring3" => Some(Self::BlockRing3),
             b"mode=vfs" => Some(Self::Vfs),
             b"mode=rbus" => Some(Self::Rbus),
+            b"mode=net" => Some(Self::Net),
+            b"mode=nvme" => Some(Self::Nvme),
             _ => None,
         }
     }

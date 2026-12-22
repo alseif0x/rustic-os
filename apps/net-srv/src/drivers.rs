@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Driver transport traits (`NicTransport`, `RngTransport`, `ClockSource`) and
+//! Ring-3 IPC + shared-VMO clients for `virtio-net-drv` and `virtio-rng-drv`.
+
+/// Ethernet II frame transport abstraction (backed by `virtio-net-drv` in Ring-3
+/// and deterministic mocks in host unit tests).
+pub trait NicTransport {
+    fn mac(&self) -> [u8; 6];
+    fn send_frame(&mut self, frame: &[u8]) -> Result<(), u64>;
+    fn recv_frame(&mut self, out: &mut [u8], timeout_ticks: u64) -> Result<usize, u64>;
+    fn shutdown(&mut self);
+}
+
+/// Hardware entropy transport abstraction (backed by `virtio-rng-drv` in Ring-3
+/// and deterministic mocks in host unit tests).
+pub trait RngTransport {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), u64>;
+    fn shutdown(&mut self);
+}
+
+/// Monotonic tick source used for ARP, DNS, TCP, and TLS timeouts.
+pub trait ClockSource {
+    fn now_ticks(&mut self) -> u64;
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod guest {
+    use super::*;
+    use crate::wire::{STATUS_BOUNDS, STATUS_IO, STATUS_TIMEOUT, unpack_mac};
+    use rustic_sdk::{
+        Error as SdkError,
+        abi::{ipc as ipc_abi, runtime as rt_abi},
+        ipc::{Endpoint, Message},
+        runtime,
+        vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
+    };
+
+    const RPC_TIMEOUT_TICKS: u64 = 300;
+    const EXIT_TIMEOUT_TICKS: u64 = 50;
+
+    // `virtio-net-drv` wire opcodes & status codes.
+    const NET_OP_ATTACH_VMO: u64 = 1;
+    const NET_OP_INFO: u64 = 2;
+    const NET_OP_SEND_FRAME: u64 = 3;
+    const NET_OP_RECV_FRAME: u64 = 4;
+    const NET_OP_EXIT: u64 = 5;
+    const DRV_STATUS_OK: u64 = 0;
+
+    const NET_VMO_PAGES: u64 = 2;
+    const NET_VMO_BYTES: usize = (NET_VMO_PAGES as usize) * (PAGE_SIZE as usize);
+    const NET_TX_OFF: usize = 0;
+    const NET_RX_OFF: usize = PAGE_SIZE as usize;
+    const MAX_ETH_FRAME_BYTES: usize = 1514;
+
+    // `virtio-rng-drv` wire opcodes & bounds.
+    const RNG_OP_ATTACH_VMO: u64 = 1;
+    const RNG_OP_FILL: u64 = 3;
+    const RNG_OP_EXIT: u64 = 4;
+    const RNG_VMO_PAGES: u64 = 1;
+    const RNG_VMO_BYTES: usize = (RNG_VMO_PAGES as usize) * (PAGE_SIZE as usize);
+
+    fn ipc_call(
+        endpoint: &Endpoint,
+        corr: u64,
+        words: [u64; 8],
+        timeout_ticks: u64,
+    ) -> Result<[u64; 8], u64> {
+        let encoded = rt_abi::encode(words);
+        let msg = Message::new(corr, &encoded).map_err(|_| STATUS_IO)?;
+        let deadline = runtime::clock().saturating_add(timeout_ticks);
+
+        loop {
+            match endpoint.send(&msg) {
+                Ok(()) => break,
+                Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if runtime::clock() >= deadline {
+                        return Err(STATUS_TIMEOUT);
+                    }
+                    runtime::wait_set(&[endpoint.token()], 5).map_err(|_| STATUS_IO)?;
+                }
+                Err(_) => return Err(STATUS_IO),
+            }
+        }
+
+        loop {
+            match endpoint.receive() {
+                Ok(reply) => {
+                    if reply.correlation() != corr {
+                        return Err(STATUS_IO);
+                    }
+                    return rt_abi::decode(reply.payload()).map_err(|_| STATUS_IO);
+                }
+                Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if runtime::clock() >= deadline {
+                        return Err(STATUS_TIMEOUT);
+                    }
+                    runtime::wait_set(&[endpoint.token()], 5).map_err(|_| STATUS_IO)?;
+                }
+                Err(_) => return Err(STATUS_IO),
+            }
+        }
+    }
+
+    /// Ring-3 IPC + shared-VMO client to `virtio-net-drv`.
+    pub struct VirtioNetClient {
+        endpoint: Option<Endpoint>,
+        vmo: Option<Vmo>,
+        mapping: Option<VmoMapping>,
+        mac: [u8; 6],
+        next_corr: u64,
+        shut_down: bool,
+    }
+
+    impl VirtioNetClient {
+        pub fn connect(channel_token: u64) -> Result<Self, u64> {
+            if channel_token == 0 {
+                return Err(STATUS_IO);
+            }
+            let endpoint = Endpoint::from_bootstrap(channel_token);
+            let Ok(vmo) = Vmo::create(NET_VMO_PAGES) else {
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            };
+            let Ok(mapping) = vmo.map(true) else {
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            };
+            if mapping.len() < NET_VMO_BYTES {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            }
+            let Ok(peer_handle) = vmo.share(&endpoint, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) else {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            };
+
+            let mut client = Self {
+                endpoint: Some(endpoint),
+                vmo: Some(vmo),
+                mapping: Some(mapping),
+                mac: [0; 6],
+                next_corr: 1,
+                shut_down: false,
+            };
+
+            let attach = client.rpc(
+                [
+                    NET_OP_ATTACH_VMO,
+                    peer_handle,
+                    NET_VMO_BYTES as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if attach[0] != DRV_STATUS_OK {
+                return Err(STATUS_IO);
+            }
+
+            let info = client.rpc([NET_OP_INFO, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if info[0] != DRV_STATUS_OK {
+                return Err(STATUS_IO);
+            }
+            client.mac = unpack_mac(info[1]);
+            Ok(client)
+        }
+
+        fn rpc(&mut self, words: [u64; 8], timeout_ticks: u64) -> Result<[u64; 8], u64> {
+            let corr = self.next_corr;
+            self.next_corr = corr.wrapping_add(1).max(1);
+            let ep = self.endpoint.as_ref().ok_or(STATUS_IO)?;
+            ipc_call(ep, corr, words, timeout_ticks)
+        }
+
+        fn cleanup(&mut self) {
+            if let Some(mapping) = self.mapping.take() {
+                let _ = mapping.unmap();
+            }
+            if let Some(vmo) = self.vmo.take() {
+                let _ = vmo.close();
+            }
+            if let Some(endpoint) = self.endpoint.take() {
+                let _ = endpoint.close();
+            }
+        }
+    }
+
+    impl NicTransport for VirtioNetClient {
+        fn mac(&self) -> [u8; 6] {
+            self.mac
+        }
+
+        fn send_frame(&mut self, frame: &[u8]) -> Result<(), u64> {
+            if frame.len() < 14 || frame.len() > MAX_ETH_FRAME_BYTES {
+                return Err(STATUS_BOUNDS);
+            }
+            let buf = self
+                .mapping
+                .as_mut()
+                .and_then(VmoMapping::as_mut_slice)
+                .ok_or(STATUS_IO)?;
+            let dst = buf
+                .get_mut(NET_TX_OFF..NET_TX_OFF + frame.len())
+                .ok_or(STATUS_BOUNDS)?;
+            dst.copy_from_slice(frame);
+            let reply = self.rpc(
+                [
+                    NET_OP_SEND_FRAME,
+                    NET_TX_OFF as u64,
+                    frame.len() as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != DRV_STATUS_OK {
+                return Err(STATUS_IO);
+            }
+            Ok(())
+        }
+
+        fn recv_frame(&mut self, out: &mut [u8], timeout_ticks: u64) -> Result<usize, u64> {
+            let max_len = out.len().min(MAX_ETH_FRAME_BYTES);
+            if max_len == 0 {
+                return Err(STATUS_BOUNDS);
+            }
+            let rpc_wait = timeout_ticks.saturating_add(RPC_TIMEOUT_TICKS);
+            let reply = self.rpc(
+                [
+                    NET_OP_RECV_FRAME,
+                    NET_RX_OFF as u64,
+                    max_len as u64,
+                    timeout_ticks,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                rpc_wait,
+            )?;
+            if reply[0] != DRV_STATUS_OK {
+                return Err(STATUS_IO);
+            }
+            let len = usize::try_from(reply[1]).map_err(|_| STATUS_IO)?;
+            if len == 0 {
+                return Ok(0);
+            }
+            if len > max_len {
+                return Err(STATUS_BOUNDS);
+            }
+            let buf = self
+                .mapping
+                .as_ref()
+                .map(VmoMapping::as_slice)
+                .ok_or(STATUS_IO)?;
+            let src = buf.get(NET_RX_OFF..NET_RX_OFF + len).ok_or(STATUS_BOUNDS)?;
+            out[..len].copy_from_slice(src);
+            Ok(len)
+        }
+
+        fn shutdown(&mut self) {
+            if !self.shut_down {
+                self.shut_down = true;
+                let _ = self.rpc([NET_OP_EXIT, 0, 0, 0, 0, 0, 0, 0], EXIT_TIMEOUT_TICKS);
+            }
+            self.cleanup();
+        }
+    }
+
+    impl Drop for VirtioNetClient {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    /// Ring-3 IPC + shared-VMO client to `virtio-rng-drv`.
+    pub struct VirtioRngClient {
+        endpoint: Option<Endpoint>,
+        vmo: Option<Vmo>,
+        mapping: Option<VmoMapping>,
+        next_corr: u64,
+        shut_down: bool,
+    }
+
+    impl VirtioRngClient {
+        pub fn connect(channel_token: u64) -> Result<Self, u64> {
+            if channel_token == 0 {
+                return Err(STATUS_IO);
+            }
+            let endpoint = Endpoint::from_bootstrap(channel_token);
+            let Ok(vmo) = Vmo::create(RNG_VMO_PAGES) else {
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            };
+            let Ok(mapping) = vmo.map(true) else {
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            };
+            if mapping.len() < RNG_VMO_BYTES {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            }
+            let Ok(peer_handle) = vmo.share(&endpoint, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) else {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(STATUS_IO);
+            };
+
+            let mut client = Self {
+                endpoint: Some(endpoint),
+                vmo: Some(vmo),
+                mapping: Some(mapping),
+                next_corr: 1,
+                shut_down: false,
+            };
+
+            let attach = client.rpc(
+                [
+                    RNG_OP_ATTACH_VMO,
+                    peer_handle,
+                    RNG_VMO_BYTES as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if attach[0] != DRV_STATUS_OK {
+                return Err(STATUS_IO);
+            }
+            Ok(client)
+        }
+
+        fn rpc(&mut self, words: [u64; 8], timeout_ticks: u64) -> Result<[u64; 8], u64> {
+            let corr = self.next_corr;
+            self.next_corr = corr.wrapping_add(1).max(1);
+            let ep = self.endpoint.as_ref().ok_or(STATUS_IO)?;
+            ipc_call(ep, corr, words, timeout_ticks)
+        }
+
+        fn cleanup(&mut self) {
+            if let Some(mapping) = self.mapping.take() {
+                let _ = mapping.unmap();
+            }
+            if let Some(vmo) = self.vmo.take() {
+                let _ = vmo.close();
+            }
+            if let Some(endpoint) = self.endpoint.take() {
+                let _ = endpoint.close();
+            }
+        }
+    }
+
+    impl RngTransport for VirtioRngClient {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), u64> {
+            for chunk in out.chunks_mut(RNG_VMO_BYTES) {
+                let reply = self.rpc(
+                    [RNG_OP_FILL, 0, chunk.len() as u64, 0, 0, 0, 0, 0],
+                    RPC_TIMEOUT_TICKS,
+                )?;
+                if reply[0] != DRV_STATUS_OK || reply[1] != chunk.len() as u64 {
+                    return Err(STATUS_IO);
+                }
+                let buf = self
+                    .mapping
+                    .as_ref()
+                    .map(VmoMapping::as_slice)
+                    .ok_or(STATUS_IO)?;
+                let src = buf.get(..chunk.len()).ok_or(STATUS_BOUNDS)?;
+                chunk.copy_from_slice(src);
+            }
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {
+            if !self.shut_down {
+                self.shut_down = true;
+                let _ = self.rpc([RNG_OP_EXIT, 0, 0, 0, 0, 0, 0, 0], EXIT_TIMEOUT_TICKS);
+            }
+            self.cleanup();
+        }
+    }
+
+    impl Drop for VirtioRngClient {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    /// Guest monotonic tick clock backed by `runtime::clock()`.
+    pub struct GuestClock;
+
+    impl ClockSource for GuestClock {
+        fn now_ticks(&mut self) -> u64 {
+            runtime::clock()
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use guest::{GuestClock, VirtioNetClient, VirtioRngClient};

@@ -12,8 +12,8 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use rustic_abi::hw::{
-    BAR_IO, BAR_MEM32, BAR_MEM64, MAX_BARS, MAX_VIRTIO_CAPS, PciBarInfo, PciDeviceInfo,
-    VirtioCapInfo, dma_pages_valid,
+    BAR_IO, BAR_MEM32, BAR_MEM64, MAX_BARS, MAX_VIRTIO_CAPS, PCI_MATCH_CLASS, PciBarInfo,
+    PciDeviceInfo, VirtioCapInfo, dma_pages_valid,
 };
 
 /// First virtual address of the per-process 256 MiB user MMIO mapping window.
@@ -146,7 +146,8 @@ impl HwTable {
     }
 
     /// Finds the `index`-th enumerated PCIe device matching `(vendor_id, device_id)`
-    /// and claims it exclusively for `owner`, returning a domain-3 capability handle.
+    /// (or matching `(class, subclass)` when `vendor_id == PCI_MATCH_CLASS`) and
+    /// claims it exclusively for `owner`, returning a domain-3 capability handle.
     pub fn find_and_claim(
         &mut self,
         owner: u64,
@@ -161,7 +162,14 @@ impl HwTable {
             .devices
             .iter()
             .enumerate()
-            .filter(|(_, dev)| dev.vendor_id == vendor_id && dev.device_id == device_id)
+            .filter(|(_, dev)| {
+                if vendor_id == PCI_MATCH_CLASS {
+                    dev.class == ((device_id >> 8) as u8)
+                        && dev.subclass == ((device_id & 0xff) as u8)
+                } else {
+                    dev.vendor_id == vendor_id && dev.device_id == device_id
+                }
+            })
             .nth(index)
         else {
             return Err(HwError::NotFound);

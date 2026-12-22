@@ -181,7 +181,9 @@ pub fn dispatch_request<F: BrokerFs>(
 mod guest {
     use super::*;
     use crate::engine::BOOT_GEN;
-    use alloc::vec::Vec;
+    use crate::net_client::NetSrvClient;
+    use alloc::{boxed::Box, string::String, vec, vec::Vec};
+    use rustic_rbus::{AuditOutcome, CallResponse, Value};
     use rustic_sdk::{
         abi::{ipc as ipc_abi, runtime as rt_abi},
         ipc::{Endpoint, Message},
@@ -467,6 +469,27 @@ mod guest {
                                     RBusReply::ok(request.request_id, 0, pid, 0, seq)
                                 }
                             }
+                            RBusRequestPayload::Call {
+                                req_offset,
+                                req_len,
+                                out_offset,
+                                out_capacity,
+                                tick,
+                            } => {
+                                let vmo_slice =
+                                    clients[idx].vmo.as_mut().and_then(AttachedVmo::slice_mut);
+                                handle_guest_call(
+                                    &mut engine,
+                                    caller,
+                                    request.request_id,
+                                    req_offset,
+                                    req_len,
+                                    out_offset,
+                                    out_capacity,
+                                    tick,
+                                    vmo_slice,
+                                )
+                            }
                             _ => {
                                 let vmo_slice =
                                     clients[idx].vmo.as_mut().and_then(AttachedVmo::slice_mut);
@@ -522,6 +545,109 @@ mod guest {
         }
         0
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_guest_call<F: BrokerFs>(
+        engine: &mut BrokerEngine<F>,
+        caller: CallerContext,
+        req_id: u64,
+        req_offset: u64,
+        req_len: u64,
+        out_offset: u64,
+        out_capacity: u64,
+        tick: u64,
+        vmo_buf: Option<&mut [u8]>,
+    ) -> RBusReply {
+        let call_req = match read_vmo_bytes(vmo_buf.as_deref(), req_offset, req_len)
+            .and_then(CallRequest::decode)
+        {
+            Ok(req) => req,
+            Err(err) => return RBusReply::err(req_id, err, 0),
+        };
+
+        let call_resp = if call_req.service == "broker" && call_req.action == "attach_net" {
+            handle_attach_net(engine, caller, &call_req, tick)
+        } else {
+            engine.handle_call(caller, &call_req, tick)
+        };
+
+        let audit_seq = call_resp.audit_seq;
+        let encoded = match call_resp.encode() {
+            Ok(bytes) => bytes,
+            Err(err) => return RBusReply::err(req_id, err, audit_seq),
+        };
+        match write_vmo_out(vmo_buf, out_offset, out_capacity, &encoded) {
+            Ok(written) => RBusReply::ok(req_id, written, 0, 0, audit_seq),
+            Err(err) => RBusReply::err(req_id, err, audit_seq),
+        }
+    }
+
+    fn handle_attach_net<F: BrokerFs>(
+        engine: &mut BrokerEngine<F>,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> CallResponse {
+        if !caller.is_admin {
+            let audit_seq =
+                engine.record_net_attach(caller, AuditOutcome::Denied, "admin_required", tick);
+            return CallResponse {
+                status: Err(RBusError::Denied),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("error"),
+                    Value::Str(String::from("admin_required")),
+                )]),
+                audit_seq,
+            };
+        }
+
+        let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
+            let audit_seq =
+                engine.record_net_attach(caller, AuditOutcome::Error, "missing_endpoint", tick);
+            return CallResponse {
+                status: Err(RBusError::Invalid),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("error"),
+                    Value::Str(String::from("missing_endpoint")),
+                )]),
+                audit_seq,
+            };
+        };
+        let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
+
+        match NetSrvClient::connect(endpoint_token, expected_pid) {
+            Ok(client) => {
+                engine.attach_net(Box::new(client));
+                let audit_seq =
+                    engine.record_net_attach(caller, AuditOutcome::Allowed, "attached", tick);
+                CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("attached"), Value::Bool(true))]),
+                    audit_seq,
+                }
+            }
+            Err(err) => {
+                let audit_seq = engine.record_net_attach(
+                    caller,
+                    AuditOutcome::from_error(err.rbus_error),
+                    err.detail,
+                    tick,
+                );
+                CallResponse {
+                    status: Err(err.rbus_error),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("error"),
+                        Value::Str(String::from(err.detail)),
+                    )]),
+                    audit_seq,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -572,10 +698,10 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(list_reply.status, Ok(()));
-        assert_eq!(list_reply.value0, 3);
+        assert_eq!(list_reply.value0, 5);
         let services =
             decode_service_list(&vmo[..list_reply.bytes_written as usize]).expect("decode list");
-        assert_eq!(services, vec!["vfs", "snap", "audit"]);
+        assert_eq!(services, vec!["vfs", "snap", "audit", "pkg", "net"]);
 
         // Describe "vfs".
         vmo[..3].copy_from_slice(b"vfs");

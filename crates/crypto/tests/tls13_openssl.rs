@@ -16,9 +16,6 @@ use rustic_crypto::error::CryptoError;
 use rustic_crypto::tls13::Tls13Client;
 use rustic_crypto::x509::{X509Cert, verify_chain};
 
-/// Fixed timestamp inside 2025..2035 and after 2021-01-01 (`2026-06-01T00:00:00Z`).
-const NOW_UNIX_SECS: i64 = 1_780_272_000;
-
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDir {
@@ -196,10 +193,8 @@ impl TestPki {
                 "ca.csr",
                 "-signkey",
                 "ca.key",
-                "-not_before",
-                "20250101000000Z",
-                "-not_after",
-                "20350101000000Z",
+                "-days",
+                "3650",
                 "-extfile",
                 "ca.ext",
                 "-extensions",
@@ -240,10 +235,8 @@ impl TestPki {
                 "-CAkey",
                 "ca.key",
                 "-CAcreateserial",
-                "-not_before",
-                "20250101000000Z",
-                "-not_after",
-                "20350101000000Z",
+                "-days",
+                "3650",
                 "-extfile",
                 "leaf.ext",
                 "-extensions",
@@ -278,10 +271,8 @@ impl TestPki {
                 "-CAkey",
                 "ca.key",
                 "-CAcreateserial",
-                "-not_before",
-                "20200101000000Z",
-                "-not_after",
-                "20210101000000Z",
+                "-days",
+                "1",
                 "-extfile",
                 "leaf.ext",
                 "-extensions",
@@ -304,10 +295,8 @@ impl TestPki {
                 "-CAkey",
                 "ca.key",
                 "-CAcreateserial",
-                "-not_before",
-                "20250101000000Z",
-                "-not_after",
-                "20350101000000Z",
+                "-days",
+                "3650",
                 "-extfile",
                 "wrong.ext",
                 "-extensions",
@@ -344,10 +333,8 @@ impl TestPki {
                 "rogue_ca.csr",
                 "-signkey",
                 "rogue_ca.key",
-                "-not_before",
-                "20250101000000Z",
-                "-not_after",
-                "20350101000000Z",
+                "-days",
+                "3650",
                 "-extfile",
                 "ca.ext",
                 "-extensions",
@@ -385,10 +372,8 @@ impl TestPki {
                 "-CAkey",
                 "rogue_ca.key",
                 "-CAcreateserial",
-                "-not_before",
-                "20250101000000Z",
-                "-not_after",
-                "20350101000000Z",
+                "-days",
+                "3650",
                 "-extfile",
                 "leaf.ext",
                 "-extensions",
@@ -488,6 +473,8 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
 
     // Verify direct X.509 DER parsing and chain validation on OpenSSL certs.
     let parsed_leaf = X509Cert::parse_der(&pki.valid_leaf_der).unwrap();
+    // 30 days after issuance: inside 3650-day certs and past the 1-day expired cert.
+    let now_unix_secs = parsed_leaf.not_before + 30 * 86_400;
     assert!(!parsed_leaf.is_ca);
     assert!(parsed_leaf.spki_ed25519_pubkey.is_some());
     assert!(
@@ -502,7 +489,7 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
             &[],
             &[&pki.trusted_ca_der],
             "api.rustic.test",
-            1_700_000_000, // Before 2025-01-01
+            parsed_leaf.not_before - 60,
         ),
         Err(CryptoError::CertNotYetValid)
     );
@@ -514,7 +501,7 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
             srv.port,
             "api.rustic.test",
             vec![pki.trusted_ca_der.clone()],
-            NOW_UNIX_SECS,
+            now_unix_secs,
         )
         .expect("valid TLS 1.3 handshake must succeed");
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
@@ -528,7 +515,7 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
             srv.port,
             "node1.sub.rustic.test",
             vec![pki.trusted_ca_der.clone()],
-            NOW_UNIX_SECS,
+            now_unix_secs,
         )
         .expect("wildcard SAN match must succeed");
         assert!(resp.ends_with("\r\n\r\nwildcard-ok"), "resp={resp}");
@@ -541,7 +528,7 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
             srv.port,
             "api.rustic.test",
             vec![pki.trusted_ca_der.clone()],
-            NOW_UNIX_SECS,
+            now_unix_secs,
         )
         .expect_err("expired cert must be rejected");
         assert_eq!(err, CryptoError::CertExpired);
@@ -554,7 +541,7 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
             srv.port,
             "api.rustic.test",
             vec![pki.trusted_ca_der.clone()],
-            NOW_UNIX_SECS,
+            now_unix_secs,
         )
         .expect_err("wrong hostname must be rejected");
         assert_eq!(err, CryptoError::HostnameMismatch);
@@ -571,7 +558,7 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
             srv.port,
             "api.rustic.test",
             vec![pki.trusted_ca_der.clone()],
-            NOW_UNIX_SECS,
+            now_unix_secs,
         )
         .expect_err("untrusted CA must be rejected");
         assert_eq!(err, CryptoError::UntrustedCa);

@@ -43,7 +43,7 @@ def guest_memory(metadata):
 
 
 def run(image, timeout, memory=None):
-    from . import block_runner, rbus_runner, shell_runner, vfs_runner
+    from . import block_runner, net_runner, nvme_runner, rbus_runner, shell_runner, vfs_runner
     from .block_evidence import MODES as BLOCK_MODES
 
     metadata = json.loads((Path(image).resolve().parent / "image.json").read_text())
@@ -51,6 +51,12 @@ def run(image, timeout, memory=None):
         not memory_supported(metadata["mode"], memory) or memory != guest_memory(metadata)
     ):
         raise RuntimeError(f"{metadata['mode']} cannot run the {memory} MiB profile")
+    if metadata["mode"] == "net":
+        return net_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
+    if metadata["mode"] == "nvme":
+        return nvme_runner.run(image, timeout, run_once)
     if metadata["mode"] == "rbus":
         return rbus_runner.run(
             image, timeout, classify=classify, guest_memory=guest_memory, memory=memory

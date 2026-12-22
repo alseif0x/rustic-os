@@ -3,12 +3,15 @@
 //! capability enforcement, optimistic file versioning, bounded idempotency cache,
 //! and append-only audit logging persisted to `/var/audit.log`.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use rustic_net::{HttpMethod, Protocol};
+use rustic_pkg::{InstallReceipt, PkgError, PkgFs, PkgManager, RECEIPT_DIR};
 use rustic_rbus::{
     ActionDesc, ActionMask, AuditLog, AuditOutcome, AuthorityTable, CallRequest, CallResponse,
     GrantId, GrantIssuePayload, ParamDesc, ParamType, RBusError, ResourceScope, SchemaRegistry,
@@ -16,6 +19,8 @@ use rustic_rbus::{
     normalize_workspace_path,
 };
 use rustic_sdk::vfs::{DiffEntry, DiffKind, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
+
+use crate::net_client::{NetBackend, NetCallError};
 
 /// Monotonic kernel boot generation assigned to all live subjects in this boot.
 pub const BOOT_GEN: u64 = 1;
@@ -29,6 +34,14 @@ pub const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
 pub const DEFAULT_AUDIT_TAIL_LIMIT: usize = 20;
 /// Upper bound on entries returned by a single `audit.tail` or `AuditTail` call.
 pub const MAX_AUDIT_TAIL_LIMIT: usize = 256;
+/// Default path to the trusted Ed25519 package-signing public key(s) on `RusticFS`.
+pub const DEFAULT_PKG_PUBKEY_PATH: &str = "/etc/pkg/trusted.pub";
+/// Default path to the DER-encoded TLS root CA trust anchor on `RusticFS`.
+pub const DEFAULT_SSL_CA_PATH: &str = "/etc/ssl/ca.der";
+/// Default path to the UTC Unix epoch timestamp file used for X.509 validity checks.
+pub const DEFAULT_SSL_EPOCH_PATH: &str = "/etc/ssl/epoch.txt";
+/// Default host DNS resolver IPv4 address under QEMU user-mode networking.
+pub const DEFAULT_DNS_SERVER_IP: [u8; 4] = [10, 0, 2, 2];
 
 /// Kernel-authenticated caller identity bound to an IPC client slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +277,146 @@ pub fn default_schema_registry() -> SchemaRegistry {
         }],
     });
 
+    registry.register(ServiceDesc {
+        name: String::from("pkg"),
+        version: String::from("0.1.0"),
+        description: String::from("Ed25519-signed atomic package installation and rollback"),
+        actions: vec![
+            ActionDesc {
+                name: String::from("install"),
+                description: String::from(
+                    "Verify and atomically install a signed .rpkg archive with CoW pre-snapshot",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute path to .rpkg file"),
+                    param(
+                        "pubkey_path",
+                        ParamType::Str,
+                        false,
+                        "Trusted Ed25519 public key file (defaults to /etc/pkg/trusted.pub)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("rollback"),
+                description: String::from("Roll back RusticFS to a pre-install package snapshot"),
+                required_action: ActionMask::ROLLBACK,
+                params: vec![param(
+                    "snapshot",
+                    ParamType::Str,
+                    true,
+                    "Pre-install snapshot name to restore",
+                )],
+            },
+            ActionDesc {
+                name: String::from("list"),
+                description: String::from("List installed package receipts under /var/pkg"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+        ],
+    });
+
+    registry.register(ServiceDesc {
+        name: String::from("net"),
+        version: String::from("0.1.0"),
+        description: String::from("Capability-scoped DNS, TLS 1.3, and HTTPS client service"),
+        actions: vec![
+            ActionDesc {
+                name: String::from("load_trust"),
+                description: String::from(
+                    "Load X.509 CA DER anchor and UTC epoch from RusticFS into net-srv",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param(
+                        "ca_path",
+                        ParamType::Str,
+                        false,
+                        "DER CA certificate path (defaults to /etc/ssl/ca.der)",
+                    ),
+                    param(
+                        "epoch_path",
+                        ParamType::Str,
+                        false,
+                        "UTC Unix epoch file path (defaults to /etc/ssl/epoch.txt)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("allow_egress"),
+                description: String::from("Install one explicit ADR-0002 egress allowlist rule"),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param(
+                        "host",
+                        ParamType::Str,
+                        false,
+                        "Destination hostname or IPv4",
+                    ),
+                    param(
+                        "protocol",
+                        ParamType::Str,
+                        true,
+                        "Protocol: udp, tcp, or https",
+                    ),
+                    param("port", ParamType::U64, true, "Destination port (1..=65535)"),
+                    param("ip", ParamType::Str, false, "Optional pinned IPv4 address"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("clear_egress"),
+                description: String::from("Remove all egress rules, restoring total default-deny"),
+                required_action: ActionMask::ADMIN,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("dns"),
+                description: String::from("Resolve a hostname A record via UDP DNS"),
+                required_action: ActionMask::READ,
+                params: vec![
+                    param("host", ParamType::Str, true, "Hostname to resolve"),
+                    param(
+                        "server_port",
+                        ParamType::U64,
+                        false,
+                        "UDP DNS server port (defaults to 53)",
+                    ),
+                    param(
+                        "server_ip",
+                        ParamType::Str,
+                        false,
+                        "UDP DNS server IPv4 (defaults to 10.0.2.2)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("https_get"),
+                description: String::from("Perform an HTTPS/1.1 GET request over TLS 1.3"),
+                required_action: ActionMask::READ,
+                params: vec![
+                    param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
+                    param("port", ParamType::U64, true, "Target TCP port"),
+                    param("path", ParamType::Str, true, "Request path (e.g. /hello)"),
+                    param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("https_post"),
+                description: String::from("Perform an HTTPS/1.1 POST request over TLS 1.3"),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
+                    param("port", ParamType::U64, true, "Target TCP port"),
+                    param("path", ParamType::Str, true, "Request path (e.g. /v1/plan)"),
+                    param("body", ParamType::Str, true, "Request body payload"),
+                    param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+                ],
+            },
+        ],
+    });
+
     registry
 }
 
@@ -292,6 +445,8 @@ pub struct BrokerEngine<F: BrokerFs> {
     versions: BTreeMap<String, u64>,
     idempotency: Vec<IdempotencyEntry>,
     audit_dir_ready: bool,
+    pkg_manager: PkgManager,
+    net: Option<Box<dyn NetBackend>>,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -310,7 +465,34 @@ impl<F: BrokerFs> BrokerEngine<F> {
             versions: BTreeMap::new(),
             idempotency: Vec::new(),
             audit_dir_ready,
+            pkg_manager: PkgManager::new(),
+            net: None,
         }
+    }
+
+    /// Attaches (or replaces) the isolated Ring-3 `net-srv` backend.
+    pub fn attach_net(&mut self, backend: Box<dyn NetBackend>) {
+        self.net = Some(backend);
+    }
+
+    /// Records an administrative `broker.attach_net` attempt in the audit log.
+    pub fn record_net_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_net",
+            "service:net",
+            outcome,
+            detail,
+        )
     }
 
     /// Borrows the underlying filesystem backend (primarily for host tests).
@@ -677,6 +859,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("snap", "rollback") => self.exec_snap_rollback(&raw_path, req),
             ("snap", "delete") => self.exec_snap_delete(&raw_path, req),
             ("audit", "tail") => self.exec_audit_tail(req),
+            ("pkg", "install") => self.exec_pkg_install(req, tick),
+            ("pkg", "rollback") => self.exec_pkg_rollback(req),
+            ("pkg", "list") => self.exec_pkg_list(),
+            ("net", "load_trust") => self.exec_net_load_trust(req),
+            ("net", "allow_egress") => self.exec_net_allow_egress(req),
+            ("net", "clear_egress") => self.exec_net_clear_egress(),
+            ("net", "dns") => self.exec_net_dns(req),
+            ("net", "https_get") => self.exec_net_https(HttpMethod::Get, req),
+            ("net", "https_post") => self.exec_net_https(HttpMethod::Post, req),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
@@ -1036,6 +1227,282 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("audit")))
     }
 
+    fn exec_pkg_install(
+        &mut self,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let raw_pkg_path = require_str_arg(req, "path")?;
+        let pkg_path = normalize_workspace_path(raw_pkg_path)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+        let pubkey_raw = optional_str_arg(req, "pubkey_path")?.unwrap_or(DEFAULT_PKG_PUBKEY_PATH);
+        let pubkey_path = normalize_workspace_path(pubkey_raw)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+
+        let pubkey_bytes = self.fs.read_file(&pubkey_path).map_err(|err| {
+            ExecFailure::with_detail(map_vfs_error(err), "missing_trusted_pubkey")
+        })?;
+        if pubkey_bytes.is_empty() || !pubkey_bytes.len().is_multiple_of(32) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_trusted_pubkey",
+            ));
+        }
+        let mut trusted_pubkeys = Vec::with_capacity(pubkey_bytes.len() / 32);
+        for chunk in pubkey_bytes.as_chunks::<32>().0 {
+            trusted_pubkeys.push(*chunk);
+        }
+
+        let pkg_bytes = self
+            .fs
+            .read_file(&pkg_path)
+            .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "package_not_found"))?;
+
+        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+        let receipt = self
+            .pkg_manager
+            .install_and_activate(&mut pkg_fs, &pkg_bytes, &trusted_pubkeys, tick)
+            .map_err(map_pkg_error)?;
+
+        self.versions.clear();
+
+        let payload = Value::Map(vec![
+            (String::from("name"), Value::Str(receipt.name)),
+            (String::from("version"), Value::Str(receipt.version)),
+            (String::from("snapshot"), Value::Str(receipt.snapshot_name)),
+            (
+                String::from("files_installed"),
+                Value::U64(receipt.files.len() as u64),
+            ),
+        ]);
+        Ok((None, payload, pkg_path))
+    }
+
+    fn exec_pkg_rollback(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let snapshot = match req.arg("snapshot").or_else(|| req.arg("name")) {
+            Some(Value::Str(s)) if !s.is_empty() => s.as_str(),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "missing_snapshot",
+                ));
+            }
+        };
+        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+        self.pkg_manager
+            .rollback_package(&mut pkg_fs, snapshot)
+            .map_err(map_pkg_error)?;
+        self.versions.clear();
+        self.idempotency.clear();
+
+        let payload = Value::Map(vec![
+            (String::from("snapshot"), Value::Str(String::from(snapshot))),
+            (String::from("rolled_back"), Value::Bool(true)),
+        ]);
+        Ok((None, payload, String::from(snapshot)))
+    }
+
+    fn exec_pkg_list(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let mut entries = match self.fs.readdir(RECEIPT_DIR) {
+            Ok(list) => list,
+            Err(VfsError::NotFound) => Vec::new(),
+            Err(err) => {
+                return Err(ExecFailure::with_detail(
+                    map_vfs_error(err),
+                    "receipt_dir_error",
+                ));
+            }
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut packages = Vec::new();
+        for entry in entries {
+            if entry.kind != FileKind::File || !entry.name.ends_with(".meta") {
+                continue;
+            }
+            let receipt_path = format!("{RECEIPT_DIR}/{}", entry.name);
+            let Ok(bytes) = self.fs.read_file(&receipt_path) else {
+                continue;
+            };
+            let Ok(receipt) = InstallReceipt::decode_meta(&bytes) else {
+                continue;
+            };
+            let file_count = receipt.files.len() as u64;
+            let file_vals: Vec<Value> = receipt.files.into_iter().map(Value::Str).collect();
+            packages.push(Value::Map(vec![
+                (String::from("name"), Value::Str(receipt.name)),
+                (String::from("version"), Value::Str(receipt.version)),
+                (String::from("snapshot"), Value::Str(receipt.snapshot_name)),
+                (String::from("files"), Value::List(file_vals)),
+                (String::from("files_installed"), Value::U64(file_count)),
+            ]));
+        }
+
+        let payload = Value::Map(vec![(String::from("packages"), Value::List(packages))]);
+        Ok((None, payload, String::from(RECEIPT_DIR)))
+    }
+
+    fn exec_net_load_trust(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let ca_raw = optional_str_arg(req, "ca_path")?.unwrap_or(DEFAULT_SSL_CA_PATH);
+        let epoch_raw = optional_str_arg(req, "epoch_path")?.unwrap_or(DEFAULT_SSL_EPOCH_PATH);
+        let ca_path = normalize_workspace_path(ca_raw)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+        let epoch_path = normalize_workspace_path(epoch_raw)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+
+        let ca_der = self
+            .fs
+            .read_file(&ca_path)
+            .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "missing_ca_der"))?;
+        let epoch_bytes = self
+            .fs
+            .read_file(&epoch_path)
+            .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "missing_epoch"))?;
+        let epoch_str = core::str::from_utf8(&epoch_bytes)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
+            .trim();
+        let epoch = epoch_str
+            .parse::<u64>()
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?;
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let (ca_bytes, installed_epoch) = net
+            .set_trust(&ca_der, epoch)
+            .map_err(ExecFailure::from_net)?;
+
+        let payload = Value::Map(vec![
+            (String::from("epoch"), Value::U64(installed_epoch)),
+            (String::from("ca_bytes"), Value::U64(ca_bytes)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_allow_egress(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let host = optional_str_arg(req, "host")?;
+        let proto_str = require_str_arg(req, "protocol")?;
+        let protocol = parse_protocol(proto_str)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_protocol"))?;
+        let port = require_port_arg(req, "port")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        if host.is_none() && ip.is_none() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "missing_target",
+            ));
+        }
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let rules = net
+            .allow_egress(host, protocol, port, ip)
+            .map_err(ExecFailure::from_net)?;
+
+        let payload = Value::Map(vec![
+            (String::from("allowed"), Value::Bool(true)),
+            (String::from("rules"), Value::U64(rules)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_clear_egress(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        net.clear_egress().map_err(ExecFailure::from_net)?;
+        let payload = Value::Map(vec![(String::from("cleared"), Value::Bool(true))]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_dns(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let server_port = match req.arg("server_port") {
+            None | Some(Value::Null) => 53u16,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .ok()
+                .filter(|&v| v != 0)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port"));
+            }
+        };
+        let server_ip = match optional_str_arg(req, "server_ip")? {
+            Some(raw) => parse_ipv4_literal(raw)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            None => DEFAULT_DNS_SERVER_IP,
+        };
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let ip = net
+            .dns_resolve(host, server_ip, server_port)
+            .map_err(ExecFailure::from_net)?;
+        let ip_str = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+        let payload = Value::Map(vec![
+            (String::from("host"), Value::Str(String::from(host))),
+            (String::from("ip"), Value::Str(ip_str)),
+        ]);
+        Ok((None, payload, String::from(host)))
+    }
+
+    fn exec_net_https(
+        &mut self,
+        method: HttpMethod,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        let body: &[u8] = match method {
+            HttpMethod::Get => b"",
+            HttpMethod::Post => match req.arg("body") {
+                Some(Value::Str(s)) => s.as_bytes(),
+                Some(Value::Bytes(b)) => b.as_slice(),
+                _ => {
+                    return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_body"));
+                }
+            },
+        };
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let resp = net
+            .https_request(method, host, ip, port, path, body)
+            .map_err(ExecFailure::from_net)?;
+
+        let body_val = match String::from_utf8(resp.body) {
+            Ok(text) => Value::Str(text),
+            Err(err) => Value::Bytes(err.into_bytes()),
+        };
+        let payload = Value::Map(vec![
+            (String::from("status"), Value::U64(u64::from(resp.status))),
+            (String::from("body"), body_val),
+        ]);
+        Ok((None, payload, format!("https://{host}:{port}{path}")))
+    }
+
     fn lookup_idempotency(&self, subject: SubjectId, key: u64) -> Option<CallResponse> {
         self.idempotency
             .iter()
@@ -1124,8 +1591,131 @@ impl ExecFailure {
         }
     }
 
+    fn with_detail(error: RBusError, detail: &'static str) -> Self {
+        Self {
+            error,
+            detail,
+            new_version: None,
+            payload: Value::Map(vec![(
+                String::from("error"),
+                Value::Str(String::from(detail)),
+            )]),
+        }
+    }
+
+    fn from_net(err: NetCallError) -> Self {
+        Self::with_detail(err.rbus_error, err.detail)
+    }
+
     fn from_err(error: RBusError) -> Self {
         Self::simple(error, error.as_str())
+    }
+}
+
+struct BrokerPkgFs<'a, F: BrokerFs>(&'a mut F);
+
+impl<F: BrokerFs> PkgFs for BrokerPkgFs<'_, F> {
+    fn mkdir(&mut self, path: &str) -> Result<(), PkgError> {
+        match self.0.mkdir(path) {
+            Ok(_) | Err(VfsError::AlreadyExists) => Ok(()),
+            Err(_) => Err(PkgError::FsError),
+        }
+    }
+
+    fn write_file(&mut self, path: &str, data: &[u8], _executable: bool) -> Result<(), PkgError> {
+        self.0
+            .write_file(path, data, false)
+            .map_err(|_| PkgError::FsError)
+    }
+
+    fn read_file(&self, _path: &str) -> Result<Vec<u8>, PkgError> {
+        Err(PkgError::FsError)
+    }
+
+    fn unlink(&mut self, path: &str) -> Result<(), PkgError> {
+        self.0.unlink(path).map_err(|_| PkgError::FsError)
+    }
+
+    fn snap_create(&mut self, name: &str) -> Result<(), PkgError> {
+        self.0
+            .snap_create("/", name)
+            .map(|_| ())
+            .map_err(|_| PkgError::FsError)
+    }
+
+    fn snap_rollback(&mut self, name: &str) -> Result<(), PkgError> {
+        self.0
+            .snap_rollback("/", name)
+            .map_err(|_| PkgError::FsError)
+    }
+
+    fn snap_delete(&mut self, name: &str) -> Result<(), PkgError> {
+        self.0.snap_delete("/", name).map_err(|_| PkgError::FsError)
+    }
+}
+
+fn map_pkg_error(err: PkgError) -> ExecFailure {
+    match err {
+        PkgError::InvalidSignature => {
+            ExecFailure::with_detail(RBusError::Denied, "invalid_signature")
+        }
+        PkgError::UntrustedSigner => {
+            ExecFailure::with_detail(RBusError::Denied, "untrusted_signer")
+        }
+        PkgError::DigestMismatch => ExecFailure::with_detail(RBusError::Denied, "digest_mismatch"),
+        PkgError::InvalidPath => ExecFailure::with_detail(RBusError::Invalid, "invalid_path"),
+        PkgError::InvalidName => ExecFailure::with_detail(RBusError::Invalid, "invalid_name"),
+        PkgError::InvalidFormat | PkgError::UnsupportedVersion => {
+            ExecFailure::with_detail(RBusError::Invalid, "invalid_format")
+        }
+        PkgError::TooLarge => ExecFailure::with_detail(RBusError::TooLarge, "too_large"),
+        PkgError::FsError | PkgError::RollbackFailed | PkgError::Crypto(_) => {
+            ExecFailure::with_detail(RBusError::Io, "install_failed")
+        }
+    }
+}
+
+fn parse_protocol(raw: &str) -> Option<Protocol> {
+    if raw.eq_ignore_ascii_case("udp") {
+        Some(Protocol::Udp)
+    } else if raw.eq_ignore_ascii_case("tcp") {
+        Some(Protocol::Tcp)
+    } else if raw.eq_ignore_ascii_case("https") {
+        Some(Protocol::Https)
+    } else {
+        None
+    }
+}
+
+fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+fn require_port_arg(req: &CallRequest, key: &str) -> Result<u16, ExecFailure> {
+    match req.arg(key) {
+        Some(Value::U64(n)) => u16::try_from(*n)
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port")),
+        _ => Err(ExecFailure::with_detail(RBusError::Invalid, "missing_port")),
     }
 }
 
@@ -1145,6 +1735,16 @@ fn resolve_scope(
         "audit" => Ok((
             ResourceScope::Service(String::from("audit")),
             String::from("audit"),
+            String::new(),
+        )),
+        "pkg" => Ok((
+            ResourceScope::Service(String::from("pkg")),
+            String::from("service:pkg"),
+            String::new(),
+        )),
+        "net" => Ok((
+            ResourceScope::Service(String::from("net")),
+            String::from("service:net"),
             String::new(),
         )),
         _ => Err(RBusError::NotFound),
@@ -1232,6 +1832,7 @@ pub(crate) mod mock_fs {
     pub(crate) struct MockSnapshot {
         pub(crate) info: SnapshotInfo,
         pub(crate) files: BTreeMap<String, Vec<u8>>,
+        pub(crate) dirs: BTreeSet<String>,
     }
 
     #[derive(Clone, Default)]
@@ -1416,6 +2017,7 @@ pub(crate) mod mock_fs {
                 MockSnapshot {
                     info,
                     files: self.files.clone(),
+                    dirs: self.dirs.clone(),
                 },
             );
             Ok((id, id))
@@ -1487,13 +2089,13 @@ pub(crate) mod mock_fs {
         }
 
         fn snap_rollback(&mut self, _path: &str, name: &str) -> Result<(), VfsError> {
-            let files = self
+            let snap = self
                 .snapshots
                 .get(name)
                 .ok_or(VfsError::SnapshotNotFound)?
-                .files
                 .clone();
-            self.files = files;
+            self.files = snap.files;
+            self.dirs = snap.dirs;
             Ok(())
         }
 
@@ -1563,7 +2165,10 @@ mod tests {
     #[test]
     fn default_schema_exposes_all_first_party_services_and_actions() {
         let reg = default_schema_registry();
-        assert_eq!(reg.list_services(), vec!["vfs", "snap", "audit"]);
+        assert_eq!(
+            reg.list_services(),
+            vec!["vfs", "snap", "audit", "pkg", "net"]
+        );
 
         let vfs = reg.describe("vfs").unwrap();
         let vfs_actions: Vec<&str> = vfs.actions.iter().map(|a| a.name.as_str()).collect();
@@ -1583,6 +2188,24 @@ mod tests {
         assert_eq!(audit.actions.len(), 1);
         assert_eq!(audit.actions[0].name, "tail");
         assert_eq!(audit.actions[0].required_action, ActionMask::AUDIT_READ);
+
+        let pkg = reg.describe("pkg").unwrap();
+        let pkg_actions: Vec<&str> = pkg.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(pkg_actions, vec!["install", "rollback", "list"]);
+
+        let net = reg.describe("net").unwrap();
+        let net_actions: Vec<&str> = net.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            net_actions,
+            vec![
+                "load_trust",
+                "allow_egress",
+                "clear_egress",
+                "dns",
+                "https_get",
+                "https_post",
+            ]
+        );
     }
 
     #[test]
@@ -1954,6 +2577,423 @@ mod tests {
                 .unwrap()
                 .len(),
             5
+        );
+    }
+
+    #[test]
+    fn pkg_service_verifies_ed25519_signatures_installs_lists_and_rolls_back() {
+        use rustic_pkg::{Package, PkgFile};
+
+        let mut fs = MockFs::new();
+        let trusted_seed = [0x42u8; 32];
+        let rogue_seed = [0x99u8; 32];
+
+        let valid_pkg = Package::create_signed(
+            &trusted_seed,
+            "demo",
+            "2.0.0",
+            vec![PkgFile {
+                path: String::from("/opt/demo/version.txt"),
+                executable: false,
+                bytes: b"v2.0\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        let valid_bytes = valid_pkg.encode();
+
+        let mut tampered_bytes = valid_bytes.clone();
+        // Flip one bit in the signed header payload hash / signature region.
+        let flip_idx = valid_bytes.len() - 1;
+        tampered_bytes[flip_idx] ^= 0x01;
+
+        let rogue_pkg = Package::create_signed(
+            &rogue_seed,
+            "rogue",
+            "1.0.0",
+            vec![PkgFile {
+                path: String::from("/opt/rogue/evil.txt"),
+                executable: false,
+                bytes: b"nope\n".to_vec(),
+            }],
+        )
+        .unwrap();
+
+        fs.seed_file(DEFAULT_PKG_PUBKEY_PATH, &valid_pkg.signer_pubkey);
+        fs.seed_file("/packages/demo.rpkg", &valid_bytes);
+        fs.seed_file("/packages/tampered.rpkg", &tampered_bytes);
+        fs.seed_file("/packages/rogue.rpkg", &rogue_pkg.encode());
+
+        let mut engine = BrokerEngine::new(fs);
+
+        // Non-admin agent cannot call pkg.install without ADMIN grant.
+        let install_demo = CallRequest {
+            service: String::from("pkg"),
+            action: String::from("install"),
+            resource: String::from("service:pkg"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/packages/demo.rpkg")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &install_demo, 10).status,
+            Err(RBusError::Denied)
+        );
+
+        // Tampered package rejected before touching filesystem (digest or signature).
+        let install_tampered = CallRequest {
+            service: String::from("pkg"),
+            action: String::from("install"),
+            resource: String::from("service:pkg"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/packages/tampered.rpkg")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let tampered_resp = engine.handle_call(ADMIN, &install_tampered, 11);
+        assert_eq!(tampered_resp.status, Err(RBusError::Denied));
+        assert!(matches!(
+            tampered_resp.payload.get("error").and_then(Value::as_str),
+            Some("digest_mismatch" | "invalid_signature")
+        ));
+        assert!(!engine.fs().files.contains_key("/opt/demo/version.txt"));
+
+        // Corrupt the Ed25519 signature bytes directly -> exact "invalid_signature".
+        let mut bad_sig = valid_bytes.clone();
+        let sig_idx = bad_sig.len() - 40;
+        bad_sig[sig_idx] ^= 0x80;
+        let _ = engine
+            .fs
+            .write_file("/packages/badsig.rpkg", &bad_sig, false);
+        let install_badsig = CallRequest {
+            service: String::from("pkg"),
+            action: String::from("install"),
+            resource: String::from("service:pkg"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/packages/badsig.rpkg")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let badsig_resp = engine.handle_call(ADMIN, &install_badsig, 12);
+        assert_eq!(badsig_resp.status, Err(RBusError::Denied));
+        assert_eq!(
+            badsig_resp.payload.get("error").and_then(Value::as_str),
+            Some("invalid_signature")
+        );
+
+        // Untrusted signer rejected with exact "untrusted_signer".
+        let install_rogue = CallRequest {
+            service: String::from("pkg"),
+            action: String::from("install"),
+            resource: String::from("service:pkg"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/packages/rogue.rpkg")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let rogue_resp = engine.handle_call(ADMIN, &install_rogue, 13);
+        assert_eq!(rogue_resp.status, Err(RBusError::Denied));
+        assert_eq!(
+            rogue_resp.payload.get("error").and_then(Value::as_str),
+            Some("untrusted_signer")
+        );
+
+        // Valid signed package installs atomically with CoW pre-snapshot!
+        let ok_resp = engine.handle_call(ADMIN, &install_demo, 14);
+        assert_eq!(ok_resp.status, Ok(()));
+        assert_eq!(
+            ok_resp.payload.get("name").and_then(Value::as_str),
+            Some("demo")
+        );
+        assert_eq!(
+            ok_resp.payload.get("version").and_then(Value::as_str),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            ok_resp
+                .payload
+                .get("files_installed")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        let snap = String::from(
+            ok_resp
+                .payload
+                .get("snapshot")
+                .and_then(Value::as_str)
+                .unwrap(),
+        );
+        assert_eq!(
+            engine.fs().files.get("/opt/demo/version.txt").unwrap(),
+            b"v2.0\n"
+        );
+
+        // pkg.list reports the installed package receipt.
+        let list_resp = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("pkg"),
+                action: String::from("list"),
+                resource: String::from("service:pkg"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            15,
+        );
+        assert_eq!(list_resp.status, Ok(()));
+        let pkgs = list_resp
+            .payload
+            .get("packages")
+            .and_then(Value::as_list)
+            .unwrap();
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].get("name").and_then(Value::as_str), Some("demo"));
+
+        // pkg.rollback restores pre-install state cleanly without AI.
+        let rb_resp = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("pkg"),
+                action: String::from("rollback"),
+                resource: String::from("service:pkg"),
+                args: vec![(String::from("snapshot"), Value::Str(snap))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            16,
+        );
+        assert_eq!(rb_resp.status, Ok(()));
+        assert!(!engine.fs().files.contains_key("/opt/demo/version.txt"));
+    }
+
+    #[test]
+    fn net_service_enforces_authority_and_propagates_exact_error_details() {
+        use crate::net_client::HttpsResult;
+
+        struct MockNet {
+            trust_loaded: bool,
+            allowed_https: bool,
+        }
+
+        impl NetBackend for MockNet {
+            fn set_trust(
+                &mut self,
+                ca_der: &[u8],
+                now_unix_secs: u64,
+            ) -> Result<(u64, u64), NetCallError> {
+                self.trust_loaded = true;
+                Ok((ca_der.len() as u64, now_unix_secs))
+            }
+
+            fn allow_egress(
+                &mut self,
+                _host: Option<&str>,
+                protocol: Protocol,
+                _port: u16,
+                _ip: Option<[u8; 4]>,
+            ) -> Result<u64, NetCallError> {
+                if protocol == Protocol::Https {
+                    self.allowed_https = true;
+                }
+                Ok(1)
+            }
+
+            fn clear_egress(&mut self) -> Result<(), NetCallError> {
+                self.allowed_https = false;
+                Ok(())
+            }
+
+            fn dns_resolve(
+                &mut self,
+                host: &str,
+                _dns_ip: [u8; 4],
+                _dns_port: u16,
+            ) -> Result<[u8; 4], NetCallError> {
+                if host == "fixture.rustic.test" {
+                    Ok([10, 0, 2, 2])
+                } else {
+                    Err(NetCallError::new(RBusError::NotFound, "dns_nxdomain"))
+                }
+            }
+
+            fn https_request(
+                &mut self,
+                method: HttpMethod,
+                host: &str,
+                _ip: Option<[u8; 4]>,
+                _port: u16,
+                path: &str,
+                body: &[u8],
+            ) -> Result<HttpsResult, NetCallError> {
+                if !self.allowed_https {
+                    return Err(NetCallError::new(RBusError::Denied, "egress_denied"));
+                }
+                if host == "expired.rustic.test" {
+                    return Err(NetCallError::new(RBusError::Denied, "cert_expired"));
+                }
+                if path == "/redirect-evil" {
+                    return Err(NetCallError::new(RBusError::Denied, "redirect_blocked"));
+                }
+                let out = match method {
+                    HttpMethod::Get => b"hello-tls13".to_vec(),
+                    HttpMethod::Post => body.to_vec(),
+                };
+                Ok(HttpsResult {
+                    status: 200,
+                    body: out,
+                })
+            }
+        }
+
+        let mut fs = MockFs::new();
+        fs.seed_file(DEFAULT_SSL_CA_PATH, b"FAKE-CA-DER");
+        fs.seed_file(DEFAULT_SSL_EPOCH_PATH, b"1780272000\n");
+        let mut engine = BrokerEngine::new(fs);
+
+        // Unattached net backend returns Unsupported + net_unavailable.
+        let load_trust_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("load_trust"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let unattached = engine.handle_call(ADMIN, &load_trust_req, 10);
+        assert_eq!(unattached.status, Err(RBusError::Unsupported));
+        assert_eq!(
+            unattached.payload.get("error").and_then(Value::as_str),
+            Some("net_unavailable")
+        );
+
+        engine.attach_net(Box::new(MockNet {
+            trust_loaded: false,
+            allowed_https: false,
+        }));
+
+        // load_trust reads /etc/ssl/ca.der and /etc/ssl/epoch.txt.
+        let loaded = engine.handle_call(ADMIN, &load_trust_req, 11);
+        assert_eq!(loaded.status, Ok(()));
+        assert_eq!(
+            loaded.payload.get("epoch").and_then(Value::as_u64),
+            Some(1_780_272_000)
+        );
+        assert_eq!(
+            loaded.payload.get("ca_bytes").and_then(Value::as_u64),
+            Some(11)
+        );
+
+        // Default-deny egress surfaces exact "egress_denied".
+        let get_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("https_get"),
+            resource: String::from("service:net"),
+            args: vec![
+                (
+                    String::from("host"),
+                    Value::Str(String::from("fixture.rustic.test")),
+                ),
+                (String::from("port"), Value::U64(8443)),
+                (String::from("path"), Value::Str(String::from("/hello"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let denied = engine.handle_call(ADMIN, &get_req, 12);
+        assert_eq!(denied.status, Err(RBusError::Denied));
+        assert_eq!(
+            denied.payload.get("error").and_then(Value::as_str),
+            Some("egress_denied")
+        );
+
+        // Allow HTTPS and verify GET succeeds, expired cert & redirect return exact errors.
+        let allow_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("allow_egress"),
+            resource: String::from("service:net"),
+            args: vec![
+                (
+                    String::from("host"),
+                    Value::Str(String::from("fixture.rustic.test")),
+                ),
+                (String::from("protocol"), Value::Str(String::from("https"))),
+                (String::from("port"), Value::U64(8443)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(ADMIN, &allow_req, 13).status, Ok(()));
+        let ok_get = engine.handle_call(ADMIN, &get_req, 14);
+        assert_eq!(ok_get.status, Ok(()));
+        assert_eq!(
+            ok_get.payload.get("status").and_then(Value::as_u64),
+            Some(200)
+        );
+        assert_eq!(
+            ok_get.payload.get("body").and_then(Value::as_str),
+            Some("hello-tls13")
+        );
+
+        // Non-admin agent needs explicit service:net WRITE grant to call net.https_post.
+        let post_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("https_post"),
+            resource: String::from("service:net"),
+            args: vec![
+                (
+                    String::from("host"),
+                    Value::Str(String::from("model.rustic.test")),
+                ),
+                (String::from("port"), Value::U64(8443)),
+                (String::from("path"), Value::Str(String::from("/v1/plan"))),
+                (String::from("body"), Value::Str(String::from("{}"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &post_req, 15).status,
+            Err(RBusError::Denied)
+        );
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::service("net").unwrap(),
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(5000),
+                    snapshot_name: None,
+                },
+                16,
+            )
+            .unwrap();
+        let post_ok = engine.handle_call(AGENT, &post_req, 17);
+        assert_eq!(post_ok.status, Ok(()));
+        assert_eq!(
+            post_ok.payload.get("status").and_then(Value::as_u64),
+            Some(200)
         );
     }
 }

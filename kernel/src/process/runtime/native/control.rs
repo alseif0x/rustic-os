@@ -148,7 +148,16 @@ impl Manager {
             SPAWN => {
                 if !matches!(
                     w[1],
-                    SHELL | VIRTIO_BLK_DRV | VFS_SRV | VIRTIO_VSOCK_DRV | RBUS_BROKER | MCP_ADAPTER
+                    SHELL
+                        | VIRTIO_BLK_DRV
+                        | VFS_SRV
+                        | VIRTIO_VSOCK_DRV
+                        | RBUS_BROKER
+                        | MCP_ADAPTER
+                        | VIRTIO_RNG_DRV
+                        | VIRTIO_NET_DRV
+                        | NET_SRV
+                        | NVME_DRV
                 ) {
                     return Err(Error::Invalid);
                 }

@@ -54,7 +54,8 @@ pub const QUEUE_REQUEST: u16 = 0;
 
 /// Contiguous 4-page (16 KiB) DMA layout: page 0 = split virtqueue, page 1 = 4 KiB entropy buffer.
 pub const PAGE_BYTES: usize = 4096;
-pub const QUEUE_SIZE: u16 = 16;
+/// QEMU `virtio-rng-pci` exposes an 8-entry `requestq` (`virtio_add_queue(vdev, 8, ...)`).
+pub const QUEUE_SIZE: u16 = 8;
 pub const DMA_PAGES: u64 = 4;
 pub const DMA_BYTES: usize = (DMA_PAGES as usize) * PAGE_BYTES;
 

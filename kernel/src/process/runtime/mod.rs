@@ -14,4 +14,4 @@ mod tests;
 mod waiters;
 use error::Error;
 pub(crate) use native::run as shell;
-pub(crate) use tests::{verify, verify_block_ring3, verify_vfs};
+pub(crate) use tests::{verify, verify_block_ring3, verify_nvme, verify_vfs};

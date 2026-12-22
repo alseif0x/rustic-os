@@ -114,9 +114,13 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
                 "shell",
                 "virtio-blk-drv",
                 "virtio-vsock-drv",
+                "virtio-rng-drv",
+                "virtio-net-drv",
                 "vfs-srv",
                 "rbus-broker",
                 "mcp-adapter",
+                "net-srv",
+                "nvme-drv",
             )
         },
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),

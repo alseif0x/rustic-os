@@ -22,8 +22,10 @@ NATIVE_APPS = (
     ("vfs-srv", "vfs-srv.manifest"),
     ("rbus-broker", "rbus-broker.manifest"),
     ("mcp-adapter", "mcp-adapter.manifest"),
+    ("net-srv", "net-srv.manifest"),
+    ("nvme-drv", "nvme-drv.manifest"),
 )
-STANDALONE_APPS = ("disk-probe", "edit")
+STANDALONE_APPS = ("disk-probe", "edit", "guest-agent")
 MAX_ELF_BYTES = 16 * 1024 * 1024
 
 

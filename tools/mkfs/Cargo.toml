@@ -16,4 +16,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+rustic-crypto = { path = "../../crates/crypto" }
+rustic-pkg = { path = "../../crates/pkg" }
 rustic-rusticfs = { path = "../../crates/rusticfs" }

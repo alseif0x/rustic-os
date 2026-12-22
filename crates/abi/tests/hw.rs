@@ -90,6 +90,20 @@ fn flags_dma_bounds_and_vendor_device_packing_validate_strictly() {
     assert_eq!(unpack_vendor_device(packed), Some((0x1af4, 0x1042)));
     assert_eq!(unpack_vendor_device(1u64 << 32), None);
     assert_eq!(unpack_vendor_device(u64::MAX), None);
+
+    assert_eq!(PCI_MATCH_CLASS, 0xFFFE);
+    let nvme_class = pack_class_match(0x01, 0x08);
+    assert_eq!(nvme_class, 0xfffe_0108);
+    assert_eq!(
+        unpack_vendor_device(nvme_class),
+        Some((PCI_MATCH_CLASS, 0x0108))
+    );
+    let xhci_class = pack_class_match(0x0c, 0x03);
+    assert_eq!(
+        unpack_vendor_device(xhci_class),
+        Some((PCI_MATCH_CLASS, 0x0c03))
+    );
+    assert_ne!(PCI_MATCH_CLASS, 0xffff);
 }
 
 #[test]

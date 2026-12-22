@@ -1,0 +1,1080 @@
+// SPDX-License-Identifier: Apache-2.0
+//! M4.2 shell commands for capability-scoped networking (`net`), Ed25519-signed
+//! atomic package management (`pkg`), and zero-race guest-native agents
+//! (`agent` / `agent-run`), pure and host unit-tested over [`ShellRBus`].
+
+use alloc::{format, string::String, vec, vec::Vec};
+use core::fmt::Write;
+use rustic_sdk::{
+    abi::supervisor,
+    rbus::{
+        ActionMask, AutonomyMode, CallRequest, CallResponse, ConfirmationPolicy, DEFAULT_BOOT_GEN,
+        GrantIssuePayload, RBusError, ResourceScope, SubjectId, Value,
+    },
+};
+
+use crate::{
+    commands::SupervisorClient,
+    fs_cmds::{ShellVfs, resolve_path},
+    jobs::format_exit,
+    rbus_cmds::ShellRBus,
+};
+
+const AGENT_GRANT_TTL_TICKS: u64 = 60_000;
+
+fn require_rbus(rbus: &impl ShellRBus) -> Result<(), String> {
+    if rbus.available() {
+        Ok(())
+    } else {
+        Err(String::from("error: rbus service unavailable"))
+    }
+}
+
+/// Extracts the canonical error string from a failed [`CallResponse`] (preferring
+/// `payload["error"]` so `egress_denied`, `dns_nxdomain`, `cert_expired`,
+/// `hostname_mismatch`, `untrusted_ca`, `redirect_blocked`, `invalid_signature`,
+/// etc. surface verbatim).
+pub fn call_error_detail(resp: &CallResponse, fallback: RBusError) -> &str {
+    resp.payload
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.as_str())
+}
+
+fn parse_port(raw: &str, label: &str) -> Result<u16, String> {
+    raw.parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("{label}: invalid port '{raw}'"))
+}
+
+/// Executes `net <load-trust|allow|clear|dns|get|post> ...` over `RBus`.
+pub fn cmd_net(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(String::from(
+            "usage: net <load-trust|allow|clear|dns|get|post> ...",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "load-trust" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: net load-trust"));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("load_trust"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net load-trust: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net load-trust: {}", call_error_detail(&resp, err)));
+            }
+            let epoch = resp
+                .payload
+                .get("epoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ca_bytes = resp
+                .payload
+                .get("ca_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("trust loaded epoch={epoch} ca_bytes={ca_bytes}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "allow" => {
+            if rest.len() < 3 || rest.len() > 4 {
+                return Err(String::from(
+                    "usage: net allow <host> <udp|tcp|https> <port> [ip]",
+                ));
+            }
+            let host = rest[0].as_str();
+            let proto = rest[1].as_str();
+            if !matches!(proto, "udp" | "tcp" | "https") {
+                return Err(format!(
+                    "net allow: invalid protocol '{proto}' (use udp|tcp|https)"
+                ));
+            }
+            let port = parse_port(&rest[2], "net allow")?;
+            let mut call_args = vec![
+                (String::from("host"), Value::Str(String::from(host))),
+                (String::from("protocol"), Value::Str(String::from(proto))),
+                (String::from("port"), Value::U64(u64::from(port))),
+            ];
+            if let Some(ip) = rest.get(3) {
+                call_args.push((String::from("ip"), Value::Str(ip.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("allow_egress"),
+                resource: String::from("service:net"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net allow: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net allow: {}", call_error_detail(&resp, err)));
+            }
+            let line = match rest.get(3) {
+                Some(ip) => format!("egress allowed {host} {proto}:{port} ip={ip}\n"),
+                None => format!("egress allowed {host} {proto}:{port}\n"),
+            };
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "clear" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: net clear"));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("clear_egress"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net clear: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net clear: {}", call_error_detail(&resp, err)));
+            }
+            out.extend_from_slice(b"egress cleared\n");
+            Ok(())
+        }
+        "dns" => {
+            if rest.is_empty() || rest.len() > 2 {
+                return Err(String::from("usage: net dns <host> [dns_port]"));
+            }
+            let host = rest[0].as_str();
+            let dns_port = match rest.get(1) {
+                Some(raw) => parse_port(raw, "net dns")?,
+                None => 53,
+            };
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("dns"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (String::from("host"), Value::Str(String::from(host))),
+                    (String::from("server_port"), Value::U64(u64::from(dns_port))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net dns: {host}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "net dns: {host}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let ip = resp
+                .payload
+                .get("ip")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0");
+            let line = format!("{host} -> {ip}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "get" => {
+            if rest.len() < 3 || rest.len() > 4 {
+                return Err(String::from("usage: net get <host> <port> <path> [ip]"));
+            }
+            let host = rest[0].as_str();
+            let port = parse_port(&rest[1], "net get")?;
+            let path = rest[2].as_str();
+            let mut call_args = vec![
+                (String::from("host"), Value::Str(String::from(host))),
+                (String::from("port"), Value::U64(u64::from(port))),
+                (String::from("path"), Value::Str(String::from(path))),
+            ];
+            if let Some(ip) = rest.get(3) {
+                call_args.push((String::from("ip"), Value::Str(ip.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("https_get"),
+                resource: String::from("service:net"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net get: {host}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "net get: {host}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            write_http_response(&resp, out);
+            Ok(())
+        }
+        "post" => {
+            if rest.len() < 4 || rest.len() > 5 {
+                return Err(String::from(
+                    "usage: net post <host> <port> <path> <body> [ip]",
+                ));
+            }
+            let host = rest[0].as_str();
+            let port = parse_port(&rest[1], "net post")?;
+            let path = rest[2].as_str();
+            let body = rest[3].as_str();
+            let mut call_args = vec![
+                (String::from("host"), Value::Str(String::from(host))),
+                (String::from("port"), Value::U64(u64::from(port))),
+                (String::from("path"), Value::Str(String::from(path))),
+                (String::from("body"), Value::Str(String::from(body))),
+            ];
+            if let Some(ip) = rest.get(4) {
+                call_args.push((String::from("ip"), Value::Str(ip.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("https_post"),
+                resource: String::from("service:net"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net post: {host}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "net post: {host}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            write_http_response(&resp, out);
+            Ok(())
+        }
+        _ => Err(format!(
+            "net: unknown subcommand '{sub}' (use load-trust|allow|clear|dns|get|post)"
+        )),
+    }
+}
+
+fn write_http_response(resp: &CallResponse, out: &mut Vec<u8>) {
+    let status = resp
+        .payload
+        .get("status")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let header = format!("status={status}\n");
+    out.extend_from_slice(header.as_bytes());
+    match resp.payload.get("body") {
+        Some(Value::Str(s)) => {
+            out.extend_from_slice(s.as_bytes());
+            if !s.is_empty() && !s.ends_with('\n') {
+                out.push(b'\n');
+            }
+        }
+        Some(Value::Bytes(b)) => {
+            out.extend_from_slice(b);
+            if !b.is_empty() && !b.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Executes `pkg <install|rollback|list> ...` over `RBus`.
+pub fn cmd_pkg(
+    cwd: &str,
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(String::from("usage: pkg <install|rollback|list> ..."));
+    };
+    let rest = &args[1..];
+    match sub {
+        "install" => {
+            if rest.len() != 1 {
+                return Err(String::from("usage: pkg install <rpkg_path>"));
+            }
+            let target = resolve_path(cwd, &rest[0])
+                .map_err(|e| format!("pkg install: {}: {e}", rest[0]))?;
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("install"),
+                resource: String::from("service:pkg"),
+                args: vec![(String::from("path"), Value::Str(target.clone()))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("pkg install: {target}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "pkg install: {target}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let name = resp
+                .payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let version = resp
+                .payload
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("0");
+            let snapshot = resp
+                .payload
+                .get("snapshot")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let files = resp
+                .payload
+                .get("files_installed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("installed {name} {version} snapshot={snapshot} files={files}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "rollback" => {
+            if rest.len() != 1 {
+                return Err(String::from("usage: pkg rollback <snapshot>"));
+            }
+            let snap = rest[0].as_str();
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("rollback"),
+                resource: String::from("service:pkg"),
+                args: vec![(String::from("snapshot"), Value::Str(String::from(snap)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("pkg rollback: {snap}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "pkg rollback: {snap}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let line = format!("rolled back package snapshot '{snap}'\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "list" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: pkg list"));
+            }
+            let req = CallRequest {
+                service: String::from("pkg"),
+                action: String::from("list"),
+                resource: String::from("service:pkg"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("pkg list: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("pkg list: {}", call_error_detail(&resp, err)));
+            }
+            let mut text = String::new();
+            let packages = match resp.payload.get("packages") {
+                Some(Value::List(items)) => items.as_slice(),
+                _ => &[],
+            };
+            if packages.is_empty() {
+                let _ = writeln!(text, "(no packages)");
+            } else {
+                let _ = writeln!(
+                    text,
+                    "NAME             VERSION  SNAPSHOT                 FILES"
+                );
+                for item in packages {
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("-");
+                    let version = item.get("version").and_then(Value::as_str).unwrap_or("-");
+                    let snapshot = item.get("snapshot").and_then(Value::as_str).unwrap_or("-");
+                    let files = item
+                        .get("files_installed")
+                        .and_then(Value::as_u64)
+                        .or_else(|| match item.get("files") {
+                            Some(Value::List(list)) => Some(list.len() as u64),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let _ = writeln!(text, "{name:<16} {version:<8} {snapshot:<24} {files}");
+                }
+            }
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        _ => Err(format!(
+            "pkg: unknown subcommand '{sub}' (use install|rollback|list)"
+        )),
+    }
+}
+
+/// Launches a standalone disk-resident `RBus` agent (`agent <elf_path> <args...>` or
+/// `agent-run <workspace> <elf_path> <args...>`) using the zero-race `SPAWN_RBUS` ->
+/// explicit scoped `ADR-0002` grant -> `START_WAIT` lifecycle.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_agent(
+    cwd: &str,
+    explicit_workspace: bool,
+    args: &[String],
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !vfs.available() {
+        return Err(String::from("agent: filesystem unavailable"));
+    }
+    require_rbus(rbus)?;
+
+    let (workspace_opt, elf_raw, agent_args) = if explicit_workspace {
+        if args.len() < 2 {
+            return Err(String::from(
+                "usage: agent-run <workspace> <elf_path> [args...]",
+            ));
+        }
+        let ws = resolve_path(cwd, &args[0]).map_err(|e| format!("agent-run: {}: {e}", args[0]))?;
+        (Some(ws), args[1].as_str(), &args[2..])
+    } else {
+        if args.is_empty() {
+            return Err(String::from("usage: agent <elf_path> [args...]"));
+        }
+        let detected_ws = args[1..]
+            .iter()
+            .find_map(|tok| tok.strip_prefix("workspace="))
+            .map(|raw| resolve_path(cwd, raw).map_err(|e| format!("agent: {raw}: {e}")))
+            .transpose()?;
+        (detected_ws, args[0].as_str(), &args[1..])
+    };
+
+    let elf_path = resolve_path(cwd, elf_raw).map_err(|e| format!("agent: {elf_raw}: {e}"))?;
+    let arg_str = agent_args.join(" ");
+    let arg_bytes = (!arg_str.is_empty()).then_some(arg_str.as_bytes());
+    let bundle = vfs
+        .prepare_exec_vmos(&elf_path, arg_bytes)
+        .map_err(|e| format!("agent: {elf_path}: {e}"))?;
+
+    // 1. Spawn dormant unprivileged RBus child to obtain its kernel-authenticated live PID.
+    let child_pid = sup
+        .spawn_rbus(bundle)
+        .map_err(|_| format!("agent: supervisor refused to spawn {elf_path}"))?;
+    let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
+
+    // 2. Issue explicit scoped ADR-0002 grants BEFORE the child executes its first instruction.
+    if let Some(ref ws) = workspace_opt {
+        let expires = Some(rbus.clock_ticks().saturating_add(AGENT_GRANT_TTL_TICKS));
+        let ws_scope = match ResourceScope::workspace(ws) {
+            Ok(scope) => scope,
+            Err(e) => {
+                let _ = sup.kill_child(child_pid);
+                return Err(format!("agent: invalid workspace scope '{ws}': {e}"));
+            }
+        };
+        let net_scope = ResourceScope::service("net").expect("valid net service scope");
+
+        let ws_grant = GrantIssuePayload {
+            subject,
+            scope: ws_scope,
+            actions: ActionMask::READ | ActionMask::WRITE,
+            autonomy: AutonomyMode::Delegated,
+            confirmation: ConfirmationPolicy::None,
+            expires_tick: expires,
+            snapshot_name: None,
+        };
+        let net_grant = GrantIssuePayload {
+            subject,
+            scope: net_scope,
+            actions: ActionMask::READ | ActionMask::WRITE,
+            autonomy: AutonomyMode::Delegated,
+            confirmation: ConfirmationPolicy::None,
+            expires_tick: expires,
+            snapshot_name: None,
+        };
+        if let Err(err) = rbus
+            .grant_issue(&ws_grant)
+            .and_then(|_| rbus.grant_issue(&net_grant))
+        {
+            let _ = rbus.revoke_subject(subject);
+            let _ = sup.kill_child(child_pid);
+            return Err(format!("agent: failed to issue scoped grants: {err}"));
+        }
+    }
+
+    // 3. Start the granted child in the foreground with console ownership and wait for exit.
+    let flags = supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE;
+    let outcome = match sup.start_wait(child_pid, flags) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let _ = rbus.revoke_subject(subject);
+            let _ = sup.kill_child(child_pid);
+            return Err(format!("agent: failed to start pid={child_pid}"));
+        }
+    };
+
+    // 4. Revoke subject grants immediately on completion so zero standing grants linger.
+    let _ = rbus.revoke_subject(subject);
+
+    let line = format!(
+        "agent pid={} exited ({})\n",
+        outcome.pid,
+        format_exit(outcome.exit_kind, outcome.exit_code)
+    );
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use rustic_sdk::{
+        rbus::{AuditEntry, GrantId, GrantRecord, ServiceDesc},
+        vfs::{DiffEntry, DirEntry, FsStats, SnapshotInfo, Stat, VfsError},
+    };
+
+    use crate::{
+        commands::{ChildStatus, ClientError, ExecOutcome, ServiceInfo},
+        fs_cmds::ExecVmoBundle,
+    };
+
+    struct MockSup {
+        spawned_bundles: Vec<ExecVmoBundle>,
+        started: Vec<(u64, u64)>,
+        killed: Vec<u64>,
+        next_pid: u64,
+        exit_code: u64,
+    }
+
+    impl MockSup {
+        fn new() -> Self {
+            Self {
+                spawned_bundles: Vec::new(),
+                started: Vec::new(),
+                killed: Vec::new(),
+                next_pid: 20,
+                exit_code: 0,
+            }
+        }
+    }
+
+    impl SupervisorClient for MockSup {
+        fn info(&mut self) -> Result<[u64; 8], ClientError> {
+            Err(ClientError)
+        }
+        fn process(&mut self, _: u64) -> Result<[u64; 8], ClientError> {
+            Err(ClientError)
+        }
+        fn request_exit(&mut self) -> Result<(), ClientError> {
+            Ok(())
+        }
+        fn exec_vmo(&mut self, _: ExecVmoBundle, _: u64) -> Result<ExecOutcome, ClientError> {
+            Err(ClientError)
+        }
+        fn spawn_rbus(&mut self, bundle: ExecVmoBundle) -> Result<u64, ClientError> {
+            self.spawned_bundles.push(bundle);
+            let pid = self.next_pid;
+            self.next_pid += 1;
+            Ok(pid)
+        }
+        fn start_wait(&mut self, pid: u64, flags: u64) -> Result<ExecOutcome, ClientError> {
+            self.started.push((pid, flags));
+            Ok(ExecOutcome {
+                pid,
+                exit_kind: supervisor::EXIT_CODE,
+                exit_code: self.exit_code,
+            })
+        }
+        fn kill_child(&mut self, pid: u64) -> Result<(), ClientError> {
+            self.killed.push(pid);
+            Ok(())
+        }
+        fn poll_child(&mut self, _: u64) -> Result<ChildStatus, ClientError> {
+            Err(ClientError)
+        }
+        fn services(&mut self) -> Result<ServiceInfo, ClientError> {
+            Ok(ServiceInfo::default())
+        }
+    }
+
+    struct MinimalVfs {
+        last_elf: Option<String>,
+        last_arg: Option<Vec<u8>>,
+    }
+
+    impl MinimalVfs {
+        fn new() -> Self {
+            Self {
+                last_elf: None,
+                last_arg: None,
+            }
+        }
+    }
+
+    impl ShellVfs for MinimalVfs {
+        fn available(&self) -> bool {
+            true
+        }
+        fn read_to_vec(&mut self, _: &str) -> Result<Vec<u8>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn write_all(&mut self, _: &str, _: &[u8], _: bool) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn stat(&mut self, _: &str) -> Result<Stat, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn readdir(&mut self, _: &str) -> Result<Vec<DirEntry>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn mkdir(&mut self, _: &str) -> Result<u64, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn unlink(&mut self, _: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn rmdir(&mut self, _: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn sync_path(&mut self, _: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn statfs(&mut self, _: &str) -> Result<FsStats, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_create(&mut self, _: &str, _: &str) -> Result<(u64, u64), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_list(&mut self, _: &str) -> Result<Vec<SnapshotInfo>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_rollback(&mut self, _: &str, _: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_delete(&mut self, _: &str, _: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_diff(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Vec<DiffEntry>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn prepare_exec_vmos(
+            &mut self,
+            elf_path: &str,
+            arg: Option<&[u8]>,
+        ) -> Result<ExecVmoBundle, VfsError> {
+            self.last_elf = Some(elf_path.to_string());
+            self.last_arg = arg.map(|b| b.to_vec());
+            Ok(ExecVmoBundle {
+                elf_vmo: 50,
+                elf_len: 4096,
+                arg_vmo: if arg.is_some() { 51 } else { 0 },
+                arg_len: arg.map_or(0, |b| b.len()),
+            })
+        }
+    }
+
+    struct MockM4RBus {
+        calls: Vec<CallRequest>,
+        issued: Vec<GrantIssuePayload>,
+        revoked: Vec<SubjectId>,
+    }
+
+    impl MockM4RBus {
+        fn new() -> Self {
+            Self {
+                calls: Vec::new(),
+                issued: Vec::new(),
+                revoked: Vec::new(),
+            }
+        }
+    }
+
+    impl ShellRBus for MockM4RBus {
+        fn available(&self) -> bool {
+            true
+        }
+        fn mcp_pid(&self) -> u64 {
+            0
+        }
+        fn clock_ticks(&self) -> u64 {
+            500
+        }
+        fn list(&mut self) -> Result<Vec<String>, RBusError> {
+            Ok(vec![String::from("net"), String::from("pkg")])
+        }
+        fn describe(&mut self, _: &str) -> Result<ServiceDesc, RBusError> {
+            Err(RBusError::NotFound)
+        }
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            self.calls.push(req.clone());
+            match (req.service.as_str(), req.action.as_str()) {
+                ("net", "load_trust") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("epoch"), Value::U64(1_770_000_000)),
+                        (String::from("ca_bytes"), Value::U64(420)),
+                    ]),
+                    audit_seq: 1,
+                }),
+                ("net", "allow_egress") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("allowed"), Value::Bool(true))]),
+                    audit_seq: 2,
+                }),
+                ("net", "clear_egress") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("cleared"), Value::Bool(true))]),
+                    audit_seq: 3,
+                }),
+                ("net", "dns") => {
+                    let host = req.arg("host").and_then(Value::as_str).unwrap_or("");
+                    if host == "nxdomain.rustic.test" {
+                        Ok(CallResponse {
+                            status: Err(RBusError::NotFound),
+                            new_version: None,
+                            payload: Value::Map(vec![(
+                                String::from("error"),
+                                Value::Str(String::from("dns_nxdomain")),
+                            )]),
+                            audit_seq: 4,
+                        })
+                    } else {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![
+                                (String::from("host"), Value::Str(host.to_string())),
+                                (String::from("ip"), Value::Str(String::from("10.0.2.2"))),
+                            ]),
+                            audit_seq: 4,
+                        })
+                    }
+                }
+                ("net", "https_get") => {
+                    let host = req.arg("host").and_then(Value::as_str).unwrap_or("");
+                    if host == "expired.rustic.test" {
+                        Ok(CallResponse {
+                            status: Err(RBusError::Denied),
+                            new_version: None,
+                            payload: Value::Map(vec![(
+                                String::from("error"),
+                                Value::Str(String::from("cert_expired")),
+                            )]),
+                            audit_seq: 5,
+                        })
+                    } else {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![
+                                (String::from("status"), Value::U64(200)),
+                                (
+                                    String::from("body"),
+                                    Value::Str(String::from("hello tls\n")),
+                                ),
+                            ]),
+                            audit_seq: 5,
+                        })
+                    }
+                }
+                ("pkg", "install") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    if path.contains("tampered") {
+                        Ok(CallResponse {
+                            status: Err(RBusError::Denied),
+                            new_version: None,
+                            payload: Value::Map(vec![(
+                                String::from("error"),
+                                Value::Str(String::from("invalid_signature")),
+                            )]),
+                            audit_seq: 6,
+                        })
+                    } else {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![
+                                (String::from("name"), Value::Str(String::from("demo"))),
+                                (String::from("version"), Value::Str(String::from("2.0"))),
+                                (
+                                    String::from("snapshot"),
+                                    Value::Str(String::from("pkg-pre-demo-1")),
+                                ),
+                                (String::from("files_installed"), Value::U64(1)),
+                            ]),
+                            audit_seq: 6,
+                        })
+                    }
+                }
+                ("pkg", "rollback") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("rolled_back"), Value::Bool(true))]),
+                    audit_seq: 7,
+                }),
+                ("pkg", "list") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("packages"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("name"), Value::Str(String::from("demo"))),
+                            (String::from("version"), Value::Str(String::from("2.0"))),
+                            (
+                                String::from("snapshot"),
+                                Value::Str(String::from("pkg-pre-demo-1")),
+                            ),
+                            (String::from("files_installed"), Value::U64(1)),
+                        ])]),
+                    )]),
+                    audit_seq: 8,
+                }),
+                _ => Err(RBusError::NotFound),
+            }
+        }
+        fn grant_issue(&mut self, payload: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+            self.issued.push(payload.clone());
+            Ok(GrantId(self.issued.len() as u64))
+        }
+        fn grant_revoke(&mut self, _: GrantId) -> Result<(), RBusError> {
+            Ok(())
+        }
+        fn revoke_subject(&mut self, subject: SubjectId) -> Result<u64, RBusError> {
+            self.revoked.push(subject);
+            Ok(self.issued.len() as u64)
+        }
+        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+            Ok(Vec::new())
+        }
+        fn audit_tail(&mut self, _: usize) -> Result<Vec<AuditEntry>, RBusError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+
+    #[test]
+    fn net_and_pkg_commands_surface_exact_results_and_errors() {
+        let mut rbus = MockM4RBus::new();
+
+        let mut out = Vec::new();
+        cmd_net(&[s("load-trust")], &mut rbus, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "trust loaded epoch=1770000000 ca_bytes=420\n"
+        );
+
+        let mut out = Vec::new();
+        cmd_net(
+            &[s("allow"), s("fixture.rustic.test"), s("https"), s("8443")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "egress allowed fixture.rustic.test https:8443\n"
+        );
+
+        let mut out = Vec::new();
+        cmd_net(
+            &[s("dns"), s("fixture.rustic.test"), s("5353")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "fixture.rustic.test -> 10.0.2.2\n"
+        );
+
+        let mut out = Vec::new();
+        let nx_err = cmd_net(
+            &[s("dns"), s("nxdomain.rustic.test"), s("5353")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            nx_err.contains("dns_nxdomain"),
+            "unexpected error: {nx_err}"
+        );
+
+        let mut out = Vec::new();
+        cmd_net(
+            &[s("get"), s("fixture.rustic.test"), s("8443"), s("/hello")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "status=200\nhello tls\n");
+
+        let mut out = Vec::new();
+        let exp_err = cmd_net(
+            &[s("get"), s("expired.rustic.test"), s("8444"), s("/hello")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            exp_err.contains("cert_expired"),
+            "unexpected error: {exp_err}"
+        );
+
+        let mut out = Vec::new();
+        cmd_net(&[s("clear")], &mut rbus, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "egress cleared\n");
+
+        let mut out = Vec::new();
+        let bad_pkg = cmd_pkg(
+            "/",
+            &[s("install"), s("/packages/tampered.rpkg")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            bad_pkg.contains("invalid_signature"),
+            "unexpected error: {bad_pkg}"
+        );
+
+        let mut out = Vec::new();
+        cmd_pkg(
+            "/",
+            &[s("install"), s("/packages/demo.rpkg")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "installed demo 2.0 snapshot=pkg-pre-demo-1 files=1\n"
+        );
+
+        let mut out = Vec::new();
+        cmd_pkg("/", &[s("list")], &mut rbus, &mut out).unwrap();
+        let list_out = String::from_utf8(out).unwrap();
+        assert!(list_out.contains("demo") && list_out.contains("pkg-pre-demo-1"));
+
+        let mut out = Vec::new();
+        cmd_pkg(
+            "/",
+            &[s("rollback"), s("pkg-pre-demo-1")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "rolled back package snapshot 'pkg-pre-demo-1'\n"
+        );
+    }
+
+    #[test]
+    fn agent_uses_zero_race_spawn_grant_start_and_revoke_lifecycle() {
+        let mut sup = MockSup::new();
+        let mut vfs = MinimalVfs::new();
+        let mut rbus = MockM4RBus::new();
+        let mut out = Vec::new();
+
+        cmd_agent(
+            "/",
+            false,
+            &[
+                s("/bin/guest-agent.elf"),
+                s("provider_host=model.rustic.test"),
+                s("port=8443"),
+                s("workspace=/work/agent"),
+                s("file=/work/agent/task.txt"),
+                s("max_steps=2"),
+            ],
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(vfs.last_elf.as_deref(), Some("/bin/guest-agent.elf"));
+        assert_eq!(
+            vfs.last_arg.as_deref(),
+            Some(
+                b"provider_host=model.rustic.test port=8443 workspace=/work/agent file=/work/agent/task.txt max_steps=2"
+                    .as_slice()
+            )
+        );
+        assert_eq!(sup.spawned_bundles.len(), 1);
+        assert_eq!(rbus.issued.len(), 2);
+        assert_eq!(rbus.issued[0].subject, SubjectId::new(DEFAULT_BOOT_GEN, 20));
+        assert_eq!(
+            rbus.issued[0].scope,
+            ResourceScope::Workspace(String::from("/work/agent"))
+        );
+        assert_eq!(rbus.issued[0].actions, ActionMask::READ | ActionMask::WRITE);
+        assert_eq!(
+            rbus.issued[1].scope,
+            ResourceScope::Service(String::from("net"))
+        );
+        assert_eq!(rbus.issued[1].actions, ActionMask::READ | ActionMask::WRITE);
+        assert_eq!(
+            sup.started,
+            vec![(
+                20,
+                supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE
+            )]
+        );
+        assert_eq!(rbus.revoked, vec![SubjectId::new(DEFAULT_BOOT_GEN, 20)]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "agent pid=20 exited (code=0)\n"
+        );
+    }
+}

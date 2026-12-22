@@ -70,9 +70,19 @@ pub const fn dma_pages_valid(pages: u64) -> bool {
     pages >= 1 && pages <= MAX_DMA_PAGES
 }
 
+/// Sentinel `vendor_id` for [`PCI_FIND`] selecting PCI class/subclass matching
+/// instead of vendor/device matching (`device_id = (class << 8) | subclass`).
+pub const PCI_MATCH_CLASS: u16 = 0xFFFE;
+
 /// Packs `(vendor_id, device_id)` into the `RDI` argument word for [`PCI_FIND`].
 pub const fn pack_vendor_device(vendor_id: u16, device_id: u16) -> u64 {
     ((vendor_id as u64) << 16) | (device_id as u64)
+}
+
+/// Packs a PCI `(class, subclass)` pair into the `RDI` argument word for [`PCI_FIND`]
+/// using [`PCI_MATCH_CLASS`].
+pub const fn pack_class_match(class: u8, subclass: u8) -> u64 {
+    pack_vendor_device(PCI_MATCH_CLASS, ((class as u16) << 8) | (subclass as u16))
 }
 
 /// Unpacks `(vendor_id, device_id)` from [`PCI_FIND`]'s `RDI`, rejecting non-zero upper bits.

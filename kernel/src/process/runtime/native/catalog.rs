@@ -3,7 +3,8 @@
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
 use rustic_abi::runtime::{
-    Error, MCP_ADAPTER, RBUS_BROKER, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV, VIRTIO_VSOCK_DRV,
+    Error, MCP_ADAPTER, NET_SRV, NVME_DRV, RBUS_BROKER, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV,
+    VIRTIO_NET_DRV, VIRTIO_RNG_DRV, VIRTIO_VSOCK_DRV,
 };
 use rustic_kernel::process::lifecycle::Pid;
 
@@ -59,17 +60,40 @@ pub(in super::super) fn launch(
             "mcp-adapter.elf",
             image!("mcp-adapter", ".elf"),
         ),
+        VIRTIO_RNG_DRV => (
+            image!("virtio-rng-drv", ".manifest"),
+            "virtio-rng-drv.elf",
+            image!("virtio-rng-drv", ".elf"),
+        ),
+        VIRTIO_NET_DRV => (
+            image!("virtio-net-drv", ".manifest"),
+            "virtio-net-drv.elf",
+            image!("virtio-net-drv", ".elf"),
+        ),
+        NET_SRV => (
+            image!("net-srv", ".manifest"),
+            "net-srv.elf",
+            image!("net-srv", ".elf"),
+        ),
+        NVME_DRV => (
+            image!("nvme-drv", ".manifest"),
+            "nvme-drv.elf",
+            image!("nvme-drv", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
     let available = match program {
-        VFS_SRV | RBUS_BROKER | MCP_ADAPTER => {
+        VFS_SRV | RBUS_BROKER | MCP_ADAPTER | NET_SRV => {
             rustic_abi::application::IPC | rustic_abi::application::DIAGNOSTIC
         }
         _ => rustic_abi::application::KNOWN,
     };
     let pid = application::launch(manager, memory, manifest, name, elf, available)
         .map_err(|_| Error::Full)?;
-    if matches!(program, VIRTIO_BLK_DRV | VIRTIO_VSOCK_DRV) {
+    if matches!(
+        program,
+        VIRTIO_BLK_DRV | VIRTIO_VSOCK_DRV | VIRTIO_RNG_DRV | VIRTIO_NET_DRV | NVME_DRV
+    ) {
         manager.grant_device_cap(pid).map_err(|_| Error::Invalid)?;
     }
     Ok(pid)

@@ -4,12 +4,14 @@ mod execution;
 mod faults;
 mod ipc;
 mod loading;
+mod nvme;
 mod sdk;
 mod vfs;
 use super::{Error, manager::Manager};
 use crate::arch::{Serial, memory::Memory};
 pub(crate) use block_ring3::verify as verify_block_ring3;
 use core::fmt::Write;
+pub(crate) use nvme::verify as verify_nvme;
 use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
 pub(crate) use vfs::verify as verify_vfs;
 

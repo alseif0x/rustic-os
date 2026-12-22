@@ -6,12 +6,33 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustic_crypto::ed25519_public_from_seed;
+use rustic_pkg::{Package, PkgFile};
 use rustic_rusticfs::{BlockDevice, FileKind, FsStats, FsckReport, RusticFs, SnapshotInfo};
 
 use crate::device::FileBlockDevice;
 use crate::error::MkfsError;
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Host-to-guest file mapping passed to [`sign_package`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkgFileSpec {
+    pub guest_path: String,
+    pub host_path: std::path::PathBuf,
+    pub executable: bool,
+}
+
+/// Summary returned by [`sign_package`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkgSignReport {
+    pub name: String,
+    pub version: String,
+    pub file_count: usize,
+    pub archive_bytes: usize,
+    pub signer_pubkey: [u8; 32],
+    pub payload_sha256: [u8; 32],
+}
 
 /// Summary returned by [`populate_image`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,4 +329,95 @@ pub fn create_snapshot(image: &Path, name: &str) -> Result<SnapshotInfo, MkfsErr
     let info = fs.snapshot_create(name, current_tick())?;
     fs.sync()?;
     Ok(info)
+}
+
+/// Parses a 64-character hexadecimal Ed25519 seed string into 32 raw bytes.
+pub fn parse_seed_hex(seed_hex: &str) -> Result<[u8; 32], MkfsError> {
+    let raw = seed_hex.trim().as_bytes();
+    if raw.len() != 64 {
+        return Err(MkfsError::Usage(String::from(
+            "--seed-hex must be exactly 64 hexadecimal characters",
+        )));
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, MkfsError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(MkfsError::Usage(String::from(
+            "--seed-hex contains non-hexadecimal character",
+        ))),
+    }
+}
+
+/// Formats bytes as lowercase hexadecimal.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Derives the 32-byte Ed25519 public key from `seed_hex` and writes the raw bytes to `out_path`.
+pub fn write_pubkey(seed_hex: &str, out_path: &Path) -> Result<[u8; 32], MkfsError> {
+    let seed = parse_seed_hex(seed_hex)?;
+    let pubkey = ed25519_public_from_seed(&seed);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_path, pubkey)?;
+    Ok(pubkey)
+}
+
+/// Builds and signs a canonical `RUSTPKG1` Ed25519 package archive and writes it to `out_path`.
+pub fn sign_package(
+    out_path: &Path,
+    seed_hex: &str,
+    name: &str,
+    version: &str,
+    file_specs: &[PkgFileSpec],
+) -> Result<PkgSignReport, MkfsError> {
+    let seed = parse_seed_hex(seed_hex)?;
+    let mut pkg_files = Vec::with_capacity(file_specs.len());
+    for spec in file_specs {
+        let bytes = fs::read(&spec.host_path)?;
+        pkg_files.push(PkgFile {
+            path: spec.guest_path.clone(),
+            executable: spec.executable,
+            bytes,
+        });
+    }
+
+    let pkg = Package::create_signed(&seed, name, version, pkg_files)
+        .map_err(|err| MkfsError::Message(format!("package signing failed: {err}")))?;
+    let archive = pkg.encode();
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_path, &archive)?;
+
+    Ok(PkgSignReport {
+        name: pkg.name,
+        version: pkg.version,
+        file_count: pkg.files.len(),
+        archive_bytes: archive.len(),
+        signer_pubkey: pkg.signer_pubkey,
+        payload_sha256: pkg.payload_sha256,
+    })
 }

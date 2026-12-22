@@ -9,6 +9,7 @@ pub mod commands;
 pub mod fs_cmds;
 pub mod io;
 pub mod jobs;
+pub mod m4_cmds;
 pub mod parser;
 pub mod rbus_cmds;
 
@@ -146,6 +147,45 @@ mod session {
             }
         }
 
+        fn spawn_rbus(&mut self, bundle: ExecVmoBundle) -> Result<u64, ClientError> {
+            let reply = self
+                .rpc
+                .words([
+                    supervisor::SPAWN_RBUS,
+                    bundle.elf_vmo,
+                    bundle.elf_len as u64,
+                    0,
+                    bundle.arg_vmo,
+                    bundle.arg_len as u64,
+                    0,
+                    0,
+                ])
+                .map_err(|_| ClientError)?;
+            if reply[0] == supervisor::OK && reply[1] != 0 {
+                Ok(reply[1])
+            } else {
+                Err(ClientError)
+            }
+        }
+
+        fn start_wait(&mut self, pid: u64, flags: u64) -> Result<ExecOutcome, ClientError> {
+            let request = [supervisor::START_WAIT, pid, flags, 0, 0, 0, 0, 0];
+            let reply = if flags & supervisor::EXEC_FLAG_FOREGROUND != 0 {
+                self.words_blocking(request)?
+            } else {
+                self.rpc.words(request).map_err(|_| ClientError)?
+            };
+            if reply[0] == supervisor::OK {
+                Ok(ExecOutcome {
+                    pid: reply[1],
+                    exit_kind: reply[2],
+                    exit_code: reply[3],
+                })
+            } else {
+                Err(ClientError)
+            }
+        }
+
         fn kill_child(&mut self, pid: u64) -> Result<(), ClientError> {
             let reply = self
                 .rpc
@@ -189,6 +229,7 @@ mod session {
                 mcp_pid: reply[2],
                 rbus_pid: reply[3],
                 vsock_pid: reply[4],
+                net_srv_pid: reply[5],
             })
         }
     }

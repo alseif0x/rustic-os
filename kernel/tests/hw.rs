@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use rustic_abi::hw::{
-    BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, MAX_DMA_PAGES, VIRTIO_PCI_CAP_COMMON_CFG,
-    VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
+    BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, MAX_DMA_PAGES, PCI_MATCH_CLASS,
+    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
 use rustic_kernel::{
     hw::{DMA_WINDOW_BASE, HwError, HwTable, MAX_DMA_PER_OWNER, MMIO_WINDOW_BASE},
@@ -304,5 +304,92 @@ fn dma_per_owner_quota_is_enforced() {
     assert_eq!(dma5.len(), MAX_DMA_PER_OWNER);
     let (_, _, dma6) = table.close_owner(6);
     assert_eq!(dma6.len(), 1);
+    assert_eq!(table.live_counts(), (0, 0, 0));
+}
+
+fn nvme_device(dev: u8, vendor_id: u16, device_id: u16, bar0_phys: u64) -> PciDevice {
+    let mut bars = [None; 6];
+    bars[0] = Some(Bar {
+        index: 0,
+        kind: BarKind::Memory64,
+        address: bar0_phys,
+        size: 0x4000,
+        prefetchable: false,
+    });
+    PciDevice {
+        bdf: Bdf {
+            bus: 0,
+            device: dev,
+            function: 0,
+        },
+        vendor_id,
+        device_id,
+        class: 0x01,
+        subclass: 0x08,
+        prog_if: 0x02,
+        revision: 2,
+        header_type: 0,
+        interrupt_line: 10,
+        interrupt_pin: 1,
+        bars,
+        virtio_caps: Vec::new(),
+        msix: None,
+        msi: None,
+    }
+}
+
+#[test]
+fn class_match_claims_nvme_controllers_independent_of_vendor_and_preserves_0xffff_rejection() {
+    let mut table = HwTable::new();
+    table.register_devices(vec![
+        virtio_blk_device(5, 0x8000_0000),
+        nvme_device(11, 0x1b36, 0x0010, 0xfe02_0000),
+        nvme_device(12, 0x144d, 0xa808, 0xfe03_0000),
+    ]);
+
+    // 0xFFFF remains rejected as invalid vendor ID.
+    assert_eq!(
+        table.find_and_claim(1, 0xffff, 0x0108, 0),
+        Err(HwError::NotFound)
+    );
+    // Unmatched class/subclass returns NotFound.
+    assert_eq!(
+        table.find_and_claim(1, PCI_MATCH_CLASS, 0x0c03, 0),
+        Err(HwError::NotFound)
+    );
+
+    // Match NVMe (class=0x01, subclass=0x08) regardless of vendor ID.
+    let h0 = table.find_and_claim(1, PCI_MATCH_CLASS, 0x0108, 0).unwrap();
+    let info0 = table.device_info(1, h0).unwrap();
+    assert_eq!(
+        (info0.vendor_id, info0.device_id, info0.device),
+        (0x1b36, 0x0010, 11)
+    );
+
+    // Double claim via class match or direct vendor/device match returns Busy.
+    assert_eq!(
+        table.find_and_claim(2, PCI_MATCH_CLASS, 0x0108, 0),
+        Err(HwError::Busy)
+    );
+    assert_eq!(
+        table.find_and_claim(2, 0x1b36, 0x0010, 0),
+        Err(HwError::Busy)
+    );
+
+    // Second NVMe controller at match index 1 is claimed independently.
+    let h1 = table.find_and_claim(2, PCI_MATCH_CLASS, 0x0108, 1).unwrap();
+    let info1 = table.device_info(2, h1).unwrap();
+    assert_eq!(
+        (info1.vendor_id, info1.device_id, info1.device),
+        (0x144d, 0xa808, 12)
+    );
+    assert_eq!(
+        table.find_and_claim(2, PCI_MATCH_CLASS, 0x0108, 2),
+        Err(HwError::NotFound)
+    );
+
+    // Release frees both claims cleanly.
+    table.release_device(1, h0).unwrap();
+    table.release_device(2, h1).unwrap();
     assert_eq!(table.live_counts(), (0, 0, 0));
 }

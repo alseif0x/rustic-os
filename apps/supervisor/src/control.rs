@@ -20,6 +20,15 @@ pub struct ExecRequest {
     pub arg_len: u64,
 }
 
+/// Validated parameters for a [`supervisor::SPAWN_RBUS`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnRBusRequest {
+    pub elf_vmo: u64,
+    pub elf_len: u64,
+    pub arg_vmo: u64,
+    pub arg_len: u64,
+}
+
 /// Result of launching a disk-loaded ELF via [`KernelControl::exec_vmo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecOutcome {
@@ -42,6 +51,7 @@ pub struct ServiceEndpoints {
     pub mcp_pid: u64,
     pub rbus_pid: u64,
     pub vsock_pid: u64,
+    pub net_srv_pid: u64,
 }
 
 /// System PIDs protected from shell `KILL_CHILD`, `POLL_CHILD`, and `WAIT_CHILD` requests.
@@ -54,6 +64,9 @@ pub struct ProtectedPids {
     pub rbus_pid: Option<u64>,
     pub vsock_pid: Option<u64>,
     pub mcp_pid: Option<u64>,
+    pub rng_pid: Option<u64>,
+    pub net_drv_pid: Option<u64>,
+    pub net_srv_pid: Option<u64>,
 }
 
 /// Failure returned by a supervisor control operation.
@@ -70,6 +83,8 @@ pub trait KernelControl {
     fn info(&mut self) -> Result<[u64; 8], ControlError>;
     fn process(&mut self, slot: u64) -> Result<[u64; 8], ControlError>;
     fn exec_vmo(&mut self, req: ExecRequest) -> Result<ExecOutcome, ControlError>;
+    fn spawn_rbus(&mut self, req: SpawnRBusRequest) -> Result<u64, ControlError>;
+    fn start_wait(&mut self, child_pid: u64, flags: u64) -> Result<ExecOutcome, ControlError>;
     fn kill_child(&mut self, pid: u64) -> Result<(), ControlError>;
     fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ControlError>;
     fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ControlError>;
@@ -104,6 +119,21 @@ pub const fn is_protected_pid(pid: u64, protected: &ProtectedPids) -> bool {
     }
     if let Some(mcp) = protected.mcp_pid
         && pid == mcp
+    {
+        return true;
+    }
+    if let Some(rng) = protected.rng_pid
+        && pid == rng
+    {
+        return true;
+    }
+    if let Some(net_drv) = protected.net_drv_pid
+        && pid == net_drv
+    {
+        return true;
+    }
+    if let Some(net_srv) = protected.net_srv_pid
+        && pid == net_srv
     {
         return true;
     }
@@ -264,6 +294,43 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     svc.mcp_pid,
                     svc.rbus_pid,
                     svc.vsock_pid,
+                    svc.net_srv_pid,
+                    0,
+                    0,
+                ],
+                shutdown: false,
+            },
+            Err(err) => Response {
+                reply: error_status(err),
+                shutdown: false,
+            },
+        },
+        supervisor::SPAWN_RBUS => {
+            let req = SpawnRBusRequest {
+                elf_vmo: words[1],
+                elf_len: words[2],
+                arg_vmo: words[4],
+                arg_len: words[5],
+            };
+            match kernel.spawn_rbus(req) {
+                Ok(child_pid) => Response {
+                    reply: [supervisor::OK, child_pid, 0, 0, 0, 0, 0, 0],
+                    shutdown: false,
+                },
+                Err(err) => Response {
+                    reply: error_status(err),
+                    shutdown: false,
+                },
+            }
+        }
+        supervisor::START_WAIT => match kernel.start_wait(words[1], words[2]) {
+            Ok(out) => Response {
+                reply: [
+                    supervisor::OK,
+                    out.child_pid,
+                    out.exit_kind,
+                    out.exit_code,
+                    0,
                     0,
                     0,
                     0,
@@ -290,7 +357,11 @@ mod tests {
         info: Result<[u64; 8], ControlError>,
         process: Result<[u64; 8], ControlError>,
         last_exec: Option<ExecRequest>,
+        last_spawn_rbus: Option<SpawnRBusRequest>,
+        last_start_wait: Option<(u64, u64)>,
         exec_res: Result<ExecOutcome, ControlError>,
+        spawn_rbus_res: Result<u64, ControlError>,
+        start_wait_res: Result<ExecOutcome, ControlError>,
         kill_res: Result<(), ControlError>,
         poll_res: Result<ChildStatus, ControlError>,
         wait_res: Result<(u64, u64), ControlError>,
@@ -303,8 +374,16 @@ mod tests {
                 info: Ok([1, 42, 900, 16, 2, 1, 0, 3]),
                 process: Ok([2, supervisor::STATE_RUNNING, 0, 0, 7, 1, 1, 0]),
                 last_exec: None,
+                last_spawn_rbus: None,
+                last_start_wait: None,
                 exec_res: Ok(ExecOutcome {
                     child_pid: 9,
+                    exit_kind: supervisor::EXIT_CODE,
+                    exit_code: 0,
+                }),
+                spawn_rbus_res: Ok(12),
+                start_wait_res: Ok(ExecOutcome {
+                    child_pid: 12,
                     exit_kind: supervisor::EXIT_CODE,
                     exit_code: 0,
                 }),
@@ -316,6 +395,7 @@ mod tests {
                     mcp_pid: 6,
                     rbus_pid: 5,
                     vsock_pid: 7,
+                    net_srv_pid: 10,
                 }),
             }
         }
@@ -329,6 +409,9 @@ mod tests {
                 rbus_pid: Some(5),
                 mcp_pid: Some(6),
                 vsock_pid: Some(7),
+                rng_pid: Some(8),
+                net_drv_pid: Some(11),
+                net_srv_pid: Some(10),
             }
         }
     }
@@ -349,6 +432,16 @@ mod tests {
         fn exec_vmo(&mut self, req: ExecRequest) -> Result<ExecOutcome, ControlError> {
             self.last_exec = Some(req);
             self.exec_res
+        }
+
+        fn spawn_rbus(&mut self, req: SpawnRBusRequest) -> Result<u64, ControlError> {
+            self.last_spawn_rbus = Some(req);
+            self.spawn_rbus_res
+        }
+
+        fn start_wait(&mut self, child_pid: u64, flags: u64) -> Result<ExecOutcome, ControlError> {
+            self.last_start_wait = Some((child_pid, flags));
+            self.start_wait_res
         }
 
         fn kill_child(&mut self, pid: u64) -> Result<(), ControlError> {
@@ -392,7 +485,7 @@ mod tests {
 
         let svc_reply = handle([supervisor::GET_SERVICES, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
         assert!(!svc_reply.shutdown);
-        assert_eq!(svc_reply.reply, [supervisor::OK, 77, 6, 5, 7, 0, 0, 0]);
+        assert_eq!(svc_reply.reply, [supervisor::OK, 77, 6, 5, 7, 10, 0, 0]);
 
         let exit = handle([supervisor::EXIT, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
         assert!(exit.shutdown);
@@ -426,8 +519,9 @@ mod tests {
             })
         );
 
-        // Protected PIDs (supervisor=1, blk=2, vfs=3, shell=4, rbus=5, mcp=6, vsock=7) are denied.
-        for protected in [1, 2, 3, 4, 5, 6, 7] {
+        // Protected PIDs (supervisor=1, blk=2, vfs=3, shell=4, rbus=5, mcp=6, vsock=7,
+        // rng=8, net_srv=10, net_drv=11) are denied.
+        for protected in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11] {
             assert_eq!(
                 handle(
                     [supervisor::KILL_CHILD, protected, 0, 0, 0, 0, 0, 0],
@@ -493,6 +587,46 @@ mod tests {
         assert_eq!(
             handle([supervisor::KILL_CHILD, 9, 0, 0, 0, 0, 0, 0], &mut kernel).reply,
             status(supervisor::OK)
+        );
+
+        // Zero-race SPAWN_RBUS + START_WAIT dispatch.
+        let spawned = handle(
+            [supervisor::SPAWN_RBUS, 300, 8192, 0, 301, 48, 0, 0],
+            &mut kernel,
+        );
+        assert_eq!(spawned.reply, [supervisor::OK, 12, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            kernel.last_spawn_rbus,
+            Some(SpawnRBusRequest {
+                elf_vmo: 300,
+                elf_len: 8192,
+                arg_vmo: 301,
+                arg_len: 48,
+            })
+        );
+        let started = handle(
+            [
+                supervisor::START_WAIT,
+                12,
+                supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            &mut kernel,
+        );
+        assert_eq!(
+            started.reply,
+            [supervisor::OK, 12, supervisor::EXIT_CODE, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            kernel.last_start_wait,
+            Some((
+                12,
+                supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE
+            ))
         );
     }
 

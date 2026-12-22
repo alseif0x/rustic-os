@@ -297,7 +297,8 @@ pub fn cmd_grant(
         }
         mcp_pid
     } else {
-        args[0]
+        let raw_pid = args[0].strip_prefix("pid:").unwrap_or(args[0].as_str());
+        raw_pid
             .parse::<u64>()
             .ok()
             .filter(|&v| v > 0)
