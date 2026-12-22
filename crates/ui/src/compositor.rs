@@ -35,7 +35,7 @@ pub struct LauncherButton {
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
 /// Locked desktop taskbar launcher buttons rendered on the left side of the status bar.
-pub const LAUNCHER_BUTTONS: [LauncherButton; 5] = [
+pub const LAUNCHER_BUTTONS: [LauncherButton; 6] = [
     LauncherButton {
         id: "terminal",
         label: "Terminal",
@@ -66,9 +66,15 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 5] = [
         x: 294,
         w: 60,
     },
+    LauncherButton {
+        id: "ai",
+        label: "AI",
+        x: 358,
+        w: 40,
+    },
 ];
 
-const TASKBAR_PILL_START_X: i32 = 362;
+const TASKBAR_PILL_START_X: i32 = 406;
 const TASKBAR_PILL_WIDTH: u32 = 116;
 const TASKBAR_PILL_GAP: i32 = 4;
 

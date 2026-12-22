@@ -84,7 +84,7 @@ struct TrackedJob {
 struct LauncherSpec<'a> {
     elf_path: &'a str,
     args: &'a str,
-    grants: &'a [(ResourceScope, ActionMask)],
+    grants: &'a [(ResourceScope, ActionMask, ConfirmationPolicy)],
     admin_rbus: bool,
 }
 
@@ -1636,13 +1636,13 @@ fn spawn_launcher_elf(
     };
 
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
-    for (scope, actions) in spec.grants {
+    for (scope, actions, confirmation) in spec.grants {
         let payload = GrantIssuePayload {
             subject,
             scope: scope.clone(),
             actions: *actions,
             autonomy: AutonomyMode::Delegated,
-            confirmation: ConfirmationPolicy::None,
+            confirmation: *confirmation,
             expires_tick: None,
             snapshot_name: None,
         };
@@ -1699,10 +1699,12 @@ fn launch_browser_app(
         (
             ResourceScope::Service(String::from("net")),
             ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
         ),
         (
             ResourceScope::Service(String::from("ui")),
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
         ),
     ];
     spawn_launcher_elf(
@@ -1713,6 +1715,68 @@ fn launch_browser_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/browser-tab.elf",
+            args: &args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn launch_assistant_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) {
+    let url = vfs
+        .client
+        .read_to_vec("/etc/assistant/endpoint.txt")
+        .ok()
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|text| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| String::from("https://fixture.rustic.test:443/v1/chat/completions"));
+    let ip_part = if url.contains("fixture.rustic.test") || url.contains("10.0.2.2") {
+        " ip=10.0.2.2"
+    } else {
+        ""
+    };
+    let args = format!("win_x=64 win_y=52 win_w=600 win_h=430{ip_part} url={url}");
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/work")),
+            ActionMask::READ | ActionMask::SNAPSHOT,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/work")),
+            ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::Required,
+        ),
+    ];
+    spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/assistant.elf",
             args: &args,
             grants: &grants,
             admin_rbus: false,
@@ -1892,10 +1956,12 @@ fn poll_and_launch_gui_app(
                 (
                     ResourceScope::Service(String::from("ui")),
                     ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+                    ConfirmationPolicy::None,
                 ),
                 (
                     ResourceScope::Workspace(String::from("/")),
                     ActionMask::READ,
+                    ConfirmationPolicy::None,
                 ),
             ];
             spawn_launcher_elf(
@@ -1917,6 +1983,7 @@ fn poll_and_launch_gui_app(
                 (
                     ResourceScope::Service(String::from("ui")),
                     ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+                    ConfirmationPolicy::None,
                 ),
                 (
                     ResourceScope::Workspace(String::from("/")),
@@ -1926,6 +1993,7 @@ fn poll_and_launch_gui_app(
                         | ActionMask::DELETE
                         | ActionMask::SNAPSHOT
                         | ActionMask::ROLLBACK,
+                    ConfirmationPolicy::None,
                 ),
             ];
             spawn_launcher_elf(
@@ -1951,12 +2019,13 @@ fn poll_and_launch_gui_app(
                 pending_rbus,
                 LauncherSpec {
                     elf_path: "/bin/approvals.elf",
-                    args: "win_x=180 win_y=96 win_w=580 win_h=360",
+                    args: "win_x=180 win_y=72 win_w=600 win_h=430",
                     grants: &[],
                     admin_rbus: true,
                 },
             );
         }
+        "ai" => launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
         "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
         _ => {}
     }

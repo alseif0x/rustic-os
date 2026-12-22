@@ -11,14 +11,19 @@ use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_ui::{Rect, WindowChrome};
 
 const DEFAULT_WIN_X: u64 = 180;
-const DEFAULT_WIN_Y: u64 = 96;
-const DEFAULT_WIN_W: u64 = 580;
-const DEFAULT_WIN_H: u64 = 360;
+const DEFAULT_WIN_Y: u64 = 72;
+const DEFAULT_WIN_W: u64 = 600;
+const DEFAULT_WIN_H: u64 = 430;
 
 const NODE_REFRESH: u64 = 1;
+const NODE_DIFF_LABEL: u64 = 50;
+const NODE_STATUS_LABEL: u64 = 51;
 const NODE_APPROVE_BASE: u64 = 100;
 const NODE_DENY_BASE: u64 = 200;
-const MAX_VISIBLE_ROWS: usize = 8;
+const NODE_DIFF_BASE: u64 = 300;
+const NODE_ROLLBACK_BASE: u64 = 400;
+const MAX_VISIBLE_ROWS: usize = 5;
+const MAX_VISIBLE_SNAPS: usize = 4;
 
 const BG_COLOR: u32 = 0xFF14_1923;
 const HEADER_BG: u32 = 0xFF1F_2937;
@@ -122,6 +127,8 @@ struct GuardState {
     client_w: u32,
     client_h: u32,
     items: Vec<ApprovalItem>,
+    snapshots: Vec<String>,
+    diff_summary: String,
     status_line: String,
     decisions: usize,
 }
@@ -132,6 +139,8 @@ impl GuardState {
             client_w,
             client_h,
             items: Vec::new(),
+            snapshots: Vec::new(),
+            diff_summary: String::from("Select [Diff] on any snapshot to inspect changes"),
             status_line: String::from("Monitoring ADR-0002 approval queue"),
             decisions: 0,
         }
@@ -181,10 +190,95 @@ impl GuardState {
         }
         let pending_count = parsed.iter().filter(|i| i.state == "pending").count();
         self.items = parsed;
+        self.refresh_snapshots(bus);
         self.status_line = format!(
-            "{pending_count} pending, {} total approval tickets",
-            self.items.len()
+            "{pending_count} pending, {} tickets, {} snapshots",
+            self.items.len(),
+            self.snapshots.len()
         );
+    }
+
+    fn refresh_snapshots(&mut self, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("snap"),
+            action: String::from("list"),
+            resource: String::from("/work"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            return;
+        };
+        if resp.status.is_err() {
+            return;
+        }
+        let mut snaps = Vec::new();
+        if let Some(list) = resp.payload.get("snapshots").and_then(Value::as_list) {
+            for item in list.iter().rev().take(MAX_VISIBLE_SNAPS) {
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    snaps.push(String::from(name));
+                }
+            }
+        }
+        self.snapshots = snaps;
+    }
+
+    fn inspect_diff(&mut self, snap: &str, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("snap"),
+            action: String::from("diff"),
+            resource: String::from("/work"),
+            args: vec![(String::from("from"), Value::Str(String::from(snap)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let mut parts = Vec::new();
+                if let Some(entries) = resp.payload.get("entries").and_then(Value::as_list) {
+                    for entry in entries.iter().take(4) {
+                        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("chg");
+                        let path = entry.get("path").and_then(Value::as_str).unwrap_or("?");
+                        parts.push(format!("{kind} {path}"));
+                    }
+                }
+                if parts.is_empty() {
+                    self.diff_summary = format!("diff {snap}: clean (no changes)");
+                } else {
+                    self.diff_summary = format!("diff {snap}: {}", parts.join(", "));
+                }
+                self.status_line = format!("Inspected diff against {snap}");
+            }
+            _ => {
+                self.diff_summary = format!("diff {snap}: failed");
+            }
+        }
+    }
+
+    fn rollback_snapshot(&mut self, snap: &str, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("snap"),
+            action: String::from("rollback"),
+            resource: String::from("/work"),
+            args: vec![(String::from("name"), Value::Str(String::from(snap)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.decisions += 1;
+                self.refresh_snapshots(bus);
+                self.diff_summary = format!("Rolled back workspace to {snap}");
+                self.status_line = format!("Rolled back to {snap}");
+            }
+            _ => {
+                self.status_line = format!("Failed to rollback {snap}");
+            }
+        }
     }
 
     fn decide(&mut self, id: u64, approve: bool, bus: &mut impl GuardBus) {
@@ -216,18 +310,23 @@ impl GuardState {
     fn render_scene(&self) -> (Vec<Value>, Vec<Value>) {
         let w = u64::from(self.client_w);
         let h = u64::from(self.client_h);
-        let mut child_ids = vec![Value::U64(NODE_REFRESH)];
+        let mut child_ids = vec![
+            Value::U64(NODE_REFRESH),
+            Value::U64(NODE_DIFF_LABEL),
+            Value::U64(NODE_STATUS_LABEL),
+        ];
         let mut nodes = Vec::new();
         let mut cmds = vec![
             cmd_rect("fill_rect", 0, 0, w, h, BG_COLOR),
             cmd_rect("fill_rect", 0, 0, w, 34, HEADER_BG),
-            cmd_text(10, 9, TEXT_PRIMARY, "Agent Guard - Human Approvals"),
+            cmd_text(10, 9, TEXT_PRIMARY, "Agent Guard - Approvals & Snapshots"),
             cmd_rect("fill_rect", w.saturating_sub(86), 5, 76, 24, REFRESH_BG),
             cmd_text(w.saturating_sub(76), 9, TEXT_PRIMARY, "Refresh"),
         ];
 
         let refresh_x = w.saturating_sub(86);
         let mut row_nodes = Vec::new();
+        let snap_section_y = h.saturating_sub(176).max(160);
 
         if self.items.is_empty() {
             cmds.push(cmd_text(
@@ -238,8 +337,8 @@ impl GuardState {
             ));
         } else {
             for (idx, item) in self.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
-                let y = 42 + (idx as u64) * 34;
-                if y + 30 > h.saturating_sub(26) {
+                let y = 42 + (idx as u64) * 32;
+                if y + 28 > snap_section_y.saturating_sub(8) {
                     break;
                 }
                 cmds.push(cmd_rect(
@@ -300,6 +399,65 @@ impl GuardState {
             }
         }
 
+        // Workspace CoW Snapshots & Visual Diff panel
+        cmds.push(cmd_rect("fill_rect", 0, snap_section_y, w, 24, HEADER_BG));
+        cmds.push(cmd_text(
+            10,
+            snap_section_y + 4,
+            TEXT_PRIMARY,
+            "CoW Snapshots (1-Click Diff & Rollback)",
+        ));
+        let diff_y = snap_section_y + 28;
+        let max_diff_chars = (w.saturating_sub(24) / 8).max(16) as usize;
+        let diff_clip: String = self.diff_summary.chars().take(max_diff_chars).collect();
+        cmds.push(cmd_text(12, diff_y, TEXT_MUTED, &diff_clip));
+
+        for (idx, snap) in self.snapshots.iter().take(MAX_VISIBLE_SNAPS).enumerate() {
+            let y = diff_y + 22 + (idx as u64) * 26;
+            if y + 22 > h.saturating_sub(26) {
+                break;
+            }
+            cmds.push(cmd_rect(
+                "fill_rect",
+                8,
+                y,
+                w.saturating_sub(16),
+                22,
+                ROW_BG,
+            ));
+            cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, snap));
+
+            let diff_btn_id = NODE_DIFF_BASE + idx as u64;
+            let rb_btn_id = NODE_ROLLBACK_BASE + idx as u64;
+            let diff_x = w.saturating_sub(156);
+            let rb_x = w.saturating_sub(92);
+            cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 56, 20, REFRESH_BG));
+            cmds.push(cmd_text(diff_x + 12, y + 3, TEXT_PRIMARY, "Diff"));
+            cmds.push(cmd_rect("fill_rect", rb_x, y + 1, 80, 20, DENY_BG));
+            cmds.push(cmd_text(rb_x + 8, y + 3, TEXT_PRIMARY, "Rollback"));
+
+            child_ids.push(Value::U64(diff_btn_id));
+            child_ids.push(Value::U64(rb_btn_id));
+            row_nodes.push(make_node(
+                diff_btn_id,
+                "button",
+                &format!("diff_{snap}"),
+                "Diff",
+                (diff_x, y + 1, 56, 20),
+                &["focus", "click"],
+                Vec::new(),
+            ));
+            row_nodes.push(make_node(
+                rb_btn_id,
+                "button",
+                &format!("rollback_{snap}"),
+                "Rollback",
+                (rb_x, y + 1, 80, 20),
+                &["focus", "click"],
+                Vec::new(),
+            ));
+        }
+
         let status_y = h.saturating_sub(24);
         cmds.push(cmd_rect("fill_rect", 0, status_y, w, 24, STATUS_BG));
         cmds.push(cmd_text(10, status_y + 4, TEXT_MUTED, &self.status_line));
@@ -320,6 +478,24 @@ impl GuardState {
             "Refresh",
             (refresh_x, 5, 76, 24),
             &["focus", "click"],
+            Vec::new(),
+        ));
+        nodes.push(make_node(
+            NODE_DIFF_LABEL,
+            "label",
+            "diff_summary",
+            &self.diff_summary,
+            (12, diff_y, w.saturating_sub(24), 18),
+            &[],
+            Vec::new(),
+        ));
+        nodes.push(make_node(
+            NODE_STATUS_LABEL,
+            "label",
+            "status",
+            &self.status_line,
+            (10, status_y + 4, w.saturating_sub(20), 18),
+            &[],
             Vec::new(),
         ));
         nodes.extend(row_nodes);
@@ -403,9 +579,12 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
         if !has_event {
             idle_polls += 1;
             if idle_polls.is_multiple_of(15) {
-                let prev = state.items.clone();
+                let prev_items = state.items.clone();
+                let prev_snaps = state.snapshots.clone();
                 state.refresh(bus);
-                if state.items != prev && push_scene(window_id, &state, bus).is_err() {
+                if (state.items != prev_items || state.snapshots != prev_snaps)
+                    && push_scene(window_id, &state, bus).is_err()
+                {
                     break;
                 }
             }
@@ -460,6 +639,20 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                     let idx = (node_id - NODE_DENY_BASE) as usize;
                     if let Some(id) = state.items.get(idx).map(|i| i.id) {
                         state.decide(id, false, bus);
+                    }
+                } else if (NODE_DIFF_BASE..NODE_DIFF_BASE + MAX_VISIBLE_SNAPS as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_DIFF_BASE) as usize;
+                    if let Some(snap) = state.snapshots.get(idx).cloned() {
+                        state.inspect_diff(&snap, bus);
+                    }
+                } else if (NODE_ROLLBACK_BASE..NODE_ROLLBACK_BASE + MAX_VISIBLE_SNAPS as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_ROLLBACK_BASE) as usize;
+                    if let Some(snap) = state.snapshots.get(idx).cloned() {
+                        state.rollback_snapshot(&snap, bus);
                     }
                 }
                 let _ = push_scene(window_id, &state, bus);
@@ -662,6 +855,42 @@ mod tests {
                         audit_seq: 5,
                     })
                 }
+                ("snap", "list") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("snapshots"),
+                        Value::List(vec![Value::Map(vec![(
+                            String::from("name"),
+                            Value::Str(String::from("ai-pre-1")),
+                        )])]),
+                    )]),
+                    audit_seq: 6,
+                }),
+                ("snap", "diff") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("entries"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("kind"), Value::Str(String::from("modified"))),
+                            (
+                                String::from("path"),
+                                Value::Str(String::from("/work/doc.txt")),
+                            ),
+                        ])]),
+                    )]),
+                    audit_seq: 7,
+                }),
+                ("snap", "rollback") => {
+                    self.decided.push((99, "rollback"));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("rolled_back"), Value::Bool(true))]),
+                        audit_seq: 8,
+                    })
+                }
                 _ => Err(RBusError::NotFound),
             }
         }
@@ -674,14 +903,19 @@ mod tests {
     #[test]
     fn guard_app_lists_approves_ticket_and_exits_on_close() {
         let mut bus = MockGuardBus {
-            events: VecDeque::from([(NODE_APPROVE_BASE, "click", ""), (0, "close", "")]),
+            events: VecDeque::from([
+                (NODE_APPROVE_BASE, "click", ""),
+                (NODE_DIFF_BASE, "click", ""),
+                (NODE_ROLLBACK_BASE, "click", ""),
+                (0, "close", ""),
+            ]),
             state: "pending",
             decided: Vec::new(),
         };
         let cfg = GuardConfig::parse("").unwrap();
         let report = execute(&cfg, &mut bus).unwrap();
         assert_eq!(report.window_id, 7);
-        assert_eq!(report.decisions, 1);
-        assert_eq!(bus.decided, vec![(1, "approve")]);
+        assert_eq!(report.decisions, 2);
+        assert_eq!(bus.decided, vec![(1, "approve"), (99, "rollback")]);
     }
 }

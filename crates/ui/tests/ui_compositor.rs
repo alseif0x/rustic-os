@@ -1022,13 +1022,14 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         (800 - WindowChrome::STATUS_BAR_HEIGHT) as i32
     );
 
-    // Click each of the 5 locked taskbar launcher buttons at exact documented centers.
+    // Click each of the 6 locked taskbar launcher buttons at exact documented centers.
     let expected_clicks = [
         ("terminal", 44, 788),
         ("browser", 125, 788),
         ("files", 196, 788),
         ("notes", 260, 788),
         ("guard", 324, 788),
+        ("ai", 378, 788),
     ];
     assert_eq!(LAUNCHER_BUTTONS.len(), expected_clicks.len());
     for (expected_id, cx, cy) in expected_clicks {
@@ -1051,12 +1052,12 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         });
     }
 
-    // Open window switcher pills start at x >= 362 and still activate windows cleanly.
+    // Open window switcher pills start at x >= 406 and still activate windows cleanly.
     let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 pill");
     let pill2 = desktop.taskbar_pill_rect(w2).expect("w2 pill");
-    assert_eq!(pill1.x, 362);
+    assert_eq!(pill1.x, 406);
     assert_eq!(pill1.w, 116);
-    assert_eq!(pill2.x, 362 + 116 + 4);
+    assert_eq!(pill2.x, 406 + 116 + 4);
     assert_eq!(desktop.active_window_id(), Some(w1));
 
     let cur = desktop.pointer();
