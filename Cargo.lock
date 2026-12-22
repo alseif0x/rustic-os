@@ -215,6 +215,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-ui"
+version = "0.1.0"
+
+[[package]]
 name = "rustic-vfs"
 version = "0.1.0"
 dependencies = [
@@ -258,6 +262,10 @@ version = "0.1.0"
 dependencies = [
  "rustic-sdk",
 ]
+
+[[package]]
+name = "rustic-web"
+version = "0.1.0"
 
 [[package]]
 name = "sha2"

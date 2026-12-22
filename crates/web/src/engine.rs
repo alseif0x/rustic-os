@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: Apache-2.0
+//! High-level `WebPage` document lifecycle, interaction, layout, and semantic-tree facade.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::css::StyleSheet;
+use crate::dom::{Dom, NodeId, NodeKind};
+use crate::error::WebError;
+use crate::forms::{self, FormSubmission};
+use crate::html::parse_html;
+use crate::image::{DecodedImage, decode_image};
+use crate::js::JsRuntime;
+use crate::layout::{LayoutResult, compute_layout};
+use crate::url::resolve_url;
+
+/// First-class semantic projection of a visible web DOM node for manual & agent control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSemanticNode {
+    pub node_id: NodeId,
+    pub role: String,
+    pub name: String,
+    pub text: String,
+    pub value: String,
+    pub href: String,
+    pub focused: bool,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub actions: Vec<String>,
+}
+
+/// Observable effect produced by [`WebPage::click`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickOutcome {
+    None,
+    DomUpdated,
+    Navigate(String),
+    Submit(FormSubmission),
+}
+
+/// Complete Stage 1 isolated web page state: DOM, CSS, sandboxed JS, images, layout, and semantics.
+#[derive(Clone, Debug)]
+pub struct WebPage {
+    base_url: String,
+    viewport_w: u32,
+    viewport_h: u32,
+    dom: Dom,
+    stylesheet: StyleSheet,
+    js: JsRuntime,
+    js_errors: Vec<String>,
+    images: BTreeMap<String, DecodedImage>,
+    layout: LayoutResult,
+    semantic_nodes: Vec<WebSemanticNode>,
+    focused: Option<NodeId>,
+}
+
+impl WebPage {
+    /// Parses `html`, applies `<style>` rules, executes inline `<script>` elements under
+    /// the JS step budget, and builds the initial layout and semantic tree.
+    pub fn load(base_url: &str, html: &str, viewport_w: u32, viewport_h: u32) -> Self {
+        let mut dom = parse_html(html);
+
+        let mut combined_css = String::new();
+        for style_id in dom.find_by_tag("style") {
+            if !combined_css.is_empty() {
+                combined_css.push('\n');
+            }
+            combined_css.push_str(&dom.text_content(style_id));
+        }
+        let stylesheet = StyleSheet::parse(&combined_css);
+
+        let mut js = JsRuntime::new();
+        let mut js_errors = Vec::new();
+        let script_ids = dom.find_by_tag("script");
+        for script_id in script_ids {
+            let src = dom.text_content(script_id);
+            if !src.trim().is_empty()
+                && let Err(err) = js.exec_script(&mut dom, &src)
+            {
+                js_errors.push(err.to_string());
+            }
+        }
+
+        let mut page = Self {
+            base_url: base_url.to_string(),
+            viewport_w,
+            viewport_h,
+            dom,
+            stylesheet,
+            js,
+            js_errors,
+            images: BTreeMap::new(),
+            layout: LayoutResult::default(),
+            semantic_nodes: Vec::new(),
+            focused: None,
+        };
+        page.recompute();
+        page
+    }
+
+    /// Returns deduplicated resolved URLs referenced by `<img src="...">` elements in document order.
+    pub fn image_sources(&self) -> Vec<String> {
+        let mut sources = Vec::new();
+        for img_id in self.dom.find_by_tag("img") {
+            if let Some(raw_src) = self.dom.attr(img_id, "src") {
+                let trimmed = raw_src.trim();
+                if !trimmed.is_empty() {
+                    let resolved = resolve_url(&self.base_url, trimmed);
+                    if !sources.contains(&resolved) {
+                        sources.push(resolved);
+                    }
+                }
+            }
+        }
+        sources
+    }
+
+    /// Decodes a BMP/PPM image for `src` (raw or resolved URL), caches it, and recomputes layout.
+    pub fn attach_image(&mut self, src: &str, bytes: &[u8]) -> Result<(), WebError> {
+        let decoded = decode_image(bytes)?;
+        let key = resolve_url(&self.base_url, src.trim());
+        self.images.insert(key, decoded);
+        self.recompute();
+        Ok(())
+    }
+
+    /// Looks up a previously attached decoded image by raw or resolved URL.
+    pub fn image(&self, src: &str) -> Option<&DecodedImage> {
+        let trimmed = src.trim();
+        self.images
+            .get(trimmed)
+            .or_else(|| self.images.get(&resolve_url(&self.base_url, trimmed)))
+    }
+
+    /// Returns the document `<title>` text, or an empty string if absent.
+    pub fn title(&self) -> String {
+        if let Some(title_id) = self.dom.find_by_tag("title").into_iter().next() {
+            return collapse_ws(&self.dom.text_content(title_id));
+        }
+        String::new()
+    }
+
+    /// Returns the page's base URL.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns a reference to the underlying DOM tree.
+    pub fn dom(&self) -> &Dom {
+        &self.dom
+    }
+
+    /// Returns the latest computed layout boxes and painter's-order display list.
+    pub fn layout(&self) -> &LayoutResult {
+        &self.layout
+    }
+
+    /// Returns the live semantic nodes derived from the current DOM and layout.
+    pub fn semantic_nodes(&self) -> &[WebSemanticNode] {
+        &self.semantic_nodes
+    }
+
+    /// Extracts visible document text, preserving every UTF-8 codepoint verbatim.
+    pub fn extract_text(&self) -> String {
+        self.dom.extract_visible_text()
+    }
+
+    /// Returns recorded JavaScript errors (including budget violations), if any.
+    pub fn js_errors(&self) -> &[String] {
+        &self.js_errors
+    }
+
+    /// Advances keyboard focus to the next visible focusable control (wrapping around).
+    pub fn focus_next(&mut self) -> Option<NodeId> {
+        let focusables = self.focusable_nodes();
+        if focusables.is_empty() {
+            self.focused = None;
+            return None;
+        }
+        let next = match self.focused {
+            Some(cur) => match focusables.iter().position(|&id| id == cur) {
+                Some(idx) => focusables[(idx + 1) % focusables.len()],
+                None => focusables[0],
+            },
+            None => focusables[0],
+        };
+        self.focused = Some(next);
+        self.recompute();
+        Some(next)
+    }
+
+    /// Explicitly focuses `node_id` if it is a visible focusable control.
+    pub fn focus_node(&mut self, node_id: NodeId) -> bool {
+        if self.focusable_nodes().contains(&node_id) {
+            self.focused = Some(node_id);
+            self.recompute();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the currently focused node ID, if any.
+    pub fn focused_node(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    /// Updates the value of an editable `<input>` or `<textarea>` control and refreshes layout.
+    pub fn set_value(&mut self, node_id: NodeId, value: &str) -> Result<(), WebError> {
+        if self.dom.get(node_id).is_none() {
+            return Err(WebError::NodeNotFound);
+        }
+        match self.dom.tag_name(node_id) {
+            Some("input") => {
+                let ty = self.dom.attr(node_id, "type").unwrap_or("text");
+                if ty.eq_ignore_ascii_case("submit")
+                    || ty.eq_ignore_ascii_case("button")
+                    || ty.eq_ignore_ascii_case("reset")
+                {
+                    return Err(WebError::NotEditable);
+                }
+                self.dom.set_attr(node_id, "value", value);
+            }
+            Some("textarea") => {
+                self.dom.set_attr(node_id, "value", value);
+                self.dom.set_text_content(node_id, value);
+            }
+            _ => return Err(WebError::NotEditable),
+        }
+        self.recompute();
+        Ok(())
+    }
+
+    /// Activates `node_id` identically for human and API/agent clicks:
+    /// 1. Dispatches inline `onclick` and registered JS `"click"` listeners (`DomUpdated`).
+    /// 2. Submits enclosing `<form>` for submit controls (`Submit`).
+    /// 3. Navigates resolved `<a href>` targets (`Navigate`).
+    pub fn click(&mut self, node_id: NodeId) -> Result<ClickOutcome, WebError> {
+        if self.dom.get(node_id).is_none() {
+            return Err(WebError::NodeNotFound);
+        }
+
+        if self.focusable_nodes().contains(&node_id) {
+            self.focused = Some(node_id);
+        }
+
+        match self.js.dispatch_click(&mut self.dom, node_id) {
+            Ok(true) => {
+                self.recompute();
+                return Ok(ClickOutcome::DomUpdated);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.js_errors.push(msg.clone());
+                self.recompute();
+                return Err(WebError::Js(msg));
+            }
+            Ok(false) => {}
+        }
+
+        if forms::is_submit_control(&self.dom, node_id) {
+            let submission = forms::build_form_submission(&self.dom, &self.base_url, node_id)?;
+            self.recompute();
+            return Ok(ClickOutcome::Submit(submission));
+        }
+
+        let anchor_id = if self.dom.tag_name(node_id) == Some("a") {
+            Some(node_id)
+        } else {
+            self.dom.ancestor_by_tag(node_id, "a")
+        };
+        if let Some(a_id) = anchor_id
+            && let Some(href) = self.dom.attr(a_id, "href")
+        {
+            let trimmed = href.trim();
+            if !trimmed.is_empty() {
+                let resolved = resolve_url(&self.base_url, trimmed);
+                self.recompute();
+                return Ok(ClickOutcome::Navigate(resolved));
+            }
+        }
+
+        self.recompute();
+        Ok(ClickOutcome::None)
+    }
+
+    /// Serializes the enclosing `<form>` of `node_id` into a [`FormSubmission`].
+    pub fn submit_form(&self, node_id: NodeId) -> Result<FormSubmission, WebError> {
+        if self.dom.get(node_id).is_none() {
+            return Err(WebError::NodeNotFound);
+        }
+        forms::build_form_submission(&self.dom, &self.base_url, node_id)
+    }
+
+    fn recompute(&mut self) {
+        self.layout = compute_layout(
+            &self.dom,
+            &self.stylesheet,
+            &self.base_url,
+            &self.images,
+            self.focused,
+            self.viewport_w,
+            self.viewport_h,
+        );
+        self.semantic_nodes = self.build_semantic_nodes();
+    }
+
+    fn focusable_nodes(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for lbox in &self.layout.boxes {
+            let id = lbox.node_id;
+            if self.dom.attr(id, "disabled").is_some() {
+                continue;
+            }
+            let focusable = match self.dom.tag_name(id) {
+                Some("button" | "textarea") => true,
+                Some("input") => !self
+                    .dom
+                    .attr(id, "type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+                Some("a") => self
+                    .dom
+                    .attr(id, "href")
+                    .is_some_and(|h| !h.trim().is_empty()),
+                _ => false,
+            };
+            if focusable {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn build_semantic_nodes(&self) -> Vec<WebSemanticNode> {
+        let mut nodes = Vec::new();
+        for lbox in &self.layout.boxes {
+            let id = lbox.node_id;
+            let Some(tag) = self.dom.tag_name(id) else {
+                continue;
+            };
+            if matches!(tag, "html" | "body") {
+                continue;
+            }
+
+            let focused = self.focused == Some(id);
+            let has_click = self.js.has_click_handler(&self.dom, id);
+            let node = match tag {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    let text = collapse_ws(&self.dom.text_content(id));
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("heading"),
+                        name: text.clone(),
+                        text,
+                        value: String::new(),
+                        href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions: Vec::new(),
+                    })
+                }
+                "p" => {
+                    let text = collapse_ws(&self.dom.text_content(id));
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("paragraph"),
+                        name: self.dom.attr(id, "id").unwrap_or("").to_string(),
+                        text,
+                        value: String::new(),
+                        href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions: if has_click {
+                            vec![String::from("click")]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                }
+                "a" => {
+                    let text = collapse_ws(&self.dom.text_content(id));
+                    let href = self
+                        .dom
+                        .attr(id, "href")
+                        .map(str::trim)
+                        .filter(|h| !h.is_empty())
+                        .map(|h| resolve_url(&self.base_url, h))
+                        .unwrap_or_default();
+                    let mut actions = Vec::new();
+                    if !href.is_empty() {
+                        actions.push(String::from("focus"));
+                        actions.push(String::from("click"));
+                    } else if has_click {
+                        actions.push(String::from("click"));
+                    }
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("link"),
+                        name: text.clone(),
+                        text,
+                        value: String::new(),
+                        href,
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions,
+                    })
+                }
+                "ul" | "ol" => Some(WebSemanticNode {
+                    node_id: id,
+                    role: String::from("list"),
+                    name: self.dom.attr(id, "id").unwrap_or("").to_string(),
+                    text: String::new(),
+                    value: String::new(),
+                    href: String::new(),
+                    focused,
+                    x: lbox.x,
+                    y: lbox.y,
+                    w: lbox.w,
+                    h: lbox.h,
+                    actions: Vec::new(),
+                }),
+                "li" => {
+                    let text = collapse_ws(&self.dom.text_content(id));
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("listitem"),
+                        name: text.clone(),
+                        text,
+                        value: String::new(),
+                        href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions: Vec::new(),
+                    })
+                }
+                "img" => {
+                    let alt = self.dom.attr(id, "alt").unwrap_or("").to_string();
+                    let raw_src = self.dom.attr(id, "src").unwrap_or("").trim();
+                    let resolved = if raw_src.is_empty() {
+                        String::new()
+                    } else {
+                        resolve_url(&self.base_url, raw_src)
+                    };
+                    let name = if alt.is_empty() {
+                        raw_src.to_string()
+                    } else {
+                        alt.clone()
+                    };
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("image"),
+                        name,
+                        text: alt,
+                        value: String::new(),
+                        href: resolved,
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions: Vec::new(),
+                    })
+                }
+                "button" => {
+                    let text = collapse_ws(&self.dom.text_content(id));
+                    let mut actions = vec![String::from("focus"), String::from("click")];
+                    if forms::is_submit_control(&self.dom, id) {
+                        actions.push(String::from("submit"));
+                    }
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("button"),
+                        name: text.clone(),
+                        text,
+                        value: self.dom.attr(id, "value").unwrap_or("").to_string(),
+                        href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions,
+                    })
+                }
+                "form" => Some(WebSemanticNode {
+                    node_id: id,
+                    role: String::from("form"),
+                    name: self
+                        .dom
+                        .attr(id, "id")
+                        .or_else(|| self.dom.attr(id, "action"))
+                        .unwrap_or("")
+                        .to_string(),
+                    text: String::new(),
+                    value: String::new(),
+                    href: self
+                        .dom
+                        .attr(id, "action")
+                        .map(|a| resolve_url(&self.base_url, a))
+                        .unwrap_or_default(),
+                    focused,
+                    x: lbox.x,
+                    y: lbox.y,
+                    w: lbox.w,
+                    h: lbox.h,
+                    actions: vec![String::from("submit")],
+                }),
+                "label" => {
+                    let text = collapse_ws(&self.dom.text_content(id));
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("label"),
+                        name: text.clone(),
+                        text,
+                        value: String::new(),
+                        href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions: Vec::new(),
+                    })
+                }
+                "input" => {
+                    let ty = self.dom.attr(id, "type").unwrap_or("text");
+                    let value = self.dom.attr(id, "value").unwrap_or("").to_string();
+                    if ty.eq_ignore_ascii_case("submit")
+                        || ty.eq_ignore_ascii_case("button")
+                        || ty.eq_ignore_ascii_case("reset")
+                    {
+                        let name = if value.is_empty() {
+                            String::from("Submit")
+                        } else {
+                            value.clone()
+                        };
+                        let mut actions = vec![String::from("focus"), String::from("click")];
+                        if forms::is_submit_control(&self.dom, id) {
+                            actions.push(String::from("submit"));
+                        }
+                        Some(WebSemanticNode {
+                            node_id: id,
+                            role: String::from("button"),
+                            name,
+                            text: value.clone(),
+                            value,
+                            href: String::new(),
+                            focused,
+                            x: lbox.x,
+                            y: lbox.y,
+                            w: lbox.w,
+                            h: lbox.h,
+                            actions,
+                        })
+                    } else {
+                        let role = if ty.eq_ignore_ascii_case("checkbox") {
+                            "checkbox"
+                        } else if ty.eq_ignore_ascii_case("radio") {
+                            "radio"
+                        } else {
+                            "textbox"
+                        };
+                        let mut actions = vec![String::from("focus"), String::from("set_value")];
+                        if self.dom.ancestor_by_tag(id, "form").is_some() {
+                            actions.push(String::from("submit"));
+                        }
+                        Some(WebSemanticNode {
+                            node_id: id,
+                            role: String::from(role),
+                            name: forms::accessible_label(&self.dom, id),
+                            text: value.clone(),
+                            value,
+                            href: String::new(),
+                            focused,
+                            x: lbox.x,
+                            y: lbox.y,
+                            w: lbox.w,
+                            h: lbox.h,
+                            actions,
+                        })
+                    }
+                }
+                "textarea" => {
+                    let value = self
+                        .dom
+                        .attr(id, "value")
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| self.dom.text_content(id));
+                    let mut actions = vec![String::from("focus"), String::from("set_value")];
+                    if self.dom.ancestor_by_tag(id, "form").is_some() {
+                        actions.push(String::from("submit"));
+                    }
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("textbox"),
+                        name: forms::accessible_label(&self.dom, id),
+                        text: value.clone(),
+                        value,
+                        href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions,
+                    })
+                }
+                _ => {
+                    let id_attr = self.dom.attr(id, "id").unwrap_or("");
+                    let has_direct_text = has_direct_non_ws_text(&self.dom, id);
+                    if !id_attr.is_empty() || has_click || has_direct_text {
+                        let text = collapse_ws(&self.dom.text_content(id));
+                        let role = if has_click {
+                            "button"
+                        } else if tag == "span" {
+                            "text"
+                        } else {
+                            "region"
+                        };
+                        Some(WebSemanticNode {
+                            node_id: id,
+                            role: String::from(role),
+                            name: id_attr.to_string(),
+                            text,
+                            value: String::new(),
+                            href: String::new(),
+                            focused,
+                            x: lbox.x,
+                            y: lbox.y,
+                            w: lbox.w,
+                            h: lbox.h,
+                            actions: if has_click {
+                                vec![String::from("click")]
+                            } else {
+                                Vec::new()
+                            },
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(sem) = node {
+                nodes.push(sem);
+            }
+        }
+        nodes
+    }
+}
+
+fn has_direct_non_ws_text(dom: &Dom, node_id: NodeId) -> bool {
+    let Some(node) = dom.get(node_id) else {
+        return false;
+    };
+    node.children.iter().any(|&child_id| {
+        matches!(
+            dom.get(child_id).map(|n| &n.kind),
+            Some(NodeKind::Text(t)) if !t.trim().is_empty()
+        )
+    })
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
