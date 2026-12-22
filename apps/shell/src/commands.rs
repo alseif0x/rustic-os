@@ -473,6 +473,18 @@ fn execute_stage(
             rbus_cmds::cmd_audit(args, rbus, out)?;
             Ok(false)
         }
+        "approvals" => {
+            rbus_cmds::cmd_approvals(args, rbus, out)?;
+            Ok(false)
+        }
+        "approve" => {
+            rbus_cmds::cmd_approval_decide(true, args, rbus, out)?;
+            Ok(false)
+        }
+        "deny" => {
+            rbus_cmds::cmd_approval_decide(false, args, rbus, out)?;
+            Ok(false)
+        }
         "net" => {
             m4_cmds::cmd_net(args, rbus, out)?;
             Ok(false)
@@ -554,8 +566,9 @@ fn write_help(out: &mut Vec<u8>) {
         "  jobs / kill <pid> / wait <pid> List, terminate, or wait on background jobs\n",
         "  rbus <list|describe|read|write>  Interact with typed RBus services\n",
         "  grant / grants / revoke      Manage scoped ADR-0002 capability grants\n",
+        "  approvals / approve / deny   Review and decide ConfirmationPolicy::Required tickets\n",
         "  audit [limit]                Inspect append-only RBus audit log\n",
-        "  net <load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
+        "  net <info|load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
         "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
         "  ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture>  Semantic GUI compositor\n",

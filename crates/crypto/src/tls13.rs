@@ -13,7 +13,8 @@ use crate::error::CryptoError;
 use crate::hmac::{
     SHA256_LEN, derive_secret, hkdf_expand_label, hkdf_extract, hmac_sha256, sha256,
 };
-use crate::x509::{X509Cert, verify_chain};
+use crate::p256::ecdsa_p256_verify_der;
+use crate::x509::{SubjectPublicKey, X509Cert, verify_chain};
 
 const CT_CHANGE_CIPHER_SPEC: u8 = 20;
 const CT_ALERT: u8 = 21;
@@ -32,6 +33,9 @@ const HS_KEY_UPDATE: u8 = 24;
 const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 const GROUP_X25519: u16 = 0x001d;
 const SIG_ED25519: u16 = 0x0807;
+const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
 const TLS_VERSION_1_2: u16 = 0x0303;
 const TLS_VERSION_1_3: u16 = 0x0304;
 
@@ -615,17 +619,15 @@ impl Tls13Client {
     ) -> Result<(), CryptoError> {
         let mut r = SliceReader::new(body);
         let scheme = r.read_u16()?;
-        if scheme != SIG_ED25519 {
+        if !matches!(
+            scheme,
+            SIG_ED25519 | SIG_ECDSA_SECP256R1_SHA256 | SIG_RSA_PSS_RSAE_SHA256
+        ) {
             return Err(CryptoError::Unsupported);
         }
         let sig_len = usize::from(r.read_u16()?);
         let sig_bytes = r.read_bytes(sig_len)?;
         r.expect_empty()?;
-        if sig_len != 64 {
-            return Err(CryptoError::InvalidSignature);
-        }
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(sig_bytes);
 
         let transcript_hash: [u8; SHA256_LEN] = self.transcript.clone().finalize().into();
 
@@ -641,7 +643,7 @@ impl Tls13Client {
             self.now_unix_secs,
         )?;
 
-        let leaf_pubkey = leaf.spki_ed25519_pubkey.ok_or(CryptoError::Unsupported)?;
+        let leaf_key = leaf.spki_key.as_ref().ok_or(CryptoError::Unsupported)?;
 
         // RFC 8446 Section 4.4.3 signed content:
         // 64 * 0x20 || "TLS 1.3, server CertificateVerify\0" || Transcript-Hash.
@@ -650,7 +652,23 @@ impl Tls13Client {
         verify_content[64..98].copy_from_slice(SERVER_CERT_VERIFY_CONTEXT);
         verify_content[98..130].copy_from_slice(&transcript_hash);
 
-        ed25519_verify(&leaf_pubkey, &verify_content, &sig)?;
+        match (scheme, leaf_key) {
+            (SIG_ED25519, SubjectPublicKey::Ed25519(pubkey)) => {
+                if sig_bytes.len() != 64 {
+                    return Err(CryptoError::InvalidSignature);
+                }
+                let mut sig = [0u8; 64];
+                sig.copy_from_slice(sig_bytes);
+                ed25519_verify(pubkey, &verify_content, &sig)?;
+            }
+            (SIG_ECDSA_SECP256R1_SHA256, SubjectPublicKey::EcdsaP256(pubkey)) => {
+                ecdsa_p256_verify_der(pubkey, &verify_content, sig_bytes)?;
+            }
+            (SIG_RSA_PSS_RSAE_SHA256, SubjectPublicKey::Rsa(rsa_key)) => {
+                rsa_key.verify_pss_sha256(&verify_content, sig_bytes, SHA256_LEN)?;
+            }
+            _ => return Err(CryptoError::InvalidSignature),
+        }
 
         self.peer_cert = Some(leaf);
         self.transcript.update(raw_msg);
@@ -785,11 +803,17 @@ fn build_client_hello(
     exts.extend_from_slice(&2u16.to_be_bytes());
     exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
 
-    // Extension: signature_algorithms (0x000d) -> [ed25519 (0x0807)].
+    // Extension: signature_algorithms (0x000d) ->
+    // [ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256].
+    // Per RFC 8446 Section 4.2.3, `rsa_pkcs1_sha256` applies to X.509 certificate
+    // signatures while `CertificateVerify` enforces strict TLS 1.3 schemes above.
     exts.extend_from_slice(&EXT_SIGNATURE_ALGORITHMS.to_be_bytes());
-    exts.extend_from_slice(&4u16.to_be_bytes());
-    exts.extend_from_slice(&2u16.to_be_bytes());
+    exts.extend_from_slice(&10u16.to_be_bytes());
+    exts.extend_from_slice(&8u16.to_be_bytes());
     exts.extend_from_slice(&SIG_ED25519.to_be_bytes());
+    exts.extend_from_slice(&SIG_ECDSA_SECP256R1_SHA256.to_be_bytes());
+    exts.extend_from_slice(&SIG_RSA_PSS_RSAE_SHA256.to_be_bytes());
+    exts.extend_from_slice(&SIG_RSA_PKCS1_SHA256.to_be_bytes());
 
     // Extension: key_share (0x0033) -> [(x25519, client_pub)].
     exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());

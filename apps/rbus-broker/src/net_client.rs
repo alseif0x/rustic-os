@@ -27,11 +27,34 @@ pub struct HttpsResult {
     pub body: Vec<u8>,
 }
 
+/// Live network interface status reported by `net-srv` (`OP_INFO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetInfo {
+    pub mac: [u8; 6],
+    pub ip: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns_server: [u8; 4],
+    pub rules: u64,
+    pub anchors: u64,
+    pub dhcp_acquired: bool,
+}
+
 /// Abstract network service backend consumed by [`crate::engine::BrokerEngine`].
 ///
 /// Backed by `NetSrvClient` over Ring-3 IPC to `apps/net-srv` on guest targets,
 /// and by deterministic mocks in host unit tests.
 pub trait NetBackend {
+    fn info(&mut self) -> Result<NetInfo, NetCallError> {
+        Ok(NetInfo {
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            ip: [10, 0, 2, 15],
+            gateway: [10, 0, 2, 2],
+            dns_server: [10, 0, 2, 3],
+            rules: 0,
+            anchors: 0,
+            dhcp_acquired: false,
+        })
+    }
     fn set_trust(&mut self, ca_der: &[u8], now_unix_secs: u64) -> Result<(u64, u64), NetCallError>;
     fn allow_egress(
         &mut self,
@@ -358,6 +381,36 @@ mod guest {
     }
 
     impl NetBackend for NetSrvClient {
+        fn info(&mut self) -> Result<NetInfo, NetCallError> {
+            let reply = self.rpc([NET_OP_INFO, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let mac_bytes = reply[1].to_le_bytes();
+            let mac = [
+                mac_bytes[0],
+                mac_bytes[1],
+                mac_bytes[2],
+                mac_bytes[3],
+                mac_bytes[4],
+                mac_bytes[5],
+            ];
+            let ip =
+                unpack_ipv4(reply[2]).ok_or(NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let gw_dns = reply[5];
+            let gateway = ((gw_dns & 0xFFFF_FFFF) as u32).to_le_bytes();
+            let dns_server = ((gw_dns >> 32) as u32).to_le_bytes();
+            Ok(NetInfo {
+                mac,
+                ip,
+                gateway,
+                dns_server,
+                rules: reply[3],
+                anchors: reply[4],
+                dhcp_acquired: reply[6] != 0,
+            })
+        }
+
         fn set_trust(
             &mut self,
             ca_der: &[u8],

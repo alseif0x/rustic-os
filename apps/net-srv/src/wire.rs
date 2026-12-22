@@ -52,8 +52,8 @@ pub const HTTPS_FLAG_HAS_IP: u8 = 1;
 pub const MAX_HOST_BYTES: usize = 255;
 /// Maximum UTF-8 HTTP path byte length accepted on the wire.
 pub const MAX_PATH_BYTES: usize = 2048;
-/// Maximum X.509 CA DER certificate byte length accepted on the wire.
-pub const MAX_CA_DER_BYTES: usize = 16_384;
+/// Maximum X.509 CA DER/PEM trust bundle byte length accepted on the wire.
+pub const MAX_CA_DER_BYTES: usize = 32_768;
 /// Maximum HTTP request body byte length accepted on the wire.
 pub const MAX_REQ_BODY_BYTES: usize = 32_768;
 
@@ -470,6 +470,8 @@ pub struct Reply {
     pub w2: u64,
     pub w3: u64,
     pub w4: u64,
+    pub w5: u64,
+    pub w6: u64,
 }
 
 impl Reply {
@@ -480,6 +482,8 @@ impl Reply {
             w2: 0,
             w3: 0,
             w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 
@@ -490,6 +494,8 @@ impl Reply {
             w2: 0,
             w3: 0,
             w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 
@@ -500,6 +506,8 @@ impl Reply {
             w2: 0,
             w3: 0,
             w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 
@@ -510,6 +518,8 @@ impl Reply {
             w2: now_unix_secs,
             w3: 0,
             w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 
@@ -520,6 +530,8 @@ impl Reply {
             w2: 0,
             w3: 0,
             w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 
@@ -530,6 +542,8 @@ impl Reply {
             w2: 0,
             w3: 0,
             w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 
@@ -540,26 +554,47 @@ impl Reply {
             w2: body_len,
             w3: 0,
             w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 
-    pub const fn info(mac: [u8; 6], ip: [u8; 4], rules: u64, anchors: u64) -> Self {
+    pub const fn info(
+        mac: [u8; 6],
+        ip: [u8; 4],
+        rules: u64,
+        anchors: u64,
+        gateway: [u8; 4],
+        dns_server: [u8; 4],
+        dhcp_acquired: bool,
+    ) -> Self {
         Self {
             status: STATUS_OK,
             w1: pack_mac(mac),
             w2: pack_ipv4(ip),
             w3: rules,
             w4: anchors,
+            w5: pack_ipv4(gateway) | (pack_ipv4(dns_server) << 32),
+            w6: dhcp_acquired as u64,
         }
     }
 
     pub fn encode(self) -> [u8; 64] {
-        runtime::encode([self.status, self.w1, self.w2, self.w3, self.w4, 0, 0, 0])
+        runtime::encode([
+            self.status,
+            self.w1,
+            self.w2,
+            self.w3,
+            self.w4,
+            self.w5,
+            self.w6,
+            0,
+        ])
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         let words = runtime::decode(bytes).map_err(|_| WireError::Size)?;
-        if words[5..].iter().any(|&w| w != 0) {
+        if words[7] != 0 {
             return Err(WireError::Invalid);
         }
         Ok(Self {
@@ -568,6 +603,8 @@ impl Reply {
             w2: words[2],
             w3: words[3],
             w4: words[4],
+            w5: words[5],
+            w6: words[6],
         })
     }
 }
@@ -645,7 +682,15 @@ mod tests {
             Reply::egress_allowed(3),
             Reply::dns_resolved([10, 0, 2, 2]),
             Reply::https_ok(200, 42),
-            Reply::info([0x52, 0x54, 0x00, 0x12, 0x34, 0x56], [10, 0, 2, 15], 2, 1),
+            Reply::info(
+                [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+                [10, 0, 2, 15],
+                2,
+                1,
+                [10, 0, 2, 2],
+                [10, 0, 2, 3],
+                true,
+            ),
         ];
         for rep in replies {
             assert_eq!(Reply::decode(&rep.encode()), Ok(rep));

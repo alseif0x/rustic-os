@@ -18,9 +18,13 @@ pub trait RngTransport {
     fn shutdown(&mut self);
 }
 
-/// Monotonic tick source used for ARP, DNS, TCP, and TLS timeouts.
+/// Monotonic tick and UTC wall-clock source used for ARP, DNS, DHCP, TCP, and TLS.
 pub trait ClockSource {
     fn now_ticks(&mut self) -> u64;
+    /// Current hardware UTC wall-clock timestamp in Unix seconds (0 if unavailable).
+    fn wall_unix_secs(&self) -> i64 {
+        0
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -404,12 +408,16 @@ mod guest {
         }
     }
 
-    /// Guest monotonic tick clock backed by `runtime::clock()`.
+    /// Guest clock backed by monotonic `runtime::clock()` and hardware CMOS/RTC `WALL_NS`.
     pub struct GuestClock;
 
     impl ClockSource for GuestClock {
         fn now_ticks(&mut self) -> u64 {
             runtime::clock()
+        }
+
+        fn wall_unix_secs(&self) -> i64 {
+            i64::try_from(rustic_sdk::time::wall_secs()).unwrap_or(i64::MAX)
         }
     }
 }

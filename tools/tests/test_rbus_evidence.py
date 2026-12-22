@@ -43,6 +43,7 @@ def sample_rbus_serial():
             "vfs",
             "snap",
             "audit",
+            "approval",
             "rustic> grant mcp /work/alpha read,write,snapshot ttl=60000 snap=agent-base",
             "grant 1 issued subject=pid:6 scope=/work/alpha actions=read,write,snapshot ttl=60000 snap=agent-base",
             'rustic> rbus write /work/alpha/doc.txt "human override"',
@@ -51,13 +52,26 @@ def sample_rbus_serial():
             "human override",
             "rustic> revoke mcp",
             "revoked subject mcp (pid=6, grants=1)",
-            "rustic> audit 20",
+            "rustic> grant mcp /work/alpha read,write ttl=60000 confirm=required",
+            "grant 2 issued subject=pid:6 scope=/work/alpha actions=read,write ttl=60000",
+            "rustic> approvals",
+            "1    6     pending   vfs.write        /work/alpha/doc.txt",
+            "rustic> approve 1",
+            "approval 1 approved",
+            "rustic> cat /work/alpha/doc.txt",
+            "approved agent edit",
+            "rustic> deny 2",
+            "approval 2 denied",
+            "rustic> revoke mcp",
+            "revoked subject mcp (pid=6, grants=1)",
+            "rustic> audit 32",
             "#1 tick=100 pid=7 grant=1 authority.grant_issue /work/alpha outcome=allowed subject_pid=6",
             "#2 tick=105 pid=6 grant=1 vfs.read /work/alpha/doc.txt outcome=allowed ok",
             "#3 tick=106 pid=6 grant=1 vfs.write /work/alpha/doc.txt outcome=allowed ok",
             "#4 tick=107 pid=6 grant=- vfs.read /work/beta/secret.txt outcome=denied denied",
             "#5 tick=110 pid=6 grant=1 vfs.write /work/alpha/doc.txt outcome=conflict expected_version_mismatch",
             "#6 tick=115 pid=6 grant=- vfs.read /work/alpha/doc.txt outcome=revoked revoked",
+            "#7 tick=120 pid=6 grant=- vfs.write /work/alpha/doc.txt outcome=confirmation_required approval_id=1",
             "rustic> snap diff agent-base",
             "M file /work/alpha/doc.txt",
             "rustic> snap rollback agent-base",
@@ -88,6 +102,12 @@ def sample_mcp_checks():
         "traversal_denied": True,
         "stale_conflict": True,
         "post_revoke_revoked": True,
+        "approval_required": True,
+        "approval_listed": True,
+        "approval_approved": True,
+        "approved_write_ok": True,
+        "approval_single_use": True,
+        "approval_denied": True,
     }
 
 
@@ -147,13 +167,18 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
             ("\nvfs\n", "\nmissing\n"),
             ("\nsnap\n", "\nmissing\n"),
             ("\naudit\n", "\nmissing\n"),
+            ("\napproval\n", "\nmissing\n"),
             ("grant 1 issued", "grant failed"),
             ("new_version=3", "new_version=2"),
             ("\nhuman override\n", "\nagent edit 1\n"),
             ("revoked subject mcp", "kept subject mcp"),
+            ("approval 1 approved", "approval failed"),
+            ("\napproved agent edit\n", "\nhuman override\n"),
+            ("approval 2 denied", "deny failed"),
             ("outcome=denied", "outcome=other"),
             ("outcome=conflict", "outcome=other"),
             ("outcome=revoked", "outcome=other"),
+            ("outcome=confirmation_required", "outcome=other"),
             ("M file /work/alpha/doc.txt", "(no differences)"),
             ("rolled back to snapshot 'agent-base'", "rollback skipped"),
             ("\ninitial alpha content\n", "\nhuman override\n"),
@@ -192,6 +217,12 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
             ("traversal_denied", False),
             ("stale_conflict", False),
             ("post_revoke_revoked", False),
+            ("approval_required", False),
+            ("approval_listed", False),
+            ("approval_approved", False),
+            ("approved_write_ok", False),
+            ("approval_single_use", False),
+            ("approval_denied", False),
         ]:
             bad = dict(good)
             bad[key] = bad_val
@@ -263,6 +294,9 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
                 "version": 1,
                 "granted": False,
                 "revoked": False,
+                "confirm_required": False,
+                "next_approval_id": 1,
+                "approvals": {},
                 "snap_alpha": None,
                 "idemp": {},
                 "audit": [],
@@ -336,7 +370,55 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
                                     is_err = False
                                 elif name == "vfs.write":
                                     key = args.get("idempotency_key")
-                                    if key in state["idemp"]:
+                                    if state["confirm_required"]:
+                                        approved_id = next(
+                                            (
+                                                aid
+                                                for aid, rec in state["approvals"].items()
+                                                if rec["state"] == "approved" and rec["path"] == path
+                                            ),
+                                            None,
+                                        )
+                                        if approved_id is None:
+                                            aid = state["next_approval_id"]
+                                            state["next_approval_id"] += 1
+                                            state["approvals"][aid] = {
+                                                "state": "pending",
+                                                "path": path,
+                                            }
+                                            seq = record_audit(
+                                                6,
+                                                "-",
+                                                "vfs",
+                                                "write",
+                                                path,
+                                                "confirmation_required",
+                                                f"approval_id={aid}",
+                                            )
+                                            inner = {
+                                                "ok": False,
+                                                "error": "confirmation_required",
+                                                "code": 7,
+                                                "audit_seq": seq,
+                                                "payload": {
+                                                    "approval_id": aid,
+                                                    "state": "pending",
+                                                },
+                                            }
+                                            is_err = True
+                                        else:
+                                            state["approvals"][approved_id]["state"] = "consumed"
+                                            state["alpha"] = args["content"]
+                                            state["version"] += 1
+                                            seq = record_audit(6, "2", "vfs", "write", path, "allowed", "ok")
+                                            inner = {
+                                                "ok": True,
+                                                "audit_seq": seq,
+                                                "new_version": state["version"],
+                                                "payload": {"path": path, "version": state["version"]},
+                                            }
+                                            is_err = False
+                                    elif key in state["idemp"]:
                                         inner = state["idemp"][key]
                                         is_err = False
                                     elif args.get("expected_version") != state["version"]:
@@ -397,12 +479,31 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
                             if cmd == "ps":
                                 out_file.write("\n".join(REQUIRED_SERVICES) + "\n")
                             elif cmd == "rbus list":
-                                out_file.write("vfs\nsnap\naudit\n")
+                                out_file.write("vfs\nsnap\naudit\napproval\n")
+                            elif cmd.startswith("grant mcp ") and "confirm=required" in cmd:
+                                state["granted"] = True
+                                state["revoked"] = False
+                                state["confirm_required"] = True
+                                record_audit(7, "2", "authority", "grant_issue", "/work/alpha", "allowed", "ok")
+                                out_file.write("grant 2 issued subject=pid:6 scope=/work/alpha actions=read,write ttl=60000\n")
                             elif cmd.startswith("grant mcp "):
                                 state["granted"] = True
+                                state["revoked"] = False
+                                state["confirm_required"] = False
                                 state["snap_alpha"] = state["alpha"]
                                 record_audit(7, "1", "authority", "grant_issue", "/work/alpha", "allowed", "ok")
                                 out_file.write("grant 1 issued subject=pid:6 scope=/work/alpha snap=agent-base\n")
+                            elif cmd == "approvals":
+                                for aid, rec in sorted(state["approvals"].items()):
+                                    out_file.write(f"{aid} 6 {rec['state']} vfs.write {rec['path']}\n")
+                            elif cmd.startswith("approve "):
+                                aid = int(cmd.split()[1])
+                                state["approvals"][aid]["state"] = "approved"
+                                out_file.write(f"approval {aid} approved\n")
+                            elif cmd.startswith("deny "):
+                                aid = int(cmd.split()[1])
+                                state["approvals"][aid]["state"] = "denied"
+                                out_file.write(f"approval {aid} denied\n")
                             elif cmd.startswith("rbus write /work/alpha/doc.txt "):
                                 state["alpha"] = rbus_runner.HUMAN_OVERRIDE_TEXT
                                 state["version"] += 1
@@ -415,7 +516,7 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
                                 state["revoked"] = True
                                 record_audit(7, "-", "authority", "revoke_subject", "pid:6", "allowed", "revoked=1")
                                 out_file.write("revoked subject mcp (pid=6, grants=1)\n")
-                            elif cmd == "audit 20":
+                            elif cmd in ("audit 20", "audit 32"):
                                 out_file.write("\n".join(state["audit"]) + "\n")
                             elif cmd == "snap diff agent-base":
                                 out_file.write("M file /work/alpha/doc.txt\n")

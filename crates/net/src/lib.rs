@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod dhcp;
 pub mod dns;
 pub mod error;
 pub mod frame;
@@ -14,6 +15,11 @@ pub mod http;
 pub mod policy;
 pub mod stack;
 
+pub use crate::dhcp::{
+    DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_MAGIC_COOKIE, DHCP_NAK, DHCP_OFFER,
+    DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, build_dhcp_discover, build_dhcp_request,
+    parse_dhcp_reply,
+};
 pub use crate::dns::{DNS_PORT, build_a_query, parse_a_response};
 pub use crate::error::NetError;
 pub use crate::frame::{

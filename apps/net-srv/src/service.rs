@@ -9,11 +9,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_crypto::{CryptoError, Tls13Client, X509Cert};
+use rustic_crypto::{CryptoError, Tls13Client, parse_ca_bundle};
 use rustic_net::{
-    EgressPolicy, EgressRule, HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack,
-    Protocol, TcpState, build_a_query, encode_http_request, parse_a_response,
-    parse_http_response_streaming, validate_redirect,
+    DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER, DHCP_SERVER_PORT, DhcpLease, EgressPolicy, EgressRule,
+    HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, Protocol, TcpState,
+    build_a_query, build_dhcp_discover, build_dhcp_request, encode_http_request, parse_a_response,
+    parse_dhcp_reply, parse_http_response_streaming, validate_redirect,
 };
 
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
@@ -25,14 +26,18 @@ use crate::wire::{
     decode_https_payload, validate_vmo_range,
 };
 
-/// Static QEMU slirp guest IPv4 interface configuration.
+/// Static fallback QEMU slirp guest IPv4 interface configuration when DHCP is unavailable.
 pub const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 pub const GUEST_NETMASK: [u8; 4] = [255, 255, 255, 0];
 pub const GUEST_GATEWAY: [u8; 4] = [10, 0, 2, 2];
+pub const GUEST_DNS: [u8; 4] = [10, 0, 2, 3];
 
 const MAX_ETH_FRAME_BYTES: usize = 1514;
 const MAX_RX_BURST: usize = 16;
 const POLL_STEP_TICKS: u64 = 2;
+
+const DHCP_PHASE_TIMEOUT_TICKS: u64 = 40;
+const DHCP_RETRY_TICKS: u64 = 20;
 
 const DNS_TIMEOUT_TICKS: u64 = 300;
 const DNS_RETRY_TICKS: u64 = 60;
@@ -53,6 +58,8 @@ pub struct NetService<N: NicTransport, R: RngTransport, C: ClockSource> {
     trust_anchors_der: Vec<Vec<u8>>,
     now_unix_secs: i64,
     dns_cache: BTreeMap<String, [u8; 4]>,
+    dns_server: [u8; 4],
+    dhcp_acquired: bool,
     rx_scratch: Vec<u8>,
     ephemeral_seq: u16,
 }
@@ -74,9 +81,116 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             trust_anchors_der: Vec::new(),
             now_unix_secs: 0,
             dns_cache: BTreeMap::new(),
+            dns_server: GUEST_DNS,
+            dhcp_acquired: false,
             rx_scratch: vec![0u8; MAX_ETH_FRAME_BYTES],
             ephemeral_seq: 0,
         }
+    }
+
+    /// Runs an RFC 2131 DHCPv4 `DISCOVER` -> `OFFER` -> `REQUEST` -> `ACK` handshake
+    /// over the underlying Ethernet NIC, reconfiguring `NetStack` on success or cleanly
+    /// restoring static `GUEST_IP`/`GUEST_NETMASK`/`GUEST_GATEWAY` fallback if no DHCP
+    /// server responds within bounded startup ticks.
+    pub fn acquire_dhcp_lease(&mut self) -> Option<DhcpLease> {
+        let mac = self.nic.mac();
+        let fallback = self.stack.config();
+        let mut xid_bytes = [0u8; 4];
+        if self.rng.fill(&mut xid_bytes).is_err() {
+            return None;
+        }
+        let xid = u32::from_be_bytes(xid_bytes).max(1);
+
+        // Temporarily unconfigure IP to 0.0.0.0 so `NetStack` accepts broadcast and
+        // unicast DHCP replies before lease binding.
+        self.stack.reconfigure(NetConfig {
+            mac,
+            ip: [0, 0, 0, 0],
+            netmask: [0, 0, 0, 0],
+            gateway: [0, 0, 0, 0],
+        });
+
+        let discover = build_dhcp_discover(xid, mac);
+        let offer = self.dhcp_exchange(&discover, xid, mac, DHCP_OFFER);
+        let Some(offer_lease) = offer else {
+            self.stack.reconfigure(fallback);
+            return None;
+        };
+
+        let request = build_dhcp_request(xid, mac, offer_lease.ip, offer_lease.server_id);
+        let ack = self.dhcp_exchange(&request, xid, mac, DHCP_ACK);
+        let Some(ack_lease) = ack else {
+            self.stack.reconfigure(fallback);
+            return None;
+        };
+
+        self.stack.reconfigure(NetConfig {
+            mac,
+            ip: ack_lease.ip,
+            netmask: ack_lease.netmask,
+            gateway: ack_lease.gateway,
+        });
+        if let Some(dns) = ack_lease.dns_server {
+            self.dns_server = dns;
+        }
+        self.dhcp_acquired = true;
+        Some(ack_lease)
+    }
+
+    fn dhcp_exchange(
+        &mut self,
+        payload: &[u8],
+        xid: u32,
+        mac: [u8; 6],
+        expected_type: u8,
+    ) -> Option<DhcpLease> {
+        let start = self.clock.now_ticks();
+        let deadline = start.saturating_add(DHCP_PHASE_TIMEOUT_TICKS);
+        let mut next_send = start;
+
+        loop {
+            let now = self.clock.now_ticks();
+            if now >= next_send {
+                if self
+                    .stack
+                    .send_udp_broadcast([0, 0, 0, 0], DHCP_CLIENT_PORT, DHCP_SERVER_PORT, payload)
+                    .is_err()
+                    || self.flush_tx().is_err()
+                {
+                    return None;
+                }
+                next_send = now.saturating_add(DHCP_RETRY_TICKS);
+            }
+
+            if self.pump(POLL_STEP_TICKS).is_err() {
+                return None;
+            }
+
+            while let Some((_src_ip, src_port, body)) = self.stack.recv_udp(DHCP_CLIENT_PORT) {
+                if src_port != DHCP_SERVER_PORT {
+                    continue;
+                }
+                if let Ok((kind, lease)) = parse_dhcp_reply(&body, xid, mac)
+                    && kind == expected_type
+                {
+                    return Some(lease);
+                }
+            }
+
+            if self.clock.now_ticks() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    /// Returns whether the active IPv4 lease was obtained via DHCPv4.
+    pub const fn dhcp_acquired(&self) -> bool {
+        self.dhcp_acquired
+    }
+
+    /// Returns the active IPv4 interface configuration.
+    pub const fn net_config(&self) -> NetConfig {
+        self.stack.config()
     }
 
     /// Borrows the current egress policy (primarily for host unit tests).
@@ -99,12 +213,18 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     /// against this service and an optional attached shared VMO slice.
     pub fn dispatch(&mut self, request: Request, vmo: Option<&mut [u8]>) -> Reply {
         match request {
-            Request::Info => Reply::info(
-                self.nic.mac(),
-                GUEST_IP,
-                self.policy.rules().len() as u64,
-                self.trust_anchors_der.len() as u64,
-            ),
+            Request::Info => {
+                let cfg = self.stack.config();
+                Reply::info(
+                    cfg.mac,
+                    cfg.ip,
+                    self.policy.rules().len() as u64,
+                    self.trust_anchors_der.len() as u64,
+                    cfg.gateway,
+                    self.dns_server,
+                    self.dhcp_acquired,
+                )
+            }
             Request::SetTrust {
                 ca_offset,
                 ca_len,
@@ -120,14 +240,18 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     Ok(range) => range,
                     Err(status) => return Reply::error(status),
                 };
-                let ca_der = &buf[start..start + len];
-                if X509Cert::parse_der(ca_der).is_err() {
+                let ca_raw = &buf[start..start + len];
+                let Ok(parsed_anchors) = parse_ca_bundle(ca_raw) else {
                     return Reply::error(STATUS_INVALID);
-                }
-                self.trust_anchors_der.clear();
-                self.trust_anchors_der.push(ca_der.to_vec());
+                };
+                self.trust_anchors_der = parsed_anchors;
                 self.now_unix_secs = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
-                Reply::trust_set(len as u64, now_unix_secs)
+                let effective_epoch = if now_unix_secs != 0 {
+                    now_unix_secs
+                } else {
+                    u64::try_from(self.clock.wall_unix_secs().max(0)).unwrap_or(0)
+                };
+                Reply::trust_set(len as u64, effective_epoch)
             }
             Request::AllowEgress {
                 host_offset,
@@ -233,8 +357,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 };
                 let effective_now = if now_unix_secs != 0 {
                     i64::try_from(now_unix_secs).unwrap_or(i64::MAX)
-                } else {
+                } else if self.now_unix_secs != 0 {
                     self.now_unix_secs
+                } else {
+                    self.clock.wall_unix_secs()
                 };
 
                 match self.https_exchange(
@@ -592,7 +718,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             return ip;
         }
         let key = host.to_ascii_lowercase();
-        self.dns_cache.get(&key).copied().unwrap_or(GUEST_GATEWAY)
+        self.dns_cache
+            .get(&key)
+            .copied()
+            .unwrap_or(self.stack.config().gateway)
     }
 
     fn cache_dns(&mut self, host: &str, ip: [u8; 4]) {
@@ -763,6 +892,9 @@ mod guest {
         };
 
         let mut service = NetService::new(net_client, rng_client, GuestClock);
+        // Attempt RFC 2131 DHCPv4 lease discovery on startup; falls back cleanly to static
+        // 10.0.2.15/24 gw 10.0.2.2 if no DHCP server responds.
+        let _ = service.acquire_dhcp_lease();
         let mut vmo_state: Option<AttachedVmo> = None;
 
         loop {
@@ -1127,5 +1259,137 @@ mod tests {
         svc.shutdown();
         assert!(svc.nic.shutdown_called);
         assert!(svc.rng.shutdown_called);
+    }
+
+    #[test]
+    fn dhcp_client_acquires_lease_and_falls_back_cleanly_when_absent() {
+        struct MockDhcpNic {
+            rx_queue: VecDeque<Vec<u8>>,
+            respond: bool,
+        }
+
+        impl NicTransport for MockDhcpNic {
+            fn mac(&self) -> [u8; 6] {
+                GUEST_MAC
+            }
+
+            fn send_frame(&mut self, frame: &[u8]) -> Result<(), u64> {
+                if !self.respond {
+                    return Ok(());
+                }
+                let Ok((eth, payload)) = parse_ethernet(frame) else {
+                    return Ok(());
+                };
+                if eth.ethertype != ETH_TYPE_IPV4 {
+                    return Ok(());
+                }
+                let Ok((ip, ip_payload)) = parse_ipv4(payload) else {
+                    return Ok(());
+                };
+                if ip.protocol != IP_PROTO_UDP {
+                    return Ok(());
+                }
+                let Ok((udp, body)) = parse_udp(ip.src_ip, ip.dst_ip, ip_payload) else {
+                    return Ok(());
+                };
+                if udp.dst_port != DHCP_SERVER_PORT || body.len() < 244 {
+                    return Ok(());
+                }
+                let xid = [body[4], body[5], body[6], body[7]];
+                // Option 53 is at offset 240: [53, 1, msg_type]
+                let req_type = body[242];
+                let reply_type = if req_type == 1 {
+                    DHCP_OFFER
+                } else if req_type == 3 {
+                    DHCP_ACK
+                } else {
+                    return Ok(());
+                };
+
+                let mut dhcp = vec![0u8; 240];
+                dhcp[0] = 2; // BOOTREPLY
+                dhcp[1] = 1;
+                dhcp[2] = 6;
+                dhcp[4..8].copy_from_slice(&xid);
+                dhcp[16..20].copy_from_slice(&[192, 168, 77, 42]);
+                dhcp[28..34].copy_from_slice(&GUEST_MAC);
+                dhcp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+                dhcp.extend_from_slice(&[53, 1, reply_type]);
+                dhcp.extend_from_slice(&[1, 4, 255, 255, 255, 0]);
+                dhcp.extend_from_slice(&[3, 4, 192, 168, 77, 1]);
+                dhcp.extend_from_slice(&[6, 4, 192, 168, 77, 53]);
+                dhcp.extend_from_slice(&[54, 4, 192, 168, 77, 1]);
+                dhcp.push(255);
+
+                let udp_out = encode_udp(
+                    [192, 168, 77, 1],
+                    [255, 255, 255, 255],
+                    DHCP_SERVER_PORT,
+                    DHCP_CLIENT_PORT,
+                    &dhcp,
+                )
+                .unwrap();
+                let ip_out = encode_ipv4(
+                    [192, 168, 77, 1],
+                    [255, 255, 255, 255],
+                    IP_PROTO_UDP,
+                    1,
+                    64,
+                    &udp_out,
+                )
+                .unwrap();
+                let eth_out = encode_ethernet(GUEST_MAC, GATEWAY_MAC, ETH_TYPE_IPV4, &ip_out);
+                self.rx_queue.push_back(eth_out);
+                Ok(())
+            }
+
+            fn recv_frame(&mut self, out: &mut [u8], _timeout_ticks: u64) -> Result<usize, u64> {
+                if let Some(frame) = self.rx_queue.pop_front() {
+                    let n = frame.len().min(out.len());
+                    out[..n].copy_from_slice(&frame[..n]);
+                    Ok(n)
+                } else {
+                    Ok(0)
+                }
+            }
+
+            fn shutdown(&mut self) {}
+        }
+
+        // 1. Live DHCP server responds -> NetService reconfigures stack & reports dhcp_acquired=true.
+        let mut svc = NetService::new(
+            MockDhcpNic {
+                rx_queue: VecDeque::new(),
+                respond: true,
+            },
+            MockRng::new(),
+            MockClock { ticks: 0 },
+        );
+        let lease = svc
+            .acquire_dhcp_lease()
+            .expect("DHCP handshake must succeed");
+        assert_eq!(lease.ip, [192, 168, 77, 42]);
+        assert_eq!(lease.gateway, [192, 168, 77, 1]);
+        assert_eq!(lease.dns_server, Some([192, 168, 77, 53]));
+        assert!(svc.dhcp_acquired());
+        assert_eq!(svc.net_config().ip, [192, 168, 77, 42]);
+        let info = svc.dispatch(Request::Info, None);
+        assert_eq!(info.status, STATUS_OK);
+        assert_eq!(unpack_ipv4(info.w2), Some([192, 168, 77, 42]));
+        assert_eq!(info.w6, 1);
+
+        // 2. Absent DHCP server -> restores static 10.0.2.15/24 fallback cleanly.
+        let mut no_dhcp = NetService::new(
+            MockDhcpNic {
+                rx_queue: VecDeque::new(),
+                respond: false,
+            },
+            MockRng::new(),
+            MockClock { ticks: 0 },
+        );
+        assert!(no_dhcp.acquire_dhcp_lease().is_none());
+        assert!(!no_dhcp.dhcp_acquired());
+        assert_eq!(no_dhcp.net_config().ip, GUEST_IP);
+        assert_eq!(no_dhcp.net_config().gateway, GUEST_GATEWAY);
     }
 }

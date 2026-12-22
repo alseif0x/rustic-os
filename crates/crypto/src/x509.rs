@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Strict ASN.1 DER X.509 v3 certificate parser and Ed25519 trust-chain verifier.
+//! Strict ASN.1 DER X.509 v3 certificate parser, PEM/DER CA bundle loader, and
+//! Ed25519 / ECDSA P-256 / RSA-SHA256 trust-chain verifier.
 
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -7,9 +8,37 @@ use alloc::vec::Vec;
 
 use crate::curve25519::ed25519_verify;
 use crate::error::CryptoError;
+use crate::p256::{ecdsa_p256_verify_der, parse_p256_public_key};
+use crate::rsa::RsaPublicKey;
 
 /// DER-encoded OID value for `id-Ed25519` (`1.3.101.112`).
 pub const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+
+/// DER-encoded OID value for `id-ecPublicKey` (`1.2.840.10045.2.1`).
+pub const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+
+/// DER-encoded OID value for `secp256r1` / `prime256v1` (`1.2.840.10045.3.1.7`).
+pub const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+/// DER-encoded OID value for `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`).
+pub const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+/// DER-encoded OID value for `rsaEncryption` (`1.2.840.113549.1.1.1`).
+pub const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+
+/// DER-encoded OID value for `sha256WithRSAEncryption` (`1.2.840.113549.1.1.11`).
+pub const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+
+/// DER-encoded OID value for `id-RSASSA-PSS` (`1.2.840.113549.1.1.10`).
+pub const OID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+
+/// DER-encoded OID value for `id-sha256` (`2.16.840.1.101.3.4.2.1`).
+const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+
+/// DER-encoded OID value for `id-mgf1` (`1.2.840.113549.1.1.8`).
+const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+
+const MAX_CA_BUNDLE_CERTS: usize = 64;
 
 /// DER-encoded OID value for `id-at-commonName` (`2.5.4.3`).
 pub const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
@@ -40,7 +69,18 @@ const TAG_CONTEXT_3_CONSTRUCTED: u8 = 0xa3;
 
 const MAX_CHAIN_DEPTH: usize = 8;
 
-/// Parsed X.509 certificate fields needed for Ed25519 chain and hostname checks.
+/// Supported X.509 subject public key algorithms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubjectPublicKey {
+    /// RFC 8410 Ed25519 32-byte public key.
+    Ed25519([u8; 32]),
+    /// Uncompressed 65-byte SEC1 NIST P-256 (`secp256r1`) public key.
+    EcdsaP256([u8; 65]),
+    /// Validated RSA public key (1024..=4096 bits).
+    Rsa(RsaPublicKey),
+}
+
+/// Parsed X.509 certificate fields needed for chain and hostname verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct X509Cert {
     /// X.509 version number (`0` = v1, `1` = v2, `2` = v3).
@@ -49,6 +89,8 @@ pub struct X509Cert {
     pub tbs_raw: Vec<u8>,
     /// Raw DER value bytes of the certificate's `signatureAlgorithm` OID.
     pub sig_alg_oid: Vec<u8>,
+    /// Optional raw DER TLV bytes of `signatureAlgorithm` parameters (e.g. `RSASSA-PSS-params`).
+    pub sig_alg_params: Option<Vec<u8>>,
     /// Signature bytes extracted from `signatureValue` BIT STRING.
     pub signature: Vec<u8>,
     /// Exact DER TLV bytes of `issuer` Name.
@@ -61,6 +103,8 @@ pub struct X509Cert {
     pub not_after: i64,
     /// Subject Ed25519 32-byte public key when SPKI algorithm is `1.3.101.112`.
     pub spki_ed25519_pubkey: Option<[u8; 32]>,
+    /// Parsed subject public key (Ed25519, ECDSA P-256, or RSA).
+    pub spki_key: Option<SubjectPublicKey>,
     /// Whether `BasicConstraints` sets `cA = TRUE`.
     pub is_ca: bool,
     /// Optional `BasicConstraints.pathLenConstraint`.
@@ -82,7 +126,7 @@ impl X509Cert {
         let mut cert = DerReader::new(cert_seq);
         let tbs_tlv = cert.read_tlv(TAG_SEQUENCE)?;
         let tbs_raw = tbs_tlv.full.to_vec();
-        let outer_sig_oid = parse_algorithm_id(&mut cert)?;
+        let (outer_sig_oid, outer_sig_params) = parse_algorithm_id(&mut cert)?;
         let signature = cert.read_bit_string_aligned()?.to_vec();
         cert.expect_empty()?;
 
@@ -109,8 +153,8 @@ impl X509Cert {
         }
 
         // tbs.signature AlgorithmIdentifier must match outer signatureAlgorithm.
-        let inner_sig_oid = parse_algorithm_id(&mut tbs)?;
-        if inner_sig_oid != outer_sig_oid {
+        let (inner_sig_oid, inner_sig_params) = parse_algorithm_id(&mut tbs)?;
+        if inner_sig_oid != outer_sig_oid || inner_sig_params != outer_sig_params {
             return Err(CryptoError::InvalidDer);
         }
 
@@ -129,7 +173,11 @@ impl X509Cert {
 
         // subjectPublicKeyInfo SEQUENCE
         let spki_seq = tbs.read_expected(TAG_SEQUENCE)?;
-        let spki_ed25519_pubkey = parse_spki(spki_seq)?;
+        let spki_key = parse_spki(spki_seq)?;
+        let spki_ed25519_pubkey = match &spki_key {
+            Some(SubjectPublicKey::Ed25519(pk)) => Some(*pk),
+            _ => None,
+        };
 
         // Optional issuerUniqueID [1] IMPLICIT BIT STRING (v2/v3 only)
         if tbs.peek_tag() == Some(TAG_CONTEXT_1_PRIMITIVE) {
@@ -174,12 +222,14 @@ impl X509Cert {
             version,
             tbs_raw,
             sig_alg_oid: outer_sig_oid,
+            sig_alg_params: outer_sig_params,
             signature,
             issuer_raw,
             subject_raw,
             not_before,
             not_after,
             spki_ed25519_pubkey,
+            spki_key,
             is_ca,
             path_len_constraint,
             san_dns_names,
@@ -250,7 +300,7 @@ pub fn verify_chain(
                 saw_non_ca_anchor = true;
                 continue;
             }
-            match verify_ed25519_cert_sig(current, anchor) {
+            match verify_cert_sig(current, anchor) {
                 Ok(()) => {
                     chain.push(anchor);
                     anchored = true;
@@ -278,7 +328,7 @@ pub fn verify_chain(
             if inter.subject_raw == inter.issuer_raw {
                 continue;
             }
-            if verify_ed25519_cert_sig(current, inter).is_ok() {
+            if verify_cert_sig(current, inter).is_ok() {
                 next_inter = Some(idx);
                 break;
             }
@@ -365,17 +415,217 @@ pub fn dns_name_matches(pattern: &str, hostname: &str) -> bool {
     pattern.eq_ignore_ascii_case(hostname)
 }
 
-fn verify_ed25519_cert_sig(child: &X509Cert, issuer: &X509Cert) -> Result<(), CryptoError> {
-    if child.sig_alg_oid != OID_ED25519 {
+fn verify_cert_sig(child: &X509Cert, issuer: &X509Cert) -> Result<(), CryptoError> {
+    let issuer_key = issuer.spki_key.as_ref().ok_or(CryptoError::Unsupported)?;
+    if child.sig_alg_oid == OID_ED25519 {
+        let SubjectPublicKey::Ed25519(pubkey) = issuer_key else {
+            return Err(CryptoError::InvalidSignature);
+        };
+        if child.signature.len() != 64 {
+            return Err(CryptoError::InvalidSignature);
+        }
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&child.signature);
+        ed25519_verify(pubkey, &child.tbs_raw, &sig)
+    } else if child.sig_alg_oid == OID_ECDSA_WITH_SHA256 {
+        let SubjectPublicKey::EcdsaP256(pubkey) = issuer_key else {
+            return Err(CryptoError::InvalidSignature);
+        };
+        ecdsa_p256_verify_der(pubkey, &child.tbs_raw, &child.signature)
+    } else if child.sig_alg_oid == OID_SHA256_WITH_RSA {
+        let SubjectPublicKey::Rsa(rsa_key) = issuer_key else {
+            return Err(CryptoError::InvalidSignature);
+        };
+        rsa_key.verify_pkcs1_sha256(&child.tbs_raw, &child.signature)
+    } else if child.sig_alg_oid == OID_RSASSA_PSS {
+        let SubjectPublicKey::Rsa(rsa_key) = issuer_key else {
+            return Err(CryptoError::InvalidSignature);
+        };
+        let salt_len = parse_rsa_pss_sha256_params(child.sig_alg_params.as_deref())?;
+        rsa_key.verify_pss_sha256(&child.tbs_raw, &child.signature, salt_len)
+    } else {
+        Err(CryptoError::Unsupported)
+    }
+}
+
+/// Validates RFC 4055 `RSASSA-PSS-params` requiring SHA-256 + MGF1-SHA256 and returns `saltLength`.
+fn parse_rsa_pss_sha256_params(params: Option<&[u8]>) -> Result<usize, CryptoError> {
+    let raw = params.ok_or(CryptoError::Unsupported)?;
+    let mut outer = DerReader::new(raw);
+    let seq = outer.read_expected(TAG_SEQUENCE)?;
+    outer.expect_empty()?;
+
+    let mut r = DerReader::new(seq);
+    let mut hash_ok = false;
+    let mut mgf_ok = false;
+    let mut salt_len: usize = 20;
+
+    // [0] hashAlgorithm AlgorithmIdentifier
+    if r.peek_tag() == Some(TAG_CONTEXT_0_CONSTRUCTED) {
+        let wrap = r.read_expected(TAG_CONTEXT_0_CONSTRUCTED)?;
+        let mut wr = DerReader::new(wrap);
+        let (oid, _) = parse_algorithm_id(&mut wr)?;
+        wr.expect_empty()?;
+        if oid != OID_SHA256 {
+            return Err(CryptoError::Unsupported);
+        }
+        hash_ok = true;
+    }
+    // [1] maskGenAlgorithm AlgorithmIdentifier (must be MGF1 with SHA-256)
+    if r.peek_tag() == Some(0xa1) {
+        let wrap = r.read_expected(0xa1)?;
+        let mut wr = DerReader::new(wrap);
+        let (oid, mgf_param) = parse_algorithm_id(&mut wr)?;
+        wr.expect_empty()?;
+        if oid != OID_MGF1 {
+            return Err(CryptoError::Unsupported);
+        }
+        let param_raw = mgf_param.ok_or(CryptoError::Unsupported)?;
+        let mut pr = DerReader::new(&param_raw);
+        let (mgf_hash_oid, _) = parse_algorithm_id(&mut pr)?;
+        pr.expect_empty()?;
+        if mgf_hash_oid != OID_SHA256 {
+            return Err(CryptoError::Unsupported);
+        }
+        mgf_ok = true;
+    }
+    // [2] saltLength INTEGER DEFAULT 20
+    if r.peek_tag() == Some(0xa2) {
+        let wrap = r.read_expected(0xa2)?;
+        let mut wr = DerReader::new(wrap);
+        let int_bytes = wr.read_expected(TAG_INTEGER)?;
+        wr.expect_empty()?;
+        salt_len = parse_non_negative_u32(int_bytes)? as usize;
+    }
+    // [3] trailerField INTEGER DEFAULT 1
+    if r.peek_tag() == Some(TAG_CONTEXT_3_CONSTRUCTED) {
+        let wrap = r.read_expected(TAG_CONTEXT_3_CONSTRUCTED)?;
+        let mut wr = DerReader::new(wrap);
+        let int_bytes = wr.read_expected(TAG_INTEGER)?;
+        wr.expect_empty()?;
+        if parse_non_negative_u32(int_bytes)? != 1 {
+            return Err(CryptoError::Unsupported);
+        }
+    }
+    r.expect_empty()?;
+    if !hash_ok || !mgf_ok {
         return Err(CryptoError::Unsupported);
     }
-    let pubkey = issuer.spki_ed25519_pubkey.ok_or(CryptoError::Unsupported)?;
-    if child.signature.len() != 64 {
-        return Err(CryptoError::InvalidSignature);
+    Ok(salt_len)
+}
+
+/// Parses a single or multi-certificate CA trust bundle in either PEM
+/// (`-----BEGIN CERTIFICATE-----`) or concatenated ASN.1 DER format.
+///
+/// Every decoded certificate is strictly validated via [`X509Cert::parse_der`].
+pub fn parse_ca_bundle(raw: &[u8]) -> Result<Vec<Vec<u8>>, CryptoError> {
+    if raw.is_empty() {
+        return Err(CryptoError::InvalidDer);
     }
-    let mut sig = [0u8; 64];
-    sig.copy_from_slice(&child.signature);
-    ed25519_verify(&pubkey, &child.tbs_raw, &sig)
+    const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
+
+    if let Ok(text) = core::str::from_utf8(raw)
+        && text.contains("-----BEGIN CERTIFICATE-----")
+    {
+        let mut certs = Vec::new();
+        let mut cursor = raw;
+        while let Some(start_pos) = find_subslice(cursor, PEM_BEGIN) {
+            let after_begin = &cursor[start_pos + PEM_BEGIN.len()..];
+            let end_pos = find_subslice(after_begin, PEM_END).ok_or(CryptoError::InvalidDer)?;
+            let b64 = &after_begin[..end_pos];
+            let der = decode_pem_base64(b64)?;
+            let _ = X509Cert::parse_der(&der)?;
+            certs.push(der);
+            if certs.len() > MAX_CA_BUNDLE_CERTS {
+                return Err(CryptoError::BufferTooSmall);
+            }
+            cursor = &after_begin[end_pos + PEM_END.len()..];
+        }
+        if certs.is_empty() {
+            return Err(CryptoError::InvalidDer);
+        }
+        return Ok(certs);
+    }
+
+    // Concatenated DER certificates (1 or more back-to-back X.509 SEQUENCE TLVs).
+    let mut reader = DerReader::new(raw);
+    let mut certs = Vec::new();
+    while !reader.is_empty() {
+        let tlv = reader.read_tlv(TAG_SEQUENCE)?;
+        let _ = X509Cert::parse_der(tlv.full)?;
+        certs.push(tlv.full.to_vec());
+        if certs.len() > MAX_CA_BUNDLE_CERTS {
+            return Err(CryptoError::BufferTooSmall);
+        }
+    }
+    if certs.is_empty() {
+        return Err(CryptoError::InvalidDer);
+    }
+    Ok(certs)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_pem_base64(input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad = 0usize;
+
+    for &b in input {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if pad > 0 && b != b'=' {
+            return Err(CryptoError::InvalidDer);
+        }
+        if b == b'=' {
+            if qlen < 2 || pad >= 2 {
+                return Err(CryptoError::InvalidDer);
+            }
+            quad[qlen] = 0;
+            qlen += 1;
+            pad += 1;
+        } else {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(CryptoError::InvalidDer),
+            };
+            quad[qlen] = val;
+            qlen += 1;
+        }
+        if qlen == 4 {
+            let n = (u32::from(quad[0]) << 18)
+                | (u32::from(quad[1]) << 12)
+                | (u32::from(quad[2]) << 6)
+                | u32::from(quad[3]);
+            out.push(((n >> 16) & 0xff) as u8);
+            if pad < 2 {
+                out.push(((n >> 8) & 0xff) as u8);
+            }
+            if pad == 0 {
+                out.push((n & 0xff) as u8);
+            }
+            qlen = 0;
+            if pad > 0 {
+                break;
+            }
+        }
+    }
+    if qlen != 0 || out.is_empty() {
+        return Err(CryptoError::InvalidDer);
+    }
+    Ok(out)
 }
 
 struct DerTlv<'a> {
@@ -486,26 +736,32 @@ impl<'a> DerReader<'a> {
     }
 }
 
-fn parse_algorithm_id(reader: &mut DerReader<'_>) -> Result<Vec<u8>, CryptoError> {
+fn parse_algorithm_id(
+    reader: &mut DerReader<'_>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), CryptoError> {
     let seq = reader.read_expected(TAG_SEQUENCE)?;
     let mut alg = DerReader::new(seq);
     let oid = alg.read_expected(TAG_OID)?;
     if oid.is_empty() {
         return Err(CryptoError::InvalidDer);
     }
-    if oid == OID_ED25519 {
+    let params = if oid == OID_ED25519 {
         // RFC 8410 Section 3: id-Ed25519 parameters MUST be absent.
         alg.expect_empty()?;
+        None
     } else if !alg.is_empty() {
-        let _ = alg.read_any_tlv()?;
+        let param_tlv = alg.read_any_tlv()?;
         alg.expect_empty()?;
-    }
-    Ok(oid.to_vec())
+        Some(param_tlv.full.to_vec())
+    } else {
+        None
+    };
+    Ok((oid.to_vec(), params))
 }
 
-fn parse_spki(spki_seq: &[u8]) -> Result<Option<[u8; 32]>, CryptoError> {
+fn parse_spki(spki_seq: &[u8]) -> Result<Option<SubjectPublicKey>, CryptoError> {
     let mut spki = DerReader::new(spki_seq);
-    let oid = parse_algorithm_id(&mut spki)?;
+    let (oid, params) = parse_algorithm_id(&mut spki)?;
     let key_bits = spki.read_bit_string_aligned()?;
     spki.expect_empty()?;
 
@@ -515,7 +771,24 @@ fn parse_spki(spki_seq: &[u8]) -> Result<Option<[u8; 32]>, CryptoError> {
         }
         let mut pk = [0u8; 32];
         pk.copy_from_slice(key_bits);
-        Ok(Some(pk))
+        Ok(Some(SubjectPublicKey::Ed25519(pk)))
+    } else if oid == OID_EC_PUBLIC_KEY {
+        let Some(param_raw) = params else {
+            return Ok(None);
+        };
+        let mut pr = DerReader::new(&param_raw);
+        let curve_oid = pr.read_expected(TAG_OID)?;
+        pr.expect_empty()?;
+        if curve_oid != OID_PRIME256V1 {
+            return Ok(None);
+        }
+        let _ = parse_p256_public_key(key_bits)?;
+        let mut pk = [0u8; 65];
+        pk.copy_from_slice(key_bits);
+        Ok(Some(SubjectPublicKey::EcdsaP256(pk)))
+    } else if oid == OID_RSA_ENCRYPTION {
+        let rsa_key = RsaPublicKey::parse_pkcs1_der(key_bits)?;
+        Ok(Some(SubjectPublicKey::Rsa(rsa_key)))
     } else {
         Ok(None)
     }
