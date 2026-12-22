@@ -9,6 +9,7 @@ mod loader;
 mod manager;
 mod native;
 mod record;
+mod smp_sched;
 mod syscall;
 mod tests;
 mod waiters;

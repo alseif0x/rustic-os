@@ -2,9 +2,10 @@
 //! Ring-3 hardware-capability extension 1: PCIe discovery, BAR MMIO mapping, user DMA,
 //! and UEFI GOP framebuffer discovery/mapping.
 //!
-//! Call numbers live in `36..=43`, disjoint from process (`0..=3`), IPC (`4..=8`),
-//! block (`9..=14`), runtime (`15..=20`), heap (`21..=23`), VMO (`24..=29`), and
-//! thread (`30..=35`). Errors reuse the [`crate::runtime::Error`] encoding.
+//! Call numbers live in `36..=43` and `48..=49`, disjoint from process (`0..=3`),
+//! IPC (`4..=8`), block (`9..=14`), runtime (`15..=20`), heap (`21..=23`),
+//! VMO (`24..=29`), thread (`30..=35`, `46..=47`), and time (`44..=45`).
+//! Errors reuse the [`crate::runtime::Error`] encoding.
 //!
 //! | RAX | Name | RDI | RSI | RDX | Result |
 //! | --- | --- | --- | --- | --- | --- |
@@ -16,6 +17,8 @@
 //! | 41 | [`DEVICE_RELEASE`] | `dev_handle` | 0 | 0 | 0 |
 //! | 42 | [`FB_INFO`] | `out_buf_va` | `out_len` | 0 | Encoded byte length |
 //! | 43 | [`FB_MAP`] | 0 | 0 | 0 | Mapped user VA |
+//! | 48 | [`IRQ_BIND`] | `dev_handle` | `msix_entry_index` | 0 | `irq_handle` |
+//! | 49 | [`IRQ_ACK`] | `irq_handle` | 0 | 0 | Pending interrupt count |
 
 pub use crate::runtime::Error;
 
@@ -30,6 +33,13 @@ pub const DMA_ALLOC: u64 = 40;
 pub const DEVICE_RELEASE: u64 = 41;
 pub const FB_INFO: u64 = 42;
 pub const FB_MAP: u64 = 43;
+pub const IRQ_BIND: u64 = 48;
+pub const IRQ_ACK: u64 = 49;
+
+/// Maximum concurrent MSI-X interrupt vectors allocated to Ring-3 drivers (IDT `64..=95`).
+pub const MAX_MSIX_VECTORS: usize = 32;
+/// Handle domain tag assigned to Ring-3 MSI-X IRQ capability handles.
+pub const IRQ_HANDLE_DOMAIN: u8 = 4;
 
 /// Enable PCI Memory Space decode (PCI Command register bit 1).
 pub const ENABLE_MEM: u64 = 1;

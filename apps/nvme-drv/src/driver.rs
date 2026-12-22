@@ -9,7 +9,9 @@ use alloc::vec;
 use core::sync::atomic::{Ordering, fence};
 use rustic_sdk::{
     abi::{hw as hw_abi, runtime as rt_abi},
-    hw::{self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MmioBar, PciDevice},
+    hw::{
+        self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, IrqHandle, MmioBar, PciDevice,
+    },
     runtime as sdk_runtime,
     vmo::VmoMapping,
 };
@@ -26,6 +28,7 @@ use crate::protocol::{
 
 const CTRL_POLL_BUDGET: usize = 2_000_000;
 const FAST_SPIN_BUDGET: usize = 200_000;
+const IRQ_FAST_SPIN_BUDGET: usize = 128;
 const SLOW_SPIN_BUDGET: usize = 20_000_000;
 const IO_WAIT_TICKS: u64 = 500;
 
@@ -80,6 +83,7 @@ impl QueuePair {
         sqe: Sqe,
         expected_cid: u16,
         wait_token: Option<u64>,
+        irq: Option<IrqHandle>,
     ) -> Result<Cqe, u64> {
         let sqe_off = self.sq_offset + usize::from(self.sq_tail) * SQE_BYTES;
         for (idx, &dword) in sqe.dwords.iter().enumerate() {
@@ -96,8 +100,13 @@ impl QueuePair {
         let expected_phase = u32::from(self.cq_phase);
 
         let mut dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+        let spin_budget = if irq.is_some() {
+            IRQ_FAST_SPIN_BUDGET
+        } else {
+            FAST_SPIN_BUDGET
+        };
         if ((dw3 >> 16) & 1) != expected_phase {
-            for _ in 0..FAST_SPIN_BUDGET {
+            for _ in 0..spin_budget {
                 dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
                 if ((dw3 >> 16) & 1) == expected_phase {
                     break;
@@ -107,16 +116,19 @@ impl QueuePair {
         }
 
         if ((dw3 >> 16) & 1) != expected_phase {
-            if let Some(token) = wait_token {
+            let block_token = irq.map(|h| h.handle()).or(wait_token);
+            if let Some(token) = block_token {
                 let deadline = sdk_runtime::clock().saturating_add(IO_WAIT_TICKS);
                 while ((dw3 >> 16) & 1) != expected_phase {
                     let now = sdk_runtime::clock();
                     if now >= deadline {
                         break;
                     }
-                    match sdk_runtime::wait_set(&[token], 1) {
+                    match sdk_runtime::wait_set(&[token], 2) {
                         Ok(()) => {
-                            if sdk_runtime::clock() == now {
+                            if let Some(h) = irq {
+                                let _ = h.ack();
+                            } else if sdk_runtime::clock() == now {
                                 core::hint::spin_loop();
                             }
                         }
@@ -134,6 +146,9 @@ impl QueuePair {
                     core::hint::spin_loop();
                 }
             }
+        }
+        if let Some(h) = irq {
+            let _ = h.ack();
         }
 
         if ((dw3 >> 16) & 1) != expected_phase {
@@ -163,6 +178,7 @@ impl QueuePair {
 pub struct NvmeDriver {
     dev: PciDevice,
     bar0: Option<MmioBar>,
+    irq: Option<IrqHandle>,
     dma: DmaBuffer,
     _admin_q: QueuePair,
     io_q: QueuePair,
@@ -195,6 +211,7 @@ impl NvmeDriver {
             return Err(DriverError::Hardware);
         }
 
+        let irq = dev.bind_irq(0).ok();
         let bar0 = match dev.map_bar(0) {
             Ok(bar) if bar.len() >= MIN_BAR0_BYTES => bar,
             _ => {
@@ -267,6 +284,7 @@ impl NvmeDriver {
                     Sqe::identify_controller(cid, identify_phys),
                     cid,
                     None,
+                    irq,
                 )
                 .map_err(|_| DriverError::Hardware)?;
 
@@ -279,6 +297,7 @@ impl NvmeDriver {
                     Sqe::identify_namespace(cid, DEFAULT_NSID, identify_phys),
                     cid,
                     None,
+                    irq,
                 )
                 .map_err(|_| DriverError::Hardware)?;
 
@@ -296,14 +315,16 @@ impl NvmeDriver {
                 .submit_and_wait(
                     &bar0,
                     &dma,
-                    Sqe::create_io_cq(
+                    Sqe::create_io_cq_with_irq(
                         cid,
                         IO_QID,
                         QUEUE_SIZE_ZERO_BASED,
                         dma_phys + IO_CQ_OFFSET as u64,
+                        irq.is_some(),
                     ),
                     cid,
                     None,
+                    irq,
                 )
                 .map_err(|_| DriverError::Hardware)?;
 
@@ -321,6 +342,7 @@ impl NvmeDriver {
                     ),
                     cid,
                     None,
+                    irq,
                 )
                 .map_err(|_| DriverError::Hardware)?;
 
@@ -331,6 +353,7 @@ impl NvmeDriver {
             Ok((dma, admin_q, io_q, sectors)) => Ok(Self {
                 dev,
                 bar0: Some(bar0),
+                irq,
                 dma,
                 _admin_q: admin_q,
                 io_q,
@@ -365,7 +388,7 @@ impl NvmeDriver {
         let sqe = Sqe::nvm_read(cid, DEFAULT_NSID, sector, count as u16, data_phys)
             .map_err(|_| STATUS_IO)?;
         self.io_q
-            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token)?;
+            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
         dma_copy_from(
             &self.dma,
             DATA_BUF_OFFSET,
@@ -395,7 +418,7 @@ impl NvmeDriver {
         let sqe = Sqe::nvm_write(cid, DEFAULT_NSID, sector, count as u16, data_phys)
             .map_err(|_| STATUS_IO)?;
         self.io_q
-            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token)?;
+            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
         Ok(())
     }
 
@@ -404,7 +427,7 @@ impl NvmeDriver {
         let cid = self.io_q.alloc_cid();
         let sqe = Sqe::nvm_flush(cid, DEFAULT_NSID);
         self.io_q
-            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token)?;
+            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
         Ok(())
     }
 

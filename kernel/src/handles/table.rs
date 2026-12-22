@@ -81,6 +81,21 @@ impl<T: Copy, const CAPACITY: usize, const PER_OWNER: usize> Table<T, CAPACITY, 
         let slot = self.index(owner, id)?;
         Ok(self.entries[slot].take().unwrap().object)
     }
+    pub(crate) fn remove_by_object(&mut self, owner: u64, object: T) -> bool
+    where
+        T: PartialEq,
+    {
+        if let Some(slot) = self
+            .entries
+            .iter()
+            .position(|e| e.is_some_and(|e| e.owner == owner && e.object == object))
+        {
+            self.entries[slot] = None;
+            true
+        } else {
+            false
+        }
+    }
     pub(crate) fn transfer(
         &mut self,
         owner: u64,

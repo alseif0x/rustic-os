@@ -61,6 +61,9 @@ fn hw_numbers_occupy_36_to_43_without_colliding() {
         );
     }
     assert_eq!(VERSION, 1);
+    assert_eq!([IRQ_BIND, IRQ_ACK], [48, 49]);
+    assert_eq!(IRQ_HANDLE_DOMAIN, 4);
+    assert_eq!(MAX_MSIX_VECTORS, 32);
     assert_eq!(application::DEVICE, 1 << 5);
     assert_ne!(application::KNOWN & application::DEVICE, 0);
     assert_eq!(runtime::VIRTIO_BLK_DRV, 2);

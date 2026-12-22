@@ -379,6 +379,7 @@ impl VfsClient {
             .broker
             .send(CLIENT_OWNER, self.client_ep, &wire)
             .expect("send VFS IPC request");
+        let mut idle_waits = 0u32;
         for _ in 0..STEP_BUDGET {
             if let Ok(message) = manager.broker.peek(CLIENT_OWNER, self.client_ep) {
                 assert_eq!(message.length(), ipc_abi::MAX_MESSAGE);
@@ -419,10 +420,12 @@ impl VfsClient {
                     manager.state(self.vfs_pid)
                 );
             }
-            assert!(
-                manager.step(memory).unwrap().is_some(),
-                "VFS stack stalled during op={op}"
-            );
+            if manager.step(memory).unwrap().is_none() {
+                idle_waits += 1;
+                assert!(idle_waits <= 500, "VFS stack stalled during op={op}");
+                let guard = crate::arch::interrupts::Mask::acquire();
+                guard.sleep();
+            }
         }
         panic!("VFS RPC op={op} timed out");
     }
@@ -1031,10 +1034,10 @@ fn run_disk_probe(
                 manager.state(probe_pid)
             );
         }
-        assert!(
-            manager.step(memory).unwrap().is_some(),
-            "disk-probe stalled before reply"
-        );
+        if manager.step(memory).unwrap().is_none() {
+            let guard = crate::arch::interrupts::Mask::acquire();
+            guard.sleep();
+        }
     }
     let reply = reply_words.expect("disk-probe reply timed out");
     let expected_sum =
@@ -1061,10 +1064,10 @@ fn run_disk_probe(
             exited = true;
             break;
         }
-        assert!(
-            manager.step(memory).unwrap().is_some(),
-            "disk-probe stalled before exit"
-        );
+        if manager.step(memory).unwrap().is_none() {
+            let guard = crate::arch::interrupts::Mask::acquire();
+            guard.sleep();
+        }
     }
     assert!(exited, "disk-probe failed to exit within budget");
     manager.broker.close(CLIENT_OWNER, host_probe_ep).unwrap();
@@ -1079,16 +1082,22 @@ fn run_disk_probe(
 }
 
 fn drive_both_to_exit(manager: &mut Manager, memory: &mut Memory, vfs_pid: Pid, blk_pid: Pid) {
+    let mut idle_waits = 0u32;
     for _ in 0..STEP_BUDGET {
         let vfs_done = matches!(manager.state(vfs_pid).unwrap(), State::Exited(_));
         let blk_done = matches!(manager.state(blk_pid).unwrap(), State::Exited(_));
         if vfs_done && blk_done {
             return;
         }
-        assert!(
-            manager.step(memory).unwrap().is_some(),
-            "vfs-srv/virtio-blk-drv stalled during clean shutdown"
-        );
+        if manager.step(memory).unwrap().is_none() {
+            idle_waits += 1;
+            assert!(
+                idle_waits <= 500,
+                "vfs-srv/virtio-blk-drv stalled during clean shutdown"
+            );
+            let guard = crate::arch::interrupts::Mask::acquire();
+            guard.sleep();
+        }
     }
     panic!(
         "vfs-srv/virtio-blk-drv did not exit cleanly: vfs={:?} blk={:?}",

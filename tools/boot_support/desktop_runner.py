@@ -104,9 +104,9 @@ def virtio_input_args():
     """Modern VirtIO 1.0 PCI keyboard (`0xb`) + tablet (`0xc`) input devices."""
     return [
         "-device",
-        "virtio-keyboard-pci,addr=0xb,disable-legacy=on,disable-modern=off,vectors=0",
+        "virtio-keyboard-pci,addr=0xb,disable-legacy=on,disable-modern=off,vectors=2",
         "-device",
-        "virtio-tablet-pci,addr=0xc,disable-legacy=on,disable-modern=off,vectors=0",
+        "virtio-tablet-pci,addr=0xc,disable-legacy=on,disable-modern=off,vectors=2",
     ]
 
 

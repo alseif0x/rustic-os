@@ -147,7 +147,8 @@ fn exclusive_claim_prevents_double_claim_and_allows_reclaim_after_release() {
     );
 
     // Releasing allows immediate re-claim by another owner.
-    let (bdf, ranges) = table.release_device(1, h0).unwrap();
+    let (bdf, irqs, ranges) = table.release_device(1, h0).unwrap();
+    assert!(irqs.is_empty());
     assert_eq!(
         bdf,
         Bdf {
@@ -203,7 +204,8 @@ fn mmio_mapping_validates_bars_packs_window_and_reclaims_on_release_and_rollback
     assert_eq!(va1_again, va1);
 
     // Releasing the device returns both BAR VA ranges for unmapping.
-    let (bdf, mut ranges) = table.release_device(10, h).unwrap();
+    let (bdf, irqs, mut ranges) = table.release_device(10, h).unwrap();
+    assert!(irqs.is_empty());
     ranges.sort_unstable();
     assert_eq!(
         bdf,
@@ -250,8 +252,9 @@ fn dma_allocation_and_crash_close_owner_reclaim_all_resources_for_restart() {
     );
     assert_eq!(table.live_counts(), (1, 1, 2));
 
-    // Owner 1 crashes: close_owner returns every BDF, MMIO range, and DMA buffer.
-    let (bdfs, mmio, mut dma) = table.close_owner(1);
+    // Owner 1 crashes: close_owner returns every BDF, IRQ teardown, MMIO range, and DMA buffer.
+    let (bdfs, irqs, mmio, mut dma) = table.close_owner(1);
+    assert!(irqs.is_empty());
     dma.sort_unstable();
     assert_eq!(
         bdfs,
@@ -300,9 +303,9 @@ fn dma_per_owner_quota_is_enforced() {
     assert_eq!(other_va, DMA_WINDOW_BASE);
     table.commit_dma(6, other_va, 0x300_0000, 1).unwrap();
 
-    let (_, _, dma5) = table.close_owner(5);
+    let (_, _, _, dma5) = table.close_owner(5);
     assert_eq!(dma5.len(), MAX_DMA_PER_OWNER);
-    let (_, _, dma6) = table.close_owner(6);
+    let (_, _, _, dma6) = table.close_owner(6);
     assert_eq!(dma6.len(), 1);
     assert_eq!(table.live_counts(), (0, 0, 0));
 }
@@ -462,7 +465,8 @@ fn framebuffer_registration_exclusive_mapping_and_teardown_prevent_leaks() {
     assert_eq!(table.live_counts(), (1, 3, 0));
 
     // Closing owner returns both BARs and framebuffer range in mmio_va_pages and zeroes counts.
-    let (bdfs, mut mmio_ranges, dma) = table.close_owner(10);
+    let (bdfs, irqs, mut mmio_ranges, dma) = table.close_owner(10);
+    assert!(irqs.is_empty());
     mmio_ranges.sort_unstable();
     assert_eq!(bdfs.len(), 1);
     assert!(dma.is_empty());
@@ -479,7 +483,82 @@ fn framebuffer_registration_exclusive_mapping_and_teardown_prevent_leaks() {
         (MMIO_WINDOW_BASE, desc.phys_base, expected_pages)
     );
     assert_eq!(table.live_counts(), (0, 1, 0));
-    let (_, teardown_mmio, _) = table.close_owner(20);
+    let (_, _, teardown_mmio, _) = table.close_owner(20);
     assert_eq!(teardown_mmio, vec![(MMIO_WINDOW_BASE, expected_pages)]);
+    assert_eq!(table.live_counts(), (0, 0, 0));
+}
+
+#[test]
+fn msix_irq_bind_ack_rollback_release_and_owner_teardown() {
+    use rustic_kernel::hw::VECTOR_MSIX_BASE;
+    use rustic_kernel::pci::MsixCap;
+
+    let mut dev = nvme_device(9, 0x1b36, 0x0010, 0xfe02_0000);
+    dev.msix = Some(MsixCap {
+        cap_offset: 0x50,
+        table_size: 4,
+        table_bar: 0,
+        table_offset: 0x2000,
+        pba_bar: 0,
+        pba_offset: 0x3000,
+    });
+    let mut no_msix = virtio_blk_device(5, 0x8000_0000);
+    no_msix.msix = None;
+
+    let mut table = HwTable::new();
+    table.register_devices(vec![dev, no_msix]);
+
+    let h_nvme = table
+        .find_and_claim(10, PCI_MATCH_CLASS, 0x0108, 0)
+        .unwrap();
+    let h_blk = table
+        .find_and_claim(10, VIRTIO_VENDOR_ID, 0x1042, 0)
+        .unwrap();
+
+    // Device without MSI-X returns NotFound; out-of-range entry returns Invalid.
+    assert_eq!(table.prepare_irq_bind(10, h_blk, 0), Err(HwError::NotFound));
+    assert_eq!(table.prepare_irq_bind(10, h_nvme, 4), Err(HwError::Invalid));
+    assert_eq!(table.prepare_irq_bind(99, h_nvme, 0), Err(HwError::Handle));
+
+    let plan0 = table.prepare_irq_bind(10, h_nvme, 0).unwrap();
+    assert!(HwTable::is_irq_handle(plan0.irq_handle));
+    assert_eq!(plan0.entry_phys, 0xfe02_2000);
+    assert_eq!(plan0.vector, VECTOR_MSIX_BASE);
+    assert_eq!(plan0.vector_slot, 0);
+    assert_eq!(table.live_counts(), (3, 0, 0));
+
+    // Duplicate bind on same entry is rejected with Busy.
+    assert_eq!(table.prepare_irq_bind(10, h_nvme, 0), Err(HwError::Busy));
+
+    // Rollback frees both the domain-4 handle and the IDT vector slot.
+    let plan1 = table.prepare_irq_bind(10, h_nvme, 1).unwrap();
+    assert_eq!(plan1.entry_phys, 0xfe02_2010);
+    assert_eq!(plan1.vector_slot, 1);
+    table.rollback_irq_bind(10, plan1.irq_handle);
+    assert_eq!(
+        table.resolve_irq(10, plan1.irq_handle),
+        Err(HwError::Handle)
+    );
+
+    // Re-binding entry 1 reuses freed vector slot 1.
+    let plan1_again = table.prepare_irq_bind(10, h_nvme, 1).unwrap();
+    assert_eq!(plan1_again.vector_slot, 1);
+
+    // Ack tracks monotonic delta and denies foreign owners.
+    assert_eq!(table.resolve_irq(10, plan0.irq_handle), Ok((0, 0)));
+    assert_eq!(table.ack_irq(99, plan0.irq_handle, 3), Err(HwError::Handle));
+    assert_eq!(table.ack_irq(10, plan0.irq_handle, 3), Ok(3));
+    assert_eq!(table.ack_irq(10, plan0.irq_handle, 3), Ok(0));
+    assert_eq!(table.ack_irq(10, plan0.irq_handle, 5), Ok(2));
+    assert_eq!(table.resolve_irq(10, plan0.irq_handle), Ok((0, 5)));
+
+    // close_owner tears down all IRQ bindings cleanly so live_counts returns to zero.
+    let (bdfs, mut irqs, _, _) = table.close_owner(10);
+    assert_eq!(bdfs.len(), 2);
+    irqs.sort_by_key(|t| t.2);
+    assert_eq!(irqs.len(), 2);
+    assert_eq!(irqs[0].1, 0x50);
+    assert_eq!(irqs[0].2, 0);
+    assert_eq!(irqs[1].2, 1);
     assert_eq!(table.live_counts(), (0, 0, 0));
 }

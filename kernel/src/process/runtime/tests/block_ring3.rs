@@ -180,10 +180,10 @@ fn rpc_call(
                 manager.state(pid)
             );
         }
-        assert!(
-            manager.step(memory).unwrap().is_some(),
-            "virtio-blk-drv stalled waiting for reply"
-        );
+        if manager.step(memory).unwrap().is_none() {
+            let guard = crate::arch::interrupts::Mask::acquire();
+            guard.sleep();
+        }
     }
     panic!("virtio-blk-drv RPC timed out");
 }
@@ -193,10 +193,10 @@ fn drive_to_exit(manager: &mut Manager, memory: &mut Memory, pid: Pid) -> Exit {
         if let State::Exited(exit) = manager.state(pid).unwrap() {
             return exit;
         }
-        assert!(
-            manager.step(memory).unwrap().is_some(),
-            "virtio-blk-drv stalled before exit"
-        );
+        if manager.step(memory).unwrap().is_none() {
+            let guard = crate::arch::interrupts::Mask::acquire();
+            guard.sleep();
+        }
     }
     panic!("virtio-blk-drv failed to exit within step budget");
 }

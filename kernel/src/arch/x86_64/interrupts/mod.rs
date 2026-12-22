@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One CPU, ring 0: own descriptor tables, PIC/PIT, interrupt-safe clock and waits.
 mod clock;
-pub(crate) use clock::ticks;
-pub(super) mod dispatch;
+pub(crate) use clock::{nanos, ticks};
+pub(crate) mod dispatch;
 mod frame;
 mod mask;
 mod pic;
@@ -68,11 +68,6 @@ pub(crate) fn initialize() -> Option<Controller> {
 }
 
 impl Controller {
-    pub(crate) fn idle(&mut self) {
-        let guard = Mask::acquire();
-        guard.sleep();
-    }
-
     pub(crate) fn stall(&mut self) -> ! {
         tests::stall(self)
     }

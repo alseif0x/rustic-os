@@ -4,7 +4,7 @@ use super::{
     apic, fpu,
     interrupts::{
         self,
-        dispatch::{self, VECTOR_PING, VECTOR_TLB_SHOOTDOWN},
+        dispatch::{self, VECTOR_PING, VECTOR_RESCHED, VECTOR_TLB_SHOOTDOWN},
         segments, table, user_cpu,
     },
     msr,
@@ -27,6 +27,77 @@ static CONCURRENT_WORK: AtomicU64 = AtomicU64::new(0);
 
 static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
 static SHOOTDOWN_ADDR: AtomicU64 = AtomicU64::new(TLB_FLUSH_ALL);
+static AP_WORKER_FN: AtomicU64 = AtomicU64::new(0);
+static AP_ACTIVE_MASK: AtomicU64 = AtomicU64::new(0);
+static AP_IDLE_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Return the number of online logical CPUs (1 before SMP bring-up).
+pub(crate) fn online_cpus() -> usize {
+    ONLINE_CPUS.load(Ordering::Acquire)
+}
+
+/// Return `true` while an SMP scheduler worker session is active on APs.
+pub(crate) fn worker_active() -> bool {
+    AP_WORKER_FN.load(Ordering::Acquire) != 0
+}
+
+/// Launch `worker(cpu_index)` on every online AP (`1..online_cpus()`).
+///
+/// The caller MUST pair this with [`stop_ap_workers`] before dropping any
+/// stack-pinned state borrowed by `worker`.
+pub(crate) fn start_ap_workers(worker: fn(usize)) {
+    if online_cpus() <= 1 {
+        return;
+    }
+    AP_IDLE_MASK.store(0, Ordering::Release);
+    AP_WORKER_FN.store(worker as usize as u64, Ordering::Release);
+    apic::broadcast_ipi_others(VECTOR_RESCHED);
+}
+
+/// Signal all AP workers to stop and wait until every AP has exited its worker
+/// function and parked back in its idle `hlt` loop.
+pub(crate) fn stop_ap_workers() {
+    AP_WORKER_FN.store(0, Ordering::Release);
+    if online_cpus() <= 1 {
+        return;
+    }
+    apic::broadcast_ipi_others(VECTOR_RESCHED);
+    let mut spins = 0u32;
+    while AP_ACTIVE_MASK.load(Ordering::Acquire) != 0 {
+        spins = spins.wrapping_add(1);
+        if spins.is_multiple_of(4096) {
+            apic::broadcast_ipi_others(VECTOR_RESCHED);
+        }
+        core::hint::spin_loop();
+    }
+    AP_IDLE_MASK.store(0, Ordering::Release);
+}
+
+/// Record whether AP `cpu_index` is parked in `hlt` waiting for runnable work.
+pub(crate) fn mark_ap_idle(cpu_index: usize, idle: bool) {
+    if (1..MAX_CPUS).contains(&cpu_index) {
+        let bit = 1u64 << cpu_index;
+        if idle {
+            AP_IDLE_MASK.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            AP_IDLE_MASK.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Send a reschedule IPI to wake any APs currently halted idle.
+pub(crate) fn wake_idle_aps() {
+    if online_cpus() > 1 && AP_IDLE_MASK.load(Ordering::Acquire) != 0 {
+        apic::broadcast_ipi_others(VECTOR_RESCHED);
+    }
+}
+
+/// Broadcast a reschedule IPI to all other online CPUs unconditionally.
+pub(crate) fn resched_others() {
+    if online_cpus() > 1 {
+        apic::broadcast_ipi_others(VECTOR_RESCHED);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SmpReport {
@@ -280,10 +351,36 @@ unsafe extern "C" fn ap_entry(cpu: &Cpu) -> ! {
     }
 
     // SAFETY: AP GDT, TSS, IDT, per-CPU state, and Local APIC are initialized;
-    // enabling IF lets this AP receive and acknowledge IPIs while halted.
-    unsafe { core::arch::asm!("sti", options(nostack)) };
+    // enter the idle/worker dispatch loop with atomic `cli -> check -> sti; hlt`
+    // so zero `start_ap_workers` or `VECTOR_RESCHED` wakeups are ever lost.
+    let bit = 1u64 << cpu_index;
     loop {
-        // SAFETY: Ring 0 idle wait for IPIs (`0xFD` ping, `0xFE` TLB shootdown).
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        let fn_addr = AP_WORKER_FN.load(Ordering::Acquire);
+        if fn_addr != 0 {
+            AP_ACTIVE_MASK.fetch_or(bit, Ordering::AcqRel);
+            // Re-check after publishing active bit so `stop_ap_workers` cannot race past us.
+            let active_fn = AP_WORKER_FN.load(Ordering::Acquire);
+            if active_fn != 0 {
+                // SAFETY: `active_fn` was stored by `start_ap_workers` from a valid `fn(usize)`.
+                let worker: fn(usize) = unsafe { core::mem::transmute(active_fn as usize) };
+                // SAFETY: AP state is initialized; enable IF before entering the scheduler worker.
+                unsafe { core::arch::asm!("sti", options(nostack)) };
+                worker(cpu_index);
+            }
+            AP_IDLE_MASK.fetch_and(!bit, Ordering::AcqRel);
+            AP_ACTIVE_MASK.fetch_and(!bit, Ordering::AcqRel);
+            continue;
+        }
+        // SAFETY: Ring 0 idle wait; checking `AP_WORKER_FN` with IF=0 followed by
+        // `sti; hlt` leverages the x86 interrupt shadow so an IPI arriving right
+        // before `hlt` still wakes this AP immediately.
+        unsafe {
+            core::arch::asm!("cli", options(nostack));
+            if AP_WORKER_FN.load(Ordering::Acquire) == 0 {
+                core::arch::asm!("sti", "hlt", options(nomem, nostack));
+            } else {
+                core::arch::asm!("sti", options(nostack));
+            }
+        }
     }
 }

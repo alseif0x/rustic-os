@@ -12,8 +12,8 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use rustic_abi::hw::{
-    BAR_IO, BAR_MEM32, BAR_MEM64, FramebufferInfo, MAX_BARS, MAX_VIRTIO_CAPS, PCI_MATCH_CLASS,
-    PciBarInfo, PciDeviceInfo, VirtioCapInfo, dma_pages_valid,
+    BAR_IO, BAR_MEM32, BAR_MEM64, FramebufferInfo, IRQ_HANDLE_DOMAIN, MAX_BARS, MAX_MSIX_VECTORS,
+    MAX_VIRTIO_CAPS, PCI_MATCH_CLASS, PciBarInfo, PciDeviceInfo, VirtioCapInfo, dma_pages_valid,
 };
 
 /// First virtual address of the per-process 256 MiB user MMIO mapping window.
@@ -40,6 +40,11 @@ pub const MAX_DMA_PER_OWNER: usize = 32;
 
 const HANDLE_DOMAIN: u8 = 3;
 const RIGHT_DEVICE: u8 = 1;
+const RIGHT_IRQ: u8 = 1;
+const MAX_IRQS_PER_OWNER: usize = 16;
+const MSIX_ENTRY_BYTES: u64 = 16;
+/// First IDT vector reserved for Ring-3 PCIe MSI-X interrupts (`64..=95`).
+pub const VECTOR_MSIX_BASE: u8 = 64;
 
 const _: () = assert!(MMIO_WINDOW_BASE >= crate::memory::vmo::WINDOW_END);
 const _: () = assert!(MMIO_WINDOW_END <= DMA_WINDOW_BASE);
@@ -121,12 +126,41 @@ struct DmaMapping {
     pages: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IrqBinding {
+    owner: u64,
+    dev_index: usize,
+    entry_index: u16,
+    msix_cap_offset: u8,
+    vector_slot: u8,
+    acked_count: u64,
+}
+
+/// Hardware parameters returned by [`HwTable::prepare_irq_bind`] for the arch layer
+/// to program the device's MSI-X table entry and enable MSI-X in PCIe config space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsixBindPlan {
+    pub irq_handle: u64,
+    pub bdf: Bdf,
+    pub msix_cap_offset: u8,
+    pub entry_phys: u64,
+    pub vector: u8,
+    pub vector_slot: u8,
+}
+
+/// MSI-X teardown record: `(bdf, msix_cap_offset, vector_slot)`.
+pub type IrqTeardown = (Bdf, u8, u8);
+
 /// Pure owner of enumerated PCIe devices, exclusive Ring-3 device claims,
-/// user MMIO BAR windows, user DMA buffer windows, and exclusive GOP framebuffer access.
+/// user MMIO BAR windows, user DMA buffer windows, MSI-X IRQ bindings,
+/// and exclusive GOP framebuffer access.
 pub struct HwTable {
     devices: Vec<PciDevice>,
     claimed_by: Vec<Option<u64>>,
     handles: crate::handles::Table<usize, MAX_CLAIMS, CLAIMS_PER_OWNER>,
+    irq_handles: crate::handles::Table<usize, MAX_MSIX_VECTORS, MAX_IRQS_PER_OWNER>,
+    irqs: Vec<Option<IrqBinding>>,
+    vector_used: [bool; MAX_MSIX_VECTORS],
     mmio: Vec<MmioMapping>,
     dma: Vec<DmaMapping>,
     framebuffer: Option<FramebufferDesc>,
@@ -139,8 +173,17 @@ impl Default for HwTable {
     }
 }
 
-/// Per-owner hardware teardown lists: `(claimed_bdfs, mmio_va_pages, dma_va_phys_pages)`.
-pub type OwnerTeardown = (Vec<Bdf>, Vec<(u64, u64)>, Vec<(u64, u64, u64)>);
+/// Per-owner hardware teardown lists:
+/// `(claimed_bdfs, irq_teardowns, mmio_va_pages, dma_va_phys_pages)`.
+pub type OwnerTeardown = (
+    Vec<Bdf>,
+    Vec<IrqTeardown>,
+    Vec<(u64, u64)>,
+    Vec<(u64, u64, u64)>,
+);
+
+/// Outcome of releasing a claimed PCIe device: `(bdf, irq_teardowns, mmio_va_pages)`.
+pub type DeviceRelease = (Bdf, Vec<IrqTeardown>, Vec<(u64, u64)>);
 
 impl HwTable {
     pub const fn new() -> Self {
@@ -148,11 +191,19 @@ impl HwTable {
             devices: Vec::new(),
             claimed_by: Vec::new(),
             handles: crate::handles::Table::new(HANDLE_DOMAIN, RIGHT_DEVICE, 0),
+            irq_handles: crate::handles::Table::new(IRQ_HANDLE_DOMAIN, RIGHT_IRQ, 0),
+            irqs: Vec::new(),
+            vector_used: [false; MAX_MSIX_VECTORS],
             mmio: Vec::new(),
             dma: Vec::new(),
             framebuffer: None,
             fb_mapping: None,
         }
+    }
+
+    /// True iff `handle` carries the domain-4 MSI-X IRQ handle tag.
+    pub const fn is_irq_handle(handle: u64) -> bool {
+        ((handle >> 56) as u8) == IRQ_HANDLE_DOMAIN
     }
 
     /// Registers (or clears) the validated UEFI GOP framebuffer before any mapping exists.
@@ -354,6 +405,121 @@ impl HwTable {
         Ok(self.devices[dev_index].bdf)
     }
 
+    /// Allocates a free IDT MSI-X vector slot (`0..MAX_MSIX_VECTORS`) and domain-4
+    /// `irq_handle` for `(dev_handle, entry_index)`, validating the device's MSI-X
+    /// capability and table BAR bounds.
+    pub fn prepare_irq_bind(
+        &mut self,
+        owner: u64,
+        dev_handle: u64,
+        entry_index: u16,
+    ) -> Result<MsixBindPlan, HwError> {
+        let dev_index = self.handles.resolve(owner, dev_handle, RIGHT_DEVICE)?;
+        let dev = &self.devices[dev_index];
+        let msix = dev.msix.ok_or(HwError::NotFound)?;
+        if entry_index >= msix.table_size {
+            return Err(HwError::Invalid);
+        }
+        if self
+            .irqs
+            .iter()
+            .flatten()
+            .any(|binding| binding.dev_index == dev_index && binding.entry_index == entry_index)
+        {
+            return Err(HwError::Busy);
+        }
+        if usize::from(msix.table_bar) >= MAX_BARS {
+            return Err(HwError::Invalid);
+        }
+        let bar = dev.bars[usize::from(msix.table_bar)].ok_or(HwError::NotFound)?;
+        if bar.kind == BarKind::Io || bar.address == 0 || bar.size == 0 {
+            return Err(HwError::Invalid);
+        }
+        let entry_rel = u64::from(msix.table_offset)
+            .checked_add(u64::from(entry_index).saturating_mul(MSIX_ENTRY_BYTES))
+            .ok_or(HwError::Address)?;
+        let entry_end = entry_rel
+            .checked_add(MSIX_ENTRY_BYTES)
+            .ok_or(HwError::Address)?;
+        if entry_end > bar.size {
+            return Err(HwError::Address);
+        }
+        let entry_phys = bar.address.checked_add(entry_rel).ok_or(HwError::Address)?;
+
+        let vector_slot = self
+            .vector_used
+            .iter()
+            .position(|used| !*used)
+            .ok_or(HwError::Full)?;
+
+        let irq_slot = match self.irqs.iter().position(Option::is_none) {
+            Some(pos) => pos,
+            None => {
+                let pos = self.irqs.len();
+                self.irqs.push(None);
+                pos
+            }
+        };
+        let irq_handle = self.irq_handles.grant(owner, irq_slot, RIGHT_IRQ)?;
+        self.vector_used[vector_slot] = true;
+        self.irqs[irq_slot] = Some(IrqBinding {
+            owner,
+            dev_index,
+            entry_index,
+            msix_cap_offset: msix.cap_offset,
+            vector_slot: vector_slot as u8,
+            acked_count: 0,
+        });
+
+        Ok(MsixBindPlan {
+            irq_handle,
+            bdf: dev.bdf,
+            msix_cap_offset: msix.cap_offset,
+            entry_phys,
+            vector: VECTOR_MSIX_BASE + vector_slot as u8,
+            vector_slot: vector_slot as u8,
+        })
+    }
+
+    /// Reverts a [`Self::prepare_irq_bind`] allocation if arch MSI-X programming fails.
+    pub fn rollback_irq_bind(&mut self, owner: u64, irq_handle: u64) {
+        if let Ok(irq_slot) = self.irq_handles.remove(owner, irq_handle)
+            && let Some(binding) = self.irqs.get_mut(irq_slot).and_then(Option::take)
+        {
+            self.vector_used[usize::from(binding.vector_slot)] = false;
+        }
+    }
+
+    /// Resolves `irq_handle` owned by `owner` to `(vector_slot, acked_count)`.
+    pub fn resolve_irq(&self, owner: u64, irq_handle: u64) -> Result<(u8, u64), HwError> {
+        let irq_slot = self.irq_handles.resolve(owner, irq_handle, RIGHT_IRQ)?;
+        let binding = self
+            .irqs
+            .get(irq_slot)
+            .and_then(|entry| *entry)
+            .ok_or(HwError::NotFound)?;
+        Ok((binding.vector_slot, binding.acked_count))
+    }
+
+    /// Consumes all hardware interrupts observed up to `observed_total` for `irq_handle`,
+    /// returning the newly acknowledged count.
+    pub fn ack_irq(
+        &mut self,
+        owner: u64,
+        irq_handle: u64,
+        observed_total: u64,
+    ) -> Result<u64, HwError> {
+        let irq_slot = self.irq_handles.resolve(owner, irq_handle, RIGHT_IRQ)?;
+        let binding = self
+            .irqs
+            .get_mut(irq_slot)
+            .and_then(Option::as_mut)
+            .ok_or(HwError::NotFound)?;
+        let delta = observed_total.saturating_sub(binding.acked_count);
+        binding.acked_count = observed_total;
+        Ok(delta)
+    }
+
     /// Reserves a non-overlapping virtual range in [`MMIO_WINDOW_BASE`]..[`MMIO_WINDOW_END`]
     /// for `bar_index` of `handle`, returning `(va_base, phys_base, pages)` for the arch
     /// layer to map uncached into `owner`'s address space.
@@ -492,18 +658,17 @@ impl HwTable {
         Ok(())
     }
 
-    /// Releases `owner`'s exclusive claim on `handle` and removes all of its MMIO
-    /// BAR mappings for that device.
+    /// Releases `owner`'s exclusive claim on `handle` and removes all of its MSI-X
+    /// IRQ bindings and MMIO BAR mappings for that device.
     ///
-    /// Returns `(bdf, mmio_va_pages)`. The caller MUST disable Bus Master on `bdf`
-    /// and unmap every `(va_base, pages)` range from `owner`'s address space.
-    pub fn release_device(
-        &mut self,
-        owner: u64,
-        handle: u64,
-    ) -> Result<(Bdf, Vec<(u64, u64)>), HwError> {
+    /// Returns `(bdf, irq_teardowns, mmio_va_pages)`. The caller MUST disable MSI-X
+    /// and Bus Master on `bdf`, reset each freed vector slot, and unmap every
+    /// `(va_base, pages)` range from `owner`'s address space.
+    pub fn release_device(&mut self, owner: u64, handle: u64) -> Result<DeviceRelease, HwError> {
         let dev_index = self.handles.remove(owner, handle)?;
         self.claimed_by[dev_index] = None;
+
+        let irq_teardowns = self.revoke_device_irqs(owner, dev_index);
 
         let mut mmio_ranges = Vec::new();
         let mut index = 0;
@@ -515,24 +680,66 @@ impl HwTable {
                 index += 1;
             }
         }
-        Ok((self.devices[dev_index].bdf, mmio_ranges))
+        Ok((self.devices[dev_index].bdf, irq_teardowns, mmio_ranges))
     }
 
-    /// Releases every PCIe claim, MMIO BAR mapping, and DMA buffer owned by `owner`.
+    fn revoke_device_irqs(&mut self, owner: u64, dev_index: usize) -> Vec<IrqTeardown> {
+        let mut torn_down = Vec::new();
+        let mut to_remove = Vec::new();
+        for (slot, entry) in self.irqs.iter().enumerate() {
+            if let Some(binding) = entry
+                && binding.owner == owner
+                && binding.dev_index == dev_index
+            {
+                to_remove.push(slot);
+            }
+        }
+        for slot in to_remove {
+            if let Some(binding) = self.irqs[slot].take() {
+                self.vector_used[usize::from(binding.vector_slot)] = false;
+                torn_down.push((
+                    self.devices[dev_index].bdf,
+                    binding.msix_cap_offset,
+                    binding.vector_slot,
+                ));
+            }
+            // Remove matching handle entry from `irq_handles`.
+            let _ = self.irq_handles.remove_by_object(owner, slot);
+        }
+        torn_down
+    }
+
+    /// Releases every PCIe claim, MSI-X IRQ binding, MMIO BAR mapping, and DMA buffer
+    /// owned by `owner`.
     ///
-    /// Returns `(claimed_bdfs, mmio_va_pages, dma_va_phys_pages)`. On process exit or
-    /// crash, the caller MUST disable Bus Master on every BDF in `claimed_bdfs`, unmap
-    /// every `(va_base, pages)` in `mmio_va_pages`, and unmap+free every
-    /// `(va_base, phys_base, pages)` in `dma_va_phys_pages` BEFORE `destroy_user`.
+    /// Returns `(claimed_bdfs, irq_teardowns, mmio_va_pages, dma_va_phys_pages)`. On process
+    /// exit or crash, the caller MUST disable MSI-X and Bus Master first, unmap every
+    /// `(va_base, pages)` in `mmio_va_pages`, and unmap+free every `(va_base, phys_base, pages)`
+    /// in `dma_va_phys_pages` BEFORE `destroy_user`.
     pub fn close_owner(&mut self, owner: u64) -> OwnerTeardown {
         let mut claimed_bdfs = Vec::new();
+        let mut irq_teardowns = Vec::new();
         let mut mmio_va_pages = Vec::new();
         while let Some(handle) = self.handles.first(owner) {
-            let (bdf, mut ranges) = self
+            let (bdf, mut irqs, mut ranges) = self
                 .release_device(owner, handle)
                 .expect("owned live hardware device handle");
             claimed_bdfs.push(bdf);
+            irq_teardowns.append(&mut irqs);
             mmio_va_pages.append(&mut ranges);
+        }
+        // Defensively drain any orphaned IRQ handles belonging to `owner`.
+        while let Some(irq_handle) = self.irq_handles.first(owner) {
+            if let Ok(irq_slot) = self.irq_handles.remove(owner, irq_handle)
+                && let Some(binding) = self.irqs.get_mut(irq_slot).and_then(Option::take)
+            {
+                self.vector_used[usize::from(binding.vector_slot)] = false;
+                irq_teardowns.push((
+                    self.devices[binding.dev_index].bdf,
+                    binding.msix_cap_offset,
+                    binding.vector_slot,
+                ));
+            }
         }
 
         let mut mmio_idx = 0;
@@ -563,13 +770,18 @@ impl HwTable {
             }
         }
 
-        (claimed_bdfs, mmio_va_pages, dma_va_phys_pages)
+        (
+            claimed_bdfs,
+            irq_teardowns,
+            mmio_va_pages,
+            dma_va_phys_pages,
+        )
     }
 
-    /// Live `(claimed_devices, mmio_mappings, dma_buffers)` counts for leak assertions.
+    /// Live `(claimed_devices_and_irqs, mmio_mappings, dma_buffers)` counts for leak assertions.
     pub fn live_counts(&self) -> (usize, usize, usize) {
         (
-            self.handles.count(),
+            self.handles.count() + self.irq_handles.count(),
             self.mmio.len() + usize::from(self.fb_mapping.is_some()),
             self.dma.len(),
         )

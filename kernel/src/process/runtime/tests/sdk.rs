@@ -97,16 +97,21 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     let (ha, hb) = manager.connect(a, b).unwrap();
     manager.bootstrap(a, [ha, 0, b.0]);
     manager.bootstrap(b, [hb, 1, a.0]);
-    // Covers IPC exchange, 64 KiB VMO+SharedRing streaming, 2-worker TLS threads,
-    // and the bounded-memory + global-allocator phase in each application.
-    for _ in 0..8192 {
+    // Covers IPC exchange, 64 KiB VMO+SharedRing streaming, 2-worker TLS + futex/Mutex/Condvar
+    // threads, monotonic/RTC time, and the bounded-memory + global-allocator phase in each app.
+    let mut idle_ticks = 0u32;
+    for _ in 0..16384 {
         if [a, b]
             .iter()
             .all(|pid| matches!(manager.state(*pid).unwrap(), State::Exited(_)))
         {
             break;
         }
-        assert!(manager.step(memory).unwrap().is_some());
+        if manager.step(memory).unwrap().is_none() {
+            idle_ticks += 1;
+            assert!(idle_ticks <= 200, "sdk-probe deadlocked in timed wait");
+            let _ = crate::arch::interrupts::wait_next_tick();
+        }
     }
     for pid in [a, b] {
         assert_eq!(manager.state(pid).unwrap(), State::Exited(Exit::Code(0)));
@@ -142,7 +147,7 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     assert_eq!(memory.free_frames(), before);
     let mut serial = crate::arch::Serial::take().unwrap();
     use core::fmt::Write;
-    writeln!(serial, "RUSTIC SDK verified=1 ring=3 applications=2 exchanges=4 admission_rejected=12 parameters_rejected=4 reports=4 reclaimed=1 vmo=1 ring_bytes=65536 threads={spawned_workers} elf_bytes={} peak_frames={peak_frames} heap_limit={} heap_peak_pages={} heap_peak_bytes={} heap_full=1 heap_reuse=1 heap_zeroed=1 heap_guarded=1 heap_final_pages=0 free_before={before} free_after={}", ELF.len(), heap.limit, heap.peak_pages, heap.peak_bytes, memory.free_frames()).unwrap();
+    writeln!(serial, "RUSTIC SDK verified=1 ring=3 applications=2 exchanges=4 admission_rejected=12 parameters_rejected=4 reports=4 reclaimed=1 vmo=1 ring_bytes=65536 threads={spawned_workers} futex=1 rtc=1 elf_bytes={} peak_frames={peak_frames} heap_limit={} heap_peak_pages={} heap_peak_bytes={} heap_full=1 heap_reuse=1 heap_zeroed=1 heap_guarded=1 heap_final_pages=0 free_before={before} free_after={}", ELF.len(), heap.limit, heap.peak_pages, heap.peak_bytes, memory.free_frames()).unwrap();
     serial.flush();
 }
 

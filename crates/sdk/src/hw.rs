@@ -8,9 +8,10 @@
 
 pub use rustic_abi::hw::{
     BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, DISABLE_INTX, ENABLE_ALL, ENABLE_BUS_MASTER,
-    ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, MAX_BARS, MAX_DMA_PAGES, MAX_VIRTIO_CAPS,
-    PAGE_SIZE, PciBarInfo, PciDeviceInfo, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
-    VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo,
+    ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, IRQ_ACK, IRQ_BIND, IRQ_HANDLE_DOMAIN, MAX_BARS,
+    MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PciBarInfo, PciDeviceInfo,
+    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
+    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo,
 };
 pub use rustic_abi::runtime::Error;
 
@@ -114,6 +115,23 @@ mod guest {
             Ok(MmioBar { base, ptr, len })
         }
 
+        /// Binds PCIe MSI-X table entry `entry_index` on this claimed device to a
+        /// dedicated kernel IDT vector, returning an [`IrqHandle`] usable with
+        /// `runtime::wait_set` and [`IrqHandle::ack`].
+        ///
+        /// Returns `Err(Error::NotFound)` if this device does not expose an MSI-X capability.
+        pub fn bind_irq(&self, entry_index: u16) -> Result<IrqHandle, Error> {
+            let handle = self.handle.ok_or(Error::NotFound)?;
+            // SAFETY: IRQ_BIND passes integer device handle and MSI-X entry index only.
+            let irq_handle = Error::decode(unsafe {
+                arch::call(abi::IRQ_BIND, handle, u64::from(entry_index), 0)
+            })?;
+            if irq_handle == 0 {
+                return Err(Error::Protocol);
+            }
+            Ok(IrqHandle { handle: irq_handle })
+        }
+
         /// Explicitly disables Bus Master, unmaps all BARs for this device, and
         /// releases the PCIe claim, reporting any kernel error.
         pub fn release(mut self) -> Result<(), Error> {
@@ -136,6 +154,31 @@ mod guest {
                 // SAFETY: DEVICE_RELEASE passes only an integer handle.
                 let _ = unsafe { arch::call(abi::DEVICE_RELEASE, handle, 0, 0) };
             }
+        }
+    }
+
+    /// Capability handle bound to one PCIe MSI-X interrupt vector on a claimed [`PciDevice`].
+    ///
+    /// Pass [`Self::handle`] to `rustic_sdk::runtime::wait_set` alongside IPC endpoint tokens
+    /// to sleep until either an IPC message or a hardware MSI-X interrupt arrives, then call
+    /// [`Self::ack`] to consume pending interrupt counts. Automatically revoked when the owning
+    /// [`PciDevice`] is released or the process exits.
+    #[derive(Clone, Copy, Debug)]
+    pub struct IrqHandle {
+        handle: u64,
+    }
+
+    impl IrqHandle {
+        /// Returns the raw domain-4 kernel IRQ capability token (passable to `wait_set`).
+        pub const fn handle(&self) -> u64 {
+            self.handle
+        }
+
+        /// Consumes and returns the number of hardware MSI-X interrupts observed since
+        /// the previous acknowledgement.
+        pub fn ack(&self) -> Result<u64, Error> {
+            // SAFETY: IRQ_ACK passes only an integer capability handle.
+            Error::decode(unsafe { arch::call(abi::IRQ_ACK, self.handle, 0, 0) })
         }
     }
 
@@ -498,4 +541,4 @@ mod guest {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest::{DmaBuffer, Framebuffer, MmioBar, PciDevice};
+pub use guest::{DmaBuffer, Framebuffer, IrqHandle, MmioBar, PciDevice};

@@ -5,7 +5,7 @@ use super::{
     memory::Memory,
     msr, percpu,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rustic_kernel::{acpi::Madt, memory::PAGE_SIZE};
 
 const IA32_APIC_BASE: u32 = 0x0000_001b;
@@ -21,9 +21,14 @@ const LAPIC_ESR: usize = 0x280;
 const LAPIC_ICR_LOW: usize = 0x300;
 const LAPIC_ICR_HIGH: usize = 0x310;
 const LAPIC_LVT_TIMER: usize = 0x320;
+const LAPIC_TIMER_INIT_COUNT: usize = 0x380;
+const LAPIC_TIMER_CURRENT_COUNT: usize = 0x390;
+const LAPIC_TIMER_DIVIDE_CONFIG: usize = 0x3e0;
 
 const SVR_APIC_ENABLE: u32 = 1 << 8;
 const LVT_MASKED: u32 = 1 << 16;
+const LVT_TIMER_PERIODIC: u32 = 1 << 17;
+const TIMER_DIV_16: u32 = 0x3;
 const ICR_DELIVERY_PENDING: u32 = 1 << 12;
 const ICR_LEVEL_ASSERT: u32 = 1 << 14;
 const ICR_DEST_ALL_EXCL_SELF: u32 = 0b11 << 18;
@@ -37,6 +42,10 @@ const CALIBRATION_TICKS: u64 = 2;
 static LAPIC_VA: AtomicU64 = AtomicU64::new(0);
 static IOAPIC_VA: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+static TSC_BASE_NS: AtomicU64 = AtomicU64::new(0);
+static MONOTONIC_FLOOR_NS: AtomicU64 = AtomicU64::new(0);
+static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ApicInfo {
@@ -124,11 +133,16 @@ pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &
         return Err("invalid_ioapic_registers");
     }
 
-    let calibrated = calibrate_tsc();
+    let (calibrated, lapic_per_ms) = calibrate_timers(lapic_va);
     if calibrated == 0 {
         return Err("tsc_calibration_failed");
     }
+    let base_ns = interrupts::nanos().max(MONOTONIC_FLOOR_NS.load(Ordering::Acquire));
+    let base_tsc = read_tsc();
+    TSC_BASE_NS.store(base_ns, Ordering::Release);
+    BOOT_TSC.store(base_tsc, Ordering::Release);
     TSC_HZ.store(calibrated, Ordering::Release);
+    LAPIC_TICKS_PER_MS.store(lapic_per_ms, Ordering::Release);
 
     Ok(ApicInfo {
         bsp_apic_id,
@@ -231,23 +245,60 @@ pub(crate) fn read_tsc() -> u64 {
     u64::from(low) | (u64::from(high) << 32)
 }
 
-fn calibrate_tsc() -> u64 {
+/// Start this CPU's Local APIC timer in periodic preemption mode firing `vector`
+/// every `interval_ms` milliseconds (calibrated against PIT during boot).
+pub(crate) fn start_periodic_timer(vector: u8, interval_ms: u32) {
+    let va = LAPIC_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return;
+    }
+    let per_ms = u64::from(LAPIC_TICKS_PER_MS.load(Ordering::Acquire)).max(5_000);
+    let init = per_ms
+        .saturating_mul(u64::from(interval_ms.max(1)))
+        .clamp(10_000, u64::from(u32::MAX)) as u32;
+    let _guard = Mask::acquire();
+    write_lapic(va, LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
+    write_lapic(va, LAPIC_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(vector));
+    write_lapic(va, LAPIC_TIMER_INIT_COUNT, init);
+}
+
+/// Mask and stop this CPU's Local APIC timer.
+pub(crate) fn stop_timer() {
+    let va = LAPIC_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return;
+    }
+    let _guard = Mask::acquire();
+    write_lapic(va, LAPIC_LVT_TIMER, LVT_MASKED);
+    write_lapic(va, LAPIC_TIMER_INIT_COUNT, 0);
+}
+
+fn calibrate_timers(lapic_va: u64) -> (u64, u32) {
+    write_lapic(lapic_va, LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
+    write_lapic(lapic_va, LAPIC_LVT_TIMER, LVT_MASKED);
     let start_tick = interrupts::wait_next_tick();
     let tsc_start = read_tsc();
+    write_lapic(lapic_va, LAPIC_TIMER_INIT_COUNT, u32::MAX);
     let target_tick = start_tick.saturating_add(CALIBRATION_TICKS);
     let mut end_tick = start_tick;
     while end_tick < target_tick {
         end_tick = interrupts::wait_next_tick();
     }
     let tsc_end = read_tsc();
+    let lapic_cur = read_lapic(lapic_va, LAPIC_TIMER_CURRENT_COUNT);
+    write_lapic(lapic_va, LAPIC_TIMER_INIT_COUNT, 0);
     let elapsed_ticks = end_tick.saturating_sub(start_tick);
     let delta_tsc = tsc_end.saturating_sub(tsc_start);
     if elapsed_ticks == 0 || delta_tsc == 0 {
-        return 0;
+        return (0, 0);
     }
     let numerator = u128::from(delta_tsc) * u128::from(PIT_INPUT_HZ);
     let denominator = u128::from(elapsed_ticks) * u128::from(PIT_DIVISOR);
-    (numerator / denominator) as u64
+    let tsc_hz = (numerator / denominator) as u64;
+    let delta_lapic = u64::from(u32::MAX - lapic_cur);
+    let lapic_hz = (u128::from(delta_lapic) * u128::from(PIT_INPUT_HZ)) / denominator;
+    let lapic_per_ms = (lapic_hz / 1_000).clamp(1_000, u128::from(u32::MAX)) as u32;
+    (tsc_hz, lapic_per_ms)
 }
 
 /// Return the calibrated TSC frequency in Hz (0 before `initialize`).
@@ -259,4 +310,33 @@ pub(crate) fn tsc_hz() -> u64 {
 pub(crate) fn tsc_khz() -> u64 {
     let hz = tsc_hz();
     (hz / 1_000).max(u64::from(hz > 0))
+}
+
+/// Return monotonic nanoseconds since kernel boot, backed by calibrated `TSC`
+/// when available and PIT ticks otherwise, clamped to never step backwards.
+pub(crate) fn monotonic_ns() -> u64 {
+    let hz = TSC_HZ.load(Ordering::Acquire);
+    let candidate = if hz != 0 {
+        let base_tsc = BOOT_TSC.load(Ordering::Acquire);
+        let base_ns = TSC_BASE_NS.load(Ordering::Acquire);
+        let delta = read_tsc().saturating_sub(base_tsc);
+        base_ns.saturating_add(rustic_kernel::time::rtc::tsc_delta_to_ns(delta, hz))
+    } else {
+        interrupts::nanos()
+    };
+    let mut prev = MONOTONIC_FLOOR_NS.load(Ordering::Acquire);
+    loop {
+        if candidate <= prev {
+            return prev;
+        }
+        match MONOTONIC_FLOOR_NS.compare_exchange_weak(
+            prev,
+            candidate,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return candidate,
+            Err(actual) => prev = actual,
+        }
+    }
 }

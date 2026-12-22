@@ -6,7 +6,7 @@
 
 use super::super::application;
 use super::{Exit, Manager, Memory, Pid, State};
-use crate::arch::{Serial, pcie};
+use crate::arch::{Serial, interrupts, interrupts::dispatch as irq_dispatch, pcie};
 use alloc::vec::Vec;
 use core::fmt::Write;
 use rustic_abi::{application as app_abi, ipc as ipc_abi, runtime as rt_abi, vmo as vmo_abi};
@@ -177,10 +177,9 @@ fn rpc_call(
                 manager.state(pid)
             );
         }
-        assert!(
-            manager.step(memory).unwrap().is_some(),
-            "nvme-drv stalled waiting for reply"
-        );
+        if manager.step(memory).unwrap().is_none() {
+            let _ = interrupts::wait_next_tick();
+        }
     }
     panic!("nvme-drv RPC timed out");
 }
@@ -190,10 +189,9 @@ fn drive_to_exit(manager: &mut Manager, memory: &mut Memory, pid: Pid) -> Exit {
         if let State::Exited(exit) = manager.state(pid).unwrap() {
             return exit;
         }
-        assert!(
-            manager.step(memory).unwrap().is_some(),
-            "nvme-drv stalled before exit"
-        );
+        if manager.step(memory).unwrap().is_none() {
+            let _ = interrupts::wait_next_tick();
+        }
     }
     panic!("nvme-drv failed to exit within step budget");
 }
@@ -273,9 +271,12 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     );
     assert_eq!(oob[0], STATUS_RANGE);
 
-    // Confirm active PCIe claim, BAR0 MMIO mapping, and 6-page DMA buffer while live.
+    // Confirm active PCIe claim + MSI-X IRQ binding, BAR0 MMIO mapping, and 6-page DMA buffer while live.
     let (claimed, mmio, dma) = manager.hw.live_counts();
-    assert_eq!(claimed, 1, "expected 1 active PCIe NVMe claim");
+    assert_eq!(
+        claimed, 2,
+        "expected 1 active PCIe NVMe claim + 1 MSI-X IRQ handle"
+    );
     assert!(mmio >= 1, "expected active BAR0 MMIO mapping");
     assert_eq!(dma, 1, "expected 1 active 6-page DMA buffer");
 
@@ -413,10 +414,16 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
         "physical frame leak detected in mode=nvme"
     );
 
+    let msix_irqs = irq_dispatch::msix_total();
+    assert!(
+        msix_irqs > 0,
+        "expected hardware MSI-X interrupts from QEMU NVMe controller"
+    );
+
     let mut serial = Serial::take().expect("nvme diagnostic owner");
     writeln!(
         serial,
-        "RUSTIC NVME verified=1 phase={phase} sectors={sectors} multi_sector={MULTI_SECTORS} persisted=1 reclaimed=1 free_before={before} free_after={}",
+        "RUSTIC NVME verified=1 phase={phase} sectors={sectors} multi_sector={MULTI_SECTORS} msix_irqs={msix_irqs} persisted=1 reclaimed=1 free_before={before} free_after={}",
         memory.free_frames()
     )
     .unwrap();

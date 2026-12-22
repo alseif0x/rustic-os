@@ -193,7 +193,7 @@ def virtio_storage_args(disk_path):
         f"if=none,id=rusticdata,format=raw,cache=writeback,file={disk_path}",
         "-device",
         "virtio-blk-pci,drive=rusticdata,addr=0x7,disable-legacy=on,disable-modern=off,"
-        "queue-size=16,num-queues=1,vectors=0",
+        "queue-size=16,num-queues=1,vectors=2",
     ]
 
 

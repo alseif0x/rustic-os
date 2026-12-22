@@ -8,6 +8,8 @@
 
 use super::super::record::Process;
 use crate::arch::{
+    apic,
+    interrupts::dispatch as irq_dispatch,
     memory::{Error as MemoryError, Memory, UserSpace},
     pcie,
 };
@@ -41,6 +43,8 @@ pub(super) fn dispatch(
         abi::DEVICE_RELEASE => device_release(args, owner, space, hw, mcfg, memory),
         abi::FB_INFO => fb_info(args, space, hw, memory),
         abi::FB_MAP => fb_map(args, owner, space, hw, memory),
+        abi::IRQ_BIND => irq_bind(args, owner, hw, mcfg, memory),
+        abi::IRQ_ACK => irq_ack(args, owner, hw),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -183,7 +187,12 @@ fn device_release(
     if reserved1 != 0 || reserved2 != 0 {
         return Err(Error::Invalid);
     }
-    let (bdf, mmio_ranges) = hw.release_device(owner, handle).map_err(Error::from)?;
+    let (bdf, irq_teardowns, mmio_ranges) =
+        hw.release_device(owner, handle).map_err(Error::from)?;
+    for (irq_bdf, cap_off, vector_slot) in irq_teardowns {
+        pcie::disable_msix(memory, mcfg, irq_bdf, cap_off);
+        irq_dispatch::reset_msix_slot(vector_slot);
+    }
     pcie::set_command_bits(memory, mcfg, bdf, 0, PCI_CMD_BUS_MASTER);
     for (va_base, pages) in mmio_ranges {
         memory
@@ -235,4 +244,48 @@ fn fb_map(
             })
         }
     }
+}
+
+fn irq_bind(
+    args: [u64; 3],
+    owner: u64,
+    hw: &mut HwTable,
+    mcfg: &[McfgEntry],
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [dev_handle, entry_raw, reserved] = args;
+    if reserved != 0 {
+        return Err(Error::Invalid);
+    }
+    let entry_index = u16::try_from(entry_raw).map_err(|_| Error::Invalid)?;
+    let plan = hw
+        .prepare_irq_bind(owner, dev_handle, entry_index)
+        .map_err(Error::from)?;
+    irq_dispatch::reset_msix_slot(plan.vector_slot);
+    let dest_apic = apic::lapic_id();
+    if pcie::program_msix_entry(
+        memory,
+        mcfg,
+        plan.bdf,
+        plan.msix_cap_offset,
+        plan.entry_phys,
+        dest_apic,
+        plan.vector,
+    )
+    .is_err()
+    {
+        hw.rollback_irq_bind(owner, plan.irq_handle);
+        return Err(Error::Address);
+    }
+    Ok(plan.irq_handle)
+}
+
+fn irq_ack(args: [u64; 3], owner: u64, hw: &mut HwTable) -> Result<u64, Error> {
+    let [irq_handle, reserved1, reserved2] = args;
+    if reserved1 != 0 || reserved2 != 0 {
+        return Err(Error::Invalid);
+    }
+    let (vector_slot, _) = hw.resolve_irq(owner, irq_handle).map_err(Error::from)?;
+    let observed = irq_dispatch::msix_count(vector_slot);
+    hw.ack_irq(owner, irq_handle, observed).map_err(Error::from)
 }

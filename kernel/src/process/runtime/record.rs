@@ -22,6 +22,10 @@ pub(super) enum Pending {
         handle: u64,
         id: u64,
     },
+    Futex {
+        addr: u64,
+        deadline_ns: Option<u64>,
+    },
 }
 
 /// Per-thread scheduling state.
@@ -53,6 +57,8 @@ pub(super) struct Thread {
     pub(super) state: ThreadState,
     /// `None` for the main thread (index 0); `Some(slot)` for worker threads.
     pub(super) stack_slot: Option<StackSlot>,
+    /// Logical CPU currently executing this thread in Ring 3, or `None` when parked.
+    pub(super) running_on: Option<usize>,
 }
 
 pub(super) struct Process {
@@ -77,6 +83,10 @@ pub(super) struct Process {
     pub(super) thread_stacks: StackPool,
     /// Next monotonic thread identifier to assign on `THREAD_SPAWN`.
     pub(super) next_tid: u64,
+    /// Number of threads of this process currently executing on CPUs outside `KERNEL_LOCK`.
+    pub(super) running_threads: usize,
+    /// Set while a CPU is draining sibling threads out of Ring 3 before mutating `space`.
+    pub(super) quiescing: bool,
     pub(super) preemptions: u64,
     pub(super) reports: u64,
     pub(super) last_report: u64,
@@ -129,11 +139,17 @@ impl Process {
     }
 
     pub(super) fn is_thread_ready(&self, index: usize) -> bool {
-        self.threads[index].state == ThreadState::Active && self.thread_pending(index).is_none()
+        self.threads[index].state == ThreadState::Active
+            && self.threads[index].running_on.is_none()
+            && self.thread_pending(index).is_none()
     }
 
     pub(super) fn has_ready_thread(&self) -> bool {
         (0..self.threads.len()).any(|index| self.is_thread_ready(index))
+    }
+
+    pub(super) fn find_thread_by_tid(&self, tid: u64) -> Option<usize> {
+        self.threads.iter().position(|thread| thread.tid == tid)
     }
 
     /// Pick the next ready thread in round-robin order starting strictly after
@@ -153,10 +169,12 @@ impl Process {
         None
     }
 
-    /// Find an active thread that currently owns a kernel `Pending` wait.
+    /// Find an active parked thread that currently owns a kernel `Pending` wait.
     pub(super) fn first_pending_thread(&self) -> Option<usize> {
         (0..self.threads.len()).find(|&index| {
-            self.threads[index].state == ThreadState::Active && self.thread_pending(index).is_some()
+            self.threads[index].state == ThreadState::Active
+                && self.threads[index].running_on.is_none()
+                && self.thread_pending(index).is_some()
         })
     }
 

@@ -40,17 +40,29 @@ pub(crate) fn run() -> ! {
     let Some(mut interrupts) = arch::interrupts::initialize() else {
         diagnostic::fatal("interrupts_already_initialized")
     };
+    let _ = arch::rtc::initialize();
     let layout = adapter::memory_layout().unwrap_or_else(|reason| diagnostic::fatal(reason));
     let mut memory = arch::memory::Memory::initialize(layout, adapter::memory_regions())
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
     match mode {
         BootMode::Shell | BootMode::Rbus | BootMode::Net | BootMode::Desktop => {
-            let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
+            let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
+            if let Some(ref madt) = madt {
+                let _ = arch::apic::initialize(&mut memory, madt);
+                let _ = arch::rtc::initialize();
+                if let Some(mp) = adapter::mp_response() {
+                    let _ = arch::smp::bring_up(memory.kernel_root(), mp);
+                }
+            }
             let fb = adapter::framebuffer(layout.hhdm);
             crate::process::shell(&mut memory, &mut interrupts, mcfg_entries, fb)
         }
         BootMode::Nvme => {
-            let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
+            let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
+            if let Some(ref madt) = madt {
+                let _ = arch::apic::initialize(&mut memory, madt);
+                let _ = arch::rtc::initialize();
+            }
             crate::process::verify_nvme(&mut memory, mcfg_entries);
             if let Some(mut serial) = Serial::take() {
                 writeln!(
@@ -64,7 +76,11 @@ pub(crate) fn run() -> ! {
             arch::test_exit(0x10)
         }
         BootMode::BlockRing3 => {
-            let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
+            let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
+            if let Some(ref madt) = madt {
+                let _ = arch::apic::initialize(&mut memory, madt);
+                let _ = arch::rtc::initialize();
+            }
             crate::process::verify_block_ring3(&mut memory, mcfg_entries);
             if let Some(mut serial) = Serial::take() {
                 writeln!(
@@ -78,7 +94,11 @@ pub(crate) fn run() -> ! {
             arch::test_exit(0x10)
         }
         BootMode::Vfs => {
-            let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
+            let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
+            if let Some(ref madt) = madt {
+                let _ = arch::apic::initialize(&mut memory, madt);
+                let _ = arch::rtc::initialize();
+            }
             crate::process::verify_vfs(&mut memory, mcfg_entries);
             if let Some(mut serial) = Serial::take() {
                 writeln!(
@@ -232,6 +252,7 @@ fn verify_platform(memory: &mut Memory) {
     let has_mcfg = !mcfg_entries.is_empty();
 
     let apic_info = arch::apic::initialize(memory, &madt).expect("APIC initialization");
+    let _ = arch::rtc::initialize();
     assert!(
         apic_info.lapic_version != 0
             && apic_info.ioapic_version != 0

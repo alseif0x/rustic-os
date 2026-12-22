@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Scoped single-CPU transition. The IRQ handler never owns a scheduler/allocator.
-use super::frame::Frame;
+//! Scoped per-CPU Ring-0 <-> Ring-3 transition bridge.
+//!
+//! Each logical CPU stores its active stack-pinned `Exchange` pointer in its own
+//! `CpuLocal::active_exchange` slot, allowing all online CPUs to execute Ring-3
+//! threads concurrently without shared mutable statics or locks in the IRQ path.
+use super::{super::percpu, frame::Frame};
+use core::sync::atomic::Ordering;
 
 pub(crate) struct Event {
     pub(crate) vector: u64,
@@ -13,7 +18,6 @@ struct Exchange {
     entered: bool,
     address: u64,
 }
-static mut ACTIVE: *mut Exchange = core::ptr::null_mut();
 
 unsafe extern "C" {
     fn rustic_user_roundtrip();
@@ -24,21 +28,30 @@ unsafe extern "C" {
 pub(crate) unsafe fn run(frame: &mut Frame) -> Event {
     assert!(frame.valid_user());
     frame.sanitize();
+    let local = percpu::current().expect("per-CPU state initialized before user entry");
     let mut exchange = Exchange {
         user: *frame,
         kernel: Frame::default(),
         entered: false,
         address: 0,
     };
-    // SAFETY: One CPU, IF=0, no nested run. Exchange lives on a common kernel
-    // stack until return; its unique raw pointer is accessed only in the handler
-    // while this Rust activation is suspended. No reference survives the call.
+    // SAFETY: Per-CPU slot accessed only by the owning CPU while IF=0 or inside
+    // its own synchronous trap/IRQ frame. `exchange` remains pinned on this CPU's
+    // common kernel stack until `rustic_user_roundtrip()` returns, and no alias
+    // outlives this call.
     unsafe {
-        assert!(ACTIVE.is_null());
-        ACTIVE = &raw mut exchange;
+        assert_eq!(
+            local.active_exchange.load(Ordering::Relaxed),
+            0,
+            "nested user::run on same CPU"
+        );
+        local
+            .active_exchange
+            .store((&raw mut exchange) as u64, Ordering::Release);
         rustic_user_roundtrip();
-        ACTIVE = core::ptr::null_mut();
+        local.active_exchange.store(0, Ordering::Release);
     }
+    local.user_slices.fetch_add(1, Ordering::Relaxed);
     *frame = exchange.user;
     Event {
         vector: frame.vector,
@@ -52,13 +65,18 @@ pub(super) fn dispatch(frame: &mut Frame) -> bool {
     if matches!(frame.vector, 2 | 8 | 18) {
         return false;
     }
-    // SAFETY: Interrupt gates have IF=0. Only run installs a live pointer; run is
-    // suspended while this exclusive borrow exists. NMI does not borrow ACTIVE.
+    let Some(local) = percpu::current() else {
+        return false;
+    };
+    let ptr = local.active_exchange.load(Ordering::Acquire) as *mut Exchange;
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Interrupt gates enter with IF=0. Only this CPU's suspended `run()`
+    // frame installed `ptr`, and no other CPU accesses this CPU's `active_exchange`.
+    // NMI/#DF/#MC already returned `false` above.
     unsafe {
-        if ACTIVE.is_null() {
-            return false;
-        }
-        let exchange = &mut *ACTIVE;
+        let exchange = &mut *ptr;
         if frame.vector == 129 && frame.cs == 8 && !exchange.entered {
             exchange.kernel = *frame;
             exchange.entered = true;

@@ -6,6 +6,7 @@ mod ipc;
 mod loading;
 mod nvme;
 mod sdk;
+mod smp_sched;
 mod vfs;
 use super::{Error, manager::Manager};
 use crate::arch::{Serial, memory::Memory};
@@ -55,6 +56,7 @@ pub(crate) fn verify(memory: &mut Memory) {
     let faults = faults::verify(&mut manager, memory);
     ipc::verify(&mut manager, memory);
     sdk::verify(&mut manager, memory);
+    smp_sched::verify(&mut manager, memory);
     assert_eq!(memory.free_frames(), before);
     let mut serial = Serial::take().expect("process diagnostic owner");
     writeln!(

@@ -6,16 +6,18 @@ mod control;
 mod session;
 pub(super) mod wait;
 
-use super::{manager::Manager, record::Process, syscall::Action};
+use super::{manager::Manager, record::Process, smp_sched, syscall::Action};
 use crate::arch::{interrupts, memory::Memory, pcie};
 use alloc::vec::Vec;
 use rustic_kernel::{acpi::McfgEntry, hw::FramebufferDesc};
 pub(super) use session::Session;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch(
     number: u64,
     process: &mut Process,
     broker: &rustic_kernel::ipc::Broker,
+    hw: &rustic_kernel::hw::HwTable,
     owner: u64,
     console: u64,
     memory: &mut Memory,
@@ -23,7 +25,7 @@ pub(super) fn dispatch(
     use rustic_abi::runtime::*;
     match number {
         CLOCK if process.frame.arguments() == [0; 3] => Action::Return(interrupts::ticks()),
-        WAIT_SET => wait::dispatch(process, broker, owner, memory),
+        WAIT_SET => wait::dispatch(process, broker, hw, owner, memory),
         CONSOLE_WRITE | CONSOLE_READ | CONSOLE_WAIT => {
             console::dispatch(number, process, owner, console, memory)
         }
@@ -33,7 +35,7 @@ pub(super) fn dispatch(
 
 pub(crate) fn run(
     memory: &mut Memory,
-    interrupts: &mut interrupts::Controller,
+    _interrupts: &mut interrupts::Controller,
     mcfg: Vec<McfgEntry>,
     framebuffer: Option<FramebufferDesc>,
 ) -> ! {
@@ -48,20 +50,18 @@ pub(crate) fn run(
         .expect("supervisor executable");
     manager.session.supervisor = pid.0;
     manager.bootstrap(pid, [0, 0, 0]);
-    loop {
-        if manager.session.shutdown {
-            break;
+    let smp_stats = smp_sched::run_until(&mut manager, memory, |mgr| {
+        if mgr.session.shutdown {
+            return true;
         }
         if matches!(
-            manager.state(pid),
+            mgr.state(pid),
             Ok(rustic_kernel::process::lifecycle::State::Exited(_))
         ) {
-            panic!("native supervisor exited: {:?}", manager.state(pid));
+            panic!("native supervisor exited: {:?}", mgr.state(pid));
         }
-        if manager.step(memory).expect("native scheduling").is_none() {
-            interrupts.idle();
-        }
-    }
+        false
+    });
     for slot in 0..rustic_kernel::process::lifecycle::CAPACITY {
         if let Some(pid) = manager.table.pid_at(slot) {
             if !matches!(
@@ -83,7 +83,10 @@ pub(crate) fn run(
     if let Some(mut serial) = crate::arch::Serial::take() {
         writeln!(
             serial,
-            "RUSTIC SHELL stopped=1 reclaimed=1 free_before={before} free_after={}",
+            "RUSTIC SHELL stopped=1 reclaimed=1 cpus={} bsp_slices={} ap_slices={} free_before={before} free_after={}",
+            smp_stats.online_cpus,
+            smp_stats.bsp_slices,
+            smp_stats.ap_slices,
             memory.free_frames()
         )
         .unwrap();

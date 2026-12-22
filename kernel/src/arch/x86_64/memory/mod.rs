@@ -14,7 +14,7 @@ mod tests;
 mod user;
 mod vmo;
 
-pub(crate) use user::UserSpace;
+pub(crate) use user::{UserSpace, run_user_raw};
 
 use core::marker::PhantomData;
 use physical::Physical;

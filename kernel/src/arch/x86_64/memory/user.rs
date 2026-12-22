@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Process-owned mappings. Loading writes only to an inactive, newly owned page.
 use super::{AddressSpace, Error, Memory};
-use crate::arch::interrupts::{self, Frame, Mask, UserEvent};
+use crate::arch::{
+    interrupts::{self, FpuState, Frame, Mask, UserEvent},
+    msr,
+};
 use rustic_kernel::memory::{PAGE_SIZE, PagePermissions, VirtualPage};
 
 pub(crate) struct UserSpace {
@@ -136,10 +139,52 @@ impl Memory {
 }
 
 impl UserSpace {
+    /// Physical CR3 root address of this process's 4-level page table.
+    pub(crate) fn root(&self) -> u64 {
+        self.inner.root()
+    }
+
     /// Caller keeps this space alive until returning to the common kernel root,
     /// has IF=0, and holds only higher-half references across the switch.
     unsafe fn activate(&self) {
         // SAFETY: The process owner guarantees the documented switch invariants.
         unsafe { self.inner.activate().expect("live user root") }
+    }
+}
+
+/// Lock-free per-CPU Ring-3 execution slice used by the SMP scheduler.
+///
+/// Switches the calling CPU to `user_cr3`, loads `fs_base` and `fpu`, runs user
+/// code until a syscall, IRQ, preemption timer, IPI, or fault, restores
+/// `kernel_cr3` (flushing all non-global user TLB entries on this CPU), saves
+/// `fpu`, and clears `IA32_FS_BASE`.
+///
+/// # Safety
+/// `kernel_cr3` and `user_cr3` must be live 4-level page-table roots sharing
+/// identical upper-half kernel mappings; `user_cr3` must not be destroyed or
+/// have mapped user frames reclaimed until this call returns; `fs_base` must be
+/// canonical user or zero.
+pub(crate) unsafe fn run_user_raw(
+    kernel_cr3: u64,
+    user_cr3: u64,
+    fs_base: u64,
+    fpu: &mut FpuState,
+    frame: &mut Frame,
+) -> UserEvent {
+    debug_assert!(rustic_kernel::process::threads::canonical_user(fs_base));
+    let _mask = Mask::acquire();
+    // SAFETY: Caller upholds CR3 lifetime and canonical `fs_base` invariants.
+    // IF=0 is held by `_mask` across MSR/FPU/CR3 transitions, Ring-0 kernel is
+    // soft-float/no-SIMD, and `interrupts::run_user` stores its Exchange in this
+    // CPU's private `CpuLocal::active_exchange`.
+    unsafe {
+        msr::write(msr::IA32_FS_BASE, fs_base);
+        fpu.restore();
+        core::arch::asm!("mov cr3, {}", in(reg) user_cr3, options(nostack));
+        let event = interrupts::run_user(frame);
+        core::arch::asm!("mov cr3, {}", in(reg) kernel_cr3, options(nostack));
+        fpu.save();
+        msr::write(msr::IA32_FS_BASE, 0);
+        event
     }
 }

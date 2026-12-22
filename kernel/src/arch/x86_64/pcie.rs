@@ -167,12 +167,6 @@ pub(crate) fn enumerate(memory: &mut Memory, mcfg: &[McfgEntry]) -> Vec<PciDevic
 
 /// Performs an atomic 16-bit read-modify-write on a PCIe function's Command
 /// register (offset `0x04`): `cmd = (cmd | set_bits) & !clear_bits`.
-///
-/// Uses a transient single-page ECAM mapping (`Memory::with_mmio_page`) when
-/// covered by a segment-0 `MCFG` entry (reclaiming all page-table frames so net
-/// frame usage is zero), and falls back to legacy `0xCF8`/`0xCFC` 16-bit I/O
-/// if `mcfg` is absent or scratch mapping cannot allocate page tables. Writing
-/// only the 16-bit Command word leaves adjacent W1C Status bits untouched.
 pub(crate) fn set_command_bits(
     memory: &mut Memory,
     mcfg: &[McfgEntry],
@@ -180,7 +174,21 @@ pub(crate) fn set_command_bits(
     set_bits: u16,
     clear_bits: u16,
 ) {
-    if bdf.device >= 32 || bdf.function >= 8 {
+    set_config_u16_bits(memory, mcfg, bdf, 0x04, set_bits, clear_bits);
+}
+
+/// Performs an atomic 16-bit read-modify-write on aligned PCIe config `offset`:
+/// `val = (val | set_bits) & !clear_bits`, reclaiming transient ECAM mappings so
+/// net frame usage is zero.
+pub(crate) fn set_config_u16_bits(
+    memory: &mut Memory,
+    mcfg: &[McfgEntry],
+    bdf: Bdf,
+    offset: u16,
+    set_bits: u16,
+    clear_bits: u16,
+) {
+    if bdf.device >= 32 || bdf.function >= 8 || !offset.is_multiple_of(2) || offset >= 4096 {
         return;
     }
     let ecam_func_phys = mcfg
@@ -199,11 +207,11 @@ pub(crate) fn set_command_bits(
         && memory
             .with_mmio_page(func_phys, |func_va| {
                 let _mask = Mask::acquire();
-                let ptr = (func_va + 0x04) as *mut u16;
+                let ptr = (func_va + u64::from(offset)) as *mut u16;
                 // SAFETY: `func_va` is a 4 KiB uncached writable ECAM mapping of this
-                // function's configuration space and offset `0x04` is the 2-byte aligned
-                // PCI Command register. Volatile 16-bit read-modify-write under IF=0
-                // creates no Rust references and never touches adjacent W1C Status bits.
+                // function's configuration space and `offset` is 2-byte aligned inside
+                // `[0, 4096)`. Volatile 16-bit read-modify-write under IF=0 creates no
+                // Rust references and preserves adjacent registers.
                 unsafe {
                     let current = ptr.read_volatile();
                     let updated = (current | set_bits) & !clear_bits;
@@ -215,11 +223,88 @@ pub(crate) fn set_command_bits(
         return;
     }
 
+    if offset >= 256 {
+        return;
+    }
     let _mask = Mask::acquire();
     let access = BusAccess::Legacy { bus: bdf.bus };
-    let current = access.read_u16(bdf.device, bdf.function, 0x04);
+    let current = access.read_u16(bdf.device, bdf.function, offset);
     let updated = (current | set_bits) & !clear_bits;
-    access.write_u16(bdf.device, bdf.function, 0x04, updated);
+    access.write_u16(bdf.device, bdf.function, offset, updated);
+}
+
+const MSIX_CTRL_ENABLE: u16 = 1 << 15;
+const MSIX_CTRL_FUNCTION_MASK: u16 = 1 << 14;
+const X86_LAPIC_MSI_ADDR_BASE: u32 = 0xfee0_0000;
+
+/// Programs one PCIe MSI-X table entry at physical address `entry_phys` to target
+/// `dest_apic_id` with IDT `vector`, unmasks the vector, and enables MSI-X in PCIe
+/// configuration space (with zero net frame delta via `Memory::with_mmio_page`).
+pub(crate) fn program_msix_entry(
+    memory: &mut Memory,
+    mcfg: &[McfgEntry],
+    bdf: Bdf,
+    msix_cap_offset: u8,
+    entry_phys: u64,
+    dest_apic_id: u32,
+    vector: u8,
+) -> Result<(), ()> {
+    if !entry_phys.is_multiple_of(16) || msix_cap_offset < 0x40 {
+        return Err(());
+    }
+    let page_phys = entry_phys & !(PAGE_SIZE - 1);
+    let page_off = entry_phys & (PAGE_SIZE - 1);
+    if page_off + 16 > PAGE_SIZE {
+        return Err(());
+    }
+    let msg_addr_lo = X86_LAPIC_MSI_ADDR_BASE | ((dest_apic_id & 0xff) << 12);
+    let msg_addr_hi = 0u32;
+    let msg_data = u32::from(vector);
+
+    // Ensure Memory Space decode is enabled so the MSI-X table BAR is accessible.
+    set_command_bits(memory, mcfg, bdf, 0x0002, 0);
+
+    memory
+        .with_mmio_page(page_phys, |page_va| {
+            let _mask = Mask::acquire();
+            let base = (page_va + page_off) as *mut u32;
+            // SAFETY: `page_va` is a 4 KiB uncached writable MMIO mapping covering the
+            // validated 16-byte-aligned PCIe MSI-X table entry. Mask first, program
+            // address/data, then unmask with volatile 32-bit writes under IF=0.
+            unsafe {
+                base.add(3).write_volatile(1); // mask vector during update
+                base.add(0).write_volatile(msg_addr_lo);
+                base.add(1).write_volatile(msg_addr_hi);
+                base.add(2).write_volatile(msg_data);
+                base.add(3).write_volatile(0); // unmask vector
+            }
+        })
+        .map_err(|_| ())?;
+
+    set_config_u16_bits(
+        memory,
+        mcfg,
+        bdf,
+        u16::from(msix_cap_offset) + 2,
+        MSIX_CTRL_ENABLE,
+        MSIX_CTRL_FUNCTION_MASK,
+    );
+    Ok(())
+}
+
+/// Disables MSI-X interrupt delivery on `bdf` in PCIe configuration space.
+pub(crate) fn disable_msix(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf, msix_cap_offset: u8) {
+    if msix_cap_offset < 0x40 {
+        return;
+    }
+    set_config_u16_bits(
+        memory,
+        mcfg,
+        bdf,
+        u16::from(msix_cap_offset) + 2,
+        0,
+        MSIX_CTRL_ENABLE,
+    );
 }
 
 fn scan_ecam_segment(memory: &mut Memory, entry: McfgEntry, devices: &mut Vec<PciDevice>) {

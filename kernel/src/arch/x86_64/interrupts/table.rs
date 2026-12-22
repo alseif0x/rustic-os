@@ -44,9 +44,12 @@ static mut IDT: [Gate; 256] = [Gate::EMPTY; 256];
 
 unsafe extern "C" {
     static rustic_isr_table: [u64; 48];
+    static rustic_msix_table: [u64; 32];
     fn rustic_isr_default();
     fn rustic_isr_128();
     fn rustic_isr_129();
+    fn rustic_isr_251();
+    fn rustic_isr_252();
     fn rustic_isr_253();
     fn rustic_isr_254();
     fn rustic_isr_255();
@@ -65,10 +68,15 @@ pub(super) unsafe fn initialize() {
             };
             core::ptr::addr_of_mut!(IDT[vector]).write(Gate::new(address, u8::from(vector == 8)));
         }
+        for (offset, &stub) in rustic_msix_table.iter().enumerate() {
+            core::ptr::addr_of_mut!(IDT[64 + offset]).write(Gate::new(stub, 0));
+        }
         let mut syscall = Gate::new(rustic_isr_128 as *const () as u64, 0);
         syscall.flags = 0xee; // Interrupt gate DPL=3, the only user-callable gate.
         core::ptr::addr_of_mut!(IDT[128]).write(syscall);
         core::ptr::addr_of_mut!(IDT[129]).write(Gate::new(rustic_isr_129 as *const () as u64, 0));
+        core::ptr::addr_of_mut!(IDT[251]).write(Gate::new(rustic_isr_251 as *const () as u64, 0));
+        core::ptr::addr_of_mut!(IDT[252]).write(Gate::new(rustic_isr_252 as *const () as u64, 0));
         core::ptr::addr_of_mut!(IDT[253]).write(Gate::new(rustic_isr_253 as *const () as u64, 0));
         core::ptr::addr_of_mut!(IDT[254]).write(Gate::new(rustic_isr_254 as *const () as u64, 0));
         core::ptr::addr_of_mut!(IDT[255]).write(Gate::new(rustic_isr_255 as *const () as u64, 0));
