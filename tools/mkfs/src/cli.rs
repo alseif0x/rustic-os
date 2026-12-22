@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::error::MkfsError;
-use crate::ops::{self, PkgFileSpec};
+use crate::ops::{self, PkgFileSpec, RepoEntrySpec};
 
 const USAGE: &str = "\
 Usage:
@@ -19,6 +19,8 @@ Usage:
   rustic-mkfs snap-create <image> <name> [--encrypt-key-hex <64hex>]
   rustic-mkfs pubkey --seed-hex <64hex> --out <path>
   rustic-mkfs pkg-sign <out.rpkg> --seed-hex <64hex> --name <name> --version <ver> --file <guest>=<host> [--exec-file <guest>=<host>]...
+  rustic-mkfs pkg-verify <in.rpkg> --pubkey <path>
+  rustic-mkfs repo-sign <out.index> --seed-hex <64hex> --channel <ch> --entry <name>|<ver>|<url_path>|<host_rpkg>...
 ";
 
 /// Parsed `rustic-mkfs` CLI command.
@@ -66,6 +68,16 @@ pub enum Command {
         version: String,
         files: Vec<PkgFileSpec>,
     },
+    PkgVerify {
+        pkg: PathBuf,
+        pubkey: PathBuf,
+    },
+    RepoSign {
+        out: PathBuf,
+        seed_hex: String,
+        channel: String,
+        entries: Vec<RepoEntrySpec>,
+    },
 }
 
 /// Parses command-line arguments (excluding `argv[0]`).
@@ -111,6 +123,8 @@ where
         }
         "pubkey" => parse_pubkey(&rest),
         "pkg-sign" => parse_pkg_sign(&rest),
+        "pkg-verify" => parse_pkg_verify(&rest),
+        "repo-sign" => parse_repo_sign(&rest),
         other => Err(MkfsError::Usage(format!("unknown subcommand '{other}'"))),
     }
 }
@@ -463,6 +477,131 @@ fn parse_pkg_sign(args: &[String]) -> Result<Command, MkfsError> {
     })
 }
 
+fn parse_pkg_verify(args: &[String]) -> Result<Command, MkfsError> {
+    let mut pkg: Option<PathBuf> = None;
+    let mut pubkey: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--pubkey" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--pubkey requires a path")))?;
+            pubkey = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--pubkey=") {
+            pubkey = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(MkfsError::Usage(format!(
+                "unknown flag '{arg}' for pkg-verify"
+            )));
+        } else if pkg.is_none() {
+            pkg = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(MkfsError::Usage(format!(
+                "unexpected argument '{arg}' for pkg-verify"
+            )));
+        }
+    }
+    let pkg = pkg.ok_or_else(|| MkfsError::Usage(String::from("pkg-verify requires <in.rpkg>")))?;
+    let pubkey = pubkey
+        .ok_or_else(|| MkfsError::Usage(String::from("pkg-verify requires --pubkey <path>")))?;
+    Ok(Command::PkgVerify { pkg, pubkey })
+}
+
+fn parse_repo_entry_spec(raw: &str) -> Result<RepoEntrySpec, MkfsError> {
+    let mut parts = raw.split('|');
+    let name = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    let url_path = parts.next().unwrap_or("");
+    let host_rpkg = parts.next().unwrap_or("");
+    if name.is_empty()
+        || version.is_empty()
+        || url_path.is_empty()
+        || host_rpkg.is_empty()
+        || parts.next().is_some()
+    {
+        return Err(MkfsError::Usage(format!(
+            "--entry expects <name>|<ver>|<url_path>|<host_rpkg>, got '{raw}'"
+        )));
+    }
+    Ok(RepoEntrySpec {
+        name: String::from(name),
+        version: String::from(version),
+        url_path: String::from(url_path),
+        host_rpkg: PathBuf::from(host_rpkg),
+    })
+}
+
+fn parse_repo_sign(args: &[String]) -> Result<Command, MkfsError> {
+    let mut out: Option<PathBuf> = None;
+    let mut seed_hex: Option<String> = None;
+    let mut channel: Option<String> = None;
+    let mut entries: Vec<RepoEntrySpec> = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--seed-hex" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--seed-hex requires a value")))?;
+            seed_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--seed-hex=") {
+            seed_hex = Some(String::from(val));
+            idx += 1;
+        } else if arg == "--channel" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--channel requires a value")))?;
+            channel = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--channel=") {
+            channel = Some(String::from(val));
+            idx += 1;
+        } else if arg == "--entry" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--entry requires a spec")))?;
+            entries.push(parse_repo_entry_spec(val)?);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--entry=") {
+            entries.push(parse_repo_entry_spec(val)?);
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(MkfsError::Usage(format!(
+                "unknown flag '{arg}' for repo-sign"
+            )));
+        } else if out.is_none() {
+            out = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(MkfsError::Usage(format!(
+                "unexpected argument '{arg}' for repo-sign"
+            )));
+        }
+    }
+    let out =
+        out.ok_or_else(|| MkfsError::Usage(String::from("repo-sign requires <out.index>")))?;
+    let seed_hex = seed_hex
+        .ok_or_else(|| MkfsError::Usage(String::from("repo-sign requires --seed-hex <64hex>")))?;
+    let channel = channel
+        .ok_or_else(|| MkfsError::Usage(String::from("repo-sign requires --channel <ch>")))?;
+    if entries.is_empty() {
+        return Err(MkfsError::Usage(String::from(
+            "repo-sign requires at least one --entry",
+        )));
+    }
+    Ok(Command::RepoSign {
+        out,
+        seed_hex,
+        channel,
+        entries,
+    })
+}
+
 /// Executes a parsed [`Command`], writing human-readable or raw output to `out`.
 pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
     match cmd {
@@ -590,6 +729,36 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
                 report.file_count,
                 report.archive_bytes,
                 ops::encode_hex(&report.payload_sha256)
+            )?;
+            Ok(())
+        }
+        Command::PkgVerify { pkg, pubkey } => {
+            let report = ops::verify_package(&pkg, &pubkey)?;
+            writeln!(
+                out,
+                "package verified: name={} version={} files={} sha256={}",
+                report.name,
+                report.version,
+                report.file_count,
+                ops::encode_hex(&report.payload_sha256)
+            )?;
+            Ok(())
+        }
+        Command::RepoSign {
+            out: path,
+            seed_hex,
+            channel,
+            entries,
+        } => {
+            let report = ops::sign_repo_index(&path, &seed_hex, &channel, &entries)?;
+            writeln!(
+                out,
+                "repo signed: path={} channel={} entries={} bytes={} pubkey={}",
+                path.display(),
+                report.channel,
+                report.entry_count,
+                report.index_bytes,
+                ops::encode_hex(&report.signer_pubkey)
             )?;
             Ok(())
         }

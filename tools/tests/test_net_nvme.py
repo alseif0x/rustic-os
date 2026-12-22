@@ -114,6 +114,11 @@ def _sample_net_checks():
         "pkg_listed": True,
         "pkg_rolled_back": True,
         "pkg_file_removed": True,
+        "m18_repo_tamper_rejected": True,
+        "m18_repo_listed": True,
+        "m18_pkg_fetched": True,
+        "m18_ab_rollback_ok": True,
+        "m18_ab_confirmed_ok": True,
         "egress_cleared": True,
     }
 

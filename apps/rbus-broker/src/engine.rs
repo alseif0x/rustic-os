@@ -11,7 +11,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_net::{HttpMethod, Protocol};
-use rustic_pkg::{InstallReceipt, PkgError, PkgFs, PkgManager, RECEIPT_DIR};
+use rustic_pkg::{
+    InstallReceipt, Package, PkgError, PkgFs, PkgManager, RECEIPT_DIR, RepoIndex, SLOTS_META_PATH,
+    SystemSlots,
+};
 use rustic_rbus::{
     ActionDesc, ActionMask, AuditLog, AuditOutcome, AuthorityTable, CallRequest, CallResponse,
     GrantId, GrantIssuePayload, ParamDesc, ParamType, RBusError, ResourceScope, SchemaRegistry,
@@ -349,6 +352,82 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 name: String::from("list"),
                 description: String::from("List installed package receipts under /var/pkg"),
                 required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("repo_list"),
+                description: String::from(
+                    "Fetch and verify an Ed25519-signed HTTPS package repository index",
+                ),
+                required_action: ActionMask::READ,
+                params: vec![
+                    param("host", ParamType::Str, true, "Repository HTTPS hostname"),
+                    param("port", ParamType::U64, true, "Repository HTTPS port"),
+                    param("path", ParamType::Str, true, "Signed index URL path"),
+                    param("ip", ParamType::Str, false, "Optional IPv4 address override"),
+                    param(
+                        "pubkey_path",
+                        ParamType::Str,
+                        false,
+                        "Trusted Ed25519 pubkey file (defaults to /etc/pkg/trusted.pub)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("fetch"),
+                description: String::from(
+                    "Fetch, verify SHA-256 and Ed25519 signature of a package from a signed HTTPS repo",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param("host", ParamType::Str, true, "Repository HTTPS hostname"),
+                    param("port", ParamType::U64, true, "Repository HTTPS port"),
+                    param("index_path", ParamType::Str, true, "Signed index URL path"),
+                    param("name", ParamType::Str, true, "Package name to fetch"),
+                    param("ip", ParamType::Str, false, "Optional IPv4 address override"),
+                    param(
+                        "pubkey_path",
+                        ParamType::Str,
+                        false,
+                        "Trusted Ed25519 pubkey file",
+                    ),
+                    param("dest", ParamType::Str, false, "Destination .rpkg path"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("slots"),
+                description: String::from("Inspect atomic A/B system update slot metadata"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("upgrade"),
+                description: String::from(
+                    "Atomically apply a signed update package to the inactive A/B slot with CoW snapshot",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute path to signed .rpkg"),
+                    param(
+                        "pubkey_path",
+                        ParamType::Str,
+                        false,
+                        "Trusted Ed25519 pubkey file",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("health_confirm"),
+                description: String::from("Confirm active A/B system slot as healthy"),
+                required_action: ActionMask::ADMIN,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("slot_rollback"),
+                description: String::from(
+                    "Roll back an unconfirmed/unhealthy A/B slot atomically to the previous healthy slot",
+                ),
+                required_action: ActionMask::ROLLBACK,
                 params: Vec::new(),
             },
         ],
@@ -1331,6 +1410,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("pkg", "install") => self.exec_pkg_install(req, tick),
             ("pkg", "rollback") => self.exec_pkg_rollback(req),
             ("pkg", "list") => self.exec_pkg_list(),
+            ("pkg", "repo_list") => self.exec_pkg_repo_list(req),
+            ("pkg", "fetch") => self.exec_pkg_fetch(req),
+            ("pkg", "slots") => self.exec_pkg_slots(),
+            ("pkg", "upgrade") => self.exec_pkg_upgrade(req, tick),
+            ("pkg", "health_confirm") => self.exec_pkg_health_confirm(),
+            ("pkg", "slot_rollback") => self.exec_pkg_slot_rollback(),
             ("net", "info") => self.exec_net_info(),
             ("net", "load_trust") => self.exec_net_load_trust(req),
             ("net", "allow_egress") => self.exec_net_allow_egress(req),
@@ -1847,6 +1932,269 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         let payload = Value::Map(vec![(String::from("packages"), Value::List(packages))]);
         Ok((None, payload, String::from(RECEIPT_DIR)))
+    }
+
+    fn load_pkg_trusted_pubkeys(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<Vec<[u8; 32]>, ExecFailure> {
+        let pubkey_raw = optional_str_arg(req, "pubkey_path")?.unwrap_or(DEFAULT_PKG_PUBKEY_PATH);
+        let pubkey_path = normalize_workspace_path(pubkey_raw)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+        let pubkey_bytes = self.fs.read_file(&pubkey_path).map_err(|err| {
+            ExecFailure::with_detail(map_vfs_error(err), "missing_trusted_pubkey")
+        })?;
+        if pubkey_bytes.is_empty() || !pubkey_bytes.len().is_multiple_of(32) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_trusted_pubkey",
+            ));
+        }
+        Ok(pubkey_bytes.as_chunks::<32>().0.to_vec())
+    }
+
+    fn fetch_signed_repo_index(
+        &mut self,
+        host: &str,
+        port: u16,
+        path: &str,
+        ip: Option<[u8; 4]>,
+        trusted: &[[u8; 32]],
+    ) -> Result<RepoIndex, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let resp = net
+            .https_request(HttpMethod::Get, host, ip, port, path, &[])
+            .map_err(ExecFailure::from_net)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(ExecFailure::with_detail(
+                RBusError::NotFound,
+                "repo_http_error",
+            ));
+        }
+        RepoIndex::decode_and_verify(&resp.body, trusted).map_err(map_pkg_error)
+    }
+
+    fn exec_pkg_repo_list(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        let trusted = self.load_pkg_trusted_pubkeys(req)?;
+        let index = self.fetch_signed_repo_index(host, port, path, ip, &trusted)?;
+        let entries: Vec<Value> = index
+            .entries
+            .iter()
+            .map(|e| {
+                Value::Map(vec![
+                    (String::from("name"), Value::Str(e.name.clone())),
+                    (String::from("version"), Value::Str(e.version.clone())),
+                    (String::from("path"), Value::Str(e.path.clone())),
+                    (String::from("size"), Value::U64(e.size_bytes)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            (String::from("channel"), Value::Str(index.channel)),
+            (String::from("entries"), Value::List(entries)),
+        ]);
+        Ok((None, payload, format!("https://{host}:{port}{path}")))
+    }
+
+    fn exec_pkg_fetch(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let index_path = require_str_arg(req, "index_path")?;
+        let pkg_name = require_str_arg(req, "name")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        let default_dest = format!("/packages/{pkg_name}.rpkg");
+        let dest_raw = optional_str_arg(req, "dest")?.unwrap_or(&default_dest);
+        let dest_path = normalize_workspace_path(dest_raw)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+
+        let trusted = self.load_pkg_trusted_pubkeys(req)?;
+        let index = self.fetch_signed_repo_index(host, port, index_path, ip, &trusted)?;
+        let entry = index
+            .find(pkg_name)
+            .cloned()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "pkg_not_in_repo"))?;
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let resp = net
+            .https_request(HttpMethod::Get, host, ip, port, &entry.path, &[])
+            .map_err(ExecFailure::from_net)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(ExecFailure::with_detail(
+                RBusError::NotFound,
+                "pkg_http_error",
+            ));
+        }
+        entry.verify_bytes(&resp.body).map_err(map_pkg_error)?;
+        let verified = Package::decode_and_verify(&resp.body, &trusted).map_err(map_pkg_error)?;
+        if verified.name != entry.name || verified.version != entry.version {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "pkg_manifest_mismatch",
+            ));
+        }
+
+        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+        let _ = pkg_fs.mkdir("/packages");
+        pkg_fs
+            .write_file(&dest_path, &resp.body, false)
+            .map_err(map_pkg_error)?;
+        self.versions.clear();
+
+        let payload = Value::Map(vec![
+            (String::from("name"), Value::Str(verified.name)),
+            (String::from("version"), Value::Str(verified.version)),
+            (String::from("dest"), Value::Str(dest_path.clone())),
+            (String::from("bytes"), Value::U64(resp.body.len() as u64)),
+        ]);
+        Ok((None, payload, dest_path))
+    }
+
+    fn format_slots_payload(slots: &SystemSlots) -> Value {
+        Value::Map(vec![
+            (
+                String::from("active_slot"),
+                Value::Str(String::from(slots.active_slot.as_str())),
+            ),
+            (
+                String::from("active_version"),
+                Value::Str(slots.active_version.clone()),
+            ),
+            (
+                String::from("pending_slot"),
+                Value::Str(
+                    slots
+                        .pending_slot
+                        .map(|s| String::from(s.as_str()))
+                        .unwrap_or_else(|| String::from("-")),
+                ),
+            ),
+            (
+                String::from("rollback_snapshot"),
+                Value::Str(
+                    slots
+                        .rollback_snapshot
+                        .clone()
+                        .unwrap_or_else(|| String::from("-")),
+                ),
+            ),
+            (
+                String::from("health_confirmed"),
+                Value::Bool(slots.health_confirmed),
+            ),
+            (String::from("upgrade_seq"), Value::U64(slots.upgrade_seq)),
+        ])
+    }
+
+    fn load_system_slots(&mut self) -> Result<SystemSlots, ExecFailure> {
+        match self.fs.read_file(SLOTS_META_PATH) {
+            Ok(bytes) => SystemSlots::decode(&bytes).map_err(map_pkg_error),
+            Err(VfsError::NotFound) => Ok(SystemSlots::default()),
+            Err(err) => Err(ExecFailure::with_detail(
+                map_vfs_error(err),
+                "slots_read_failed",
+            )),
+        }
+    }
+
+    fn exec_pkg_slots(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let slots = self.load_system_slots()?;
+        Ok((
+            None,
+            Self::format_slots_payload(&slots),
+            String::from("service:pkg"),
+        ))
+    }
+
+    fn exec_pkg_upgrade(
+        &mut self,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let raw_pkg_path = require_str_arg(req, "path")?;
+        let pkg_path = normalize_workspace_path(raw_pkg_path)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+        let trusted = self.load_pkg_trusted_pubkeys(req)?;
+        let pkg_bytes = self
+            .fs
+            .read_file(&pkg_path)
+            .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "package_not_found"))?;
+
+        let mut slots = self.load_system_slots()?;
+        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+        let _receipt = slots
+            .stage_and_activate_upgrade(
+                &mut pkg_fs,
+                &mut self.pkg_manager,
+                &pkg_bytes,
+                &trusted,
+                tick,
+            )
+            .map_err(map_pkg_error)?;
+        self.versions.clear();
+        Ok((None, Self::format_slots_payload(&slots), pkg_path))
+    }
+
+    fn exec_pkg_health_confirm(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let mut slots = self.load_system_slots()?;
+        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+        slots.confirm_health(&mut pkg_fs).map_err(map_pkg_error)?;
+        self.versions.clear();
+        Ok((
+            None,
+            Self::format_slots_payload(&slots),
+            String::from("service:pkg"),
+        ))
+    }
+
+    fn exec_pkg_slot_rollback(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let mut slots = self.load_system_slots()?;
+        let rolled = {
+            let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+            slots
+                .rollback_slot(&mut pkg_fs, &self.pkg_manager)
+                .map_err(map_pkg_error)?
+        };
+        let restored = self.load_system_slots()?;
+        self.versions.clear();
+        self.idempotency.clear();
+        let payload = Value::Map(vec![
+            (String::from("rolled_snapshot"), Value::Str(rolled.clone())),
+            (
+                String::from("active_slot"),
+                Value::Str(String::from(restored.active_slot.as_str())),
+            ),
+            (
+                String::from("active_version"),
+                Value::Str(restored.active_version.clone()),
+            ),
+            (
+                String::from("health_confirmed"),
+                Value::Bool(restored.health_confirmed),
+            ),
+        ]);
+        Ok((None, payload, rolled))
     }
 
     fn exec_net_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
@@ -3867,7 +4215,20 @@ mod tests {
 
         let pkg = reg.describe("pkg").unwrap();
         let pkg_actions: Vec<&str> = pkg.actions.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(pkg_actions, vec!["install", "rollback", "list"]);
+        assert_eq!(
+            pkg_actions,
+            vec![
+                "install",
+                "rollback",
+                "list",
+                "repo_list",
+                "fetch",
+                "slots",
+                "upgrade",
+                "health_confirm",
+                "slot_rollback"
+            ]
+        );
 
         let net = reg.describe("net").unwrap();
         let net_actions: Vec<&str> = net.actions.iter().map(|a| a.name.as_str()).collect();

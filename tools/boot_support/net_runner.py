@@ -681,6 +681,69 @@ class LocalNtpServer:
         self._thread.join(timeout=2.0)
 
 
+def _build_repo_fixtures(mkfs_bin, work_dir):
+    """Build Ed25519-signed `sys-update.rpkg`, signed `index.sig`, and tampered `tampered.sig`."""
+    work = Path(work_dir)
+    rel_src = work / "release.txt"
+    rel_src.write_bytes(b"RusticOS 0.2.0-slotB\n")
+    sys_rpkg = work / "sys-update.rpkg"
+    subprocess.run(
+        [
+            str(mkfs_bin),
+            "pkg-sign",
+            str(sys_rpkg),
+            "--seed-hex",
+            PKG_SIGNING_SEED_HEX,
+            "--name",
+            "sys-update",
+            "--version",
+            "0.2.0",
+            "--file",
+            f"/etc/sys/release.txt={rel_src}",
+        ],
+        check=True,
+    )
+    repo_index = work / "index.sig"
+    subprocess.run(
+        [
+            str(mkfs_bin),
+            "repo-sign",
+            str(repo_index),
+            "--seed-hex",
+            PKG_SIGNING_SEED_HEX,
+            "--channel",
+            "stable",
+            "--entry",
+            f"sys-update|0.2.0|/repo/sys-update.rpkg|{sys_rpkg}",
+        ],
+        check=True,
+    )
+    index_bytes = repo_index.read_bytes()
+    # Flip 1 hex digit inside the trailing signature line to prove tampered index rejection.
+    tampered = bytearray(index_bytes)
+    flip_idx = len(tampered) - 2
+    tampered[flip_idx] = ord("0") if tampered[flip_idx] != ord("0") else ord("1")
+    return {
+        "rpkg": sys_rpkg.read_bytes(),
+        "index": index_bytes,
+        "tampered": bytes(tampered),
+    }
+
+
+def _make_valid_fixture_handler(repo_fixtures=None):
+    def handler(method, path, headers, body):
+        if repo_fixtures is not None and method == "GET":
+            if path == "/repo/index.sig":
+                return "200 OK", ["Content-Type: text/plain"], repo_fixtures["index"]
+            if path == "/repo/tampered.sig":
+                return "200 OK", ["Content-Type: text/plain"], repo_fixtures["tampered"]
+            if path == "/repo/sys-update.rpkg":
+                return "200 OK", ["Content-Type: application/octet-stream"], repo_fixtures["rpkg"]
+        return _valid_fixture_handler(method, path, headers, body)
+
+    return handler
+
+
 def _valid_fixture_handler(method, path, _headers, body):
     if method == "GET" and path == "/hello":
         return "200 OK", ["Content-Type: text/plain"], HELLO_BODY.encode("utf-8")
@@ -856,10 +919,36 @@ def verify_net_host_oracle(disk_path, mkfs_bin):
             f"got {rolled.stdout!r}"
         )
 
+    slots_cat = subprocess.run(
+        [str(mkfs_bin), "cat", str(disk_path), "/etc/sys/slots.meta"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if (
+        slots_cat.returncode != 0
+        or "active_slot=B" not in slots_cat.stdout
+        or "active_version=0.2.0" not in slots_cat.stdout
+        or "health_confirmed=1" not in slots_cat.stdout
+    ):
+        raise RuntimeError(
+            f"host oracle /etc/sys/slots.meta mismatch (rc={slots_cat.returncode}): {slots_cat.stdout!r}"
+        )
+    rel_cat = subprocess.run(
+        [str(mkfs_bin), "cat", str(disk_path), "/etc/sys/release.txt"],
+        capture_output=True,
+        check=False,
+    )
+    if rel_cat.returncode != 0 or rel_cat.stdout != b"RusticOS 0.2.0-slotB\n":
+        raise RuntimeError(
+            f"host oracle /etc/sys/release.txt mismatch (rc={rel_cat.returncode}): {rel_cat.stdout!r}"
+        )
+
     return {
         "fsck_ok": True,
         "agent_task_persisted": True,
         "pkg_rolled_back_clean": True,
+        "ab_slot_b_confirmed": True,
         "agent_task_bytes": len(task.stdout),
     }
 
@@ -1033,6 +1122,61 @@ def execute_net_mission(shell, ports, epoch_secs, deadline):
         raise RuntimeError(f"package file still present after rollback:\n{post_rb_cat}")
     checks["pkg_file_removed"] = True
 
+    # 8. M18: Ed25519-signed HTTPS package repository + atomic A/B CoW upgrade/rollback/health-confirm.
+    tampered_repo = shell.run_command(
+        f"pkg repo-list fixture.rustic.test {ports['valid']} /repo/tampered.sig 10.0.2.2",
+        deadline,
+    )
+    if "invalid_signature" not in tampered_repo:
+        raise RuntimeError(f"M18 tampered repo index not rejected:\n{tampered_repo}")
+    checks["m18_repo_tamper_rejected"] = True
+
+    repo_list = shell.run_command(
+        f"pkg repo-list fixture.rustic.test {ports['valid']} /repo/index.sig 10.0.2.2",
+        deadline,
+    )
+    if "repo channel=stable" not in repo_list or "sys-update 0.2.0" not in repo_list:
+        raise RuntimeError(f"M18 signed repo-list failed:\n{repo_list}")
+    checks["m18_repo_listed"] = True
+
+    fetch_out = shell.run_command(
+        f"pkg fetch fixture.rustic.test {ports['valid']} /repo/index.sig sys-update 10.0.2.2",
+        deadline,
+    )
+    if "fetched sys-update 0.2.0 -> /packages/sys-update.rpkg" not in fetch_out:
+        raise RuntimeError(f"M18 signed HTTPS pkg fetch failed:\n{fetch_out}")
+    checks["m18_pkg_fetched"] = True
+
+    slots_init = shell.run_command("pkg slots", deadline)
+    if "active=A" not in slots_init or "health=confirmed" not in slots_init:
+        raise RuntimeError(f"M18 initial slots state invalid:\n{slots_init}")
+
+    upg1 = shell.run_command("pkg upgrade /packages/sys-update.rpkg", deadline)
+    if "upgraded slot=B version=0.2.0 health=pending" not in upg1:
+        raise RuntimeError(f"M18 A->B upgrade failed:\n{upg1}")
+    rel1 = shell.run_command("cat /etc/sys/release.txt", deadline)
+    if "RusticOS 0.2.0-slotB" not in rel1:
+        raise RuntimeError(f"M18 upgraded release file missing:\n{rel1}")
+
+    slot_rb = shell.run_command("pkg slot-rollback", deadline)
+    if "slot rolled back active=A version=0.1.0" not in slot_rb:
+        raise RuntimeError(f"M18 A/B slot rollback failed:\n{slot_rb}")
+    rel_gone = shell.run_command("cat /etc/sys/release.txt", deadline)
+    if "RusticOS 0.2.0-slotB" in rel_gone:
+        raise RuntimeError(f"M18 release file survived slot rollback:\n{rel_gone}")
+    checks["m18_ab_rollback_ok"] = True
+
+    upg2 = shell.run_command("pkg upgrade /packages/sys-update.rpkg", deadline)
+    if "upgraded slot=B version=0.2.0 health=pending" not in upg2:
+        raise RuntimeError(f"M18 second A->B upgrade failed:\n{upg2}")
+    hc = shell.run_command("pkg health-confirm", deadline)
+    if "health confirmed slot=B version=0.2.0" not in hc:
+        raise RuntimeError(f"M18 health-confirm failed:\n{hc}")
+    slots_final = shell.run_command("pkg slots", deadline)
+    if "active=B" not in slots_final or "health=confirmed" not in slots_final:
+        raise RuntimeError(f"M18 final confirmed slots state invalid:\n{slots_final}")
+    checks["m18_ab_confirmed_ok"] = True
+
     clear_out = shell.run_command("net clear", deadline)
     if "egress cleared" not in clear_out:
         raise RuntimeError(f"net clear failed:\n{clear_out}")
@@ -1098,8 +1242,14 @@ def run(
                 "model.rustic.test": "10.0.2.2",
             }
         )
+        pkg_work = temp_root / "pkg-work"
+        pkg_work.mkdir(parents=True, exist_ok=True)
+        repo_fixtures = _build_repo_fixtures(mkfs_path, pkg_work)
+
         ntp_srv = LocalNtpServer(pki["epoch_secs"])
-        valid_srv = LocalHttpsServer(pki["valid_pem"], pki["leaf_key"], _valid_fixture_handler)
+        valid_srv = LocalHttpsServer(
+            pki["valid_pem"], pki["leaf_key"], _make_valid_fixture_handler(repo_fixtures)
+        )
         expired_srv = LocalHttpsServer(
             pki["expired_pem"], pki["leaf_key"], _rejected_cert_handler
         )
@@ -1140,8 +1290,6 @@ def run(
 
             disk = temp_root / "rusticfs-net.raw"
             staging = temp_root / "seed"
-            pkg_work = temp_root / "pkg-work"
-            pkg_work.mkdir(parents=True, exist_ok=True)
             prepare_net_disk(
                 disk,
                 mkfs_path,

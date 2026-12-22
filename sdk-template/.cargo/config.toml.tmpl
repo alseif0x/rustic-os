@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "--cfg", "sha2_backend=\"soft\"",
+    "-C", "link-arg=-Tlinker.ld",
+    "-C", "link-arg=--build-id=none",
+    "-C", "link-arg=--no-pie",
+]

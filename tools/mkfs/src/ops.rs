@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustic_crypto::{ed25519_public_from_seed, sha256};
-use rustic_pkg::{Package, PkgFile};
+use rustic_pkg::{Package, PkgFile, RepoEntry, RepoIndex};
 use rustic_rusticfs::{
     BLOCK_SIZE, BlockDevice, EncryptedBlockDevice, FileKind, FsStats, FsckReport, RusticFs,
     SnapshotInfo,
@@ -511,6 +511,90 @@ pub fn write_pubkey(seed_hex: &str, out_path: &Path) -> Result<[u8; 32], MkfsErr
     }
     fs::write(out_path, pubkey)?;
     Ok(pubkey)
+}
+
+/// Entry specification passed to `rustic-mkfs repo-sign`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoEntrySpec {
+    pub name: String,
+    pub version: String,
+    pub url_path: String,
+    pub host_rpkg: std::path::PathBuf,
+}
+
+/// Summary returned by [`sign_repo_index`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoSignReport {
+    pub channel: String,
+    pub entry_count: usize,
+    pub index_bytes: usize,
+    pub signer_pubkey: [u8; 32],
+}
+
+/// Summary returned by [`verify_package`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkgVerifyReport {
+    pub name: String,
+    pub version: String,
+    pub file_count: usize,
+    pub payload_sha256: [u8; 32],
+}
+
+/// Builds and signs a canonical `RUSTREPO1` Ed25519 repository index and writes it to `out_path`.
+pub fn sign_repo_index(
+    out_path: &Path,
+    seed_hex: &str,
+    channel: &str,
+    specs: &[RepoEntrySpec],
+) -> Result<RepoSignReport, MkfsError> {
+    let seed = parse_seed_hex(seed_hex)?;
+    let mut entries = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let bytes = fs::read(&spec.host_rpkg)?;
+        let digest = sha256(&bytes);
+        entries.push(RepoEntry {
+            name: spec.name.clone(),
+            version: spec.version.clone(),
+            path: spec.url_path.clone(),
+            sha256: digest,
+            size_bytes: bytes.len() as u64,
+        });
+    }
+    let idx = RepoIndex::create_signed(&seed, channel, entries)
+        .map_err(|err| MkfsError::Message(format!("repo signing failed: {err}")))?;
+    let encoded = idx.encode();
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_path, &encoded)?;
+    Ok(RepoSignReport {
+        channel: idx.channel,
+        entry_count: idx.entries.len(),
+        index_bytes: encoded.len(),
+        signer_pubkey: idx.signer_pubkey,
+    })
+}
+
+/// Verifies a signed `RUSTPKG1` archive against a trusted 32-byte Ed25519 public key file.
+pub fn verify_package(pkg_path: &Path, pubkey_path: &Path) -> Result<PkgVerifyReport, MkfsError> {
+    let pk_bytes = fs::read(pubkey_path)?;
+    if pk_bytes.is_empty() || !pk_bytes.len().is_multiple_of(32) {
+        return Err(MkfsError::Message(String::from(
+            "trusted pubkey file must be a positive multiple of 32 bytes",
+        )));
+    }
+    let trusted: Vec<[u8; 32]> = pk_bytes.as_chunks::<32>().0.to_vec();
+    let pkg_bytes = fs::read(pkg_path)?;
+    let pkg = Package::decode_and_verify(&pkg_bytes, &trusted)
+        .map_err(|err| MkfsError::Message(format!("package verification failed: {err}")))?;
+    Ok(PkgVerifyReport {
+        name: pkg.name,
+        version: pkg.version,
+        file_count: pkg.files.len(),
+        payload_sha256: pkg.payload_sha256,
+    })
 }
 
 /// Builds and signs a canonical `RUSTPKG1` Ed25519 package archive and writes it to `out_path`.

@@ -54,6 +54,11 @@ def verify_net_evidence(checks):
         "pkg_listed",
         "pkg_rolled_back",
         "pkg_file_removed",
+        "m18_repo_tamper_rejected",
+        "m18_repo_listed",
+        "m18_pkg_fetched",
+        "m18_ab_rollback_ok",
+        "m18_ab_confirmed_ok",
         "egress_cleared",
     )
     if any(checks.get(key) is not True for key in required_true):
