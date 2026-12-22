@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure physical ownership and page policy; no CPU instructions or pointer access.
 mod frames;
+pub mod kheap;
 mod page;
 
 pub use frames::{FrameAllocator, FrameError};

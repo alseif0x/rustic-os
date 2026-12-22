@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Explicit, bounded user memory. There is no global allocator and no `alloc`.
+//! Explicit, bounded user memory plus the guest `#[global_allocator]`.
 //!
 //! Responsibilities stay separated: the kernel owns frames and page tables,
 //! [`raw`] is the typed syscall boundary for mapping, [`allocator`] is pure
-//! block policy inside one region, and [`Heap`] is the guest object that owns a
-//! mapped run and delegates to both. Application data belongs to the caller.
+//! block policy inside one region, [`Heap`] is the guest object that owns a
+//! mapped run and delegates to both, and the guest-only global allocator wraps
+//! [`Heap`] for Rust's `alloc` collections. Application data belongs to the caller.
 //!
 //! Window base, window size and the per-process page limit are kernel policy
 //! and are read at runtime with [`raw::query`]; nothing here hardcodes them.
 pub mod allocator;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod global;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod heap;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

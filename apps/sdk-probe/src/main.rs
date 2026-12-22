@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #![no_std]
 #![no_main]
+
+extern crate alloc;
+
 mod exchange;
 mod heap;
 use rustic_sdk::process;

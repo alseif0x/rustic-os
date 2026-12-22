@@ -36,7 +36,10 @@ fn round_robin_requires_suspend_and_skips_exited_slots() {
 
 #[test]
 fn capacity_and_repeated_reaping_do_not_reuse_identity() {
+    assert_eq!(CAPACITY, 256);
     let mut table = Table::new();
+    assert_eq!(table.schedule(), Ok(None));
+    assert_eq!(table.pid_at(0), None);
     let mut ids = Vec::new();
     for _ in 0..CAPACITY {
         ids.push(table.create().unwrap().1);

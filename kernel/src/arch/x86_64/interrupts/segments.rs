@@ -38,14 +38,15 @@ static mut TSS: Tss = Tss {
     reserved3: 0,
     iomap: size_of::<Tss>() as u16,
 };
-static mut GDT: [u64; 7] = [
+static mut GDT: [u64; 8] = [
     0,
     0x00af_9a00_0000_ffff,
     0x00cf_9200_0000_ffff,
     0,
-    0,
-    0x00af_fa00_0000_ffff,
     0x00cf_f200_0000_ffff,
+    0x00af_fa00_0000_ffff,
+    0,
+    0,
 ];
 
 #[repr(C, packed)]
@@ -71,26 +72,40 @@ pub(super) unsafe fn initialize() {
     // SAFETY: Unique bootstrap owner; no references to packed/static mutable fields
     // escape. Tables and emergency stack remain mapped for the kernel lifetime.
     unsafe {
-        core::ptr::addr_of_mut!(TSS.rsp).write_unaligned([
-            core::ptr::addr_of!(USER_STACK) as u64 + size_of::<Stack>() as u64,
-            0,
-            0,
-        ]);
+        core::ptr::addr_of_mut!(TSS.rsp).write_unaligned([user_stack_top(), 0, 0]);
         core::ptr::addr_of_mut!(TSS.ist).write_unaligned([stack_top, 0, 0, 0, 0, 0, 0]);
-        core::ptr::addr_of_mut!(GDT[3]).write(
+        core::ptr::addr_of_mut!(GDT[6]).write(
             limit | ((base & 0xff_ffff) << 16) | (0x89 << 40) | ((base & 0xff00_0000) << 32),
         );
-        core::ptr::addr_of_mut!(GDT[4]).write(base >> 32);
+        core::ptr::addr_of_mut!(GDT[7]).write(base >> 32);
         let descriptor = Descriptor {
-            limit: (size_of::<[u64; 7]>() - 1) as u16,
+            limit: (size_of::<[u64; 8]>() - 1) as u16,
             base: core::ptr::addr_of!(GDT) as u64,
         };
         core::arch::asm!(
-            "lgdt [{table}]", "push 0x08", "lea rax, [rip + 2f]", "push rax", "retfq",
-            "2:", "mov ax, 0x10", "mov ds, ax", "mov es, ax", "mov ss, ax",
-            "mov ax, 0x18", "ltr ax", table = in(reg) &descriptor, out("rax") _,
+            "lgdt [{table}]",
+            "push 0x08",
+            "lea rax, [rip + 2f]",
+            "push rax",
+            "retfq",
+            "2:",
+            "mov ax, 0x10",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov ss, ax",
+            "xor eax, eax",
+            "mov fs, ax",
+            "mov gs, ax",
+            "mov ax, 0x30",
+            "ltr ax",
+            table = in(reg) &descriptor,
+            out("rax") _,
         );
     }
+}
+
+pub(super) fn user_stack_top() -> u64 {
+    core::ptr::addr_of!(USER_STACK) as u64 + size_of::<Stack>() as u64
 }
 
 pub(super) fn user_guard() -> u64 {

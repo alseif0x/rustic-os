@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::super::application::{self, Error};
 use super::{Exit, Manager, Memory, State};
+use alloc::vec::Vec;
 use rustic_abi::application as abi;
 use sha2::{Digest, Sha256};
 
@@ -50,9 +51,9 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         application::launch(manager, memory, MANIFEST, "sdk-probe.elf", ELF, 0),
         Err(Error::Denied)
     ));
-    let pids_before: [Option<rustic_kernel::process::lifecycle::Pid>;
-        rustic_kernel::process::lifecycle::CAPACITY] =
-        core::array::from_fn(|slot| manager.table.pid_at(slot));
+    let pids_before: Vec<_> = (0..rustic_kernel::process::lifecycle::CAPACITY)
+        .map(|slot| manager.table.pid_at(slot))
+        .collect();
     let mut mismatched = [0; abi::SIZE];
     mismatched.copy_from_slice(MANIFEST);
     mismatched[96] ^= 1;
@@ -68,9 +69,9 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         Err(Error::ArtifactDigest)
     ));
     assert_eq!(memory.free_frames(), before);
-    let pids_after: [Option<rustic_kernel::process::lifecycle::Pid>;
-        rustic_kernel::process::lifecycle::CAPACITY] =
-        core::array::from_fn(|slot| manager.table.pid_at(slot));
+    let pids_after: Vec<_> = (0..rustic_kernel::process::lifecycle::CAPACITY)
+        .map(|slot| manager.table.pid_at(slot))
+        .collect();
     assert_eq!(pids_after, pids_before);
     let mut empty_elf_manifest = [0; abi::SIZE];
     empty_elf_manifest.copy_from_slice(MANIFEST);
@@ -139,17 +140,16 @@ struct Summary {
 /// `apps/sdk-probe/src/heap.rs` and is not an ABI.
 fn memory_summary(report: u64) -> Summary {
     assert_eq!(report >> 56, 0x48, "memory summary tag");
-    assert_eq!(report >> 32 & 0xff, 0, "user pages still mapped at exit");
-    assert_eq!(report & 0xff0, 0, "reserved summary bits");
+    assert_eq!(report >> 24 & 0xff, 0, "user pages still mapped at exit");
     assert_eq!(
-        report & 0xf,
-        0xf,
-        "over-limit growth refused, block reused, fresh pages zeroed, foreign unmap refused"
+        report & 0x1f,
+        0x1f,
+        "over-limit growth refused, block reused, fresh pages zeroed, foreign unmap refused, global alloc verified"
     );
     let summary = Summary {
-        limit: report >> 48 & 0xff,
-        peak_pages: report >> 40 & 0xff,
-        peak_bytes: report >> 12 & 0xf_ffff,
+        limit: report >> 40 & 0xffff,
+        peak_pages: report >> 32 & 0xff,
+        peak_bytes: report >> 5 & 0x7_ffff,
     };
     assert!(summary.peak_pages > 1, "the heap never grew");
     assert!(summary.limit >= summary.peak_pages, "peak above the limit");

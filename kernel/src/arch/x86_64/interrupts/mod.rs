@@ -13,6 +13,7 @@ mod tests;
 mod user;
 mod user_cpu;
 
+pub(crate) use super::fpu::FpuState;
 pub(crate) use frame::Frame;
 pub(crate) use user::Event as UserEvent;
 pub(crate) use user::run as run_user;
@@ -46,10 +47,13 @@ pub(crate) fn initialize() -> Option<Controller> {
         return None;
     }
     let guard = Mask::acquire();
-    user_cpu::initialize();
     // SAFETY: Unique R0 bootstrap CPU, IF=0; static storage lives forever.
+    // GDT and per-CPU GS base are installed before enabling SYSCALL or IDT.
     unsafe {
         segments::initialize();
+        super::percpu::initialize(segments::user_stack_top());
+        user_cpu::initialize();
+        super::fpu::enable_hardware();
         table::initialize();
     }
     pic::initialize();

@@ -18,10 +18,8 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) -> usize {
         ("stack-guard", 2, STACK_GUARD, 14, 4),
         ("privileged-cli", 5, 0, 13, 0),
         ("invalid-opcode", 6, 0, 6, 0),
-        ("unsupported-fp", 7, 0, 7, 0),
         ("kernel-gate", 8, 0, 13, 0x40a),
         ("invalid-return", 9, 0, 13, 0),
-        ("disabled-syscall", 11, 0, 6, 0),
         ("port-io", 12, 0, 13, 0),
         ("privileged-halt", 13, 0, 13, 0),
     ];

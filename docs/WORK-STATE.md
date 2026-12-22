@@ -6,8 +6,8 @@ Updated 2026-12-22. Replace this checkpoint rather than appending historical log
 
 ## Active Checkpoint — Architecture v2 Reset (M0)
 
-- **Active branch:** `redesign/v2`
-- **Active milestone:** **M0 — Clean Reset & Constitution v2** (see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
+- **Active branch:** `redesign/v2` (Draft PR #122)
+- **Active milestone:** **M1 — Modern Multi-Core Capability Kernel & IPC** (M0 complete; **M1.1 complete**, starting **M1.2**; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -38,13 +38,15 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - `bash tools/check-failure.sh`: failure propagation verified.
   - `python3 -m unittest discover -s tools/tests`: 53/53 passed in 0.04 s.
   - `python3 tools/boot.py test --timeout 30`: all 19 UEFI/QEMU boot scenarios verified in **2m 13.7s** (including interactive `shell` verifying `help`, `echo hello-v2`, `ps`, `uptime`, `exit` with zero leaked frames: `free_before=52277 free_after=52277`).
-- **CI status:** `redesign/v2` pushed for remote GitHub Actions verification; M0 is locally green and proceeding into **M1**.
-- **Honest scope boundary:** M1–M5 capabilities (SMP, kernel `alloc`, `SYSCALL/SYSRET`, `FXSAVE/XSAVE`, user threads, VMOs, Ring-3 drivers, VFS/`RusticFS`/`FAT32`, `x86_64-unknown-rustic` `std`, `RBus`, MCP, networking/TLS, signed packages, semantic compositor, and browser) are **designed and planned only** — M1 implementation starts next.
+- **Observed local M1.1 checks (Ubuntu 26.04, QEMU 10.2.1, OVMF 2025.11-3ubuntu7.4):**
+  - Implemented kernel `alloc` + coalescing multi-region `#[global_allocator]` (`KHeap` + 2 MiB `.bss` bootstrap arena + HHDM `grow_kernel_heap`), quota-bounded dynamic `Vec` tables (`256` processes, `512` IPC channels, `1024` handles, `128`/owner, 64 MiB user heap window / 16 MiB per-process quota), guest `#[global_allocator]` in `crates/sdk`, x86_64 `SYSCALL` entry (`IA32_STAR`/`LSTAR`/`FMASK`, `SWAPGS`, per-CPU `CpuLocal`), and per-process `FXSAVE64`/`FXRSTOR64` FPU/SSE context switching.
+  - `cargo xtask check`: passed (host + guest Clippy `-D warnings`, all unit tests including `kheap`, `handles`, `ipc`, `process_heap`, `process_lifecycle`, `sdk` memory allocator).
+  - `python3 -m unittest discover -s tools/tests`: 53/53 passed in 0.04 s.
+  - `python3 tools/boot.py test --timeout 30`: all 19 UEFI/QEMU boot scenarios verified in **2m 33.8s** (`syscall=1 fpu=1 slots=256`, `sdk-probe` `alloc::Vec`/`String` multi-page growth and full reclamation `heap_final_pages=0`, interactive `shell` over `SYSCALL` with zero leaked frames).
+- **Honest scope boundary:** M1.2 (VMOs, zero-copy shared-memory IPC rings, user threads), M1.3 (ACPI/LAPIC/IOAPIC/SMP, PCIe ECAM/MSI-X, Ring-3 `virtio-blk`), and M2–M5 remain pending.
 
-## Next Milestone — M1
+## Next Increment — M1.2
 
-After M0 closes green:
-1. Introduce kernel `alloc` and quota-bounded dynamic process/thread/IPC/handle tables.
-2. Implement ACPI `MADT`/`MCFG` parsing, `LAPIC`/`IOAPIC`/`TSC`, and multi-vCPU SMP bring-up with TLB shootdowns.
-3. Add `SYSCALL/SYSRET`, `FXSAVE/XSAVE`, user threads, and VMOs with zero-copy shared-memory IPC rings and handle transfer.
-4. Implement PCIe `ECAM` discovery, `MSI-X`, and Ring-3 hardware-capability isolation, then bring up the first Ring-3 modern VirtIO 1.0 `virtio-blk` driver.
+1. Add kernel `Vmo` objects with refcounted physical frames, capability handles (`VmoRights`), cross-process mapping (`0x2000_0000..0x4000_0000`), and lock-free SPSC shared-memory IPC rings (`crates/abi` + `crates/sdk`).
+2. Split `Process` (address space, quotas, handles) from `Thread` (per-thread `Frame`, `FpuState`, stack, `FS_BASE` TLS) with `THREAD_SPAWN`/`THREAD_EXIT`/`THREAD_JOIN` syscalls.
+3. Verify zero-copy VMO transfer + shared-memory ring throughput and multi-threaded execution in QEMU UEFI before moving to M1.3 (ACPI, LAPIC/IOAPIC, SMP, PCIe ECAM, Ring-3 `virtio-blk`).

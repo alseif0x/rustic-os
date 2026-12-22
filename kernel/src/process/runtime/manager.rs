@@ -4,20 +4,24 @@ use super::{
     record::Process,
     syscall::{self, Action},
 };
-use crate::arch::{interrupts::Frame, memory::Memory};
+use crate::arch::{
+    interrupts::{FpuState, Frame, Mask, UserEvent},
+    memory::Memory,
+};
+use alloc::vec::Vec;
 use rustic_kernel::{
     ipc::Broker,
     process::{
         elf,
         heap::Region,
-        lifecycle::{CAPACITY, Exit, Pid, State, Table},
+        lifecycle::{Exit, Pid, State, Table},
     },
 };
 
 pub(super) struct Manager {
     pub(super) session: super::native::Session,
     pub(super) table: Table,
-    pub(super) processes: [Option<Process>; CAPACITY],
+    pub(super) processes: Vec<Option<Process>>,
     pub(super) broker: Broker,
     pub(super) block: super::block::Service,
 }
@@ -27,7 +31,7 @@ impl Manager {
         Self {
             session: Default::default(),
             table: Table::new(),
-            processes: [const { None }; CAPACITY],
+            processes: Vec::new(),
             broker: Broker::new(),
             block: super::block::Service::new(),
         }
@@ -48,12 +52,16 @@ impl Manager {
                 return Err(error);
             }
         };
+        if self.processes.len() <= slot {
+            self.processes.resize_with(slot + 1, || None);
+        }
         self.processes[slot] = Some(Process {
             parent: 0,
             program: 0,
             space: loaded.space,
             heap: Region::new(),
             frame: Frame::user(loaded.entry, elf::STACK_TOP, args),
+            fpu: FpuState::initial(),
             preemptions: 0,
             reports: 0,
             last_report: 0,
@@ -81,7 +89,7 @@ impl Manager {
             return Ok(None);
         };
         let process = self.processes[slot].as_mut().expect("scheduled process");
-        let event = memory.run_user(&process.space, &mut process.frame);
+        let event = run_with_fpu(memory, process);
         let action = match event.vector {
             32..=47 => {
                 if event.vector == 32 {
@@ -170,5 +178,20 @@ impl Manager {
             .map_err(Error::Memory)?;
         self.processes[slot] = None;
         Ok(Some(self.table.reap(pid)?))
+    }
+}
+
+/// Run one user execution slice with interrupts masked around FPU/SSE restore and save.
+fn run_with_fpu(memory: &Memory, process: &mut Process) -> UserEvent {
+    let _mask = Mask::acquire();
+    // SAFETY: Single CPU with IF=0 held by `_mask` across restore, user execution,
+    // and save. Hardware FXSR was enabled in `interrupts::initialize()`, and Ring-0
+    // kernel code is compiled soft-float/no-SIMD so nothing between restore/run/save
+    // clobbers x87/SSE registers.
+    unsafe {
+        process.fpu.restore();
+        let event = memory.run_user(&process.space, &mut process.frame);
+        process.fpu.save();
+        event
     }
 }

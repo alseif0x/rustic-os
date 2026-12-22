@@ -4,10 +4,11 @@ use super::{
     channel::Channel,
     handles::{Endpoint, Table},
 };
+use alloc::vec::Vec;
 use rustic_abi::ipc::{ALL, READ, WRITE};
 
 pub struct Broker {
-    channels: [Option<Channel>; super::CHANNELS],
+    channels: Vec<Option<Channel>>,
     handles: Table,
     next_channel: u64,
 }
@@ -19,7 +20,7 @@ impl Default for Broker {
 impl Broker {
     pub const fn new() -> Self {
         Self {
-            channels: [const { None }; super::CHANNELS],
+            channels: Vec::new(),
             handles: Table::new(0, ALL, rustic_abi::ipc::TRANSFER),
             next_channel: 1,
         }
@@ -31,11 +32,10 @@ impl Broker {
             .expect("live handle owns channel")
     }
     pub fn connect(&mut self, a: u64, b: u64) -> Result<(u64, u64), Error> {
-        let slot = self
-            .channels
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Quota)?;
+        let existing = self.channels.iter().position(Option::is_none);
+        if existing.is_none() && self.channels.len() >= super::CHANNELS {
+            return Err(Error::Quota);
+        }
         let next = self.next_channel.checked_add(1).ok_or(Error::Quota)?;
         let endpoint = Endpoint {
             channel: self.next_channel,
@@ -56,7 +56,11 @@ impl Broker {
                 return Err(error.into());
             }
         };
-        self.channels[slot] = Some(Channel::new(self.next_channel));
+        let channel = Some(Channel::new(self.next_channel));
+        match existing {
+            Some(slot) => self.channels[slot] = channel,
+            None => self.channels.push(channel),
+        }
         self.next_channel = next;
         Ok((first, second))
     }

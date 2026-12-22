@@ -17,13 +17,16 @@ const _: () = assert!(core::mem::size_of::<Frame>() == 176);
 const _: () = assert!(core::mem::offset_of!(Frame, vector) == 120);
 const _: () = assert!(core::mem::offset_of!(Frame, rip) == 136);
 
+const USER_CS: u64 = 0x2b;
+const USER_SS: u64 = 0x23;
+
 impl Frame {
     pub(crate) fn user(entry: u64, stack: u64, args: [u64; 3]) -> Self {
         let mut frame = Self {
             rip: entry,
             rsp: stack,
-            cs: 0x2b,
-            ss: 0x33,
+            cs: USER_CS,
+            ss: USER_SS,
             flags: 0x202,
             ..Self::default()
         };
@@ -47,8 +50,8 @@ impl Frame {
         self.registers[11] = args[2];
     }
     pub(crate) fn valid_user(&self) -> bool {
-        self.cs == 0x2b
-            && self.ss == 0x33
+        self.cs == USER_CS
+            && self.ss == USER_SS
             && (4096..1 << 47).contains(&self.rip)
             && (4096..1 << 47).contains(&self.rsp)
     }

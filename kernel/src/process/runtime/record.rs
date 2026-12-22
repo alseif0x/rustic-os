@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::arch::{interrupts::Frame, memory::UserSpace};
+use crate::arch::{
+    interrupts::{FpuState, Frame},
+    memory::UserSpace,
+};
 use rustic_kernel::process::heap::Region;
 
 #[derive(Clone, Copy)]
@@ -24,6 +27,7 @@ pub(super) struct Process {
     /// Heap window pages this process owns; dropped with the record on reap.
     pub(super) heap: Region,
     pub(super) frame: Frame,
+    pub(super) fpu: FpuState,
     pub(super) preemptions: u64,
     pub(super) reports: u64,
     pub(super) last_report: u64,

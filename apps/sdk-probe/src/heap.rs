@@ -13,15 +13,16 @@
 //! | Bits | Meaning |
 //! | --- | --- |
 //! | 63:56 | Tag `0x48` |
-//! | 55:48 | Per-process page limit read from the kernel |
-//! | 47:40 | Peak pages this heap held at once |
-//! | 39:32 | Pages still mapped after the heap was dropped |
-//! | 31:12 | Peak bytes committed inside the region |
-//! | 11:4 | Reserved, zero |
+//! | 55:40 | Per-process page limit read from the kernel |
+//! | 39:32 | Peak pages this probe held mapped at once |
+//! | 31:24 | Pages still mapped after all allocations were dropped |
+//! | 23:5 | Peak bytes committed inside the region |
+//! | 4 | Multi-page `alloc::vec::Vec` and `alloc::string::String` verified and reclaimed |
 //! | 3 | An unmap of a run the process does not own was refused |
 //! | 2 | Freshly mapped pages read as zero and were writable |
 //! | 1 | A released block satisfied the identical request again |
 //! | 0 | Growing past the per-process limit returned `Full` |
+use alloc::{string::String, vec::Vec};
 use rustic_sdk::abi::runtime;
 use rustic_sdk::memory::{
     Error, Heap, PAGE,
@@ -33,6 +34,7 @@ const FULL: u64 = 1;
 const REUSE: u64 = 1 << 1;
 const ZEROED: u64 = 1 << 2;
 const GUARDED: u64 = 1 << 3;
+const ALLOC: u64 = 1 << 4;
 /// Repeating byte pattern written over every fresh page.
 const PATTERN: usize = 251;
 
@@ -145,13 +147,56 @@ pub(super) fn run() -> Result<u64, Error> {
             return protocol();
         }
     }
+    let (alloc_pages, alloc_bytes) = verify_global_alloc()?;
+    flags |= ALLOC;
     encode(
         limit,
-        peak_pages,
+        peak_pages.max(alloc_pages),
         raw::query(Query::MappedPages)?,
-        peak_bytes,
+        peak_bytes.max(alloc_bytes),
         flags,
     )
+}
+
+/// Exercises the SDK `#[global_allocator]` with multi-page `Vec` and `String`
+/// allocations, verifying contents across growth and full page reclamation.
+fn verify_global_alloc() -> Result<(u64, usize), Error> {
+    if raw::query(Query::MappedPages)? != 0 {
+        return protocol();
+    }
+    let peak_pages;
+    let peak_bytes;
+    {
+        const COUNT: usize = 3 * (PAGE as usize / core::mem::size_of::<u32>()) + 257;
+        let mut numbers = Vec::with_capacity(COUNT);
+        for index in 0..COUNT {
+            numbers.push((index as u32).wrapping_mul(2_654_435_761) ^ 0xa5a5_5a5a);
+        }
+        let mut text = String::from("rustic-os:");
+        for _ in 0..64 {
+            text.push_str("m1.1-alloc/");
+        }
+        peak_pages = raw::query(Query::MappedPages)?;
+        if peak_pages < 4 {
+            return protocol();
+        }
+        peak_bytes = numbers.len() * core::mem::size_of::<u32>() + text.len();
+        for (index, &value) in numbers.iter().enumerate() {
+            let expected = (index as u32).wrapping_mul(2_654_435_761) ^ 0xa5a5_5a5a;
+            if value != expected {
+                return protocol();
+            }
+        }
+        if !text.starts_with("rustic-os:m1.1-alloc/")
+            || text.len() != "rustic-os:".len() + 64 * "m1.1-alloc/".len()
+        {
+            return protocol();
+        }
+    }
+    if raw::query(Query::MappedPages)? != 0 {
+        return protocol();
+    }
+    Ok((peak_pages, peak_bytes))
 }
 
 /// Both refusals are acceptable evidence: the address is either not mapped by
@@ -171,13 +216,14 @@ fn encode(
     flags: u64,
 ) -> Result<u64, Error> {
     let bytes = peak_bytes as u64;
-    if limit > 0xff || peak_pages > 0xff || final_pages > 0xff || bytes >= 1 << 20 {
+    if limit > 0xffff || peak_pages > 0xff || final_pages > 0xff || bytes >= 1 << 19 || flags > 0x1f
+    {
         return protocol();
     }
     Ok((TAG << 56)
-        | (limit << 48)
-        | (peak_pages << 40)
-        | (final_pages << 32)
-        | (bytes << 12)
+        | (limit << 40)
+        | (peak_pages << 32)
+        | (final_pages << 24)
+        | (bytes << 5)
         | flags)
 }

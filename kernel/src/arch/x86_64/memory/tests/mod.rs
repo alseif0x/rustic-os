@@ -5,10 +5,11 @@ mod faults;
 mod spaces;
 mod splitting;
 
-use super::{Memory, bootstrap};
+use super::{Error, Memory, bootstrap, kheap};
 use crate::arch::Serial;
+use alloc::{boxed::Box, vec::Vec};
 use core::fmt::Write;
-use rustic_kernel::memory::VirtualPage;
+use rustic_kernel::memory::{FrameError, PAGE_SIZE, VirtualPage};
 
 pub(super) use faults::fault;
 const SCRATCH: u64 = 0x4000_0000;
@@ -46,6 +47,7 @@ pub(super) fn verify(memory: &mut Memory) {
     splitting::verify(memory);
     spaces::verify(memory);
     allocation::user_rollback(memory);
+    verify_kernel_heap(memory);
     let (exhausted, high_frames, highest) = allocation::exhaust(memory);
     assert_eq!(memory.physical.frames.free_count(), before);
     if let Some(mut serial) = Serial::take() {
@@ -81,6 +83,50 @@ pub(super) fn verify(memory: &mut Memory) {
         );
         serial.flush();
     }
+    // Expand the kernel heap after reporting `RUSTIC MEMORY` so the initial
+    // frame-budget accounting (`managed_frames - free_before == table_frames`)
+    // remains invariant while still exercising real HHDM expansion in ring 0.
+    let before_grow = memory.free_frames();
+    let stats_before = memory.kernel_heap_stats();
+    assert_eq!(
+        memory.grow_kernel_heap(16).unwrap(),
+        16 * PAGE_SIZE as usize
+    );
+    assert_eq!(memory.free_frames(), before_grow - 16);
+    let stats_after = memory.kernel_heap_stats();
+    assert_eq!(stats_after.regions, stats_before.regions + 1);
+    assert_eq!(
+        stats_after.capacity,
+        stats_before.capacity + 16 * PAGE_SIZE as usize
+    );
+}
+
+fn verify_kernel_heap(memory: &mut Memory) {
+    let frames_before = memory.free_frames();
+    let before = memory.kernel_heap_stats();
+    assert_eq!(before.capacity, kheap::BOOTSTRAP_BYTES);
+    let invalid = Err(Error::Frames(FrameError::InvalidRange));
+    assert_eq!(memory.grow_kernel_heap(0), invalid);
+    assert_eq!(memory.grow_kernel_heap(usize::MAX), invalid);
+    {
+        let mut values = Vec::with_capacity(1024);
+        for index in 0u64..1024 {
+            values.push(index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        }
+        let boxed = Box::new([0x5au8; 512]);
+        assert!(memory.kernel_heap_stats().used > before.used);
+        assert!(
+            values
+                .iter()
+                .enumerate()
+                .all(|(i, v)| *v == (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        );
+        assert!(boxed.iter().all(|b| *b == 0x5a));
+    }
+    let after = memory.kernel_heap_stats();
+    assert_eq!(after.allocations, before.allocations);
+    assert_eq!(after.used, before.used);
+    assert_eq!(memory.free_frames(), frames_before);
 }
 
 fn read(address: u64) -> u64 {

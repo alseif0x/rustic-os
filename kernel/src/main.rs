@@ -2,6 +2,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
 #[path = "boot/entry.rs"]
 mod boot;

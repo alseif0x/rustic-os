@@ -5,6 +5,7 @@ mod copy;
 mod dma;
 pub(crate) use dma::DmaRegion;
 mod cpu;
+mod kheap;
 mod physical;
 mod space;
 mod tables;
@@ -16,7 +17,7 @@ pub(crate) use user::UserSpace;
 use core::marker::PhantomData;
 use physical::Physical;
 use rustic_kernel::boot::validate_map;
-use rustic_kernel::memory::FrameError;
+use rustic_kernel::memory::{FrameError, PAGE_SIZE, kheap::Stats as KernelHeapStats};
 use space::AddressSpace;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,5 +90,68 @@ impl Memory {
     }
     pub(crate) fn fault(&mut self, mode: rustic_kernel::boot::BootMode) -> ! {
         tests::fault(self, mode)
+    }
+
+    /// Expands the global kernel heap by `pages` zeroed HHDM-mapped frames
+    /// (up to 8 MiB total across calls). Atomic on frame exhaustion or bounds
+    /// refusal: on error, every frame acquired by this call is returned.
+    pub(crate) fn grow_kernel_heap(&mut self, pages: usize) -> Result<usize, Error> {
+        const MAX_CHUNKS: usize =
+            kheap::MAX_GROW_BYTES / (kheap::MAX_CONTIGUOUS_PAGES * PAGE_SIZE as usize);
+        if pages == 0 {
+            return Err(Error::Frames(FrameError::InvalidRange));
+        }
+        let bytes = pages
+            .checked_mul(PAGE_SIZE as usize)
+            .ok_or(Error::Frames(FrameError::InvalidRange))?;
+        let chunks_needed = pages.div_ceil(kheap::MAX_CONTIGUOUS_PAGES);
+        if chunks_needed > MAX_CHUNKS || !kheap::can_expand(chunks_needed, bytes) {
+            return Err(Error::Frames(FrameError::InvalidRange));
+        }
+        let mut chunks = [(0u64, 0usize); MAX_CHUNKS];
+        let mut allocated = 0;
+        let mut remaining = pages;
+        while remaining > 0 {
+            let take = remaining.min(kheap::MAX_CONTIGUOUS_PAGES);
+            match self
+                .physical
+                .frames
+                .allocate_contiguous_bounded(take, kheap::MAX_CONTIGUOUS_PAGES)
+            {
+                Ok(physical) => {
+                    chunks[allocated] = (physical, take);
+                    allocated += 1;
+                    remaining -= take;
+                }
+                Err(error) => {
+                    for &(physical, count) in &chunks[..allocated] {
+                        for page in 0..count {
+                            self.physical
+                                .release(physical + page as u64 * PAGE_SIZE)
+                                .expect("rollback kernel heap frame");
+                        }
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        let mut added = 0;
+        for &(physical, count) in &chunks[..allocated] {
+            let chunk_bytes = count * PAGE_SIZE as usize;
+            let ptr = (self.physical.hhdm + physical) as *mut u8;
+            // SAFETY: Newly allocated contiguous RAM frames wholly mapped RW/NX
+            // in HHDM with no live aliases. Zeroing initializes all bytes before
+            // permanently transferring ownership to the global kernel heap.
+            unsafe {
+                ptr.write_bytes(0, chunk_bytes);
+                added += kheap::expand(ptr, chunk_bytes)
+                    .expect("prechecked kernel heap expansion capacity");
+            }
+        }
+        Ok(added)
+    }
+
+    pub(crate) fn kernel_heap_stats(&self) -> KernelHeapStats {
+        kheap::stats()
     }
 }

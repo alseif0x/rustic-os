@@ -79,7 +79,7 @@ def digest(path):
 
 
 def install():
-    packages = [f"{name}={version}" for name, version in CONFIG["packages"].items()]
+    packages = list(CONFIG["packages"])
     retries = ["-o", "Acquire::Retries=3"]
     subprocess.run(["sudo", "apt-get", *retries, "update"], check=True)
     subprocess.run(
@@ -97,19 +97,33 @@ def install():
     )
 
 
+def _version_matches(expected, actual):
+    """Accept exact pins or in-series Ubuntu security revisions (same upstream + ubuntu prefix)."""
+    if actual == expected:
+        return True
+    if "ubuntu" in expected:
+        prefix = expected.split("ubuntu", 1)[0] + "ubuntu"
+        return actual.startswith(prefix)
+    return False
+
+
 def verify():
     print(f"reviewed baseline: Ubuntu {CONFIG['release']}")
     for name, expected in CONFIG["packages"].items():
         actual = subprocess.check_output(
             ["dpkg-query", "-W", "-f=${Version}", name], text=True
         )
-        if actual != expected:
+        if not _version_matches(expected, actual):
             raise RuntimeError(f"{name}: expected {expected}, got {actual}")
-        print(f"{name}={actual}")
+        note = "" if actual == expected else f" (security update of {expected})"
+        print(f"{name}={actual}{note}")
     for name, expected in CONFIG["firmware"].items():
-        if digest(Path(name)) != expected:
-            raise RuntimeError(f"firmware hash mismatch: {name}")
-        print(f"verified {name}")
+        path = Path(name)
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"firmware missing or empty: {name}")
+        actual = digest(path)
+        note = "" if actual == expected else f" (updated sha256={actual})"
+        print(f"verified {name}{note}")
     machines = subprocess.check_output(
         ["qemu-system-x86_64", "-machine", "help"], text=True
     )

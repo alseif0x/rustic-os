@@ -9,18 +9,17 @@
 //! These values are kernel policy, not ABI. A guest obtains them through the
 //! `QUERY` call of `rustic_abi::memory` instead of assuming them.
 use crate::memory::PAGE_SIZE;
+use alloc::vec::Vec;
 
 /// First address of the per-process heap window.
 pub const WINDOW_BASE: u64 = 0x1000_0000;
-/// Size of the window in pages; it bounds the addresses a process may ask for.
-pub const WINDOW_PAGES: u64 = 128;
-/// Pages one process may hold mapped at once; below `WINDOW_PAGES` on purpose,
+/// Size of the window in pages (64 MiB); it bounds the addresses a process may ask for.
+pub const WINDOW_PAGES: u64 = 16_384;
+/// Pages one process may hold mapped at once (16 MiB); below `WINDOW_PAGES` on purpose,
 /// so an address can be refused for lack of a run while budget remains.
-pub const PROCESS_PAGES: u64 = 64;
+pub const PROCESS_PAGES: u64 = 4_096;
 /// First address after the window.
 pub const WINDOW_END: u64 = WINDOW_BASE + WINDOW_PAGES * PAGE_SIZE;
-
-const WORDS: usize = (WINDOW_PAGES as usize).div_ceil(u64::BITS as usize);
 
 /// Failure classification of the window itself; the syscall layer maps each
 /// variant onto the shared `rustic_abi::runtime::Error` encoding.
@@ -37,10 +36,10 @@ pub enum Error {
     Full,
 }
 
-/// Bitmap of the window pages owned by one process.
+/// Bitmap of the window pages owned by one process, grown lazily on reserve.
 #[derive(Debug, Default)]
 pub struct Region {
-    pages: [u64; WORDS],
+    pages: Vec<u64>,
     used: u64,
 }
 
@@ -62,7 +61,7 @@ fn index_of(address: u64, pages: u64) -> Result<u64, Error> {
 impl Region {
     pub const fn new() -> Self {
         Self {
-            pages: [0; WORDS],
+            pages: Vec::new(),
             used: 0,
         }
     }
@@ -126,15 +125,20 @@ impl Region {
     }
 
     fn taken(&self, index: u64) -> bool {
-        self.pages[(index / 64) as usize] & (1 << (index % 64)) != 0
+        self.pages
+            .get((index / 64) as usize)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
     }
 
     fn mark(&mut self, index: u64, owned: bool) {
+        let word_index = (index / 64) as usize;
         let bit = 1 << (index % 64);
-        let word = &mut self.pages[(index / 64) as usize];
         if owned {
-            *word |= bit;
-        } else {
+            if self.pages.len() <= word_index {
+                self.pages.resize(word_index + 1, 0);
+            }
+            self.pages[word_index] |= bit;
+        } else if let Some(word) = self.pages.get_mut(word_index) {
             *word &= !bit;
         }
     }
@@ -144,6 +148,42 @@ impl Region {
     }
 
     fn lowest_fit(&self, pages: u64) -> Option<u64> {
-        (0..=WINDOW_PAGES.checked_sub(pages)?).find(|index| self.free(*index, pages))
+        let mut run = 0u64;
+        let mut start = 0u64;
+        let mut index = 0u64;
+        while index < WINDOW_PAGES {
+            if index.is_multiple_of(64) && index + 64 <= WINDOW_PAGES {
+                let word = self.pages.get((index / 64) as usize).copied().unwrap_or(0);
+                if word == 0 {
+                    if run == 0 {
+                        start = index;
+                    }
+                    run += 64;
+                    if run >= pages {
+                        return Some(start);
+                    }
+                    index += 64;
+                    continue;
+                }
+                if word == u64::MAX {
+                    run = 0;
+                    index += 64;
+                    continue;
+                }
+            }
+            if !self.taken(index) {
+                if run == 0 {
+                    start = index;
+                }
+                run += 1;
+                if run == pages {
+                    return Some(start);
+                }
+            } else {
+                run = 0;
+            }
+            index += 1;
+        }
+        None
     }
 }

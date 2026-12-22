@@ -110,11 +110,22 @@ fn foreign_stale_and_transferred_handles_cannot_gain_rights() {
 #[test]
 fn bounded_channels_recover_without_reusing_tokens() {
     let mut broker = Broker::new();
-    let (old, _) = broker.connect(1, 2).unwrap();
-    for _ in 1..rustic_kernel::ipc::CHANNELS {
-        broker.connect(1, 2).unwrap();
+    let per_owner = rustic_kernel::ipc::HANDLES_PER_OWNER;
+    let mut old = 0;
+    let mut max_owner = 0;
+    for index in 0..rustic_kernel::ipc::CHANNELS {
+        let group = (index / per_owner) as u64;
+        let (a, b) = (2 * group + 1, 2 * group + 2);
+        max_owner = max_owner.max(b);
+        let (handle, _) = broker.connect(a, b).unwrap();
+        if index == 0 {
+            old = handle;
+        }
     }
-    assert_eq!(broker.connect(2, 3), Err(Error::Quota));
+    assert_eq!(
+        broker.connect(max_owner + 1, max_owner + 2),
+        Err(Error::Quota)
+    );
     assert_eq!(
         broker.counts(),
         (
@@ -122,32 +133,50 @@ fn bounded_channels_recover_without_reusing_tokens() {
             2 * rustic_kernel::ipc::CHANNELS
         )
     );
-    broker.close_owner(1);
+    for owner in 1..=max_owner {
+        broker.close_owner(owner);
+    }
+    assert_eq!(broker.counts(), (0, 0));
     for _ in 0..1000 {
-        broker.close_owner(2);
         let (new, _) = broker.connect(1, 2).unwrap();
         assert!(new > old);
         assert_eq!(broker.check(1, old, READ), Err(Error::Handle));
         broker.close_owner(1);
+        broker.close_owner(2);
     }
-    broker.close_owner(2);
     assert_eq!(broker.counts(), (0, 0));
 }
 
 #[test]
 fn endpoint_handle_budget_enforces_total_and_per_owner_limits() {
     let mut broker = Broker::new();
-    for _ in 0..rustic_kernel::ipc::CHANNELS {
+    let per_owner = rustic_kernel::ipc::HANDLES_PER_OWNER;
+    for _ in 0..per_owner {
         broker.connect(1, 2).unwrap();
     }
+    assert_eq!(broker.max_owner_handles(), per_owner);
+    assert_eq!(broker.connect(1, 3), Err(Error::Quota));
+    assert_eq!(broker.connect(3, 2), Err(Error::Quota));
+    let mut max_owner = 2;
+    for index in per_owner..rustic_kernel::ipc::CHANNELS {
+        let group = (index / per_owner) as u64;
+        let (a, b) = (2 * group + 1, 2 * group + 2);
+        max_owner = max_owner.max(b);
+        broker.connect(a, b).unwrap();
+    }
+    assert_eq!(broker.counts().0, rustic_kernel::ipc::CHANNELS);
     assert_eq!(broker.counts().1, 2 * rustic_kernel::ipc::CHANNELS);
+    assert_eq!(broker.max_owner_handles(), per_owner);
+    assert_eq!(rustic_kernel::ipc::CHANNELS, 512);
+    assert_eq!(rustic_kernel::ipc::ENDPOINT_HANDLES, 1024);
+    assert_eq!(rustic_kernel::ipc::HANDLES_PER_OWNER, 128);
     assert_eq!(
-        broker.max_owner_handles(),
-        rustic_kernel::ipc::HANDLES_PER_OWNER
+        broker.connect(max_owner + 1, max_owner + 2),
+        Err(Error::Quota)
     );
-    assert_eq!(rustic_kernel::ipc::ENDPOINT_HANDLES, 64);
-    broker.close_owner(1);
-    broker.close_owner(2);
+    for owner in 1..=max_owner {
+        broker.close_owner(owner);
+    }
     assert_eq!(broker.counts(), (0, 0));
     assert_eq!(broker.max_owner_handles(), 0);
 }

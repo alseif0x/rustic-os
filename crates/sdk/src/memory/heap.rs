@@ -9,6 +9,7 @@
 use super::allocator::{Allocator, Block, Stats};
 use super::raw;
 use super::{Error, PAGE};
+use core::alloc::Layout;
 use core::ptr::NonNull;
 use rustic_abi::runtime;
 
@@ -61,6 +62,12 @@ impl Heap {
         self.writable
     }
 
+    /// True if `address` falls inside this heap's currently mapped byte range.
+    pub fn contains(&self, address: u64) -> bool {
+        self.mapped_bytes()
+            .is_ok_and(|len| len > 0 && address >= self.base && address - self.base < len)
+    }
+
     pub fn stats(&self) -> Result<Stats, Error> {
         Ok(self.allocator.as_ref().ok_or(Error::ReadOnly)?.stats())
     }
@@ -97,12 +104,16 @@ impl Heap {
             return Ok(0);
         }
         let released = (capacity - target) as u64 / PAGE;
-        // Unmapping may fail and then changes nothing, while `truncate` always
-        // accepts a target that `truncation_target` produced. Doing the
-        // fallible step first is therefore what keeps the mapping and the
-        // accounting in step; the reverse order could strand released pages.
-        raw::unmap(self.base + target as u64, released)?;
+        // Truncate bookkeeping while the trailing pages are still mapped so
+        // walking block headers (including `target == 0`) never reads unmapped
+        // memory; roll back if the kernel refuses the unmap.
         allocator.truncate(target)?;
+        if let Err(error) = raw::unmap(self.base + target as u64, released) {
+            // SAFETY: The kernel refused to unmap these pages, so the heap
+            // still exclusively owns the exact trailing run just truncated.
+            let _ = unsafe { allocator.extend(capacity - target) };
+            return Err(error.into());
+        }
         self.pages -= released;
         Ok(released)
     }
@@ -121,6 +132,24 @@ impl Heap {
             .as_mut()
             .ok_or(Error::ReadOnly)?
             .free(block)?)
+    }
+
+    /// Allocates raw aligned bytes matching `layout` from this heap.
+    pub fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Error> {
+        Ok(self
+            .allocator
+            .as_mut()
+            .ok_or(Error::ReadOnly)?
+            .alloc_raw(layout.size(), layout.align())?)
+    }
+
+    /// Releases a raw allocation previously obtained from [`Heap::allocate`].
+    pub fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout) -> Result<(), Error> {
+        Ok(self
+            .allocator
+            .as_mut()
+            .ok_or(Error::ReadOnly)?
+            .free_raw(ptr, layout.size())?)
     }
 
     pub fn bytes(&self, block: &Block) -> Result<&[u8], Error> {

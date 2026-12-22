@@ -31,5 +31,43 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) -> u64 {
     drive(manager, memory, quota);
     assert_eq!(manager.process(quota).unwrap().reports, 8);
     assert_eq!(manager.wait(memory, quota).unwrap(), Some(Exit::Code(42)));
+    assert_eq!(memory.free_frames(), before);
+
+    // Positive Ring-3 SYSCALL verification (QUERY, GET_PID, unknown, REPORT, EXIT).
+    let syscall_pid = manager.create(memory, image(false), [11, 0, 333]).unwrap();
+    drive(manager, memory, syscall_pid);
+    assert_eq!(manager.process(syscall_pid).unwrap().last_report, 333);
+    assert_eq!(
+        manager.wait(memory, syscall_pid).unwrap(),
+        Some(Exit::Code(333))
+    );
+    assert_eq!(memory.free_frames(), before);
+
+    // Positive concurrent Ring-3 FPU/SSE context preservation across switches and preemption.
+    let fpu_a = manager
+        .create(memory, image(false), [7, 0x1122_3344_5566_7788, 101])
+        .unwrap();
+    let fpu_b = manager
+        .create(memory, image(true), [7, 0x9988_7766_5544_3322, 202])
+        .unwrap();
+    for _ in 0..4096 {
+        if [fpu_a, fpu_b]
+            .iter()
+            .all(|pid| matches!(manager.state(*pid).unwrap(), State::Exited(_)))
+        {
+            break;
+        }
+        assert!(manager.step(memory).unwrap().is_some());
+    }
+    assert!(
+        manager.process(fpu_a).unwrap().preemptions + manager.process(fpu_b).unwrap().preemptions
+            >= 1,
+        "competing FP/SSE processes must experience timer preemption"
+    );
+    assert!(manager.process(fpu_a).unwrap().fixture_progress() > 0);
+    assert!(manager.process(fpu_b).unwrap().fixture_progress() > 0);
+    assert_eq!(manager.wait(memory, fpu_a).unwrap(), Some(Exit::Code(101)));
+    assert_eq!(manager.wait(memory, fpu_b).unwrap(), Some(Exit::Code(202)));
+    assert_eq!(memory.free_frames(), before);
     preemptions
 }
