@@ -80,6 +80,13 @@ name = "rustic-abi"
 version = "0.1.0"
 
 [[package]]
+name = "rustic-disk-probe"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-fat32"
 version = "0.1.0"
 
@@ -137,6 +144,15 @@ version = "0.1.0"
 dependencies = [
  "rustic-fat32",
  "rustic-rusticfs",
+]
+
+[[package]]
+name = "rustic-vfs-srv"
+version = "0.1.0"
+dependencies = [
+ "rustic-rusticfs",
+ "rustic-sdk",
+ "rustic-vfs",
 ]
 
 [[package]]

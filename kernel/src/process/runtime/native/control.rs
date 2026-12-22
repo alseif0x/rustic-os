@@ -5,8 +5,15 @@ use super::{
     catalog,
 };
 use crate::arch::{interrupts, memory::Memory};
+use alloc::vec::Vec;
 use rustic_abi::runtime::*;
-use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
+use rustic_kernel::{
+    memory::PAGE_SIZE,
+    process::{
+        elf,
+        lifecycle::{CAPACITY, Exit, Pid, State},
+    },
+};
 
 impl Manager {
     fn owned(&self, pid: u64) -> Result<Pid, Error> {
@@ -46,7 +53,64 @@ impl Manager {
         Action::Return(result.unwrap_or_else(Error::code))
     }
 
-    fn operation(&mut self, w: [u64; 8], memory: &mut Memory) -> Result<[u64; 8], Error> {
+    fn spawn_elf_from_vmo(
+        &mut self,
+        memory: &mut Memory,
+        owner: u64,
+        vmo_handle: u64,
+        byte_len: usize,
+    ) -> Result<Pid, Error> {
+        if byte_len == 0 || byte_len > elf::MAX_BYTES {
+            return Err(Error::Size);
+        }
+        let frames = self.vmos.read_frames(owner, vmo_handle)?;
+        let page_bytes = PAGE_SIZE as usize;
+        let vmo_bytes = frames.len().checked_mul(page_bytes).ok_or(Error::Size)?;
+        if byte_len > vmo_bytes {
+            return Err(Error::Size);
+        }
+        let mut elf_bytes = Vec::new();
+        if elf_bytes.try_reserve_exact(byte_len).is_err() {
+            return Err(Error::Full);
+        }
+        elf_bytes.resize(byte_len, 0);
+        let hhdm = memory.hhdm();
+        let mut copied = 0usize;
+        for &frame in frames {
+            if copied >= byte_len {
+                break;
+            }
+            let chunk = page_bytes.min(byte_len - copied);
+            let src = (hhdm + frame) as *const u8;
+            // SAFETY: `frame` is a live 4 KiB physical RAM frame owned by `self.vmos`,
+            // wholly mapped RW/NX in HHDM. No Ring-3 process executes during synchronous
+            // kernel control dispatch, `elf_bytes` is disjoint kernel heap storage, and
+            // `chunk <= PAGE_SIZE` stays strictly within this single frame.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, elf_bytes.as_mut_ptr().add(copied), chunk);
+            }
+            copied += chunk;
+        }
+        elf::Image::parse(&elf_bytes).map_err(|_| Error::Invalid)?;
+        let child = self
+            .create(memory, &elf_bytes, [0; 3])
+            .map_err(|error| match error {
+                super::super::Error::Elf(_) => Error::Invalid,
+                _ => Error::Full,
+            })?;
+        self.table.hold(child).map_err(|_| Error::Busy)?;
+        let slot = self.table.slot(child).unwrap();
+        let process = self.processes[slot].as_mut().unwrap();
+        process.parent = owner;
+        process.program = u64::MAX;
+        Ok(child)
+    }
+
+    pub(in super::super) fn operation(
+        &mut self,
+        w: [u64; 8],
+        memory: &mut Memory,
+    ) -> Result<[u64; 8], Error> {
         validate_control(w)?;
         let mut r = [0; 8];
         match w[0] {
@@ -82,7 +146,7 @@ impl Manager {
                 ];
             }
             SPAWN => {
-                if w[1] != SHELL {
+                if !matches!(w[1], SHELL | VIRTIO_BLK_DRV | VFS_SRV) {
                     return Err(Error::Invalid);
                 }
                 let child = catalog::launch(self, memory, w[1])?;
@@ -91,6 +155,12 @@ impl Manager {
                 let process = self.processes[slot].as_mut().unwrap();
                 process.parent = self.session.supervisor;
                 process.program = w[1];
+                r[0] = child.0;
+            }
+            SPAWN_ELF_VMO => {
+                let byte_len = usize::try_from(w[2]).map_err(|_| Error::Size)?;
+                let child =
+                    self.spawn_elf_from_vmo(memory, self.session.supervisor, w[1], byte_len)?;
                 r[0] = child.0;
             }
             START => {

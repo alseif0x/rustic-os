@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Boot capability root and bounded runtime mechanisms. No filesystem/session policy.
-mod catalog;
+pub(in super::super) mod catalog;
 pub(super) mod console;
 mod control;
 mod session;
 pub(super) mod wait;
 
 use super::{manager::Manager, record::Process, syscall::Action};
-use crate::arch::{interrupts, memory::Memory};
+use crate::arch::{interrupts, memory::Memory, pcie};
+use alloc::vec::Vec;
+use rustic_kernel::acpi::McfgEntry;
 pub(super) use session::Session;
 
 pub(super) fn dispatch(
@@ -29,9 +31,17 @@ pub(super) fn dispatch(
     }
 }
 
-pub(crate) fn run(memory: &mut Memory, interrupts: &mut interrupts::Controller) -> ! {
+pub(crate) fn run(
+    memory: &mut Memory,
+    interrupts: &mut interrupts::Controller,
+    mcfg: Vec<McfgEntry>,
+) -> ! {
+    // Enumerate PCIe devices before recording `before` so permanent ECAM bus
+    // mappings in PML4 slot 480 do not pollute session frame accounting.
+    let pci_devices = pcie::enumerate(memory, &mcfg);
     let before = memory.free_frames();
     let mut manager = Manager::new();
+    manager.attach_pci(pci_devices, mcfg);
     let pid = catalog::launch(&mut manager, memory, rustic_abi::runtime::SUPERVISOR)
         .expect("supervisor executable");
     manager.session.supervisor = pid.0;
@@ -63,6 +73,8 @@ pub(crate) fn run(memory: &mut Memory, interrupts: &mut interrupts::Controller) 
     }
     assert_eq!(manager.broker.counts(), (0, 0));
     assert_eq!(manager.block.broker.counts(), (0, 0));
+    assert_eq!(manager.hw.live_counts(), (0, 0, 0));
+    assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
     assert!(manager.processes.iter().all(Option::is_none));
     assert_eq!(memory.free_frames(), before);
     use core::fmt::Write;

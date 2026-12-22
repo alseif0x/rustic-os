@@ -29,7 +29,30 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         }
         assert_eq!(decode(&encode(w)), Ok(w));
     }
-    for unknown in [14, 15, 16, 20, u64::MAX] {
+    assert_eq!(SUPERVISOR, 0);
+    assert_eq!(SHELL, 1);
+    assert_eq!(VIRTIO_BLK_DRV, 2);
+    assert_eq!(VFS_SRV, 3);
+    assert_eq!(SPAWN_ELF_VMO, 14);
+
+    // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.
+    let valid_elf_vmo = [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 0];
+    assert_eq!(validate_control(valid_elf_vmo), Ok(()));
+    assert_eq!(decode(&encode(valid_elf_vmo)), Ok(valid_elf_vmo));
+    for invalid in [
+        [SPAWN_ELF_VMO, 0, 4096, 0, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 0, 0, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0, 0, 0, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 1, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 1, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 1, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 1, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(validate_control(invalid), Err(Error::Invalid));
+    }
+
+    for unknown in [15, 16, 20, u64::MAX] {
         assert_eq!(
             validate_control([unknown, 0, 0, 0, 0, 0, 0, 0]),
             Err(Error::Invalid)

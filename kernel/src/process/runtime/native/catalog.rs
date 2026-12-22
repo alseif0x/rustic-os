@@ -2,7 +2,7 @@
 //! Opaque trusted executable catalog. Manifests request features, never mint authority.
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
-use rustic_abi::runtime::{Error, SHELL, SUPERVISOR, VIRTIO_BLK_DRV};
+use rustic_abi::runtime::{Error, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV};
 use rustic_kernel::process::lifecycle::Pid;
 
 macro_rules! image {
@@ -16,7 +16,7 @@ macro_rules! image {
     };
 }
 
-pub(super) fn launch(
+pub(in super::super) fn launch(
     manager: &mut Manager,
     memory: &mut Memory,
     program: u64,
@@ -37,17 +37,19 @@ pub(super) fn launch(
             "virtio-blk-drv.elf",
             image!("virtio-blk-drv", ".elf"),
         ),
+        VFS_SRV => (
+            image!("vfs-srv", ".manifest"),
+            "vfs-srv.elf",
+            image!("vfs-srv", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
-    let pid = application::launch(
-        manager,
-        memory,
-        manifest,
-        name,
-        elf,
-        rustic_abi::application::KNOWN,
-    )
-    .map_err(|_| Error::Full)?;
+    let available = match program {
+        VFS_SRV => rustic_abi::application::IPC | rustic_abi::application::DIAGNOSTIC,
+        _ => rustic_abi::application::KNOWN,
+    };
+    let pid = application::launch(manager, memory, manifest, name, elf, available)
+        .map_err(|_| Error::Full)?;
     if program == VIRTIO_BLK_DRV {
         manager.grant_device_cap(pid).map_err(|_| Error::Invalid)?;
     }

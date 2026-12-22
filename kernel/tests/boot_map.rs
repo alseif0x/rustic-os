@@ -40,6 +40,7 @@ fn unknown_or_ambiguous_modes_cannot_report_success() {
         BootMode::parse(b"mode=block-ring3"),
         Some(BootMode::BlockRing3)
     );
+    assert_eq!(BootMode::parse(b"mode=vfs"), Some(BootMode::Vfs));
     assert_eq!(BootMode::parse(b"mode=terminal"), None);
     assert_eq!(BootMode::parse(b"mode=terminal-v7"), None);
     assert_eq!(BootMode::parse(b"mode=block-user"), None);

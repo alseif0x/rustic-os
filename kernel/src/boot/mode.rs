@@ -21,6 +21,7 @@ pub enum BootMode {
     BlockTimeout,
     BlockMissing,
     BlockRing3,
+    Vfs,
 }
 
 impl BootMode {
@@ -46,6 +47,7 @@ impl BootMode {
             b"mode=block-timeout" => Some(Self::BlockTimeout),
             b"mode=block-missing" => Some(Self::BlockMissing),
             b"mode=block-ring3" => Some(Self::BlockRing3),
+            b"mode=vfs" => Some(Self::Vfs),
             _ => None,
         }
     }

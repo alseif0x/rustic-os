@@ -16,7 +16,10 @@ NATIVE_APPS = (
     ("supervisor", "supervisor.manifest"),
     ("shell", "shell.manifest"),
     ("virtio-blk-drv", "virtio-blk-drv.manifest"),
+    ("vfs-srv", "vfs-srv.manifest"),
 )
+STANDALONE_APPS = ("disk-probe",)
+MAX_ELF_BYTES = 16 * 1024 * 1024
 
 
 def encode(document, artifact_sha256):
@@ -71,13 +74,15 @@ def encode(document, artifact_sha256):
     )
 
 
-def build_one(root, env, offline, name, manifest_name):
+def build_one(root, env, offline, name, manifest_name=None):
     env = (os.environ if env is None else env).copy()
-    descriptor = root / ("apps/" + name + "/app.toml")
-    if descriptor.stat().st_size > 4096:
-        raise ValueError("manifest text exceeds 4096 bytes")
-    document = tomllib.loads(descriptor.read_text())
-    encode(document, bytes(32))
+    document = None
+    if manifest_name is not None:
+        descriptor = root / ("apps/" + name + "/app.toml")
+        if descriptor.stat().st_size > 4096:
+            raise ValueError("manifest text exceeds 4096 bytes")
+        document = tomllib.loads(descriptor.read_text())
+        encode(document, bytes(32))
     command = [
         "cargo",
         "build",
@@ -98,12 +103,18 @@ def build_one(root, env, offline, name, manifest_name):
         target = root / target
     elf = target / ("x86_64-unknown-none/release/" + name)
     elf_bytes = elf.read_bytes()
-    if not 64 <= len(elf_bytes) <= 1024 * 1024:
+    if not 64 <= len(elf_bytes) <= MAX_ELF_BYTES:
         raise ValueError("application ELF exceeds loader budget")
-    manifest = encode(document, hashlib.sha256(elf_bytes).digest())
     output = target / "native"
     output.mkdir(exist_ok=True)
-    for filename, content in ((document["executable"], elf_bytes), (manifest_name, manifest)):
+    artifacts = []
+    if manifest_name is not None:
+        manifest = encode(document, hashlib.sha256(elf_bytes).digest())
+        artifacts.append((document["executable"], elf_bytes))
+        artifacts.append((manifest_name, manifest))
+    else:
+        artifacts.append((name + ".elf", elf_bytes))
+    for filename, content in artifacts:
         destination = output / filename
         if not destination.is_file() or destination.read_bytes() != content:
             destination.write_bytes(content)
@@ -114,6 +125,8 @@ def build(root=ROOT, env=None, offline=False):
     output = None
     for name, manifest_name in NATIVE_APPS:
         output = build_one(root, env, offline, name, manifest_name)
+    for name in STANDALONE_APPS:
+        output = build_one(root, env, offline, name, None)
     return output
 
 

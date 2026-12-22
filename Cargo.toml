@@ -11,6 +11,8 @@ members = [
     "apps/supervisor",
     "apps/shell",
     "apps/virtio-blk-drv",
+    "apps/vfs-srv",
+    "apps/disk-probe",
     "tools/xtask",
     "tools/mkfs",
 ]

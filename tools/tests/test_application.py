@@ -6,7 +6,7 @@ import struct
 import tomllib
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from application import encode
+from application import NATIVE_APPS, STANDALONE_APPS, encode
 from boot_support.sdk_evidence import verified
 from boot_support.scenarios import records
 
@@ -36,6 +36,22 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(wire[32:64], b"virtio-blk-drv".ljust(32, b"\0"))
         self.assertEqual(wire[64:96], b"virtio-blk-drv.elf".ljust(32, b"\0"))
         self.assertEqual(wire[96:], digest)
+
+    def test_vfs_srv_manifest_isolates_from_device_capability_and_disk_probe_is_standalone(self):
+        document = tomllib.loads((ROOT / "apps/vfs-srv/app.toml").read_text())
+        digest = bytes((i * 7) & 0xFF for i in range(32))
+        wire = encode(document, digest)
+        self.assertEqual(len(wire), 128)
+        # Only ipc (1) + diagnostic (2); strictly zero device (32) capability!
+        self.assertEqual(wire[24:32], (1 | 2).to_bytes(8, "little"))
+        self.assertEqual(wire[32:64], b"vfs-srv".ljust(32, b"\0"))
+        self.assertEqual(wire[64:96], b"vfs-srv.elf".ljust(32, b"\0"))
+        self.assertEqual(wire[96:], digest)
+
+        self.assertIn(("vfs-srv", "vfs-srv.manifest"), NATIVE_APPS)
+        self.assertIn("disk-probe", STANDALONE_APPS)
+        self.assertNotIn("disk-probe", [name for name, _ in NATIVE_APPS])
+        self.assertFalse((ROOT / "apps/disk-probe/app.toml").exists())
 
     def test_manifest_rejects_bad_contract_and_paths(self):
         original = tomllib.loads((ROOT / "apps/sdk-probe/app.toml").read_text())

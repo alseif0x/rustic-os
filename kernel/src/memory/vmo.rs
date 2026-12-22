@@ -8,7 +8,7 @@
 
 use super::PAGE_SIZE;
 use alloc::vec::Vec;
-use rustic_abi::vmo::{self as abi, RIGHT_ALL, RIGHT_MAP, RIGHT_TRANSFER, RIGHT_WRITE};
+use rustic_abi::vmo::{self as abi, RIGHT_ALL, RIGHT_MAP, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE};
 
 /// First virtual address of the per-process 512 MiB VMO mapping window.
 pub const WINDOW_BASE: u64 = 0x2000_0000;
@@ -285,6 +285,17 @@ impl VmoTable {
             .len() as u64)
     }
 
+    /// Resolves `handle` owned by `owner` with `RIGHT_READ` and returns the
+    /// underlying physical frame addresses for kernel-side inspection.
+    pub fn read_frames(&self, owner: u64, handle: u64) -> Result<&[u64], VmoError> {
+        let id = self.handles.resolve(owner, handle, RIGHT_READ)?;
+        let slot = self.vmo_slot(id);
+        Ok(&self.vmos[slot]
+            .as_ref()
+            .expect("live handle owns VMO")
+            .frames)
+    }
+
     /// Returns whether `owner` holds an active mapping at `base` and if it is writable.
     pub fn mapping_writable(&self, owner: u64, base: u64) -> Option<bool> {
         self.mappings
@@ -412,5 +423,32 @@ impl VmoTable {
             }
         }
         highest_end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn read_frames_checks_owner_and_read_right() {
+        let mut table = VmoTable::new();
+        let frames = vec![0x20_0000, 0x20_1000];
+        let owner_handle = table.create(1, frames.clone()).unwrap();
+        assert_eq!(table.read_frames(1, owner_handle), Ok(frames.as_slice()));
+        assert_eq!(table.read_frames(2, owner_handle), Err(VmoError::Handle));
+
+        let read_handle = table.share(1, owner_handle, 2, RIGHT_READ).unwrap();
+        assert_eq!(table.read_frames(2, read_handle), Ok(frames.as_slice()));
+
+        let map_only_handle = table.share(1, owner_handle, 3, RIGHT_MAP).unwrap();
+        assert_eq!(table.read_frames(3, map_only_handle), Err(VmoError::Denied));
+
+        assert_eq!(table.close(1, owner_handle), Ok(None));
+        assert_eq!(table.read_frames(1, owner_handle), Err(VmoError::Handle));
+        assert_eq!(table.close(2, read_handle), Ok(None));
+        assert_eq!(table.close(3, map_only_handle), Ok(Some(frames)));
+        assert_eq!(table.live_counts(), (0, 0, 0));
     }
 }

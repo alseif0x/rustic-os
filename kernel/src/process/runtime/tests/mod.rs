@@ -5,11 +5,13 @@ mod faults;
 mod ipc;
 mod loading;
 mod sdk;
+mod vfs;
 use super::{Error, manager::Manager};
 use crate::arch::{Serial, memory::Memory};
 pub(crate) use block_ring3::verify as verify_block_ring3;
 use core::fmt::Write;
 use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
+pub(crate) use vfs::verify as verify_vfs;
 
 core::arch::global_asm!(include_str!("../fixture.S"));
 unsafe extern "C" {

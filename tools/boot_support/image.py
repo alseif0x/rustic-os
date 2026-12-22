@@ -109,7 +109,7 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
                 suffix: environment.digest(native_dir / (name + suffix))
                 for suffix in (".elf", ".manifest")
             }
-            for name in ("supervisor", "shell", "virtio-blk-drv")
+            for name in ("supervisor", "shell", "virtio-blk-drv", "vfs-srv")
         },
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),
         "memory_mib": memory,

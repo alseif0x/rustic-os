@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `rustic_rusticfs::BlockDevice` client speaking 64-byte IPC + 4 KiB shared VMO
+//! to the Ring-3 `virtio-blk-drv` service.
+
+use rustic_rusticfs::{BLOCK_SIZE, Error};
+use rustic_sdk::abi::runtime;
+
+/// Wire opcodes matching `apps/virtio-blk-drv/src/protocol.rs`.
+pub const OP_GEOMETRY: u64 = 1;
+pub const OP_READ: u64 = 2;
+pub const OP_WRITE: u64 = 3;
+pub const OP_FLUSH: u64 = 4;
+pub const OP_EXIT: u64 = 6;
+pub const OP_ATTACH_VMO: u64 = 7;
+
+/// Wire reply status codes matching `apps/virtio-blk-drv/src/protocol.rs`.
+pub const STATUS_OK: u64 = 0;
+pub const STATUS_INVALID: u64 = 1;
+pub const STATUS_RANGE: u64 = 2;
+pub const STATUS_IO: u64 = 3;
+pub const STATUS_UNSUPPORTED: u64 = 4;
+pub const STATUS_NO_VMO: u64 = 5;
+pub const STATUS_TIMEOUT: u64 = 6;
+
+/// Fixed 512-byte sector geometry and 8-sector (4 KiB) filesystem block mapping.
+pub const SECTOR_BYTES: u64 = 512;
+pub const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE as u64) / SECTOR_BYTES;
+
+/// Outbound IPC request to `virtio-blk-drv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlkRequest {
+    Geometry,
+    Read {
+        sector: u64,
+        count: u64,
+        vmo_offset: u64,
+    },
+    Write {
+        sector: u64,
+        count: u64,
+        vmo_offset: u64,
+    },
+    Flush,
+    Exit,
+    AttachVmo {
+        handle: u64,
+    },
+}
+
+impl BlkRequest {
+    /// Encodes this request into a 64-byte little-endian IPC payload.
+    pub fn encode(self) -> [u8; 64] {
+        let words = match self {
+            Self::Geometry => [OP_GEOMETRY, 0, 0, 0, 0, 0, 0, 0],
+            Self::Read {
+                sector,
+                count,
+                vmo_offset,
+            } => [OP_READ, sector, count, vmo_offset, 0, 0, 0, 0],
+            Self::Write {
+                sector,
+                count,
+                vmo_offset,
+            } => [OP_WRITE, sector, count, vmo_offset, 0, 0, 0, 0],
+            Self::Flush => [OP_FLUSH, 0, 0, 0, 0, 0, 0, 0],
+            Self::Exit => [OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
+            Self::AttachVmo { handle } => [OP_ATTACH_VMO, handle, 0, 0, 0, 0, 0, 0],
+        };
+        runtime::encode(words)
+    }
+
+    /// Decodes a 64-byte little-endian request payload, rejecting non-zero padding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let words = runtime::decode(bytes).map_err(|_| Error::Io)?;
+        let (request, trailing_start) = match words[0] {
+            OP_GEOMETRY => (Self::Geometry, 1),
+            OP_READ => (
+                Self::Read {
+                    sector: words[1],
+                    count: words[2],
+                    vmo_offset: words[3],
+                },
+                4,
+            ),
+            OP_WRITE => (
+                Self::Write {
+                    sector: words[1],
+                    count: words[2],
+                    vmo_offset: words[3],
+                },
+                4,
+            ),
+            OP_FLUSH => (Self::Flush, 1),
+            OP_EXIT => (Self::Exit, 1),
+            OP_ATTACH_VMO if words[1] != 0 => (Self::AttachVmo { handle: words[1] }, 2),
+            _ => return Err(Error::InvalidArg),
+        };
+        if words[trailing_start..].iter().any(|&w| w != 0) {
+            return Err(Error::InvalidArg);
+        }
+        Ok(request)
+    }
+}
+
+/// Inbound 64-byte IPC reply from `virtio-blk-drv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlkReply {
+    pub status: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+    pub w4: u64,
+}
+
+impl BlkReply {
+    /// Encodes this reply into a 64-byte little-endian IPC payload.
+    pub fn encode(self) -> [u8; 64] {
+        runtime::encode([self.status, self.w1, self.w2, self.w3, self.w4, 0, 0, 0])
+    }
+
+    /// Decodes a 64-byte little-endian reply payload, rejecting non-zero trailing words.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let words = runtime::decode(bytes).map_err(|_| Error::Io)?;
+        if words[5..].iter().any(|&w| w != 0) {
+            return Err(Error::Io);
+        }
+        Ok(Self {
+            status: words[0],
+            w1: words[1],
+            w2: words[2],
+            w3: words[3],
+            w4: words[4],
+        })
+    }
+}
+
+/// Maps a `virtio-blk-drv` wire status word onto a `rustic_rusticfs::Error`.
+pub const fn map_status(status: u64) -> Result<(), Error> {
+    match status {
+        STATUS_OK => Ok(()),
+        STATUS_UNSUPPORTED => Err(Error::Unsupported),
+        _ => Err(Error::Io),
+    }
+}
+
+/// Validates a `OP_GEOMETRY` reply and returns the addressable 4 KiB block count (`sectors / 8`).
+pub const fn parse_geometry(reply: BlkReply) -> Result<u64, Error> {
+    if reply.status != STATUS_OK {
+        return Err(Error::Io);
+    }
+    if reply.w2 != 0 {
+        return Err(Error::ReadOnly);
+    }
+    if reply.w3 < SECTORS_PER_BLOCK || reply.w4 != SECTOR_BYTES {
+        return Err(Error::Io);
+    }
+    let blocks = reply.w1 / SECTORS_PER_BLOCK;
+    if blocks == 0 {
+        return Err(Error::Io);
+    }
+    Ok(blocks)
+}
+
+/// Converts a 4 KiB filesystem block index into `(start_sector, sector_count)` with bounds check.
+pub const fn block_to_sector_range(block: u64, block_count: u64) -> Result<(u64, u64), Error> {
+    if block >= block_count {
+        return Err(Error::Io);
+    }
+    match block.checked_mul(SECTORS_PER_BLOCK) {
+        Some(sector) => Ok((sector, SECTORS_PER_BLOCK)),
+        None => Err(Error::Io),
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod guest {
+    use super::*;
+    use core::cell::Cell;
+    use rustic_rusticfs::BlockDevice;
+    use rustic_sdk::{
+        abi::ipc as ipc_abi,
+        ipc::{Endpoint, Message},
+        runtime as sdk_runtime,
+        vmo::{RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
+    };
+
+    /// Synchronous 4 KiB [`BlockDevice`] backed by `virtio-blk-drv` over IPC + a 1-page shared VMO.
+    pub struct IpcBlockClient {
+        endpoint: Option<Endpoint>,
+        blk_pid: u64,
+        vmo: Option<Vmo>,
+        mapping: Option<VmoMapping>,
+        block_count: u64,
+        next_corr: Cell<u64>,
+        shutdown_peer_on_drop: bool,
+    }
+
+    impl IpcBlockClient {
+        /// Connects to `virtio-blk-drv`, shares a 1-page (4 KiB) RW VMO via `OP_ATTACH_VMO`,
+        /// and queries disk geometry via `OP_GEOMETRY`.
+        pub fn new(blk_channel: u64, blk_pid: u64) -> Result<Self, Error> {
+            if blk_channel == 0 {
+                return Err(Error::InvalidArg);
+            }
+            let endpoint = Endpoint::from_bootstrap(blk_channel);
+            let Ok(vmo) = Vmo::create(1) else {
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            };
+            let Ok(mapping) = vmo.map(true) else {
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            };
+            if mapping.len() < BLOCK_SIZE {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            }
+            let Ok(peer_handle) = vmo.share(&endpoint, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) else {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            };
+
+            let mut client = Self {
+                endpoint: Some(endpoint),
+                blk_pid,
+                vmo: Some(vmo),
+                mapping: Some(mapping),
+                block_count: 0,
+                next_corr: Cell::new(1),
+                shutdown_peer_on_drop: false,
+            };
+
+            let attach_reply = client.rpc(BlkRequest::AttachVmo {
+                handle: peer_handle,
+            })?;
+            map_status(attach_reply.status)?;
+            client.shutdown_peer_on_drop = true;
+
+            let geom_reply = client.rpc(BlkRequest::Geometry)?;
+            client.block_count = parse_geometry(geom_reply)?;
+            Ok(client)
+        }
+
+        fn rpc(&self, request: BlkRequest) -> Result<BlkReply, Error> {
+            let endpoint = self.endpoint.as_ref().ok_or(Error::Io)?;
+            let corr = self.next_corr.get();
+            self.next_corr.set(corr.wrapping_add(1).max(1));
+            let message = Message::new(corr, &request.encode()).map_err(|_| Error::Io)?;
+
+            loop {
+                match endpoint.send(&message) {
+                    Ok(()) => break,
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        sdk_runtime::wait_set(&[endpoint.token()], 1).map_err(|_| Error::Io)?;
+                    }
+                    Err(_) => return Err(Error::Io),
+                }
+            }
+
+            loop {
+                match endpoint.receive() {
+                    Ok(reply_msg) => {
+                        if self.blk_pid != 0 && reply_msg.sender() != self.blk_pid {
+                            return Err(Error::Io);
+                        }
+                        if reply_msg.correlation() != corr {
+                            return Err(Error::Io);
+                        }
+                        return BlkReply::decode(reply_msg.payload());
+                    }
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        sdk_runtime::wait_set(&[endpoint.token()], 100).map_err(|_| Error::Io)?;
+                    }
+                    Err(_) => return Err(Error::Io),
+                }
+            }
+        }
+    }
+
+    impl BlockDevice for IpcBlockClient {
+        fn block_count(&self) -> u64 {
+            self.block_count
+        }
+
+        fn read_block(&self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), Error> {
+            let (sector, count) = block_to_sector_range(block, self.block_count)?;
+            let reply = self.rpc(BlkRequest::Read {
+                sector,
+                count,
+                vmo_offset: 0,
+            })?;
+            map_status(reply.status)?;
+            let mapping = self.mapping.as_ref().ok_or(Error::Io)?;
+            out.copy_from_slice(&mapping.as_slice()[..BLOCK_SIZE]);
+            Ok(())
+        }
+
+        fn write_block(&mut self, block: u64, data: &[u8; BLOCK_SIZE]) -> Result<(), Error> {
+            let (sector, count) = block_to_sector_range(block, self.block_count)?;
+            let mapping = self.mapping.as_mut().ok_or(Error::Io)?;
+            let dst = mapping.as_mut_slice().ok_or(Error::Io)?;
+            dst[..BLOCK_SIZE].copy_from_slice(data);
+            let reply = self.rpc(BlkRequest::Write {
+                sector,
+                count,
+                vmo_offset: 0,
+            })?;
+            map_status(reply.status)
+        }
+
+        fn flush(&mut self) -> Result<(), Error> {
+            let reply = self.rpc(BlkRequest::Flush)?;
+            map_status(reply.status)
+        }
+    }
+
+    impl Drop for IpcBlockClient {
+        fn drop(&mut self) {
+            if self.shutdown_peer_on_drop {
+                let _ = self.rpc(BlkRequest::Exit);
+                self.shutdown_peer_on_drop = false;
+            }
+            if let Some(mapping) = self.mapping.take() {
+                let _ = mapping.unmap();
+            }
+            if let Some(vmo) = self.vmo.take() {
+                let _ = vmo.close();
+            }
+            if let Some(endpoint) = self.endpoint.take() {
+                let _ = endpoint.close();
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use guest::IpcBlockClient;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_and_reply_wire_round_trip() {
+        let requests = [
+            BlkRequest::Geometry,
+            BlkRequest::Read {
+                sector: 16,
+                count: 8,
+                vmo_offset: 0,
+            },
+            BlkRequest::Write {
+                sector: 24,
+                count: 8,
+                vmo_offset: 0,
+            },
+            BlkRequest::Flush,
+            BlkRequest::Exit,
+            BlkRequest::AttachVmo { handle: 42 },
+        ];
+        for req in requests {
+            assert_eq!(BlkRequest::decode(&req.encode()), Ok(req));
+        }
+
+        let reply = BlkReply {
+            status: STATUS_OK,
+            w1: 131_072,
+            w2: 0,
+            w3: 8,
+            w4: 512,
+        };
+        assert_eq!(BlkReply::decode(&reply.encode()), Ok(reply));
+    }
+
+    #[test]
+    fn wire_rejects_malformed_requests_and_replies() {
+        assert_eq!(BlkRequest::decode(&[0u8; 63]), Err(Error::Io));
+        assert_eq!(BlkRequest::decode(&[0u8; 64]), Err(Error::InvalidArg));
+
+        let mut padded_req = BlkRequest::Flush.encode();
+        padded_req[8] = 1;
+        assert_eq!(BlkRequest::decode(&padded_req), Err(Error::InvalidArg));
+
+        let zero_attach = runtime::encode([OP_ATTACH_VMO, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(BlkRequest::decode(&zero_attach), Err(Error::InvalidArg));
+
+        let mut padded_reply = BlkReply {
+            status: STATUS_OK,
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            w4: 0,
+        }
+        .encode();
+        padded_reply[40] = 7;
+        assert_eq!(BlkReply::decode(&padded_reply), Err(Error::Io));
+    }
+
+    #[test]
+    fn geometry_and_block_range_validation() {
+        let geom = BlkReply {
+            status: STATUS_OK,
+            w1: 131_072,
+            w2: 0,
+            w3: 8,
+            w4: 512,
+        };
+        assert_eq!(parse_geometry(geom), Ok(16_384));
+        assert_eq!(
+            parse_geometry(BlkReply { w2: 1, ..geom }),
+            Err(Error::ReadOnly)
+        );
+        assert_eq!(parse_geometry(BlkReply { w3: 4, ..geom }), Err(Error::Io));
+        assert_eq!(
+            parse_geometry(BlkReply { w4: 1024, ..geom }),
+            Err(Error::Io)
+        );
+        assert_eq!(parse_geometry(BlkReply { w1: 7, ..geom }), Err(Error::Io));
+
+        assert_eq!(block_to_sector_range(0, 16_384), Ok((0, 8)));
+        assert_eq!(block_to_sector_range(16_383, 16_384), Ok((131_064, 8)));
+        assert_eq!(block_to_sector_range(16_384, 16_384), Err(Error::Io));
+        assert_eq!(block_to_sector_range(u64::MAX, u64::MAX), Err(Error::Io));
+
+        assert_eq!(map_status(STATUS_OK), Ok(()));
+        assert_eq!(map_status(STATUS_UNSUPPORTED), Err(Error::Unsupported));
+        assert_eq!(map_status(STATUS_IO), Err(Error::Io));
+        assert_eq!(map_status(STATUS_NO_VMO), Err(Error::Io));
+    }
+}

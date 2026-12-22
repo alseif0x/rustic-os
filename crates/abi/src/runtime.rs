@@ -24,10 +24,13 @@ pub const IPC_INFO: u64 = 10;
 pub const DEVICE: u64 = 11;
 pub const CLOSE_ENDPOINT: u64 = 12;
 pub const MOVE_ENDPOINT: u64 = 13;
+/// Spawn a dormant process from a validated ELF64 image held in a supervisor-owned VMO.
+pub const SPAWN_ELF_VMO: u64 = 14;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
 pub const VIRTIO_BLK_DRV: u64 = 2;
+pub const VFS_SRV: u64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -80,6 +83,12 @@ pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
         INFO | IPC_INFO | SHUTDOWN | DEVICE => 1,
         SPAWN | CONSOLE_GRANT | PROCESS | KILL | REAP => 2,
         CONNECT | CLOSE_ENDPOINT => 3,
+        SPAWN_ELF_VMO => {
+            if w[1] == 0 || w[2] == 0 || w[3] != 0 {
+                return Err(Error::Invalid);
+            }
+            4
+        }
         START | BLOCK_GRANT | MOVE_ENDPOINT => 5,
         _ => return Err(Error::Invalid),
     };

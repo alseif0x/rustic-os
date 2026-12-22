@@ -4,6 +4,7 @@ from .block_evidence import MODES as BLOCK_MODES, verified as block_verified
 from .ipc_evidence import verified as ipc_verified
 from .process_evidence import verified as process_verified
 from .sdk_evidence import verified as sdk_verified
+from .vfs_evidence import verified as vfs_verified
 
 MEMORY_FAULTS = {
     "memory-ro": (3, "MemoryReadOnly"),
@@ -24,6 +25,7 @@ EXPECTED = {
 }
 EXPECTED.update({mode: "exception" for mode in MEMORY_FAULTS})
 EXPECTED.update({mode: "success" for mode in BLOCK_MODES})
+EXPECTED["vfs"] = "success"
 EXPECTED["shell"] = "success"
 MODES = tuple(EXPECTED)
 
@@ -31,6 +33,8 @@ MODES = tuple(EXPECTED)
 def reached(mode, serial):
     if mode == "shell":
         return shell_verified(serial)
+    if mode == "vfs":
+        return vfs_verified(serial, records)
     if mode in BLOCK_MODES:
         return block_verified(mode, serial, records)
     if mode == "ok":

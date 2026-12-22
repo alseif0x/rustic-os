@@ -43,7 +43,7 @@ def guest_memory(metadata):
 
 
 def run(image, timeout, memory=None):
-    from . import block_runner, shell_runner
+    from . import block_runner, shell_runner, vfs_runner
     from .block_evidence import MODES as BLOCK_MODES
 
     metadata = json.loads((Path(image).resolve().parent / "image.json").read_text())
@@ -55,6 +55,8 @@ def run(image, timeout, memory=None):
         return shell_runner.run(
             image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
         )
+    if metadata["mode"] == "vfs":
+        return vfs_runner.run(image, timeout, run_once)
     if metadata["mode"] in BLOCK_MODES:
         return block_runner.run(image, timeout, run_once)
     return run_once(image, timeout, memory=memory)
