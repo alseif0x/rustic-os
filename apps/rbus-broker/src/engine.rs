@@ -20,6 +20,7 @@ use rustic_rbus::{
 };
 use rustic_sdk::vfs::{DiffEntry, DiffKind, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
 
+use crate::audio_client::{AudioBackend, AudioCallError};
 use crate::net_client::{NetBackend, NetCallError};
 use crate::ui_client::{UiBackend, UiCallError, UiNode, UiSceneCmd};
 
@@ -74,6 +75,9 @@ pub trait BrokerFs {
     ) -> Result<Vec<DiffEntry>, VfsError>;
     fn snap_rollback(&mut self, path: &str, name: &str) -> Result<(), VfsError>;
     fn snap_delete(&mut self, path: &str, name: &str) -> Result<(), VfsError>;
+    fn vault_unlock(&mut self, passphrase: &str) -> Result<(bool, u64), VfsError>;
+    fn vault_lock(&mut self) -> Result<u64, VfsError>;
+    fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError>;
 }
 
 /// Maps a [`VfsError`] returned by `vfs-srv` into a stable [`RBusError`].
@@ -175,6 +179,33 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 description: String::from("Delete a regular file"),
                 required_action: ActionMask::DELETE,
                 params: vec![param("path", ParamType::Str, true, "Absolute file path")],
+            },
+            ActionDesc {
+                name: String::from("vault_unlock"),
+                description: String::from(
+                    "Unlock (or initialize) the ChaCha20-Poly1305 encrypted /vault container",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![param(
+                    "passphrase",
+                    ParamType::Str,
+                    true,
+                    "UTF-8 passphrase used to derive the volume master key via HKDF-SHA256",
+                )],
+            },
+            ActionDesc {
+                name: String::from("vault_lock"),
+                description: String::from(
+                    "Persist encrypted ciphertext to /var/vault.rfsenc and unmount /vault",
+                ),
+                required_action: ActionMask::WRITE,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("vault_status"),
+                description: String::from("Query whether the encrypted /vault volume is unlocked"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
             },
         ],
     });
@@ -617,6 +648,19 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     ),
                 ],
             },
+            ActionDesc {
+                name: String::from("keymap"),
+                description: String::from(
+                    "Query or switch active desktop keyboard layout ('us' or 'es')",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![param(
+                    "layout",
+                    ParamType::Str,
+                    false,
+                    "Optional layout name: 'us' or 'es' (omit to query active layout)",
+                )],
+            },
         ],
     });
 
@@ -650,6 +694,56 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 ),
                 required_action: ActionMask::ADMIN,
                 params: vec![param("id", ParamType::U64, true, "Approval ticket ID")],
+            },
+        ],
+    });
+
+    registry.register(ServiceDesc {
+        name: String::from("audio"),
+        version: String::from("0.1.0"),
+        description: String::from(
+            "Isolated Ring-3 VirtIO 1.0 Sound PCM playback and mixer service",
+        ),
+        actions: vec![
+            ActionDesc {
+                name: String::from("info"),
+                description: String::from(
+                    "Query active PCM output stream, volume, and playback counters",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("volume"),
+                description: String::from("Set or query master output volume percentage (0..=100)"),
+                required_action: ActionMask::WRITE,
+                params: vec![param(
+                    "level",
+                    ParamType::U64,
+                    false,
+                    "Volume level 0..=100 (omit to query current volume)",
+                )],
+            },
+            ActionDesc {
+                name: String::from("tone"),
+                description: String::from(
+                    "Play a synthesized S16_LE PCM test tone on the output stream",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param(
+                        "freq_hz",
+                        ParamType::U64,
+                        false,
+                        "Tone frequency in Hz (60..=8000, defaults to 440)",
+                    ),
+                    param(
+                        "duration_ms",
+                        ParamType::U64,
+                        false,
+                        "Tone duration in milliseconds (10..=2000, defaults to 120)",
+                    ),
+                ],
             },
         ],
     });
@@ -717,6 +811,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pkg_manager: PkgManager,
     net: Option<Box<dyn NetBackend>>,
     ui: Option<Box<dyn UiBackend>>,
+    audio: Option<Box<dyn AudioBackend>>,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -740,6 +835,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             pkg_manager: PkgManager::new(),
             net: None,
             ui: None,
+            audio: None,
         }
     }
 
@@ -751,6 +847,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
     /// Attaches (or replaces) the isolated Ring-3 `compositor` backend.
     pub fn attach_ui(&mut self, backend: Box<dyn UiBackend>) {
         self.ui = Some(backend);
+    }
+
+    /// Attaches (or replaces) the isolated Ring-3 `virtio-snd-drv` backend.
+    pub fn attach_audio(&mut self, backend: Box<dyn AudioBackend>) {
+        self.audio = Some(backend);
     }
 
     /// Records an administrative `broker.attach_net` attempt in the audit log.
@@ -788,6 +889,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
             "broker",
             "attach_ui",
             "service:ui",
+            outcome,
+            detail,
+        )
+    }
+
+    /// Records an administrative `broker.attach_audio` attempt in the audit log.
+    pub fn record_audio_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_audio",
+            "service:audio",
             outcome,
             detail,
         )
@@ -1198,6 +1319,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("vfs", "stat") => self.exec_vfs_stat(&raw_path),
             ("vfs", "mkdir") => self.exec_vfs_mkdir(&raw_path),
             ("vfs", "unlink") => self.exec_vfs_unlink(&raw_path),
+            ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
+            ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
+            ("vfs", "vault_status") => self.exec_vfs_vault_status(),
             ("snap", "create") => self.exec_snap_create(&raw_path, req),
             ("snap", "list") => self.exec_snap_list(&raw_path),
             ("snap", "diff") => self.exec_snap_diff(&raw_path, req),
@@ -1231,6 +1355,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "clipboard_set") => self.exec_ui_clipboard_set(req),
             ("ui", "clipboard_get") => self.exec_ui_clipboard_get(),
             ("ui", "present_surface") => self.exec_ui_present_surface(caller, req),
+            ("ui", "keymap") => self.exec_ui_keymap(req),
+            ("audio", "info") => self.exec_audio_info(),
+            ("audio", "volume") => self.exec_audio_volume(req),
+            ("audio", "tone") => self.exec_audio_tone(req),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
@@ -2409,6 +2537,157 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("ui:window:{window_id}")))
     }
 
+    fn exec_ui_keymap(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let layout = match optional_str_arg(req, "layout")? {
+            None => None,
+            Some("us") => Some("us"),
+            Some("es") => Some("es"),
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_keymap",
+                ));
+            }
+        };
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let active = ui.keymap(layout).map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![(String::from("keymap"), Value::Str(active))]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    fn exec_audio_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let audio = self
+            .audio
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable"))?;
+        let info = audio.info().map_err(ExecFailure::from_audio)?;
+        let payload = Value::Map(vec![
+            (String::from("streams"), Value::U64(u64::from(info.streams))),
+            (
+                String::from("output_stream"),
+                Value::U64(u64::from(info.output_stream_id)),
+            ),
+            (
+                String::from("volume"),
+                Value::U64(u64::from(info.volume_pct)),
+            ),
+            (
+                String::from("sample_rate"),
+                Value::U64(u64::from(info.sample_rate)),
+            ),
+            (
+                String::from("channels"),
+                Value::U64(u64::from(info.channels)),
+            ),
+            (String::from("tones"), Value::U64(info.tones_played)),
+            (String::from("frames"), Value::U64(info.frames_sent)),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    fn exec_audio_volume(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let audio = self
+            .audio
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable"))?;
+        let volume = match req.arg("level") {
+            None | Some(Value::Null) => audio.info().map_err(ExecFailure::from_audio)?.volume_pct,
+            Some(Value::U64(v)) if *v <= 100 => audio
+                .set_volume(*v as u8)
+                .map_err(ExecFailure::from_audio)?,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_volume",
+                ));
+            }
+        };
+        let payload = Value::Map(vec![(
+            String::from("volume"),
+            Value::U64(u64::from(volume)),
+        )]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    fn exec_audio_tone(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let freq_hz = match req.arg("freq_hz") {
+            None | Some(Value::Null) => 440u32,
+            Some(Value::U64(v)) if (60..=8000).contains(v) => *v as u32,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_freq_hz",
+                ));
+            }
+        };
+        let duration_ms = match req.arg("duration_ms") {
+            None | Some(Value::Null) => 120u32,
+            Some(Value::U64(v)) if (10..=2000).contains(v) => *v as u32,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_duration_ms",
+                ));
+            }
+        };
+        let audio = self
+            .audio
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable"))?;
+        let (frames, tones) = audio
+            .play_tone(freq_hz, duration_ms)
+            .map_err(ExecFailure::from_audio)?;
+        let payload = Value::Map(vec![
+            (String::from("freq_hz"), Value::U64(u64::from(freq_hz))),
+            (
+                String::from("duration_ms"),
+                Value::U64(u64::from(duration_ms)),
+            ),
+            (String::from("frames"), Value::U64(frames)),
+            (String::from("tones"), Value::U64(tones)),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    fn exec_vfs_vault_unlock(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let passphrase = require_str_arg(req, "passphrase")?;
+        let (created, blocks) = self
+            .fs
+            .vault_unlock(passphrase)
+            .map_err(ExecFailure::from_vfs)?;
+        let payload = Value::Map(vec![
+            (String::from("unlocked"), Value::Bool(true)),
+            (String::from("created"), Value::Bool(created)),
+            (String::from("blocks"), Value::U64(blocks)),
+            (String::from("mount"), Value::Str(String::from("/vault"))),
+        ]);
+        Ok((None, payload, String::from("/vault")))
+    }
+
+    fn exec_vfs_vault_lock(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let bytes = self.fs.vault_lock().map_err(ExecFailure::from_vfs)?;
+        let payload = Value::Map(vec![
+            (String::from("unlocked"), Value::Bool(false)),
+            (String::from("persisted_bytes"), Value::U64(bytes)),
+            (String::from("mount"), Value::Str(String::from("/vault"))),
+        ]);
+        Ok((None, payload, String::from("/vault")))
+    }
+
+    fn exec_vfs_vault_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let (unlocked, exists, blocks) = self.fs.vault_status().map_err(ExecFailure::from_vfs)?;
+        let payload = Value::Map(vec![
+            (String::from("unlocked"), Value::Bool(unlocked)),
+            (String::from("exists"), Value::Bool(exists)),
+            (String::from("blocks"), Value::U64(blocks)),
+            (String::from("mount"), Value::Str(String::from("/vault"))),
+        ]);
+        Ok((None, payload, String::from("/vault")))
+    }
+
     fn exec_ui_tree(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
         let window_id = require_window_id_arg(req)?;
         let ui = self
@@ -2653,6 +2932,14 @@ impl ExecFailure {
 
     fn from_ui(err: UiCallError) -> Self {
         Self::with_detail(err.rbus_error, err.detail)
+    }
+
+    fn from_audio(err: AudioCallError) -> Self {
+        Self::with_detail(err.rbus_error, err.detail)
+    }
+
+    fn from_vfs(err: VfsError) -> Self {
+        Self::from_err(map_vfs_error(err))
     }
 
     fn from_err(error: RBusError) -> Self {
@@ -3033,6 +3320,16 @@ fn resolve_scope(
 ) -> Result<(ResourceScope, String, String), RBusError> {
     match req.service.as_str() {
         "vfs" => {
+            if matches!(
+                req.action.as_str(),
+                "vault_unlock" | "vault_lock" | "vault_status"
+            ) {
+                return Ok((
+                    ResourceScope::Workspace(String::from("/vault")),
+                    String::from("/vault"),
+                    String::from("/vault"),
+                ));
+            }
             let raw = extract_path(req, false, caller.is_admin)?;
             Ok((ResourceScope::Workspace(raw.clone()), raw.clone(), raw))
         }
@@ -3063,6 +3360,11 @@ fn resolve_scope(
         "approval" => Ok((
             ResourceScope::Service(String::from("approval")),
             String::from("service:approval"),
+            String::new(),
+        )),
+        "audio" => Ok((
+            ResourceScope::Service(String::from("audio")),
+            String::from("service:audio"),
             String::new(),
         )),
         _ => Err(RBusError::NotFound),
@@ -3158,6 +3460,8 @@ pub(crate) mod mock_fs {
         pub(crate) files: BTreeMap<String, Vec<u8>>,
         pub(crate) dirs: BTreeSet<String>,
         pub(crate) snapshots: BTreeMap<String, MockSnapshot>,
+        pub(crate) vault_passphrase: Option<String>,
+        pub(crate) vault_unlocked: bool,
         next_ino: u64,
         next_snap_id: u64,
     }
@@ -3170,6 +3474,8 @@ pub(crate) mod mock_fs {
                 files: BTreeMap::new(),
                 dirs,
                 snapshots: BTreeMap::new(),
+                vault_passphrase: None,
+                vault_unlocked: false,
                 next_ino: 2,
                 next_snap_id: 1,
             }
@@ -3423,6 +3729,46 @@ pub(crate) mod mock_fs {
                 .ok_or(VfsError::SnapshotNotFound)?;
             Ok(())
         }
+
+        fn vault_unlock(&mut self, passphrase: &str) -> Result<(bool, u64), VfsError> {
+            if passphrase.is_empty() {
+                return Err(VfsError::InvalidArg);
+            }
+            if self.vault_unlocked {
+                return Err(VfsError::AlreadyExists);
+            }
+            match self.vault_passphrase.as_deref() {
+                None => {
+                    self.vault_passphrase = Some(String::from(passphrase));
+                    self.vault_unlocked = true;
+                    self.dirs.insert(String::from("/vault"));
+                    Ok((true, 94))
+                }
+                Some(expected) if expected == passphrase => {
+                    self.vault_unlocked = true;
+                    self.dirs.insert(String::from("/vault"));
+                    Ok((false, 94))
+                }
+                Some(_) => Err(VfsError::Denied),
+            }
+        }
+
+        fn vault_lock(&mut self) -> Result<u64, VfsError> {
+            if !self.vault_unlocked {
+                return Err(VfsError::NotFound);
+            }
+            self.vault_unlocked = false;
+            self.dirs.remove("/vault");
+            Ok(96 * 4096)
+        }
+
+        fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError> {
+            Ok((
+                self.vault_unlocked,
+                self.vault_passphrase.is_some(),
+                if self.vault_unlocked { 94 } else { 0 },
+            ))
+        }
     }
 }
 
@@ -3485,14 +3831,26 @@ mod tests {
         let reg = default_schema_registry();
         assert_eq!(
             reg.list_services(),
-            vec!["vfs", "snap", "audit", "pkg", "net", "ui", "approval"]
+            vec![
+                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio"
+            ]
         );
 
         let vfs = reg.describe("vfs").unwrap();
         let vfs_actions: Vec<&str> = vfs.actions.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(
             vfs_actions,
-            vec!["read", "write", "list", "stat", "mkdir", "unlink"]
+            vec![
+                "read",
+                "write",
+                "list",
+                "stat",
+                "mkdir",
+                "unlink",
+                "vault_unlock",
+                "vault_lock",
+                "vault_status",
+            ]
         );
 
         let snap = reg.describe("snap").unwrap();
@@ -3553,8 +3911,13 @@ mod tests {
                 "clipboard_set",
                 "clipboard_get",
                 "present_surface",
+                "keymap",
             ]
         );
+
+        let audio = reg.describe("audio").unwrap();
+        let audio_actions: Vec<&str> = audio.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(audio_actions, vec!["info", "volume", "tone"]);
     }
 
     #[test]
@@ -4352,6 +4715,7 @@ mod tests {
         events: BTreeMap<u32, Vec<(u32, String, String)>>,
         launches: Vec<String>,
         clipboard: String,
+        keymap_mode: u8,
         next_id: u32,
         blits: u64,
     }
@@ -4364,6 +4728,7 @@ mod tests {
                 events: BTreeMap::new(),
                 launches: Vec::new(),
                 clipboard: String::new(),
+                keymap_mode: 0,
                 next_id: 1,
                 blits: 1,
             }
@@ -4641,6 +5006,25 @@ mod tests {
             }
             self.blits += 1;
             Ok(self.blits)
+        }
+
+        fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
+            match layout {
+                Some("us") => {
+                    self.keymap_mode = 0;
+                    Ok(String::from("us"))
+                }
+                Some("es") => {
+                    self.keymap_mode = 1;
+                    Ok(String::from("es"))
+                }
+                None => Ok(String::from(if self.keymap_mode == 1 {
+                    "es"
+                } else {
+                    "us"
+                })),
+                Some(_) => Err(UiCallError::new(RBusError::Invalid, "invalid_keymap")),
+            }
         }
     }
 
@@ -5280,6 +5664,161 @@ mod tests {
         assert_eq!(
             engine.handle_call(AGENT, &write_req, 19).status,
             Err(RBusError::ConfirmationRequired)
+        );
+    }
+
+    struct MockAudio {
+        volume: u8,
+        tones: u64,
+        frames: u64,
+    }
+
+    impl AudioBackend for MockAudio {
+        fn info(&mut self) -> Result<crate::audio_client::AudioStatus, AudioCallError> {
+            Ok(crate::audio_client::AudioStatus {
+                streams: 2,
+                output_stream_id: 0,
+                volume_pct: self.volume,
+                sample_rate: 48_000,
+                channels: 2,
+                tones_played: self.tones,
+                frames_sent: self.frames,
+            })
+        }
+
+        fn set_volume(&mut self, level: u8) -> Result<u8, AudioCallError> {
+            self.volume = level.min(100);
+            Ok(self.volume)
+        }
+
+        fn play_tone(
+            &mut self,
+            _freq_hz: u32,
+            duration_ms: u32,
+        ) -> Result<(u64, u64), AudioCallError> {
+            let frames = (48_000 * u64::from(duration_ms)) / 1000;
+            self.tones += 1;
+            self.frames += frames;
+            Ok((frames, self.tones))
+        }
+    }
+
+    #[test]
+    fn audio_keymap_and_vault_services_enforce_authority_and_roundtrip() {
+        let mut engine = seeded_engine();
+        engine.attach_ui(Box::new(MockUi::new()));
+        engine.attach_audio(Box::new(MockAudio {
+            volume: 80,
+            tones: 0,
+            frames: 0,
+        }));
+
+        // ui.keymap switch US -> ES -> query
+        let es_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("keymap"),
+            resource: String::from("service:ui"),
+            args: vec![(String::from("layout"), Value::Str(String::from("es")))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let es_resp = engine.handle_call(ADMIN, &es_req, 10);
+        assert_eq!(es_resp.status, Ok(()));
+        assert_eq!(
+            es_resp.payload.get("keymap").and_then(Value::as_str),
+            Some("es")
+        );
+
+        // audio.* denied to ungranted AGENT, allowed to ADMIN.
+        let audio_info = CallRequest {
+            service: String::from("audio"),
+            action: String::from("info"),
+            resource: String::from("service:audio"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &audio_info, 11).status,
+            Err(RBusError::Denied)
+        );
+        let a_info = engine.handle_call(ADMIN, &audio_info, 12);
+        assert_eq!(a_info.status, Ok(()));
+        assert_eq!(
+            a_info.payload.get("streams").and_then(Value::as_u64),
+            Some(2)
+        );
+        let tone_req = CallRequest {
+            service: String::from("audio"),
+            action: String::from("tone"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("freq_hz"), Value::U64(440)),
+                (String::from("duration_ms"), Value::U64(50)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let tone_resp = engine.handle_call(ADMIN, &tone_req, 13);
+        assert_eq!(tone_resp.status, Ok(()));
+        assert_eq!(
+            tone_resp.payload.get("tones").and_then(Value::as_u64),
+            Some(1)
+        );
+
+        // vfs.vault_unlock / status / lock / wrong passphrase rejection.
+        let unlock = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("vault_unlock"),
+            resource: String::from("/vault"),
+            args: vec![(
+                String::from("passphrase"),
+                Value::Str(String::from("open-sesame")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &unlock, 14).status,
+            Err(RBusError::Denied)
+        );
+        let u1 = engine.handle_call(ADMIN, &unlock, 15);
+        assert_eq!(u1.status, Ok(()));
+        assert_eq!(
+            u1.payload.get("created").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let lock = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("vault_lock"),
+            resource: String::from("/vault"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(ADMIN, &lock, 16).status, Ok(()));
+
+        let bad_unlock = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("vault_unlock"),
+            resource: String::from("/vault"),
+            args: vec![(
+                String::from("passphrase"),
+                Value::Str(String::from("wrong")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(ADMIN, &bad_unlock, 17).status,
+            Err(RBusError::Denied)
         );
     }
 }

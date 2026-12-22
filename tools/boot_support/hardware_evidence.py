@@ -21,6 +21,8 @@ def verified(serial, records):
             and values.get("gpu_w", 0) >= 64
             and values.get("gpu_h", 0) >= 64
             and values.get("gpu_flushes", 0) >= 1
+            and values.get("snd_streams", 0) >= 1
+            and values.get("snd_tones", 0) >= 1
             and values.get("reclaimed") == 1
             and values["free_before"] == values["free_after"] > 0
         )

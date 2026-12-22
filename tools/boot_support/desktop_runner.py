@@ -34,6 +34,10 @@ APPROVALS_REL_PATH = "bin/approvals.elf"
 APPROVALS_GUEST_PATH = "/bin/approvals.elf"
 ASSISTANT_REL_PATH = "bin/assistant.elf"
 ASSISTANT_GUEST_PATH = "/bin/assistant.elf"
+SYSMON_REL_PATH = "bin/sysmon.elf"
+SYSMON_GUEST_PATH = "/bin/sysmon.elf"
+SETTINGS_REL_PATH = "bin/settings.elf"
+SETTINGS_GUEST_PATH = "/bin/settings.elf"
 ASSISTANT_ENDPOINT_REL_PATH = "etc/assistant/endpoint.txt"
 WELCOME_REL_PATH = "work/welcome.txt"
 WELCOME_TEXT = (
@@ -115,6 +119,16 @@ def virtio_input_args():
         "virtio-keyboard-pci,addr=0xb,disable-legacy=on,disable-modern=off,vectors=2",
         "-device",
         "virtio-tablet-pci,addr=0xc,disable-legacy=on,disable-modern=off,vectors=2",
+    ]
+
+
+def virtio_sound_args():
+    """Modern VirtIO 1.0 PCI Sound device on deterministic headless `none` audiodev."""
+    return [
+        "-audiodev",
+        "none,id=snd0",
+        "-device",
+        "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off",
     ]
 
 
@@ -567,6 +581,8 @@ def prepare_desktop_disk(
     files_elf=None,
     approvals_elf=None,
     assistant_elf=None,
+    sysmon_elf=None,
+    settings_elf=None,
     valid_port=None,
 ):
     """Format a 64 MiB RusticFS image containing desktop apps, seed files, and test TLS trust."""
@@ -585,6 +601,10 @@ def prepare_desktop_disk(
         rel_paths.append(APPROVALS_REL_PATH)
     if assistant_elf is not None:
         rel_paths.append(ASSISTANT_REL_PATH)
+    if sysmon_elf is not None:
+        rel_paths.append(SYSMON_REL_PATH)
+    if settings_elf is not None:
+        rel_paths.append(SETTINGS_REL_PATH)
     if valid_port is not None:
         rel_paths.append(BROWSER_HOME_REL_PATH)
         rel_paths.append(ASSISTANT_ENDPOINT_REL_PATH)
@@ -599,6 +619,10 @@ def prepare_desktop_disk(
         shutil.copyfile(approvals_elf, staging / APPROVALS_REL_PATH)
     if assistant_elf is not None:
         shutil.copyfile(assistant_elf, staging / ASSISTANT_REL_PATH)
+    if sysmon_elf is not None:
+        shutil.copyfile(sysmon_elf, staging / SYSMON_REL_PATH)
+    if settings_elf is not None:
+        shutil.copyfile(settings_elf, staging / SETTINGS_REL_PATH)
     (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
     if valid_port is not None:
         (staging / BROWSER_HOME_REL_PATH).write_text(
@@ -1529,6 +1553,124 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         deadline,
     )
 
+    # M15: Spanish ISO-ES keymap switching + Ring-3 VirtIO 1.0 Sound (`audio.*`).
+    km_es = shell.run_command("ui keymap es", deadline)
+    if "keymap=es" not in km_es:
+        raise RuntimeError(f"M15 `ui keymap es` failed:\n{km_es}")
+    km_us = shell.run_command("ui keymap us", deadline)
+    if "keymap=us" not in km_us:
+        raise RuntimeError(f"M15 `ui keymap us` failed:\n{km_us}")
+    audio_info = shell.run_command("audio info", deadline)
+    if "streams=" not in audio_info or "rate=48000Hz" not in audio_info:
+        raise RuntimeError(f"M15 `audio info` failed:\n{audio_info}")
+    audio_vol = shell.run_command("audio volume 65", deadline)
+    if "volume=65%" not in audio_vol:
+        raise RuntimeError(f"M15 `audio volume 65` failed:\n{audio_vol}")
+    audio_tone = shell.run_command("audio tone 440 25", deadline)
+    if "tones=1" not in audio_tone:
+        raise RuntimeError(f"M15 `audio tone 440 25` failed:\n{audio_tone}")
+    checks["m15_keymap_audio_ok"] = True
+
+    # M15: Runtime ChaCha20-Poly1305 encrypted RusticFS `/vault` unlock, write, lock, bad-pass denial, re-unlock.
+    v_stat0 = shell.run_command("vault status", deadline)
+    if "state=locked" not in v_stat0:
+        raise RuntimeError(f"M15 expected initial locked vault:\n{v_stat0}")
+    v_open1 = shell.run_command("vault unlock rustic-m15-key!", deadline)
+    if "vault unlocked created=1" not in v_open1:
+        raise RuntimeError(f"M15 initial vault unlock failed:\n{v_open1}")
+    shell.run_command("echo M15-SECRET-42 > /vault/secret.txt", deadline)
+    v_lock1 = shell.run_command("vault lock", deadline)
+    if "vault locked persisted_bytes=" not in v_lock1:
+        raise RuntimeError(f"M15 vault lock failed:\n{v_lock1}")
+    v_bad = shell.run_command("vault unlock wrong-pass", deadline)
+    if "denied" not in v_bad.lower():
+        raise RuntimeError(f"M15 wrong passphrase was not rejected:\n{v_bad}")
+    v_open2 = shell.run_command("vault unlock rustic-m15-key!", deadline)
+    if "vault unlocked created=0" not in v_open2:
+        raise RuntimeError(f"M15 vault re-unlock failed:\n{v_open2}")
+    v_cat = shell.run_command("cat /vault/secret.txt", deadline)
+    if "M15-SECRET-42" not in v_cat:
+        raise RuntimeError(f"M15 decrypted secret did not persist across lock/unlock:\n{v_cat}")
+    shell.run_command("vault lock", deadline)
+    checks["m15_vault_ok"] = True
+
+    # M15: Native Ring-3 daily-driver apps `/bin/sysmon.elf` and `/bin/settings.elf`.
+    sm_start = shell.run_command("sysmon /bin/sysmon.elf bg=1", deadline)
+    if "started sysmon pid=" not in sm_start:
+        raise RuntimeError(f"M15 sysmon launch failed:\n{sm_start}")
+    sm_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "System Monitor" for w in wins),
+        "M15 System Monitor window",
+        deadline,
+    )
+    sm_win = next(w for w in sm_wins if w["title"] == "System Monitor")
+    sm_nodes, _ = _wait_for_tree(
+        shell,
+        sm_win["id"],
+        lambda nodes: any("VirtIO-Snd" in n["text"] for n in nodes)
+        and any(n["name"] == "Refresh" for n in nodes),
+        "M15 System Monitor telemetry tree",
+        deadline,
+    )
+    sm_refresh = next(n for n in sm_nodes if n["name"] == "Refresh")
+    shell.run_command(f"ui action {sm_win['id']} {sm_refresh['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        sm_win["id"],
+        lambda nodes: any("Refresh #2" in n["text"] for n in nodes),
+        "M15 System Monitor refresh #2",
+        deadline,
+    )
+    shell.run_command(f"ui action {sm_win['id']} 0 close", deadline)
+
+    st_start = shell.run_command("settings /bin/settings.elf bg=1", deadline)
+    if "started settings pid=" not in st_start:
+        raise RuntimeError(f"M15 settings launch failed:\n{st_start}")
+    st_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "RusticOS Settings" for w in wins),
+        "M15 RusticOS Settings window",
+        deadline,
+    )
+    st_win = next(w for w in st_wins if w["title"] == "RusticOS Settings")
+    st_nodes, _ = _wait_for_tree(
+        shell,
+        st_win["id"],
+        lambda nodes: any(n["name"] == "KeymapES" for n in nodes)
+        and any(n["name"] == "TestTone" for n in nodes),
+        "M15 RusticOS Settings controls",
+        deadline,
+    )
+    btn_es = next(n for n in st_nodes if n["name"] == "KeymapES")
+    btn_us = next(n for n in st_nodes if n["name"] == "KeymapUS")
+    btn_tone = next(n for n in st_nodes if n["name"] == "TestTone")
+    shell.run_command(f"ui action {st_win['id']} {btn_es['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        st_win["id"],
+        lambda nodes: any("Keymap set to ES" in n["text"] for n in nodes),
+        "M15 Settings switched keymap to ES",
+        deadline,
+    )
+    shell.run_command(f"ui action {st_win['id']} {btn_tone['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        st_win["id"],
+        lambda nodes: any("Played 440Hz tone" in n["text"] for n in nodes),
+        "M15 Settings played audio test tone",
+        deadline,
+    )
+    shell.run_command(f"ui action {st_win['id']} {btn_us['id']} click", deadline)
+    shell.run_command(f"ui action {st_win['id']} 0 close", deadline)
+    _wait_for_windows(
+        shell,
+        lambda wins: all(w["id"] not in (sm_win["id"], st_win["id"]) for w in wins),
+        "M15 System Monitor and Settings clean close",
+        deadline,
+    )
+    checks["m15_apps_ok"] = True
+
     shell.run_command("net clear", deadline)
     shell.run_command(
         f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 m6=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
@@ -1580,6 +1722,8 @@ def run(
     )
     approvals_path = shell_runner.locate_standalone_elf("approvals", ROOT)
     assistant_path = shell_runner.locate_standalone_elf("assistant", ROOT)
+    sysmon_path = shell_runner.locate_standalone_elf("sysmon", ROOT)
+    settings_path = shell_runner.locate_standalone_elf("settings", ROOT)
 
     config = environment.CONFIG
     memory = memory or guest_memory(metadata)
@@ -1641,6 +1785,8 @@ def run(
                 files_elf=files_path,
                 approvals_elf=approvals_path,
                 assistant_elf=assistant_path,
+                sysmon_elf=sysmon_path,
+                settings_elf=settings_path,
                 valid_port=valid_srv.port,
             )
 
@@ -1680,6 +1826,7 @@ def run(
                 + vfs_runner.virtio_storage_args(disk)
                 + net_runner.virtio_net_and_rng_args()
                 + virtio_input_args()
+                + virtio_sound_args()
             )
 
             with (directory / "qemu.log").open("w") as log:

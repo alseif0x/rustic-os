@@ -106,12 +106,88 @@ pub enum MouseButton {
     Middle,
 }
 
+/// Supported keyboard layout identifiers (`US` ANSI QWERTY and `ES` Spanish ISO-ES).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Keymap {
+    #[default]
+    Us,
+    Es,
+}
+
+impl Keymap {
+    /// Parses `"us"` or `"es"` (case-insensitive ASCII) into a [`Keymap`].
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("us") {
+            Some(Self::Us)
+        } else if name.eq_ignore_ascii_case("es") {
+            Some(Self::Es)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical lowercase keymap identifier (`"us"` or `"es"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Us => "us",
+            Self::Es => "es",
+        }
+    }
+}
+
+/// Pending dead-key accent for international layouts (Spanish ISO-ES).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeadKey {
+    Acute,
+    Grave,
+    Diaeresis,
+    Circumflex,
+}
+
+impl DeadKey {
+    /// Combines this pending accent with a base vowel (or returns `None` if uncombinable).
+    pub const fn combine(self, base: char) -> Option<char> {
+        match (self, base) {
+            (Self::Acute, 'a') => Some('á'),
+            (Self::Acute, 'e') => Some('é'),
+            (Self::Acute, 'i') => Some('í'),
+            (Self::Acute, 'o') => Some('ó'),
+            (Self::Acute, 'u') => Some('ú'),
+            (Self::Acute, 'A') => Some('Á'),
+            (Self::Acute, 'E') => Some('É'),
+            (Self::Acute, 'I') => Some('Í'),
+            (Self::Acute, 'O') => Some('Ó'),
+            (Self::Acute, 'U') => Some('Ú'),
+            (Self::Acute, ' ') => Some('´'),
+            (Self::Grave, 'a') => Some('à'),
+            (Self::Grave, 'e') => Some('è'),
+            (Self::Grave, 'i') => Some('ì'),
+            (Self::Grave, 'o') => Some('ò'),
+            (Self::Grave, 'u') => Some('ù'),
+            (Self::Grave, ' ') => Some('`'),
+            (Self::Diaeresis, 'u') => Some('ü'),
+            (Self::Diaeresis, 'U') => Some('Ü'),
+            (Self::Diaeresis, 'e') => Some('ë'),
+            (Self::Diaeresis, 'i') => Some('ï'),
+            (Self::Diaeresis, ' ') => Some('¨'),
+            (Self::Circumflex, 'a') => Some('â'),
+            (Self::Circumflex, 'e') => Some('ê'),
+            (Self::Circumflex, 'i') => Some('î'),
+            (Self::Circumflex, 'o') => Some('ô'),
+            (Self::Circumflex, 'u') => Some('û'),
+            (Self::Circumflex, ' ') => Some('^'),
+            _ => None,
+        }
+    }
+}
+
 /// Active keyboard modifier state tracked by [`crate::Desktop`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+    pub altgr: bool,
 }
 
 /// Decoded logical key action produced by [`evdev_key_to_kind`].
@@ -286,6 +362,97 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
         KEY_M => Some(KeyKind::Char(if shift { 'M' } else { 'm' })),
         _ => None,
     }
+}
+
+/// Translates a Linux evdev keycode under `keymap`, [`Modifiers`], and stateful [`DeadKey`].
+///
+/// Supports full Spanish ISO-ES (`ñ`/`Ñ`, `¡`/`¿`, `ç`/`Ç`, dead-key acute/grave/diaeresis/
+/// circumflex accents, and `AltGr` symbols `@#|~€\[]{}`) while preserving exact US QWERTY
+/// behavior under [`Keymap::Us`].
+pub fn translate_key(
+    keymap: Keymap,
+    code: u16,
+    mods: Modifiers,
+    dead: &mut Option<DeadKey>,
+) -> Option<KeyKind> {
+    if keymap == Keymap::Us {
+        *dead = None;
+        return evdev_key_to_kind(code, mods.shift);
+    }
+
+    // Spanish ISO-ES AltGr layer (`KEY_RIGHTALT`).
+    if mods.altgr {
+        *dead = None;
+        let ch = match code {
+            KEY_GRAVE => Some('\\'),
+            KEY_1 => Some('|'),
+            KEY_2 => Some('@'),
+            KEY_3 => Some('#'),
+            KEY_4 => Some('~'),
+            KEY_5 => Some('€'),
+            KEY_E => Some('€'),
+            KEY_LEFTBRACE => Some('['),
+            KEY_RIGHTBRACE => Some(']'),
+            KEY_APOSTROPHE => Some('{'),
+            KEY_BACKSLASH => Some('}'),
+            _ => None,
+        };
+        if let Some(c) = ch {
+            return Some(KeyKind::Char(c));
+        }
+    }
+
+    // Spanish ISO-ES dead keys (`KEY_APOSTROPHE` -> ´ / ¨, `KEY_LEFTBRACE` -> ` / ^).
+    if code == KEY_APOSTROPHE {
+        *dead = Some(if mods.shift {
+            DeadKey::Diaeresis
+        } else {
+            DeadKey::Acute
+        });
+        return None;
+    }
+    if code == KEY_LEFTBRACE {
+        *dead = Some(if mods.shift {
+            DeadKey::Circumflex
+        } else {
+            DeadKey::Grave
+        });
+        return None;
+    }
+
+    let mapped = match code {
+        KEY_GRAVE => Some(KeyKind::Char(if mods.shift { 'ª' } else { 'º' })),
+        KEY_1 => Some(KeyKind::Char(if mods.shift { '!' } else { '1' })),
+        KEY_2 => Some(KeyKind::Char(if mods.shift { '"' } else { '2' })),
+        KEY_3 => Some(KeyKind::Char(if mods.shift { '·' } else { '3' })),
+        KEY_4 => Some(KeyKind::Char(if mods.shift { '$' } else { '4' })),
+        KEY_5 => Some(KeyKind::Char(if mods.shift { '%' } else { '5' })),
+        KEY_6 => Some(KeyKind::Char(if mods.shift { '&' } else { '6' })),
+        KEY_7 => Some(KeyKind::Char(if mods.shift { '/' } else { '7' })),
+        KEY_8 => Some(KeyKind::Char(if mods.shift { '(' } else { '8' })),
+        KEY_9 => Some(KeyKind::Char(if mods.shift { ')' } else { '9' })),
+        KEY_0 => Some(KeyKind::Char(if mods.shift { '=' } else { '0' })),
+        KEY_MINUS => Some(KeyKind::Char(if mods.shift { '?' } else { '\'' })),
+        KEY_EQUAL => Some(KeyKind::Char(if mods.shift { '¿' } else { '¡' })),
+        KEY_RIGHTBRACE => Some(KeyKind::Char(if mods.shift { '*' } else { '+' })),
+        KEY_SEMICOLON => Some(KeyKind::Char(if mods.shift { 'Ñ' } else { 'ñ' })),
+        KEY_BACKSLASH => Some(KeyKind::Char(if mods.shift { 'Ç' } else { 'ç' })),
+        KEY_COMMA => Some(KeyKind::Char(if mods.shift { ';' } else { ',' })),
+        KEY_DOT => Some(KeyKind::Char(if mods.shift { ':' } else { '.' })),
+        KEY_SLASH => Some(KeyKind::Char(if mods.shift { '_' } else { '-' })),
+        _ => evdev_key_to_kind(code, mods.shift),
+    };
+
+    if let Some(KeyKind::Char(ch)) = mapped
+        && let Some(pending) = dead.take()
+        && let Some(combined) = pending.combine(ch)
+    {
+        return Some(KeyKind::Char(combined));
+    }
+    if mapped.is_some() {
+        *dead = None;
+    }
+    mapped
 }
 
 /// 12×16 arrow pointer sprite (`0` = transparent, `1` = black outline, `2` = white fill).

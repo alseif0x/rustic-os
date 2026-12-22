@@ -38,6 +38,11 @@ def hardware_device_args(sata_path):
         # Modern VirtIO 1.0 2D GPU scanout device
         "-device",
         "virtio-gpu-pci,disable-legacy=on,disable-modern=off",
+        # Modern VirtIO 1.0 Sound PCM device (deterministic headless audio backend)
+        "-audiodev",
+        "none,id=snd0",
+        "-device",
+        "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off",
     ]
 
 

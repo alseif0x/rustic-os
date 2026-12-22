@@ -580,6 +580,37 @@ mod guest {
             Ok(())
         }
 
+        /// Unlocks (or formats on first use) the ChaCha20-Poly1305 encrypted `/vault` container.
+        ///
+        /// Returns `(created_new, logical_blocks)`.
+        pub fn vault_unlock(&mut self, passphrase: &str) -> Result<(bool, u64), VfsError> {
+            if passphrase.is_empty() {
+                return Err(VfsError::InvalidArg);
+            }
+            let (pass_offset, pass_len) =
+                self.write_slot(INPUT_A_OFF, passphrase, VfsError::InvalidArg)?;
+            let tick = runtime::clock();
+            let (created, blocks) = self.rpc(RequestPayload::VaultUnlock {
+                pass_offset,
+                pass_len,
+                tick,
+            })?;
+            Ok((created != 0, blocks))
+        }
+
+        /// Persists encrypted ciphertext to `/var/vault.rfsenc` and unmounts `/vault`.
+        pub fn vault_lock(&mut self) -> Result<u64, VfsError> {
+            let tick = runtime::clock();
+            let (bytes, _) = self.rpc(RequestPayload::VaultLock { tick })?;
+            Ok(bytes)
+        }
+
+        /// Returns `(unlocked, exists_on_disk, logical_blocks)` for `/vault`.
+        pub fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError> {
+            let (flags, blocks) = self.rpc(RequestPayload::VaultStatus)?;
+            Ok(((flags & 1) != 0, (flags & 2) != 0, blocks))
+        }
+
         fn read_into_transfer(&mut self, fd: Fd, want: usize) -> Result<usize, VfsError> {
             let chunk = want.min(DATA_CAP);
             let (read_bytes, _) = self.rpc(RequestPayload::Read {

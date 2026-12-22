@@ -24,6 +24,7 @@ members = [
     "apps/virtio-net-drv",
     "apps/virtio-input-drv",
     "apps/virtio-gpu-drv",
+    "apps/virtio-snd-drv",
     "apps/nvme-drv",
     "apps/ahci-drv",
     "apps/e1000e-drv",
@@ -41,6 +42,8 @@ members = [
     "apps/files",
     "apps/approvals",
     "apps/assistant",
+    "apps/sysmon",
+    "apps/settings",
     "tools/xtask",
     "tools/mkfs",
 ]

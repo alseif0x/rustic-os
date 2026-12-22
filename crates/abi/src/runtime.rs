@@ -48,6 +48,7 @@ pub const AHCI_DRV: u64 = 13;
 pub const E1000E_DRV: u64 = 14;
 pub const XHCI_DRV: u64 = 15;
 pub const VIRTIO_GPU_DRV: u64 = 16;
+pub const VIRTIO_SND_DRV: u64 = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

@@ -248,6 +248,9 @@ def _sample_desktop_checks():
         "w5_untrusted_ca": True,
         "m14_ai_copilot_ok": True,
         "m14_guard_diff_rollback_ok": True,
+        "m15_keymap_audio_ok": True,
+        "m15_vault_ok": True,
+        "m15_apps_ok": True,
         "tab_pids": [20, 21, 22, 23, 24],
     }
 

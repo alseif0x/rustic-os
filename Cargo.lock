@@ -280,6 +280,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-settings"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-shell"
 version = "0.1.0"
 dependencies = [
@@ -297,6 +304,13 @@ dependencies = [
 
 [[package]]
 name = "rustic-supervisor"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-sysmon"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
@@ -354,6 +368,13 @@ dependencies = [
 
 [[package]]
 name = "rustic-virtio-rng-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-virtio-snd-drv"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",

@@ -59,6 +59,28 @@ impl MemoryBlockDevice {
         let idx = usize::try_from(block).ok()?;
         self.blocks.get_mut(idx)
     }
+
+    /// Serializes every 4 KiB block contiguously into a byte vector.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.blocks.len().saturating_mul(BLOCK_SIZE));
+        for blk in &self.blocks {
+            out.extend_from_slice(blk);
+        }
+        out
+    }
+
+    /// Reconstructs an in-memory block device from a contiguous multiple of [`BLOCK_SIZE`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(Error::InvalidArg);
+        }
+        let (chunks, remainder) = bytes.as_chunks::<BLOCK_SIZE>();
+        if !remainder.is_empty() {
+            return Err(Error::InvalidArg);
+        }
+        let blocks = chunks.to_vec();
+        Ok(Self { blocks })
+    }
 }
 
 impl BlockDevice for MemoryBlockDevice {

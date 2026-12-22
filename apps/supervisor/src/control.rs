@@ -79,6 +79,7 @@ pub struct ProtectedPids {
     pub net_srv_pid: Option<u64>,
     pub compositor_pid: Option<u64>,
     pub input_drv_pid: Option<u64>,
+    pub audio_drv_pid: Option<u64>,
 }
 
 /// Failure returned by a supervisor control operation.
@@ -161,6 +162,11 @@ pub const fn is_protected_pid(pid: u64, protected: &ProtectedPids) -> bool {
     }
     if let Some(input_drv) = protected.input_drv_pid
         && pid == input_drv
+    {
+        return true;
+    }
+    if let Some(audio_drv) = protected.audio_drv_pid
+        && pid == audio_drv
     {
         return true;
     }
@@ -451,6 +457,7 @@ mod tests {
                 net_srv_pid: Some(10),
                 compositor_pid: Some(13),
                 input_drv_pid: Some(14),
+                audio_drv_pid: Some(16),
             }
         }
     }

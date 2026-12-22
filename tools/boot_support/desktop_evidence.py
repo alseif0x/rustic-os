@@ -89,6 +89,9 @@ def verify_desktop_evidence(checks, servers):
         "w5_untrusted_ca",
         "m14_ai_copilot_ok",
         "m14_guard_diff_rollback_ok",
+        "m15_keymap_audio_ok",
+        "m15_vault_ok",
+        "m15_apps_ok",
     )
     if any(checks.get(key) is not True for key in required_true):
         return False

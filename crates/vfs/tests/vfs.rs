@@ -755,3 +755,116 @@ fn wire_mount_fat32_round_trips_and_rejects_invalid_values() {
         Err(WireError::NonZeroPadding)
     );
 }
+
+#[test]
+fn encrypted_vault_unlock_persist_lock_wrong_passphrase_and_reopen() {
+    use rustic_vfs::{VAULT_IMAGE_PATH, VAULT_MOUNT_PATH};
+
+    let mut vfs = build_multi_mount_vfs(65_536);
+    let root = ClientId(1);
+    let restricted = ClientId(2);
+    vfs.register_client(root, CapabilityRoot::new("/", VfsRights::ALL).unwrap())
+        .unwrap();
+    vfs.register_client(
+        restricted,
+        CapabilityRoot::new("/work", VfsRights::ALL).unwrap(),
+    )
+    .unwrap();
+
+    // Initially locked and absent on disk.
+    assert_eq!(vfs.vault_status(root), Ok((false, false, 0)));
+
+    // Sandboxed child confined to `/work` cannot unlock the root vault.
+    assert_eq!(
+        vfs.vault_unlock(restricted, "pass-123", 10),
+        Err(VfsError::Denied)
+    );
+    // Empty passphrase is rejected.
+    assert_eq!(vfs.vault_unlock(root, "", 10), Err(VfsError::InvalidArg));
+
+    // First unlock formats an authenticated ChaCha20-Poly1305 encrypted container and mounts `/vault`.
+    let (created, blocks) = vfs.vault_unlock(root, "rustic-secret-2026!", 20).unwrap();
+    assert!(created);
+    assert!(blocks >= 64);
+    assert_eq!(vfs.vault_status(root), Ok((true, true, blocks)));
+    assert!(vfs.mount_points().iter().any(|m| m == VAULT_MOUNT_PATH));
+
+    // Write a secret inside `/vault` and lock (persisting ciphertext to `/var/vault.rfsenc`).
+    let secret = b"TOP-SECRET-KEY-MATERIAL-42\n";
+    let fd = vfs
+        .open_at_tick(
+            root,
+            "/vault/secrets.txt",
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            21,
+        )
+        .unwrap();
+    assert_eq!(vfs.write(root, fd, secret, 22).unwrap(), secret.len());
+    // Locking while a file handle is still open fails with Busy.
+    assert_eq!(vfs.vault_lock(root, 23), Err(VfsError::Busy));
+    vfs.close(root, fd).unwrap();
+
+    let persisted_bytes = vfs.vault_lock(root, 24).unwrap();
+    assert!(persisted_bytes >= 96 * 4096);
+    assert_eq!(vfs.vault_status(root), Ok((false, true, 0)));
+    assert_eq!(
+        vfs.stat(root, "/vault/secrets.txt"),
+        Err(VfsError::NotFound)
+    );
+
+    // Verify ciphertext on root disk contains ZERO plaintext leakage!
+    let cfd = vfs.open(root, VAULT_IMAGE_PATH, OpenFlags::READ).unwrap();
+    let mut raw = vec![0u8; persisted_bytes as usize];
+    let mut total = 0usize;
+    while total < raw.len() {
+        let n = vfs.read(root, cfd, &mut raw[total..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    vfs.close(root, cfd).unwrap();
+    assert_eq!(total, raw.len());
+    assert_eq!(&raw[0..8], b"RFSENC01");
+    assert!(
+        !raw.windows(secret.len()).any(|w| w == secret),
+        "plaintext leaked into encrypted vault container!"
+    );
+
+    // Wrong passphrase fails closed with Poly1305 rejection (`VfsError::Denied`).
+    assert_eq!(
+        vfs.vault_unlock(root, "wrong-passphrase", 25),
+        Err(VfsError::Denied)
+    );
+    assert_eq!(vfs.vault_status(root), Ok((false, true, 0)));
+
+    // Right passphrase decrypts and restores `/vault/secrets.txt` intact!
+    let (created_again, reopened_blocks) =
+        vfs.vault_unlock(root, "rustic-secret-2026!", 26).unwrap();
+    assert!(!created_again);
+    assert_eq!(reopened_blocks, blocks);
+    let rfd = vfs
+        .open(root, "/vault/secrets.txt", OpenFlags::READ)
+        .unwrap();
+    let mut read_back = vec![0u8; secret.len()];
+    assert_eq!(vfs.read(root, rfd, &mut read_back).unwrap(), secret.len());
+    vfs.close(root, rfd).unwrap();
+    assert_eq!(read_back, secret);
+
+    // Wire round-trip for VaultUnlock / VaultLock / VaultStatus.
+    for payload in [
+        RequestPayload::VaultUnlock {
+            pass_offset: 0,
+            pass_len: 12,
+            tick: 99,
+        },
+        RequestPayload::VaultLock { tick: 100 },
+        RequestPayload::VaultStatus,
+    ] {
+        let req = VfsRequest {
+            request_id: 77,
+            payload,
+        };
+        assert_eq!(VfsRequest::decode(&req.encode()), Ok(req));
+    }
+}

@@ -428,6 +428,29 @@ fn dispatch_inner(
             vfs.sync_path(client, &path)?;
             Ok((0, 0))
         }
+        RequestPayload::VaultUnlock {
+            pass_offset,
+            pass_len,
+            tick,
+        } => {
+            let pass = read_vmo_str(
+                vmo_buf.as_deref(),
+                pass_offset,
+                pass_len,
+                VfsError::InvalidArg,
+            )?;
+            let (created, blocks) = vfs.vault_unlock(client, &pass, tick)?;
+            Ok((u64::from(created), blocks))
+        }
+        RequestPayload::VaultLock { tick } => {
+            let bytes = vfs.vault_lock(client, tick)?;
+            Ok((bytes, 0))
+        }
+        RequestPayload::VaultStatus => {
+            let (unlocked, exists, blocks) = vfs.vault_status(client)?;
+            let flags = u64::from(unlocked) | (u64::from(exists) << 1);
+            Ok((flags, blocks))
+        }
     }
 }
 

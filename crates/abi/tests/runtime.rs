@@ -48,6 +48,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(E1000E_DRV, 14);
     assert_eq!(XHCI_DRV, 15);
     assert_eq!(VIRTIO_GPU_DRV, 16);
+    assert_eq!(VIRTIO_SND_DRV, 17);
     assert_eq!(SPAWN_ELF_VMO, 14);
     assert_eq!(POWER_OFF, 15);
     assert_eq!(REBOOT, 16);

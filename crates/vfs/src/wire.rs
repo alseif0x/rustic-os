@@ -95,6 +95,9 @@ pub enum VfsOp {
     AddClient = 20,
     SyncPath = 21,
     MountFat32 = 22,
+    VaultUnlock = 23,
+    VaultLock = 24,
+    VaultStatus = 25,
 }
 
 impl VfsOp {
@@ -123,6 +126,9 @@ impl VfsOp {
             20 => Some(Self::AddClient),
             21 => Some(Self::SyncPath),
             22 => Some(Self::MountFat32),
+            23 => Some(Self::VaultUnlock),
+            24 => Some(Self::VaultLock),
+            25 => Some(Self::VaultStatus),
             _ => None,
         }
     }
@@ -280,6 +286,15 @@ pub enum RequestPayload {
         path_offset: u64,
         path_len: u64,
     },
+    VaultUnlock {
+        pass_offset: u64,
+        pass_len: u64,
+        tick: u64,
+    },
+    VaultLock {
+        tick: u64,
+    },
+    VaultStatus,
 }
 
 impl RequestPayload {
@@ -308,6 +323,9 @@ impl RequestPayload {
             Self::AddClient { .. } => VfsOp::AddClient,
             Self::SyncPath { .. } => VfsOp::SyncPath,
             Self::MountFat32 { .. } => VfsOp::MountFat32,
+            Self::VaultUnlock { .. } => VfsOp::VaultUnlock,
+            Self::VaultLock { .. } => VfsOp::VaultLock,
+            Self::VaultStatus => VfsOp::VaultStatus,
         }
     }
 }
@@ -468,6 +486,13 @@ impl VfsRequest {
                 path_offset,
                 path_len,
             } => (0, blk_endpoint_token, blk_pid, path_offset, path_len, 0, 0),
+            RequestPayload::VaultUnlock {
+                pass_offset,
+                pass_len,
+                tick,
+            } => (0, pass_offset, pass_len, tick, 0, 0, 0),
+            RequestPayload::VaultLock { tick } => (0, tick, 0, 0, 0, 0, 0),
+            RequestPayload::VaultStatus => (0, 0, 0, 0, 0, 0, 0),
         };
         let header = (VFS_WIRE_VERSION as u64) | (op << 16) | ((flags as u64) << 32);
         [header, self.request_id, a0, a1, a2, a3, a4, a5]
@@ -753,6 +778,22 @@ impl VfsRequest {
                     false,
                 )
             }
+            VfsOp::VaultUnlock => {
+                if words[3] == 0 {
+                    return Err(WireError::InvalidValue);
+                }
+                (
+                    RequestPayload::VaultUnlock {
+                        pass_offset: words[2],
+                        pass_len: words[3],
+                        tick: words[4],
+                    },
+                    3,
+                    false,
+                )
+            }
+            VfsOp::VaultLock => (RequestPayload::VaultLock { tick: words[2] }, 1, false),
+            VfsOp::VaultStatus => (RequestPayload::VaultStatus, 0, false),
         };
 
         if !allow_flags && flags != 0 {

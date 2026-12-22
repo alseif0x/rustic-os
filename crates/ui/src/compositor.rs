@@ -10,9 +10,9 @@ use core::fmt;
 use crate::color::Color;
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, draw_text, measure_text};
 use crate::input::{
-    ABS_MAX, CURSOR_H, CURSOR_W, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT,
-    KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KeyKind, Modifiers, MouseButton, PointerState,
-    draw_cursor, evdev_key_to_kind,
+    ABS_MAX, CURSOR_H, CURSOR_W, DeadKey, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT,
+    KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KeyKind, Keymap, Modifiers, MouseButton,
+    PointerState, draw_cursor, translate_key,
 };
 use crate::semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
@@ -171,6 +171,24 @@ impl WindowChrome {
         Rect::new(x, y, btn_w, btn_h)
     }
 
+    /// Computes the title-bar maximize/restore button rectangle (`[+]`, 18x18) left of `[X]`.
+    pub const fn maximize_button_rect(window_bounds: Rect) -> Rect {
+        let close = Self::close_button_rect(window_bounds);
+        if close.is_empty() || close.x < window_bounds.x + 26 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(close.x - close.w as i32 - 4, close.y, close.w, close.h)
+    }
+
+    /// Computes the title-bar minimize button rectangle (`[_]`, 18x18) left of `[+]`.
+    pub const fn minimize_button_rect(window_bounds: Rect) -> Rect {
+        let max = Self::maximize_button_rect(window_bounds);
+        if max.is_empty() || max.x < window_bounds.x + 26 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(max.x - max.w as i32 - 4, max.y, max.w, max.h)
+    }
+
     /// Computes the bottom-right interactive resize handle rectangle (`14x14`) inside `window_bounds`.
     pub const fn resize_handle_rect(window_bounds: Rect) -> Rect {
         let handle_w = if window_bounds.w < 14 {
@@ -263,6 +281,7 @@ pub struct Window {
     pub bounds: Rect,
     pub visible: bool,
     pub active: bool,
+    pub restore_bounds: Option<Rect>,
     pub tree: SemanticTree,
     pub client_surface: Option<Surface>,
 }
@@ -284,6 +303,8 @@ pub struct Desktop {
     last_damage: Vec<Rect>,
     pointer: PointerState,
     modifiers: Modifiers,
+    keymap: Keymap,
+    dead_key: Option<DeadKey>,
     drag: Option<DragMode>,
     cursor_prev_rect: Option<Rect>,
     clipboard: String,
@@ -303,10 +324,23 @@ impl Desktop {
             last_damage: Vec::new(),
             pointer: PointerState::default(),
             modifiers: Modifiers::default(),
+            keymap: Keymap::Us,
+            dead_key: None,
             drag: None,
             cursor_prev_rect: None,
             clipboard: String::new(),
         }
+    }
+
+    /// Returns the active desktop keyboard layout (`Keymap::Us` or `Keymap::Es`).
+    pub const fn keymap(&self) -> Keymap {
+        self.keymap
+    }
+
+    /// Switches the active desktop keyboard layout and clears any pending dead key.
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = keymap;
+        self.dead_key = None;
     }
 
     /// Returns the current desktop clipboard UTF-8 text.
@@ -415,6 +449,7 @@ impl Desktop {
             bounds,
             visible: true,
             active: true,
+            restore_bounds: None,
             tree,
             client_surface: None,
         });
@@ -451,6 +486,65 @@ impl Desktop {
         self.mark_clamped_dirty(bounds);
         self.mark_clamped_dirty(self.status_bar_rect());
         Ok(())
+    }
+
+    /// Minimizes window `id` (hides it while keeping its taskbar pill for 1-click restore).
+    pub fn minimize_window(&mut self, id: WindowId) -> Result<(), UiError> {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return Err(UiError::WindowNotFound);
+        };
+        let old_bounds = self.windows[pos].bounds;
+        self.windows[pos].visible = false;
+        self.windows[pos].active = false;
+        self.mark_clamped_dirty(old_bounds);
+        if let Some(next) = self.windows.iter_mut().rev().find(|w| w.visible) {
+            next.active = true;
+            let nb = next.bounds;
+            self.mark_clamped_dirty(nb);
+        }
+        self.mark_clamped_dirty(self.status_bar_rect());
+        Ok(())
+    }
+
+    /// Toggles maximized full-desktop workspace state for window `id`, returning new bounds.
+    pub fn toggle_maximize_window(&mut self, id: WindowId) -> Result<Rect, UiError> {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return Err(UiError::WindowNotFound);
+        };
+        let old_bounds = self.windows[pos].bounds;
+        let new_bounds = if let Some(saved) = self.windows[pos].restore_bounds.take() {
+            saved
+        } else {
+            self.windows[pos].restore_bounds = Some(old_bounds);
+            let work_h = self
+                .surface
+                .height()
+                .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
+                .max(MIN_WINDOW_HEIGHT);
+            Rect::new(0, 0, self.surface.width().max(MIN_WINDOW_WIDTH), work_h)
+        };
+        self.windows[pos].bounds = new_bounds;
+        self.windows[pos].visible = true;
+        self.mark_clamped_dirty(old_bounds);
+        self.mark_clamped_dirty(new_bounds);
+        self.mark_clamped_dirty(self.status_bar_rect());
+        Ok(new_bounds)
+    }
+
+    /// Cycles active focus across open visible windows (`Alt+Tab`).
+    pub fn cycle_window_focus(&mut self) -> Option<WindowId> {
+        let visible_ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|w| w.visible)
+            .map(|w| w.id)
+            .collect();
+        if visible_ids.len() < 2 {
+            return visible_ids.first().copied();
+        }
+        let target = visible_ids[0];
+        let _ = self.activate_window(target);
+        Some(target)
     }
 
     /// Closes window `id` and promotes the top-most remaining visible window to active.
@@ -666,6 +760,25 @@ impl Desktop {
                             }));
                             outcomes.push(DesktopOutcome::WindowClosed(win_id));
                         }
+                    } else if WindowChrome::maximize_button_rect(win_bounds).contains_point(px, py)
+                    {
+                        if let Ok(bounds) = self.toggle_maximize_window(win_id) {
+                            let client = WindowChrome::client_rect(bounds);
+                            outcomes.push(DesktopOutcome::WindowResized {
+                                id: win_id,
+                                w: bounds.w,
+                                h: bounds.h,
+                            });
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: win_id,
+                                node_id: 0,
+                                action: String::from("resize"),
+                                arg: format!("{}x{}", client.w, client.h),
+                            }));
+                        }
+                    } else if WindowChrome::minimize_button_rect(win_bounds).contains_point(px, py)
+                    {
+                        let _ = self.minimize_window(win_id);
                     } else if WindowChrome::resize_handle_rect(win_bounds).contains_point(px, py) {
                         if self.activate_window(win_id).is_ok() {
                             self.drag = Some(DragMode::Resize {
@@ -752,8 +865,12 @@ impl Desktop {
                         self.modifiers.ctrl = pressed;
                         return outcomes;
                     }
-                    KEY_LEFTALT | KEY_RIGHTALT => {
+                    KEY_LEFTALT => {
                         self.modifiers.alt = pressed;
+                        return outcomes;
+                    }
+                    KEY_RIGHTALT => {
+                        self.modifiers.altgr = pressed;
                         return outcomes;
                     }
                     _ => {}
@@ -761,10 +878,18 @@ impl Desktop {
                 if !pressed {
                     return outcomes;
                 }
-                let Some(win_id) = self.active_window_id() else {
+                let Some(kind) =
+                    translate_key(self.keymap, code, self.modifiers, &mut self.dead_key)
+                else {
                     return outcomes;
                 };
-                let Some(kind) = evdev_key_to_kind(code, self.modifiers.shift) else {
+                if kind == KeyKind::Tab && self.modifiers.alt {
+                    if let Some(next_id) = self.cycle_window_focus() {
+                        outcomes.push(DesktopOutcome::WindowActivated(next_id));
+                    }
+                    return outcomes;
+                }
+                let Some(win_id) = self.active_window_id() else {
                     return outcomes;
                 };
                 match kind {
@@ -1516,10 +1641,21 @@ fn render_window_into(target: &mut Surface, win: &Window, offset_x: i32, offset_
     if !title_rect.is_empty() {
         target.fill_rect(title_rect, title_color);
         let close_rect = WindowChrome::close_button_rect(win_rect);
-        let title_clip_w = if !close_rect.is_empty() && close_rect.x > title_rect.x {
-            (close_rect.x - title_rect.x) as u32
+        let max_rect = WindowChrome::maximize_button_rect(win_rect);
+        let min_rect = WindowChrome::minimize_button_rect(win_rect);
+        let right_bound = if !min_rect.is_empty() {
+            min_rect.x
+        } else if !max_rect.is_empty() {
+            max_rect.x
+        } else if !close_rect.is_empty() {
+            close_rect.x
         } else {
-            title_rect.w
+            title_rect.right()
+        };
+        let title_clip_w = if right_bound > title_rect.x {
+            (right_bound - title_rect.x) as u32
+        } else {
+            0
         };
         let title_clip = Rect::new(title_rect.x, title_rect.y, title_clip_w, title_rect.h);
         let text_y = title_rect
@@ -1534,6 +1670,32 @@ fn render_window_into(target: &mut Surface, win: &Window, offset_x: i32, offset_
                 &win.title,
                 Some(title_clip),
             );
+        }
+        let chrome_btn_bg = Color::rgb(64, 78, 96);
+        if !min_rect.is_empty() {
+            target.fill_rect(min_rect, chrome_btn_bg);
+            let gx = min_rect
+                .x
+                .saturating_add_unsigned(min_rect.w.saturating_sub(GLYPH_WIDTH) / 2);
+            let gy = min_rect
+                .y
+                .saturating_add_unsigned(min_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let _ = draw_text(target, gx, gy, Color::WHITE, "_", Some(min_rect));
+        }
+        if !max_rect.is_empty() {
+            target.fill_rect(max_rect, chrome_btn_bg);
+            let gx = max_rect
+                .x
+                .saturating_add_unsigned(max_rect.w.saturating_sub(GLYPH_WIDTH) / 2);
+            let gy = max_rect
+                .y
+                .saturating_add_unsigned(max_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let sym = if win.restore_bounds.is_some() {
+                "-"
+            } else {
+                "+"
+            };
+            let _ = draw_text(target, gx, gy, Color::WHITE, sym, Some(max_rect));
         }
         if !close_rect.is_empty() {
             let close_bg = if win.active {

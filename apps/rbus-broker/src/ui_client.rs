@@ -207,6 +207,7 @@ pub trait UiBackend {
         stride_pixels: u32,
         argb_bytes: &[u8],
     ) -> Result<u64, UiCallError>;
+    fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError>;
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -228,6 +229,7 @@ pub const UI_OP_POLL_LAUNCH: u64 = 15;
 pub const UI_OP_CLIPBOARD_SET: u64 = 16;
 pub const UI_OP_CLIPBOARD_GET: u64 = 17;
 pub const UI_OP_PRESENT_SURFACE: u64 = 18;
+pub const UI_OP_SET_KEYMAP: u64 = 19;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -1216,6 +1218,27 @@ mod guest {
                 return Err(map_ui_status(reply[0]));
             }
             Ok(reply[2])
+        }
+
+        fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
+            let mode = match layout {
+                None => 0,
+                Some(s) if s.eq_ignore_ascii_case("us") => 1,
+                Some(s) if s.eq_ignore_ascii_case("es") => 2,
+                Some(_) => return Err(UiCallError::new(RBusError::Invalid, "invalid_keymap")),
+            };
+            let reply = self.rpc(
+                [UI_OP_SET_KEYMAP, mode, 0, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            match reply[1] {
+                1 => Ok(String::from("us")),
+                2 => Ok(String::from("es")),
+                _ => Err(UiCallError::new(RBusError::Io, "ipc_protocol")),
+            }
         }
     }
 

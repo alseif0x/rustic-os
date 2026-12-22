@@ -27,6 +27,7 @@ pub const UI_OP_POLL_LAUNCH: u64 = 15;
 pub const UI_OP_CLIPBOARD_SET: u64 = 16;
 pub const UI_OP_CLIPBOARD_GET: u64 = 17;
 pub const UI_OP_PRESENT_SURFACE: u64 = 18;
+pub const UI_OP_SET_KEYMAP: u64 = 19;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -215,6 +216,9 @@ pub enum Request {
         height: u32,
         stride_pixels: u32,
     },
+    SetKeymap {
+        mode: u64,
+    },
     Exit,
 }
 
@@ -382,6 +386,7 @@ impl Request {
                 pack_u32_pair(width, height),
                 u64::from(stride_pixels),
             ],
+            Self::SetKeymap { mode } => [UI_OP_SET_KEYMAP, mode, 0, 0, 0, 0, 0, 0],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -547,6 +552,7 @@ impl Request {
                     8,
                 )
             }
+            UI_OP_SET_KEYMAP if words[1] <= 2 => (Self::SetKeymap { mode: words[1] }, 2),
             UI_OP_EXIT => (Self::Exit, 1),
             _ => return Err(WireError::Invalid),
         };
@@ -1222,6 +1228,7 @@ mod tests {
                 height: 48,
                 stride_pixels: 64,
             },
+            Request::SetKeymap { mode: 2 },
             Request::Exit,
         ];
         for req in cases {

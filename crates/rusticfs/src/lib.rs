@@ -24,7 +24,8 @@ pub use crate::block::{BLOCK_SIZE, BlockDevice, MemoryBlockDevice};
 pub use crate::btree::FileKind;
 pub use crate::checksum::crc32c;
 pub use crate::crypto_dev::{
-    BLOCKS_PER_GROUP, ENC_MAGIC, ENC_VERSION, EncryptedBlockDevice, PHYSICAL_GROUP_STRIDE,
+    BLOCKS_PER_GROUP, DEFAULT_PASSPHRASE_ROUNDS, ENC_MAGIC, ENC_VERSION, EncryptedBlockDevice,
+    PHYSICAL_GROUP_STRIDE, derive_passphrase_key, derive_vault_salt,
 };
 pub use crate::error::Error;
 pub use crate::format::MIN_BLOCKS;

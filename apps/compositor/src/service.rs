@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, Desktop, DesktopOutcome, EV_ABS, EV_SYN, InputEvent,
-    PixelFormat, Rect, SemanticTree, Surface, UiError, WindowChrome, WindowId, decode_evdev,
-    draw_text,
+    Keymap, PixelFormat, Rect, SemanticTree, Surface, UiError, WindowChrome, WindowId,
+    decode_evdev, draw_text,
 };
 
 use crate::wire::{
@@ -542,6 +542,19 @@ impl<S: BlitSink> CompositorService<S> {
                 stride_pixels,
                 vmo,
             ),
+            Request::SetKeymap { mode } => {
+                match mode {
+                    0 => {}
+                    1 => self.desktop.set_keymap(Keymap::Us),
+                    2 => self.desktop.set_keymap(Keymap::Es),
+                    _ => return Reply::error(UI_STATUS_INVALID),
+                }
+                let code = match self.desktop.keymap() {
+                    Keymap::Us => 1,
+                    Keymap::Es => 2,
+                };
+                Reply::list_ok(code, 0)
+            }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }
