@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-//! User thread syscalls (`30..=35`): spawn, exit, join, id, yield, set_fs.
+//! User thread (`30..=35`) and futex (`46..=47`) syscalls.
 use super::{
-    super::record::{Process, Thread, ThreadState},
+    super::record::{Pending, Process, Thread, ThreadState},
     Action,
 };
 use crate::arch::{
+    apic,
     interrupts::{FpuState, Frame},
     memory::Memory,
 };
-use rustic_abi::thread::{self as abi, Error};
+use rustic_abi::{
+    thread::{self as abi, Error},
+    time::MAX_WAIT_TIMEOUT_NS,
+};
 use rustic_kernel::process::threads::{canonical_user, valid_entry};
 
 pub(super) fn dispatch(number: u64, process: &mut Process, memory: &mut Memory) -> Action {
@@ -32,6 +36,8 @@ pub(super) fn dispatch(number: u64, process: &mut Process, memory: &mut Memory) 
             }
         }
         abi::SET_FS => set_fs(process, first, second, third),
+        abi::FUTEX_WAIT => futex_wait(process, memory, first, second, third),
+        abi::FUTEX_WAKE => futex_wake(process, first, second, third),
         _ => Action::Return(Error::Invalid.code()),
     }
 }
@@ -81,6 +87,7 @@ fn spawn(
         pending: None,
         state: ThreadState::Active,
         stack_slot: Some(slot),
+        running_on: None,
     });
     Action::Return(tid)
 }
@@ -172,6 +179,65 @@ fn set_fs(process: &mut Process, fs_base: u64, second: u64, third: u64) -> Actio
     }
     process.threads[process.active_thread].fs_base = fs_base;
     Action::Return(0)
+}
+
+fn futex_wait(
+    process: &mut Process,
+    memory: &Memory,
+    addr: u64,
+    expected: u64,
+    timeout_ns: u64,
+) -> Action {
+    if !abi::valid_futex_addr(addr) {
+        return Action::Return(Error::Address.code());
+    }
+    let Ok(expected_u32) = u32::try_from(expected) else {
+        return Action::Return(Error::Invalid.code());
+    };
+    if timeout_ns > MAX_WAIT_TIMEOUT_NS {
+        return Action::Return(Error::Size.code());
+    }
+    let mut raw = [0u8; 4];
+    if memory
+        .copy_from_user(&process.space, addr, &mut raw)
+        .is_err()
+    {
+        return Action::Return(Error::Address.code());
+    }
+    if u32::from_le_bytes(raw) != expected_u32 {
+        return Action::Return(Error::Busy.code());
+    }
+    let deadline_ns = (timeout_ns > 0).then(|| apic::monotonic_ns().saturating_add(timeout_ns));
+    Action::Block(Pending::Futex { addr, deadline_ns })
+}
+
+fn futex_wake(process: &mut Process, addr: u64, max_wake: u64, reserved: u64) -> Action {
+    if reserved != 0 {
+        return Action::Return(Error::Invalid.code());
+    }
+    if !abi::valid_futex_addr(addr) {
+        return Action::Return(Error::Address.code());
+    }
+    if max_wake == 0 {
+        return Action::Return(0);
+    }
+    let mut woken = 0u64;
+    let active = process.active_thread;
+    for (index, thread) in process.threads.iter_mut().enumerate() {
+        if index == active || thread.state != ThreadState::Active {
+            continue;
+        }
+        if matches!(thread.pending, Some(Pending::Futex { addr: waiter_addr, .. }) if waiter_addr == addr)
+        {
+            thread.pending = None;
+            thread.frame.result(0);
+            woken += 1;
+            if woken >= max_wake {
+                break;
+            }
+        }
+    }
+    Action::Return(woken)
 }
 
 fn reclaim_worker(process: &mut Process, memory: &mut Memory, index: usize) {

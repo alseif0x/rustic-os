@@ -8,7 +8,7 @@ def verified(serial, records):
         value = {key: int(number) for key, number in values[0].items()}
         expected = {"verified": 1, "ring": 3, "applications": 2, "exchanges": 4,
                     "admission_rejected": 12, "parameters_rejected": 4, "reports": 4, "reclaimed": 1,
-                    "vmo": 1, "ring_bytes": 65536, "threads": 2,
+                    "vmo": 1, "ring_bytes": 65536, "threads": 2, "futex": 1, "rtc": 1,
                     "heap_full": 1, "heap_reuse": 1, "heap_zeroed": 1, "heap_guarded": 1,
                     "heap_final_pages": 0}
         return (all(value.get(key) == number for key, number in expected.items())

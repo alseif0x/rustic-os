@@ -32,6 +32,7 @@ pub(crate) unsafe fn enable_hardware() {
 }
 
 /// 512-byte `FXSAVE64`/`FXRSTOR64` image for one user process.
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
 pub(crate) struct FpuState([u8; 512]);
 

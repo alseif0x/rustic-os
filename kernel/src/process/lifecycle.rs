@@ -139,6 +139,56 @@ impl Table {
         }
         Ok(None)
     }
+
+    /// Multi-CPU round-robin selection allowing multiple processes (or multiple
+    /// threads of the same process) to be `State::Running` concurrently across CPUs.
+    ///
+    /// `can_run(slot, pid, state)` filters processes that currently have an
+    /// un-dispatched ready thread and are not quiescing.
+    pub fn schedule_smp<F>(&mut self, can_run: F) -> Option<(usize, Pid)>
+    where
+        F: Fn(usize, Pid, State) -> bool,
+    {
+        for distance in 1..=CAPACITY {
+            let slot = (self.cursor + distance) % CAPACITY;
+            if let Some(Some(record)) = self.slots.get_mut(slot)
+                && matches!(record.state, State::Ready | State::Running)
+                && can_run(slot, record.pid, record.state)
+            {
+                record.state = State::Running;
+                self.cursor = slot;
+                return Some((slot, record.pid));
+            }
+        }
+        None
+    }
+
+    /// Update a `State::Running` process after one of its CPU slices finishes.
+    ///
+    /// Keeps `State::Running` if another CPU is still executing a sibling thread,
+    /// otherwise transitions to `State::Ready` if any thread is runnable or
+    /// `State::Blocked` if all active threads are waiting.
+    pub fn release_smp(
+        &mut self,
+        pid: Pid,
+        still_running: bool,
+        has_ready: bool,
+    ) -> Result<(), Error> {
+        let slot = self.slot(pid)?;
+        let record = self.slots[slot].as_mut().unwrap();
+        if record.state != State::Running {
+            return Ok(());
+        }
+        if still_running {
+            return Ok(());
+        }
+        record.state = if has_ready {
+            State::Ready
+        } else {
+            State::Blocked
+        };
+        Ok(())
+    }
     pub fn suspend(&mut self, pid: Pid) -> Result<(), Error> {
         let slot = self.slot(pid)?;
         let record = self.slots[slot].as_mut().unwrap();

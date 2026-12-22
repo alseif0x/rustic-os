@@ -6,6 +6,14 @@ pub fn clock() -> u64 {
     // SAFETY: Integer-only query/yield with no retained memory.
     unsafe { arch::call(abi::CLOCK, 0, 0, 0) }
 }
+pub fn time_monotonic_ns() -> u64 {
+    // SAFETY: Integer-only monotonic nanosecond query with no retained memory.
+    unsafe { arch::call(rustic_abi::time::MONOTONIC_NS, 0, 0, 0) }
+}
+pub fn time_wall_ns() -> u64 {
+    // SAFETY: Integer-only UTC wall-clock nanosecond query with no retained memory.
+    unsafe { arch::call(rustic_abi::time::WALL_NS, 0, 0, 0) }
+}
 pub fn control(words: [u64; 8]) -> Result<[u64; 8], Error> {
     let mut bytes = abi::encode(words);
     // SAFETY: Exclusive initialized in/out buffer remains live for this immediate call.

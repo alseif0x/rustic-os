@@ -16,8 +16,8 @@ from boot_support.scenarios import EXPECTED, reached, records
 def _sample_nvme_serial():
     return "\n".join(
         [
-            "RUSTIC NVME verified=1 phase=1 sectors=131072 multi_sector=8 persisted=1 reclaimed=1 free_before=48000 free_after=48000",
-            "RUSTIC NVME verified=1 phase=2 sectors=131072 multi_sector=8 persisted=1 reclaimed=1 free_before=48000 free_after=48000",
+            "RUSTIC NVME verified=1 phase=1 sectors=131072 multi_sector=8 persisted=1 msix_irqs=8 reclaimed=1 free_before=48000 free_after=48000",
+            "RUSTIC NVME verified=1 phase=2 sectors=131072 multi_sector=8 persisted=1 msix_irqs=8 reclaimed=1 free_before=48000 free_after=48000",
         ]
     )
 
@@ -117,6 +117,7 @@ class NetAndNvmeHarnessTests(unittest.TestCase):
             ("free_after=48000", "free_after=47999"),
             ("reclaimed=1", "reclaimed=0"),
             ("persisted=1", "persisted=0"),
+            ("msix_irqs=8", "msix_irqs=0"),
         ):
             self.assertFalse(
                 nvme_evidence.verified(good.replace(bad_before, bad_after, 1), records),

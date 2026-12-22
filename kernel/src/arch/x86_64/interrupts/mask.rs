@@ -22,7 +22,7 @@ impl Mask {
         self.enabled
     }
 
-    pub(super) fn sleep(&self) {
+    pub(crate) fn sleep(&self) {
         // SAFETY: Called with IF=0 after checking the deadline. STI's interrupt shadow
         // covers HLT, so a pending interrupt cannot be lost between check and sleep.
         // CLI restores the guard invariant before returning to Rust.

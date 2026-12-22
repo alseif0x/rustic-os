@@ -243,6 +243,14 @@ mod session {
                 compositor_pid: reply[6],
             })
         }
+
+        fn monotonic_ns(&self) -> u64 {
+            rustic_sdk::time::monotonic_ns()
+        }
+
+        fn wall_ns(&self) -> u64 {
+            rustic_sdk::time::wall_ns()
+        }
     }
 
     struct GuestVfs {

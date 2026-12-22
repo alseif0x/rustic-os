@@ -16,6 +16,6 @@ pub(crate) fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
-pub(super) fn nanos() -> u64 {
+pub(crate) fn nanos() -> u64 {
     ticks_to_nanos(ticks(), pit::DIVISOR, pit::INPUT_HZ).expect("fixed nonzero PIT parameters")
 }

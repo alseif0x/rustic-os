@@ -9,6 +9,10 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub(crate) const VECTOR_MSIX_BASE: u8 = 64;
+pub(crate) const VECTOR_MSIX_COUNT: usize = 32;
+pub(crate) const VECTOR_RESCHED: u8 = 251;
+pub(crate) const VECTOR_LAPIC_TIMER: u8 = 252;
 pub(crate) const VECTOR_PING: u8 = 253;
 pub(crate) const VECTOR_TLB_SHOOTDOWN: u8 = 254;
 pub(crate) const VECTOR_LAPIC_SPURIOUS: u8 = 255;
@@ -18,6 +22,30 @@ pub(super) static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PING_ACKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LAPIC_SPURIOUS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RESCHED_IPIS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAPIC_TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+static MSIX_COUNTS: [AtomicU64; VECTOR_MSIX_COUNT] =
+    [const { AtomicU64::new(0) }; VECTOR_MSIX_COUNT];
+static MSIX_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Return the cumulative hardware MSI-X interrupt count observed on `slot` (`0..32`).
+pub(crate) fn msix_count(slot: u8) -> u64 {
+    MSIX_COUNTS
+        .get(usize::from(slot))
+        .map_or(0, |counter| counter.load(Ordering::Acquire))
+}
+
+/// Reset the MSI-X interrupt counter for freed vector `slot` (`0..32`).
+pub(crate) fn reset_msix_slot(slot: u8) {
+    if let Some(counter) = MSIX_COUNTS.get(usize::from(slot)) {
+        counter.store(0, Ordering::Release);
+    }
+}
+
+/// Return the total count of MSI-X hardware interrupts delivered since boot.
+pub(crate) fn msix_total() -> u64 {
+    MSIX_TOTAL.load(Ordering::Acquire)
+}
 
 // SAFETY: Unique assembly entry symbol. Stub supplies an aligned live frame and
 // preserves all GPRs, DF, IF and the target's no-SIMD ABI. User transitions use the scoped exchange bridge.
@@ -39,6 +67,28 @@ extern "C" fn rustic_interrupt(frame: &mut Frame) {
         }
         super::super::apic::eoi();
         SHOOTDOWN_ACKS.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if frame.vector == u64::from(VECTOR_RESCHED) {
+        RESCHED_IPIS.fetch_add(1, Ordering::Relaxed);
+        super::super::apic::eoi();
+        let _ = user::dispatch(frame);
+        return;
+    }
+    if frame.vector == u64::from(VECTOR_LAPIC_TIMER) {
+        LAPIC_TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+        super::super::apic::eoi();
+        let _ = user::dispatch(frame);
+        return;
+    }
+    if (u64::from(VECTOR_MSIX_BASE)..u64::from(VECTOR_MSIX_BASE) + VECTOR_MSIX_COUNT as u64)
+        .contains(&frame.vector)
+    {
+        let slot = (frame.vector - u64::from(VECTOR_MSIX_BASE)) as usize;
+        MSIX_COUNTS[slot].fetch_add(1, Ordering::Release);
+        MSIX_TOTAL.fetch_add(1, Ordering::Relaxed);
+        super::super::apic::eoi();
+        let _ = user::dispatch(frame);
         return;
     }
     if frame.vector == u64::from(VECTOR_LAPIC_SPURIOUS) {

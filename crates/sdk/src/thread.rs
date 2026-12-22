@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Safe wrappers for per-process user threads and `FS_BASE` TLS syscalls.
+//! Safe wrappers for per-process user threads, `FS_BASE` TLS, and futex syscalls.
 use crate::arch;
+use core::sync::atomic::AtomicU32;
 pub use rustic_abi::thread::{self as abi, Error};
 
 /// Owned handle to a spawned worker thread; call [`JoinHandle::join`] to wait
@@ -67,4 +68,38 @@ pub fn set_fs_base(addr: u64) -> Result<(), Error> {
         return Err(Error::Protocol);
     }
     Ok(())
+}
+
+/// Atomically compare `*atom == expected` and block until woken via [`futex_wake`]
+/// or `timeout_ns` elapses (`timeout_ns == 0` waits indefinitely).
+///
+/// Returns `Err(Error::Busy)` if `*atom != expected` and `Err(Error::WouldBlock)` on timeout.
+pub fn futex_wait(atom: &AtomicU32, expected: u32, timeout_ns: u64) -> Result<(), Error> {
+    let addr = atom.as_ptr() as usize as u64;
+    // SAFETY: `atom` is a live 4-byte-aligned user `AtomicU32`; the kernel reads
+    // four bytes via `copy_from_user` and never retains a pointer after returning.
+    if Error::decode(unsafe { arch::call(abi::FUTEX_WAIT, addr, u64::from(expected), timeout_ns) })?
+        != 0
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
+/// Raw address variant of [`futex_wait`] for negative-test validation.
+pub fn futex_wait_raw(addr: u64, expected: u32, timeout_ns: u64) -> Result<(), Error> {
+    // SAFETY: Kernel validates `addr` alignment, canonical user bounds, and page mapping.
+    if Error::decode(unsafe { arch::call(abi::FUTEX_WAIT, addr, u64::from(expected), timeout_ns) })?
+        != 0
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
+/// Wake up to `max_wake` sibling threads blocked in [`futex_wait`] on `atom`.
+pub fn futex_wake(atom: &AtomicU32, max_wake: u32) -> Result<u64, Error> {
+    let addr = atom.as_ptr() as usize as u64;
+    // SAFETY: `atom` is a live 4-byte-aligned user `AtomicU32`; kernel only matches `addr`.
+    Error::decode(unsafe { arch::call(abi::FUTEX_WAKE, addr, u64::from(max_wake), 0) })
 }

@@ -230,10 +230,22 @@ impl Sqe {
 
     /// Builds Admin `Create I/O Completion Queue` (`opcode = 0x05`, `PC = 1`, `IEN = 0`).
     pub const fn create_io_cq(cid: u16, qid: u16, qsize_zero_based: u16, prp1: u64) -> Self {
+        Self::create_io_cq_with_irq(cid, qid, qsize_zero_based, prp1, false)
+    }
+
+    /// Builds Admin `Create I/O Completion Queue` (`opcode = 0x05`, `PC = 1`),
+    /// optionally enabling MSI-X vector 0 (`IEN = 1`, `IV = 0`).
+    pub const fn create_io_cq_with_irq(
+        cid: u16,
+        qid: u16,
+        qsize_zero_based: u16,
+        prp1: u64,
+        enable_irq: bool,
+    ) -> Self {
         let mut sqe = Self::base(ADMIN_OP_CREATE_IO_CQ, cid, 0, prp1, 0);
         sqe.dwords[10] = ((qsize_zero_based as u32) << 16) | (qid as u32);
-        // Bit 0 = Physically Contiguous (PC=1); interrupts disabled (IEN=0) for polling.
-        sqe.dwords[11] = 1;
+        // Bit 0 = Physically Contiguous (PC=1); Bit 1 = Interrupts Enabled (IEN), IV = 0.
+        sqe.dwords[11] = if enable_irq { 0x3 } else { 0x1 };
         sqe
     }
 

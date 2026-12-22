@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Readiness dispatch for typed IPC and block waits, outside interrupt context.
 use super::manager::Manager;
+use crate::arch::apic;
 use rustic_abi::ipc::Error;
 use rustic_kernel::process::lifecycle::{CAPACITY, State};
 
@@ -14,7 +15,13 @@ impl Manager {
                 continue;
             }
             let process = self.processes[slot].as_mut().unwrap();
-            let result = match process.pending.expect("blocked process owns a wait") {
+            if process.running_threads > 0 {
+                continue;
+            }
+            let Some(pending) = process.pending else {
+                continue;
+            };
+            let result = match pending {
                 super::record::Pending::Console => {
                     if self.session.console != pid.0 {
                         rustic_abi::runtime::Error::Denied.code()
@@ -31,6 +38,7 @@ impl Manager {
                 } => {
                     let Some(value) = super::native::wait::readiness(
                         &self.broker,
+                        &self.hw,
                         pid.0,
                         &handles[..count],
                         deadline,
@@ -49,6 +57,16 @@ impl Manager {
                         Ok(()) => 0,
                         Err(rustic_abi::block::Error::WouldBlock) => continue,
                         Err(error) => error.code(),
+                    }
+                }
+                super::record::Pending::Futex { deadline_ns, .. } => {
+                    let Some(deadline) = deadline_ns else {
+                        continue;
+                    };
+                    if apic::monotonic_ns() >= deadline {
+                        rustic_abi::runtime::Error::WouldBlock.code()
+                    } else {
+                        continue;
                     }
                 }
             };

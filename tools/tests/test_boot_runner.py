@@ -14,7 +14,7 @@ from boot_support.image import (
     memory_supported,
 )
 from boot_support.runner import SMP_CPUS, classify, guest_memory
-from boot_support.scenarios import MODES, reached, smp_verified
+from boot_support.scenarios import MODES, reached, smp_sched_verified, smp_verified
 from boot_support import rbus_runner, shell_runner
 
 
@@ -180,6 +180,26 @@ class OutcomeTests(unittest.TestCase):
             ("tlb_shootdowns=2", "tlb_shootdowns=0"),
         ]:
             self.assertFalse(smp_verified(good.replace(before, after, 1)), before)
+
+    def test_smp_sched_evidence_requires_simultaneous_ring3_execution_and_reclaim(self):
+        good = (
+            "RUSTIC SMP_SCHED verified=1 cpus=2 bsp_slices=40 ap_slices=35 "
+            "max_concurrent_user=2 lapic_ticks=12 resched_ipis=18 reclaimed=1 "
+            "free_before=50000 free_after=50000"
+        )
+        self.assertTrue(smp_sched_verified(good))
+        self.assertFalse(smp_sched_verified(good + "\n" + good))
+        for before, after in [
+            ("verified=1", "verified=0"),
+            ("cpus=2", "cpus=1"),
+            ("bsp_slices=40", "bsp_slices=0"),
+            ("ap_slices=35", "ap_slices=0"),
+            ("max_concurrent_user=2", "max_concurrent_user=1"),
+            ("lapic_ticks=12", "lapic_ticks=0"),
+            ("reclaimed=1", "reclaimed=0"),
+            ("free_after=50000", "free_after=49999"),
+        ]:
+            self.assertFalse(smp_sched_verified(good.replace(before, after, 1)), before)
 
 
 if __name__ == "__main__":

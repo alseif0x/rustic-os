@@ -12,4 +12,5 @@ pub mod ring;
 pub mod runtime;
 pub mod supervisor;
 pub mod thread;
+pub mod time;
 pub mod vmo;

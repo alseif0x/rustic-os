@@ -47,7 +47,7 @@ def virtio_net_and_rng_args():
         "-netdev",
         "user,id=net0,net=10.0.2.0/24,host=10.0.2.2,dns=10.0.2.3",
         "-device",
-        "virtio-net-pci,netdev=net0,addr=0x9,disable-legacy=on,disable-modern=off,vectors=0",
+        "virtio-net-pci,netdev=net0,addr=0x9,disable-legacy=on,disable-modern=off,vectors=2",
         "-device",
         "virtio-rng-pci,addr=0xa,disable-legacy=on,disable-modern=off,vectors=0",
     ]

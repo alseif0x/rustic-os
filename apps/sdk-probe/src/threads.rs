@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Multi-threaded execution and per-thread `IA32_FS_BASE` TLS verification in Ring 3.
-use core::sync::atomic::{AtomicU64, Ordering};
-use rustic_sdk::thread::{self, Error, abi};
+//! Multi-threaded execution, `IA32_FS_BASE` TLS, monotonic/RTC time, and futex sync verification in Ring 3.
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use rustic_sdk::{
+    sync::{Condvar, Mutex},
+    thread::{self, Error, abi},
+    time,
+};
 
 const WORKER1_ARG: u64 = 10;
 const WORKER2_ARG: u64 = 20;
@@ -13,8 +17,16 @@ const WORKER2_TLS_MAGIC: u64 = 0x5555_6666_7777_8888;
 
 const WORKER1_EXIT: u64 = 0x100 + WORKER1_ARG + 1;
 const WORKER2_EXIT: u64 = 0x100 + WORKER2_ARG + 2;
+const FUTEX_WORKERS: u64 = 2;
+const FUTEX_ITERS: u64 = 32;
+/// 2025-01-01T00:00:00Z in nanoseconds (sanity floor for hardware CMOS RTC).
+const MIN_VALID_WALL_NS: u64 = 1_735_689_600 * time::NANOS_PER_SEC;
 
 static SHARED_COUNTER: AtomicU64 = AtomicU64::new(0);
+static MUTEX_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static START_GATE: Condvar = Condvar::new();
+static READY_COUNT: AtomicU32 = AtomicU32::new(0);
+static GO_FLAG: Mutex<bool> = Mutex::new(false);
 
 #[repr(C, align(16))]
 struct TlsBlock {
@@ -87,11 +99,30 @@ extern "C" fn worker_entry(arg: u64) -> ! {
             thread::exit(0xbad5);
         }
     }
+    // Phase 2: Condvar start barrier + futex-backed Mutex contended updates.
+    {
+        let guard = GO_FLAG.lock();
+        READY_COUNT.fetch_add(1, Ordering::Release);
+        let _ = thread::futex_wake(&READY_COUNT, 1);
+        let _guard = START_GATE.wait_while(guard, |go| !*go);
+    }
+    for _ in 0..FUTEX_ITERS {
+        let mut guard = MUTEX_STATE.lock();
+        guard.0 += 1;
+        guard.1 += expected_slot;
+        drop(guard);
+        thread::yield_now();
+    }
     thread::exit(0x100 + arg + slot)
 }
 
 pub(super) fn run() -> Result<(), u64> {
+    verify_time_and_futex_basics()?;
+
     SHARED_COUNTER.store(0, Ordering::Release);
+    READY_COUNT.store(0, Ordering::Release);
+    *GO_FLAG.lock() = false;
+    *MUTEX_STATE.lock() = (0, 0);
     let main_tid = thread::id();
     if main_tid != abi::MAIN_TID {
         return Err(30);
@@ -140,6 +171,21 @@ pub(super) fn run() -> Result<(), u64> {
         return Err(38);
     }
 
+    // Wait for both workers to finish TLS phase and reach the Condvar barrier, then release them.
+    loop {
+        let ready = READY_COUNT.load(Ordering::Acquire);
+        if ready >= FUTEX_WORKERS as u32 {
+            break;
+        }
+        let _ = thread::futex_wait(&READY_COUNT, ready, 50 * time::NANOS_PER_MILLI);
+    }
+    thread::yield_now();
+    {
+        let mut go = GO_FLAG.lock();
+        *go = true;
+    }
+    START_GATE.notify_all();
+
     let code1 = h1.join().map_err(|_| 39u64)?;
     let code2 = h2.join().map_err(|_| 40u64)?;
     if code1 != WORKER1_EXIT || code2 != WORKER2_EXIT {
@@ -148,6 +194,10 @@ pub(super) fn run() -> Result<(), u64> {
     let expected_sum = ITERATIONS * (WORKER1_ARG + WORKER2_ARG);
     if SHARED_COUNTER.load(Ordering::Acquire) != expected_sum {
         return Err(42);
+    }
+    let final_state = *MUTEX_STATE.lock();
+    if final_state != (FUTEX_WORKERS * FUTEX_ITERS, (1 + 2) * FUTEX_ITERS) {
+        return Err(56);
     }
     // SAFETY: `main_tls` remains live on this stack frame.
     if unsafe { read_fs_magic() } != MAIN_TLS_MAGIC {
@@ -158,5 +208,43 @@ pub(super) fn run() -> Result<(), u64> {
     core::hint::black_box(&tls1);
     core::hint::black_box(&tls2);
     core::hint::black_box(&main_tls);
+    Ok(())
+}
+
+fn verify_time_and_futex_basics() -> Result<(), u64> {
+    // 1. High-res monotonic TSC clock must be non-zero and monotonically non-decreasing.
+    let t0 = time::monotonic_ns();
+    for _ in 0..64 {
+        core::hint::spin_loop();
+    }
+    let t1 = time::monotonic_ns();
+    if t0 == 0 || t1 < t0 {
+        return Err(45);
+    }
+
+    // 2. Real hardware CMOS RTC wall clock must report a modern UTC timestamp (>= 2025).
+    let wall0 = time::wall_ns();
+    let wall1 = time::wall_ns();
+    if wall0 < MIN_VALID_WALL_NS || wall1 < wall0 {
+        return Err(46);
+    }
+
+    // 3. Futex address validation, mismatch (Busy), and bounded timeout (WouldBlock).
+    for bad in [0u64, 4097, 0xffff_8000_0000_0000] {
+        if thread::futex_wait_raw(bad, 0, 0) != Err(Error::Address) {
+            return Err(47);
+        }
+    }
+    let atom = AtomicU32::new(7);
+    if thread::futex_wait(&atom, 6, 0) != Err(Error::Busy) {
+        return Err(48);
+    }
+    let before_to = time::monotonic_ns();
+    if thread::futex_wait(&atom, 7, 5 * time::NANOS_PER_MILLI) != Err(Error::WouldBlock) {
+        return Err(49);
+    }
+    if time::monotonic_ns() < before_to {
+        return Err(50);
+    }
     Ok(())
 }

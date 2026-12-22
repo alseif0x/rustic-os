@@ -13,8 +13,8 @@ use core::sync::atomic::{Ordering, fence};
 use rustic_sdk::{
     abi::ipc as ipc_abi,
     hw::{
-        self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MAX_BARS, MmioBar, PciDevice,
-        VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
+        self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, IrqHandle, MAX_BARS, MmioBar,
+        PciDevice, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
         VirtioCapInfo,
     },
     ipc::{Endpoint, Message},
@@ -23,17 +23,17 @@ use rustic_sdk::{
 
 use crate::protocol::{
     COMMON_CFG_MIN_LEN, COMMON_DEVICE_FEATURE, COMMON_DEVICE_FEATURE_SELECT, COMMON_DEVICE_STATUS,
-    COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT, COMMON_NUM_QUEUES, COMMON_QUEUE_DESC_HI,
-    COMMON_QUEUE_DESC_LO, COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO, COMMON_QUEUE_DRIVER_HI,
-    COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT,
-    COMMON_QUEUE_SIZE, DMA_PAGES, Descriptor, EV_ABS, EV_KEY, EV_REL, EVENT_SIZE, INPUT_CFG_DATA,
-    INPUT_CFG_MIN_LEN, INPUT_CFG_SELECT, INPUT_CFG_SIZE, INPUT_CFG_SUBSEL, MAX_DEVICES,
-    MAX_EVENT_QUEUE, MAX_PCI_SCAN_INDEX, MAX_POLL_EVENTS, QUEUE_EVENT, QueueLayout, Reply, Request,
-    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK,
-    STATUS_INVALID, STATUS_RESET, VIRTIO_INPUT_CFG_EV_BITS, VIRTIO_INPUT_CFG_UNSET,
-    VIRTIO_INPUT_DEVICE_ID, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT, VirtioInputEvent,
-    build_event_descriptor, event_slot_offset, negotiate_features, notify_doorbell_offset,
-    select_queue_size,
+    COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT, COMMON_MSIX_CONFIG, COMMON_NUM_QUEUES,
+    COMMON_QUEUE_DESC_HI, COMMON_QUEUE_DESC_LO, COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO,
+    COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_MSIX_VECTOR,
+    COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, DMA_PAGES, Descriptor, EV_ABS,
+    EV_KEY, EV_REL, EVENT_SIZE, INPUT_CFG_DATA, INPUT_CFG_MIN_LEN, INPUT_CFG_SELECT,
+    INPUT_CFG_SIZE, INPUT_CFG_SUBSEL, MAX_DEVICES, MAX_EVENT_QUEUE, MAX_PCI_SCAN_INDEX,
+    MAX_POLL_EVENTS, QUEUE_EVENT, QueueLayout, Reply, Request, STATUS_ACKNOWLEDGE, STATUS_DRIVER,
+    STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK, STATUS_INVALID, STATUS_RESET,
+    VIRTIO_INPUT_CFG_EV_BITS, VIRTIO_INPUT_CFG_UNSET, VIRTIO_INPUT_DEVICE_ID, VIRTIO_VENDOR_ID,
+    VRING_AVAIL_F_NO_INTERRUPT, VirtioInputEvent, build_event_descriptor, event_slot_offset,
+    negotiate_features, notify_doorbell_offset, select_queue_size,
 };
 
 const RESET_POLL_BUDGET: usize = 1_000_000;
@@ -64,6 +64,7 @@ struct DeviceKind {
 struct InputDevice {
     dev: PciDevice,
     bars: [Option<MmioBar>; MAX_BARS],
+    irq: Option<IrqHandle>,
     common_bar_idx: usize,
     common_offset: usize,
     notify_bar_idx: usize,
@@ -106,6 +107,8 @@ impl InputDevice {
             let _ = dev.release();
             return Err(DriverError::Hardware);
         }
+
+        let irq = dev.bind_irq(0).ok();
 
         const NONE_BAR: Option<MmioBar> = None;
         let mut bars = [NONE_BAR; MAX_BARS];
@@ -218,9 +221,18 @@ impl InputDevice {
             };
 
             // 6. Allocate 1 DMA page (4096 B) and configure `eventq` (Queue 0).
+            if irq.is_some() {
+                let _ = common_bar.write16(common_offset + COMMON_MSIX_CONFIG, 0);
+            }
             let dma = DmaBuffer::alloc(DMA_PAGES).map_err(|_| DriverError::Hardware)?;
-            let mut eventq =
-                configure_eventq(common_bar, common_offset, notify_bar, notify_cap, &dma)?;
+            let mut eventq = configure_eventq(
+                common_bar,
+                common_offset,
+                notify_bar,
+                notify_cap,
+                &dma,
+                irq.is_some(),
+            )?;
 
             // 7. Pre-populate all RX descriptors (`VRING_DESC_F_WRITE`) into `avail`.
             let qsize = eventq.layout.size;
@@ -261,6 +273,7 @@ impl InputDevice {
             Ok((dma, eventq, kind)) => Ok(Some(Self {
                 dev,
                 bars,
+                irq,
                 common_bar_idx,
                 common_offset,
                 notify_bar_idx,
@@ -402,8 +415,29 @@ impl VirtioInputDriver {
 
     pub fn poll_all(&mut self) {
         for dev in &mut self.devices {
+            if let Some(irq) = dev.irq {
+                let _ = irq.ack();
+            }
             dev.poll(&mut self.queue);
         }
+    }
+
+    pub fn collect_wait_handles(&self, ipc_token: u64, out: &mut [u64]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        out[0] = ipc_token;
+        let mut count = 1usize;
+        for dev in &self.devices {
+            if count >= out.len() {
+                break;
+            }
+            if let Some(irq) = dev.irq {
+                out[count] = irq.handle();
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn drain_events(&mut self) -> ([VirtioInputEvent; MAX_POLL_EVENTS], usize) {
@@ -462,6 +496,8 @@ pub fn run(client_channel: u64, client_pid: u64, _reserved: u64) -> u64 {
     };
 
     let wait_token = endpoint.token();
+    let mut wait_handles = [0u64; 1 + MAX_DEVICES];
+    let wait_count = driver.collect_wait_handles(wait_token, &mut wait_handles);
 
     loop {
         driver.poll_all();
@@ -469,7 +505,7 @@ pub fn run(client_channel: u64, client_pid: u64, _reserved: u64) -> u64 {
         let msg = match endpoint.receive() {
             Ok(message) => message,
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                if sdk_runtime::wait_set(&[wait_token], IDLE_WAIT_TICKS).is_ok() {
+                if sdk_runtime::wait_set(&wait_handles[..wait_count], IDLE_WAIT_TICKS).is_ok() {
                     continue;
                 }
                 break;
@@ -579,6 +615,7 @@ fn configure_eventq(
     notify_bar: &MmioBar,
     notify_cap: VirtioCapInfo,
     dma: &DmaBuffer,
+    use_msix: bool,
 ) -> Result<QueueRuntime, DriverError> {
     common_bar
         .write16(common_offset + COMMON_QUEUE_SELECT, QUEUE_EVENT)
@@ -589,8 +626,17 @@ fn configure_eventq(
     let qsize = select_queue_size(max_queue).ok_or(DriverError::Protocol)?;
     let layout = QueueLayout::for_size(qsize).ok_or(DriverError::Protocol)?;
 
-    dma.write16(layout.avail_flags_offset(), VRING_AVAIL_F_NO_INTERRUPT)
+    let avail_flags = if use_msix {
+        0
+    } else {
+        VRING_AVAIL_F_NO_INTERRUPT
+    };
+    dma.write16(layout.avail_flags_offset(), avail_flags)
         .map_err(|_| DriverError::Protocol)?;
+
+    if use_msix {
+        let _ = common_bar.write16(common_offset + COMMON_QUEUE_MSIX_VECTOR, 0);
+    }
 
     common_bar
         .write16(common_offset + COMMON_QUEUE_SIZE, layout.size)

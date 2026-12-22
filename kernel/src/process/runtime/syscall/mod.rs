@@ -4,6 +4,7 @@ mod hw;
 mod ipc;
 mod memory;
 mod thread;
+mod time;
 mod vmo;
 use super::record::Process;
 use crate::arch::memory::Memory;
@@ -54,10 +55,11 @@ pub(super) fn dispatch(
                 memory,
             ));
         }
-        30..=35 => return thread::dispatch(number, process, memory),
-        36..=43 => {
+        30..=35 | 46..=47 => return thread::dispatch(number, process, memory),
+        36..=43 | 48..=49 => {
             return Action::Return(hw::dispatch(number, process, owner, hw, mcfg, memory));
         }
+        44..=45 => return time::dispatch(number, process),
         _ => abi::NOT_SUPPORTED,
     };
     Action::Return(result)

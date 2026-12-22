@@ -8,6 +8,7 @@ NVME_FIELDS = {
     "sectors",
     "multi_sector",
     "persisted",
+    "msix_irqs",
     "reclaimed",
     "free_before",
     "free_after",
@@ -32,6 +33,7 @@ def verified_phase(serial, expected_phase, records):
             and values["sectors"] >= 1024
             and values["multi_sector"] == 8
             and values["persisted"] == 1
+            and values["msix_irqs"] > 0
             and values["reclaimed"] == 1
             and values["free_before"] == values["free_after"] > 0
         )
@@ -61,6 +63,7 @@ def verified(serial, records):
                 entry["verified"] != 1
                 or entry["multi_sector"] != 8
                 or entry["persisted"] != 1
+                or entry["msix_irqs"] <= 0
                 or entry["reclaimed"] != 1
                 or not (entry["free_before"] == entry["free_after"] > 0)
             ):

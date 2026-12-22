@@ -3,18 +3,33 @@ use super::super::{
     record::{Pending, Process},
     syscall::Action,
 };
-use crate::arch::{interrupts, memory::Memory};
+use crate::arch::{
+    interrupts::{self, dispatch as irq_dispatch},
+    memory::Memory,
+};
 use rustic_abi::runtime::{Error, MAX_WAIT_HANDLES};
-use rustic_kernel::ipc::Broker;
+use rustic_kernel::{hw::HwTable, ipc::Broker};
 pub(in super::super) fn readiness(
     broker: &Broker,
+    hw: &HwTable,
     owner: u64,
     handles: &[u64],
     deadline: u64,
 ) -> Option<u64> {
-    // Validate every token even when an earlier channel is already ready.
+    // Validate every token even when an earlier handle is already ready.
     let mut ready = false;
     for &h in handles {
+        if HwTable::is_irq_handle(h) {
+            match hw.resolve_irq(owner, h) {
+                Ok((slot, acked)) => {
+                    if irq_dispatch::msix_count(slot) > acked {
+                        ready = true;
+                    }
+                }
+                Err(_) => return Some(Error::Invalid.code()),
+            }
+            continue;
+        }
         match broker.peek(owner, h) {
             Ok(_) => ready = true,
             Err(rustic_abi::ipc::Error::WouldBlock) => {}
@@ -24,7 +39,13 @@ pub(in super::super) fn readiness(
     }
     (ready || interrupts::ticks() >= deadline).then_some(0)
 }
-pub(super) fn dispatch(p: &Process, broker: &Broker, owner: u64, memory: &Memory) -> Action {
+pub(super) fn dispatch(
+    p: &Process,
+    broker: &Broker,
+    hw: &HwTable,
+    owner: u64,
+    memory: &Memory,
+) -> Action {
     let [address, count, timeout] = p.frame.arguments();
     if count == 0 || count > MAX_WAIT_HANDLES as u64 || timeout > 1000 {
         return Action::Return(Error::Size.code());
@@ -41,7 +62,7 @@ pub(super) fn dispatch(p: &Process, broker: &Broker, owner: u64, memory: &Memory
         *h = u64::from_le_bytes(*b);
     }
     let deadline = interrupts::ticks().saturating_add(timeout);
-    match readiness(broker, owner, &handles[..count as usize], deadline) {
+    match readiness(broker, hw, owner, &handles[..count as usize], deadline) {
         Some(n) => Action::Return(n),
         None => Action::Block(Pending::Any {
             handles,

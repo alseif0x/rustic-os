@@ -10,8 +10,8 @@ use core::sync::atomic::{Ordering, fence};
 use rustic_sdk::{
     abi::runtime as rt_abi,
     hw::{
-        self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MAX_BARS, MmioBar, PciDevice,
-        VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
+        self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, IrqHandle, MAX_BARS, MmioBar,
+        PciDevice, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
         VirtioCapInfo,
     },
     runtime as sdk_runtime,
@@ -20,16 +20,17 @@ use rustic_sdk::{
 use crate::protocol::{
     COMMON_CFG_MIN_LEN, COMMON_CONFIG_GENERATION, COMMON_DEVICE_FEATURE,
     COMMON_DEVICE_FEATURE_SELECT, COMMON_DEVICE_STATUS, COMMON_DRIVER_FEATURE,
-    COMMON_DRIVER_FEATURE_SELECT, COMMON_NUM_QUEUES, COMMON_QUEUE_DESC_HI, COMMON_QUEUE_DESC_LO,
-    COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO, COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO,
-    COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE,
-    DMA_PAGES, Descriptor, ETH_MTU, MAX_ETH_FRAME_BYTES, MAX_PCI_SCAN_INDEX, MAX_RX_FRAMES,
-    MIN_ETH_FRAME_BYTES, NET_CFG_MAC_OFFSET, NET_CFG_MIN_LEN, NetInfo, QUEUE_RX, QUEUE_SIZE,
-    QUEUE_TX, QueueLayout, RX_QUEUE_LAYOUT, RX_SLOT_BYTES, STATUS_ACKNOWLEDGE, STATUS_BOUNDS,
-    STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK, STATUS_IO, STATUS_RESET,
-    STATUS_TIMEOUT, TX_BUF_OFFSET, TX_QUEUE_LAYOUT, VIRTIO_NET_HDR_LEN,
-    VIRTIO_NET_MODERN_DEVICE_ID, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT, build_rx_descriptor,
-    build_tx_descriptor, negotiate_features, notify_doorbell_offset, rx_slot_offset,
+    COMMON_DRIVER_FEATURE_SELECT, COMMON_MSIX_CONFIG, COMMON_NUM_QUEUES, COMMON_QUEUE_DESC_HI,
+    COMMON_QUEUE_DESC_LO, COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO, COMMON_QUEUE_DRIVER_HI,
+    COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_MSIX_VECTOR, COMMON_QUEUE_NOTIFY_OFF,
+    COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, DMA_PAGES, Descriptor, ETH_MTU, MAX_ETH_FRAME_BYTES,
+    MAX_PCI_SCAN_INDEX, MAX_RX_FRAMES, MIN_ETH_FRAME_BYTES, NET_CFG_MAC_OFFSET, NET_CFG_MIN_LEN,
+    NetInfo, QUEUE_RX, QUEUE_SIZE, QUEUE_TX, QueueLayout, RX_QUEUE_LAYOUT, RX_SLOT_BYTES,
+    STATUS_ACKNOWLEDGE, STATUS_BOUNDS, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED,
+    STATUS_FEATURES_OK, STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, TX_BUF_OFFSET, TX_QUEUE_LAYOUT,
+    VIRTIO_NET_HDR_LEN, VIRTIO_NET_MODERN_DEVICE_ID, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT,
+    build_rx_descriptor, build_tx_descriptor, negotiate_features, notify_doorbell_offset,
+    rx_slot_offset,
 };
 
 const RESET_POLL_BUDGET: usize = 1_000_000;
@@ -63,6 +64,7 @@ struct InitResult {
 
 pub struct VirtioNetDriver {
     dev: PciDevice,
+    irq: Option<IrqHandle>,
     bars: [Option<MmioBar>; MAX_BARS],
     common_bar_idx: usize,
     common_offset: usize,
@@ -140,6 +142,9 @@ impl VirtioNetDriver {
                 }
             }
         }
+
+        let irq = dev.bind_irq(0).ok();
+        let msix_vector = irq.map(|_| 0u16);
 
         let common_bar_idx = usize::from(common_cap.bar);
         let notify_bar_idx = usize::from(notify_cap.bar);
@@ -219,6 +224,9 @@ impl VirtioNetDriver {
 
             // 6. Allocate 16-page (64 KiB) contiguous DMA buffer and configure RX/TX queues.
             let dma = DmaBuffer::alloc(DMA_PAGES).map_err(|_| DriverError::Hardware)?;
+            if let Some(vec) = msix_vector {
+                let _ = common_bar.write16(common_offset + COMMON_MSIX_CONFIG, vec);
+            }
             let mut rx = configure_queue(
                 common_bar,
                 common_offset,
@@ -227,6 +235,7 @@ impl VirtioNetDriver {
                 &dma,
                 QUEUE_RX,
                 RX_QUEUE_LAYOUT,
+                msix_vector,
             )?;
             let tx = configure_queue(
                 common_bar,
@@ -236,6 +245,7 @@ impl VirtioNetDriver {
                 &dma,
                 QUEUE_TX,
                 TX_QUEUE_LAYOUT,
+                msix_vector,
             )?;
 
             // 7. Pre-post 16 x 2048B RX descriptors before DRIVER_OK.
@@ -275,6 +285,7 @@ impl VirtioNetDriver {
         match init {
             Ok(res) => Ok(Some(Self {
                 dev,
+                irq,
                 bars,
                 common_bar_idx,
                 common_offset,
@@ -394,11 +405,21 @@ impl VirtioNetDriver {
         }
 
         if observed == self.tx.used_idx {
-            if wait_handle.is_some() {
+            if wait_handle.is_some() || self.irq.is_some() {
                 let deadline = sdk_runtime::clock().saturating_add(TX_WAIT_TICKS);
                 while observed == self.tx.used_idx {
+                    if let Some(irq) = self.irq {
+                        let _ = irq.ack();
+                        observed = self
+                            .dma
+                            .read16(self.tx.layout.used_idx_offset())
+                            .map_err(|_| STATUS_IO)?;
+                        if observed != self.tx.used_idx {
+                            break;
+                        }
+                    }
                     let now = sdk_runtime::clock();
-                    if now >= deadline || !yield_one_tick(wait_handle, now) {
+                    if now >= deadline || !yield_one_tick(wait_handle, self.irq, now) {
                         break;
                     }
                     observed = self
@@ -453,6 +474,9 @@ impl VirtioNetDriver {
         if self.rx_frames.is_empty() && timeout_ticks > 0 {
             let deadline = sdk_runtime::clock().saturating_add(timeout_ticks);
             loop {
+                if let Some(irq) = self.irq {
+                    let _ = irq.ack();
+                }
                 self.poll_rx();
                 if !self.rx_frames.is_empty() {
                     break;
@@ -461,7 +485,7 @@ impl VirtioNetDriver {
                 if now >= deadline {
                     return Ok(0);
                 }
-                if !yield_one_tick(wait_handle, now) {
+                if !yield_one_tick(wait_handle, self.irq, now) {
                     return Ok(0);
                 }
             }
@@ -511,11 +535,24 @@ impl VirtioNetDriver {
     }
 }
 
-fn yield_one_tick(wait_handle: Option<u64>, before_tick: u64) -> bool {
+fn yield_one_tick(wait_handle: Option<u64>, irq: Option<IrqHandle>, before_tick: u64) -> bool {
+    let mut handles = [0u64; 2];
+    let mut count = 0usize;
     if let Some(token) = wait_handle {
-        match sdk_runtime::wait_set(&[token], 1) {
+        handles[count] = token;
+        count += 1;
+    }
+    if let Some(irq_handle) = irq {
+        handles[count] = irq_handle.handle();
+        count += 1;
+    }
+    if count > 0 {
+        match sdk_runtime::wait_set(&handles[..count], 1) {
             Ok(()) => {
-                if sdk_runtime::clock() == before_tick {
+                if let Some(irq_handle) = irq {
+                    let _ = irq_handle.ack();
+                }
+                if sdk_runtime::clock() == before_tick && irq.is_none() {
                     core::hint::spin_loop();
                 }
                 true
@@ -532,6 +569,7 @@ fn yield_one_tick(wait_handle: Option<u64>, before_tick: u64) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn configure_queue(
     common_bar: &MmioBar,
     common_offset: usize,
@@ -540,13 +578,22 @@ fn configure_queue(
     dma: &DmaBuffer,
     queue_index: u16,
     layout: QueueLayout,
+    msix_vector: Option<u16>,
 ) -> Result<QueueRuntime, DriverError> {
-    dma.write16(layout.avail_flags_offset(), VRING_AVAIL_F_NO_INTERRUPT)
+    let avail_flags = if msix_vector.is_some() {
+        0
+    } else {
+        VRING_AVAIL_F_NO_INTERRUPT
+    };
+    dma.write16(layout.avail_flags_offset(), avail_flags)
         .map_err(|_| DriverError::Protocol)?;
 
     common_bar
         .write16(common_offset + COMMON_QUEUE_SELECT, queue_index)
         .map_err(|_| DriverError::Hardware)?;
+    if let Some(vec) = msix_vector {
+        let _ = common_bar.write16(common_offset + COMMON_QUEUE_MSIX_VECTOR, vec);
+    }
     let max_queue = common_bar
         .read16(common_offset + COMMON_QUEUE_SIZE)
         .map_err(|_| DriverError::Hardware)?;

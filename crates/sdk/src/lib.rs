@@ -23,7 +23,10 @@ pub mod runtime;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod startup;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod sync;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod thread;
+pub mod time;
 #[forbid(unsafe_code)]
 pub mod vfs;
 pub mod vmo;

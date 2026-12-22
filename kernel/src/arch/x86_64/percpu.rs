@@ -15,6 +15,8 @@ pub(crate) struct CpuLocal {
     pub ping_ipis: AtomicU64,
     pub tlb_shootdowns: AtomicU64,
     pub work_done: AtomicU64,
+    pub active_exchange: AtomicU64,
+    pub user_slices: AtomicU64,
 }
 
 impl CpuLocal {
@@ -28,6 +30,8 @@ impl CpuLocal {
             ping_ipis: AtomicU64::new(0),
             tlb_shootdowns: AtomicU64::new(0),
             work_done: AtomicU64::new(0),
+            active_exchange: AtomicU64::new(0),
+            user_slices: AtomicU64::new(0),
         }
     }
 }

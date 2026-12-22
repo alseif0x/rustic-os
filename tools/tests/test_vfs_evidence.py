@@ -241,7 +241,7 @@ class VfsEvidenceTests(unittest.TestCase):
                 "disable-modern=off",
                 "queue-size=16",
                 "num-queues=1",
-                "vectors=0",
+                "vectors=2",
             ):
                 self.assertIn(expected_fragment, device_arg)
 

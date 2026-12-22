@@ -60,6 +60,7 @@ def reached(mode, serial):
             and memory_verified(serial)
             and frames_verified(serial)
             and smp_verified(serial)
+            and smp_sched_verified(serial)
             and process_verified(serial, records)
             and ipc_verified(serial, records)
             and sdk_verified(serial, records)
@@ -110,6 +111,27 @@ def smp_verified(serial):
             and values.get("tsc_khz", 0) > 0
             and values.get("ipi_acks", 0) >= 1
             and values.get("tlb_shootdowns", 0) >= 1
+        )
+    except (KeyError, ValueError):
+        return False
+
+
+def smp_sched_verified(serial):
+    """Require true multi-core Ring-3 parallel execution across BSP and AP with zero leaks."""
+    try:
+        sched_records = records(serial, "RUSTIC SMP_SCHED ")
+        if len(sched_records) != 1:
+            return False
+        values = {key: int(value) for key, value in sched_records[0].items()}
+        return (
+            values.get("verified") == 1
+            and values.get("cpus", 0) >= 2
+            and values.get("bsp_slices", 0) > 0
+            and values.get("ap_slices", 0) > 0
+            and values.get("max_concurrent_user", 0) >= 2
+            and values.get("lapic_ticks", 0) > 0
+            and values.get("reclaimed") == 1
+            and values["free_before"] == values["free_after"] > 0
         )
     except (KeyError, ValueError):
         return False

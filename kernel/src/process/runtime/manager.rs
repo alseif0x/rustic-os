@@ -5,7 +5,8 @@ use super::{
     syscall::{self, Action},
 };
 use crate::arch::{
-    interrupts::{FpuState, Frame, Mask, UserEvent},
+    apic,
+    interrupts::{FpuState, Frame, Mask, UserEvent, dispatch as irq_dispatch},
     memory::Memory,
     msr, pcie,
 };
@@ -97,6 +98,7 @@ impl Manager {
             pending: None,
             state: ThreadState::Active,
             stack_slot: None,
+            running_on: None,
         };
         self.processes[slot] = Some(Process {
             parent: 0,
@@ -111,6 +113,8 @@ impl Manager {
             thread_cursor: 0,
             thread_stacks: StackPool::new(),
             next_tid: MAIN_TID + 1,
+            running_threads: 0,
+            quiescing: false,
             preemptions: 0,
             reports: 0,
             last_report: 0,
@@ -129,21 +133,25 @@ impl Manager {
             .expect("live slot owns process"))
     }
 
-    /// Wake any blocked thread (across both `Ready` and `Blocked` processes)
-    /// whose kernel wait has become ready, waking the process if it was blocked.
-    fn refresh_thread_waiters(&mut self) {
+    /// Wake any blocked parked thread (across `Ready`, `Running`, and `Blocked`
+    /// processes) whose kernel wait has become ready, waking the process if it was
+    /// blocked. Returns `true` if at least one thread became newly runnable.
+    pub(super) fn refresh_thread_waiters(&mut self) -> bool {
+        let mut woke_any_global = false;
         for slot in 0..CAPACITY {
             let Some(pid) = self.table.pid_at(slot) else {
                 continue;
             };
             let state = self.table.state(pid).unwrap();
-            if !matches!(state, State::Ready | State::Blocked) {
+            if !matches!(state, State::Ready | State::Blocked | State::Running) {
                 continue;
             }
             let process = self.processes[slot].as_mut().unwrap();
             let mut woke_any = false;
             for index in 0..process.threads.len() {
-                if process.threads[index].state != ThreadState::Active {
+                if process.threads[index].state != ThreadState::Active
+                    || process.threads[index].running_on.is_some()
+                {
                     continue;
                 }
                 let Some(pending) = process.thread_pending(index) else {
@@ -166,6 +174,7 @@ impl Manager {
                     } => {
                         let Some(value) = super::native::wait::readiness(
                             &self.broker,
+                            &self.hw,
                             pid.0,
                             &handles[..count],
                             deadline,
@@ -186,6 +195,16 @@ impl Manager {
                             Err(error) => error.code(),
                         }
                     }
+                    Pending::Futex { deadline_ns, .. } => {
+                        let Some(deadline) = deadline_ns else {
+                            continue;
+                        };
+                        if apic::monotonic_ns() >= deadline {
+                            rustic_abi::runtime::Error::WouldBlock.code()
+                        } else {
+                            continue;
+                        }
+                    }
                 };
                 if index == process.active_thread {
                     process.pending = None;
@@ -196,10 +215,14 @@ impl Manager {
                 }
                 woke_any = true;
             }
-            if woke_any && state == State::Blocked {
-                self.table.wake(pid).unwrap();
+            if woke_any {
+                woke_any_global = true;
+                if state == State::Blocked {
+                    self.table.wake(pid).unwrap();
+                }
             }
         }
+        woke_any_global
     }
 
     /// Execute one event outside IRQ context, then apply lifecycle policy.
@@ -218,8 +241,8 @@ impl Manager {
         process.thread_cursor = next_thread;
         let event = run_with_fpu(memory, process);
         let action = match event.vector {
-            32..=47 => {
-                if event.vector == 32 {
+            32..=47 | 64..=95 | 251 | 252 => {
+                if event.vector == 32 || event.vector == 252 {
                     process.preemptions += 1;
                 }
                 Action::Resume
@@ -231,6 +254,7 @@ impl Manager {
                 process.frame.call().0,
                 process,
                 &self.broker,
+                &self.hw,
                 pid.0,
                 self.session.console,
                 memory,
@@ -292,7 +316,7 @@ impl Manager {
         Ok(Some(pid))
     }
 
-    fn finish(&mut self, pid: Pid, exit: Exit) -> Result<(), Error> {
+    pub(super) fn finish(&mut self, pid: Pid, exit: Exit) -> Result<(), Error> {
         self.table.finish(pid, exit)?;
         if self.session.console == pid.0 {
             self.session.console = 0;
@@ -321,7 +345,11 @@ impl Manager {
         // Tear down hardware capabilities BEFORE `destroy_user`: disable Bus Master
         // first so devices cease DMA before frames are released, unmap MMIO BAR PTEs
         // without releasing physical device addresses, and free contiguous DMA frames.
-        let (claimed_bdfs, mmio_ranges, dma_buffers) = self.hw.close_owner(pid.0);
+        let (claimed_bdfs, irq_teardowns, mmio_ranges, dma_buffers) = self.hw.close_owner(pid.0);
+        for (irq_bdf, cap_off, vector_slot) in irq_teardowns {
+            pcie::disable_msix(memory, &self.mcfg, irq_bdf, cap_off);
+            irq_dispatch::reset_msix_slot(vector_slot);
+        }
         for bdf in claimed_bdfs {
             pcie::set_command_bits(memory, &self.mcfg, bdf, 0, 0x0004);
         }

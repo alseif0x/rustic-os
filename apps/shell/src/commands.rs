@@ -55,6 +55,12 @@ pub trait SupervisorClient {
     fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ClientError>;
     fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ClientError>;
     fn services(&mut self) -> Result<ServiceInfo, ClientError>;
+    fn monotonic_ns(&self) -> u64 {
+        0
+    }
+    fn wall_ns(&self) -> u64 {
+        0
+    }
 }
 
 /// Mutable shell session state (working directory and background job table).
@@ -282,7 +288,30 @@ fn execute_stage(
             let info = sup
                 .info()
                 .map_err(|_| String::from("error: supervisor info unavailable"))?;
-            let line = format!("uptime: {} ticks\n", info[1]);
+            let mono_ns = sup.monotonic_ns();
+            let line = if mono_ns > 0 {
+                let mono_ms = mono_ns / rustic_sdk::time::NANOS_PER_MILLI;
+                format!("uptime: {} ticks ({mono_ms} ms)\n", info[1])
+            } else {
+                format!("uptime: {} ticks\n", info[1])
+            };
+            out.extend_from_slice(line.as_bytes());
+            Ok(false)
+        }
+        "date" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: date"));
+            }
+            let wall_ns = sup.wall_ns();
+            let line = if wall_ns == 0 {
+                String::from("date: unavailable (no RTC)\n")
+            } else {
+                let secs = wall_ns / rustic_sdk::time::NANOS_PER_SEC;
+                format!(
+                    "{} (epoch={secs})\n",
+                    rustic_sdk::time::format_utc_iso8601(secs)
+                )
+            };
             out.extend_from_slice(line.as_bytes());
             Ok(false)
         }
@@ -533,6 +562,7 @@ fn write_help(out: &mut Vec<u8>) {
         "  browse <elf> [bg=1] <args>   Launch isolated Ring-3 browser tab over RBus\n",
         "  term <elf> [bg=1] [args]     Launch interactive graphical terminal over RBus\n",
         "  files <elf> [bg=1] [args]    Launch graphical file & CoW snapshot manager over RBus\n",
+        "  date                         Show UTC date/time from hardware CMOS RTC\n",
         "  exit                         Shut down cleanly\n",
     );
     out.extend_from_slice(text.as_bytes());

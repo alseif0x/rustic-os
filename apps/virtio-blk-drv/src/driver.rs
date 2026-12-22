@@ -8,26 +8,27 @@
 use core::sync::atomic::{Ordering, fence};
 use rustic_sdk::{
     hw::{
-        self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MAX_BARS, MmioBar, PciDevice,
-        VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
+        self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, IrqHandle, MAX_BARS, MmioBar,
+        PciDevice, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
         VirtioCapInfo,
     },
+    runtime as sdk_runtime,
     vmo::VmoMapping,
 };
 use rustic_virtio_blk_drv::protocol::{
     AVAIL_OFFSET, BLK_CFG_CAPACITY_HI, BLK_CFG_CAPACITY_LO, BLK_CFG_MIN_LEN, COMMON_CFG_MIN_LEN,
     COMMON_CONFIG_GENERATION, COMMON_DEVICE_FEATURE, COMMON_DEVICE_FEATURE_SELECT,
-    COMMON_DEVICE_STATUS, COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT,
+    COMMON_DEVICE_STATUS, COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT, COMMON_MSIX_CONFIG,
     COMMON_QUEUE_DESC_HI, COMMON_QUEUE_DESC_LO, COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO,
-    COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF,
-    COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, DATA_BUFFER_OFFSET, DESC_OFFSET, DMA_PAGES, Descriptor,
-    FeatureError, MAX_PCI_SCAN_INDEX, QUEUE_SIZE, REQ_HEADER_OFFSET, REQ_STATUS_OFFSET,
-    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK,
-    STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, USED_OFFSET, VIRTIO_BLK_F_RO,
-    VIRTIO_BLK_MODERN_DEVICE_ID, VIRTIO_BLK_S_SENTINEL, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
-    VIRTIO_BLK_T_OUT, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT, avail_ring_offset,
-    build_flush_chain, build_rw_chain, check_completion, desc_offset, negotiate_features,
-    notify_doorbell_offset, used_ring_offset, validate_io_bounds,
+    COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_MSIX_VECTOR,
+    COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, DATA_BUFFER_OFFSET,
+    DESC_OFFSET, DMA_PAGES, Descriptor, FeatureError, MAX_PCI_SCAN_INDEX, QUEUE_SIZE,
+    REQ_HEADER_OFFSET, REQ_STATUS_OFFSET, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
+    STATUS_FAILED, STATUS_FEATURES_OK, STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, USED_OFFSET,
+    VIRTIO_BLK_F_RO, VIRTIO_BLK_MODERN_DEVICE_ID, VIRTIO_BLK_S_SENTINEL, VIRTIO_BLK_T_FLUSH,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT,
+    avail_ring_offset, build_flush_chain, build_rw_chain, check_completion, desc_offset,
+    negotiate_features, notify_doorbell_offset, used_ring_offset, validate_io_bounds,
 };
 
 const RESET_POLL_BUDGET: usize = 1_000_000;
@@ -44,6 +45,7 @@ pub enum DriverError {
 pub struct VirtioBlkDriver {
     dev: PciDevice,
     bars: [Option<MmioBar>; MAX_BARS],
+    irq: Option<IrqHandle>,
     common_bar_idx: usize,
     common_offset: usize,
     notify_bar_idx: usize,
@@ -106,6 +108,8 @@ impl VirtioBlkDriver {
             let _ = dev.release();
             return Err(DriverError::Hardware);
         }
+
+        let irq = dev.bind_irq(0).ok();
 
         const NONE_BAR: Option<MmioBar> = None;
         let mut bars = [NONE_BAR; MAX_BARS];
@@ -215,13 +219,25 @@ impl VirtioBlkDriver {
 
             // 5. Allocate 4-page (16 KiB) contiguous DMA buffer.
             let dma = DmaBuffer::alloc(DMA_PAGES).map_err(|_| DriverError::Hardware)?;
-            dma.write16(AVAIL_OFFSET, VRING_AVAIL_F_NO_INTERRUPT)
+            let avail_flags = if irq.is_some() {
+                0
+            } else {
+                VRING_AVAIL_F_NO_INTERRUPT
+            };
+            dma.write16(AVAIL_OFFSET, avail_flags)
                 .map_err(|_| DriverError::Protocol)?;
+
+            if irq.is_some() {
+                let _ = common_bar.write16(common_offset + COMMON_MSIX_CONFIG, 0);
+            }
 
             // 6. Configure split virtqueue 0 (size 16) with 64-bit physical addresses.
             common_bar
                 .write16(common_offset + COMMON_QUEUE_SELECT, 0)
                 .map_err(|_| DriverError::Hardware)?;
+            if irq.is_some() {
+                let _ = common_bar.write16(common_offset + COMMON_QUEUE_MSIX_VECTOR, 0);
+            }
             let max_queue = common_bar
                 .read16(common_offset + COMMON_QUEUE_SIZE)
                 .map_err(|_| DriverError::Hardware)?;
@@ -293,6 +309,7 @@ impl VirtioBlkDriver {
             Ok(Some((dma, notify_doorbell, sectors))) => Ok(Some(Self {
                 dev,
                 bars,
+                irq,
                 common_bar_idx,
                 common_offset,
                 notify_bar_idx,
@@ -421,12 +438,31 @@ impl VirtioBlkDriver {
             .map_err(|_| STATUS_IO)?;
 
         let mut observed = self.used_idx;
-        for _ in 0..IO_POLL_BUDGET {
-            observed = self.dma.read16(USED_OFFSET + 2).map_err(|_| STATUS_IO)?;
-            if observed != self.used_idx {
-                break;
+        if let Some(irq) = self.irq {
+            for _ in 0..128 {
+                observed = self.dma.read16(USED_OFFSET + 2).map_err(|_| STATUS_IO)?;
+                if observed != self.used_idx {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
+            if observed == self.used_idx {
+                let deadline = sdk_runtime::clock().saturating_add(500);
+                while observed == self.used_idx && sdk_runtime::clock() < deadline {
+                    let _ = sdk_runtime::wait_set(&[irq.handle()], 2);
+                    let _ = irq.ack();
+                    observed = self.dma.read16(USED_OFFSET + 2).map_err(|_| STATUS_IO)?;
+                }
+            }
+            let _ = irq.ack();
+        } else {
+            for _ in 0..IO_POLL_BUDGET {
+                observed = self.dma.read16(USED_OFFSET + 2).map_err(|_| STATUS_IO)?;
+                if observed != self.used_idx {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
         }
         if observed == self.used_idx {
             return Err(STATUS_TIMEOUT);
