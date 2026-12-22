@@ -21,12 +21,15 @@ pub mod image;
 mod inflate;
 mod jpeg;
 pub mod js;
+mod js_json;
 pub mod layout;
 mod png;
+pub mod svg;
 pub mod url;
 
 pub use crate::css::{
-    ComputedStyle, DisplayMode, Edges, Rgba, StyleSheet, compute_style, parse_color,
+    AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, JustifyContent, Rgba, StyleSheet,
+    compute_style, parse_color,
 };
 pub use crate::dom::{Dom, DomNode, ElementData, NodeId, NodeKind};
 pub use crate::engine::{ClickOutcome, WebPage, WebSemanticNode};
@@ -34,8 +37,9 @@ pub use crate::error::WebError;
 pub use crate::forms::{FormSubmission, HttpMethod, accessible_label, build_form_submission};
 pub use crate::html::{MAX_HTML_DEPTH, decode_html_entities, parse_html};
 pub use crate::image::{DecodedImage, MAX_IMAGE_DIM, decode_image};
-pub use crate::js::{JsError, JsRuntime, JsValue, MAX_CALL_DEPTH, MAX_STEPS};
+pub use crate::js::{JsError, JsFetchHandler, JsRuntime, JsValue, MAX_CALL_DEPTH, MAX_STEPS};
 pub use crate::layout::{
     CHAR_WIDTH, DrawCmd, LINE_HEIGHT, LayoutBox, LayoutResult, compute_layout,
 };
+pub use crate::svg::{MAX_SVG_DIM, rasterize_svg_node, svg_node_src};
 pub use crate::url::{ParsedUrl, parse_url, percent_encode_form, resolve_url};

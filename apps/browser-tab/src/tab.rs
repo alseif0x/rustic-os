@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_ui::{Color, Rect, Surface, WindowChrome, draw_text};
 use rustic_web::{
-    ClickOutcome, DrawCmd, FormSubmission, HttpMethod, WebPage, WebSemanticNode, parse_url,
-    resolve_url,
+    ClickOutcome, DrawCmd, FormSubmission, HttpMethod, JsFetchHandler, WebPage, WebSemanticNode,
+    parse_url, resolve_url,
 };
 
 /// Default window bounds for browser tab windows.
@@ -31,13 +31,23 @@ pub const DEFAULT_TIMEOUT_TICKS: u64 = 2500;
 const MAX_INLINE_IMAGE_BYTES: usize = 24_576;
 /// Minimum valid browser window dimension in pixels.
 const MIN_WIN_DIM: u64 = 48;
-/// Height in pixels of the top browser navigation toolbar (`y = 0..32`).
+/// Height in pixels of the top multi-tab strip (`y = 0..24`).
+pub const TAB_BAR_HEIGHT: u32 = 24;
+/// Height in pixels of the navigation toolbar (`y = 24..56`).
 pub const TOOLBAR_HEIGHT: u32 = 32;
-/// Fixed semantic node IDs for the browser navigation toolbar (disjoint from DOM IDs).
+/// Total browser chrome height (`TAB_BAR_HEIGHT + TOOLBAR_HEIGHT = 56`).
+pub const CHROME_HEIGHT: u32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
+/// Maximum simultaneous tabs held inside one isolated browser window.
+pub const MAX_TABS: usize = 4;
+/// Fixed semantic node IDs for the browser chrome (disjoint from DOM IDs).
 pub const NODE_BACK: u64 = 9001;
 pub const NODE_RELOAD: u64 = 9002;
 pub const NODE_URL: u64 = 9003;
 pub const NODE_GO: u64 = 9004;
+pub const NODE_NEW_TAB: u64 = 9005;
+pub const NODE_CLOSE_TAB: u64 = 9006;
+pub const NODE_BOOKMARK: u64 = 9007;
+pub const NODE_TAB_BASE: u64 = 9100;
 
 /// Maximum URL entries retained in the back-navigation history stack.
 const MAX_HISTORY_BACK: usize = 32;
@@ -277,9 +287,21 @@ pub fn verify_local_text_glyphs(text: &str) -> u32 {
 }
 
 /// Converts a [`WebPage`]'s semantic tree and painter's-order display list into
-/// the `ui.set_scene` `(nodes, cmds)` `RBus` values, including the top navigation toolbar.
+/// the `ui.set_scene` `(nodes, cmds)` `RBus` values, including the top tab bar and toolbar.
 pub fn encode_page_scene(page: &WebPage, client_w: u32, client_h: u32) -> (Vec<Value>, Vec<Value>) {
-    encode_page_scene_with_toolbar(page, page.base_url(), false, client_w, client_h, 0)
+    let title = page_window_title(page);
+    let tab_titles = [title];
+    encode_browser_scene(
+        page,
+        &tab_titles,
+        0,
+        0,
+        page.base_url(),
+        false,
+        client_w,
+        client_h,
+        0,
+    )
 }
 
 /// Converts a [`WebPage`] plus editable toolbar URL state into `ui.set_scene` `(nodes, cmds)`.
@@ -291,8 +313,42 @@ pub fn encode_page_scene_with_toolbar(
     client_h: u32,
     scroll_y: i32,
 ) -> (Vec<Value>, Vec<Value>) {
+    let title = page_window_title(page);
+    let tab_titles = [title];
+    encode_browser_scene(
+        page,
+        &tab_titles,
+        0,
+        0,
+        url_input,
+        url_focused,
+        client_w,
+        client_h,
+        scroll_y,
+    )
+}
+
+/// Converts active tab page, multi-tab strip, bookmarks count, and toolbar into `ui.set_scene`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_browser_scene(
+    page: &WebPage,
+    tab_titles: &[String],
+    active_tab: usize,
+    bookmark_count: usize,
+    url_input: &str,
+    url_focused: bool,
+    client_w: u32,
+    client_h: u32,
+    scroll_y: i32,
+) -> (Vec<Value>, Vec<Value>) {
     let sem_nodes = page.semantic_nodes();
-    let mut child_ids = Vec::with_capacity(sem_nodes.len() + 4);
+    let mut child_ids = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 8);
+    for idx in 0..tab_titles.len() {
+        child_ids.push(Value::U64(NODE_TAB_BASE + idx as u64));
+    }
+    child_ids.push(Value::U64(NODE_NEW_TAB));
+    child_ids.push(Value::U64(NODE_CLOSE_TAB));
+    child_ids.push(Value::U64(NODE_BOOKMARK));
     child_ids.push(Value::U64(NODE_BACK));
     child_ids.push(Value::U64(NODE_RELOAD));
     child_ids.push(Value::U64(NODE_URL));
@@ -301,12 +357,13 @@ pub fn encode_page_scene_with_toolbar(
         child_ids.push(Value::U64(n.node_id as u64));
     }
 
+    let tb_y = u64::from(TAB_BAR_HEIGHT);
     let url_w = client_w.saturating_sub(116).max(60);
     let go_x = client_w.saturating_sub(44) as i32;
     let go_x_u64 = coord_to_u64(go_x);
 
     let title = page_window_title(page);
-    let mut nodes = Vec::with_capacity(sem_nodes.len() + 5);
+    let mut nodes = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 9);
     nodes.push(Value::Map(vec![
         (String::from("id"), Value::U64(0)),
         (String::from("role"), Value::Str(String::from("document"))),
@@ -326,6 +383,66 @@ pub fn encode_page_scene_with_toolbar(
         (String::from("children"), Value::List(child_ids)),
     ]));
 
+    // Tab strip semantic nodes (`y = 2..22`).
+    let ctrl_reserve = 96u32;
+    let avail_tab_w = client_w.saturating_sub(ctrl_reserve).max(48);
+    let pill_w = (avail_tab_w / (tab_titles.len().max(1) as u32)).clamp(44, 140);
+    let mut tab_x = 4u64;
+    for (idx, ttitle) in tab_titles.iter().enumerate() {
+        let label = sanitize_and_truncate(ttitle, ((pill_w.saturating_sub(8)) / 8).max(3) as usize);
+        let name = format!("tab_{}", idx + 1);
+        nodes.push(toolbar_node(
+            NODE_TAB_BASE + idx as u64,
+            "button",
+            &name,
+            &label,
+            "",
+            idx == active_tab,
+            (tab_x, 2, u64::from(pill_w), 20),
+            &["focus", "click"],
+        ));
+        tab_x += u64::from(pill_w) + 4;
+    }
+    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(88)));
+    let close_tab_x = new_tab_x + 26;
+    let bookmark_x = close_tab_x + 26;
+    let bm_label = if bookmark_count > 0 {
+        format!("*{bookmark_count}")
+    } else {
+        String::from("*")
+    };
+    nodes.push(toolbar_node(
+        NODE_NEW_TAB,
+        "button",
+        "new_tab",
+        "+",
+        "",
+        false,
+        (new_tab_x, 2, 22, 20),
+        &["focus", "click"],
+    ));
+    nodes.push(toolbar_node(
+        NODE_CLOSE_TAB,
+        "button",
+        "close_tab",
+        "x",
+        "",
+        false,
+        (close_tab_x, 2, 22, 20),
+        &["focus", "click"],
+    ));
+    nodes.push(toolbar_node(
+        NODE_BOOKMARK,
+        "button",
+        "bookmark",
+        &bm_label,
+        "",
+        false,
+        (bookmark_x, 2, 32, 20),
+        &["focus", "click"],
+    ));
+
+    // Navigation toolbar semantic nodes (`y = 28..52`).
     nodes.push(toolbar_node(
         NODE_BACK,
         "button",
@@ -333,7 +450,7 @@ pub fn encode_page_scene_with_toolbar(
         "<",
         "",
         false,
-        (4, 4, 28, 24),
+        (4, tb_y + 4, 28, 24),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -343,7 +460,7 @@ pub fn encode_page_scene_with_toolbar(
         "R",
         "",
         false,
-        (36, 4, 28, 24),
+        (36, tb_y + 4, 28, 24),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -353,7 +470,7 @@ pub fn encode_page_scene_with_toolbar(
         "",
         url_input,
         url_focused,
-        (68, 4, u64::from(url_w), 24),
+        (68, tb_y + 4, u64::from(url_w), 24),
         &["focus", "click", "set_value", "submit"],
     ));
     nodes.push(toolbar_node(
@@ -363,28 +480,122 @@ pub fn encode_page_scene_with_toolbar(
         "Go",
         "",
         false,
-        (go_x_u64, 4, 40, 24),
+        (go_x_u64, tb_y + 4, 40, 24),
         &["focus", "click"],
     ));
 
-    let y_offset = (TOOLBAR_HEIGHT as i32).saturating_sub(scroll_y);
+    let y_offset = (CHROME_HEIGHT as i32).saturating_sub(scroll_y);
     for node in sem_nodes {
         nodes.push(encode_semantic_node(node, y_offset, !url_focused));
     }
 
-    let mut cmds = Vec::with_capacity(page.layout().display_list.len() + 16);
-    // Render page display list shifted below the 32px navigation toolbar.
+    let mut cmds = Vec::with_capacity(page.layout().display_list.len() + tab_titles.len() * 3 + 24);
+    // Render page display list shifted below the 56px tab strip + navigation toolbar.
     for cmd in &page.layout().display_list {
         if let Some(encoded) = encode_draw_cmd(page, cmd, y_offset) {
             cmds.push(encoded);
         }
     }
 
-    // Paint the 32px toolbar chrome on top so it remains crisp across resizes.
+    // Paint the 24px multi-tab strip (`y = 0..24`).
     cmds.push(cmd_rect(
         "fill_rect",
         0,
         0,
+        u64::from(client_w),
+        tb_y,
+        0xFFCB_D5E1,
+    ));
+    let mut draw_tx = 4u64;
+    for (idx, ttitle) in tab_titles.iter().enumerate() {
+        let is_active = idx == active_tab;
+        let bg = if is_active {
+            TOOLBAR_INPUT_BG_COLOR
+        } else {
+            TOOLBAR_BG_COLOR
+        };
+        let border = if is_active {
+            TOOLBAR_GO_BG_COLOR
+        } else {
+            TOOLBAR_BORDER_COLOR
+        };
+        let label = sanitize_and_truncate(ttitle, ((pill_w.saturating_sub(8)) / 8).max(3) as usize);
+        cmds.push(cmd_rect("fill_rect", draw_tx, 2, u64::from(pill_w), 20, bg));
+        cmds.push(cmd_rect(
+            "border",
+            draw_tx,
+            2,
+            u64::from(pill_w),
+            20,
+            border,
+        ));
+        if !label.is_empty() {
+            cmds.push(cmd_text(draw_tx + 4, 4, TOOLBAR_TEXT_COLOR, &label));
+        }
+        draw_tx += u64::from(pill_w) + 4;
+    }
+    // [+] New tab, [x] Close tab, [*] Bookmark controls
+    cmds.push(cmd_rect(
+        "fill_rect",
+        new_tab_x,
+        2,
+        22,
+        20,
+        TOOLBAR_BTN_BG_COLOR,
+    ));
+    cmds.push(cmd_rect(
+        "border",
+        new_tab_x,
+        2,
+        22,
+        20,
+        TOOLBAR_BTN_BORDER_COLOR,
+    ));
+    cmds.push(cmd_text(new_tab_x + 7, 4, TOOLBAR_TEXT_COLOR, "+"));
+    cmds.push(cmd_rect(
+        "fill_rect",
+        close_tab_x,
+        2,
+        22,
+        20,
+        TOOLBAR_BTN_BG_COLOR,
+    ));
+    cmds.push(cmd_rect(
+        "border",
+        close_tab_x,
+        2,
+        22,
+        20,
+        TOOLBAR_BTN_BORDER_COLOR,
+    ));
+    cmds.push(cmd_text(close_tab_x + 7, 4, TOOLBAR_TEXT_COLOR, "x"));
+    cmds.push(cmd_rect(
+        "fill_rect",
+        bookmark_x,
+        2,
+        32,
+        20,
+        if bookmark_count > 0 {
+            0xFFFE_F08A
+        } else {
+            TOOLBAR_BTN_BG_COLOR
+        },
+    ));
+    cmds.push(cmd_rect(
+        "border",
+        bookmark_x,
+        2,
+        32,
+        20,
+        TOOLBAR_BTN_BORDER_COLOR,
+    ));
+    cmds.push(cmd_text(bookmark_x + 4, 4, TOOLBAR_TEXT_COLOR, &bm_label));
+
+    // Paint the 32px toolbar chrome (`y = 24..56`) on top so it remains crisp across resizes.
+    cmds.push(cmd_rect(
+        "fill_rect",
+        0,
+        tb_y,
         u64::from(client_w),
         u64::from(TOOLBAR_HEIGHT),
         TOOLBAR_BG_COLOR,
@@ -392,24 +603,52 @@ pub fn encode_page_scene_with_toolbar(
     cmds.push(cmd_rect(
         "fill_rect",
         0,
-        u64::from(TOOLBAR_HEIGHT.saturating_sub(1)),
+        u64::from(CHROME_HEIGHT.saturating_sub(1)),
         u64::from(client_w),
         1,
         TOOLBAR_BORDER_COLOR,
     ));
     // [<] Back button
-    cmds.push(cmd_rect("fill_rect", 4, 4, 28, 24, TOOLBAR_BTN_BG_COLOR));
-    cmds.push(cmd_rect("border", 4, 4, 28, 24, TOOLBAR_BTN_BORDER_COLOR));
-    cmds.push(cmd_text(14, 8, TOOLBAR_TEXT_COLOR, "<"));
+    cmds.push(cmd_rect(
+        "fill_rect",
+        4,
+        tb_y + 4,
+        28,
+        24,
+        TOOLBAR_BTN_BG_COLOR,
+    ));
+    cmds.push(cmd_rect(
+        "border",
+        4,
+        tb_y + 4,
+        28,
+        24,
+        TOOLBAR_BTN_BORDER_COLOR,
+    ));
+    cmds.push(cmd_text(14, tb_y + 8, TOOLBAR_TEXT_COLOR, "<"));
     // [R] Reload button
-    cmds.push(cmd_rect("fill_rect", 36, 4, 28, 24, TOOLBAR_BTN_BG_COLOR));
-    cmds.push(cmd_rect("border", 36, 4, 28, 24, TOOLBAR_BTN_BORDER_COLOR));
-    cmds.push(cmd_text(46, 8, TOOLBAR_TEXT_COLOR, "R"));
+    cmds.push(cmd_rect(
+        "fill_rect",
+        36,
+        tb_y + 4,
+        28,
+        24,
+        TOOLBAR_BTN_BG_COLOR,
+    ));
+    cmds.push(cmd_rect(
+        "border",
+        36,
+        tb_y + 4,
+        28,
+        24,
+        TOOLBAR_BTN_BORDER_COLOR,
+    ));
+    cmds.push(cmd_text(46, tb_y + 8, TOOLBAR_TEXT_COLOR, "R"));
     // URL text input bar
     cmds.push(cmd_rect(
         "fill_rect",
         68,
-        4,
+        tb_y + 4,
         u64::from(url_w),
         24,
         TOOLBAR_INPUT_BG_COLOR,
@@ -417,7 +656,7 @@ pub fn encode_page_scene_with_toolbar(
     cmds.push(cmd_rect(
         "border",
         68,
-        4,
+        tb_y + 4,
         u64::from(url_w),
         24,
         if url_focused {
@@ -429,13 +668,13 @@ pub fn encode_page_scene_with_toolbar(
     let max_url_chars = (url_w.saturating_sub(12) / 8).max(4) as usize;
     let url_draw = sanitize_and_truncate(url_input, max_url_chars);
     if !url_draw.is_empty() {
-        cmds.push(cmd_text(74, 8, TOOLBAR_TEXT_COLOR, &url_draw));
+        cmds.push(cmd_text(74, tb_y + 8, TOOLBAR_TEXT_COLOR, &url_draw));
     }
     // [Go] button
     cmds.push(cmd_rect(
         "fill_rect",
         go_x_u64,
-        4,
+        tb_y + 4,
         40,
         24,
         TOOLBAR_GO_BG_COLOR,
@@ -443,12 +682,17 @@ pub fn encode_page_scene_with_toolbar(
     cmds.push(cmd_rect(
         "border",
         go_x_u64,
-        4,
+        tb_y + 4,
         40,
         24,
         TOOLBAR_GO_BORDER_COLOR,
     ));
-    cmds.push(cmd_text(go_x_u64 + 12, 8, TOOLBAR_GO_TEXT_COLOR, "Go"));
+    cmds.push(cmd_text(
+        go_x_u64 + 12,
+        tb_y + 8,
+        TOOLBAR_GO_TEXT_COLOR,
+        "Go",
+    ));
 
     (nodes, cmds)
 }
@@ -762,6 +1006,28 @@ fn fetch_html_document(
     })
 }
 
+struct TabFetchBridge<'a, B: TabBus> {
+    base_url: String,
+    ip: Option<String>,
+    bus: &'a mut B,
+}
+
+impl<B: TabBus> JsFetchHandler for TabFetchBridge<'_, B> {
+    fn fetch(&mut self, url: &str) -> Result<(u16, String), String> {
+        let resolved = resolve_url(&self.base_url, url.trim());
+        let (status, bytes) = fetch_https_raw(
+            &resolved,
+            self.ip.as_deref(),
+            HttpMethod::Get,
+            None,
+            self.bus,
+        )
+        .map_err(|(_, reason)| reason)?;
+        let text = String::from_utf8(bytes).map_err(|_| String::from("invalid_utf8"))?;
+        Ok((u16::try_from(status).unwrap_or(500), text))
+    }
+}
+
 struct LoadedDocument {
     page: WebPage,
     html: String,
@@ -776,7 +1042,12 @@ fn load_page_with_assets(
     ip: Option<&str>,
     bus: &mut impl TabBus,
 ) -> Result<LoadedDocument, TabFailure> {
-    let mut page = WebPage::load(url, &html, client_w, page_h);
+    let mut bridge = TabFetchBridge {
+        base_url: String::from(url),
+        ip: ip.map(String::from),
+        bus,
+    };
+    let mut page = WebPage::load_with_fetcher(url, &html, client_w, page_h, Some(&mut bridge));
     let mut cached_images = Vec::new();
 
     for raw_src in page.image_sources() {
@@ -909,7 +1180,7 @@ impl TabSession {
     }
 
     fn page_h(&self) -> u32 {
-        self.client_h.saturating_sub(TOOLBAR_HEIGHT).max(32)
+        self.client_h.saturating_sub(CHROME_HEIGHT).max(32)
     }
 
     fn push_history(&mut self, url: &str) {
@@ -981,6 +1252,59 @@ impl TabSession {
     }
 }
 
+struct BrowserWindow {
+    tabs: Vec<TabSession>,
+    active: usize,
+    bookmarks: Vec<String>,
+}
+
+impl BrowserWindow {
+    fn new(first: TabSession) -> Self {
+        Self {
+            tabs: vec![first],
+            active: 0,
+            bookmarks: Vec::new(),
+        }
+    }
+
+    fn current(&self) -> &TabSession {
+        &self.tabs[self.active]
+    }
+
+    fn current_mut(&mut self) -> &mut TabSession {
+        &mut self.tabs[self.active]
+    }
+
+    fn tab_titles(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|t| page_window_title(&t.page))
+            .collect()
+    }
+
+    fn resize_all(&mut self, new_w: u32, new_h: u32) {
+        for tab in &mut self.tabs {
+            tab.resize(new_w, new_h);
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let url = String::from(self.current().page.base_url());
+        if let Some(pos) = self.bookmarks.iter().position(|u| u == &url) {
+            self.bookmarks.remove(pos);
+        } else if self.bookmarks.len() < 32 {
+            self.bookmarks.push(url);
+        }
+    }
+
+    fn total_images(&self) -> usize {
+        self.tabs
+            .iter()
+            .map(|t| t.total_images)
+            .fold(0usize, usize::saturating_add)
+    }
+}
+
 fn parse_size_arg(arg: &str) -> Option<(u32, u32)> {
     let (w_str, h_str) = arg.trim().split_once('x')?;
     let w = w_str.parse::<u32>().ok()?;
@@ -993,11 +1317,16 @@ fn parse_size_arg(arg: &str) -> Option<(u32, u32)> {
 
 fn push_scene(
     window_id: u64,
-    session: &TabSession,
+    browser: &BrowserWindow,
     bus: &mut impl TabBus,
 ) -> Result<u64, TabFailure> {
-    let (nodes, cmds) = encode_page_scene_with_toolbar(
+    let session = browser.current();
+    let titles = browser.tab_titles();
+    let (nodes, cmds) = encode_browser_scene(
         &session.page,
+        &titles,
+        browser.active,
+        browser.bookmarks.len(),
         &session.url_input,
         session.url_focused,
         session.client_w,
@@ -1157,7 +1486,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
     let client_rect = WindowChrome::client_rect(win_rect);
     let client_w = client_rect.w.max(64);
     let client_h = client_rect.h.max(64);
-    let page_h = client_h.saturating_sub(TOOLBAR_HEIGHT).max(32);
+    let page_h = client_h.saturating_sub(CHROME_HEIGHT).max(32);
 
     let initial_html = fetch_html_document(
         &config.url,
@@ -1174,11 +1503,11 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         config.ip.as_deref(),
         bus,
     )?;
-    let mut session = TabSession::new(initial_doc, client_w, client_h);
+    let mut browser = BrowserWindow::new(TabSession::new(initial_doc, client_w, client_h));
 
-    let title = page_window_title(&session.page);
+    let title = page_window_title(&browser.current().page);
     let window_id = open_tab_window(&title, config, bus)?;
-    let mut replaced_chars = match push_scene(window_id, &session, bus) {
+    let mut replaced_chars = match push_scene(window_id, &browser, bus) {
         Ok(r) => r,
         Err(err) => {
             close_tab_window(window_id, bus);
@@ -1188,7 +1517,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
 
     let mut user_click_ok = false;
     if let Some(ref dom_id) = config.user_click_id {
-        let Some(target_id) = session.page.dom().get_element_by_id(dom_id) else {
+        let Some(target_id) = browser.current().page.dom().get_element_by_id(dom_id) else {
             close_tab_window(window_id, bus);
             return Err(TabFailure {
                 stage: "user_click",
@@ -1196,19 +1525,35 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 exit_code: 7,
             });
         };
-        let outcome = session.page.click(target_id).map_err(|_| {
-            close_tab_window(window_id, bus);
-            TabFailure {
-                stage: "user_click",
-                reason: String::from("click_failed"),
-                exit_code: 7,
+        let outcome = {
+            let cur = browser.current_mut();
+            let mut bridge = TabFetchBridge {
+                base_url: String::from(cur.page.base_url()),
+                ip: config.ip.clone(),
+                bus,
+            };
+            cur.page
+                .click_with_fetcher(target_id, Some(&mut bridge))
+                .map_err(|_| TabFailure {
+                    stage: "user_click",
+                    reason: String::from("click_failed"),
+                    exit_code: 7,
+                })
+        };
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(err) => {
+                close_tab_window(window_id, bus);
+                return Err(err);
             }
-        })?;
-        if let Err(err) = apply_click_outcome(outcome, &mut session, config.ip.as_deref(), bus) {
+        };
+        if let Err(err) =
+            apply_click_outcome(outcome, browser.current_mut(), config.ip.as_deref(), bus)
+        {
             close_tab_window(window_id, bus);
             return Err(err);
         }
-        replaced_chars = match push_scene(window_id, &session, bus) {
+        replaced_chars = match push_scene(window_id, &browser, bus) {
             Ok(r) => r,
             Err(err) => {
                 close_tab_window(window_id, bus);
@@ -1289,7 +1634,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 }
                 "resize" => {
                     if let Some((new_w, new_h)) = parse_size_arg(arg) {
-                        session.resize(new_w, new_h);
+                        browser.resize_all(new_w, new_h);
                         true
                     } else {
                         false
@@ -1298,42 +1643,103 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 "scroll" => {
                     if let Ok(delta) = arg.trim().parse::<i32>() {
                         // Positive wheel delta scrolls up (decreases scroll_y); negative scrolls down.
-                        session.scroll_by(delta.saturating_mul(-32))
+                        browser.current_mut().scroll_by(delta.saturating_mul(-32))
                     } else {
                         false
                     }
                 }
                 "key" if matches!(arg, "PageUp" | "PageDown") => {
-                    let step = (session.page_h() as i32 / 2).max(64);
-                    session.scroll_by(if arg == "PageUp" { -step } else { step })
+                    let cur = browser.current_mut();
+                    let step = (cur.page_h() as i32 / 2).max(64);
+                    cur.scroll_by(if arg == "PageUp" { -step } else { step })
                 }
                 "focus" => {
+                    let cur = browser.current_mut();
                     if node_id == NODE_URL {
-                        session.url_focused = true;
+                        cur.url_focused = true;
                     } else {
-                        session.url_focused = false;
-                        let _ = session.page.focus_node(node_id as usize);
+                        cur.url_focused = false;
+                        let _ = cur.page.focus_node(node_id as usize);
                     }
                     true
                 }
                 "set_value" => {
+                    let cur = browser.current_mut();
                     if node_id == NODE_URL {
-                        session.url_input = String::from(arg);
-                        session.url_focused = true;
+                        cur.url_input = String::from(arg);
+                        cur.url_focused = true;
                         true
                     } else {
-                        session.url_focused = false;
-                        session.page.set_value(node_id as usize, arg).is_ok()
+                        cur.url_focused = false;
+                        cur.page.set_value(node_id as usize, arg).is_ok()
                     }
                 }
                 "click" => match node_id {
-                    NODE_BACK => {
-                        if let Some(prev_url) = session.history_back.pop() {
-                            if session.try_navigate_url(&prev_url, false, config.ip.as_deref(), bus)
-                            {
+                    id if (NODE_TAB_BASE..NODE_TAB_BASE + MAX_TABS as u64).contains(&id) => {
+                        let idx = (id - NODE_TAB_BASE) as usize;
+                        if idx < browser.tabs.len() && idx != browser.active {
+                            browser.active = idx;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    NODE_NEW_TAB => {
+                        if browser.tabs.len() < MAX_TABS {
+                            let target_url = if !arg.trim().is_empty() {
+                                String::from(arg.trim())
+                            } else {
+                                String::from(browser.current().page.base_url())
+                            };
+                            let cw = browser.current().client_w;
+                            let ch = browser.current().client_h;
+                            let ph = browser.current().page_h();
+                            if let Ok(html) = fetch_html_document(
+                                &target_url,
+                                config.ip.as_deref(),
+                                HttpMethod::Get,
+                                None,
+                                bus,
+                            ) && let Ok(doc) = load_page_with_assets(
+                                &target_url,
+                                html,
+                                cw,
+                                ph,
+                                config.ip.as_deref(),
+                                bus,
+                            ) {
+                                browser.tabs.push(TabSession::new(doc, cw, ch));
+                                browser.active = browser.tabs.len() - 1;
                                 true
                             } else {
-                                session.history_back.push(prev_url);
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    NODE_CLOSE_TAB => {
+                        if browser.tabs.len() > 1 {
+                            browser.tabs.remove(browser.active);
+                            if browser.active >= browser.tabs.len() {
+                                browser.active = browser.tabs.len() - 1;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    NODE_BOOKMARK => {
+                        browser.toggle_bookmark();
+                        true
+                    }
+                    NODE_BACK => {
+                        let cur = browser.current_mut();
+                        if let Some(prev_url) = cur.history_back.pop() {
+                            if cur.try_navigate_url(&prev_url, false, config.ip.as_deref(), bus) {
+                                true
+                            } else {
+                                cur.history_back.push(prev_url);
                                 false
                             }
                         } else {
@@ -1341,26 +1747,35 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         }
                     }
                     NODE_RELOAD => {
-                        let current = String::from(session.page.base_url());
-                        session.try_navigate_url(&current, false, config.ip.as_deref(), bus)
+                        let cur = browser.current_mut();
+                        let current = String::from(cur.page.base_url());
+                        cur.try_navigate_url(&current, false, config.ip.as_deref(), bus)
                     }
                     NODE_URL => {
-                        session.url_focused = true;
+                        browser.current_mut().url_focused = true;
                         true
                     }
                     NODE_GO => {
-                        let target = session.url_input.clone();
-                        session.try_navigate_url(&target, true, config.ip.as_deref(), bus)
+                        let cur = browser.current_mut();
+                        let target = cur.url_input.clone();
+                        cur.try_navigate_url(&target, true, config.ip.as_deref(), bus)
                     }
                     _ => {
-                        session.url_focused = false;
-                        if let Ok(outcome) = session.page.click(node_id as usize) {
-                            if let Err(err) = apply_click_outcome(
-                                outcome,
-                                &mut session,
-                                config.ip.as_deref(),
+                        let cur = browser.current_mut();
+                        cur.url_focused = false;
+                        let click_res = {
+                            let mut bridge = TabFetchBridge {
+                                base_url: String::from(cur.page.base_url()),
+                                ip: config.ip.clone(),
                                 bus,
-                            ) {
+                            };
+                            cur.page
+                                .click_with_fetcher(node_id as usize, Some(&mut bridge))
+                        };
+                        if let Ok(outcome) = click_res {
+                            if let Err(err) =
+                                apply_click_outcome(outcome, cur, config.ip.as_deref(), bus)
+                            {
                                 close_tab_window(window_id, bus);
                                 return Err(err);
                             }
@@ -1371,24 +1786,25 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     }
                 },
                 "submit" => {
+                    let cur = browser.current_mut();
                     if node_id == NODE_URL {
                         if !arg.trim().is_empty() {
-                            session.url_input = String::from(arg.trim());
+                            cur.url_input = String::from(arg.trim());
                         }
-                        let target = session.url_input.clone();
-                        session.try_navigate_url(&target, true, config.ip.as_deref(), bus)
+                        let target = cur.url_input.clone();
+                        cur.try_navigate_url(&target, true, config.ip.as_deref(), bus)
                     } else {
-                        session.url_focused = false;
-                        if let Ok(sub) = session.page.submit_form(node_id as usize) {
+                        cur.url_focused = false;
+                        if let Ok(sub) = cur.page.submit_form(node_id as usize) {
                             match dispatch_submission(
                                 &sub,
-                                session.client_w,
-                                session.page_h(),
+                                cur.client_w,
+                                cur.page_h(),
                                 config.ip.as_deref(),
                                 bus,
                             ) {
                                 Ok(doc) => {
-                                    session.install_document(doc, true);
+                                    cur.install_document(doc, true);
                                     true
                                 }
                                 Err(err) => {
@@ -1405,7 +1821,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
             };
 
             if redraw {
-                replaced_chars = match push_scene(window_id, &session, bus) {
+                replaced_chars = match push_scene(window_id, &browser, bus) {
                     Ok(r) => r,
                     Err(err) => {
                         close_tab_window(window_id, bus);
@@ -1425,10 +1841,10 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         vfs_denied_ok,
         user_click_ok,
         tls_rejected: None,
-        images_loaded: session.total_images,
+        images_loaded: browser.total_images(),
         events_handled,
         replaced_chars,
-        final_url: session.page.base_url().to_string(),
+        final_url: browser.current().page.base_url().to_string(),
     })
 }
 
@@ -2054,6 +2470,81 @@ mod tests {
             .iter()
             .find(|c| c.get("kind").and_then(Value::as_str) == Some("image"))
             .expect("cached DrawImage command preserved after resize");
-        assert!(img_cmd.get("y").and_then(Value::as_u64).unwrap_or(0) >= u64::from(TOOLBAR_HEIGHT));
+        assert!(img_cmd.get("y").and_then(Value::as_u64).unwrap_or(0) >= u64::from(CHROME_HEIGHT));
+    }
+
+    #[test]
+    fn m17_multi_tab_bookmarks_svg_flexbox_and_js_fetch_work_end_to_end() {
+        let mut bus = MockTabBus::new();
+        let m17_html = r##"<html><head><title>M17 App</title><style>
+            .row { display: flex; flex-direction: row; gap: 8px; }
+            .card { width: 100px; height: 40px; }
+        </style></head><body>
+            <div class="row">
+                <div class="card"><svg aria-label="Badge" width="16" height="16"><rect x="0" y="0" width="16" height="16" fill="#0080ff"/></svg></div>
+                <div class="card"><p id="api_out">waiting</p></div>
+            </div>
+            <button id="load_api">Fetch API</button>
+            <script>
+                document.querySelector("#load_api").addEventListener("click", function() {
+                    fetch("/api/info").then(r => r.json()).then(d => {
+                        let el = document.createElement("span");
+                        el.id = "fetched";
+                        el.textContent = d.os + ":" + d.items.filter(x => x > 1).join(",");
+                        document.querySelector("#api_out").appendChild(el);
+                    });
+                });
+            </script>
+        </body></html>"##;
+        let tab2_html =
+            "<html><head><title>Tab Two</title></head><body><h1>Second Tab</h1></body></html>";
+
+        let probe = WebPage::load("https://fixture.rustic.test:8443/m17", m17_html, 500, 300);
+        let btn_id = probe.dom().get_element_by_id("load_api").unwrap() as u64;
+
+        bus.pages
+            .insert(String::from("/m17"), Value::Str(String::from(m17_html)));
+        bus.pages
+            .insert(String::from("/tab2"), Value::Str(String::from(tab2_html)));
+        bus.pages.insert(
+            String::from("/api/info"),
+            Value::Str(String::from(r#"{"os":"RusticOS","items":[1,2,3]}"#)),
+        );
+
+        // 1. Trigger JS fetch("/api/info") via button click.
+        bus.push_event(btn_id, "click", "");
+        // 2. Bookmark current URL, open new tab at /tab2, switch back to tab 1, then close tab 2.
+        bus.push_event(NODE_BOOKMARK, "click", "");
+        bus.push_event(
+            NODE_NEW_TAB,
+            "click",
+            "https://fixture.rustic.test:8443/tab2",
+        );
+        bus.push_event(NODE_TAB_BASE, "click", "");
+        bus.push_event(0, "close", "");
+
+        let cfg =
+            TabConfig::parse("url=https://fixture.rustic.test:8443/m17 mode=interactive").unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.final_url, "https://fixture.rustic.test:8443/m17");
+        assert!(bus.get_paths.iter().any(|p| p == "/api/info"));
+        assert!(bus.get_paths.iter().any(|p| p == "/tab2"));
+
+        // Verify fetched dynamic DOM content, inline SVG DrawImage, bookmark indicator, and 2 tabs.
+        let fetched = bus
+            .find_node("paragraph", "fetched")
+            .expect("fetched span node");
+        assert_eq!(
+            fetched.get("text").and_then(Value::as_str),
+            Some("RusticOS:2,3")
+        );
+        let bm = bus.find_node("button", "bookmark").expect("bookmark btn");
+        assert_eq!(bm.get("text").and_then(Value::as_str), Some("*1"));
+        assert!(bus.find_node("button", "tab_2").is_some());
+        assert!(
+            bus.last_scene_cmds
+                .iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("image"))
+        );
     }
 }

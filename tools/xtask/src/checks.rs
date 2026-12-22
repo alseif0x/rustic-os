@@ -54,6 +54,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-ui",
             "-p",
             "rustic-web",
+            "-p",
+            "rustic-std-pal",
             "--target",
             "x86_64-unknown-none",
             "--locked",

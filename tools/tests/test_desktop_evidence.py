@@ -252,6 +252,7 @@ def _sample_desktop_checks():
         "m15_vault_ok": True,
         "m15_apps_ok": True,
         "m16_hwdiag_ok": True,
+        "m17_browser_v2_ok": True,
         "tab_pids": [20, 21, 22, 23, 24],
     }
 
@@ -270,6 +271,8 @@ def _sample_server_summary():
             ("GET", "/w4"),
             ("GET", "/search?q=rustic"),
             ("POST", "/v1/chat/completions"),
+            ("GET", "/m17"),
+            ("GET", "/api/m17"),
         ],
         "post_submissions": [{"user": "alice", "note": "hola España"}],
         "get_queries": ["rustic"],

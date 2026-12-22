@@ -9,7 +9,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::dom::{Dom, NodeId};
+use crate::css::parse_selector;
+use crate::dom::{Dom, NodeId, NodeKind};
+use crate::js_json::{parse_json, stringify_json};
+
+/// Capability-bounded host bridge for browser JavaScript `fetch(url)` calls.
+pub trait JsFetchHandler {
+    /// Fetches `url` (which may be relative to the page base URL) and returns `(status, body)`.
+    fn fetch(&mut self, url: &str) -> Result<(u16, String), String>;
+}
 
 /// Hard execution step limit per script/event invocation to prevent infinite-loop hangs.
 pub const MAX_STEPS: usize = 20_000;
@@ -46,9 +54,14 @@ pub enum JsValue {
     Bool(bool),
     Number(i64),
     Str(String),
+    Array(Vec<JsValue>),
+    Object(BTreeMap<String, JsValue>),
     Document,
+    Json,
     Element(NodeId),
     Function(usize),
+    Promise(Box<JsValue>),
+    Response { status: i64, body: String },
 }
 
 impl JsValue {
@@ -58,7 +71,14 @@ impl JsValue {
             Self::Bool(b) => *b,
             Self::Number(n) => *n != 0,
             Self::Str(s) => !s.is_empty(),
-            Self::Document | Self::Element(_) | Self::Function(_) => true,
+            Self::Array(_)
+            | Self::Object(_)
+            | Self::Document
+            | Self::Json
+            | Self::Element(_)
+            | Self::Function(_)
+            | Self::Promise(_)
+            | Self::Response { .. } => true,
         }
     }
 
@@ -70,9 +90,17 @@ impl JsValue {
             Self::Bool(false) => String::from("false"),
             Self::Number(n) => n.to_string(),
             Self::Str(s) => s.clone(),
+            Self::Array(items) => {
+                let parts: Vec<String> = items.iter().map(Self::to_js_string).collect();
+                parts.join(",")
+            }
+            Self::Object(_) => String::from("[object Object]"),
             Self::Document => String::from("[object Document]"),
+            Self::Json => String::from("[object JSON]"),
             Self::Element(_) => String::from("[object Element]"),
             Self::Function(_) => String::from("[function]"),
+            Self::Promise(_) => String::from("[object Promise]"),
+            Self::Response { .. } => String::from("[object Response]"),
         }
     }
 
@@ -82,7 +110,14 @@ impl JsValue {
             Self::Bool(b) => i64::from(*b),
             Self::Number(n) => *n,
             Self::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
-            Self::Document | Self::Element(_) | Self::Function(_) => 0,
+            Self::Array(_)
+            | Self::Object(_)
+            | Self::Document
+            | Self::Json
+            | Self::Element(_)
+            | Self::Function(_)
+            | Self::Promise(_)
+            | Self::Response { .. } => 0,
         }
     }
 
@@ -130,10 +165,11 @@ pub struct JsRuntime {
 }
 
 impl JsRuntime {
-    /// Creates a new runtime with an empty global environment containing `document`.
+    /// Creates a new runtime with an empty global environment containing `document` and `JSON`.
     pub fn new() -> Self {
         let mut globals = BTreeMap::new();
         globals.insert(String::from("document"), JsValue::Document);
+        globals.insert(String::from("JSON"), JsValue::Json);
         Self {
             envs: vec![EnvFrame {
                 parent: None,
@@ -148,12 +184,23 @@ impl JsRuntime {
 
     /// Parses and executes `src` in the global scope with a fresh [`MAX_STEPS`] budget.
     pub fn exec_script(&mut self, dom: &mut Dom, src: &str) -> Result<(), JsError> {
+        self.exec_script_with_fetcher(dom, src, None)
+    }
+
+    /// Parses and executes `src` with an optional `fetch()` host bridge.
+    pub fn exec_script_with_fetcher<'a>(
+        &mut self,
+        dom: &mut Dom,
+        src: &str,
+        mut fetcher: Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Result<(), JsError> {
         self.steps = 0;
         self.call_depth = 0;
         let tokens = tokenize(src)?;
         let stmts = Parser::new(&tokens).parse_program()?;
         self.hoist_functions(&stmts, 0);
-        match self.exec_block_in_env(&stmts, 0, dom)? {
+        let mut slot: Option<&mut (dyn JsFetchHandler + 'a)> = fetcher.take();
+        match self.exec_block_in_env(&stmts, 0, dom, &mut slot)? {
             Flow::Normal | Flow::Return(_) | Flow::Break | Flow::Continue => Ok(()),
         }
     }
@@ -162,9 +209,20 @@ impl JsRuntime {
     /// and all listeners registered via `addEventListener("click", ...)`.
     /// Returns `Ok(true)` if at least one handler executed.
     pub fn dispatch_click(&mut self, dom: &mut Dom, node_id: NodeId) -> Result<bool, JsError> {
+        self.dispatch_click_with_fetcher(dom, node_id, None)
+    }
+
+    /// Dispatches a click event to `node_id` with an optional `fetch()` host bridge.
+    pub fn dispatch_click_with_fetcher<'a>(
+        &mut self,
+        dom: &mut Dom,
+        node_id: NodeId,
+        mut fetcher: Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Result<bool, JsError> {
         self.steps = 0;
         self.call_depth = 0;
         let mut ran = false;
+        let mut slot: Option<&mut (dyn JsFetchHandler + 'a)> = fetcher.take();
 
         if let Some(inline_src) = dom.attr(node_id, "onclick").map(ToString::to_string) {
             let trimmed = inline_src.trim();
@@ -175,7 +233,7 @@ impl JsRuntime {
                 let env = self.push_env(0);
                 self.declare_var(env, "this", JsValue::Element(node_id));
                 self.hoist_functions(&stmts, env);
-                let _ = self.exec_block_in_env(&stmts, env, dom)?;
+                let _ = self.exec_block_in_env(&stmts, env, dom, &mut slot)?;
             }
         }
 
@@ -186,7 +244,7 @@ impl JsRuntime {
             .unwrap_or_default();
         for fn_id in listener_ids {
             ran = true;
-            let _ = self.call_function(fn_id, &[JsValue::Element(node_id)], dom)?;
+            let _ = self.call_function(fn_id, &[JsValue::Element(node_id)], dom, &mut slot)?;
         }
 
         Ok(ran)
@@ -272,14 +330,15 @@ impl JsRuntime {
         }
     }
 
-    fn exec_block_in_env(
+    fn exec_block_in_env<'a>(
         &mut self,
         stmts: &[Stmt],
         env: EnvId,
         dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
     ) -> Result<Flow, JsError> {
         for stmt in stmts {
-            let flow = self.exec_stmt(stmt, env, dom)?;
+            let flow = self.exec_stmt(stmt, env, dom, fetcher)?;
             if !matches!(flow, Flow::Normal) {
                 return Ok(flow);
             }
@@ -287,14 +346,20 @@ impl JsRuntime {
         Ok(Flow::Normal)
     }
 
-    fn exec_stmt(&mut self, stmt: &Stmt, env: EnvId, dom: &mut Dom) -> Result<Flow, JsError> {
+    fn exec_stmt<'a>(
+        &mut self,
+        stmt: &Stmt,
+        env: EnvId,
+        dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Result<Flow, JsError> {
         self.tick()?;
         match stmt {
             Stmt::Empty => Ok(Flow::Normal),
             Stmt::VarDecls(decls) => {
                 for (name, init) in decls {
                     let val = match init {
-                        Some(expr) => self.eval_expr(expr, env, dom)?,
+                        Some(expr) => self.eval_expr(expr, env, dom, fetcher)?,
                         None => JsValue::Undefined,
                     };
                     self.declare_var(env, name, val);
@@ -314,18 +379,18 @@ impl JsRuntime {
             Stmt::Block(stmts) => {
                 let child_env = self.push_env(env);
                 self.hoist_functions(stmts, child_env);
-                self.exec_block_in_env(stmts, child_env, dom)
+                self.exec_block_in_env(stmts, child_env, dom, fetcher)
             }
             Stmt::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                let cond_val = self.eval_expr(cond, env, dom)?;
+                let cond_val = self.eval_expr(cond, env, dom, fetcher)?;
                 if cond_val.is_truthy() {
-                    self.exec_stmt(then_branch, env, dom)
+                    self.exec_stmt(then_branch, env, dom, fetcher)
                 } else if let Some(else_stmt) = else_branch {
-                    self.exec_stmt(else_stmt, env, dom)
+                    self.exec_stmt(else_stmt, env, dom, fetcher)
                 } else {
                     Ok(Flow::Normal)
                 }
@@ -333,10 +398,10 @@ impl JsRuntime {
             Stmt::While { cond, body } => {
                 loop {
                     self.tick()?;
-                    if !self.eval_expr(cond, env, dom)?.is_truthy() {
+                    if !self.eval_expr(cond, env, dom, fetcher)?.is_truthy() {
                         break;
                     }
-                    match self.exec_stmt(body, env, dom)? {
+                    match self.exec_stmt(body, env, dom, fetcher)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
                         ret @ Flow::Return(_) => return Ok(ret),
@@ -352,29 +417,31 @@ impl JsRuntime {
             } => {
                 let loop_env = self.push_env(env);
                 if let Some(init_stmt) = init {
-                    self.exec_stmt(init_stmt, loop_env, dom)?;
+                    self.exec_stmt(init_stmt, loop_env, dom, fetcher)?;
                 }
                 loop {
                     self.tick()?;
                     if let Some(cond_expr) = cond
-                        && !self.eval_expr(cond_expr, loop_env, dom)?.is_truthy()
+                        && !self
+                            .eval_expr(cond_expr, loop_env, dom, fetcher)?
+                            .is_truthy()
                     {
                         break;
                     }
-                    match self.exec_stmt(body, loop_env, dom)? {
+                    match self.exec_stmt(body, loop_env, dom, fetcher)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
                         ret @ Flow::Return(_) => return Ok(ret),
                     }
                     if let Some(update_expr) = update {
-                        let _ = self.eval_expr(update_expr, loop_env, dom)?;
+                        let _ = self.eval_expr(update_expr, loop_env, dom, fetcher)?;
                     }
                 }
                 Ok(Flow::Normal)
             }
             Stmt::Return(expr) => {
                 let val = match expr {
-                    Some(e) => self.eval_expr(e, env, dom)?,
+                    Some(e) => self.eval_expr(e, env, dom, fetcher)?,
                     None => JsValue::Undefined,
                 };
                 Ok(Flow::Return(val))
@@ -382,17 +449,38 @@ impl JsRuntime {
             Stmt::Break => Ok(Flow::Break),
             Stmt::Continue => Ok(Flow::Continue),
             Stmt::Expr(expr) => {
-                let _ = self.eval_expr(expr, env, dom)?;
+                let _ = self.eval_expr(expr, env, dom, fetcher)?;
                 Ok(Flow::Normal)
             }
         }
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: EnvId, dom: &mut Dom) -> Result<JsValue, JsError> {
+    fn eval_expr<'a>(
+        &mut self,
+        expr: &Expr,
+        env: EnvId,
+        dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Result<JsValue, JsError> {
         self.tick()?;
         match expr {
             Expr::Literal(val) => Ok(val.clone()),
             Expr::Ident(name) => Ok(self.get_var(env, name)),
+            Expr::ArrayLit(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(self.eval_expr(e, env, dom, fetcher)?);
+                }
+                Ok(JsValue::Array(out))
+            }
+            Expr::ObjectLit(entries) => {
+                let mut map = BTreeMap::new();
+                for (k, e) in entries {
+                    let v = self.eval_expr(e, env, dom, fetcher)?;
+                    map.insert(k.clone(), v);
+                }
+                Ok(JsValue::Object(map))
+            }
             Expr::Function { params, body } => {
                 let fn_id = self.functions.len();
                 self.functions.push(JsFunction {
@@ -403,7 +491,7 @@ impl JsRuntime {
                 Ok(JsValue::Function(fn_id))
             }
             Expr::Unary { op, operand } => {
-                let v = self.eval_expr(operand, env, dom)?;
+                let v = self.eval_expr(operand, env, dom, fetcher)?;
                 match op {
                     UnaryOp::Not => Ok(JsValue::Bool(!v.is_truthy())),
                     UnaryOp::Neg => Ok(JsValue::Number(v.to_i64().wrapping_neg())),
@@ -414,35 +502,45 @@ impl JsRuntime {
                 target,
                 delta,
                 prefix,
-            } => self.eval_update(target, *delta, *prefix, env, dom),
-            Expr::Binary { op, left, right } => self.eval_binary(*op, left, right, env, dom),
+            } => self.eval_update(target, *delta, *prefix, env, dom, fetcher),
+            Expr::Binary { op, left, right } => {
+                self.eval_binary(*op, left, right, env, dom, fetcher)
+            }
             Expr::Ternary {
                 cond,
                 then_expr,
                 else_expr,
             } => {
-                if self.eval_expr(cond, env, dom)?.is_truthy() {
-                    self.eval_expr(then_expr, env, dom)
+                if self.eval_expr(cond, env, dom, fetcher)?.is_truthy() {
+                    self.eval_expr(then_expr, env, dom, fetcher)
                 } else {
-                    self.eval_expr(else_expr, env, dom)
+                    self.eval_expr(else_expr, env, dom, fetcher)
                 }
             }
-            Expr::Assign { target, op, value } => self.eval_assign(target, *op, value, env, dom),
+            Expr::Assign { target, op, value } => {
+                self.eval_assign(target, *op, value, env, dom, fetcher)
+            }
             Expr::Member { object, property } => {
-                let obj = self.eval_expr(object, env, dom)?;
+                let obj = self.eval_expr(object, env, dom, fetcher)?;
                 Ok(read_property(&obj, property, dom))
             }
-            Expr::Call { callee, args } => self.eval_call(callee, args, env, dom),
+            Expr::Index { object, index } => {
+                let obj = self.eval_expr(object, env, dom, fetcher)?;
+                let idx = self.eval_expr(index, env, dom, fetcher)?;
+                Ok(read_index(&obj, &idx, dom))
+            }
+            Expr::Call { callee, args } => self.eval_call(callee, args, env, dom, fetcher),
         }
     }
 
-    fn eval_update(
+    fn eval_update<'a>(
         &mut self,
         target: &AssignTarget,
         delta: i64,
         prefix: bool,
         env: EnvId,
         dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
     ) -> Result<JsValue, JsError> {
         match target {
             AssignTarget::Ident(name) => {
@@ -452,43 +550,52 @@ impl JsRuntime {
                 Ok(JsValue::Number(if prefix { new_val } else { old }))
             }
             AssignTarget::Member { object, property } => {
-                let obj = self.eval_expr(object, env, dom)?;
+                let obj = self.eval_expr(object, env, dom, fetcher)?;
                 let old = read_property(&obj, property, dom).to_i64();
                 let new_val = old.wrapping_add(delta);
                 write_property(&obj, property, &JsValue::Number(new_val), dom)?;
                 Ok(JsValue::Number(if prefix { new_val } else { old }))
             }
+            AssignTarget::Index { object, index } => {
+                let obj = self.eval_expr(object, env, dom, fetcher)?;
+                let idx = self.eval_expr(index, env, dom, fetcher)?;
+                let old = read_index(&obj, &idx, dom).to_i64();
+                let new_val = old.wrapping_add(delta);
+                self.write_index_target(object, &idx, JsValue::Number(new_val), env)?;
+                Ok(JsValue::Number(if prefix { new_val } else { old }))
+            }
         }
     }
 
-    fn eval_binary(
+    fn eval_binary<'a>(
         &mut self,
         op: BinaryOp,
         left: &Expr,
         right: &Expr,
         env: EnvId,
         dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
     ) -> Result<JsValue, JsError> {
         match op {
             BinaryOp::And => {
-                let lv = self.eval_expr(left, env, dom)?;
+                let lv = self.eval_expr(left, env, dom, fetcher)?;
                 if !lv.is_truthy() {
                     return Ok(lv);
                 }
-                return self.eval_expr(right, env, dom);
+                return self.eval_expr(right, env, dom, fetcher);
             }
             BinaryOp::Or => {
-                let lv = self.eval_expr(left, env, dom)?;
+                let lv = self.eval_expr(left, env, dom, fetcher)?;
                 if lv.is_truthy() {
                     return Ok(lv);
                 }
-                return self.eval_expr(right, env, dom);
+                return self.eval_expr(right, env, dom, fetcher);
             }
             _ => {}
         }
 
-        let lv = self.eval_expr(left, env, dom)?;
-        let rv = self.eval_expr(right, env, dom)?;
+        let lv = self.eval_expr(left, env, dom, fetcher)?;
+        let rv = self.eval_expr(right, env, dom, fetcher)?;
 
         match op {
             BinaryOp::Add => Ok(js_add(&lv, &rv)),
@@ -520,116 +627,159 @@ impl JsRuntime {
         }
     }
 
-    fn eval_assign(
+    fn eval_assign<'a>(
         &mut self,
         target: &AssignTarget,
         op: AssignOp,
         value_expr: &Expr,
         env: EnvId,
         dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
     ) -> Result<JsValue, JsError> {
-        let rhs = self.eval_expr(value_expr, env, dom)?;
+        let rhs = self.eval_expr(value_expr, env, dom, fetcher)?;
         match target {
             AssignTarget::Ident(name) => {
-                let final_val = match op {
-                    AssignOp::Assign => rhs,
-                    AssignOp::AddAssign => js_add(&self.get_var(env, name), &rhs),
-                    AssignOp::SubAssign => {
-                        JsValue::Number(self.get_var(env, name).to_i64().wrapping_sub(rhs.to_i64()))
-                    }
-                    AssignOp::MulAssign => {
-                        JsValue::Number(self.get_var(env, name).to_i64().wrapping_mul(rhs.to_i64()))
-                    }
-                    AssignOp::DivAssign => {
-                        let denom = rhs.to_i64();
-                        if denom == 0 {
-                            return Err(JsError::Runtime(String::from("division by zero")));
-                        }
-                        JsValue::Number(self.get_var(env, name).to_i64().wrapping_div(denom))
-                    }
-                };
+                let final_val = apply_assign_op(&self.get_var(env, name), op, &rhs)?;
                 self.set_var(env, name, final_val.clone());
                 Ok(final_val)
             }
             AssignTarget::Member { object, property } => {
-                let obj = self.eval_expr(object, env, dom)?;
-                let final_val = match op {
-                    AssignOp::Assign => rhs,
-                    AssignOp::AddAssign => js_add(&read_property(&obj, property, dom), &rhs),
-                    AssignOp::SubAssign => JsValue::Number(
-                        read_property(&obj, property, dom)
-                            .to_i64()
-                            .wrapping_sub(rhs.to_i64()),
-                    ),
-                    AssignOp::MulAssign => JsValue::Number(
-                        read_property(&obj, property, dom)
-                            .to_i64()
-                            .wrapping_mul(rhs.to_i64()),
-                    ),
-                    AssignOp::DivAssign => {
-                        let denom = rhs.to_i64();
-                        if denom == 0 {
-                            return Err(JsError::Runtime(String::from("division by zero")));
-                        }
-                        JsValue::Number(
-                            read_property(&obj, property, dom)
-                                .to_i64()
-                                .wrapping_div(denom),
-                        )
+                let obj = self.eval_expr(object, env, dom, fetcher)?;
+                let final_val = apply_assign_op(&read_property(&obj, property, dom), op, &rhs)?;
+                if let JsValue::Object(mut map) = obj {
+                    if let Expr::Ident(var_name) = object.as_ref() {
+                        map.insert(property.clone(), final_val.clone());
+                        self.set_var(env, var_name, JsValue::Object(map));
                     }
-                };
+                    return Ok(final_val);
+                }
                 write_property(&obj, property, &final_val, dom)?;
+                Ok(final_val)
+            }
+            AssignTarget::Index { object, index } => {
+                let obj = self.eval_expr(object, env, dom, fetcher)?;
+                let idx = self.eval_expr(index, env, dom, fetcher)?;
+                let final_val = apply_assign_op(&read_index(&obj, &idx, dom), op, &rhs)?;
+                self.write_index_target(object, &idx, final_val.clone(), env)?;
                 Ok(final_val)
             }
         }
     }
 
-    fn eval_call(
+    fn write_index_target(
+        &mut self,
+        object: &Expr,
+        idx: &JsValue,
+        val: JsValue,
+        env: EnvId,
+    ) -> Result<(), JsError> {
+        let Expr::Ident(var_name) = object else {
+            return Err(JsError::Runtime(String::from(
+                "index assignment requires variable target",
+            )));
+        };
+        match self.get_var(env, var_name) {
+            JsValue::Array(mut items) => {
+                let i = idx.to_i64();
+                if i < 0 || (i as usize) > 1024 {
+                    return Err(JsError::Runtime(String::from("array index out of bounds")));
+                }
+                let ui = i as usize;
+                if ui >= items.len() {
+                    items.resize(ui + 1, JsValue::Undefined);
+                }
+                items[ui] = val;
+                self.set_var(env, var_name, JsValue::Array(items));
+                Ok(())
+            }
+            JsValue::Object(mut map) => {
+                map.insert(idx.to_js_string(), val);
+                self.set_var(env, var_name, JsValue::Object(map));
+                Ok(())
+            }
+            _ => Err(JsError::Runtime(String::from(
+                "cannot index non-array/object",
+            ))),
+        }
+    }
+
+    fn eval_call<'a>(
         &mut self,
         callee: &Expr,
         arg_exprs: &[Expr],
         env: EnvId,
         dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
     ) -> Result<JsValue, JsError> {
-        // Method call on an object (document / element / string).
+        // Method call on an object (document / JSON / Array / Promise / Response / Element / Str).
         if let Expr::Member { object, property } = callee {
-            let receiver = self.eval_expr(object, env, dom)?;
+            let receiver = self.eval_expr(object, env, dom, fetcher)?;
             let mut args = Vec::with_capacity(arg_exprs.len());
             for arg_expr in arg_exprs {
-                args.push(self.eval_expr(arg_expr, env, dom)?);
+                args.push(self.eval_expr(arg_expr, env, dom, fetcher)?);
             }
-            return self.call_method(&receiver, property, &args, dom);
+            // Special in-place mutation for `arr.push(...)` on an identifier variable.
+            if property == "push"
+                && let JsValue::Array(mut items) = receiver
+            {
+                items.extend(args);
+                let new_len = items.len() as i64;
+                if let Expr::Ident(var_name) = object.as_ref() {
+                    self.set_var(env, var_name, JsValue::Array(items));
+                }
+                return Ok(JsValue::Number(new_len));
+            }
+            return self.call_method(&receiver, property, &args, dom, fetcher);
         }
 
         // Built-in global helpers when not shadowed in lexical scope.
         if let Expr::Ident(name) = callee
             && matches!(self.get_var(env, name), JsValue::Undefined)
-            && matches!(name.as_str(), "Number" | "parseInt" | "String")
         {
-            let mut args = Vec::with_capacity(arg_exprs.len());
-            for arg_expr in arg_exprs {
-                args.push(self.eval_expr(arg_expr, env, dom)?);
+            if name == "fetch" {
+                let mut args = Vec::with_capacity(arg_exprs.len());
+                for arg_expr in arg_exprs {
+                    args.push(self.eval_expr(arg_expr, env, dom, fetcher)?);
+                }
+                let url = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let Some(bridge) = fetcher.as_deref_mut() else {
+                    return Err(JsError::Runtime(String::from(
+                        "fetch unavailable without network bridge",
+                    )));
+                };
+                let (status, body) = bridge.fetch(&url).map_err(JsError::Runtime)?;
+                return Ok(JsValue::Promise(Box::new(JsValue::Response {
+                    status: i64::from(status),
+                    body,
+                })));
             }
-            return Ok(call_builtin(name, &args));
+            if matches!(name.as_str(), "Number" | "parseInt" | "String") {
+                let mut args = Vec::with_capacity(arg_exprs.len());
+                for arg_expr in arg_exprs {
+                    args.push(self.eval_expr(arg_expr, env, dom, fetcher)?);
+                }
+                return Ok(call_builtin(name, &args));
+            }
         }
 
-        let func_val = self.eval_expr(callee, env, dom)?;
+        let func_val = self.eval_expr(callee, env, dom, fetcher)?;
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg_expr in arg_exprs {
-            args.push(self.eval_expr(arg_expr, env, dom)?);
+            args.push(self.eval_expr(arg_expr, env, dom, fetcher)?);
         }
         match func_val {
-            JsValue::Function(fn_id) => self.call_function(fn_id, &args, dom),
+            JsValue::Function(fn_id) => self.call_function(fn_id, &args, dom, fetcher),
             _ => Err(JsError::Runtime(String::from("callee is not a function"))),
         }
     }
 
-    fn call_method(
+    fn call_method<'a>(
         &mut self,
         receiver: &JsValue,
         method: &str,
         args: &[JsValue],
         dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
     ) -> Result<JsValue, JsError> {
         match (receiver, method) {
             (JsValue::Document, "getElementById") => {
@@ -638,6 +788,101 @@ impl JsRuntime {
                     .get_element_by_id(&id_str)
                     .map(JsValue::Element)
                     .unwrap_or(JsValue::Null))
+            }
+            (JsValue::Document, "querySelector") => {
+                let sel = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(query_selector_in(dom, Dom::ROOT_ID, &sel)
+                    .into_iter()
+                    .next()
+                    .map(JsValue::Element)
+                    .unwrap_or(JsValue::Null))
+            }
+            (JsValue::Document, "querySelectorAll") => {
+                let sel = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let nodes = query_selector_in(dom, Dom::ROOT_ID, &sel)
+                    .into_iter()
+                    .map(JsValue::Element)
+                    .collect();
+                Ok(JsValue::Array(nodes))
+            }
+            (JsValue::Document, "createElement") => {
+                let tag = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                if tag.trim().is_empty() {
+                    return Err(JsError::Runtime(String::from("empty element tag")));
+                }
+                let id = dom.create_element(tag.trim(), Vec::new());
+                Ok(JsValue::Element(id))
+            }
+            (JsValue::Json, "parse") => {
+                let raw = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                parse_json(&raw)
+            }
+            (JsValue::Json, "stringify") => {
+                let val = args.first().unwrap_or(&JsValue::Undefined);
+                Ok(JsValue::Str(stringify_json(val)))
+            }
+            (JsValue::Promise(inner), "then") => {
+                let Some(JsValue::Function(fn_id)) = args.first() else {
+                    return Ok(JsValue::Promise(inner.clone()));
+                };
+                let next = self.call_function(
+                    *fn_id,
+                    core::slice::from_ref(inner.as_ref()),
+                    dom,
+                    fetcher,
+                )?;
+                match next {
+                    p @ JsValue::Promise(_) => Ok(p),
+                    other => Ok(JsValue::Promise(Box::new(other))),
+                }
+            }
+            (JsValue::Response { body, .. }, "text") => Ok(JsValue::Str(body.clone())),
+            (JsValue::Response { body, .. }, "json") => parse_json(body),
+            (JsValue::Array(items), "map") => {
+                let Some(JsValue::Function(fn_id)) = args.first() else {
+                    return Err(JsError::Runtime(String::from(
+                        "Array.map requires a callback",
+                    )));
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let mapped = self.call_function(
+                        *fn_id,
+                        &[item.clone(), JsValue::Number(i as i64)],
+                        dom,
+                        fetcher,
+                    )?;
+                    out.push(mapped);
+                }
+                Ok(JsValue::Array(out))
+            }
+            (JsValue::Array(items), "filter") => {
+                let Some(JsValue::Function(fn_id)) = args.first() else {
+                    return Err(JsError::Runtime(String::from(
+                        "Array.filter requires a callback",
+                    )));
+                };
+                let mut out = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    let keep = self.call_function(
+                        *fn_id,
+                        &[item.clone(), JsValue::Number(i as i64)],
+                        dom,
+                        fetcher,
+                    )?;
+                    if keep.is_truthy() {
+                        out.push(item.clone());
+                    }
+                }
+                Ok(JsValue::Array(out))
+            }
+            (JsValue::Array(items), "join") => {
+                let sep = args
+                    .first()
+                    .map(JsValue::to_js_string)
+                    .unwrap_or_else(|| String::from(","));
+                let parts: Vec<String> = items.iter().map(JsValue::to_js_string).collect();
+                Ok(JsValue::Str(parts.join(&sep)))
             }
             (JsValue::Element(node_id), "getAttribute") => {
                 let attr_name = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -651,6 +896,31 @@ impl JsRuntime {
                 let attr_val = args.get(1).map(JsValue::to_js_string).unwrap_or_default();
                 dom.set_attr(*node_id, &attr_name, &attr_val);
                 Ok(JsValue::Undefined)
+            }
+            (JsValue::Element(node_id), "appendChild") => {
+                let Some(JsValue::Element(child_id)) = args.first() else {
+                    return Err(JsError::Runtime(String::from(
+                        "appendChild requires an Element",
+                    )));
+                };
+                dom.append_child(*node_id, *child_id);
+                Ok(JsValue::Element(*child_id))
+            }
+            (JsValue::Element(node_id), "querySelector") => {
+                let sel = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(query_selector_in(dom, *node_id, &sel)
+                    .into_iter()
+                    .next()
+                    .map(JsValue::Element)
+                    .unwrap_or(JsValue::Null))
+            }
+            (JsValue::Element(node_id), "querySelectorAll") => {
+                let sel = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let nodes = query_selector_in(dom, *node_id, &sel)
+                    .into_iter()
+                    .map(JsValue::Element)
+                    .collect();
+                Ok(JsValue::Array(nodes))
             }
             (JsValue::Element(node_id), "addEventListener") => {
                 let event = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -669,11 +939,12 @@ impl JsRuntime {
         }
     }
 
-    fn call_function(
+    fn call_function<'a>(
         &mut self,
         fn_id: usize,
         args: &[JsValue],
         dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
     ) -> Result<JsValue, JsError> {
         self.tick()?;
         if self.call_depth >= MAX_CALL_DEPTH {
@@ -692,7 +963,7 @@ impl JsRuntime {
             self.declare_var(call_env, param, val);
         }
         self.hoist_functions(&func.body, call_env);
-        let result = self.exec_block_in_env(&func.body, call_env, dom);
+        let result = self.exec_block_in_env(&func.body, call_env, dom, fetcher);
         self.call_depth -= 1;
 
         match result? {
@@ -776,16 +1047,100 @@ fn js_cmp(lhs: &JsValue, rhs: &JsValue) -> core::cmp::Ordering {
     }
 }
 
+fn apply_assign_op(cur: &JsValue, op: AssignOp, rhs: &JsValue) -> Result<JsValue, JsError> {
+    match op {
+        AssignOp::Assign => Ok(rhs.clone()),
+        AssignOp::AddAssign => Ok(js_add(cur, rhs)),
+        AssignOp::SubAssign => Ok(JsValue::Number(cur.to_i64().wrapping_sub(rhs.to_i64()))),
+        AssignOp::MulAssign => Ok(JsValue::Number(cur.to_i64().wrapping_mul(rhs.to_i64()))),
+        AssignOp::DivAssign => {
+            let denom = rhs.to_i64();
+            if denom == 0 {
+                return Err(JsError::Runtime(String::from("division by zero")));
+            }
+            Ok(JsValue::Number(cur.to_i64().wrapping_div(denom)))
+        }
+    }
+}
+
+fn query_selector_in(dom: &Dom, root_id: NodeId, selector_text: &str) -> Vec<NodeId> {
+    let selectors: Vec<_> = selector_text
+        .split(',')
+        .filter_map(|s| parse_selector(s.trim()))
+        .collect();
+    if selectors.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut stack = Vec::new();
+    if let Some(root) = dom.get(root_id) {
+        for &child in root.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        let Some(node) = dom.get(id) else {
+            continue;
+        };
+        if matches!(node.kind, NodeKind::Element(_))
+            && selectors.iter().any(|sel| sel.matches(dom, id))
+        {
+            matches.push(id);
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    matches
+}
+
+fn read_index(obj: &JsValue, idx: &JsValue, dom: &Dom) -> JsValue {
+    match obj {
+        JsValue::Array(items) => {
+            let i = idx.to_i64();
+            if i >= 0 {
+                items.get(i as usize).cloned().unwrap_or(JsValue::Undefined)
+            } else {
+                JsValue::Undefined
+            }
+        }
+        JsValue::Object(map) => map
+            .get(&idx.to_js_string())
+            .cloned()
+            .unwrap_or(JsValue::Undefined),
+        JsValue::Str(s) => {
+            let i = idx.to_i64();
+            if i >= 0 {
+                s.chars()
+                    .nth(i as usize)
+                    .map(|c| JsValue::Str(c.to_string()))
+                    .unwrap_or(JsValue::Undefined)
+            } else {
+                JsValue::Undefined
+            }
+        }
+        other => read_property(other, &idx.to_js_string(), dom),
+    }
+}
+
 fn read_property(obj: &JsValue, property: &str, dom: &Dom) -> JsValue {
     match obj {
         JsValue::Element(node_id) => match property {
             "textContent" | "innerText" => JsValue::Str(dom.text_content(*node_id)),
             "value" => JsValue::Str(dom.attr(*node_id, "value").unwrap_or("").to_string()),
             "id" => JsValue::Str(dom.attr(*node_id, "id").unwrap_or("").to_string()),
+            "className" => JsValue::Str(dom.attr(*node_id, "class").unwrap_or("").to_string()),
             "tagName" => JsValue::Str(dom.tag_name(*node_id).unwrap_or("").to_ascii_uppercase()),
             _ => JsValue::Undefined,
         },
         JsValue::Str(s) if property == "length" => JsValue::Number(s.chars().count() as i64),
+        JsValue::Array(items) if property == "length" => JsValue::Number(items.len() as i64),
+        JsValue::Object(map) => map.get(property).cloned().unwrap_or(JsValue::Undefined),
+        JsValue::Response { status, .. } => match property {
+            "status" => JsValue::Number(*status),
+            "ok" => JsValue::Bool((200..300).contains(status)),
+            _ => JsValue::Undefined,
+        },
         _ => JsValue::Undefined,
     }
 }
@@ -813,6 +1168,10 @@ fn write_property(
                 }
                 "id" => {
                     dom.set_attr(*node_id, "id", &text);
+                    Ok(())
+                }
+                "className" => {
+                    dom.set_attr(*node_id, "class", &text);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -879,6 +1238,8 @@ enum Token {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Semicolon,
     Comma,
     Dot,
@@ -1024,6 +1385,8 @@ fn tokenize(src: &str) -> Result<Vec<Token>, JsError> {
             b')' => Token::RParen,
             b'{' => Token::LBrace,
             b'}' => Token::RBrace,
+            b'[' => Token::LBracket,
+            b']' => Token::RBracket,
             b';' => Token::Semicolon,
             b',' => Token::Comma,
             b'.' => Token::Dot,
@@ -1196,12 +1559,15 @@ enum AssignOp {
 enum AssignTarget {
     Ident(String),
     Member { object: Box<Expr>, property: String },
+    Index { object: Box<Expr>, index: Box<Expr> },
 }
 
 #[derive(Clone, Debug)]
 enum Expr {
     Literal(JsValue),
     Ident(String),
+    ArrayLit(Vec<Expr>),
+    ObjectLit(Vec<(String, Expr)>),
     Function {
         params: Vec<String>,
         body: Vec<Stmt>,
@@ -1233,6 +1599,10 @@ enum Expr {
     Member {
         object: Box<Expr>,
         property: String,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
     },
     Call {
         callee: Box<Expr>,
@@ -1754,6 +2124,15 @@ impl<'a> Parser<'a> {
                         property,
                     };
                 }
+                Some(Token::LBracket) => {
+                    self.advance();
+                    let index = self.parse_expr()?;
+                    self.expect(&Token::RBracket, "expected ']' after index")?;
+                    expr = Expr::Index {
+                        object: Box::new(expr),
+                        index: Box::new(index),
+                    };
+                }
                 Some(Token::LParen) => {
                     self.advance();
                     let mut args = Vec::new();
@@ -1811,6 +2190,49 @@ impl<'a> Parser<'a> {
                 let body = self.parse_block()?;
                 Ok(Expr::Function { params, body })
             }
+            Some(Token::LBracket) => {
+                let mut elems = Vec::new();
+                if !self.eat(&Token::RBracket) {
+                    loop {
+                        if self.eat(&Token::RBracket) {
+                            break;
+                        }
+                        elems.push(self.parse_expr()?);
+                        if self.eat(&Token::RBracket) {
+                            break;
+                        }
+                        self.expect(&Token::Comma, "expected ',' or ']' in array literal")?;
+                    }
+                }
+                Ok(Expr::ArrayLit(elems))
+            }
+            Some(Token::LBrace) => {
+                let mut entries = Vec::new();
+                if !self.eat(&Token::RBrace) {
+                    loop {
+                        if self.eat(&Token::RBrace) {
+                            break;
+                        }
+                        let key = match self.advance().cloned() {
+                            Some(Token::Ident(k)) | Some(Token::Str(k)) => k,
+                            Some(Token::Number(n)) => n.to_string(),
+                            _ => {
+                                return Err(JsError::Syntax(String::from(
+                                    "expected object property key",
+                                )));
+                            }
+                        };
+                        self.expect(&Token::Colon, "expected ':' in object literal")?;
+                        let val = self.parse_expr()?;
+                        entries.push((key, val));
+                        if self.eat(&Token::RBrace) {
+                            break;
+                        }
+                        self.expect(&Token::Comma, "expected ',' or '}' in object literal")?;
+                    }
+                }
+                Ok(Expr::ObjectLit(entries))
+            }
             Some(Token::LParen) => {
                 let inner = self.parse_expr()?;
                 self.expect(&Token::RParen, "expected ')'")?;
@@ -1827,6 +2249,7 @@ fn expr_to_assign_target(expr: Expr) -> Result<AssignTarget, JsError> {
     match expr {
         Expr::Ident(name) => Ok(AssignTarget::Ident(name)),
         Expr::Member { object, property } => Ok(AssignTarget::Member { object, property }),
+        Expr::Index { object, index } => Ok(AssignTarget::Index { object, index }),
         _ => Err(JsError::Syntax(String::from("invalid assignment target"))),
     }
 }

@@ -6,9 +6,13 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::css::{ComputedStyle, DisplayMode, Edges, Rgba, StyleSheet, compute_style};
+use crate::css::{
+    AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, JustifyContent, Rgba, StyleSheet,
+    compute_style,
+};
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::image::DecodedImage;
+use crate::svg::svg_node_src;
 use crate::url::resolve_url;
 
 /// Character cell width in pixels (matching `crates/ui::font::GLYPH_WIDTH`).
@@ -400,12 +404,338 @@ impl<'a> LayoutCtx<'a> {
     ) -> i32 {
         match tag {
             "img" => self.layout_img(node_id, style, container_x, cursor_y),
+            "svg" => self.layout_svg(node_id, style, container_x, cursor_y),
             "hr" => self.layout_hr(node_id, style, container_x, cursor_y, avail_w),
             "button" => self.layout_button(node_id, style, container_x, cursor_y, avail_w),
             "input" | "textarea" => {
                 self.layout_input(node_id, tag, style, container_x, cursor_y, avail_w)
             }
+            _ if style.display == DisplayMode::Flex => {
+                self.layout_flex_container(node_id, style, container_x, cursor_y, avail_w)
+            }
             _ => self.layout_block_container(node_id, tag, style, container_x, cursor_y, avail_w),
+        }
+    }
+
+    fn layout_svg(
+        &mut self,
+        node_id: NodeId,
+        style: &ComputedStyle,
+        container_x: i32,
+        cursor_y: i32,
+    ) -> i32 {
+        let src = svg_node_src(node_id);
+        let decoded = self.images.get(&src);
+        let svg_w = style
+            .width
+            .or_else(|| parse_u32_attr(self.dom, node_id, "width"))
+            .or_else(|| decoded.map(|i| i.width))
+            .unwrap_or(DEFAULT_IMG_WIDTH);
+        let svg_h = style
+            .height
+            .or_else(|| parse_u32_attr(self.dom, node_id, "height"))
+            .or_else(|| decoded.map(|i| i.height))
+            .unwrap_or(DEFAULT_IMG_HEIGHT);
+
+        let pad_h = nonneg_u32(style.padding.left) + nonneg_u32(style.padding.right);
+        let pad_v = nonneg_u32(style.padding.top) + nonneg_u32(style.padding.bottom);
+        let box_x = container_x + style.margin.left;
+        let box_y = cursor_y + style.margin.top;
+        let box_w = svg_w + pad_h;
+        let box_h = svg_h + pad_v;
+
+        self.result.boxes.push(LayoutBox {
+            node_id,
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: box_h,
+            margin: style.margin,
+            padding: style.padding,
+            bg_color: style.bg_color,
+            fg_color: style.color,
+            border_color: style.border_color,
+        });
+
+        if let Some(bg) = style.bg_color {
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: box_h,
+                color: bg,
+            });
+        }
+        self.result.display_list.push(DrawCmd::DrawImage {
+            x: box_x + style.padding.left,
+            y: box_y + style.padding.top,
+            w: svg_w,
+            h: svg_h,
+            src,
+        });
+        if let Some(border) = style.border_color {
+            self.result.display_list.push(DrawCmd::DrawBorder {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: box_h,
+                color: border,
+            });
+        }
+
+        let next_y = box_y + box_h as i32 + style.margin.bottom;
+        self.result.content_height = self.result.content_height.max(next_y.max(0) as u32);
+        next_y
+    }
+
+    fn layout_flex_container(
+        &mut self,
+        node_id: NodeId,
+        style: &ComputedStyle,
+        container_x: i32,
+        cursor_y: i32,
+        avail_w: u32,
+    ) -> i32 {
+        let horiz_margin = nonneg_u32(style.margin.left) + nonneg_u32(style.margin.right);
+        let pad_h = nonneg_u32(style.padding.left) + nonneg_u32(style.padding.right);
+        let pad_v = nonneg_u32(style.padding.top) + nonneg_u32(style.padding.bottom);
+
+        let box_x = container_x + style.margin.left;
+        let box_y = cursor_y + style.margin.top;
+        let box_w = style
+            .width
+            .unwrap_or_else(|| avail_w.saturating_sub(horiz_margin));
+
+        let box_idx = self.result.boxes.len();
+        self.result.boxes.push(LayoutBox {
+            node_id,
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: style.height.unwrap_or(0),
+            margin: style.margin,
+            padding: style.padding,
+            bg_color: style.bg_color,
+            fg_color: style.color,
+            border_color: style.border_color,
+        });
+
+        let bg_idx = style.bg_color.map(|color| {
+            let idx = self.result.display_list.len();
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: style.height.unwrap_or(0),
+                color,
+            });
+            idx
+        });
+
+        let border_idx = style.border_color.map(|color| {
+            let idx = self.result.display_list.len();
+            self.result.display_list.push(DrawCmd::DrawBorder {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: style.height.unwrap_or(0),
+                color,
+            });
+            idx
+        });
+
+        let inner_x = box_x + style.padding.left;
+        let inner_y = box_y + style.padding.top;
+        let inner_w = box_w.saturating_sub(pad_h).max(CHAR_WIDTH);
+
+        let mut flex_items: Vec<NodeId> = Vec::new();
+        if let Some(node) = self.dom.get(node_id) {
+            for &child_id in &node.children {
+                let Some(child) = self.dom.get(child_id) else {
+                    continue;
+                };
+                match &child.kind {
+                    NodeKind::Element(_) => {
+                        let cstyle = compute_style(self.dom, child_id, self.sheet, style.color);
+                        if cstyle.display != DisplayMode::None {
+                            flex_items.push(child_id);
+                        }
+                    }
+                    NodeKind::Text(t) if !t.trim().is_empty() => {
+                        flex_items.push(child_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let item_count = flex_items.len();
+        let gap = style.gap;
+        let total_gaps = if item_count > 1 {
+            gap.saturating_mul((item_count - 1) as u32)
+        } else {
+            0
+        };
+
+        let mut fragments: Vec<(LayoutResult, u32, u32)> = Vec::with_capacity(item_count);
+        for &child_id in &flex_items {
+            let item_avail_w = match style.flex_direction {
+                FlexDirection::Row => {
+                    let per_slot = inner_w
+                        .saturating_sub(total_gaps)
+                        .checked_div(item_count as u32)
+                        .unwrap_or(inner_w)
+                        .max(CHAR_WIDTH);
+                    if let Some(NodeKind::Element(_)) = self.dom.get(child_id).map(|n| &n.kind) {
+                        let cs = compute_style(self.dom, child_id, self.sheet, style.color);
+                        cs.width.unwrap_or(per_slot).min(inner_w)
+                    } else {
+                        per_slot
+                    }
+                }
+                FlexDirection::Column => inner_w,
+            };
+
+            let mut sub = LayoutCtx {
+                dom: self.dom,
+                sheet: self.sheet,
+                base_url: self.base_url,
+                images: self.images,
+                focused_node: self.focused_node,
+                viewport_w: item_avail_w,
+                viewport_h: self.viewport_h,
+                result: LayoutResult::default(),
+            };
+            let mut sub_y = 0i32;
+            let mut sub_inline = InlineCursor::new(0, 0, item_avail_w);
+            sub.layout_child_in_flow(
+                child_id,
+                0,
+                item_avail_w,
+                style.color,
+                &mut sub_inline,
+                &mut sub_y,
+            );
+            sub_inline.flush(&mut sub_y);
+            let frag_h = sub.result.content_height.max(sub_y.max(0) as u32);
+            let frag_w = sub
+                .result
+                .boxes
+                .first()
+                .map(|b| (b.x.max(0) as u32).saturating_add(b.w))
+                .unwrap_or(item_avail_w);
+            fragments.push((sub.result, frag_w, frag_h));
+        }
+
+        let content_h = match style.flex_direction {
+            FlexDirection::Row => {
+                let sum_w: u32 = fragments
+                    .iter()
+                    .map(|(_, w, _)| *w)
+                    .fold(0u32, u32::saturating_add);
+                let row_h = fragments.iter().map(|(_, _, h)| *h).max().unwrap_or(0);
+                let total_used = sum_w.saturating_add(total_gaps);
+                let free_w = inner_w.saturating_sub(total_used);
+
+                let (mut cur_x, step_gap) = match style.justify_content {
+                    JustifyContent::FlexStart => (inner_x, gap),
+                    JustifyContent::Center => (inner_x + (free_w / 2) as i32, gap),
+                    JustifyContent::FlexEnd => (inner_x + free_w as i32, gap),
+                    JustifyContent::SpaceBetween => {
+                        if item_count > 1 {
+                            (inner_x, gap + free_w / ((item_count - 1) as u32))
+                        } else {
+                            (inner_x, gap)
+                        }
+                    }
+                };
+
+                for (frag, fw, fh) in fragments {
+                    let dy = match style.align_items {
+                        AlignItems::Stretch | AlignItems::FlexStart => inner_y,
+                        AlignItems::Center => inner_y + (row_h.saturating_sub(fh) / 2) as i32,
+                        AlignItems::FlexEnd => inner_y + row_h.saturating_sub(fh) as i32,
+                    };
+                    self.append_shifted_fragment(frag, cur_x, dy);
+                    cur_x += fw as i32 + step_gap as i32;
+                }
+                row_h
+            }
+            FlexDirection::Column => {
+                let mut cur_y = inner_y;
+                for (idx, (frag, fw, fh)) in fragments.into_iter().enumerate() {
+                    if idx > 0 {
+                        cur_y += gap as i32;
+                    }
+                    let dx = match style.align_items {
+                        AlignItems::Stretch | AlignItems::FlexStart => inner_x,
+                        AlignItems::Center => inner_x + (inner_w.saturating_sub(fw) / 2) as i32,
+                        AlignItems::FlexEnd => inner_x + inner_w.saturating_sub(fw) as i32,
+                    };
+                    self.append_shifted_fragment(frag, dx, cur_y);
+                    cur_y += fh as i32;
+                }
+                (cur_y - inner_y).max(0) as u32
+            }
+        };
+
+        let box_h = style.height.unwrap_or_else(|| content_h + pad_v);
+        self.result.boxes[box_idx].h = box_h;
+        if let Some(idx) = bg_idx
+            && let DrawCmd::FillRect { h, .. } = &mut self.result.display_list[idx]
+        {
+            *h = box_h;
+        }
+        if let Some(idx) = border_idx
+            && let DrawCmd::DrawBorder { h, .. } = &mut self.result.display_list[idx]
+        {
+            *h = box_h;
+        }
+
+        let next_y = box_y + box_h as i32 + style.margin.bottom;
+        self.result.content_height = self.result.content_height.max(next_y.max(0) as u32);
+        next_y
+    }
+
+    fn append_shifted_fragment(&mut self, frag: LayoutResult, dx: i32, dy: i32) {
+        for mut b in frag.boxes {
+            b.x += dx;
+            b.y += dy;
+            let bottom = (b.y + b.h as i32).max(0) as u32;
+            self.result.content_height = self.result.content_height.max(bottom);
+            self.result.boxes.push(b);
+        }
+        for cmd in frag.display_list {
+            let shifted = match cmd {
+                DrawCmd::FillRect { x, y, w, h, color } => DrawCmd::FillRect {
+                    x: x + dx,
+                    y: y + dy,
+                    w,
+                    h,
+                    color,
+                },
+                DrawCmd::DrawBorder { x, y, w, h, color } => DrawCmd::DrawBorder {
+                    x: x + dx,
+                    y: y + dy,
+                    w,
+                    h,
+                    color,
+                },
+                DrawCmd::DrawText { x, y, color, text } => DrawCmd::DrawText {
+                    x: x + dx,
+                    y: y + dy,
+                    color,
+                    text,
+                },
+                DrawCmd::DrawImage { x, y, w, h, src } => DrawCmd::DrawImage {
+                    x: x + dx,
+                    y: y + dy,
+                    w,
+                    h,
+                    src,
+                },
+            };
+            self.result.display_list.push(shifted);
         }
     }
 
