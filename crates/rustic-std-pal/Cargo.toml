@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "rustic-std-pal"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+rustic-abi = { path = "../abi" }
+rustic-libc = { path = "../rustic-libc" }
+rustic-sdk = { path = "../sdk" }
+rustic-std = { path = "../rustic-std" }

@@ -93,6 +93,7 @@ def verify_desktop_evidence(checks, servers):
         "m15_vault_ok",
         "m15_apps_ok",
         "m16_hwdiag_ok",
+        "m17_browser_v2_ok",
     )
     if any(checks.get(key) is not True for key in required_true):
         return False
@@ -121,6 +122,8 @@ def verify_desktop_evidence(checks, servers):
         ("POST", "/submit"),
         ("GET", "/search?q=rustic"),
         ("POST", "/v1/chat/completions"),
+        ("GET", "/m17"),
+        ("GET", "/api/m17"),
     ):
         if expected not in paths:
             return False

@@ -67,14 +67,44 @@ impl Edges {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayMode {
     Block,
+    Flex,
     Inline,
     None,
+}
+
+/// CSS `flex-direction` axis orientation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    Column,
+}
+
+/// CSS `justify-content` main-axis alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JustifyContent {
+    FlexStart,
+    Center,
+    FlexEnd,
+    SpaceBetween,
+}
+
+/// CSS `align-items` cross-axis alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignItems {
+    Stretch,
+    FlexStart,
+    Center,
+    FlexEnd,
 }
 
 /// Resolved CSS properties for a DOM element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputedStyle {
     pub display: DisplayMode,
+    pub flex_direction: FlexDirection,
+    pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
+    pub gap: u32,
     pub color: Rgba,
     pub bg_color: Option<Rgba>,
     pub border_color: Option<Rgba>,
@@ -359,6 +389,10 @@ struct MatchedRule<'a> {
 fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedStyle {
     let mut style = ComputedStyle {
         display: DisplayMode::Inline,
+        flex_direction: FlexDirection::Row,
+        justify_content: JustifyContent::FlexStart,
+        align_items: AlignItems::Stretch,
+        gap: 0,
         color: parent_color,
         bg_color: None,
         border_color: None,
@@ -436,7 +470,7 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
                 left: 0,
             };
         }
-        "img" => {
+        "img" | "svg" => {
             style.display = DisplayMode::Block;
             style.margin = Edges::symmetric(4, 0);
         }
@@ -603,10 +637,50 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration) {
         "display" => {
             let lower = raw_val.to_ascii_lowercase();
             match lower.as_str() {
-                "block" | "flex" | "grid" | "list-item" => style.display = DisplayMode::Block,
+                "flex" | "inline-flex" => style.display = DisplayMode::Flex,
+                "block" | "grid" | "list-item" => style.display = DisplayMode::Block,
                 "inline" | "inline-block" => style.display = DisplayMode::Inline,
                 "none" => style.display = DisplayMode::None,
                 _ => {}
+            }
+        }
+        "flex-direction" => {
+            let lower = raw_val.to_ascii_lowercase();
+            match lower.as_str() {
+                "row" | "row-reverse" => style.flex_direction = FlexDirection::Row,
+                "column" | "column-reverse" => style.flex_direction = FlexDirection::Column,
+                _ => {}
+            }
+        }
+        "justify-content" => {
+            let lower = raw_val.to_ascii_lowercase();
+            match lower.as_str() {
+                "flex-start" | "start" | "left" => {
+                    style.justify_content = JustifyContent::FlexStart
+                }
+                "center" => style.justify_content = JustifyContent::Center,
+                "flex-end" | "end" | "right" => style.justify_content = JustifyContent::FlexEnd,
+                "space-between" | "space-around" | "space-evenly" => {
+                    style.justify_content = JustifyContent::SpaceBetween
+                }
+                _ => {}
+            }
+        }
+        "align-items" => {
+            let lower = raw_val.to_ascii_lowercase();
+            match lower.as_str() {
+                "stretch" => style.align_items = AlignItems::Stretch,
+                "flex-start" | "start" => style.align_items = AlignItems::FlexStart,
+                "center" => style.align_items = AlignItems::Center,
+                "flex-end" | "end" => style.align_items = AlignItems::FlexEnd,
+                _ => {}
+            }
+        }
+        "gap" | "row-gap" | "column-gap" => {
+            if let Some(first_tok) = raw_val.split_whitespace().next()
+                && let Some(px) = parse_px_nonneg(first_tok)
+            {
+                style.gap = px;
             }
         }
         "font-size" => {
@@ -657,7 +731,7 @@ fn matches_simple(dom: &Dom, node_id: NodeId, sel: &SimpleSelector) -> bool {
     true
 }
 
-fn parse_selector(input: &str) -> Option<Selector> {
+pub(crate) fn parse_selector(input: &str) -> Option<Selector> {
     let mut parts = Vec::new();
     for raw_part in input.split_whitespace() {
         if raw_part == ">" || raw_part == "+" || raw_part == "~" {

@@ -317,6 +317,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-std-pal"
+version = "0.1.0"
+dependencies = [
+ "rustic-abi",
+ "rustic-libc",
+ "rustic-sdk",
+ "rustic-std",
+]
+
+[[package]]
 name = "rustic-supervisor"
 version = "0.1.0"
 dependencies = [

@@ -469,6 +469,33 @@ M10_HTML = (
     "</body></html>"
 )
 
+M17_HTML = (
+    "<!DOCTYPE html><html><head><title>M17 Web v2</title><style>"
+    ".row{display:flex;flex-direction:row;gap:10px;width:300px;}"
+    ".card{width:120px;height:40px;background:#e2e8f0;}"
+    "</style></head><body>"
+    "<div class=\"row\">"
+    "<div id=\"c1\" class=\"card\">"
+    "<svg aria-label=\"Rustic Vector\" width=\"24\" height=\"24\" viewBox=\"0 0 12 12\">"
+    "<rect x=\"0\" y=\"0\" width=\"12\" height=\"12\" fill=\"#0f172a\" />"
+    "<circle cx=\"6\" cy=\"6\" r=\"4\" fill=\"#38bdf8\" />"
+    "</svg></div>"
+    "<div id=\"c2\" class=\"card\"><div id=\"slot\"></div></div>"
+    "</div>"
+    "<button id=\"api_btn\">Fetch</button>"
+    "<script>"
+    "document.querySelector(\"#api_btn\").addEventListener(\"click\", () => {"
+    "fetch(\"/api/m17\").then(r => r.json()).then(d => {"
+    "let vals = d.vals.filter(x => x > 1).map(x => x * 2);"
+    "let el = document.createElement(\"p\");"
+    "el.id = \"api_res\";"
+    "el.textContent = d.engine + \":\" + vals.join(\"-\");"
+    "document.querySelector(\"#slot\").appendChild(el);"
+    "});"
+    "});"
+    "</script></body></html>"
+)
+
 
 class DesktopFixtureApp:
     """Thread-safe local TLS 1.3 fixture handler for W1-W4 and M10 browser verification."""
@@ -535,6 +562,14 @@ class DesktopFixtureApp:
                     "Set-Cookie: rustic_session=m10ok; Path=/; Secure",
                 ],
                 gz_body,
+            )
+        if method == "GET" and route == "/m17":
+            return "200 OK", ["Content-Type: text/html; charset=utf-8"], M17_HTML.encode("utf-8")
+        if method == "GET" and route == "/api/m17":
+            return (
+                "200 OK",
+                ["Content-Type: application/json"],
+                b'{"engine":"RusticWebV2","vals":[1,2,3]}',
             )
         if method == "GET" and route == "/w1":
             return "200 OK", ["Content-Type: text/html; charset=utf-8"], W1_HTML.encode("utf-8")
@@ -1713,6 +1748,66 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         deadline,
     )
     checks["m16_hwdiag_ok"] = True
+
+    # M17: Browser v2 (CSS Flexbox, inline SVG, JS JSON/Array/querySelector/createElement/fetch, multi-tab + bookmark).
+    m17_start = shell.run_command(
+        f"browse {BROWSER_TAB_GUEST_PATH} bg=1 mode=interactive "
+        f"url=https://fixture.rustic.test:{ports['valid']}/m17 ip=10.0.2.2",
+        deadline,
+    )
+    m17_match = _TAB_START_RE.search(m17_start)
+    if not m17_match:
+        raise RuntimeError(f"M17 browser-tab launch failed:\n{m17_start}")
+    m17_pid = int(m17_match.group("pid"))
+    m17_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["pid"] == m17_pid for w in wins),
+        "M17 Browser v2 window",
+        deadline,
+    )
+    m17_win = next(w for w in m17_wins if w["pid"] == m17_pid)
+    m17_nodes, _ = _wait_for_tree(
+        shell,
+        m17_win["id"],
+        lambda nodes: (
+            any(n["role"] == "image" and n["name"] == "Rustic Vector" for n in nodes)
+            and any(n["name"] == "c1" for n in nodes)
+            and any(n["name"] == "c2" for n in nodes)
+            and any(n["role"] == "button" and n["text"] == "Fetch" for n in nodes)
+        ),
+        "M17 Browser v2 flexbox + inline SVG + button",
+        deadline,
+    )
+    c1 = next(n for n in m17_nodes if n["name"] == "c1")
+    c2 = next(n for n in m17_nodes if n["name"] == "c2")
+    if c1["y"] != c2["y"] or c2["x"] <= c1["x"]:
+        raise RuntimeError(f"M17 flexbox row geometry mismatch: c1={c1} c2={c2}")
+    fetch_btn = next(n for n in m17_nodes if n["role"] == "button" and n["text"] == "Fetch")
+    shell.run_command(f"ui action {m17_win['id']} {fetch_btn['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        m17_win["id"],
+        lambda nodes: any(n["name"] == "api_res" and n["text"] == "RusticWebV2:4-6" for n in nodes),
+        "M17 JS fetch + JSON + Array + createElement result",
+        deadline,
+    )
+    shell.run_command(f"ui action {m17_win['id']} 9007 click", deadline)
+    shell.run_command(f"ui action {m17_win['id']} 9005 click", deadline)
+    _wait_for_tree(
+        shell,
+        m17_win["id"],
+        lambda nodes: (
+            any(n["id"] == 9007 and n["text"] == "*1" for n in nodes)
+            and any(n["id"] == 9101 and n["name"] == "tab_2" for n in nodes)
+        ),
+        "M17 multi-tab pill and bookmark badge",
+        deadline,
+    )
+    shell.run_command(f"ui action {m17_win['id']} 0 close", deadline)
+    m17_wait = shell.run_command(f"wait {m17_pid}", deadline)
+    if f"pid={m17_pid} exited (code=0)" not in m17_wait:
+        raise RuntimeError(f"M17 browser-tab exit failed:\n{m17_wait}")
+    checks["m17_browser_v2_ok"] = True
 
     shell.run_command("net clear", deadline)
     shell.run_command(

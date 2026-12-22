@@ -12,8 +12,9 @@ use crate::error::WebError;
 use crate::forms::{self, FormSubmission};
 use crate::html::parse_html;
 use crate::image::{DecodedImage, decode_image};
-use crate::js::JsRuntime;
+use crate::js::{JsFetchHandler, JsRuntime};
 use crate::layout::{LayoutResult, compute_layout};
+use crate::svg::{rasterize_svg_node, svg_node_src};
 use crate::url::resolve_url;
 
 /// First-class semantic projection of a visible web DOM node for manual & agent control.
@@ -62,6 +63,17 @@ impl WebPage {
     /// Parses `html`, applies `<style>` rules, executes inline `<script>` elements under
     /// the JS step budget, and builds the initial layout and semantic tree.
     pub fn load(base_url: &str, html: &str, viewport_w: u32, viewport_h: u32) -> Self {
+        Self::load_with_fetcher(base_url, html, viewport_w, viewport_h, None)
+    }
+
+    /// Parses `html` and executes inline `<script>` elements with an optional `fetch()` bridge.
+    pub fn load_with_fetcher<'a>(
+        base_url: &str,
+        html: &str,
+        viewport_w: u32,
+        viewport_h: u32,
+        mut fetcher: Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Self {
         let mut dom = parse_html(html);
 
         let mut combined_css = String::new();
@@ -79,7 +91,13 @@ impl WebPage {
         for script_id in script_ids {
             let src = dom.text_content(script_id);
             if !src.trim().is_empty()
-                && let Err(err) = js.exec_script(&mut dom, &src)
+                && let Err(err) = js.exec_script_with_fetcher(
+                    &mut dom,
+                    &src,
+                    fetcher
+                        .as_deref_mut()
+                        .map(|f| f as &mut (dyn JsFetchHandler + 'a)),
+                )
             {
                 js_errors.push(err.to_string());
             }
@@ -240,6 +258,15 @@ impl WebPage {
     /// 2. Submits enclosing `<form>` for submit controls (`Submit`).
     /// 3. Navigates resolved `<a href>` targets (`Navigate`).
     pub fn click(&mut self, node_id: NodeId) -> Result<ClickOutcome, WebError> {
+        self.click_with_fetcher(node_id, None)
+    }
+
+    /// Activates `node_id` with an optional JS `fetch()` bridge.
+    pub fn click_with_fetcher<'a>(
+        &mut self,
+        node_id: NodeId,
+        fetcher: Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Result<ClickOutcome, WebError> {
         if self.dom.get(node_id).is_none() {
             return Err(WebError::NodeNotFound);
         }
@@ -248,7 +275,10 @@ impl WebPage {
             self.focused = Some(node_id);
         }
 
-        match self.js.dispatch_click(&mut self.dom, node_id) {
+        match self
+            .js
+            .dispatch_click_with_fetcher(&mut self.dom, node_id, fetcher)
+        {
             Ok(true) => {
                 self.recompute();
                 return Ok(ClickOutcome::DomUpdated);
@@ -297,6 +327,11 @@ impl WebPage {
     }
 
     fn recompute(&mut self) {
+        for svg_id in self.dom.find_by_tag("svg") {
+            if let Some(img) = rasterize_svg_node(&self.dom, svg_id) {
+                self.images.insert(svg_node_src(svg_id), img);
+            }
+        }
         self.layout = compute_layout(
             &self.dom,
             &self.stylesheet,
@@ -441,6 +476,28 @@ impl WebPage {
                         text,
                         value: String::new(),
                         href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions: Vec::new(),
+                    })
+                }
+                "svg" => {
+                    let name = self
+                        .dom
+                        .attr(id, "aria-label")
+                        .or_else(|| self.dom.attr(id, "id"))
+                        .unwrap_or("svg")
+                        .to_string();
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("image"),
+                        name: name.clone(),
+                        text: name,
+                        value: String::new(),
+                        href: svg_node_src(id),
                         focused,
                         x: lbox.x,
                         y: lbox.y,

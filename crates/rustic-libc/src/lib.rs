@@ -161,9 +161,28 @@ mod c_abi {
     /// # Safety
     /// `mutex` must point to valid `pthread_mutex_t` storage.
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_mutex_init(
+        mutex: *mut pthread_mutex_t,
+        _attr: *const c_void,
+    ) -> c_int {
+        // SAFETY: Caller guarantees `mutex` points to writable `pthread_mutex_t` storage.
+        unsafe { rustic_pthread_mutex_init(mutex) }
+    }
+
+    /// # Safety
+    /// `mutex` must point to valid `pthread_mutex_t` storage.
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut pthread_mutex_t) -> c_int {
         // SAFETY: Caller guarantees `mutex` is a valid initialized `pthread_mutex_t`.
         unsafe { rustic_pthread_mutex_lock(mutex) }
+    }
+
+    /// # Safety
+    /// `mutex` must point to valid `pthread_mutex_t` storage.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c_int {
+        // SAFETY: Caller guarantees `mutex` is a valid initialized `pthread_mutex_t`.
+        unsafe { rustic_pthread_mutex_trylock(mutex) }
     }
 
     /// # Safety
@@ -172,5 +191,81 @@ mod c_abi {
     pub unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut pthread_mutex_t) -> c_int {
         // SAFETY: Caller guarantees `mutex` is a valid locked `pthread_mutex_t`.
         unsafe { rustic_pthread_mutex_unlock(mutex) }
+    }
+
+    /// # Safety
+    /// `mutex` must point to valid unlocked `pthread_mutex_t` storage.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_mutex_destroy(mutex: *mut pthread_mutex_t) -> c_int {
+        // SAFETY: Caller guarantees `mutex` is valid and unlocked.
+        unsafe { rustic_pthread_mutex_destroy(mutex) }
+    }
+
+    /// # Safety
+    /// `cond` must point to writable `pthread_cond_t` storage.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_cond_init(
+        cond: *mut pthread_cond_t,
+        _attr: *const c_void,
+    ) -> c_int {
+        // SAFETY: Caller guarantees `cond` points to writable `pthread_cond_t` storage.
+        unsafe { rustic_pthread_cond_init(cond) }
+    }
+
+    /// # Safety
+    /// `cond` and `mutex` must point to valid initialized pthread objects.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_cond_wait(
+        cond: *mut pthread_cond_t,
+        mutex: *mut pthread_mutex_t,
+    ) -> c_int {
+        // SAFETY: Caller guarantees valid initialized `cond` and locked `mutex`.
+        unsafe { rustic_pthread_cond_wait(cond, mutex) }
+    }
+
+    /// # Safety
+    /// `cond` must point to valid initialized `pthread_cond_t` storage.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_cond_signal(cond: *mut pthread_cond_t) -> c_int {
+        // SAFETY: Caller guarantees `cond` is a valid initialized `pthread_cond_t`.
+        unsafe { rustic_pthread_cond_signal(cond) }
+    }
+
+    /// # Safety
+    /// `cond` must point to valid initialized `pthread_cond_t` storage.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_cond_broadcast(cond: *mut pthread_cond_t) -> c_int {
+        // SAFETY: Caller guarantees `cond` is a valid initialized `pthread_cond_t`.
+        unsafe { rustic_pthread_cond_broadcast(cond) }
+    }
+
+    /// # Safety
+    /// `cond` must point to valid `pthread_cond_t` storage with no waiters.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_cond_destroy(cond: *mut pthread_cond_t) -> c_int {
+        // SAFETY: Caller guarantees `cond` is valid with no active waiters.
+        unsafe { rustic_pthread_cond_destroy(cond) }
+    }
+
+    /// # Safety
+    /// `s` must be a valid NUL-terminated C string pointer.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn strlen(s: *const c_char) -> size_t {
+        // SAFETY: Caller guarantees `s` is a valid NUL-terminated C string.
+        unsafe { rustic_strlen(s) }
+    }
+
+    /// # Safety
+    /// `s` must be readable for up to `maxlen` bytes or until NUL.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn strnlen(s: *const c_char, maxlen: size_t) -> size_t {
+        // SAFETY: Caller guarantees `s` is readable up to `maxlen` bytes or NUL.
+        unsafe { rustic_strnlen(s, maxlen) }
+    }
+
+    /// Returns the last recorded POSIX `errno` value.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rustic_errno() -> c_int {
+        errno()
     }
 }
