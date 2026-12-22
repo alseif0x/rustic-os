@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Narrow Ring-3 `#![no_std]` C/POSIX compatibility shim for `x86_64-unknown-rustic`
+//! (Servo Readiness Gate G3 — zero kernel modifications).
+//!
+//! Layers `malloc`/`calloc`/`realloc`/`free`, strict `W^X`-enforcing `mmap`/`munmap`/`mprotect`,
+//! futex-backed `pthread_mutex_*`/`pthread_cond_*`/`pthread_create`/`pthread_join`,
+//! `clock_gettime`, capability-backed `getrandom`, scoped VFS `FdTable`, and C memory/string
+//! routines strictly over RusticOS Ring-3 capabilities (`rustic-sdk` + `rustic-std`).
+#![no_std]
+#![allow(non_camel_case_types)]
+
+extern crate alloc;
+
+pub mod alloc_shim;
+pub mod fd;
+pub mod mman;
+pub mod pthread;
+pub mod string;
+pub mod time_rand;
+
+use core::sync::atomic::{AtomicI32, Ordering};
+
+/// C ABI primitive type aliases for `x86_64` SysV LP64.
+pub type c_void = core::ffi::c_void;
+pub type c_char = i8;
+pub type c_int = i32;
+pub type c_uint = u32;
+pub type c_long = i64;
+pub type c_ulong = u64;
+pub type size_t = usize;
+pub type ssize_t = isize;
+pub type off_t = i64;
+pub type clockid_t = i32;
+
+/// Standard POSIX `errno` values.
+pub const EPERM: c_int = 1;
+pub const ENOENT: c_int = 2;
+pub const EBADF: c_int = 9;
+pub const EAGAIN: c_int = 11;
+pub const ENOMEM: c_int = 12;
+pub const EACCES: c_int = 13;
+pub const EFAULT: c_int = 14;
+pub const EBUSY: c_int = 16;
+pub const EEXIST: c_int = 17;
+pub const EINVAL: c_int = 22;
+pub const EMFILE: c_int = 24;
+pub const ENOSPC: c_int = 28;
+pub const ENOSYS: c_int = 38;
+pub const ETIMEDOUT: c_int = 110;
+
+static LAST_ERRNO: AtomicI32 = AtomicI32::new(0);
+
+/// Returns the last recorded POSIX `errno` value.
+pub fn errno() -> c_int {
+    LAST_ERRNO.load(Ordering::Relaxed)
+}
+
+/// Updates the recorded POSIX `errno` value.
+pub fn set_errno(val: c_int) {
+    LAST_ERRNO.store(val, Ordering::Relaxed);
+}
+
+pub use alloc_shim::{rustic_calloc, rustic_free, rustic_malloc, rustic_realloc};
+pub use fd::{
+    FD_BASE, FdTable, MAX_FDS, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END,
+    SEEK_SET,
+};
+pub use mman::{
+    MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    rustic_mmap, rustic_mprotect, rustic_munmap,
+};
+pub use pthread::{
+    PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, pthread_cond_t, pthread_mutex_t,
+    rustic_pthread_cond_broadcast, rustic_pthread_cond_destroy, rustic_pthread_cond_init,
+    rustic_pthread_cond_signal, rustic_pthread_cond_wait, rustic_pthread_mutex_destroy,
+    rustic_pthread_mutex_init, rustic_pthread_mutex_lock, rustic_pthread_mutex_trylock,
+    rustic_pthread_mutex_unlock,
+};
+pub use string::{
+    rustic_memcmp, rustic_memcpy, rustic_memmove, rustic_memset, rustic_strlen, rustic_strnlen,
+};
+pub use time_rand::{
+    CLOCK_MONOTONIC, CLOCK_REALTIME, EntropyProvider, rustic_clock_gettime, rustic_getrandom,
+    timespec,
+};
+
+/// Unprefixed C ABI symbol exports enabled strictly on the freestanding RusticOS guest target
+/// so host unit tests never collide with host `glibc`.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod c_abi {
+    use super::*;
+
+    /// # Safety
+    /// Follows C11 `malloc` contract; returned pointer is 16-byte aligned or null.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn malloc(size: size_t) -> *mut c_void {
+        rustic_malloc(size)
+    }
+
+    /// # Safety
+    /// Follows C11 `calloc` contract; returned memory is zero-initialized and 16-byte aligned.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn calloc(nmemb: size_t, size: size_t) -> *mut c_void {
+        rustic_calloc(nmemb, size)
+    }
+
+    /// # Safety
+    /// `ptr` must be null or a live pointer previously returned by `malloc`/`calloc`/`realloc`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: size_t) -> *mut c_void {
+        // SAFETY: Caller upholds the C11 `realloc` ownership contract.
+        unsafe { rustic_realloc(ptr, size) }
+    }
+
+    /// # Safety
+    /// `ptr` must be null or a live pointer previously returned by `malloc`/`calloc`/`realloc`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn free(ptr: *mut c_void) {
+        // SAFETY: Caller upholds the C11 `free` ownership contract.
+        unsafe { rustic_free(ptr) }
+    }
+
+    /// # Safety
+    /// Follows POSIX `mmap` contract with strict RusticOS `W^X` enforcement (`PROT_WRITE|PROT_EXEC` rejected).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mmap(
+        addr: *mut c_void,
+        len: size_t,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: off_t,
+    ) -> *mut c_void {
+        rustic_mmap(addr, len, prot, flags, fd, offset)
+    }
+
+    /// # Safety
+    /// `addr` and `len` must match an active mapping returned by `mmap`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
+        // SAFETY: Caller passes an `mmap`-owned region to unmap.
+        unsafe { rustic_munmap(addr, len) }
+    }
+
+    /// # Safety
+    /// `addr` and `len` must name an active mapping returned by `mmap`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int {
+        // SAFETY: Caller passes an `mmap`-owned region for `W^X`-validated protection change.
+        unsafe { rustic_mprotect(addr, len, prot) }
+    }
+
+    /// # Safety
+    /// `tp` must be a valid writable pointer to `timespec`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int {
+        // SAFETY: Caller guarantees `tp` points to writable `timespec` storage.
+        unsafe { rustic_clock_gettime(clk_id, tp) }
+    }
+
+    /// # Safety
+    /// `mutex` must point to valid `pthread_mutex_t` storage.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut pthread_mutex_t) -> c_int {
+        // SAFETY: Caller guarantees `mutex` is a valid initialized `pthread_mutex_t`.
+        unsafe { rustic_pthread_mutex_lock(mutex) }
+    }
+
+    /// # Safety
+    /// `mutex` must point to valid `pthread_mutex_t` storage held by the caller.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut pthread_mutex_t) -> c_int {
+        // SAFETY: Caller guarantees `mutex` is a valid locked `pthread_mutex_t`.
+        unsafe { rustic_pthread_mutex_unlock(mutex) }
+    }
+}

@@ -110,6 +110,7 @@ impl Manager {
             text_digest: loaded.text_digest,
             shared_ro_ranges: loaded.shared_ro_ranges,
             shared_text_reused: loaded.shared_text_reused,
+            demand_faults: 0,
             relocations_applied: loaded.relocations_applied,
             tls_template: loaded.tls_template,
             heap: Region::new(),
@@ -276,6 +277,7 @@ impl Manager {
                 pid.0,
                 memory,
             ),
+            14 if self.try_demand_page(slot, event.error, event.address, memory) => Action::Resume,
             vector => {
                 let exit = Exit::Fault {
                     vector,
@@ -321,6 +323,56 @@ impl Manager {
         self.refresh_thread_waiters();
         self.refresh_waiters();
         Ok(Some(pid))
+    }
+
+    /// Satisfies a Ring-3 read/exec not-present `#PF` inside a demand-paged `ET_DYN`
+    /// read-only `PT_LOAD` segment, strictly rejecting write faults and `NX` violations.
+    pub(super) fn try_demand_page(
+        &mut self,
+        slot: usize,
+        error: u64,
+        fault_addr: u64,
+        memory: &mut Memory,
+    ) -> bool {
+        let present = (error & 1) != 0;
+        let write = (error & 2) != 0;
+        let user = (error & 4) != 0;
+        let reserved = (error & 8) != 0;
+        let fetch = (error & 16) != 0;
+        if !user || present || write || reserved {
+            return false;
+        }
+        let page_va = fault_addr & !(rustic_kernel::memory::PAGE_SIZE - 1);
+        let Some(process) = self.processes.get_mut(slot).and_then(Option::as_mut) else {
+            return false;
+        };
+        let Some(digest) = process.text_digest else {
+            return false;
+        };
+        // Another sibling thread may have already faulted this page before SMP quiescing.
+        if process.shared_ro_ranges.iter().any(|&(base, pages)| {
+            page_va >= base && page_va < base + pages * rustic_kernel::memory::PAGE_SIZE
+        }) {
+            return true;
+        }
+        let Some(Ok((frame, executable, reused))) = self
+            .text_cache
+            .resolve_demand_page(digest, page_va, fetch, memory)
+        else {
+            return false;
+        };
+        if memory
+            .map_shared_ro_pages(&mut process.space, page_va, &[frame], executable)
+            .is_err()
+        {
+            return false;
+        }
+        process.shared_ro_ranges.push((page_va, 1));
+        process.demand_faults += 1;
+        if reused {
+            process.shared_text_reused += 1;
+        }
+        true
     }
 
     pub(super) fn finish(&mut self, pid: Pid, exit: Exit) -> Result<(), Error> {

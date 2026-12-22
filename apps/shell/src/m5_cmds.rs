@@ -67,7 +67,7 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture> ...",
+            "usage: ui <info|cursor|clip|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture> ...",
         ));
     };
     let rest = &args[1..];
@@ -348,6 +348,54 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
+        "surface-demo" => {
+            if rest.len() != 1 {
+                return Err(String::from("usage: ui surface-demo <id>"));
+            }
+            let id = parse_u64_arg(&rest[0], "ui surface-demo")?;
+            let (w, h) = (64u32, 48u32);
+            let mut argb = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let px: u32 = if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                        0xFFFF_FFFF
+                    } else if x == y {
+                        0xFF10_1820
+                    } else {
+                        match (x < w / 2, y < h / 2) {
+                            (true, true) => 0xFFE5_3935,
+                            (false, true) => 0xFF43_A047,
+                            (true, false) => 0xFF1E_88E5,
+                            (false, false) => 0xFFFDD835,
+                        }
+                    };
+                    argb.extend_from_slice(&px.to_le_bytes());
+                }
+            }
+            let req = ui_request(
+                "present_surface",
+                vec![
+                    (String::from("window_id"), Value::U64(id)),
+                    (String::from("width"), Value::U64(u64::from(w))),
+                    (String::from("height"), Value::U64(u64::from(h))),
+                    (String::from("argb"), Value::Bytes(argb)),
+                ],
+            );
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("ui surface-demo: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("ui surface-demo: {}", ui_error_detail(&resp, err)));
+            }
+            let blits = resp
+                .payload
+                .get("blits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("surface presented win={id} size={w}x{h} blits={blits}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
         "tree" => {
             if rest.len() != 1 {
                 return Err(String::from("usage: ui tree <id>"));
@@ -487,7 +535,7 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             Ok(())
         }
         _ => Err(format!(
-            "ui: unknown subcommand '{sub}' (use info|cursor|windows|open|activate|resize|close|demo|tree|action|capture)"
+            "ui: unknown subcommand '{sub}' (use info|cursor|clip|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture)"
         )),
     }
 }

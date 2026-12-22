@@ -196,6 +196,17 @@ pub trait UiBackend {
     fn poll_launch(&mut self) -> Result<Option<String>, UiCallError>;
     fn clipboard_set(&mut self, text: &str) -> Result<u64, UiCallError>;
     fn clipboard_get(&mut self) -> Result<String, UiCallError>;
+    #[allow(clippy::too_many_arguments)]
+    fn present_surface(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        argb_bytes: &[u8],
+    ) -> Result<u64, UiCallError>;
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -216,6 +227,7 @@ pub const UI_OP_RESIZE_WINDOW: u64 = 14;
 pub const UI_OP_POLL_LAUNCH: u64 = 15;
 pub const UI_OP_CLIPBOARD_SET: u64 = 16;
 pub const UI_OP_CLIPBOARD_GET: u64 = 17;
+pub const UI_OP_PRESENT_SURFACE: u64 = 18;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -1174,6 +1186,36 @@ mod guest {
             let text = core::str::from_utf8(&raw)
                 .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
             Ok(String::from(text))
+        }
+
+        fn present_surface(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+            width: u32,
+            height: u32,
+            stride_pixels: u32,
+            argb_bytes: &[u8],
+        ) -> Result<u64, UiCallError> {
+            let (off, len) = self.write_in(argb_bytes)?;
+            let reply = self.rpc(
+                [
+                    UI_OP_PRESENT_SURFACE,
+                    u64::from(window_id),
+                    caller_pid,
+                    u64::from(is_admin),
+                    off,
+                    len,
+                    pack_u32_pair(width, height),
+                    u64::from(stride_pixels),
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            Ok(reply[2])
         }
     }
 

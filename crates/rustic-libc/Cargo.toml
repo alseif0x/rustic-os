@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "rustic-libc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustic-sdk = { path = "../sdk" }
+rustic-std = { path = "../rustic-std" }
+
+[dev-dependencies]
+rustic-rusticfs = { path = "../rusticfs" }
+rustic-vfs = { path = "../vfs" }
+
+[lints]
+workspace = true

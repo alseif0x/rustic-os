@@ -60,6 +60,7 @@ def verify_desktop_evidence(checks, servers):
         "d1_windows_and_demo",
         "d1_capture_authorized",
         "d1_capture_denied",
+        "m13_surface_ok",
         "i1_input_devices",
         "i1_pointer_move",
         "i1_window_drag",
@@ -157,6 +158,7 @@ def verified(serial, records):
     for marker in (
         "opened window id=",
         "demo scene ok replaced=0",
+        "surface presented win=",
         "title=Notes",
         "title=Control",
         "activated window id=",

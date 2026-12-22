@@ -5,6 +5,7 @@ members = [
     "crates/abi",
     "crates/sdk",
     "crates/rustic-std",
+    "crates/rustic-libc",
     "crates/rusticfs",
     "crates/fat32",
     "crates/vfs",

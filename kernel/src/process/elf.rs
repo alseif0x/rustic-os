@@ -10,8 +10,10 @@ use crate::memory::PAGE_SIZE;
 use crate::process::heap;
 
 pub const MAX_SEGMENTS: usize = 8;
-pub const MAX_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_PAGES: u64 = 4096;
+/// Maximum ELF64 image size admitted (128 MiB, Gate G2 large-PIE budget).
+pub const MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum virtual pages mapped by one ELF64 image (128 MiB = 32,768 pages).
+pub const MAX_PAGES: u64 = 32_768;
 pub const STACK_TOP: u64 = 0x8000_0000;
 pub const STACK_PAGES: u64 = 16;
 pub const STACK_GUARD: u64 = STACK_TOP - (STACK_PAGES + 1) * PAGE_SIZE;
@@ -24,7 +26,7 @@ pub const PIE_LOAD_BASE: u64 = 0x0200_0000;
 /// the top of a 64 KiB thread stack alongside its 16-byte Variant-II TCB).
 pub const MAX_TLS_BYTES: usize = 16 * 1024;
 /// Maximum `R_X86_64_RELATIVE` relocation entries admitted per PIE executable.
-pub const MAX_RELOCATIONS: usize = 4096;
+pub const MAX_RELOCATIONS: usize = 65_536;
 
 const ET_EXEC: u64 = 2;
 const ET_DYN: u64 = 3;
@@ -254,8 +256,17 @@ fn parse_dynamic_relas(
 
 impl<'a> Image<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_with_limits(bytes, MAX_BYTES, MAX_PAGES)
+    }
+
+    /// Parses and validates an ELF64 executable against caller-specified byte and page caps.
+    pub fn parse_with_limits(
+        bytes: &'a [u8],
+        max_bytes: usize,
+        max_pages: u64,
+    ) -> Result<Self, Error> {
         if bytes.len() < 64
-            || bytes.len() > MAX_BYTES
+            || bytes.len() > max_bytes.min(MAX_BYTES)
             || bytes.get(..9) != Some(b"\x7fELF\x02\x01\x01\x00\x00")
             || bytes[9..16].iter().any(|b| *b != 0)
             || number(bytes, 18, 2)? != 62
@@ -401,7 +412,7 @@ impl<'a> Image<'a> {
             }
             previous_end = segment.end_page();
             pages += (segment.end_page() - segment.start_page()) / PAGE_SIZE;
-            if pages > MAX_PAGES || image.count == MAX_SEGMENTS {
+            if pages > max_pages.min(MAX_PAGES) || image.count == MAX_SEGMENTS {
                 return Err(Error::Budget);
             }
             image.segments[image.count] = segment;
@@ -452,5 +463,54 @@ impl<'a> Image<'a> {
     }
     pub fn relocations(&self) -> &[Relocation] {
         &self.relocations
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn build_sparse_pie(memsz: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; 8192];
+        // ELF64 ET_DYN header
+        buf[0..9].copy_from_slice(b"\x7fELF\x02\x01\x01\x00\x00");
+        buf[16..18].copy_from_slice(&(ET_DYN as u16).to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+        // One PT_LOAD RX segment at vaddr 0x1000, file_off 0x1000, filesz 0x1000, memsz = `memsz`.
+        let ph = 64;
+        buf[ph..ph + 4].copy_from_slice(&(PT_LOAD as u32).to_le_bytes());
+        buf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph + 16..ph + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph + 32..ph + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph + 40..ph + 48].copy_from_slice(&memsz.to_le_bytes());
+        buf[ph + 48..ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        buf[0x1000] = 0xc3; // ret
+        buf
+    }
+
+    #[test]
+    fn gate_g2_large_pie_budget_accepts_64mib_and_respects_custom_caps() {
+        // 64 MiB virtual segment fits cleanly inside Gate G2's 128 MiB / 32,768-page budget
+        // without overlapping the heap window (`PIE_LOAD_BASE = 32 MiB`, `WINDOW_BASE = 256 MiB`).
+        let bytes = build_sparse_pie(64 * 1024 * 1024);
+        let parsed = Image::parse(&bytes).expect("64 MiB sparse ET_DYN PIE must parse");
+        assert!(parsed.is_pie());
+        assert_eq!(parsed.entry(), PIE_LOAD_BASE + 0x1000);
+        assert_eq!(parsed.segments().len(), 1);
+
+        // Tighter explicit limit rejects the same image with Error::Budget.
+        assert_eq!(
+            Image::parse_with_limits(&bytes, MAX_BYTES, 1024).unwrap_err(),
+            Error::Budget
+        );
     }
 }

@@ -522,6 +522,26 @@ impl<S: BlitSink> CompositorService<S> {
                 buf[start..start + bytes.len()].copy_from_slice(bytes);
                 Reply::list_ok(bytes.len() as u64, 1)
             }
+            Request::PresentSurface {
+                window_id,
+                caller_pid,
+                is_admin,
+                in_offset,
+                in_len,
+                width,
+                height,
+                stride_pixels,
+            } => self.handle_present_surface(
+                window_id,
+                caller_pid,
+                is_admin,
+                in_offset,
+                in_len,
+                width,
+                height,
+                stride_pixels,
+                vmo,
+            ),
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }
@@ -644,6 +664,91 @@ impl<S: BlitSink> CompositorService<S> {
         }
         self.render_and_blit();
         Reply::scene_ok(replaced_chars, self.blits)
+    }
+
+    /// Presents a VMO-backed raw little-endian `0xAARRGGBB` offscreen pixel surface into
+    /// `window_id` without disturbing its `RBus` semantic tree (`Gate G4` WebRender substrate).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_present_surface(
+        &mut self,
+        window_id: WindowId,
+        caller_pid: u64,
+        is_admin: bool,
+        in_offset: u64,
+        in_len: u64,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        let Some(win) = self.desktop.window(window_id) else {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        };
+        if !is_admin && win.owner_pid != caller_pid {
+            return Reply::error(UI_STATUS_UNAUTHORIZED);
+        }
+        let client_rect = win.client_rect();
+        if client_rect.is_empty() {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        if width == 0 || height == 0 || width > MAX_DESKTOP_WIDTH || height > MAX_DESKTOP_HEIGHT {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let stride = if stride_pixels == 0 {
+            width
+        } else {
+            stride_pixels
+        };
+        if stride < width || stride > MAX_DESKTOP_WIDTH {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let Some(buf) = vmo else {
+            return Reply::error(UI_STATUS_NO_VMO);
+        };
+        let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+            Ok(r) => r,
+            Err(status) => return Reply::error(status),
+        };
+        let Some(required_bytes) = (stride as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+        if len < required_bytes {
+            return Reply::error(UI_STATUS_BOUNDS);
+        }
+        let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+
+        let raw = &buf[start..start + required_bytes];
+        let mut argb = Vec::with_capacity(pixel_count);
+        let row_stride_bytes = (stride as usize) * 4;
+        for row in 0..(height as usize) {
+            let row_off = row * row_stride_bytes;
+            for col in 0..(width as usize) {
+                let off = row_off + col * 4;
+                argb.push(u32::from_le_bytes([
+                    raw[off],
+                    raw[off + 1],
+                    raw[off + 2],
+                    raw[off + 3],
+                ]));
+            }
+        }
+
+        let mut surface = Surface::new(
+            client_rect.w,
+            client_rect.h,
+            Color::from_argb_u32(0xFF14_1922),
+        );
+        surface.blit_argb_slice(0, 0, width, height, &argb, None);
+        if self.desktop.set_window_surface(window_id, surface).is_err() {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        }
+        self.render_and_blit();
+        Reply::scene_ok(pixel_count as u64, self.blits)
     }
 
     fn handle_dispatch_action(
@@ -1760,5 +1865,147 @@ mod tests {
             (drained.status, drained.w1, drained.w2),
             (UI_STATUS_OK, 0, 0)
         );
+    }
+
+    #[test]
+    fn present_surface_updates_pixels_preserves_semantic_tree_and_enforces_owner() {
+        let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+        let mut vmo = vec![0u8; 131_072];
+
+        let title = b"WebRender";
+        vmo[..title.len()].copy_from_slice(title);
+        let open = svc.dispatch(
+            Request::OpenWindow {
+                owner_pid: 10,
+                title_offset: 0,
+                title_len: title.len() as u64,
+                bounds: Rect::new(20, 20, 300, 200),
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(open.status, UI_STATUS_OK);
+        let win_id = open.w1 as u32;
+
+        // Seed a semantic tree + initial solid scene so we can prove PresentSurface preserves the tree.
+        let mut root = SemanticNode::new(0, Role::Window, "WebRender", Rect::new(0, 0, 296, 172));
+        root.children = vec![1];
+        let mut btn = SemanticNode::new(1, Role::Button, "Submit", Rect::new(8, 8, 80, 24));
+        btn.actions = vec![String::from("click")];
+        let scene_bytes = encode_scene(
+            &[root, btn],
+            &[SceneCmd::FillRect {
+                x: 0,
+                y: 0,
+                w: 296,
+                h: 172,
+                color: 0xFF10_2030,
+            }],
+        )
+        .unwrap();
+        vmo[..scene_bytes.len()].copy_from_slice(&scene_bytes);
+        let scene_ok = svc.dispatch(
+            Request::SetScene {
+                window_id: win_id,
+                caller_pid: 10,
+                is_admin: false,
+                in_offset: 0,
+                in_len: scene_bytes.len() as u64,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(scene_ok.status, UI_STATUS_OK);
+
+        let cap_before = svc.dispatch(
+            Request::Capture {
+                window_id: win_id,
+                auth_rect: Rect::new(20, 20, 300, 200),
+                req_rect: Rect::new(22, 46, 64, 48),
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(cap_before.status, UI_STATUS_OK);
+
+        // Write a 64x48 4-quadrant multi-color ARGB surface into the VMO (12,288 bytes).
+        let (w, h) = (64u32, 48u32);
+        let mut raw_pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let px: u32 = match (x < w / 2, y < h / 2) {
+                    (true, true) => 0xFFE5_3935,
+                    (false, true) => 0xFF43_A047,
+                    (true, false) => 0xFF1E_88E5,
+                    (false, false) => 0xFFFDD835,
+                };
+                raw_pixels.extend_from_slice(&px.to_le_bytes());
+            }
+        }
+        vmo[..raw_pixels.len()].copy_from_slice(&raw_pixels);
+
+        // Cross-owner PID 20 is strictly denied.
+        let denied = svc.dispatch(
+            Request::PresentSurface {
+                window_id: win_id,
+                caller_pid: 20,
+                is_admin: false,
+                in_offset: 0,
+                in_len: raw_pixels.len() as u64,
+                width: w,
+                height: h,
+                stride_pixels: w,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(denied.status, UI_STATUS_UNAUTHORIZED);
+
+        // Truncated buffer is strictly rejected with BOUNDS.
+        let truncated = svc.dispatch(
+            Request::PresentSurface {
+                window_id: win_id,
+                caller_pid: 10,
+                is_admin: false,
+                in_offset: 0,
+                in_len: (raw_pixels.len() - 4) as u64,
+                width: w,
+                height: h,
+                stride_pixels: w,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(truncated.status, UI_STATUS_BOUNDS);
+
+        // Owner PID 10 succeeds: blits advance, capture hash changes with >= 4 colors, tree intact!
+        let blits_before = svc.blits();
+        let presented = svc.dispatch(
+            Request::PresentSurface {
+                window_id: win_id,
+                caller_pid: 10,
+                is_admin: false,
+                in_offset: 0,
+                in_len: raw_pixels.len() as u64,
+                width: w,
+                height: h,
+                stride_pixels: 0,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(presented.status, UI_STATUS_OK);
+        assert_eq!(presented.w1, u64::from(w * h));
+        assert!(presented.w2 > blits_before);
+
+        let cap_after = svc.dispatch(
+            Request::Capture {
+                window_id: win_id,
+                auth_rect: Rect::new(20, 20, 300, 200),
+                req_rect: Rect::new(22, 46, 64, 48),
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(cap_after.status, UI_STATUS_OK);
+        assert_ne!(cap_after.w1, cap_before.w1);
+        assert!(cap_after.w3 >= 4);
+
+        // Semantic tree was preserved untouched (Submit button still present and actionable).
+        let tree = svc.desktop().window(win_id).unwrap().tree.get(1).unwrap();
+        assert_eq!(tree.name, "Submit");
     }
 }

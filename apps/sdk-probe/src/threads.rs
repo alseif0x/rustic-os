@@ -291,6 +291,34 @@ fn verify_rustic_std() -> Result<(), u64> {
     if !addr.ip().is_loopback() || addr.port() != 8080 {
         return Err(70);
     }
+
+    // M13.2 (Gate G1): Exercise `rustic_std::poll::Poll` non-blocking readiness multiplexing.
+    {
+        use rustic_std::poll::{Events, Interest, Poll, Source, Token};
+        struct ReadyFlag(bool);
+        impl Source for ReadyFlag {
+            fn readiness(&self) -> (bool, bool) {
+                (self.0, true)
+            }
+        }
+        let mut poll = Poll::new();
+        let tok = Token(42);
+        poll.register(tok, Interest::READABLE | Interest::WRITABLE)
+            .map_err(|_| 71u64)?;
+        let src = ReadyFlag(true);
+        let mut events = Events::with_capacity(4);
+        let ready = poll
+            .poll(&mut events, &[(tok, &src)], Some(Duration::ZERO))
+            .map_err(|_| 72u64)?;
+        if ready != 1
+            || !events
+                .iter()
+                .next()
+                .is_some_and(|e| e.token() == tok && e.is_readable() && e.is_writable())
+        {
+            return Err(73);
+        }
+    }
     Ok(())
 }
 

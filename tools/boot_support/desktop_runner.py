@@ -780,6 +780,28 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         raise RuntimeError(f"D1 authorized capture failed:\n{cap_ok_out}")
     checks["d1_capture_authorized"] = True
 
+    # M13.4 (Gate G4): Present a VMO-backed offscreen ARGB surface onto w1 without disturbing
+    # its RBus semantic tree, confirming compositor pixels update while `Apply` stays intact.
+    surf_out = shell.run_command(f"ui surface-demo {w1_id}", deadline)
+    if f"surface presented win={w1_id} size=64x48 blits=" not in surf_out:
+        raise RuntimeError(f"M13.4 ui surface-demo failed:\n{surf_out}")
+    tree_after_surf = parse_tree_nodes(shell.run_command(f"ui tree {w1_id}", deadline))
+    if not any(n["role"] == "button" and n["name"] == "Apply" for n in tree_after_surf):
+        raise RuntimeError(f"M13.4 ui surface-demo disturbed semantic tree:\n{tree_after_surf}")
+    cap_surf_out = shell.run_command(
+        f"ui capture {w1_id} 20 20 300 200 22 46 64 48", deadline
+    )
+    cap_surf_m = _CAPTURE_OK_RE.search(cap_surf_out)
+    if (
+        cap_surf_m is None
+        or cap_surf_m.group("hash") == cap_m.group("hash")
+        or int(cap_surf_m.group("colors")) < 4
+    ):
+        raise RuntimeError(
+            f"M13.4 surface capture did not reflect multi-color ARGB update:\n{cap_surf_out}"
+        )
+    checks["m13_surface_ok"] = True
+
     cap_deny_out = shell.run_command(
         f"ui capture {w1_id} 20 20 300 200 0 0 400 300", deadline
     )

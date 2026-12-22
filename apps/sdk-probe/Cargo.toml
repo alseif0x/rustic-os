@@ -12,6 +12,7 @@ workspace = true
 [features]
 native = []
 [dependencies]
+rustic-libc = { path = "../../crates/rustic-libc" }
 rustic-sdk = { path = "../../crates/sdk" }
 rustic-std = { path = "../../crates/rustic-std" }
 [[bin]]

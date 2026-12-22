@@ -177,6 +177,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-libc"
+version = "0.1.0"
+dependencies = [
+ "rustic-rusticfs",
+ "rustic-sdk",
+ "rustic-std",
+ "rustic-vfs",
+]
+
+[[package]]
 name = "rustic-mcp-adapter"
 version = "0.1.0"
 dependencies = [
@@ -255,6 +265,7 @@ dependencies = [
 name = "rustic-sdk-probe"
 version = "0.1.0"
 dependencies = [
+ "rustic-libc",
  "rustic-sdk",
  "rustic-std",
 ]

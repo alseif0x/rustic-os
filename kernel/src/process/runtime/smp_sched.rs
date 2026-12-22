@@ -461,6 +461,9 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
             slice.pid.0,
             memory,
         ),
+        14 if manager.try_demand_page(slice.slot, event.error, event.address, memory) => {
+            Action::Resume
+        }
         vector => {
             let exit = Exit::Fault {
                 vector,
