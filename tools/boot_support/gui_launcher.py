@@ -116,6 +116,8 @@ def prepare_gui_disk(
     *,
     files_elf=None,
     approvals_elf=None,
+    assistant_elf=None,
+    llm_url=None,
     ca_bundle_pem_text=None,
     valid_port=None,
     update_existing=False,
@@ -141,6 +143,10 @@ def prepare_gui_disk(
         rel_paths.append(desktop_runner.FILES_REL_PATH)
     if approvals_elf is not None:
         rel_paths.append(desktop_runner.APPROVALS_REL_PATH)
+    if assistant_elf is not None:
+        rel_paths.append(desktop_runner.ASSISTANT_REL_PATH)
+    if llm_url is not None or valid_port is not None:
+        rel_paths.append(desktop_runner.ASSISTANT_ENDPOINT_REL_PATH)
     if ca_bundle_pem_text is not None:
         rel_paths.append("etc/ssl/ca-bundle.pem")
     if valid_port is not None:
@@ -152,6 +158,17 @@ def prepare_gui_disk(
         shutil.copyfile(files_elf, staging / desktop_runner.FILES_REL_PATH)
     if approvals_elf is not None:
         shutil.copyfile(approvals_elf, staging / desktop_runner.APPROVALS_REL_PATH)
+    if assistant_elf is not None:
+        shutil.copyfile(assistant_elf, staging / desktop_runner.ASSISTANT_REL_PATH)
+    if llm_url is not None:
+        (staging / desktop_runner.ASSISTANT_ENDPOINT_REL_PATH).write_text(
+            f"{llm_url.strip()}\n", encoding="utf-8"
+        )
+    elif valid_port is not None:
+        (staging / desktop_runner.ASSISTANT_ENDPOINT_REL_PATH).write_text(
+            f"https://fixture.rustic.test:{valid_port}/v1/chat/completions\n",
+            encoding="utf-8",
+        )
     if ca_bundle_pem_text is not None:
         (staging / "etc/ssl/ca-bundle.pem").write_text(ca_bundle_pem_text, encoding="utf-8")
     shutil.copyfile(browser_tab_elf, staging / desktop_runner.BROWSER_TAB_REL_PATH)
@@ -225,14 +242,21 @@ def _gui_web_handler(fixture_app):
     return handle
 
 
-def _bootstrap_desktop(shell, valid_port, deadline, *, public_web=False):
+def _bootstrap_desktop(shell, valid_port, deadline, *, public_web=False, llm_url=None):
     """Configure TLS trust/egress and open Terminal, Files, and live HTTPS Browser side-by-side."""
+    from urllib.parse import urlsplit
+
     shell.wait_for(SHELL_PROMPT, deadline)
     if public_web:
         shell.run_command("net load-trust /etc/ssl/ca-bundle.pem rtc", deadline)
     else:
         shell.run_command("net load-trust", deadline)
     shell.run_command(f"net allow fixture.rustic.test https {valid_port}", deadline)
+    if llm_url:
+        parsed = urlsplit(llm_url)
+        if parsed.hostname:
+            port = parsed.port or 443
+            shell.run_command(f"net allow {parsed.hostname} https {port}", deadline)
 
     shell.run_command(
         f"term {desktop_runner.DESKTOP_TERM_GUEST_PATH} bg=1 "
@@ -296,6 +320,7 @@ def run(
     disk=None,
     fat_disk=None,
     public_web=False,
+    llm_url=None,
 ):
     """Build `mode=desktop`, seed RusticFS + TLS fixture, and launch an interactive GUI VM."""
     uefi_image = Path(image.build("desktop", memory)).resolve()
@@ -303,6 +328,7 @@ def run(
     desktop_term_elf = shell_runner.locate_standalone_elf("desktop-term", ROOT)
     files_elf = shell_runner.locate_standalone_elf("files", ROOT)
     approvals_elf = shell_runner.locate_standalone_elf("approvals", ROOT)
+    assistant_elf = shell_runner.locate_standalone_elf("assistant", ROOT)
     browser_tab_elf = shell_runner.locate_standalone_elf("browser-tab", ROOT)
     edit_elf = shell_runner.locate_standalone_elf("edit", ROOT)
 
@@ -346,6 +372,8 @@ def run(
                 staging,
                 files_elf=files_elf,
                 approvals_elf=approvals_elf,
+                assistant_elf=assistant_elf,
+                llm_url=llm_url,
                 ca_bundle_pem_text=ca_bundle_text,
                 valid_port=valid_srv.port,
                 update_existing=update_existing,
@@ -427,6 +455,7 @@ def run(
                     valid_srv.port,
                     time.monotonic() + BOOTSTRAP_TIMEOUT_SECS,
                     public_web=public_web,
+                    llm_url=llm_url,
                 )
                 print(
                     "RusticOS Interactive Desktop ready! Interact in the GUI window or type "

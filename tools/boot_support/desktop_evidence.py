@@ -87,6 +87,8 @@ def verify_desktop_evidence(checks, servers):
         "w5_cert_expired",
         "w5_hostname_mismatch",
         "w5_untrusted_ca",
+        "m14_ai_copilot_ok",
+        "m14_guard_diff_rollback_ok",
     )
     if any(checks.get(key) is not True for key in required_true):
         return False
@@ -114,6 +116,7 @@ def verify_desktop_evidence(checks, servers):
         ("GET", "/w4"),
         ("POST", "/submit"),
         ("GET", "/search?q=rustic"),
+        ("POST", "/v1/chat/completions"),
     ):
         if expected not in paths:
             return False
@@ -260,6 +263,19 @@ def verified(serial, records):
     # W5: all three invalid TLS certificates rejected cleanly by isolated browser tabs.
     for err, rx in _W5_TLS_RES.items():
         if rx.search(post_trust) is None:
+            return False
+
+    # M14: live AI Copilot auto-snapshot + Agent Guard human approval + visual diff + rollback.
+    for marker in (
+        "title=RusticOS Copilot",
+        "Waiting approval #1 (snap=ai-pre-1)",
+        "Ticket #1 approved",
+        "Applied vfs.write /work/welcome.txt (snap=ai-pre-1)",
+        "Updated by RusticOS Copilot (M14)",
+        "modified /work/welcome.txt",
+        "Rolled back to ai-pre-1",
+    ):
+        if marker not in post_trust:
             return False
 
     if "shutting down..." not in serial:

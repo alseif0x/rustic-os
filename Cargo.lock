@@ -95,6 +95,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-assistant"
+version = "0.1.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+ "rustic-ui",
+]
+
+[[package]]
 name = "rustic-browser-tab"
 version = "0.1.0"
 dependencies = [

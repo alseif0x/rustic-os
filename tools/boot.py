@@ -39,6 +39,11 @@ if __name__ == "__main__":
         help="seed `/etc/ssl/ca-bundle.pem` with host public Root CAs (ISRG/DigiCert/GTS) and enable CMOS/RTC TLS validation in `gui`",
     )
     parser.add_argument(
+        "--llm-url",
+        default=None,
+        help="optional HTTPS OpenAI-compatible Chat Completions URL seeded into `/etc/assistant/endpoint.txt` for RusticOS Copilot (`[AI]`)",
+    )
+    parser.add_argument(
         "--memory",
         type=int,
         default=DEFAULT_MEMORY_MIB,
@@ -77,6 +82,7 @@ if __name__ == "__main__":
                 disk=args.disk,
                 fat_disk=args.fat_disk,
                 public_web=args.public_web,
+                llm_url=args.llm_url,
             )
         )
     else:

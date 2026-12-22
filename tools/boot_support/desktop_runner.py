@@ -32,6 +32,9 @@ FILES_REL_PATH = "bin/files.elf"
 FILES_GUEST_PATH = "/bin/files.elf"
 APPROVALS_REL_PATH = "bin/approvals.elf"
 APPROVALS_GUEST_PATH = "/bin/approvals.elf"
+ASSISTANT_REL_PATH = "bin/assistant.elf"
+ASSISTANT_GUEST_PATH = "/bin/assistant.elf"
+ASSISTANT_ENDPOINT_REL_PATH = "etc/assistant/endpoint.txt"
 WELCOME_REL_PATH = "work/welcome.txt"
 WELCOME_TEXT = (
     "Welcome to RusticOS Interactive Desktop!\n"
@@ -460,10 +463,48 @@ class DesktopFixtureApp:
         self._badge_png = build_badge_png()
         self.post_submissions = []
         self.get_queries = []
+        self.ai_prompts = []
 
     def handle(self, method, path, _headers, body):
         split = urlsplit(path)
         route = split.path
+        if method == "POST" and route == "/v1/chat/completions":
+            text = body.decode("utf-8", errors="replace")
+            with self._lock:
+                self.ai_prompts.append(text)
+            payload = {
+                "id": "chatcmpl-m14",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Proposing scoped update to /work/welcome.txt.",
+                            "tool_calls": [
+                                {
+                                    "id": "call_m14_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "vfs.write",
+                                        "arguments": json.dumps(
+                                            {
+                                                "path": "/work/welcome.txt",
+                                                "content": "Updated by RusticOS Copilot (M14)\n",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+            return (
+                "200 OK",
+                ["Content-Type: application/json"],
+                json.dumps(payload).encode("utf-8"),
+            )
         if method == "GET" and route == "/img/logo.ppm":
             return "200 OK", ["Content-Type: image/x-portable-pixmap"], self._logo
         if method == "GET" and route == "/img/badge.png":
@@ -525,6 +566,7 @@ def prepare_desktop_disk(
     desktop_term_elf=None,
     files_elf=None,
     approvals_elf=None,
+    assistant_elf=None,
     valid_port=None,
 ):
     """Format a 64 MiB RusticFS image containing desktop apps, seed files, and test TLS trust."""
@@ -541,8 +583,11 @@ def prepare_desktop_disk(
         rel_paths.append(FILES_REL_PATH)
     if approvals_elf is not None:
         rel_paths.append(APPROVALS_REL_PATH)
+    if assistant_elf is not None:
+        rel_paths.append(ASSISTANT_REL_PATH)
     if valid_port is not None:
         rel_paths.append(BROWSER_HOME_REL_PATH)
+        rel_paths.append(ASSISTANT_ENDPOINT_REL_PATH)
     for rel in rel_paths:
         (staging / rel).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(browser_tab_elf, staging / BROWSER_TAB_REL_PATH)
@@ -552,10 +597,16 @@ def prepare_desktop_disk(
         shutil.copyfile(files_elf, staging / FILES_REL_PATH)
     if approvals_elf is not None:
         shutil.copyfile(approvals_elf, staging / APPROVALS_REL_PATH)
+    if assistant_elf is not None:
+        shutil.copyfile(assistant_elf, staging / ASSISTANT_REL_PATH)
     (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
     if valid_port is not None:
         (staging / BROWSER_HOME_REL_PATH).write_text(
             f"https://fixture.rustic.test:{valid_port}/w1\n", encoding="utf-8"
+        )
+        (staging / ASSISTANT_ENDPOINT_REL_PATH).write_text(
+            f"https://fixture.rustic.test:{valid_port}/v1/chat/completions\n",
+            encoding="utf-8",
         )
     shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
     (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n", encoding="utf-8")
@@ -1346,6 +1397,138 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if bad_served != 0:
         raise RuntimeError(f"W5 bad-cert servers unexpectedly served {bad_served} HTTP requests")
 
+    # --- M14: End-to-End AI-Native Copilot ([AI]) + Agent Guard Approve / Visual Diff / Rollback ---
+    pump = shell.drain_nonblocking
+    qmp.click(378, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    ai_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "RusticOS Copilot" for w in wins),
+        "M14 taskbar [AI] click spawning /bin/assistant.elf",
+        deadline,
+    )
+    ai_win = next(w for w in ai_wins if w["title"] == "RusticOS Copilot")
+    ai_nodes, _ = _wait_for_tree(
+        shell,
+        ai_win["id"],
+        lambda nodes: any(n["name"] == "ask" for n in nodes)
+        and any(n["name"] == "apply_approved" for n in nodes),
+        "M14 RusticOS Copilot semantic controls",
+        deadline,
+    )
+    ask_btn = next(n for n in ai_nodes if n["name"] == "ask")
+    apply_btn = next(n for n in ai_nodes if n["name"] == "apply_approved")
+    ask_out = shell.run_command(f"ui action {ai_win['id']} {ask_btn['id']} click", deadline)
+    if "action ok" not in ask_out:
+        raise RuntimeError(f"M14 Copilot Ask AI click failed:\n{ask_out}")
+
+    _wait_for_tree(
+        shell,
+        ai_win["id"],
+        lambda nodes: any(
+            n["name"] == "status" and "Waiting approval #1 (snap=ai-pre-1)" in n["text"]
+            for n in nodes
+        ),
+        "M14 Copilot auto-snapshot + ConfirmationRequired gate",
+        deadline,
+    )
+    before_approve = shell.run_command("cat /work/welcome.txt", deadline)
+    if "Welcome to RusticOS Interactive Desktop!" not in before_approve:
+        raise RuntimeError(f"M14 unapproved write mutated welcome.txt prematurely:\n{before_approve}")
+
+    # Open Agent Guard via taskbar [Guard], approve ticket #1, apply in Copilot, then Diff & Rollback!
+    qmp.click(324, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    guard2_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "Agent Guard" for w in wins),
+        "M14 Agent Guard spawn for ticket #1",
+        deadline,
+    )
+    guard2_win = next(w for w in guard2_wins if w["title"] == "Agent Guard")
+    guard2_nodes, _ = _wait_for_tree(
+        shell,
+        guard2_win["id"],
+        lambda nodes: any(n["name"] == "approve_1" for n in nodes),
+        "M14 Agent Guard pending ticket #1",
+        deadline,
+    )
+    approve1_btn = next(n for n in guard2_nodes if n["name"] == "approve_1")
+    shell.run_command(f"ui action {guard2_win['id']} {approve1_btn['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        guard2_win["id"],
+        lambda nodes: any(
+            n["name"] == "status" and "Ticket #1 approved" in n["text"] for n in nodes
+        ),
+        "M14 Agent Guard ticket #1 approved",
+        deadline,
+    )
+
+    shell.run_command(f"ui action {ai_win['id']} {apply_btn['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        ai_win["id"],
+        lambda nodes: any(
+            n["name"] == "status"
+            and "Applied vfs.write /work/welcome.txt (snap=ai-pre-1)" in n["text"]
+            for n in nodes
+        ),
+        "M14 Copilot applied human-approved write",
+        deadline,
+    )
+    after_approve = shell.run_command("cat /work/welcome.txt", deadline)
+    if "Updated by RusticOS Copilot (M14)" not in after_approve:
+        raise RuntimeError(f"M14 approved write did not persist to welcome.txt:\n{after_approve}")
+    checks["m14_ai_copilot_ok"] = True
+
+    # Refresh Agent Guard, click [Diff] on ai-pre-1, verify modified path, then 1-click [Rollback].
+    refresh_btn = next(n for n in guard2_nodes if n["name"] == "refresh")
+    shell.run_command(f"ui action {guard2_win['id']} {refresh_btn['id']} click", deadline)
+    guard_snap_nodes, _ = _wait_for_tree(
+        shell,
+        guard2_win["id"],
+        lambda nodes: any(n["name"] == "diff_ai-pre-1" for n in nodes)
+        and any(n["name"] == "rollback_ai-pre-1" for n in nodes),
+        "M14 Agent Guard ai-pre-1 snapshot controls",
+        deadline,
+    )
+    diff_btn = next(n for n in guard_snap_nodes if n["name"] == "diff_ai-pre-1")
+    rb_btn = next(n for n in guard_snap_nodes if n["name"] == "rollback_ai-pre-1")
+    shell.run_command(f"ui action {guard2_win['id']} {diff_btn['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        guard2_win["id"],
+        lambda nodes: any(
+            n["name"] == "diff_summary" and "modified /work/welcome.txt" in n["text"]
+            for n in nodes
+        ),
+        "M14 Agent Guard visual snap.diff output",
+        deadline,
+    )
+    shell.run_command(f"ui action {guard2_win['id']} {rb_btn['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        guard2_win["id"],
+        lambda nodes: any(
+            n["name"] == "status" and "Rolled back to ai-pre-1" in n["text"] for n in nodes
+        ),
+        "M14 Agent Guard 1-click rollback to ai-pre-1",
+        deadline,
+    )
+    restored = shell.run_command("cat /work/welcome.txt", deadline)
+    if "Welcome to RusticOS Interactive Desktop!" not in restored:
+        raise RuntimeError(f"M14 rollback did not restore welcome.txt:\n{restored}")
+    checks["m14_guard_diff_rollback_ok"] = True
+
+    # Close both Copilot and Agent Guard cleanly.
+    shell.run_command(f"ui action {guard2_win['id']} 0 close", deadline)
+    shell.run_command(f"ui action {ai_win['id']} 0 close", deadline)
+    _wait_for_windows(
+        shell,
+        lambda wins: all(w["id"] not in (guard2_win["id"], ai_win["id"]) for w in wins),
+        "M14 Copilot and Agent Guard clean close",
+        deadline,
+    )
+
     shell.run_command("net clear", deadline)
     shell.run_command(
         f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 m6=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
@@ -1396,6 +1579,7 @@ def run(
         else shell_runner.locate_standalone_elf("files", ROOT)
     )
     approvals_path = shell_runner.locate_standalone_elf("approvals", ROOT)
+    assistant_path = shell_runner.locate_standalone_elf("assistant", ROOT)
 
     config = environment.CONFIG
     memory = memory or guest_memory(metadata)
@@ -1456,6 +1640,7 @@ def run(
                 desktop_term_elf=term_path,
                 files_elf=files_path,
                 approvals_elf=approvals_path,
+                assistant_elf=assistant_path,
                 valid_port=valid_srv.port,
             )
 

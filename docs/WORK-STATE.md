@@ -4,11 +4,11 @@
 
 Updated 2026-12-22. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 (`M0`–`M12` Merged on `main`; **`M13` Stage 2 Servo Substrate Gates G1–G4 Complete**)
+## Active Checkpoint — Architecture v2 (`M0`–`M13` Merged on `main`; **`M14` End-to-End AI-Native Copilot & Visual Agent Guard Complete**)
 
-- **Merged baseline:** `main` at `715640e` (PR #129 merged 2026-12-22, 2/2 green on GitHub Actions CI) containing Architecture v2 `M0`–`M12`.
-- **Active branch:** `feat/m13-servo-substrate`
-- **Active milestone:** **M13 — Stage 2 Servo Substrate Gates (`G1`–`G4`: Demand-Paged Large PIEs up to 128 MiB over `SharedTextCache`, Non-Blocking `rustic-std` Sockets + `WAIT_SET` `Poll` + PAL Mapping, Narrow Ring-3 `crates/rustic-libc` C/POSIX Shim, VMO-Backed Offscreen Compositor Surface Presentation `UI_OP_PRESENT_SURFACE`)** implemented and verified locally across all 26 `-smp 2` UEFI QEMU scenarios with **41 original Apache-2.0 workspace packages** and zero new third-party dependencies; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md) and [SERVO-READINESS.md](SERVO-READINESS.md).
+- **Merged baseline:** `main` at `e966ec0` (PR #130 merged 2026-12-22, 2/2 green on GitHub Actions CI) containing Architecture v2 `M0`–`M13`.
+- **Active branch:** `feat/m14-ai-native`
+- **Active milestone:** **M14 — End-to-End AI-Native Experience (`apps/assistant` `/bin/assistant.elf` Graphical Copilot + Taskbar `[AI]` Launcher with `ConfirmationPolicy::Required` + Upgraded `Agent Guard` Visual `snap.diff` & 1-Click CoW Rollback + `--llm-url` Host Bridge)** implemented and verified live in `-smp 2` UEFI QEMU `mode=desktop` with **42 original Apache-2.0 workspace packages** and zero new third-party dependencies; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md).
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -165,7 +165,13 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - **M13.3 (Gate G3 — Narrow Ring-3 C/POSIX Shim):** Created `#![no_std]` `crates/rustic-libc` (`malloc`/`calloc`/`realloc`/`free`, strict `W^X`-enforcing `mmap`/`munmap`/`mprotect`, futex-backed `pthread_mutex_*`/`pthread_cond_*`, `clock_gettime`, fail-closed capability `getrandom`, scoped VFS `FdTable`, C string/mem helpers) with zero kernel modifications and zero third-party crates, verified with host tests (`crates/rustic-libc/tests/posix_shim.rs`) AND live Ring-3 execution in `apps/sdk-probe/src/libc_probe.rs` (`RUSTIC SDK verified=1 ... heap_final_pages=0 free_before=49989 free_after=49989`).
   - **M13.4 (Gate G4 — VMO-Backed Offscreen Compositor Surface Submission):** Added `UI_OP_PRESENT_SURFACE = 18` in `apps/compositor/src/{wire.rs, service.rs}`, `ui.present_surface` in `apps/rbus-broker/src/{ui_client.rs, engine.rs}`, and `ui surface-demo <win_id>` in `apps/shell/src/m5_cmds.rs`, presenting VMO-backed little-endian `0xAARRGGBB` pixel surfaces with owner isolation while preserving `win.tree` and bounded `ui.capture` (`surface presented win=1 size=64x48 blits=7`, `capture ok 64x48 hash=0x80e69ee4325f82b2 non_bg=3072 colors=6`, `Apply` semantic node intact live in `-smp 2` UEFI QEMU `mode=desktop`).
   - `cargo xtask check` + `bash tools/check-failure.sh` + `python3 -m unittest discover -s tools/tests` (90/90 passed) + **full 26-scenario `-smp 2` UEFI QEMU suite** verified in **3m 19s** (`ok` 4.822s, `desktop` 21.681s, `hardware` 2.719s, zero leaked frames across every scenario).
+  - Remote GitHub Actions CI on M13 (PR #130): passed 2/2 (`check` 1m56s, `boot` 4m01s on Ubuntu 24.04 `-smp 2`, all 26 scenarios) and merged into `main` (`e966ec0`).
+- **Observed local M14 checks — End-to-End AI-Native Experience (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4, OpenSSL 3.5.5):**
+  - Built standalone disk-resident Ring-3 graphical AI Copilot **`apps/assistant`** (`/bin/assistant.elf`, `#![no_std]` + `#![forbid(unsafe_code)]`, OpenAI-compatible `/v1/chat/completions` JSON codec over TLS 1.3 `net.https_post`, automatic pre-action CoW snapshot `ai-pre-<n>`, semantic `ui.windows`/`ui.tree` inspection, never self-confirming `vfs.write`).
+  - Added taskbar `[AI]` launcher button (`crates/ui/src/compositor.rs`) wired in `apps/supervisor/src/services.rs` with split `ADR-0002` grants (`service:ui`, `service:net`, `/work` `READ|SNAPSHOT` without confirmation, and `/work` `WRITE|CREATE|DELETE` strictly gated by `ConfirmationPolicy::Required`), plus `--llm-url` option in `tools/boot.py` / `tools/boot_support/gui_launcher.py`.
+  - Upgraded graphical **Agent Guard** (`apps/approvals`) with live `CoW Snapshots (1-Click Diff & Rollback)` panel (`snap.list`, `snap.diff` summary label, and 1-click `snap.rollback`).
+  - Verified live end-to-end in `-smp 2` UEFI QEMU `mode=desktop` (`27.445s`): QMP taskbar `[AI]` click -> TLS 1.3 `POST /v1/chat/completions` -> auto-snapshot `ai-pre-1` -> blocked by `ConfirmationRequired` (`Waiting approval #1`, `/work/welcome.txt` untouched) -> QMP taskbar `[Guard]` click -> human `[Approve]` -> Copilot `[Apply Approved]` writes file -> Agent Guard `[Diff]` shows `modified /work/welcome.txt` -> 1-click `[Rollback]` restores original file -> clean close, host `rustic-mkfs fsck` green, and zero leaked frames.
 
 ## Next Phase
 
-- Merge M13 (`feat/m13-servo-substrate`) once remote CI passes — completing the full Architecture v2 `M0`–`M13` roadmap. Future post-M13 work: external Stage 2 Servo/SpiderMonkey cross-compilation against `x86_64-unknown-rustic` + `crates/rustic-libc` + `UI_OP_PRESENT_SURFACE`, hardware bare-metal bring-up, and continuous profiling/optimization.
+- Merge M14 (`feat/m14-ai-native`) once remote CI passes, then execute **M15** (Desktop v2: Spanish ISO-ES keyboard layout, TrueType vector font rasterizer, Ring-3 `virtio-snd` audio driver + `audio` RBus service, System Monitor, Settings, and encrypted `RusticFS` vault unlock).

@@ -39,6 +39,7 @@ STANDALONE_APPS = (
     "desktop-term",
     "files",
     "approvals",
+    "assistant",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 
