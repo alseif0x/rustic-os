@@ -7,6 +7,7 @@ use super::{
 use crate::arch::{interrupts, memory::Memory};
 use rustic_abi::runtime::*;
 use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
+
 impl Manager {
     fn owned(&self, pid: u64) -> Result<Pid, Error> {
         let p = Pid(pid);
@@ -16,8 +17,8 @@ impl Manager {
         }
         Ok(p)
     }
+
     pub(in super::super) fn control(&mut self, pid: Pid, memory: &mut Memory) -> Action {
-        let mut request_words = None;
         let result = (|| {
             if pid.0 != self.session.supervisor || pid.0 == 0 {
                 return Err(Error::Denied);
@@ -35,7 +36,6 @@ impl Manager {
                 .copy_from_user(&process.space, address, &mut bytes)
                 .map_err(|_| Error::Address)?;
             let words = decode(&bytes)?;
-            request_words = Some(words);
             let output = self.operation(words, memory)?;
             let process = self.process(pid).map_err(|_| Error::NotFound)?;
             memory
@@ -43,19 +43,9 @@ impl Manager {
                 .map_err(|_| Error::Address)?;
             Ok(64)
         })();
-        if result.is_err() && pid.0 != 0 && pid.0 == self.session.supervisor {
-            let failed_stage = request_words.is_some_and(|words| {
-                matches!(
-                    words[0],
-                    STAGE_BEGIN | STAGE_COPY | STAGE_COMMIT | STAGE_ABORT
-                ) && !self.preserve_stage_on_refusal(words)
-            });
-            if failed_stage {
-                self.clear_image_stage(memory);
-            }
-        }
         Action::Return(result.unwrap_or_else(Error::code))
     }
+
     fn operation(&mut self, w: [u64; 8], memory: &mut Memory) -> Result<[u64; 8], Error> {
         validate_control(w)?;
         let mut r = [0; 8];
@@ -92,7 +82,7 @@ impl Manager {
                 ];
             }
             SPAWN => {
-                if !matches!(w[1], FILES | SHELL | UTILITY | TASKS) {
+                if w[1] != SHELL {
                     return Err(Error::Invalid);
                 }
                 let child = catalog::launch(self, memory, w[1])?;
@@ -194,21 +184,7 @@ impl Manager {
                 }
             }
             SHUTDOWN => {
-                self.clear_image_stage(memory);
                 self.session.shutdown = true;
-            }
-            #[cfg(feature = "sdk-test")]
-            HOLD_COMPLETION => {
-                let owner = self.owned(w[1])?;
-                self.live(owner).map_err(|_| Error::NotFound)?;
-                if !self.block.observation.arm(owner.0, w[2], w[3]) {
-                    return Err(Error::Invalid);
-                }
-            }
-            #[cfg(feature = "sdk-test")]
-            OBSERVATION_STATUS => r = self.block.observation.status(),
-            STAGE_BEGIN | STAGE_COPY | STAGE_COMMIT | STAGE_ABORT => {
-                r = self.staging_operation(self.session.supervisor, w, memory)?;
             }
             DEVICE => {
                 let g = self.block.geometry().map_err(|_| Error::NotFound)?;
@@ -220,6 +196,7 @@ impl Manager {
         Ok(r)
     }
 }
+
 fn exit_words(exit: Exit) -> (u64, u64) {
     match exit {
         Exit::Code(code) => (1, code),

@@ -43,38 +43,7 @@ pub(crate) fn run() -> ! {
     let mut memory = arch::memory::Memory::initialize(layout, adapter::memory_regions())
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
     match mode {
-        #[cfg(feature = "sdk-test")]
-        BootMode::Terminal | BootMode::TerminalInit | BootMode::TerminalV7 => {
-            let startup = match mode {
-                BootMode::Terminal => 0,
-                BootMode::TerminalInit => 1,
-                BootMode::TerminalV7 => 2,
-                _ => unreachable!(),
-            };
-            crate::process::terminal(&mut memory, &mut interrupts, startup)
-        }
-        #[cfg(not(feature = "sdk-test"))]
-        BootMode::Terminal | BootMode::TerminalInit | BootMode::TerminalV7 => {
-            panic!("terminal requires native applications")
-        }
-        #[cfg(not(feature = "sdk-test"))]
-        BootMode::BlockUser | BootMode::BlockUserFaults => {
-            panic!("native block acceptance requires sdk-test");
-        }
-        #[cfg(feature = "sdk-test")]
-        BootMode::BlockUser | BootMode::BlockUserFaults => {
-            crate::process::verify_block(&mut memory, mode);
-            if let Some(mut serial) = Serial::take() {
-                writeln!(
-                    serial,
-                    "RUSTIC SUCCESS component=boot build={}",
-                    diagnostic::BUILD
-                )
-                .unwrap();
-                serial.flush();
-            }
-            arch::test_exit(0x10)
-        }
+        BootMode::Shell => crate::process::shell(&mut memory, &mut interrupts),
         BootMode::BlockPersist
         | BootMode::BlockReadOnly
         | BootMode::BlockError

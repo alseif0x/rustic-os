@@ -2,6 +2,8 @@
 
 # Native Rust SDK and application manifest
 
+> **Architecture v2 note (2026-12-22):** This document records the verified M0 `no_std` SDK (`crates/sdk/`) and schema v2 binary manifest used by `apps/sdk-probe`, `apps/supervisor`, and `apps/shell`. Pre-redesign file-service, admission, scheduling, and lifecycle-negotiation client bindings were retired in M0 (preserved in `archive/pre-redesign-v7`, `b92e91e`). In **M2**, RusticOS adds a full `x86_64-unknown-rustic` `alloc`/`std` userspace target and disk-loaded ELF64 execution ([ARCHITECTURE-V2.md](ARCHITECTURE-V2.md)).
+
 Implemented for #11 on the R0 single-CPU x86_64 target. This is an allocation-free native application SDK over process ABI 1.0, IPC extension 1 and block extension 1, not a POSIX environment. [Process ABI](PROCESS-ABI.md), [IPC](IPC.md) and [loader limits](PROCESSES.md) remain authoritative.
 
 ## Boundaries and available API
@@ -14,8 +16,9 @@ Implemented for #11 on the R0 single-CPU x86_64 target. This is an allocation-fr
 | `crates/sdk/src/process.rs` | Version queries, identity, bounded integer diagnostics and exit |
 | `crates/sdk/src/ipc/` | Owned fixed-size message encoding and endpoint send/receive/wait/close |
 | `crates/sdk/src/block/` | Scoped disk geometry, copied request submission, result collection, wait/cancel/close |
-| `apps/sdk-probe/` | Separate native IPC executable; imports only the public SDK |
-| `apps/block-probe/` | Separate native storage executable; adversarial raw calls isolated in its test module |
+| `apps/sdk-probe/` | Separate native IPC & heap executable; imports only the public SDK |
+| `apps/supervisor/` | Lean v2 bootstrap supervisor launching `shell` and serving minimal control IPC |
+| `apps/shell/` | Lean v2 interactive serial shell (`help`, `echo`, `ps`, `uptime`, `exit`) |
 | `tools/application.py` | Host build and strict TOML-to-binary manifest encoding |
 | `kernel/src/process/runtime/application.rs` | Trusted admission before process allocation; used by the acceptance launcher |
 
@@ -71,9 +74,9 @@ Window base, window size and the per-process page limit are kernel policy, read 
 
 Host tests in `crates/sdk/tests/memory.rs` drive the same policy code over a plain byte buffer: alignment, reuse, coalescing, fragmentation, double free, foreign and stale handles, region growth and truncation. They demonstrate nothing about mapping, page permissions or reclamation. Guest evidence comes from the kernel probe fixture, below.
 
-The first product consumer is the tasks-owner child of `apps/utility`: the candidate bytes of the [second native tasks client](TASKS.md) live in a block of a heap it reserves when a hand-off announces an edit and drops when the apply concludes, so a product application's heap rises and falls through the ordinary shell control path instead of a fixture. It uses the public `Heap` API alone — `reserve`, `alloc`, `bytes_mut`, `free`, `Drop` — and keeps `#![forbid(unsafe_code)]`. `apps/sdk-probe` remains the fixture: it is where alignment, reuse, zeroing, the budget refusal and the release are exercised deliberately and recorded, and it is not a product path.
+`apps/sdk-probe` exercises alignment, reuse, zeroing, per-process budget refusal, and full page reclamation inside `BootMode::Ok`. In M2, `x86_64-unknown-rustic` replaces manual bounded heaps with standard Rust `alloc`/`std` over VMOs ([ARCHITECTURE-V2.md](ARCHITECTURE-V2.md)).
 
-A later service adds a cohesive client module when its actual contract exists, conforming to the [versioned service schemas](SERVICE-CONTRACTS.md) from #6. The initial schemas and host descriptors do not add native service calls. #44 supplies the lower-level [block API](BLOCK-ACCESS.md); The [bounded file-service protocol and clients](FILES.md) now support the terminal; [native tracked replacements and result lookup](FILE-RECOVERY.md) now recover retained results after restart; complete service-v1 conformance remains in #12/#22. A 512-byte block is separate from the logical file-operation payload limit. Service versions remain separate from the process/IPC ABI. MCP is an adapter above services and does not block native SDK use.
+Higher-level service clients (VFS/`RusticFS` in M2 and `RBus` in M3) will be added cleanly above the M1 VMO/IPC substrate ([ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md), [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md)); legacy file-service client modules were retired in M0 and archived in `archive/pre-redesign-v7` (`b92e91e`).
 
 ## Manifest schema 2
 
@@ -98,7 +101,7 @@ Names contain 1–31 ASCII bytes, start with a lowercase letter, and otherwise a
 
 Admission rejects a mismatch between the manifest's executable name and the trusted launcher's selected name, a mismatched executable digest, unavailable requests, invalid manifest/ABI versions and invalid ELF before execution. The digest binds a manifest to exact bytes; it is not a signature and does not authenticate a publisher. Identity and version remain descriptive metadata, and the manifest does not grant capabilities or provide an installation system.
 
-**Requests never grant authority.** The caller supplies the available feature set for admission and must separately provision actual handles. The test launcher creates an endpoint for each process and supplies its token. Diagnostics are already a bounded ambient syscall; the diagnostic request states a requirement, not a new per-app enforcement mechanism. [ADR-0002](architecture/ADR-0002-authority-and-delegation.md) defines the authority baseline; the [native runtime](NATIVE-RUNTIME.md) now supplies the trusted supervisor identity; file services enforce scoped grants, expiry and revocation. Broader #13 authority cases remain open.
+**Requests never grant authority.** The caller supplies the available feature set for admission and must separately provision actual handles. The test launcher creates an endpoint for each process and supplies its token. Diagnostics are already a bounded ambient syscall; the diagnostic request states a requirement, not a new per-app enforcement mechanism. [ADR-0002](architecture/ADR-0002-authority-and-delegation.md) defines the active authority model carried into M3 `RBus` ([ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md)).
 
 ## Build and run the example
 
@@ -107,18 +110,18 @@ From the repository root in the pinned Ubuntu 24.04 environment:
 ```sh
 source ~/.cargo/env
 python3 tools/application.py
-# Outputs: target/native/sdk-probe.elf, app.manifest, block-probe.elf, block-probe.manifest
+# Outputs: target/native/{sdk-probe,supervisor,shell}.elf and {app,supervisor,shell}.manifest
 
 cargo xtask check
 python3 -m unittest discover -s tools/tests -v
 python3 tools/boot.py run --mode ok
 ```
 
-The image builder compiles the application first, then builds the kernel with `sdk-test` and an explicit `RUSTIC_APPLICATION_DIRECTORY`. No nested Cargo invocation runs in the kernel build script. `cargo xtask check` also builds/lints the guest application before checking the test image. A manual `boot-image` build alone omits SDK acceptance and cannot pass the full `ok` suite.
+The image builder compiles the M0 native applications first, then builds the kernel with `RUSTIC_APPLICATION_DIRECTORY` set explicitly. No nested Cargo invocation runs in the kernel build script. `cargo xtask check` compiles and lints all three guest applications before checking the boot image.
 
-The app linker script emits a static ET_EXEC with separate PT_LOAD segments at 0x400000. No ELF parser relaxation was required. The observed release executable is 25,840 bytes after the #49 memory phase was added, up from 20,184 before it; these are measurements with Rust 1.98.1, not a fixed format requirement. The loader continues to enforce its 1 MiB file, 256-page process and W^X limits.
+The app linker script emits a static ET_EXEC with separate PT_LOAD segments at 0x400000. No ELF parser relaxation was required. The observed release executable for `sdk-probe` is ~25 KiB with Rust 1.98.1 (not a fixed format requirement). The M0 loader enforces its 1 MiB file, 256-page process and W^X limits until M1/M2 introduce dynamic VMOs and disk-loaded ELF64 execution.
 
-To create another native application, follow the example's Cargo package, linker script, entry function and panic handler. Add it to the workspace and explicitly extend the host build/launcher to select it. The builder selects seven applications: two probes, supervisor, file server, shell, utility and [tasks](TASKS.md). The shell launches fixed utility roles and the tasks application through the supervisor. Arbitrary discovery, installation and executable-file launch remain later work.
+To create another M0 native application, follow `apps/sdk-probe`'s Cargo package, linker script, entry function and panic handler, add it to the workspace, and extend `tools/application.py`. In M0, the builder packages three applications: `sdk-probe`, `supervisor`, and `shell`. Disk-based discovery, signed packages, and `std` execution arrive in M2–M4 ([ARCHITECTURE-V2.md](ARCHITECTURE-V2.md)).
 
 The example runs two instances with opposite roles. They verify identity, reject an oversized payload and invalid handle, exchange four correlated requests/replies with authenticated sender IDs, close their endpoints and report completion. Malformed example roles or peer identities return a nonzero exit code.
 
@@ -134,67 +137,10 @@ Direct image metadata records the application ELF and manifest hashes as well as
 
 External dependencies remain the pinned host Rust/compiler/linker, Python, Limine, QEMU and OVMF described in [the inventory](dependencies.md). No new third-party crate, code template or runtime was introduced. The SDK and applications are original Apache-2.0 code. Compiler, linker and VM run on the host; the application instructions run inside RusticOS. Review was performed by the implementing agent, without an independent audit.
 
-## Correlated RPC and independent control
-
-The native `rpc::Rpc` exposes `begin` (one nonblocking send), `poll` (at most one reply), `pending` and `failed`. One request may be active per binding; WouldBlock during admission consumes no correlation and means no request was sent. A successful admission retains its correlation until the authenticated peer replies. No automatic resubmission occurs. The allocation-free `rpc::state` module owns admission/correlation/poisoning facts and can be tested on the host; the guest client owns transport and waits.
-
-`exchange`/`words` remain bounded synchronous conveniences (1000 PIT ticks, nominally ten seconds on R0). An abandoned response, transport failure or RPC peer/correlation mismatch poisons the binding permanently; callers must obtain a fresh authorized binding. A later typed read validation failure (opcode, context, metadata or hash) returns `Protocol` and clears the output; it does not itself poison the RPC stream. A late response cannot complete a subsequent mutation. The supervisor uses begin/poll for [revocation and actor control](TAKEOVER.md), retaining unconfirmed work to accept a valid late acknowledgment without blocking owner queries. An observation deadline does not cancel admitted work. Caller-owned `Progress` supplies the waiting policy; the default remains `Blocking`, while the shell can interrupt foreground waits without coupling SDK transport to console input. Native file `submit`/`poll` retain one packet and its opcode/context. Supervisor provisioning, policy and mount now use incremental jobs; see [foreground control](FOREGROUND-CONTROL.md). [Stable references and version-pinned reads](FILES-READ.md) use the same RPC and caller-owned progress. Full service-v1 asynchronous operation and cancellation semantics remain separate work.
-
-## File-service availability
-
-An explicitly unbound file client (endpoint token zero) returns `files::Error::Unavailable` before request, submit or read observation reaches IPC. A fresh authorized `rebind` restores admission. This keeps failed service startup distinct from malformed replies or poisoned nonzero bindings; their existing error and uncertainty classifications remain unchanged. Host binding tests run the actual file/RPC code over a safe fake endpoint, while native missions establish real service execution.
-
 ## Bounded block client
 
-#44 adds `block::Device`. The trusted launcher supplies its handle; `from_bootstrap` wraps it without granting rights. Query the independent block wire version with `Device::version()`. `read`, `write` and `flush` return a request ID after admission; `wait(id)` yields until completion, and `result()` copies and consumes the retained result. Check completion status/effect as well as syscall success. Write admission snapshots exactly 512 bytes, so the source slice need not live until completion. Read buffers are supplied only during collection.
+`block::Device` wraps a scoped M0 block handle (`from_bootstrap` wraps the token without granting rights). Query the independent block wire version with `Device::version()`. `read`, `write` and `flush` return a request ID after admission; `wait(id)` yields until completion, and `result()` copies and consumes the retained result. Check completion status/effect as well as syscall success. Write admission snapshots exactly 512 bytes, so the source slice need not live until completion. Read buffers are supplied only during collection.
 
-`cancel(id)` returns true only for cancellation before device submission; false means too late and requires reading the actual result. Closing a handle consumes the wrapper but does not roll back submitted writes. Errors, byte layouts, quotas, scope, resource recovery, both new VM modes and their measured evidence are specified in [BLOCK-ACCESS.md](BLOCK-ACCESS.md). The example is independently linked and executes under RusticOS; the host encoder/compiler does not perform its I/O.
+`cancel(id)` returns true only for cancellation before device submission; false means too late and requires reading the actual result. Closing a handle consumes the wrapper but does not roll back submitted writes. Errors, byte layouts, quotas, scope, and resource recovery are specified in [BLOCK-ACCESS.md](BLOCK-ACCESS.md).
 
-## Workspace replacements and operation lookup
-
-The [completed-operation binding](FILE-OPERATIONS.md) adds Client::replace_file and Client::operation_get alongside stable reads. Types are exported through rustic_sdk::files::operation; use operation::Retry for workspace keys, distinct from the legacy files::Retry token. Callers retain exact arguments before submission and recover an uncertain write by its original key. No automatic mutation replay occurs.
-
-```rust
-use rustic_sdk::files::operation::{Key, Lookup, Replacement, Retry};
-let retry = Retry { epoch: info.retry_epoch, key: Key::new(42)? };
-let request = Replacement {
-    workspace: references.workspace,
-    resource: references.resource,
-    expected_version: info.version,
-    retry,
-};
-let completed = files.replace_file(request, b"after")?;
-let observed = files.operation_get(Lookup::Id(completed.id))?;
-// After losing the first response, use the saved tuple instead:
-let recovered = files.operation_get(Lookup::Retry {
-    workspace: request.workspace,
-    retry,
-})?;
-```
-
-The snippet assumes previously resolved references, a successful bounded read and an explicitly upgraded volume. Each receipt uses a fixed 104-byte collector and three independently authorized frames. Identity, lengths, reserved fields, expected arguments and replacement digest must agree. Any failure after commit may have been admitted is Uncertain; observational failures remain lookup errors. The two retained slots and epoch are volume-wide, shared with legacy receipts. General queued/running and cancellation APIs are not added.
-
-The [explicit admission binding](FILE-ADMISSION-API.md) adds durable preparation, status, execution and cancellation. Its admission identity is distinct from a completion receipt; preparation never schedules work. The subsequent [scheduling API](FILE-SCHEDULING.md) adds `Client::admission_schedule(id)`, returning a volatile queued/active snapshot while execution continues. Use live status/stop calls and later durable lookup; the SDK does not replay a missing scheduling response.
-
-The [service-v2 lifecycle binding](FILE-LIFECYCLE.md) adds
-`Client::operation_inspect(id)` and `Client::operation_cancel(id)`. Inspection
-uses one cause-aware query and preserves the admission identity on completion.
-Cancellation uses one separately authorized exchange and returns only that ID
-and a disposition; it neither reads the operation nor retries an uncertain reply.
-
-Use [native profile selection](FILE-NEGOTIATION.md) through
-`Client::negotiate_lifecycle(Method::OperationsGet)` or `OperationsCancel` to
-check the exact reviewed contract on the current IPC connection before calling
-`inspect` or `cancel`. The returned selection borrows that client and cannot
-survive its rebind. Current responder identity is separate from historical
-operation origin, and support never grants authority.
-
-For a workflow that prepares and controls work on one client, call
-`select_lifecycle` separately for get and cancel before scheduling, then use
-`inspect_selected` and `cancel_selected`. Both bounded selections belong to the
-client; ordinary read/admit/schedule calls can run between them. Rebind clears
-them. Failed refresh clears them except for a validated `Busy` on the same
-binding, which preserves existing support for live control. Busy never selects
-a new method. Selected calls do not renegotiate or retry.
-The service still checks current authority for every call. See the
-[single-client example and native acceptance](FILE-NEGOTIATION.md).
+Pre-redesign file-service RPC, admission, scheduling, and lifecycle-negotiation SDK sections were removed in M0 and remain preserved in `archive/pre-redesign-v7` (`b92e91e`).

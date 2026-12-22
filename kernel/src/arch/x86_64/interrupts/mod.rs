@@ -63,7 +63,6 @@ pub(crate) fn initialize() -> Option<Controller> {
 }
 
 impl Controller {
-    #[cfg(feature = "sdk-test")]
     pub(crate) fn idle(&mut self) {
         let guard = Mask::acquire();
         guard.sleep();

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Contract tests: success text alone must never create a passing boot."""
-import sys
 from pathlib import Path
+import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -10,11 +10,11 @@ from boot_support.image import (
     MAX_MEMORY_MIB,
     MEMORY_PROFILES,
     OUTPUT,
-    V7_READ_MODE,
     image_directory,
     memory_supported,
 )
 from boot_support.runner import classify, guest_memory
+from boot_support.scenarios import MODES, reached
 
 
 class OutcomeTests(unittest.TestCase):
@@ -40,7 +40,6 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(MEMORY_PROFILES, (256, 512, 2048))
         for value in MEMORY_PROFILES:
             self.assertEqual(guest_memory({"memory_mib": value}), value)
-        # An image built before the profile flag keeps the reference machine.
         self.assertEqual(guest_memory({}), 256)
 
     def test_a_non_reference_profile_never_overwrites_the_reference_image(self):
@@ -49,37 +48,51 @@ class OutcomeTests(unittest.TestCase):
             self.assertEqual(image_directory("ok", value), OUTPUT / f"ok-{value}")
             self.assertNotEqual(image_directory("ok", value), image_directory("ok"))
 
-    def test_a_pinned_harness_refuses_a_profile_it_cannot_boot(self):
-        # These harnesses own QEMU and hardcode the reference size, so the image
-        # builder refuses any other profile for them instead of recording it.
-        for mode in ("terminal-test", "recovery-test", "terminal-v7"):
-            self.assertTrue(memory_supported(mode, 256))
-            for value in (512, 2048, 4096):
-                self.assertFalse(memory_supported(mode, value))
-        for mode in ("ok", "block-user"):
+    def test_memory_profile_bounds_and_declared_modes(self):
+        self.assertEqual(IMAGE_MODES, MODES)
+        self.assertIn("shell", MODES)
+        for mode in ("ok", "block-persist", "shell"):
             for value in MEMORY_PROFILES:
                 self.assertTrue(memory_supported(mode, value))
-        # The manual action and the profile suite reach up to the bitmap budget.
         self.assertTrue(memory_supported("ok", 4096))
         self.assertTrue(memory_supported("ok", 8192))
         self.assertTrue(memory_supported("ok", MAX_MEMORY_MIB))
         self.assertFalse(memory_supported("ok", MAX_MEMORY_MIB + 256))
-        self.assertFalse(memory_supported("ok", 1024 + 128))  # not a 256 MiB step
+        self.assertFalse(memory_supported("ok", 1024 + 128))
+        self.assertFalse(memory_supported("terminal-v7", 256))
 
-    def test_v7_read_is_an_image_profile_owned_by_its_qemu_harness(self):
-        from boot_support.scenarios import MODES
+    def test_shell_evidence_requires_interactive_output_and_clean_reclaim(self):
+        good = "\n".join(
+            [
+                "RusticOS v2 shell",
+                "rustic> help",
+                "Commands:",
+                "  uptime       Show kernel ticks since boot",
+                "rustic> echo hello-v2",
+                "hello-v2",
+                "rustic> ps",
+                "PID  STATE    PREEMPT  PROGRAM",
+                "1    running  0        supervisor",
+                "2    blocked  0        shell",
+                "rustic> uptime",
+                "uptime: 42 ticks",
+                "rustic> exit",
+                "shutting down...",
+                "RUSTIC SHELL stopped=1 reclaimed=1 free_before=60000 free_after=60000",
+                "RUSTIC SUCCESS component=boot build=abc",
+            ]
+        )
+        self.assertTrue(reached("shell", good))
+        for before, after in [
+            ("RusticOS v2 shell", "Other shell"),
+            ("\nhello-v2\n", "\nwrong\n"),
+            ("reclaimed=1", "reclaimed=0"),
+            ("free_after=60000", "free_after=59999"),
+            ("supervisor", "init"),
+        ]:
+            self.assertFalse(reached("shell", good.replace(before, after, 1)), before)
+        self.assertFalse(reached("shell", good + "\nRUSTIC PANIC"))
 
-        self.assertIn(V7_READ_MODE, IMAGE_MODES)
-        self.assertNotIn(V7_READ_MODE, MODES)
-        self.assertTrue(memory_supported(V7_READ_MODE, 256))
-        self.assertFalse(memory_supported(V7_READ_MODE, 512))
 
-
-class ModeFloorTests(unittest.TestCase):
-    def test_a_mode_with_a_documented_floor_raises_a_shorter_request(self):
-        """The suite's budget is a lower bound, never a ceiling for real work."""
-        from boot_support import runner
-        self.assertEqual(runner.MODE_FLOOR.get("block-user"), 90)
-        self.assertEqual(max(45, runner.MODE_FLOOR.get("block-user", 0)), 90)
-        self.assertEqual(max(120, runner.MODE_FLOOR.get("block-user", 0)), 120)
-        self.assertEqual(max(5, runner.MODE_FLOOR.get("ok", 0)), 5)
+if __name__ == "__main__":
+    unittest.main()

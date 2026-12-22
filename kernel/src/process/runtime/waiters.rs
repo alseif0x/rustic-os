@@ -3,6 +3,7 @@
 use super::manager::Manager;
 use rustic_abi::ipc::Error;
 use rustic_kernel::process::lifecycle::{CAPACITY, State};
+
 impl Manager {
     pub(super) fn refresh_waiters(&mut self) {
         for slot in 0..CAPACITY {
@@ -14,7 +15,6 @@ impl Manager {
             }
             let process = self.processes[slot].as_mut().unwrap();
             let result = match process.pending.expect("blocked process owns a wait") {
-                #[cfg(feature = "sdk-test")]
                 super::record::Pending::Console => {
                     if self.session.console != pid.0 {
                         rustic_abi::runtime::Error::Denied.code()
@@ -24,7 +24,6 @@ impl Manager {
                         continue;
                     }
                 }
-                #[cfg(feature = "sdk-test")]
                 super::record::Pending::Any {
                     handles,
                     count,

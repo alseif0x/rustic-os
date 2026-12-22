@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-#[cfg(feature = "sdk-test")]
-mod block_access;
-#[cfg(feature = "sdk-test")]
-pub(crate) use block_access::verify as verify_block;
 mod execution;
 mod faults;
 mod ipc;
 mod loading;
-#[cfg(feature = "sdk-test")]
 mod sdk;
-#[cfg(feature = "sdk-test")]
-mod staged;
 use super::{Error, manager::Manager};
 use crate::arch::{Serial, memory::Memory};
 use core::fmt::Write;
@@ -55,7 +48,6 @@ pub(crate) fn verify(memory: &mut Memory) {
     let preemptions = execution::verify(&mut manager, memory);
     let faults = faults::verify(&mut manager, memory);
     ipc::verify(&mut manager, memory);
-    #[cfg(feature = "sdk-test")]
     sdk::verify(&mut manager, memory);
     assert_eq!(memory.free_frames(), before);
     let mut serial = Serial::take().expect("process diagnostic owner");

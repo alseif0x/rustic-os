@@ -13,7 +13,6 @@ workspace = true
 
 [features]
 boot-image = ["dep:limine"]
-sdk-test = ["boot-image"]
 
 [dependencies]
 rustic-abi = { path = "../crates/abi" }

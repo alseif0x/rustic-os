@@ -80,9 +80,19 @@ def digest(path):
 
 def install():
     packages = [f"{name}={version}" for name, version in CONFIG["packages"].items()]
-    subprocess.run(["sudo", "apt-get", "update"], check=True)
+    retries = ["-o", "Acquire::Retries=3"]
+    subprocess.run(["sudo", "apt-get", *retries, "update"], check=True)
     subprocess.run(
-        ["sudo", "apt-get", "install", "-y", "--no-install-recommends", *packages],
+        [
+            "sudo",
+            "apt-get",
+            *retries,
+            "install",
+            "-y",
+            "--fix-missing",
+            "--no-install-recommends",
+            *packages,
+        ],
         check=True,
     )
 

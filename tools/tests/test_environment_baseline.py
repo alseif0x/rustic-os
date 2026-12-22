@@ -109,12 +109,29 @@ class BaselineApplication(unittest.TestCase):
                     patch("environment.subprocess.run") as run:
                 environment.install()
             update, install = run.call_args_list
-            self.assertEqual(update.args[0], ["sudo", "apt-get", "update"])
-            self.assertEqual(install.args[0][:5],
-                             ["sudo", "apt-get", "install", "-y", "--no-install-recommends"])
-            self.assertEqual(install.args[0][5:],
-                             [f"{name}={version}" for name, version in
-                              DOCUMENT["baselines"][release]["packages"].items()])
+            self.assertEqual(
+                update.args[0], ["sudo", "apt-get", "-o", "Acquire::Retries=3", "update"]
+            )
+            self.assertEqual(
+                install.args[0][:8],
+                [
+                    "sudo",
+                    "apt-get",
+                    "-o",
+                    "Acquire::Retries=3",
+                    "install",
+                    "-y",
+                    "--fix-missing",
+                    "--no-install-recommends",
+                ],
+            )
+            self.assertEqual(
+                install.args[0][8:],
+                [
+                    f"{name}={version}"
+                    for name, version in DOCUMENT["baselines"][release]["packages"].items()
+                ],
+            )
 
     def test_verify_accepts_each_reviewed_baseline(self):
         for release in ("24.04", "26.04"):

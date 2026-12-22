@@ -80,37 +80,6 @@ name = "rustic-abi"
 version = "0.1.0"
 
 [[package]]
-name = "rustic-block-probe"
-version = "0.1.0"
-dependencies = [
- "rustic-file-service",
- "rustic-fs",
- "rustic-sdk",
-]
-
-[[package]]
-name = "rustic-file-server"
-version = "0.1.0"
-dependencies = [
- "rustic-file-service",
- "rustic-fs",
- "rustic-sdk",
-]
-
-[[package]]
-name = "rustic-file-service"
-version = "0.1.0"
-dependencies = [
- "rustic-abi",
- "rustic-fs",
- "sha2",
-]
-
-[[package]]
-name = "rustic-fs"
-version = "0.1.0"
-
-[[package]]
 name = "rustic-kernel"
 version = "0.1.0"
 dependencies = [
@@ -124,7 +93,6 @@ name = "rustic-sdk"
 version = "0.1.0"
 dependencies = [
  "rustic-abi",
- "sha2",
 ]
 
 [[package]]
@@ -139,8 +107,6 @@ name = "rustic-shell"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
- "rustic-tasks-client",
- "rustic-tasks-contract",
 ]
 
 [[package]]
@@ -148,46 +114,6 @@ name = "rustic-supervisor"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
- "rustic-tasks-contract",
-]
-
-[[package]]
-name = "rustic-tasks"
-version = "0.1.0"
-dependencies = [
- "rustic-sdk",
- "rustic-tasks-contract",
-]
-
-[[package]]
-name = "rustic-tasks-client"
-version = "0.1.0"
-dependencies = [
- "rustic-sdk",
- "rustic-tasks-contract",
- "sha2",
-]
-
-[[package]]
-name = "rustic-tasks-contract"
-version = "0.1.0"
-
-[[package]]
-name = "rustic-utility"
-version = "0.1.0"
-dependencies = [
- "rustic-sdk",
- "rustic-tasks-client",
- "rustic-tasks-contract",
-]
-
-[[package]]
-name = "rustic-volume"
-version = "0.1.0"
-dependencies = [
- "rustic-abi",
- "rustic-fs",
- "sha2",
 ]
 
 [[package]]

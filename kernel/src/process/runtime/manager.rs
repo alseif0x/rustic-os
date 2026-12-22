@@ -15,28 +15,24 @@ use rustic_kernel::{
 };
 
 pub(super) struct Manager {
-    #[cfg(feature = "sdk-test")]
     pub(super) session: super::native::Session,
-    #[cfg(feature = "sdk-test")]
-    pub(super) image_stage: super::native::staging::State,
     pub(super) table: Table,
     pub(super) processes: [Option<Process>; CAPACITY],
     pub(super) broker: Broker,
     pub(super) block: super::block::Service,
 }
+
 impl Manager {
     pub(super) fn new() -> Self {
         Self {
-            #[cfg(feature = "sdk-test")]
             session: Default::default(),
-            #[cfg(feature = "sdk-test")]
-            image_stage: Default::default(),
             table: Table::new(),
             processes: [const { None }; CAPACITY],
             broker: Broker::new(),
             block: super::block::Service::new(),
         }
     }
+
     pub(super) fn create(
         &mut self,
         memory: &mut Memory,
@@ -53,9 +49,7 @@ impl Manager {
             }
         };
         self.processes[slot] = Some(Process {
-            #[cfg(feature = "sdk-test")]
             parent: 0,
-            #[cfg(feature = "sdk-test")]
             program: 0,
             space: loaded.space,
             heap: Region::new(),
@@ -68,14 +62,17 @@ impl Manager {
         });
         Ok(pid)
     }
+
     pub(super) fn state(&self, pid: Pid) -> Result<State, Error> {
         Ok(self.table.state(pid)?)
     }
+
     pub(super) fn process(&self, pid: Pid) -> Result<&Process, Error> {
         Ok(self.processes[self.table.slot(pid)?]
             .as_ref()
             .expect("live slot owns process"))
     }
+
     /// Execute one event outside IRQ context, then apply lifecycle policy.
     pub(super) fn step(&mut self, memory: &mut Memory) -> Result<Option<Pid>, Error> {
         self.block.tick(memory);
@@ -92,11 +89,9 @@ impl Manager {
                 }
                 Action::Resume
             }
-            #[cfg(feature = "sdk-test")]
             128 if process.frame.call().0 == rustic_abi::runtime::CONTROL => {
                 self.control(pid, memory)
             }
-            #[cfg(feature = "sdk-test")]
             128 if (15..=19).contains(&process.frame.call().0) => super::native::dispatch(
                 process.frame.call().0,
                 process,
@@ -112,10 +107,6 @@ impl Manager {
                     error: event.error,
                     address: if vector == 14 { event.address } else { 0 },
                 };
-                #[cfg(feature = "sdk-test")]
-                if pid.0 == self.session.supervisor {
-                    self.clear_image_stage(memory);
-                }
                 self.finish(pid, exit)?;
                 return Ok(Some(pid));
             }
@@ -123,10 +114,6 @@ impl Manager {
         let process = self.processes[slot].as_mut().expect("scheduled process");
         match action {
             Action::Exit(code) => {
-                #[cfg(feature = "sdk-test")]
-                if pid.0 == self.session.supervisor {
-                    self.clear_image_stage(memory);
-                }
                 self.finish(pid, Exit::Code(code))?;
                 return Ok(Some(pid));
             }
@@ -138,10 +125,6 @@ impl Manager {
             Action::Resume => {}
         }
         if !process.frame.valid_user() {
-            #[cfg(feature = "sdk-test")]
-            if pid.0 == self.session.supervisor {
-                self.clear_image_stage(memory);
-            }
             self.finish(
                 pid,
                 Exit::Fault {
@@ -156,9 +139,9 @@ impl Manager {
         self.refresh_waiters();
         Ok(Some(pid))
     }
+
     fn finish(&mut self, pid: Pid, exit: Exit) -> Result<(), Error> {
         self.table.finish(pid, exit)?;
-        #[cfg(feature = "sdk-test")]
         if self.session.console == pid.0 {
             self.session.console = 0;
         }
@@ -171,9 +154,11 @@ impl Manager {
         self.refresh_waiters();
         Ok(())
     }
+
     pub(super) fn kill(&mut self, pid: Pid) -> Result<(), Error> {
         self.finish(pid, Exit::Killed)
     }
+
     pub(super) fn wait(&mut self, memory: &mut Memory, pid: Pid) -> Result<Option<Exit>, Error> {
         if !matches!(self.table.state(pid)?, State::Exited(_)) {
             return Ok(None);

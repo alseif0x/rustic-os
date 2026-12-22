@@ -36,7 +36,7 @@ impl<P: super::Progress> Rpc<P> {
         self.state.pending()
     }
     /// Authenticated IPC sender pinned by the last successful exchange. Boot-local.
-    pub(crate) fn responder(&self) -> u64 {
+    pub fn responder(&self) -> u64 {
         self.peer
     }
     pub fn failed(&self) -> bool {

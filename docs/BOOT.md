@@ -2,7 +2,7 @@
 
 # Booting RusticOS
 
-This experimental image targets the R0 virtual machine. Acceptance modes validate behavior and end the test. The [native terminal launcher](TERMINAL.md) provides an interactive session with a persistent dedicated disk. QEMU and host tools run on a reviewed Ubuntu amd64 baseline, 24.04 or 26.04, natively or through WSL2; another release is refused by the [development tools](DEVELOPMENT.md). The guest runs its own kernel.
+This experimental image targets the R0 virtual machine. Acceptance modes validate behavior and end the test; `mode=shell` boots the lean v2 supervisor and interactive serial shell. QEMU and host tools run on a reviewed Ubuntu amd64 baseline, 24.04 or 26.04, natively or through WSL2; another release is refused by the [development tools](DEVELOPMENT.md). The guest runs its own kernel.
 
 ## Run
 
@@ -46,16 +46,15 @@ python3 tools/boot.py test --timeout 30
 | memory-nx | #PF for prohibited execution, error 0x11 and expected CR2 | 39 | 1 |
 | memory-unmapped / memory-guard | #PF for absent address, error 0 and expected CR2 | 39 | 1 |
 | block-persist / block-readonly / block-error / block-timeout / block-missing | Driver assertions and independent disk oracle | 33 | 0 |
-| terminal-test | Real UART commands, utility faults/scopes, two boots and independent file-content oracle | 33 | 0 |
-| block-user / block-user-faults | Native ring 3 disk access, persistence or denials/recovery, independent disk oracle | 33 | 0 |
+| shell | Lean v2 supervisor + interactive serial shell (`help`, `echo`, `ps`, `uptime`, `exit`) and zero-leak reclaim | 33 | 0 |
 
-The isa-debug-exit device transforms the value written by the kernel into (value × 2) + 1; these codes are specific to the R0 test. Any unexpected combination returns 2. The full suite returns 0 only if all twenty-two cases match their expected results and markers. A firmware timeout before reaching the fixture does not pass the hang test. `ok` checks [interrupts and waits](INTERRUPTS.md), [memory](MEMORY.md), [ring 3 processes](PROCESSES.md), [IPC](IPC.md) and the [SDK](SDK.md) before SUCCESS. Separate [block scenarios](BLOCK.md) and [user-mode access scenarios](BLOCK-ACCESS.md) verify storage, caller isolation and restart persistence.
+The isa-debug-exit device transforms the value written by the kernel into (value × 2) + 1; these codes are specific to the R0 test. Any unexpected combination returns 2. The full M0 smoke suite returns 0 only if every mode matches its expected outcome and markers. A firmware timeout before reaching the fixture does not pass the hang test. `ok` checks [interrupts and waits](INTERRUPTS.md), [memory](MEMORY.md), [ring 3 processes](PROCESSES.md), [IPC](IPC.md) and the [SDK](SDK.md) before SUCCESS. Separate [block scenarios](BLOCK.md) verify kernel `virtio-blk` storage, error/timeout recovery, and restart persistence; [user-mode block access](BLOCK-ACCESS.md) documents the ring-3 block ABI.
 
 30 seconds is the initial local budget; CI uses 45 seconds to absorb runner variation. Early positive boots took around 4 seconds; the later IPC acceptance sample took 8.626 seconds including guest self-tests (see #34). These are configuration-specific observations, not universal performance targets. The host kills only the QEMU process created by that run, waits for it to exit and also removes it if the runner is interrupted.
 
 ## Evidence
 
-Each fixture directory retains image.json (versions/configuration, commit and checkout state, source identifier and hashes), kernel.elf, rustic-os.img, serial.log, qemu.log and result.json (command, duration, timeout and status). suite.json is written only after all twenty-two cases finish. Logs are reset for each run; previous success is not reused.
+Each fixture directory retains image.json (versions/configuration, commit and checkout state, source identifier and hashes), kernel.elf, rustic-os.img, serial.log, qemu.log and result.json (command, duration, timeout and status). suite.json is written only after all M0 suite cases finish. Logs are reset for each run; previous success is not reused.
 
 The direct build id identifies the kernel's Rust/assembly sources, shared ABI sources/manifests and build configuration; in the isolated executor it identifies the candidate commit. It does not replace the SHA-256 hash of the ELF or image. The image contains FAT filesystem timestamps: binary identity between rebuilds is not promised. The environment is also not hermetic because of the Ubuntu baseline and its transitive dependencies.
 
@@ -78,13 +77,6 @@ Licenses for Limine, the bindings, bitflags and Rust are included in the image. 
 
 ## Block-device scenarios
 
-The additional modes are `block-persist`, `block-readonly`, `block-error`, `block-timeout` and `block-missing`. They require successful guest checks (QEMU exit 33) plus the host oracle. Persistence starts two separate VMs with one freshly created disposable disk. Phase logs, selected disk bytes and hashes are retained; the sparse disk itself is removed. See [BLOCK.md](BLOCK.md) for the contract and limits.
+The block modes are `block-persist`, `block-readonly`, `block-error`, `block-timeout` and `block-missing`. They require successful guest checks (QEMU exit 33) plus the host oracle. Persistence starts two separate VMs with one freshly created disposable disk. Phase logs, selected disk bytes and hashes are retained; the sparse disk itself is removed. See [BLOCK.md](BLOCK.md) for the contract and limits.
 
-The recovery-test scenario combines [native operation recovery](FILE-RECOVERY.md), [workspace operations](FILE-OPERATIONS.md) and [owner-control races](FILE-CONTROL.md): 19 groups across 38 VM boots. It includes selected QEMU EIO cuts, discarded IPC replies, explicit format upgrades and revocation during pending I/O. It preserves recovery.json and the bounded files.bin oracle area. The separate two-VM `block-user` scenario also verifies [durable admission storage](FILE-ADMISSION.md), with four sequential test applications per boot and an independent reader for retained admitted/cancelled/committed records.
-
-## Per-mode acceptance evidence
-
-The suite also exports hash-bound `harness.json` acceptance for each completed
-mode, including failed outcome/fixture checks, and clears stale reports at suite
-start. Pre-result exceptions have no acceptance report. See [the harness evidence
-guide](JEV-HARNESS.md) for the contract and optional offline triage consumer.
+Pre-redesign V5/V7 recovery, admission, and JEV harness modes are retired in Architecture v2 M0 and preserved in Git tag `archive/pre-redesign-v7` (`b92e91e`). See [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md) for the M1–M5 roadmap.

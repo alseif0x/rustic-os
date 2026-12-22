@@ -1,90 +1,63 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded in-place quoting and escaping. Parse errors have no command effects.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    Quote,
-    Escape,
-    Arguments,
-    Encoding,
+//! Pure command parser for the v2 serial shell.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command<'a> {
+    Empty,
+    Help,
+    Echo(&'a str),
+    Ps,
+    Mem,
+    Uptime,
+    Exit,
+    Unknown(&'a str),
 }
-pub struct Args<'a> {
-    text: &'a [u8],
-    ranges: [(usize, usize); 16],
-    len: usize,
+
+pub fn parse(line: &str) -> Command<'_> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Command::Empty;
+    }
+    let (word, rest) = match trimmed.find(char::is_whitespace) {
+        Some(index) => (&trimmed[..index], trimmed[index..].trim_start()),
+        None => (trimmed, ""),
+    };
+    match word {
+        "help" if rest.is_empty() => Command::Help,
+        "echo" => Command::Echo(rest),
+        "ps" if rest.is_empty() => Command::Ps,
+        "mem" if rest.is_empty() => Command::Mem,
+        "uptime" if rest.is_empty() => Command::Uptime,
+        "exit" if rest.is_empty() => Command::Exit,
+        _ => Command::Unknown(trimmed),
+    }
 }
-impl<'a> Args<'a> {
-    pub fn len(&self) -> usize {
-        self.len
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_supported_commands_and_preserves_echo_payload() {
+        assert_eq!(parse(""), Command::Empty);
+        assert_eq!(parse("   \t\r\n "), Command::Empty);
+        assert_eq!(parse("help"), Command::Help);
+        assert_eq!(parse("  ps  "), Command::Ps);
+        assert_eq!(parse("mem"), Command::Mem);
+        assert_eq!(parse("uptime"), Command::Uptime);
+        assert_eq!(parse("exit"), Command::Exit);
+        assert_eq!(parse("echo"), Command::Echo(""));
+        assert_eq!(
+            parse("echo   hello-v2 world "),
+            Command::Echo("hello-v2 world")
+        );
     }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+
+    #[test]
+    fn rejects_unknown_commands_and_unexpected_arguments() {
+        assert_eq!(parse("bogus"), Command::Unknown("bogus"));
+        assert_eq!(parse("ps extra"), Command::Unknown("ps extra"));
+        assert_eq!(parse("exit now"), Command::Unknown("exit now"));
+        assert_eq!(parse("help me"), Command::Unknown("help me"));
     }
-    pub fn get(&self, n: usize) -> Option<&'a str> {
-        if n >= self.len {
-            return None;
-        }
-        let (a, b) = self.ranges[n];
-        core::str::from_utf8(&self.text[a..b]).ok()
-    }
-}
-pub fn parse(bytes: &mut [u8]) -> Result<Args<'_>, Error> {
-    if !bytes.is_ascii() {
-        return Err(Error::Encoding);
-    }
-    let mut ranges = [(0, 0); 16];
-    let (mut read, mut write, mut len) = (0, 0, 0);
-    while read < bytes.len() {
-        while read < bytes.len() && bytes[read] == b' ' {
-            read += 1;
-        }
-        if read == bytes.len() {
-            break;
-        }
-        if len == ranges.len() {
-            return Err(Error::Arguments);
-        }
-        let start = write;
-        let mut quote = 0;
-        while read < bytes.len() {
-            let b = bytes[read];
-            read += 1;
-            if quote == 0 && b == b' ' {
-                break;
-            }
-            if b == b'\'' || b == b'"' {
-                if quote == 0 {
-                    quote = b;
-                    continue;
-                }
-                if quote == b {
-                    quote = 0;
-                    continue;
-                }
-            }
-            if b == b'\\' && quote != b'\'' {
-                if read == bytes.len() {
-                    return Err(Error::Escape);
-                }
-                bytes[write] = match bytes[read] {
-                    b'n' => b'\n',
-                    b't' => b'\t',
-                    c => c,
-                };
-                read += 1;
-            } else {
-                bytes[write] = b;
-            }
-            write += 1;
-        }
-        if quote != 0 {
-            return Err(Error::Quote);
-        }
-        ranges[len] = (start, write);
-        len += 1;
-    }
-    Ok(Args {
-        text: &bytes[..write],
-        ranges,
-        len,
-    })
 }

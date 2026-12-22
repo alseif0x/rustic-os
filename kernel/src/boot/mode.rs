@@ -3,9 +3,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootMode {
     Ok,
-    Terminal,
-    TerminalInit,
-    TerminalV7,
+    Shell,
     Panic,
     Hang,
     Exception,
@@ -22,19 +20,13 @@ pub enum BootMode {
     BlockError,
     BlockTimeout,
     BlockMissing,
-    BlockUser,
-    BlockUserFaults,
 }
 
 impl BootMode {
     /// Reject all unsupported input instead of silently selecting success.
     pub fn parse(input: &[u8]) -> Option<Self> {
         match input {
-            b"mode=terminal" => Some(Self::Terminal),
-            b"mode=terminal-init" | b"mode=terminal-test" | b"mode=recovery-test" => {
-                Some(Self::TerminalInit)
-            }
-            b"mode=terminal-v7" => Some(Self::TerminalV7),
+            b"mode=shell" => Some(Self::Shell),
             b"mode=ok" => Some(Self::Ok),
             b"mode=panic" => Some(Self::Panic),
             b"mode=hang" => Some(Self::Hang),
@@ -52,8 +44,6 @@ impl BootMode {
             b"mode=block-error" => Some(Self::BlockError),
             b"mode=block-timeout" => Some(Self::BlockTimeout),
             b"mode=block-missing" => Some(Self::BlockMissing),
-            b"mode=block-user" => Some(Self::BlockUser),
-            b"mode=block-user-faults" => Some(Self::BlockUserFaults),
             _ => None,
         }
     }

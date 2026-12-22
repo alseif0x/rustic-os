@@ -2,8 +2,9 @@
 //! Opaque trusted executable catalog. Manifests request features, never mint authority.
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
-use rustic_abi::runtime::Error;
+use rustic_abi::runtime::{Error, SHELL, SUPERVISOR};
 use rustic_kernel::process::lifecycle::Pid;
+
 macro_rules! image {
     ($name:literal,$suffix:literal) => {
         include_bytes!(concat!(
@@ -14,36 +15,22 @@ macro_rules! image {
         ))
     };
 }
+
 pub(super) fn launch(
     manager: &mut Manager,
     memory: &mut Memory,
     program: u64,
 ) -> Result<Pid, Error> {
     let (manifest, name, elf): (&[u8], &str, &[u8]) = match program {
-        0 => (
+        SUPERVISOR => (
             image!("supervisor", ".manifest"),
             "supervisor.elf",
             image!("supervisor", ".elf"),
         ),
-        1 => (
-            image!("file-server", ".manifest"),
-            "file-server.elf",
-            image!("file-server", ".elf"),
-        ),
-        2 => (
+        SHELL => (
             image!("shell", ".manifest"),
             "shell.elf",
             image!("shell", ".elf"),
-        ),
-        3 => (
-            image!("utility", ".manifest"),
-            "utility.elf",
-            image!("utility", ".elf"),
-        ),
-        rustic_abi::runtime::TASKS => (
-            image!("tasks", ".manifest"),
-            "tasks.elf",
-            image!("tasks", ".elf"),
         ),
         _ => return Err(Error::Invalid),
     };

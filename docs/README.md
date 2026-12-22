@@ -1,72 +1,55 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# RusticOS documentation
+# RusticOS Documentation
 
-Start with the [project overview](../README.md) for current capabilities and the roadmap. These documents distinguish implemented contracts from proposed product architecture.
+Start with the [project overview](../README.md) and **[Architecture v2](ARCHITECTURE-V2.md)** for the current platform direction, milestone plan (**M0–M5**), and engineering rules. Every document below distinguishes currently implemented M0 kernel/SDK mechanisms from planned Architecture v2 milestones.
 
-## Build and run
+Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-format`) is preserved permanently in Git tag `archive/pre-redesign-v7` (`b92e91e`).
+
+## Architecture v2 & Decisions
+
+| Document | Status & Scope |
+| --- | --- |
+| [Architecture v2](ARCHITECTURE-V2.md) | Six architectural pillars, M0–M5 roadmap with exit criteria, four anti-bloat engineering rules, and traceability to `archive/pre-redesign-v7` |
+| [ADR-0004: Capability microkernel & SMP](architecture/ADR-0004-capability-microkernel-and-smp.md) | **Adopted (M1 target)** — SMP, ACPI/LAPIC/IOAPIC/TSC, kernel `alloc`, `SYSCALL/SYSRET`, `FXSAVE/XSAVE`, user threads, VMOs, zero-copy IPC, PCIe ECAM/MSI-X, Ring-3 isolated drivers |
+| [ADR-0005: VFS & `RusticFS` CoW](architecture/ADR-0005-vfs-and-rusticfs-cow.md) | **Adopted (M2 target)** — Ring-3 VFS, crash-safe `RusticFS` CoW (4 KiB blocks, extents/B-tree, checksums, O(1) workspace snapshots), `FAT32`, and `tmpfs` |
+| [ADR-0006: `RBus`, semantic UI & web](architecture/ADR-0006-rbus-semantic-ui-and-web.md) | **Adopted (M3–M5 target)** — Unified typed binary `RBus`, MCP over `virtio-vsock`/TLS, semantic-first Ring-3 compositor, and two-stage isolated native browser |
+| [ADR-0002: Shared authority & delegation](architecture/ADR-0002-authority-and-delegation.md) | **Active** — Kernel-authenticated identity, no fixed permission tiers, authority ≠ autonomy ≠ confirmation, scoped grants with TTL and revocation, manual-first recovery |
+| [ADR-0001: Kernel and boot](architecture/ADR-0001-kernel-and-boot.md) | *Partially superseded by ADR-0004* — Retains UEFI/Limine v3 boot, W^X paging, modular Rust rules, and diagnostic exit checks |
+| [ADR-0003: Bounded service schemas](architecture/ADR-0003-service-contracts.md) | *Superseded by ADR-0005 & ADR-0006* — Historical pre-redesign contract baseline |
+| [ADR template](architecture/ADR-template.md) | Template for new architecture decision records |
+| [Requirements v0.1](requirements-v0.1.md) | Historical requirements baseline (`R01`–`R12`, web contract `W1`–`W5`), mapped into M0–M5 in `ARCHITECTURE-V2.md` |
+
+## Build, Run & State
 
 | Guide | Purpose |
 | --- | --- |
-| [Development](DEVELOPMENT.md) | Reference environment, workspace layout and checks |
-| [Native terminal](TERMINAL.md) | Interactive commands, persistent disk, process control, permissions and recovery |
-| [Boot and VM tests](BOOT.md) | Build an image, run QEMU and interpret evidence |
-| [Isolated executor](EXECUTOR.md) | Test exact revisions with resource and network restrictions |
+| [Current work state](WORK-STATE.md) | Compact continuation checkpoint for active branch, milestones, and pinned baselines |
+| [Development and checks](DEVELOPMENT.md) | Pinned Ubuntu 24.04/26.04 environments, workspace layout, check commands, and `<5 min` PR CI structure |
+| [Boot and VM tests](BOOT.md) | Build UEFI images, run QEMU smoke/shell modes, and inspect verification evidence |
+| [Development orchestration](ORCHESTRATION.md) | Optional project-scoped Codex / Claude Code delegation roles and evidence rules |
 
-## Implemented kernel contracts
+## Implemented M0 Kernel & SDK Contracts
 
-| Contract | Scope |
-| --- | --- |
-| [Interrupts and time](INTERRUPTS.md) | Exceptions, timer IRQs, deadlines and emergency handling |
-| [Memory](MEMORY.md) | Frames, page tables, ownership and protection |
-| [Processes](PROCESSES.md) | ELF loading, user mode, scheduling and fault containment |
-| [Process ABI](PROCESS-ABI.md) | Calling convention, version, exit, identity and diagnostics |
-| [Native SDK and manifests](SDK.md) | Application entry, public IPC/block clients, versioned admission and runnable Rust templates |
-| [Block storage](BLOCK.md) | Bounded VirtIO I/O, DMA ownership, disposable disks and restart persistence |
-| [User-mode block access](BLOCK-ACCESS.md) | Copied asynchronous requests, scoped handles, cancellation and safe DMA lifetime |
-| [IPC](IPC.md) | Message format, handles, buffers, waits and resource lifetime |
-
-## Native service foundations
+These documents record the verified single-CPU M0 baseline that **M1** evolves into the multi-core capability kernel:
 
 | Contract | Scope |
 | --- | --- |
-| [Session runtime](NATIVE-RUNTIME.md) | Owned process/control calls, console, wait sets and bounded capacity |
-| [File service](FILES.md) | Original volume format, native protocol, scopes, persistence and explicit limits |
-| [Stable references and reads](FILES-READ.md) | Shared shell/client SDK, version-pinned ranges, SHA-256 and native contract evidence |
-| [V7 tracked writes](FILES-V7-WRITES.md) | Streamed profile-2 replacements up to 512 KiB in `mode=terminal-v7`, receipts, retry replay and the retained-record budget |
-| [Native authority](AUTHORITY.md) | Explicit client/helper subsets, shared revocation, moved handles and owner control under pressure |
-| [Workspace operations](FILE-OPERATIONS.md) | Completed replacements, scoped retries, original result lookup, explicit format upgrade and native fault evidence |
-| [Recoverable replacements](FILE-RECOVERY.md) | Atomic file/version receipts, bounded retries, identity, legacy upgrade and native I/O fault tests |
-| [Durable admission storage](FILE-ADMISSION.md) | Persistent pre-effect identity, cancellation records, explicit format-4 migration and restart evidence |
-| [Public admission API](FILE-ADMISSION-API.md) | Explicit durable preparation, status, execution and independent cancellation through SDK/terminal |
-| [Live execution control](FILE-ACTIVITY.md) | Authorized activity and stop requests while an explicit file execution has pending I/O |
-| [Scheduled execution](FILE-SCHEDULING.md) | Bounded background work, separate scheduling acknowledgements and explicit restart |
-| [Coherent observation](FILE-OBSERVATION.md) | One typed live-or-retained query, stable admission identity and shared manual/client semantics |
-| [Operation lifecycle v2](FILE-LIFECYCLE.md) | Stable logical IDs, honest terminal states and cancellation with independent authority |
-| [Native lifecycle negotiation](FILE-NEGOTIATION.md) | Versioned method selection, reviewed digests and current connection identity |
-| [Retained prevention causes](FILE-PREVENTION.md) | Explicit format-5 migration, immutable stop/conflict/authority causes and reboot evidence |
-| [Native capability discovery](DISCOVERY.md) | Which catalog methods a service implements on its mounted volume, with the bounds it enforces |
-| [Admission control](FILE-ADMISSION-CONTROL.md) | Pollable service admission, fresh execution authority and durable cleanup after owner revocation |
+| [Interrupts and time](INTERRUPTS.md) | CPU exceptions, emergency IST stack, PIC/PIT timer interrupts, and bounded waits |
+| [Memory](MEMORY.md) | Physical frame allocator, owned 4-level page tables, W^X protection, and user heap pages |
+| [Processes](PROCESSES.md) | Static ELF64 loading, Ring-3 execution, timer preemption, fault containment, and reclamation |
+| [Process ABI](PROCESS-ABI.md) | M0 `INT 0x80` calling convention, version queries, exit, identity, diagnostics, and heap mapping |
+| [IPC and handles](IPC.md) | Versioned messages, kernel-provided sender identity, opaque handles, rights attenuation, and closure |
+| [Block storage](BLOCK.md) | Bounded kernel `virtio-blk` driver, DMA ownership, disposable disks, and restart persistence |
+| [User-mode block access](BLOCK-ACCESS.md) | Copied asynchronous sector ABI, scoped handles, cancellation, and DMA lifetime rules |
+| [Native SDK and manifests](SDK.md) | Guest entry macro, manifest schema v2 (SHA-256 integrity), bounded heap, and typed IPC/block clients |
 
-## Requirements and design
-
-- [Experimental v0.1 requirements](requirements-v0.1.md): scope, reference profiles and acceptance scenarios.
-- [Kernel and boot decision](architecture/ADR-0001-kernel-and-boot.md): chosen architecture, alternatives and review conditions.
-- [Minimum shared authority decision](architecture/ADR-0002-authority-and-delegation.md): resource/action grants, session/helper scope, owner control and the removal of mandatory permission tiers; [20 reviewed cases](architecture/authority-cases.md) track runtime checks and remaining obligations.
-- [Shared service contracts](SERVICE-CONTRACTS.md): eight specified operations, executable schema/examples and generated descriptors; [ADR-0003](architecture/ADR-0003-service-contracts.md) explains the decision and [16 scenarios](architecture/service-contract-cases.md) assign future stateful/guest conformance.
-- [Agent integration proposal](architecture/agent-integration.md): service APIs, tools, MCP and proposed experiments.
-- [Systems roadmap and research agenda](architecture/systems-roadmap.md): stage gates, architectural gaps and bounded experiments for human/agent workflows.
-- [H1 file acceptance](FILE-FOUNDATION-ACCEPTANCE.md): original storage criteria, native/host evidence and the separate H2 lifecycle scope.
-- [Early browser feasibility](architecture/browser-feasibility.md): candidate investigation, runtime gaps and bounded experiment gates.
-- [Operation-boundary experiment](architecture/operation-model.md): finite host model of edit/revocation races and retry after a crash; not guest implementation evidence.
-- [ADR template](architecture/ADR-template.md): record a new architecture decision.
-- [Living implementation plan](https://github.com/alseif0x/rustic-os/issues/1): dependencies, milestones and completion evidence. Historical issue discussions may be in Spanish.
-
-## Contribute and distribute
+## Contribute & Distribute
 
 - [Contribution guide](../CONTRIBUTING.md)
 - [Engineering rules](../AGENTS.md)
 - [Licensing and provenance](LICENSING.md)
-- [Dependency inventory](dependencies.md)
+- [Dependency and tool inventory](dependencies.md)
+- [Living project issues](https://github.com/alseif0x/rustic-os/issues)
 
-The repository documentation is maintained in English. Test logs and issue records provide evidence for specific revisions; they do not establish capabilities beyond the documented configuration and limits.
+All maintained documentation is written in English. Documentation and design decisions never establish implementation; capability claims require revision-specific guest or host verification evidence.

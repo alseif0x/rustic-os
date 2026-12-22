@@ -2,7 +2,9 @@
 
 # ADR-0001: modular kernel and programmable services
 
-Date: 2026-09-09. Status: adopted to begin H0/H1 under the owner's delegation; documentation reviewed, with experimental validation originally assigned to #8/#10/#34. Resolves #3 based on the [requirements](../requirements-v0.1.md). Adoption of this decision alone does not establish an implemented kernel. Subsequent implementation evidence is recorded in those issues and the subsystem guides.
+> **Status (2026-12-22 — Partially superseded):** The single-CPU, static-table, kernel-resident-driver monolithic limits of this decision are superseded by [ADR-0004](ADR-0004-capability-microkernel-and-smp.md) as part of [RusticOS Architecture v2](../ARCHITECTURE-V2.md). UEFI/Limine v3 boot, HHDM 4-level W^X paging, modular Rust boundaries ([AGENTS.md](../../AGENTS.md)), and verifiable boot/fault diagnostics remain active baseline principles. The historical pre-redesign implementation is preserved at Git tag `archive/pre-redesign-v7` (`b92e91e`).
+
+Date: 2026-09-09. Original status: adopted to begin H0/H1 under the owner's delegation; documentation reviewed, with experimental validation originally assigned to #8/#10/#34. Resolves #3 based on the [requirements](../requirements-v0.1.md). Adoption of this decision alone does not establish an implemented kernel. Subsequent implementation evidence is recorded in those issues and the subsystem guides.
 
 ## Decision
 

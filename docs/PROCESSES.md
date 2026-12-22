@@ -23,7 +23,7 @@ There are no threads, fork, dynamic linking, TLS, signals, priorities, SMP,
 demand paging or per-process floating-point/SIMD state. Instructions in the last
 category fault the process rather than accidentally sharing extended registers.
 The initial integer-call protocol is in [PROCESS-ABI.md](PROCESS-ABI.md);
-[IPC, handles and buffer copying](IPC.md) are implemented. The [native runtime](NATIVE-RUNTIME.md) adds dormant provisioning and authenticated supervisor calls; broader service authority remains in #13. The GUI and agents will consume later services.
+[IPC, handles and buffer copying](IPC.md) are implemented. In Architecture v2 M1, static process ceilings, single-CPU execution, and missing threads/FP/SIMD are superseded by [ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md) (kernel `alloc`, SMP, user threads, `SYSCALL/SYSRET`, `FXSAVE/XSAVE`, VMOs).
 
 ## Separation of responsibilities
 

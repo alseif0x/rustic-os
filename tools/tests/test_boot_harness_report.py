@@ -97,28 +97,22 @@ class BootHarnessReportTests(unittest.TestCase):
         )
         self.assertEqual(report["observed_outcome"], "panic")
 
-    def test_block_and_aggregate_success_results_keep_native_shapes(self):
+    def test_block_and_shell_success_results_keep_native_shapes(self):
         block = self.result("success")
         block["block"] = {"selected_sectors": SECTORS, "separate_vm_boots": 2}
-        block_dir = self.write_mode("block-user", block)
+        block_dir = self.write_mode("block-persist", block)
         self.assertTrue(
             harness_report.write_report(
-                block_dir / "harness.json", str(uuid.uuid4()), "block-user", "success", block, True,
+                block_dir / "harness.json", str(uuid.uuid4()), "block-persist", "success", block, True,
             )["harness_passed"]
         )
-        for mode, key in (("terminal-test", "terminal"), ("recovery-test", "recovery")):
-            aggregate = self.result("success")
-            # Native terminal/recovery aggregates intentionally omit the
-            # timeout budget; the producer binds their identities without
-            # inventing fields that the importer will continue to reject.
-            aggregate.pop("timeout_seconds")
-            aggregate[key] = {"verified": True, "boots": 2}
-            directory = self.write_mode(mode, aggregate)
-            self.assertTrue(
-                harness_report.write_report(
-                    directory / "harness.json", str(uuid.uuid4()), mode, "success", aggregate, True,
-                )["harness_passed"]
-            )
+        shell = self.result("success")
+        shell_dir = self.write_mode("shell", shell)
+        self.assertTrue(
+            harness_report.write_report(
+                shell_dir / "harness.json", str(uuid.uuid4()), "shell", "success", shell, True,
+            )["harness_passed"]
+        )
 
     def test_suite_clears_stale_reports_and_retains_partial_failure(self):
         output = self.root / "boot"

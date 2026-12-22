@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Lean v2 bootstrap supervisor: launches the shell, serves bounded IPC queries,
+//! reaps children, and coordinates clean shutdown.
 #![no_std]
 #![forbid(unsafe_code)]
-pub mod actor;
-pub mod grant;
-pub mod image_pair;
-pub mod jobs;
-pub mod retention;
-pub mod revocation;
-pub mod shell_binding;
-pub mod storage_launch;
-pub mod tasks_owner;
-pub mod topology;
+
+pub mod control;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod services;
