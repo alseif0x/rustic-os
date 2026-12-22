@@ -523,10 +523,11 @@ fn egress_policy_enforces_strict_default_deny() {
         Err(NetError::EgressDenied)
     );
 
-    // Degenerate wildcard-free rule (host=None, ip=None) never permits anything.
+    // Degenerate wildcard-free rule (host=None, ip=None, ipv6=None) never permits anything.
     policy.allow(EgressRule {
         host: None,
         ip: None,
+        ipv6: None,
         protocol: Protocol::Https,
         port: 443,
     });
@@ -605,6 +606,115 @@ fn egress_policy_enforces_strict_default_deny() {
     assert!(policy.is_empty());
     assert_eq!(
         policy.check(Some("pkg.rustic.local"), None, Protocol::Https, 443),
+        Err(NetError::EgressDenied)
+    );
+}
+
+#[test]
+fn ipv6_ndp_icmpv6_echo_udpv6_dns_aaaa_and_ipv6_egress_policy() {
+    use rustic_net::{build_aaaa_query, format_ipv6, parse_aaaa_response, parse_ipv6_literal};
+
+    // 1. Two NetStacks exchange NDP NS/NA, ICMPv6 Echo Request/Reply, and UDPv6 frames.
+    let mut node_a = NetStack::new(NetConfig {
+        mac: [0x52, 0x54, 0x00, 0x00, 0x00, 0x0a],
+        ip: [10, 0, 2, 10],
+        netmask: [255, 255, 255, 0],
+        gateway: [10, 0, 2, 2],
+    });
+    let mut node_b = NetStack::new(NetConfig {
+        mac: [0x52, 0x54, 0x00, 0x00, 0x00, 0x0b],
+        ip: [10, 0, 2, 11],
+        netmask: [255, 255, 255, 0],
+        gateway: [10, 0, 2, 2],
+    });
+    let ll_a = node_a.ipv6_link_local();
+    let ll_b = node_b.ipv6_link_local();
+    assert_ne!(ll_a, ll_b);
+
+    // NDP resolution: A solicits B -> B answers with NA -> A populates ndp_cache.
+    node_a.send_ndp_solicit(ll_b).unwrap();
+    for frame in node_a.poll_tx_frames(1) {
+        node_b.on_rx_frame(&frame, 1);
+    }
+    let na_frames = node_b.poll_tx_frames(2);
+    assert_eq!(na_frames.len(), 1);
+    for frame in na_frames {
+        node_a.on_rx_frame(&frame, 2);
+    }
+    assert_eq!(
+        node_a.ndp_cache.get(&ll_b),
+        Some(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x0b])
+    );
+
+    // ICMPv6 Echo Request A -> B -> automatic Echo Reply B -> A.
+    node_a
+        .send_icmpv6_echo(ll_b, 0x4242, 1, b"rustic-v6")
+        .unwrap();
+    for frame in node_a.poll_tx_frames(3) {
+        node_b.on_rx_frame(&frame, 3);
+    }
+    for frame in node_b.poll_tx_frames(4) {
+        node_a.on_rx_frame(&frame, 4);
+    }
+    let (src_ip, id, seq, payload) = node_a.recv_icmpv6_echo_reply().unwrap();
+    assert_eq!(
+        (src_ip, id, seq, payload.as_slice()),
+        (ll_b, 0x4242, 1, b"rustic-v6".as_slice())
+    );
+
+    // UDPv6 A -> B delivery with strict checksum validation.
+    node_a
+        .send_udp_v6(ll_b, 41234, 5353, b"hello-udp6")
+        .unwrap();
+    for frame in node_a.poll_tx_frames(5) {
+        node_b.on_rx_frame(&frame, 5);
+    }
+    let (udp_src, src_port, body) = node_b.recv_udp_v6(5353).unwrap();
+    assert_eq!(
+        (udp_src, src_port, body.as_slice()),
+        (ll_a, 41234, b"hello-udp6".as_slice())
+    );
+
+    // 2. DNS AAAA query & response parser.
+    let q = build_aaaa_query(0xBEEF, "ipv6.rustic.test").unwrap();
+    assert_eq!(&q[0..2], &0xBEEFu16.to_be_bytes());
+    let target_v6 = parse_ipv6_literal("2001:db8::cafe:1").unwrap();
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&0xBEEFu16.to_be_bytes());
+    resp.extend_from_slice(&0x8180u16.to_be_bytes());
+    resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&q[12..]); // question
+    resp.extend_from_slice(&0xC00Cu16.to_be_bytes()); // name ptr
+    resp.extend_from_slice(&28u16.to_be_bytes()); // TYPE AAAA
+    resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+    resp.extend_from_slice(&300u32.to_be_bytes()); // TTL
+    resp.extend_from_slice(&16u16.to_be_bytes()); // RDLENGTH
+    resp.extend_from_slice(&target_v6);
+    let parsed_v6 = parse_aaaa_response(0xBEEF, &resp).unwrap();
+    assert_eq!(parsed_v6, target_v6);
+    assert_eq!(format_ipv6(parsed_v6), "2001:db8::cafe:1");
+
+    // 3. EgressPolicy default-deny for IPv6 targets.
+    let mut policy = EgressPolicy::new();
+    assert_eq!(
+        policy.check_v6(None, Some(target_v6), Protocol::Udp, 123),
+        Err(NetError::EgressDenied)
+    );
+    policy.allow(EgressRule::ipv6(target_v6, Protocol::Udp, 123));
+    assert_eq!(
+        policy.check_v6(None, Some(target_v6), Protocol::Udp, 123),
+        Ok(())
+    );
+    // IPv6 rule MUST NOT allow IPv4 or a different IPv6 address.
+    assert_eq!(
+        policy.check(None, Some([10, 0, 2, 2]), Protocol::Udp, 123),
+        Err(NetError::EgressDenied)
+    );
+    assert_eq!(
+        policy.check_v6(None, Some(ll_b), Protocol::Udp, 123),
         Err(NetError::EgressDenied)
     );
 }

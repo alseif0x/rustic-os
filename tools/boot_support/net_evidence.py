@@ -21,6 +21,7 @@ REQUIRED_TLS_REJECTIONS = (
 )
 _DHCP_INFO_RE = re.compile(r"net ip=10\.0\.2\.15 .*dhcp=1")
 _TRUST_LOADED_RE = re.compile(r"trust loaded epoch=[1-9][0-9]{8,} ca_bytes=[1-9][0-9]*")
+_NTP_SYNCED_RE = re.compile(r"ntp unix=[1-9][0-9]{8,}\.[0-9]{9} stratum=1")
 _RTC_TRUST_RE = re.compile(r"trust loaded epoch=[1-9][0-9]{8,} ca_bytes=[1-9][0-9]* rtc=1")
 _PKG_INSTALLED_RE = re.compile(r"installed demo 2\.0 snapshot=([^\s]+) files=1")
 _AGENT_OK_RE = re.compile(r"GUEST_AGENT ok action=vfs\.write path=/work/agent/task\.txt")
@@ -37,6 +38,7 @@ def verify_net_evidence(checks):
         "default_deny_egress",
         "dns_resolved",
         "dns_nxdomain",
+        "ntp_synced",
         "https_get_ok",
         "redirect_blocked",
         "cert_expired",
@@ -89,8 +91,12 @@ def verified(serial, records):
     if nx_idx == -1:
         return False
 
-    https_idx = serial.find("hello from rustic tls13 fixture", nx_idx)
-    if https_idx == -1 or "status=200" not in serial[nx_idx:https_idx]:
+    ntp_match = _NTP_SYNCED_RE.search(serial, nx_idx)
+    if ntp_match is None:
+        return False
+
+    https_idx = serial.find("hello from rustic tls13 fixture", ntp_match.end())
+    if https_idx == -1 or "status=200" not in serial[ntp_match.end() : https_idx]:
         return False
 
     # All four TLS/redirect enforcement rejections + multi-CA RTC + ECDSA P-256 + RSA-2048

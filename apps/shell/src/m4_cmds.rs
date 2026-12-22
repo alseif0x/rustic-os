@@ -49,7 +49,7 @@ fn parse_port(raw: &str, label: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("{label}: invalid port '{raw}'"))
 }
 
-/// Executes `net <info|load-trust|allow|clear|dns|get|post> ...` over `RBus`.
+/// Executes `net <info|load-trust|allow|clear|dns|ntp|get|post> ...` over `RBus`.
 pub fn cmd_net(
     args: &[String],
     rbus: &mut impl ShellRBus,
@@ -58,7 +58,7 @@ pub fn cmd_net(
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: net <info|load-trust|allow|clear|dns|get|post> ...",
+            "usage: net <info|load-trust|allow|clear|dns|ntp|get|post> ...",
         ));
     };
     let rest = &args[1..];
@@ -276,6 +276,58 @@ pub fn cmd_net(
                 .and_then(Value::as_str)
                 .unwrap_or("0.0.0.0");
             let line = format!("{host} -> {ip}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "ntp" => {
+            if rest.is_empty() || rest.len() > 2 {
+                return Err(String::from("usage: net ntp <server_ip> [port]"));
+            }
+            let server_ip = rest[0].as_str();
+            let port = match rest.get(1) {
+                Some(raw) => parse_port(raw, "net ntp")?,
+                None => 123,
+            };
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("ntp"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (
+                        String::from("server_ip"),
+                        Value::Str(String::from(server_ip)),
+                    ),
+                    (String::from("server_port"), Value::U64(u64::from(port))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net ntp: {server_ip}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "net ntp: {server_ip}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let unix_secs = resp
+                .payload
+                .get("unix_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let unix_nanos = resp
+                .payload
+                .get("unix_nanos")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let stratum = resp
+                .payload
+                .get("stratum")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("ntp unix={unix_secs}.{unix_nanos:09} stratum={stratum}\n");
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }

@@ -118,7 +118,7 @@ pub fn transport_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, segmen
     finish_checksum(sum)
 }
 
-fn accumulate_checksum(mut sum: u32, data: &[u8]) -> u32 {
+pub(crate) fn accumulate_checksum(mut sum: u32, data: &[u8]) -> u32 {
     let (chunks, remainder) = data.as_chunks::<2>();
     for &chunk in chunks {
         let word = u16::from_be_bytes(chunk);
@@ -130,7 +130,7 @@ fn accumulate_checksum(mut sum: u32, data: &[u8]) -> u32 {
     sum
 }
 
-fn finish_checksum(mut sum: u32) -> u16 {
+pub(crate) fn finish_checksum(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff).wrapping_add(sum >> 16);
     }

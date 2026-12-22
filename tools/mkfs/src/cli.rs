@@ -11,12 +11,12 @@ use crate::ops::{self, PkgFileSpec};
 
 const USAGE: &str = "\
 Usage:
-  rustic-mkfs format <image> --size-mib <N>
-  rustic-mkfs fsck <image>
-  rustic-mkfs inspect <image>
-  rustic-mkfs populate <image> --src <host-dir> [--dest /]
-  rustic-mkfs cat <image> <path>
-  rustic-mkfs snap-create <image> <name>
+  rustic-mkfs format <image> --size-mib <N> [--encrypt-key-hex <64hex> [--encrypt-salt-hex <64hex>]]
+  rustic-mkfs fsck <image> [--encrypt-key-hex <64hex>]
+  rustic-mkfs inspect <image> [--encrypt-key-hex <64hex>]
+  rustic-mkfs populate <image> --src <host-dir> [--dest /] [--encrypt-key-hex <64hex>]
+  rustic-mkfs cat <image> <path> [--encrypt-key-hex <64hex>]
+  rustic-mkfs snap-create <image> <name> [--encrypt-key-hex <64hex>]
   rustic-mkfs pubkey --seed-hex <64hex> --out <path>
   rustic-mkfs pkg-sign <out.rpkg> --seed-hex <64hex> --name <name> --version <ver> --file <guest>=<host> [--exec-file <guest>=<host>]...
 ";
@@ -28,25 +28,32 @@ pub enum Command {
     Format {
         image: PathBuf,
         size_mib: u64,
+        encrypt_key_hex: Option<String>,
+        encrypt_salt_hex: Option<String>,
     },
     Fsck {
         image: PathBuf,
+        encrypt_key_hex: Option<String>,
     },
     Inspect {
         image: PathBuf,
+        encrypt_key_hex: Option<String>,
     },
     Populate {
         image: PathBuf,
         src: PathBuf,
         dest: String,
+        encrypt_key_hex: Option<String>,
     },
     Cat {
         image: PathBuf,
         path: String,
+        encrypt_key_hex: Option<String>,
     },
     SnapCreate {
         image: PathBuf,
         name: String,
+        encrypt_key_hex: Option<String>,
     },
     Pubkey {
         seed_hex: String,
@@ -75,17 +82,31 @@ where
     match subcmd.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "format" => parse_format(&rest),
-        "fsck" => parse_single_image("fsck", &rest).map(|image| Command::Fsck { image }),
-        "inspect" => parse_single_image("inspect", &rest).map(|image| Command::Inspect { image }),
-        "populate" => parse_populate(&rest),
-        "cat" => parse_two_positional("cat", &rest).map(|(image, path)| Command::Cat {
-            image: PathBuf::from(image),
-            path,
+        "fsck" => parse_single_image("fsck", &rest).map(|(image, encrypt_key_hex)| Command::Fsck {
+            image,
+            encrypt_key_hex,
         }),
-        "snap-create" => {
-            parse_two_positional("snap-create", &rest).map(|(image, name)| Command::SnapCreate {
+        "inspect" => {
+            parse_single_image("inspect", &rest).map(|(image, encrypt_key_hex)| Command::Inspect {
+                image,
+                encrypt_key_hex,
+            })
+        }
+        "populate" => parse_populate(&rest),
+        "cat" => {
+            parse_two_positional("cat", &rest).map(|(image, path, encrypt_key_hex)| Command::Cat {
                 image: PathBuf::from(image),
-                name,
+                path,
+                encrypt_key_hex,
+            })
+        }
+        "snap-create" => {
+            parse_two_positional("snap-create", &rest).map(|(image, name, encrypt_key_hex)| {
+                Command::SnapCreate {
+                    image: PathBuf::from(image),
+                    name,
+                    encrypt_key_hex,
+                }
             })
         }
         "pubkey" => parse_pubkey(&rest),
@@ -94,25 +115,72 @@ where
     }
 }
 
-fn parse_single_image(cmd: &str, args: &[String]) -> Result<PathBuf, MkfsError> {
-    if args.len() != 1 || args[0].starts_with('-') {
-        return Err(MkfsError::Usage(format!("{cmd} expects exactly <image>")));
+fn parse_single_image(cmd: &str, args: &[String]) -> Result<(PathBuf, Option<String>), MkfsError> {
+    let mut image: Option<PathBuf> = None;
+    let mut encrypt_key_hex: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--encrypt-key-hex" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from("--encrypt-key-hex requires a value"))
+            })?;
+            encrypt_key_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--encrypt-key-hex=") {
+            encrypt_key_hex = Some(String::from(val));
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(MkfsError::Usage(format!("unknown flag '{arg}' for {cmd}")));
+        } else if image.is_none() {
+            image = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(MkfsError::Usage(format!("{cmd} expects exactly <image>")));
+        }
     }
-    Ok(PathBuf::from(&args[0]))
+    let image = image.ok_or_else(|| MkfsError::Usage(format!("{cmd} expects exactly <image>")))?;
+    Ok((image, encrypt_key_hex))
 }
 
-fn parse_two_positional(cmd: &str, args: &[String]) -> Result<(String, String), MkfsError> {
-    if args.len() != 2 || args[0].starts_with('-') {
+fn parse_two_positional(
+    cmd: &str,
+    args: &[String],
+) -> Result<(String, String, Option<String>), MkfsError> {
+    let mut pos: Vec<String> = Vec::new();
+    let mut encrypt_key_hex: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--encrypt-key-hex" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from("--encrypt-key-hex requires a value"))
+            })?;
+            encrypt_key_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--encrypt-key-hex=") {
+            encrypt_key_hex = Some(String::from(val));
+            idx += 1;
+        } else if (arg.starts_with('-') && pos.is_empty()) || arg.starts_with("--") {
+            return Err(MkfsError::Usage(format!("unknown flag '{arg}' for {cmd}")));
+        } else {
+            pos.push(arg.clone());
+            idx += 1;
+        }
+    }
+    if pos.len() != 2 {
         return Err(MkfsError::Usage(format!(
             "{cmd} expects exactly two positional arguments"
         )));
     }
-    Ok((args[0].clone(), args[1].clone()))
+    Ok((pos[0].clone(), pos[1].clone(), encrypt_key_hex))
 }
 
 fn parse_format(args: &[String]) -> Result<Command, MkfsError> {
     let mut image: Option<PathBuf> = None;
     let mut size_mib: Option<u64> = None;
+    let mut encrypt_key_hex: Option<String> = None;
+    let mut encrypt_salt_hex: Option<String> = None;
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -125,6 +193,24 @@ fn parse_format(args: &[String]) -> Result<Command, MkfsError> {
             idx += 2;
         } else if let Some(val) = arg.strip_prefix("--size-mib=") {
             size_mib = Some(parse_u64_flag("--size-mib", val)?);
+            idx += 1;
+        } else if arg == "--encrypt-key-hex" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from("--encrypt-key-hex requires a value"))
+            })?;
+            encrypt_key_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--encrypt-key-hex=") {
+            encrypt_key_hex = Some(String::from(val));
+            idx += 1;
+        } else if arg == "--encrypt-salt-hex" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from("--encrypt-salt-hex requires a value"))
+            })?;
+            encrypt_salt_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--encrypt-salt-hex=") {
+            encrypt_salt_hex = Some(String::from(val));
             idx += 1;
         } else if arg.starts_with('-') {
             return Err(MkfsError::Usage(format!("unknown flag '{arg}' for format")));
@@ -141,13 +227,24 @@ fn parse_format(args: &[String]) -> Result<Command, MkfsError> {
     let image = image.ok_or_else(|| MkfsError::Usage(String::from("format requires <image>")))?;
     let size_mib =
         size_mib.ok_or_else(|| MkfsError::Usage(String::from("format requires --size-mib <N>")))?;
-    Ok(Command::Format { image, size_mib })
+    if encrypt_salt_hex.is_some() && encrypt_key_hex.is_none() {
+        return Err(MkfsError::Usage(String::from(
+            "--encrypt-salt-hex requires --encrypt-key-hex",
+        )));
+    }
+    Ok(Command::Format {
+        image,
+        size_mib,
+        encrypt_key_hex,
+        encrypt_salt_hex,
+    })
 }
 
 fn parse_populate(args: &[String]) -> Result<Command, MkfsError> {
     let mut image: Option<PathBuf> = None;
     let mut src: Option<PathBuf> = None;
     let mut dest = String::from("/");
+    let mut encrypt_key_hex: Option<String> = None;
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -170,6 +267,15 @@ fn parse_populate(args: &[String]) -> Result<Command, MkfsError> {
         } else if let Some(val) = arg.strip_prefix("--dest=") {
             dest = String::from(val);
             idx += 1;
+        } else if arg == "--encrypt-key-hex" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from("--encrypt-key-hex requires a value"))
+            })?;
+            encrypt_key_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--encrypt-key-hex=") {
+            encrypt_key_hex = Some(String::from(val));
+            idx += 1;
         } else if arg.starts_with('-') {
             return Err(MkfsError::Usage(format!(
                 "unknown flag '{arg}' for populate"
@@ -187,7 +293,12 @@ fn parse_populate(args: &[String]) -> Result<Command, MkfsError> {
     let image = image.ok_or_else(|| MkfsError::Usage(String::from("populate requires <image>")))?;
     let src =
         src.ok_or_else(|| MkfsError::Usage(String::from("populate requires --src <host-dir>")))?;
-    Ok(Command::Populate { image, src, dest })
+    Ok(Command::Populate {
+        image,
+        src,
+        dest,
+        encrypt_key_hex,
+    })
 }
 
 fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, MkfsError> {
@@ -359,20 +470,38 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
             out.write_all(USAGE.as_bytes())?;
             Ok(())
         }
-        Command::Format { image, size_mib } => {
-            let stats = ops::format_image(&image, size_mib)?;
+        Command::Format {
+            image,
+            size_mib,
+            encrypt_key_hex,
+            encrypt_salt_hex,
+        } => {
+            let stats = ops::format_image(
+                &image,
+                size_mib,
+                encrypt_key_hex.as_deref(),
+                encrypt_salt_hex.as_deref(),
+            )?;
             writeln!(
                 out,
-                "formatted {} ({} MiB, {} blocks, {} free)",
+                "formatted {} ({} MiB, {} blocks, {} free{})",
                 image.display(),
                 size_mib,
                 stats.total_blocks,
-                stats.free_blocks
+                stats.free_blocks,
+                if encrypt_key_hex.is_some() {
+                    ", encrypted=chacha20-poly1305"
+                } else {
+                    ""
+                }
             )?;
             Ok(())
         }
-        Command::Fsck { image } => {
-            let report = ops::fsck_image(&image)?;
+        Command::Fsck {
+            image,
+            encrypt_key_hex,
+        } => {
+            let report = ops::fsck_image(&image, encrypt_key_hex.as_deref())?;
             writeln!(
                 out,
                 "fsck ok: gen={} sb={} used={}/{} inodes={} extents={} snapshots={} verified_meta={} verified_data={}",
@@ -388,9 +517,17 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
             )?;
             Ok(())
         }
-        Command::Inspect { image } => ops::inspect_image(&image, out),
-        Command::Populate { image, src, dest } => {
-            let report = ops::populate_image(&image, &src, &dest)?;
+        Command::Inspect {
+            image,
+            encrypt_key_hex,
+        } => ops::inspect_image(&image, encrypt_key_hex.as_deref(), out),
+        Command::Populate {
+            image,
+            src,
+            dest,
+            encrypt_key_hex,
+        } => {
+            let report = ops::populate_image(&image, &src, &dest, encrypt_key_hex.as_deref())?;
             writeln!(
                 out,
                 "populated {}: dirs={} files={} bytes={} fsck_gen={}",
@@ -402,12 +539,20 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
             )?;
             Ok(())
         }
-        Command::Cat { image, path } => {
-            ops::cat_file(&image, &path, out)?;
+        Command::Cat {
+            image,
+            path,
+            encrypt_key_hex,
+        } => {
+            ops::cat_file(&image, &path, encrypt_key_hex.as_deref(), out)?;
             Ok(())
         }
-        Command::SnapCreate { image, name } => {
-            let snap = ops::create_snapshot(&image, &name)?;
+        Command::SnapCreate {
+            image,
+            name,
+            encrypt_key_hex,
+        } => {
+            let snap = ops::create_snapshot(&image, &name, encrypt_key_hex.as_deref())?;
             writeln!(
                 out,
                 "snapshot created: id={} name={} gen={} root_block={}",

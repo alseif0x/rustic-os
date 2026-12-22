@@ -15,6 +15,15 @@ use crate::frame::{
     TCP_FLAG_SYN, TcpHeader, encode_arp_reply, encode_arp_request, encode_ethernet, encode_ipv4,
     encode_tcp, encode_udp, parse_arp, parse_ethernet, parse_ipv4, parse_tcp, parse_udp,
 };
+use crate::ipv6::{
+    ETH_TYPE_IPV6, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, ICMPV6_NEIGHBOR_ADVERT,
+    ICMPV6_NEIGHBOR_SOLICIT, IP_PROTO_ICMPV6, IPV6_DEFAULT_HOP_LIMIT, NDP_FLAG_OVERRIDE,
+    NDP_FLAG_SOLICITED, NDP_HOP_LIMIT, encode_icmpv6_echo_reply, encode_icmpv6_echo_request,
+    encode_ipv6, encode_ndp_neighbor_advert, encode_ndp_neighbor_solicit, encode_udp_v6,
+    is_ipv6_multicast, is_ipv6_multicast_mac, link_local_from_mac, multicast_mac_for_ipv6,
+    parse_icmpv6_echo, parse_ipv6, parse_ndp_neighbor_advert, parse_ndp_neighbor_solicit,
+    parse_udp_v6, solicited_node_multicast_ip,
+};
 
 /// Maximum TCP segment payload size (MSS).
 pub const TCP_MSS: usize = 1400;
@@ -97,6 +106,20 @@ struct UdpDatagram {
     dst_port: u16,
     src_ip: [u8; 4],
     src_port: u16,
+    payload: Vec<u8>,
+}
+
+struct Udp6Datagram {
+    dst_port: u16,
+    src_ip: [u8; 16],
+    src_port: u16,
+    payload: Vec<u8>,
+}
+
+struct Icmpv6EchoReply {
+    src_ip: [u8; 16],
+    identifier: u16,
+    sequence: u16,
     payload: Vec<u8>,
 }
 
@@ -211,13 +234,23 @@ impl TcpConn {
     }
 }
 
-/// Sans-I/O Ethernet II / ARP / IPv4 / UDP / TCP stack.
+/// Sans-I/O Ethernet II / ARP / IPv4 / IPv6 / NDP / ICMPv6 / UDP / TCP stack.
 pub struct NetStack {
     config: NetConfig,
     /// Resolved IPv4-to-MAC ARP cache.
     pub arp_cache: BTreeMap<[u8; 4], [u8; 6]>,
     arp_last_req: BTreeMap<[u8; 4], u64>,
     pending_arp: Vec<PendingIpv4>,
+    /// Auto-derived RFC 4291 EUI-64 link-local IPv6 address (`fe80::/64`).
+    ipv6_link_local: [u8; 16],
+    /// Optional configured global/ULA IPv6 unicast address.
+    ipv6_global: Option<[u8; 16]>,
+    /// Optional IPv6 default gateway (typically link-local `fe80::...`).
+    ipv6_gateway: Option<[u8; 16]>,
+    /// Resolved IPv6-to-MAC Neighbor Discovery (NDP) cache.
+    pub ndp_cache: BTreeMap<[u8; 16], [u8; 6]>,
+    udp6_rx: VecDeque<Udp6Datagram>,
+    icmpv6_echo_rx: VecDeque<Icmpv6EchoReply>,
     tx_queue: Vec<Vec<u8>>,
     udp_rx: VecDeque<UdpDatagram>,
     tcp_conns: BTreeMap<TcpConnId, TcpConn>,
@@ -237,6 +270,12 @@ impl NetStack {
             arp_cache: BTreeMap::new(),
             arp_last_req: BTreeMap::new(),
             pending_arp: Vec::new(),
+            ipv6_link_local: link_local_from_mac(config.mac),
+            ipv6_global: None,
+            ipv6_gateway: None,
+            ndp_cache: BTreeMap::new(),
+            udp6_rx: VecDeque::new(),
+            icmpv6_echo_rx: VecDeque::new(),
             tx_queue: Vec::new(),
             udp_rx: VecDeque::new(),
             tcp_conns: BTreeMap::new(),
@@ -249,6 +288,85 @@ impl NetStack {
         }
     }
 
+    /// Returns the EUI-64 link-local IPv6 address derived from the NIC MAC.
+    pub const fn ipv6_link_local(&self) -> [u8; 16] {
+        self.ipv6_link_local
+    }
+
+    /// Returns the configured global IPv6 address, if any.
+    pub const fn ipv6_global(&self) -> Option<[u8; 16]> {
+        self.ipv6_global
+    }
+
+    /// Configures an optional global/ULA IPv6 address and default IPv6 gateway.
+    pub fn configure_ipv6(&mut self, global: Option<[u8; 16]>, gateway: Option<[u8; 16]>) {
+        self.ipv6_global = global;
+        self.ipv6_gateway = gateway;
+    }
+
+    /// Emits an RFC 4861 NDP Neighbor Solicitation to resolve `target`'s Ethernet MAC.
+    pub fn send_ndp_solicit(&mut self, target: [u8; 16]) -> Result<(), NetError> {
+        let src = self.ipv6_link_local;
+        let dst = solicited_node_multicast_ip(target);
+        let ns = encode_ndp_neighbor_solicit(src, dst, target, Some(self.config.mac));
+        let pkt = encode_ipv6(src, dst, IP_PROTO_ICMPV6, NDP_HOP_LIMIT, &ns)?;
+        self.tx_queue.push(encode_ethernet(
+            multicast_mac_for_ipv6(dst),
+            self.config.mac,
+            ETH_TYPE_IPV6,
+            &pkt,
+        ));
+        Ok(())
+    }
+
+    /// Sends one ICMPv6 Echo Request (`type = 128`) to `dst_ip`.
+    pub fn send_icmpv6_echo(
+        &mut self,
+        dst_ip: [u8; 16],
+        identifier: u16,
+        sequence: u16,
+        payload: &[u8],
+    ) -> Result<(), NetError> {
+        let src_ip = self.select_ipv6_src(dst_ip);
+        let echo = encode_icmpv6_echo_request(src_ip, dst_ip, identifier, sequence, payload);
+        let pkt = encode_ipv6(
+            src_ip,
+            dst_ip,
+            IP_PROTO_ICMPV6,
+            IPV6_DEFAULT_HOP_LIMIT,
+            &echo,
+        )?;
+        self.emit_ipv6_packet(dst_ip, pkt)
+    }
+
+    /// Pops the oldest received ICMPv6 Echo Reply `(src_ip, identifier, sequence, payload)`.
+    pub fn recv_icmpv6_echo_reply(&mut self) -> Option<([u8; 16], u16, u16, Vec<u8>)> {
+        self.icmpv6_echo_rx
+            .pop_front()
+            .map(|r| (r.src_ip, r.identifier, r.sequence, r.payload))
+    }
+
+    /// Sends one UDPv6 datagram to `(dst_ip, dst_port)` from `src_port`.
+    pub fn send_udp_v6(
+        &mut self,
+        dst_ip: [u8; 16],
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<(), NetError> {
+        let src_ip = self.select_ipv6_src(dst_ip);
+        let udp = encode_udp_v6(src_ip, dst_ip, src_port, dst_port, payload)?;
+        let pkt = encode_ipv6(src_ip, dst_ip, IP_PROTO_UDP, IPV6_DEFAULT_HOP_LIMIT, &udp)?;
+        self.emit_ipv6_packet(dst_ip, pkt)
+    }
+
+    /// Pops the oldest received UDPv6 datagram addressed to `local_port`.
+    pub fn recv_udp_v6(&mut self, local_port: u16) -> Option<([u8; 16], u16, Vec<u8>)> {
+        let pos = self.udp6_rx.iter().position(|d| d.dst_port == local_port)?;
+        let dgram = self.udp6_rx.remove(pos)?;
+        Some((dgram.src_ip, dgram.src_port, dgram.payload))
+    }
+
     /// Returns the interface configuration.
     pub const fn config(&self) -> NetConfig {
         self.config
@@ -258,6 +376,7 @@ impl NetStack {
     /// clearing stale ARP entries and pending packets.
     pub fn reconfigure(&mut self, config: NetConfig) {
         self.config = config;
+        self.ipv6_link_local = link_local_from_mac(config.mac);
         self.arp_cache.clear();
         self.arp_last_req.clear();
         self.pending_arp.clear();
@@ -520,12 +639,16 @@ impl NetStack {
         let Ok((eth, payload)) = parse_ethernet(eth_frame) else {
             return;
         };
-        if eth.dst_mac != self.config.mac && eth.dst_mac != BROADCAST_MAC {
+        if eth.dst_mac != self.config.mac
+            && eth.dst_mac != BROADCAST_MAC
+            && !is_ipv6_multicast_mac(eth.dst_mac)
+        {
             return;
         }
         match eth.ethertype {
             ETH_TYPE_ARP => self.handle_arp(payload, now_tick),
             ETH_TYPE_IPV4 => self.handle_ipv4(eth.src_mac, payload, now_tick),
+            ETH_TYPE_IPV6 => self.handle_ipv6(eth.src_mac, payload),
             _ => {}
         }
     }
@@ -1295,6 +1418,188 @@ impl NetStack {
             &tcp_bytes,
         )?;
         self.queue_ipv4(dst_ip, ipv4, now_tick)
+    }
+
+    fn is_own_ipv6(&self, ip: [u8; 16]) -> bool {
+        ip == self.ipv6_link_local || self.ipv6_global == Some(ip)
+    }
+
+    fn select_ipv6_src(&self, dst_ip: [u8; 16]) -> [u8; 16] {
+        // Use link-local for fe80::/10 or link-local multicast; prefer global otherwise.
+        let is_link_local = dst_ip[0] == 0xfe && (dst_ip[1] & 0xc0) == 0x80;
+        let is_ll_mcast = dst_ip[0] == 0xff && (dst_ip[1] & 0x0f) <= 0x02;
+        if is_link_local || is_ll_mcast {
+            self.ipv6_link_local
+        } else {
+            self.ipv6_global.unwrap_or(self.ipv6_link_local)
+        }
+    }
+
+    fn emit_ipv6_packet(&mut self, dst_ip: [u8; 16], ipv6_pkt: Vec<u8>) -> Result<(), NetError> {
+        if is_ipv6_multicast(dst_ip) {
+            self.tx_queue.push(encode_ethernet(
+                multicast_mac_for_ipv6(dst_ip),
+                self.config.mac,
+                ETH_TYPE_IPV6,
+                &ipv6_pkt,
+            ));
+            return Ok(());
+        }
+        let next_hop = if (dst_ip[0] == 0xfe && (dst_ip[1] & 0xc0) == 0x80)
+            || self.ndp_cache.contains_key(&dst_ip)
+        {
+            dst_ip
+        } else if let Some(gw) = self.ipv6_gateway {
+            gw
+        } else {
+            return Err(NetError::NoRoute);
+        };
+        let Some(&dst_mac) = self.ndp_cache.get(&next_hop) else {
+            let _ = self.send_ndp_solicit(next_hop);
+            return Err(NetError::NoRoute);
+        };
+        self.tx_queue.push(encode_ethernet(
+            dst_mac,
+            self.config.mac,
+            ETH_TYPE_IPV6,
+            &ipv6_pkt,
+        ));
+        Ok(())
+    }
+
+    fn handle_ipv6(&mut self, src_mac: [u8; 6], payload: &[u8]) {
+        let Ok((hdr, body)) = parse_ipv6(payload) else {
+            return;
+        };
+        let accepted_dst = self.is_own_ipv6(hdr.dst_ip)
+            || hdr.dst_ip == solicited_node_multicast_ip(self.ipv6_link_local)
+            || self
+                .ipv6_global
+                .is_some_and(|g| hdr.dst_ip == solicited_node_multicast_ip(g))
+            || is_ipv6_multicast(hdr.dst_ip);
+        if !accepted_dst {
+            return;
+        }
+        if src_mac != BROADCAST_MAC && !is_ipv6_multicast(hdr.src_ip) && hdr.src_ip != [0u8; 16] {
+            self.ndp_cache.entry(hdr.src_ip).or_insert(src_mac);
+        }
+        match hdr.next_header {
+            IP_PROTO_ICMPV6 => self.handle_icmpv6(src_mac, &hdr, body),
+            IP_PROTO_UDP if self.is_own_ipv6(hdr.dst_ip) || is_ipv6_multicast(hdr.dst_ip) => {
+                if let Ok((udp, data)) = parse_udp_v6(hdr.src_ip, hdr.dst_ip, body) {
+                    if self.udp6_rx.len() >= MAX_UDP_RX_QUEUE {
+                        self.udp6_rx.pop_front();
+                    }
+                    self.udp6_rx.push_back(Udp6Datagram {
+                        dst_port: udp.dst_port,
+                        src_ip: hdr.src_ip,
+                        src_port: udp.src_port,
+                        payload: data.to_vec(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_icmpv6(&mut self, src_mac: [u8; 6], hdr: &crate::ipv6::Ipv6Header, body: &[u8]) {
+        if body.is_empty() {
+            return;
+        }
+        match body[0] {
+            ICMPV6_ECHO_REQUEST => {
+                if let Ok(req) = parse_icmpv6_echo(hdr.src_ip, hdr.dst_ip, body) {
+                    let reply_src = if self.is_own_ipv6(hdr.dst_ip) {
+                        hdr.dst_ip
+                    } else {
+                        self.select_ipv6_src(hdr.src_ip)
+                    };
+                    let reply = encode_icmpv6_echo_reply(
+                        reply_src,
+                        hdr.src_ip,
+                        req.identifier,
+                        req.sequence,
+                        &req.payload,
+                    );
+                    if let Ok(pkt) = encode_ipv6(
+                        reply_src,
+                        hdr.src_ip,
+                        IP_PROTO_ICMPV6,
+                        IPV6_DEFAULT_HOP_LIMIT,
+                        &reply,
+                    ) {
+                        self.tx_queue.push(encode_ethernet(
+                            src_mac,
+                            self.config.mac,
+                            ETH_TYPE_IPV6,
+                            &pkt,
+                        ));
+                    }
+                }
+            }
+            ICMPV6_ECHO_REPLY => {
+                if let Ok(rep) = parse_icmpv6_echo(hdr.src_ip, hdr.dst_ip, body) {
+                    if self.icmpv6_echo_rx.len() >= MAX_UDP_RX_QUEUE {
+                        self.icmpv6_echo_rx.pop_front();
+                    }
+                    self.icmpv6_echo_rx.push_back(Icmpv6EchoReply {
+                        src_ip: hdr.src_ip,
+                        identifier: rep.identifier,
+                        sequence: rep.sequence,
+                        payload: rep.payload,
+                    });
+                }
+            }
+            ICMPV6_NEIGHBOR_SOLICIT => {
+                if let Ok(ns) = parse_ndp_neighbor_solicit(hdr, body)
+                    && self.is_own_ipv6(ns.target)
+                {
+                    if let Some(mac) = ns.src_mac {
+                        self.ndp_cache.insert(hdr.src_ip, mac);
+                    }
+                    let na_dst = if hdr.src_ip == [0u8; 16] {
+                        crate::ipv6::IPV6_ALL_NODES_MULTICAST
+                    } else {
+                        hdr.src_ip
+                    };
+                    let flags = if hdr.src_ip == [0u8; 16] {
+                        NDP_FLAG_OVERRIDE
+                    } else {
+                        NDP_FLAG_SOLICITED | NDP_FLAG_OVERRIDE
+                    };
+                    let dst_mac = if hdr.src_ip == [0u8; 16] {
+                        multicast_mac_for_ipv6(na_dst)
+                    } else {
+                        ns.src_mac.unwrap_or(src_mac)
+                    };
+                    let na = encode_ndp_neighbor_advert(
+                        ns.target,
+                        na_dst,
+                        flags,
+                        ns.target,
+                        Some(self.config.mac),
+                    );
+                    if let Ok(pkt) =
+                        encode_ipv6(ns.target, na_dst, IP_PROTO_ICMPV6, NDP_HOP_LIMIT, &na)
+                    {
+                        self.tx_queue.push(encode_ethernet(
+                            dst_mac,
+                            self.config.mac,
+                            ETH_TYPE_IPV6,
+                            &pkt,
+                        ));
+                    }
+                }
+            }
+            ICMPV6_NEIGHBOR_ADVERT => {
+                if let Ok(na) = parse_ndp_neighbor_advert(hdr, body)
+                    && let Some(mac) = na.tgt_mac
+                {
+                    self.ndp_cache.insert(na.target, mac);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

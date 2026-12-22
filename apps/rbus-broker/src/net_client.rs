@@ -27,6 +27,14 @@ pub struct HttpsResult {
     pub body: Vec<u8>,
 }
 
+/// Validated RFC 4330 SNTPv4 wall-clock sample returned by [`NetBackend::ntp_query`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NtpTime {
+    pub unix_secs: u64,
+    pub unix_nanos: u32,
+    pub stratum: u8,
+}
+
 /// Live network interface status reported by `net-srv` (`OP_INFO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetInfo {
@@ -79,6 +87,13 @@ pub trait NetBackend {
         path: &str,
         body: &[u8],
     ) -> Result<HttpsResult, NetCallError>;
+    fn ntp_query(
+        &mut self,
+        _server_ip: [u8; 4],
+        _server_port: u16,
+    ) -> Result<NtpTime, NetCallError> {
+        Err(NetCallError::new(RBusError::Unsupported, "ntp_unsupported"))
+    }
 }
 
 /// `net-srv` 64-byte IPC wire opcodes (must stay in lockstep with `apps/net-srv/src/wire.rs`).
@@ -90,6 +105,7 @@ pub const NET_OP_DNS_RESOLVE: u64 = 5;
 pub const NET_OP_HTTPS_REQUEST: u64 = 6;
 pub const NET_OP_INFO: u64 = 7;
 pub const NET_OP_EXIT: u64 = 8;
+pub const NET_OP_NTP_QUERY: u64 = 9;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -529,6 +545,38 @@ mod guest {
             Ok(HttpsResult {
                 status,
                 body: resp_body,
+            })
+        }
+
+        fn ntp_query(
+            &mut self,
+            server_ip: [u8; 4],
+            server_port: u16,
+        ) -> Result<NtpTime, NetCallError> {
+            let reply = self.rpc(
+                [
+                    NET_OP_NTP_QUERY,
+                    pack_ipv4(server_ip),
+                    u64::from(server_port),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let unix_nanos = u32::try_from(reply[2])
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let stratum = u8::try_from(reply[3])
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            Ok(NtpTime {
+                unix_secs: reply[1],
+                unix_nanos,
+                stratum,
             })
         }
     }

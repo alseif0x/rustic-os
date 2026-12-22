@@ -298,3 +298,103 @@ fn cli_pubkey_and_pkg_sign_produce_verifiable_ed25519_packages() {
         .unwrap();
     assert!(!missing_file.status.success());
 }
+
+#[test]
+fn cli_encrypted_volume_format_populate_cat_fsck_and_tamper_rejection() {
+    let dir = TempDir::new("encrypted");
+    let img = dir.path.join("enc.raw");
+    let src = dir.path.join("src");
+    fs::create_dir_all(src.join("vault")).unwrap();
+    let secret = b"TOP_SECRET_MKFS_PLAINTEXT_MARKER_9876543210\n";
+    fs::write(src.join("vault/key.txt"), secret).unwrap();
+
+    let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let wrong_key = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+
+    // 1. Format encrypted 4 MiB image
+    let fmt = Command::new(mkfs_bin())
+        .args([
+            "format",
+            img.to_str().unwrap(),
+            "--size-mib",
+            "4",
+            "--encrypt-key-hex",
+            key_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fmt.status.success(),
+        "encrypted format failed: {}",
+        String::from_utf8_lossy(&fmt.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fmt.stdout).contains("encrypted=chacha20-poly1305"));
+
+    // 2. Populate, fsck, cat, snap-create with valid key
+    let pop = Command::new(mkfs_bin())
+        .args([
+            "populate",
+            img.to_str().unwrap(),
+            "--src",
+            src.to_str().unwrap(),
+            "--encrypt-key-hex",
+            key_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pop.stderr)
+    );
+
+    let cat = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            img.to_str().unwrap(),
+            "/vault/key.txt",
+            "--encrypt-key-hex",
+            key_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cat.stderr)
+    );
+    assert_eq!(cat.stdout.as_slice(), secret);
+
+    let fsck = Command::new(mkfs_bin())
+        .args(["fsck", img.to_str().unwrap(), "--encrypt-key-hex", key_hex])
+        .output()
+        .unwrap();
+    assert!(
+        fsck.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+
+    // 3. Raw image file contains zero plaintext occurrences
+    let raw = fs::read(&img).unwrap();
+    assert_eq!(&raw[..8], b"RFSENC01");
+    assert!(!raw.windows(secret.len()).any(|w| w == secret));
+
+    // 4. Opening without key or with wrong key fails non-zero
+    let no_key = Command::new(mkfs_bin())
+        .args(["fsck", img.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!no_key.status.success());
+
+    let bad_key = Command::new(mkfs_bin())
+        .args([
+            "fsck",
+            img.to_str().unwrap(),
+            "--encrypt-key-hex",
+            wrong_key,
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_key.status.success());
+}

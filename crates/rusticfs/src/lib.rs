@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod block;
 pub mod btree;
 pub mod checksum;
+pub mod crypto_dev;
 pub mod error;
 pub mod format;
 pub mod fs;
@@ -22,6 +23,9 @@ pub mod snapshot;
 pub use crate::block::{BLOCK_SIZE, BlockDevice, MemoryBlockDevice};
 pub use crate::btree::FileKind;
 pub use crate::checksum::crc32c;
+pub use crate::crypto_dev::{
+    BLOCKS_PER_GROUP, ENC_MAGIC, ENC_VERSION, EncryptedBlockDevice, PHYSICAL_GROUP_STRIDE,
+};
 pub use crate::error::Error;
 pub use crate::format::MIN_BLOCKS;
 pub use crate::fs::{DirEntry, FsStats, FsckReport, RusticFs, Stat};
