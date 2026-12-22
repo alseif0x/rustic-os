@@ -4,7 +4,7 @@ use rustic_abi::hw::{
     VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
 use rustic_kernel::{
-    hw::{DMA_WINDOW_BASE, HwError, HwTable, MAX_DMA_PER_OWNER, MMIO_WINDOW_BASE},
+    hw::{DMA_WINDOW_BASE, FramebufferDesc, HwError, HwTable, MAX_DMA_PER_OWNER, MMIO_WINDOW_BASE},
     memory::PAGE_SIZE,
     pci::{Bar, BarKind, Bdf, PciDevice, VIRTIO_VENDOR_ID, VirtioPciCap},
 };
@@ -391,5 +391,95 @@ fn class_match_claims_nvme_controllers_independent_of_vendor_and_preserves_0xfff
     // Release frees both claims cleanly.
     table.release_device(1, h0).unwrap();
     table.release_device(2, h1).unwrap();
+    assert_eq!(table.live_counts(), (0, 0, 0));
+}
+
+#[test]
+fn framebuffer_registration_exclusive_mapping_and_teardown_prevent_leaks() {
+    let mut table = HwTable::new();
+    assert_eq!(table.framebuffer_info(), None);
+    assert_eq!(table.prepare_fb_map(10), Err(HwError::NotFound));
+
+    let desc = FramebufferDesc {
+        phys_base: 0xfd00_0000,
+        width: 1024,
+        height: 768,
+        pitch: 1024 * 4,
+        bpp: 32,
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+        size_bytes: 1024 * 4 * 768,
+    };
+    table.register_framebuffer(Some(desc));
+
+    let info = table.framebuffer_info().unwrap();
+    assert_eq!(info.width, 1024);
+    assert_eq!(info.height, 768);
+    assert_eq!(info.pitch, 1024 * 4);
+    assert_eq!(info.bpp, 32);
+    assert_eq!(
+        (info.red_shift, info.green_shift, info.blue_shift),
+        (16, 8, 0)
+    );
+    assert_eq!(info.flags, 0);
+    assert_eq!(info.size_bytes, 1024 * 4 * 768);
+
+    // Register a PCI device too and verify framebuffer VA avoids existing MMIO BAR ranges.
+    table.register_devices(vec![virtio_blk_device(7, 0x8001_0000)]);
+    let h = table
+        .find_and_claim(10, VIRTIO_VENDOR_ID, 0x1042, 0)
+        .unwrap();
+    let (bar_va, _, bar_pages) = table.prepare_mmio_map(10, h, 4).unwrap();
+    assert_eq!((bar_va, bar_pages), (MMIO_WINDOW_BASE, 4));
+
+    let expected_pages = desc.size_bytes.div_ceil(PAGE_SIZE);
+    let (fb_va, fb_phys, fb_pages) = table.prepare_fb_map(10).unwrap();
+    assert_eq!(fb_va, MMIO_WINDOW_BASE + 4 * PAGE_SIZE);
+    assert_eq!(fb_phys, desc.phys_base);
+    assert_eq!(fb_pages, expected_pages);
+    assert_eq!(table.live_counts(), (1, 2, 0));
+
+    // Exclusive single owner: second mapping by same or foreign owner returns Busy.
+    assert_eq!(table.prepare_fb_map(10), Err(HwError::Busy));
+    assert_eq!(table.prepare_fb_map(11), Err(HwError::Busy));
+
+    // Subsequent BAR map for the same owner avoids the active framebuffer VA range.
+    let (bar1_va, _, bar1_pages) = table.prepare_mmio_map(10, h, 1).unwrap();
+    assert_eq!(bar1_va, fb_va + fb_pages * PAGE_SIZE);
+    assert_eq!(bar1_pages, 1);
+    assert_eq!(table.live_counts(), (1, 3, 0));
+
+    // Rollback of a foreign owner does nothing; rollback of owner releases the framebuffer.
+    table.rollback_fb_map(11, fb_va);
+    assert_eq!(table.live_counts(), (1, 3, 0));
+    table.rollback_fb_map(10, fb_va);
+    assert_eq!(table.live_counts(), (1, 2, 0));
+
+    // Re-map cleanly into the freed gap.
+    let (fb_va2, _, fb_pages2) = table.prepare_fb_map(10).unwrap();
+    assert_eq!((fb_va2, fb_pages2), (fb_va, expected_pages));
+    assert_eq!(table.live_counts(), (1, 3, 0));
+
+    // Closing owner returns both BARs and framebuffer range in mmio_va_pages and zeroes counts.
+    let (bdfs, mut mmio_ranges, dma) = table.close_owner(10);
+    mmio_ranges.sort_unstable();
+    assert_eq!(bdfs.len(), 1);
+    assert!(dma.is_empty());
+    assert_eq!(
+        mmio_ranges,
+        vec![(bar_va, 4), (fb_va2, expected_pages), (bar1_va, 1)]
+    );
+    assert_eq!(table.live_counts(), (0, 0, 0));
+
+    // Another owner can map the framebuffer after teardown.
+    let (new_va, new_phys, new_pages) = table.prepare_fb_map(20).unwrap();
+    assert_eq!(
+        (new_va, new_phys, new_pages),
+        (MMIO_WINDOW_BASE, desc.phys_base, expected_pages)
+    );
+    assert_eq!(table.live_counts(), (0, 1, 0));
+    let (_, teardown_mmio, _) = table.close_owner(20);
+    assert_eq!(teardown_mmio, vec![(MMIO_WINDOW_BASE, expected_pages)]);
     assert_eq!(table.live_counts(), (0, 0, 0));
 }

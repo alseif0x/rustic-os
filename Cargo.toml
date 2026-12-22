@@ -25,9 +25,11 @@ members = [
     "apps/rbus-broker",
     "apps/mcp-adapter",
     "apps/net-srv",
+    "apps/compositor",
     "apps/disk-probe",
     "apps/edit",
     "apps/guest-agent",
+    "apps/browser-tab",
     "tools/xtask",
     "tools/mkfs",
 ]

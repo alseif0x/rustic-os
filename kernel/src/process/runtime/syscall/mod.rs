@@ -55,7 +55,7 @@ pub(super) fn dispatch(
             ));
         }
         30..=35 => return thread::dispatch(number, process, memory),
-        36..=41 => {
+        36..=43 => {
             return Action::Return(hw::dispatch(number, process, owner, hw, mcfg, memory));
         }
         _ => abi::NOT_SUPPORTED,

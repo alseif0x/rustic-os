@@ -3,8 +3,8 @@
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
 use rustic_abi::runtime::{
-    Error, MCP_ADAPTER, NET_SRV, NVME_DRV, RBUS_BROKER, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV,
-    VIRTIO_NET_DRV, VIRTIO_RNG_DRV, VIRTIO_VSOCK_DRV,
+    COMPOSITOR, Error, MCP_ADAPTER, NET_SRV, NVME_DRV, RBUS_BROKER, SHELL, SUPERVISOR, VFS_SRV,
+    VIRTIO_BLK_DRV, VIRTIO_NET_DRV, VIRTIO_RNG_DRV, VIRTIO_VSOCK_DRV,
 };
 use rustic_kernel::process::lifecycle::Pid;
 
@@ -80,6 +80,11 @@ pub(in super::super) fn launch(
             "nvme-drv.elf",
             image!("nvme-drv", ".elf"),
         ),
+        COMPOSITOR => (
+            image!("compositor", ".manifest"),
+            "compositor.elf",
+            image!("compositor", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
     let available = match program {
@@ -92,7 +97,7 @@ pub(in super::super) fn launch(
         .map_err(|_| Error::Full)?;
     if matches!(
         program,
-        VIRTIO_BLK_DRV | VIRTIO_VSOCK_DRV | VIRTIO_RNG_DRV | VIRTIO_NET_DRV | NVME_DRV
+        VIRTIO_BLK_DRV | VIRTIO_VSOCK_DRV | VIRTIO_RNG_DRV | VIRTIO_NET_DRV | NVME_DRV | COMPOSITOR
     ) {
         manager.grant_device_cap(pid).map_err(|_| Error::Invalid)?;
     }

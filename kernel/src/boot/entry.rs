@@ -44,9 +44,10 @@ pub(crate) fn run() -> ! {
     let mut memory = arch::memory::Memory::initialize(layout, adapter::memory_regions())
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
     match mode {
-        BootMode::Shell | BootMode::Rbus | BootMode::Net => {
+        BootMode::Shell | BootMode::Rbus | BootMode::Net | BootMode::Desktop => {
             let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
-            crate::process::shell(&mut memory, &mut interrupts, mcfg_entries)
+            let fb = adapter::framebuffer(layout.hhdm);
+            crate::process::shell(&mut memory, &mut interrupts, mcfg_entries, fb)
         }
         BootMode::Nvme => {
             let (_, mcfg_entries) = parse_acpi_tables(&mut memory);

@@ -2,7 +2,7 @@
 use rustic_abi::{application, block, hw::*, ipc, memory, process, runtime, thread, vmo};
 
 #[test]
-fn hw_numbers_occupy_36_to_41_without_colliding() {
+fn hw_numbers_occupy_36_to_43_without_colliding() {
     assert_eq!(
         [
             PCI_FIND,
@@ -11,8 +11,10 @@ fn hw_numbers_occupy_36_to_41_without_colliding() {
             MMIO_MAP,
             DMA_ALLOC,
             DEVICE_RELEASE,
+            FB_INFO,
+            FB_MAP,
         ],
-        [36, 37, 38, 39, 40, 41]
+        [36, 37, 38, 39, 40, 41, 42, 43]
     );
     let existing = [
         process::QUERY,
@@ -54,7 +56,7 @@ fn hw_numbers_occupy_36_to_41_without_colliding() {
     ];
     for number in existing {
         assert!(
-            !(PCI_FIND..=DEVICE_RELEASE).contains(&number),
+            !(PCI_FIND..=FB_MAP).contains(&number),
             "reused syscall number {number}"
         );
     }
@@ -62,6 +64,7 @@ fn hw_numbers_occupy_36_to_41_without_colliding() {
     assert_eq!(application::DEVICE, 1 << 5);
     assert_ne!(application::KNOWN & application::DEVICE, 0);
     assert_eq!(runtime::VIRTIO_BLK_DRV, 2);
+    assert_eq!(runtime::COMPOSITOR, 11);
 }
 
 #[test]
@@ -228,4 +231,75 @@ fn domain_three_handles_and_hw_windows_decode_as_success() {
     assert_eq!(Error::decode(0x5000_0000), Ok(0x5000_0000));
     assert_eq!(Error::decode(Error::Busy.code()), Err(Error::Busy));
     assert_eq!(Error::decode(Error::Denied.code()), Err(Error::Denied));
+}
+
+#[test]
+fn framebuffer_info_round_trips_and_rejects_malformed_wire_bytes() {
+    assert_eq!(FramebufferInfo::ENCODED_LEN, 32);
+
+    let gop32 = FramebufferInfo {
+        width: 1024,
+        height: 768,
+        pitch: 1024 * 4,
+        bpp: 32,
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+        flags: 0,
+        size_bytes: 1024 * 4 * 768,
+    };
+    let encoded = gop32.encode();
+    assert_eq!(&encoded[17..24], &[0u8; 7]);
+    assert_eq!(FramebufferInfo::decode(&encoded), Ok(gop32));
+
+    let gop24 = FramebufferInfo {
+        width: 640,
+        height: 480,
+        pitch: 640 * 3 + 16,
+        bpp: 24,
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+        flags: 1,
+        size_bytes: (640 * 3 + 16) * 480,
+    };
+    assert_eq!(FramebufferInfo::decode(&gop24.encode()), Ok(gop24));
+
+    // Wrong length -> Error::Size.
+    assert_eq!(
+        FramebufferInfo::decode(&encoded[..FramebufferInfo::ENCODED_LEN - 1]),
+        Err(Error::Size)
+    );
+    let oversized = [0u8; FramebufferInfo::ENCODED_LEN + 1];
+    assert_eq!(FramebufferInfo::decode(&oversized), Err(Error::Size));
+
+    // Non-zero reserved byte -> Error::Protocol.
+    let mut bad = encoded;
+    bad[17] = 1;
+    assert_eq!(FramebufferInfo::decode(&bad), Err(Error::Protocol));
+
+    // Unsupported bpp -> Error::Protocol.
+    let mut bad = encoded;
+    bad[12] = 16;
+    assert_eq!(FramebufferInfo::decode(&bad), Err(Error::Protocol));
+
+    // Zero dimensions -> Error::Protocol.
+    let mut bad = encoded;
+    bad[0..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(FramebufferInfo::decode(&bad), Err(Error::Protocol));
+
+    // Pitch smaller than width * (bpp / 8) -> Error::Protocol.
+    let mut bad = encoded;
+    bad[8..12].copy_from_slice(&(1024u32 * 4 - 4).to_le_bytes());
+    assert_eq!(FramebufferInfo::decode(&bad), Err(Error::Protocol));
+
+    // size_bytes smaller than pitch * height -> Error::Protocol.
+    let mut bad = encoded;
+    bad[24..32].copy_from_slice(&(1024u64 * 4 * 768 - 1).to_le_bytes());
+    assert_eq!(FramebufferInfo::decode(&bad), Err(Error::Protocol));
+
+    // Channel shift >= 32 -> Error::Protocol.
+    let mut bad = encoded;
+    bad[13] = 32;
+    assert_eq!(FramebufferInfo::decode(&bad), Err(Error::Protocol));
 }

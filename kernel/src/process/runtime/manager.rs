@@ -13,7 +13,7 @@ use alloc::{vec, vec::Vec};
 use rustic_abi::thread::MAIN_TID;
 use rustic_kernel::{
     acpi::McfgEntry,
-    hw::HwTable,
+    hw::{FramebufferDesc, HwTable},
     ipc::Broker,
     memory::vmo::VmoTable,
     pci::PciDevice,
@@ -53,6 +53,10 @@ impl Manager {
     pub(super) fn attach_pci(&mut self, devices: Vec<PciDevice>, mcfg: Vec<McfgEntry>) {
         self.hw.register_devices(devices);
         self.mcfg = mcfg;
+    }
+
+    pub(super) fn attach_framebuffer(&mut self, fb: Option<FramebufferDesc>) {
+        self.hw.register_framebuffer(fb);
     }
 
     pub(super) fn grant_device_cap(&mut self, pid: Pid) -> Result<(), Error> {

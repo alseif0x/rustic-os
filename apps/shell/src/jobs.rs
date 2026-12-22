@@ -3,11 +3,15 @@
 
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
-use rustic_sdk::abi::supervisor;
+use rustic_sdk::{
+    abi::supervisor,
+    rbus::{DEFAULT_BOOT_GEN, SubjectId},
+};
 
 use crate::{
     commands::{ChildStatus, SupervisorClient},
     fs_cmds::{ShellVfs, resolve_path},
+    rbus_cmds::ShellRBus,
 };
 
 /// Canonical VFS path of the standalone disk-resident TUI text editor.
@@ -224,6 +228,35 @@ pub fn cmd_kill(
         .map_err(|_| format!("kill: refused or failed for pid={pid}"))?;
     jobs.remove_pid(pid);
     let msg = format!("killed pid={pid}\n");
+    out.extend_from_slice(msg.as_bytes());
+    Ok(())
+}
+
+/// Waits for a background child process to exit, reaps it via `supervisor::WAIT_CHILD`,
+/// removes it from the job table, and revokes any scoped `RBus` grants for its PID.
+pub fn cmd_wait(
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(String::from("usage: wait <pid>"));
+    }
+    let pid: u64 = args[0]
+        .parse()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("wait: invalid pid '{}'", args[0]))?;
+    let (exit_kind, exit_code) = sup
+        .wait_child(pid)
+        .map_err(|_| format!("wait: refused or failed for pid={pid}"))?;
+    jobs.remove_pid(pid);
+    if rbus.available() {
+        let _ = rbus.revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, pid));
+    }
+    let msg = format!("pid={pid} exited ({})\n", format_exit(exit_kind, exit_code));
     out.extend_from_slice(msg.as_bytes());
     Ok(())
 }

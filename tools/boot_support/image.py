@@ -121,6 +121,7 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
                 "mcp-adapter",
                 "net-srv",
                 "nvme-drv",
+                "compositor",
             )
         },
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),

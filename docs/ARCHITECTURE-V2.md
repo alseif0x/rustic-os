@@ -2,7 +2,7 @@
 
 # RusticOS Architecture v2
 
-Status: **Adopted reset baseline (2026-12-22)** on branch `redesign/v2`. **M0** is in progress; **M1–M5** are planned architecture milestones and are **not yet implemented**.
+Status: **Architecture v2 Master Plan complete (M0–M5 implemented and verified, 2026-12-22)** on branch `redesign/v2` (PR #122). Stage 2 Servo integration remains a documented post-M5 milestone gated by [SERVO-READINESS.md](SERVO-READINESS.md).
 
 ## Why Architecture v2
 
@@ -101,8 +101,8 @@ Arrows indicate provided substrate support. The kernel never depends on the user
 | **M1** | **Multi-Core Capability Kernel, Threads, Zero-Copy IPC & Ring-3 `virtio-blk`** | Kernel `alloc` + dynamic quota-bounded tables; `SYSCALL/SYSRET`; `FXSAVE/XSAVE`; ACPI `MADT`/`MCFG` + `LAPIC`/`IOAPIC`/`TSC` + SMP boot (`>=2` vCPUs); user threads; VMOs + zero-copy IPC rings + handle transfer; PCIe ECAM + MSI-X + Ring-3 isolated VirtIO 1.0 `virtio-blk` passing persistence/fault checks. | **Complete** |
 | **M2** | **VFS + `RusticFS` CoW + `FAT32` + `std` Runtime + Disk ELF + Real Shell/Editor** | Ring-3 VFS mounting `RusticFS` (4 KiB blocks, extents/B-tree, checksums, multi-GiB files, O(1) snapshots/rollback, crash-safe dual-root commits), `FAT32`, and `tmpfs`; `x86_64-unknown-rustic` `alloc`/`std` toolchain target; disk-loaded ELF64 execution; real shell (pipes, jobs, history) and terminal text editor. | **Complete** |
 | **M3** | **`RBus` + Authority/Snapshots + MCP over `virtio-vsock` + First Dual Human/Agent OS** | Typed binary `RBus` over shared-memory IPC (`list`/`describe`/`call`/`state`/`events`/audit); `ADR-0002` scoped grants + TTL + O(1) revocation bound to `RusticFS` O(1) workspace snapshots; external MCP adapter over `virtio-vsock`/TLS; verified dual human + external AI agent workspace mission with denial, conflict safety, live revocation, and manual recovery. | **Complete** |
-| **M4** | **Networking/TLS + Guest Agent + Signed Atomic Packages + Bare-Metal Reference Drivers** | Ring-3 `virtio-net` + `smoltcp` + DNS + `rustls` TLS 1.3 + `virtio-rng`/hardware entropy + scoped egress; optional guest-native agent over `RBus`/HTTPS; cryptographically signed packages with atomic CoW snapshot rollback; bare-metal reference Ring-3 drivers (NVMe/AHCI, xHCI, physical NIC, UEFI GOP) verified on a named physical profile. | **Complete** |
-| **M5** | **Semantic Desktop Compositor + Isolated Native Browser** | Ring-3 `virtio-gpu`/GOP compositor + input + `cosmic-text`; semantic UI tree/actions exposed on `RBus` + bounded authorized capture; Stage 1 process-per-tab native Rust browser passing W1–W5 (`HTML/CSS`, `Unicode`, `JS`, `Forms`, `HTTPS`); documented Stage 2 Servo readiness gate. | **In progress** |
+| **M4** | **Networking/TLS + Guest Agent + Signed Atomic Packages + Bare-Metal Reference Drivers** | Ring-3 `virtio-net` + pure IPv4/UDP/DNS/TCP/HTTP + pure RFC 8446 TLS 1.3 (`crates/crypto`, `crates/net`) + `virtio-rng` entropy + default-deny `EgressPolicy`; optional disk-resident guest-native agent (`/bin/guest-agent.elf`) over `RBus`/HTTPS; Ed25519-signed atomic packages (`crates/pkg`) with CoW snapshot rollback; bare-metal Ring-3 PCIe NVMe 1.4 (`nvme-drv`) & UEFI GOP hardware capabilities. | **Complete** |
+| **M5** | **Semantic Desktop Compositor + Isolated Native Browser** | Ring-3 UEFI GOP compositor (`apps/compositor` + `crates/ui`) with original multi-script Unicode bitmap rasterizer (ASCII, Spanish/Latin-1, Greek, CJK); semantic UI tree/actions exposed on `RBus` (`ui.*`) + bounded authorized capture; Stage 1 process-per-tab isolated native Rust browser (`crates/web` + `/bin/browser-tab.elf`) passing **W1–W5** (`HTML/CSS`, `Unicode`, `JS`, `Forms`, `HTTPS`) live in `-smp 2` UEFI QEMU (`mode=desktop`); documented Stage 2 Servo readiness gate ([SERVO-READINESS.md](SERVO-READINESS.md)). | **Complete** |
 
 ## Four Anti-Bloat Engineering Rules
 

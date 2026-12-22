@@ -12,7 +12,7 @@ from . import harness_report
 from .image import OUTPUT, build, memory_supported
 from .scenarios import EXPECTED, reached
 
-MODE_FLOOR = {}
+MODE_FLOOR = {"desktop": 90, "net": 60}
 SMP_CPUS = 2
 
 
@@ -43,7 +43,15 @@ def guest_memory(metadata):
 
 
 def run(image, timeout, memory=None):
-    from . import block_runner, net_runner, nvme_runner, rbus_runner, shell_runner, vfs_runner
+    from . import (
+        block_runner,
+        desktop_runner,
+        net_runner,
+        nvme_runner,
+        rbus_runner,
+        shell_runner,
+        vfs_runner,
+    )
     from .block_evidence import MODES as BLOCK_MODES
 
     metadata = json.loads((Path(image).resolve().parent / "image.json").read_text())
@@ -51,6 +59,11 @@ def run(image, timeout, memory=None):
         not memory_supported(metadata["mode"], memory) or memory != guest_memory(metadata)
     ):
         raise RuntimeError(f"{metadata['mode']} cannot run the {memory} MiB profile")
+    timeout = max(timeout, MODE_FLOOR.get(metadata["mode"], 0))
+    if metadata["mode"] == "desktop":
+        return desktop_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
     if metadata["mode"] == "net":
         return net_runner.run(
             image, timeout, classify=classify, guest_memory=guest_memory, memory=memory

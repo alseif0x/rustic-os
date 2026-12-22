@@ -9,7 +9,7 @@ pub(super) mod wait;
 use super::{manager::Manager, record::Process, syscall::Action};
 use crate::arch::{interrupts, memory::Memory, pcie};
 use alloc::vec::Vec;
-use rustic_kernel::acpi::McfgEntry;
+use rustic_kernel::{acpi::McfgEntry, hw::FramebufferDesc};
 pub(super) use session::Session;
 
 pub(super) fn dispatch(
@@ -35,6 +35,7 @@ pub(crate) fn run(
     memory: &mut Memory,
     interrupts: &mut interrupts::Controller,
     mcfg: Vec<McfgEntry>,
+    framebuffer: Option<FramebufferDesc>,
 ) -> ! {
     // Enumerate PCIe devices before recording `before` so permanent ECAM bus
     // mappings in PML4 slot 480 do not pollute session frame accounting.
@@ -42,6 +43,7 @@ pub(crate) fn run(
     let before = memory.free_frames();
     let mut manager = Manager::new();
     manager.attach_pci(pci_devices, mcfg);
+    manager.attach_framebuffer(framebuffer);
     let pid = catalog::launch(&mut manager, memory, rustic_abi::runtime::SUPERVISOR)
         .expect("supervisor executable");
     manager.session.supervisor = pid.0;

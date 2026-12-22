@@ -84,7 +84,7 @@ impl LineEditor {
             0x01 => self.move_home(),
             0x05 => self.move_end(),
             0x04 => self.delete(),
-            0x20..=0x7e => self.insert_ascii(byte),
+            0x20..=0x7e | 0x80..=0xbf | 0xc2..=0xf4 => self.insert_byte(byte),
             _ => LineEvent::Ignore,
         }
     }
@@ -157,7 +157,7 @@ impl LineEditor {
         }
     }
 
-    fn insert_ascii(&mut self, byte: u8) -> LineEvent {
+    fn insert_byte(&mut self, byte: u8) -> LineEvent {
         if self.buf.len() >= MAX_LINE {
             return LineEvent::Ignore;
         }
@@ -178,13 +178,18 @@ impl LineEditor {
             return LineEvent::Ignore;
         }
         self.history_index = None;
-        if self.cursor == self.buf.len() {
-            self.buf.pop();
-            self.cursor -= 1;
+        let old_end = self.cursor;
+        let mut start = self.cursor - 1;
+        while start > 0 && is_utf8_cont(self.buf[start]) {
+            start -= 1;
+        }
+        let single_ascii_at_end =
+            old_end == self.buf.len() && old_end - start == 1 && self.buf[start] < 0x80;
+        self.buf.drain(start..old_end);
+        self.cursor = start;
+        if single_ascii_at_end {
             LineEvent::Backspace
         } else {
-            self.cursor -= 1;
-            self.buf.remove(self.cursor);
             LineEvent::Redraw
         }
     }
@@ -194,7 +199,11 @@ impl LineEditor {
             return LineEvent::Ignore;
         }
         self.history_index = None;
-        self.buf.remove(self.cursor);
+        let mut end = self.cursor + 1;
+        while end < self.buf.len() && is_utf8_cont(self.buf[end]) {
+            end += 1;
+        }
+        self.buf.drain(self.cursor..end);
         LineEvent::Redraw
     }
 
@@ -203,6 +212,9 @@ impl LineEditor {
             return LineEvent::Ignore;
         }
         self.cursor -= 1;
+        while self.cursor > 0 && is_utf8_cont(self.buf[self.cursor]) {
+            self.cursor -= 1;
+        }
         LineEvent::Redraw
     }
 
@@ -211,6 +223,9 @@ impl LineEditor {
             return LineEvent::Ignore;
         }
         self.cursor += 1;
+        while self.cursor < self.buf.len() && is_utf8_cont(self.buf[self.cursor]) {
+            self.cursor += 1;
+        }
         LineEvent::Redraw
     }
 
@@ -244,11 +259,11 @@ impl LineEditor {
             Some(idx) => idx - 1,
         };
         self.history_index = Some(next_idx);
-        let bytes = self.history[next_idx].as_bytes();
-        self.buf.clear();
-        self.buf
-            .extend_from_slice(&bytes[..bytes.len().min(MAX_LINE)]);
-        self.cursor = self.buf.len();
+        load_into(
+            &mut self.buf,
+            &mut self.cursor,
+            self.history[next_idx].as_bytes(),
+        );
         LineEvent::Redraw
     }
 
@@ -259,24 +274,17 @@ impl LineEditor {
         if idx + 1 < self.history.len() {
             let next_idx = idx + 1;
             self.history_index = Some(next_idx);
-            let bytes = self.history[next_idx].as_bytes();
-            self.buf.clear();
-            self.buf
-                .extend_from_slice(&bytes[..bytes.len().min(MAX_LINE)]);
-            self.cursor = self.buf.len();
+            load_into(
+                &mut self.buf,
+                &mut self.cursor,
+                self.history[next_idx].as_bytes(),
+            );
         } else {
             self.history_index = None;
             let draft = core::mem::take(&mut self.draft);
-            self.load_bytes(&draft);
+            load_into(&mut self.buf, &mut self.cursor, &draft);
         }
         LineEvent::Redraw
-    }
-
-    fn load_bytes(&mut self, bytes: &[u8]) {
-        self.buf.clear();
-        let take = bytes.len().min(MAX_LINE);
-        self.buf.extend_from_slice(&bytes[..take]);
-        self.cursor = self.buf.len();
     }
 
     fn record_current_in_history(&mut self) {
@@ -292,7 +300,6 @@ impl LineEditor {
 
     /// Returns the current buffer contents as a UTF-8 slice.
     pub fn as_str(&self) -> &str {
-        // Every accepted byte is verified printable ASCII (0x20..=0x7e).
         core::str::from_utf8(&self.buf).unwrap_or("")
     }
 
@@ -316,6 +323,20 @@ impl LineEditor {
     }
 }
 
+const fn is_utf8_cont(byte: u8) -> bool {
+    (byte & 0xc0) == 0x80
+}
+
+fn load_into(buf: &mut Vec<u8>, cursor: &mut usize, bytes: &[u8]) {
+    buf.clear();
+    let mut take = bytes.len().min(MAX_LINE);
+    while take > 0 && take < bytes.len() && is_utf8_cont(bytes[take]) {
+        take -= 1;
+    }
+    buf.extend_from_slice(&bytes[..take]);
+    *cursor = buf.len();
+}
+
 /// Formats an ANSI line redraw sequence placing the cursor at `editor.cursor()`.
 pub fn format_redraw(prompt: &str, line: &str, cursor: usize) -> String {
     let mut seq = String::with_capacity(prompt.len() + line.len() + 16);
@@ -323,7 +344,7 @@ pub fn format_redraw(prompt: &str, line: &str, cursor: usize) -> String {
     seq.push_str(prompt);
     seq.push_str(line);
     seq.push_str("\x1b[K");
-    let tail = line.len().saturating_sub(cursor);
+    let tail = line.get(cursor..).map_or(0, |s| s.chars().count());
     if tail > 0 {
         let _ = write!(seq, "\x1b[{tail}D");
     }
@@ -543,5 +564,23 @@ mod tests {
         }
         assert_eq!(editor.feed(b'b'), LineEvent::Ignore);
         assert_eq!(editor.as_str().len(), MAX_LINE);
+    }
+
+    #[test]
+    fn preserves_utf8_multibyte_input_and_backspace() {
+        let mut editor = LineEditor::new();
+        let cmd = "ui action 1 5 set_value \"hola España\"";
+        feed_bytes(&mut editor, cmd.as_bytes());
+        assert_eq!(editor.as_str(), cmd);
+        assert_eq!(editor.feed(b'\n'), LineEvent::Submit);
+        assert_eq!(editor.history(), vec![cmd]);
+        editor.clear();
+
+        feed_bytes(&mut editor, "ñ!".as_bytes());
+        assert_eq!(editor.as_str(), "ñ!");
+        assert_eq!(editor.feed(0x7f), LineEvent::Backspace);
+        assert_eq!(editor.as_str(), "ñ");
+        assert_eq!(editor.feed(0x7f), LineEvent::Redraw);
+        assert_eq!(editor.as_str(), "");
     }
 }

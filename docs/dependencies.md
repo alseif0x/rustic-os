@@ -2,9 +2,9 @@
 
 # Dependency and Tool Inventory
 
-Updated: 2026-12-22 (Architecture v2 M0 reset). Reviewed by the implementing agent; no independent audit. Complements [LICENSING.md](LICENSING.md).
+Updated: 2026-12-22 (Architecture v2 M0–M5 complete). Reviewed by the implementing agent; no independent audit. Complements [LICENSING.md](LICENSING.md).
 
-`Cargo.lock` contains only the 7 original Apache-2.0 workspace packages plus `limine 0.5.0`, `bitflags 2.13.1`, and the reviewed `sha2 =0.11.0` dependency graph below. Original RusticOS code is Apache-2.0; third-party crates retain their own licenses. The UEFI boot image includes Limine's `BOOTX64.EFI`, the kernel ELF (with separately linked M0 bootstrap apps), and complete component notices under `/licenses`. OVMF and QEMU remain external tools and are never packaged in images or CI artifacts.
+`Cargo.lock` contains the **31 original Apache-2.0 workspace packages** plus only `limine 0.5.0`, `bitflags 2.13.1`, and the reviewed `sha2 =0.11.0` dependency graph below. Zero additional third-party Rust crates were introduced across M1–M5: filesystems (`rustic-rusticfs`, `rustic-fat32`, `rustic-vfs`), the `RBus`/MCP protocol (`rustic-rbus`), TLS 1.3/Ed25519/X25519/ChaCha20-Poly1305 cryptography (`rustic-crypto`, reusing `sha2 =0.11.0`), signed packages (`rustic-pkg`), TCP/IP/DNS/HTTP (`rustic-net`), semantic UI/Unicode rasterizer/compositor (`rustic-ui`), Stage 1 HTML5/CSS/JS/Forms browser engine (`rustic-web`), and all Ring-3 drivers/daemons/apps are 100% original Apache-2.0 Rust. Original RusticOS code is Apache-2.0; third-party crates retain their own licenses. The UEFI boot image includes Limine's `BOOTX64.EFI`, the kernel ELF (with separately linked bootstrap apps), and complete component notices under `/licenses`. OVMF, QEMU, and OpenSSL (host TLS test fixture generator/server) remain external tools and are never packaged in images or CI artifacts.
 
 Historical inventories for retired pre-redesign host validators (`tools/contracts` PyPI wheels), the Docker executor (`tools/sandbox_support`), and removed storage crates are preserved in Git tag `archive/pre-redesign-v7` (`b92e91e`).
 
@@ -54,9 +54,14 @@ All eight crates are dual-licensed `MIT OR Apache-2.0`; this distribution preser
 
 ## Original Workspace Packages and Tooling
 
-- **Rust workspace (Apache-2.0):** `rustic-kernel`, `rustic-abi`, `rustic-sdk`, `rustic-sdk-probe`, `rustic-supervisor`, `rustic-shell`, and `xtask` are original Apache-2.0 code.
-- **Host Python tooling (Apache-2.0):** `tools/*.py` and `tools/boot_support/*.py` use only the Python standard library with zero third-party pip/wheel dependencies.
-- **Block driver provenance:** The M0 kernel `virtio-blk` driver is original Apache-2.0 Rust following the [VirtIO 1.2 specification](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html). No third-party driver code was copied.
+- **Rust workspace (31 original Apache-2.0 packages):**
+  - Core kernel & ABI/SDK: `rustic-kernel`, `rustic-abi`, `rustic-sdk`
+  - Pure `#![no_std]` + `#![forbid(unsafe_code)]` libraries: `rustic-rusticfs`, `rustic-fat32`, `rustic-vfs`, `rustic-rbus`, `rustic-crypto`, `rustic-pkg`, `rustic-net`, `rustic-ui`, `rustic-web`
+  - Embedded Ring-3 bootstrap & isolated system services/drivers: `rustic-sdk-probe`, `rustic-supervisor`, `rustic-shell`, `rustic-virtio-blk-drv`, `rustic-virtio-vsock-drv`, `rustic-virtio-rng-drv`, `rustic-virtio-net-drv`, `rustic-nvme-drv`, `rustic-vfs-srv`, `rustic-rbus-broker`, `rustic-mcp-adapter`, `rustic-net-srv`, `rustic-compositor`
+  - Standalone disk-resident Ring-3 ELF64 apps (`/bin/*.elf`): `rustic-disk-probe`, `rustic-edit`, `rustic-guest-agent`, `rustic-browser-tab`
+  - Host Rust tooling: `xtask`, `rustic-mkfs`
+- **Host Python tooling (Apache-2.0):** `tools/*.py` and `tools/boot_support/*.py` use only the Python standard library (plus external `openssl` CLI for generating test TLS 1.3 PKI fixtures) with zero third-party pip/wheel dependencies.
+- **Driver & bitmap font provenance:** All VirtIO 1.0 modern drivers (`blk`, `vsock`/`serial`, `rng`, `net`), PCIe NVMe 1.4 driver (`nvme-drv`), UEFI GOP compositor (`compositor`), and embedded 8×16 Unicode bitmap glyphs (`crates/ui/src/font/`) are original Apache-2.0 Rust code written from public specifications (VirtIO 1.2, NVMe 1.4, RFC 8446/8032/8439/7748/1035/8259). No third-party driver or font binary data was copied.
 - **Development orchestration provenance:** Optional project-local Codex/Claude configuration (`.codex/`, `.claude/`, `.agents/`) is original Apache-2.0 material informed by `donvito/codex-astra-luna-orchestrator` (`575e74e`), with no upstream code vendored and no guest/build dependency. See [ORCHESTRATION.md](ORCHESTRATION.md).
 
-External review references: [Rust copyright](https://github.com/rust-lang/rust/blob/master/COPYRIGHT), [QEMU license](https://www.qemu.org/docs/master/about/license.html), and package copyright metadata under `/usr/share/doc`. Adding new crates for M1–M5 (e.g., `smoltcp`, `rustls`, `cosmic-text`, or browser/crypto libraries) requires a fresh dependency and license-notice review under [LICENSING.md](LICENSING.md) before merging.
+External review references: [Rust copyright](https://github.com/rust-lang/rust/blob/master/COPYRIGHT), [QEMU license](https://www.qemu.org/docs/master/about/license.html), and package copyright metadata under `/usr/share/doc`. Adding future third-party crates (for example for Stage 2 Servo integration tracked in [SERVO-READINESS.md](SERVO-READINESS.md)) requires a fresh dependency and license-notice review under [LICENSING.md](LICENSING.md) before merging.

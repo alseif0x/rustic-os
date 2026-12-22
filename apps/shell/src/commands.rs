@@ -8,7 +8,7 @@ use rustic_sdk::abi::{runtime, supervisor};
 use crate::{
     fs_cmds::{self, ExecVmoBundle, ShellVfs, resolve_path},
     jobs::{self, JobTable},
-    m4_cmds,
+    m4_cmds, m5_cmds,
     parser::{self, CommandLine, OutputRedirect, Stage},
     rbus_cmds::{self, ShellRBus},
 };
@@ -40,6 +40,7 @@ pub struct ServiceInfo {
     pub rbus_pid: u64,
     pub vsock_pid: u64,
     pub net_srv_pid: u64,
+    pub compositor_pid: u64,
 }
 
 /// Supervisor IPC operations needed by shell commands.
@@ -52,6 +53,7 @@ pub trait SupervisorClient {
     fn start_wait(&mut self, pid: u64, flags: u64) -> Result<ExecOutcome, ClientError>;
     fn kill_child(&mut self, pid: u64) -> Result<(), ClientError>;
     fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ClientError>;
+    fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ClientError>;
     fn services(&mut self) -> Result<ServiceInfo, ClientError>;
 }
 
@@ -418,6 +420,10 @@ fn execute_stage(
             jobs::cmd_kill(args, &mut state.jobs, sup, out)?;
             Ok(false)
         }
+        "wait" => {
+            jobs::cmd_wait(args, &mut state.jobs, sup, rbus, out)?;
+            Ok(false)
+        }
         "rbus" => {
             rbus_cmds::cmd_rbus(&state.cwd, args, rbus, out)?;
             Ok(false)
@@ -464,6 +470,19 @@ fn execute_stage(
             m4_cmds::cmd_agent(&state.cwd, true, args, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "ui" => {
+            m5_cmds::cmd_ui(args, rbus, out)?;
+            Ok(false)
+        }
+        "browse" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "browse: pipelines and redirections are not supported",
+                ));
+            }
+            m5_cmds::cmd_browse(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
@@ -485,13 +504,15 @@ fn write_help(out: &mut Vec<u8>) {
         "  grep / wc / head / sort      Text pipeline filters\n",
         "  exec <elf> [arg] [&]         Execute disk-resident ELF64 binary\n",
         "  edit <path>                  Open RusticEdit TUI text editor\n",
-        "  jobs / kill <pid>            List or terminate background jobs\n",
+        "  jobs / kill <pid> / wait <pid> List, terminate, or wait on background jobs\n",
         "  rbus <list|describe|read|write>  Interact with typed RBus services\n",
         "  grant / grants / revoke      Manage scoped ADR-0002 capability grants\n",
         "  audit [limit]                Inspect append-only RBus audit log\n",
         "  net <load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
         "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
+        "  ui <info|windows|open|activate|close|demo|tree|action|capture>  Semantic GUI compositor\n",
+        "  browse <elf> [bg=1] <args>   Launch isolated Ring-3 browser tab over RBus\n",
         "  exit                         Shut down cleanly\n",
     );
     out.extend_from_slice(text.as_bytes());
@@ -674,6 +695,7 @@ fn program_name(program: u64) -> &'static str {
         runtime::VIRTIO_NET_DRV => "virtio-net-drv",
         runtime::NET_SRV => "net-srv",
         runtime::NVME_DRV => "nvme-drv",
+        runtime::COMPOSITOR => "compositor",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }
@@ -1052,7 +1074,7 @@ mod tests {
 
     impl SupervisorClient for FakeSup {
         fn info(&mut self) -> Result<[u64; 8], ClientError> {
-            Ok([supervisor::OK, 123, 4096, 12, 12, 3, 2, 0])
+            Ok([supervisor::OK, 123, 4096, 13, 13, 3, 2, 0])
         }
 
         fn process(&mut self, slot: u64) -> Result<[u64; 8], ClientError> {
@@ -1177,6 +1199,16 @@ mod tests {
                     1,
                     runtime::NVME_DRV,
                 ]),
+                12 => Ok([
+                    supervisor::OK,
+                    13,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    0,
+                    1,
+                    runtime::COMPOSITOR,
+                ]),
                 _ => Ok([supervisor::OK, 0, 0, 0, 0, 0, 0, 0]),
             }
         }
@@ -1238,6 +1270,20 @@ mod tests {
             self.poll_states.get(&pid).copied().ok_or(ClientError)
         }
 
+        fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ClientError> {
+            if pid <= 4 {
+                return Err(ClientError);
+            }
+            match self.poll_states.remove(&pid) {
+                Some(ChildStatus::Exited {
+                    exit_kind,
+                    exit_code,
+                }) => Ok((exit_kind, exit_code)),
+                Some(ChildStatus::Running) => Ok((supervisor::EXIT_CODE, 0)),
+                None => Err(ClientError),
+            }
+        }
+
         fn services(&mut self) -> Result<ServiceInfo, ClientError> {
             Ok(ServiceInfo {
                 rbus_ep: 99,
@@ -1245,6 +1291,7 @@ mod tests {
                 rbus_pid: 6,
                 vsock_pid: 5,
                 net_srv_pid: 11,
+                compositor_pid: 13,
             })
         }
     }
@@ -1438,6 +1485,7 @@ mod tests {
             "virtio-net-drv",
             "net-srv",
             "nvme-drv",
+            "compositor",
             "disk-app",
         ] {
             assert!(out.contains(name), "missing {name} in:\n{out}");
@@ -1609,6 +1657,18 @@ mod tests {
         let (kill_out, _) = run_str("kill 12", &mut state, &[], &mut sup, &mut vfs);
         assert_eq!(kill_out, "killed pid=12\n");
         assert_eq!(sup.killed, vec![12]);
+        assert!(state.jobs.entries().is_empty());
+
+        // Launch a background job and wait for clean completion.
+        run_str(
+            "exec /bin/disk-probe.elf &",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+        );
+        let (wait_out, _) = run_str("wait 13", &mut state, &[], &mut sup, &mut vfs);
+        assert_eq!(wait_out, "pid=13 exited (code=0)\n");
         assert!(state.jobs.entries().is_empty());
     }
 

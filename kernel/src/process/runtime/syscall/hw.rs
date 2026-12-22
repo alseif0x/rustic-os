@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Ring-3 hardware-capability syscalls (`36..=41`).
+//! Ring-3 hardware-capability syscalls (`36..=43`).
 //!
 //! Pure PCIe claim and MMIO/DMA window policy lives in `rustic_kernel::hw`;
 //! this layer enforces the process's `allow_device` capability gate, validates
@@ -39,6 +39,8 @@ pub(super) fn dispatch(
         abi::MMIO_MAP => mmio_map(args, owner, space, hw, memory),
         abi::DMA_ALLOC => dma_alloc(args, owner, space, hw, memory),
         abi::DEVICE_RELEASE => device_release(args, owner, space, hw, mcfg, memory),
+        abi::FB_INFO => fb_info(args, space, hw, memory),
+        abi::FB_MAP => fb_map(args, owner, space, hw, memory),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -189,4 +191,48 @@ fn device_release(
             .expect("HwTable tracks exact mapped user MMIO pages");
     }
     Ok(0)
+}
+
+fn fb_info(
+    args: [u64; 3],
+    space: &UserSpace,
+    hw: &HwTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [out_buf_va, out_len, reserved] = args;
+    if reserved != 0 {
+        return Err(Error::Invalid);
+    }
+    if out_len < abi::FramebufferInfo::ENCODED_LEN as u64 {
+        return Err(Error::Size);
+    }
+    let info = hw.framebuffer_info().ok_or(Error::NotFound)?;
+    let bytes = info.encode();
+    memory
+        .copy_to_user(space, out_buf_va, &bytes)
+        .map_err(|_| Error::Address)?;
+    Ok(bytes.len() as u64)
+}
+
+fn fb_map(
+    args: [u64; 3],
+    owner: u64,
+    space: &mut UserSpace,
+    hw: &mut HwTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    if args != [0; 3] {
+        return Err(Error::Invalid);
+    }
+    let (va_base, phys_base, pages) = hw.prepare_fb_map(owner).map_err(Error::from)?;
+    match memory.map_user_mmio(space, va_base, phys_base, pages) {
+        Ok(()) => Ok(va_base),
+        Err(error) => {
+            hw.rollback_fb_map(owner, va_base);
+            Err(match error {
+                MemoryError::InvalidAddress | MemoryError::AlreadyMapped => Error::Address,
+                _ => Error::Full,
+            })
+        }
+    }
 }

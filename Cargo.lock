@@ -80,6 +80,23 @@ name = "rustic-abi"
 version = "0.1.0"
 
 [[package]]
+name = "rustic-browser-tab"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+ "rustic-ui",
+ "rustic-web",
+]
+
+[[package]]
+name = "rustic-compositor"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+ "rustic-ui",
+]
+
+[[package]]
 name = "rustic-crypto"
 version = "0.1.0"
 dependencies = [

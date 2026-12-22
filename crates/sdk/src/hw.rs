@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Safe guest hardware-capability wrappers: PCIe devices, uncached MMIO BARs,
-//! and physically contiguous user DMA buffers.
+//! physically contiguous user DMA buffers, and the UEFI GOP linear framebuffer.
 //!
 //! Pure ABI constants and decoded descriptor structs are available on every
-//! target; syscall-backed `PciDevice`, `MmioBar`, and `DmaBuffer` live on the
-//! guest target only.
+//! target; syscall-backed `PciDevice`, `MmioBar`, `DmaBuffer`, and `Framebuffer`
+//! live on the guest target only.
 
 pub use rustic_abi::hw::{
     BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, DISABLE_INTX, ENABLE_ALL, ENABLE_BUS_MASTER,
-    ENABLE_MEM, MAX_BARS, MAX_DMA_PAGES, MAX_VIRTIO_CAPS, PAGE_SIZE, PciBarInfo, PciDeviceInfo,
-    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
-    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo,
+    ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, MAX_BARS, MAX_DMA_PAGES, MAX_VIRTIO_CAPS,
+    PAGE_SIZE, PciBarInfo, PciDeviceInfo, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
+    VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo,
 };
 pub use rustic_abi::runtime::Error;
 
@@ -373,7 +373,129 @@ mod guest {
             Ok(())
         }
     }
+
+    /// Bounds- and alignment-checked handle to an exclusively mapped UEFI GOP
+    /// linear framebuffer in Ring 3.
+    ///
+    /// Mapped uncached (`PWT | PCD | NX`) in this process's MMIO window and
+    /// automatically unmapped by the kernel when the owning process exits.
+    pub struct Framebuffer {
+        info: FramebufferInfo,
+        base: u64,
+        ptr: NonNull<u8>,
+        len: usize,
+    }
+
+    impl Framebuffer {
+        /// Queries framebuffer metadata ([`FB_INFO`]) and exclusively maps the
+        /// linear framebuffer ([`FB_MAP`]) into this process's user MMIO window.
+        pub fn open() -> Result<Self, Error> {
+            let mut bytes = [0u8; FramebufferInfo::ENCODED_LEN];
+            // SAFETY: `bytes` is an exclusive initialized stack buffer remaining live
+            // for the synchronous FB_INFO syscall; kernel never retains its pointer.
+            let written = Error::decode(unsafe {
+                arch::call(
+                    abi::FB_INFO,
+                    bytes.as_mut_ptr() as u64,
+                    bytes.len() as u64,
+                    0,
+                )
+            })?;
+            if written != bytes.len() as u64 {
+                return Err(Error::Protocol);
+            }
+            let info = FramebufferInfo::decode(&bytes)?;
+            let len = usize::try_from(info.size_bytes).map_err(|_| Error::Size)?;
+            if len == 0 {
+                return Err(Error::Size);
+            }
+            // SAFETY: FB_MAP passes zero integer arguments; kernel maps uncached framebuffer pages.
+            let base = Error::decode(unsafe { arch::call(abi::FB_MAP, 0, 0, 0) })?;
+            if base == 0 || !base.is_multiple_of(abi::PAGE_SIZE) {
+                return Err(Error::Protocol);
+            }
+            let address = usize::try_from(base).map_err(|_| Error::Address)?;
+            let ptr = NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(address))
+                .ok_or(Error::Address)?;
+            Ok(Self {
+                info,
+                base,
+                ptr,
+                len,
+            })
+        }
+
+        /// Returns the decoded UEFI GOP framebuffer geometry and pixel format.
+        pub fn info(&self) -> FramebufferInfo {
+            self.info
+        }
+
+        /// Base user virtual address of the mapped framebuffer.
+        pub fn base(&self) -> u64 {
+            self.base
+        }
+
+        /// Total mapped framebuffer size in bytes.
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        /// Returns `true` if the framebuffer length is zero (never true for valid mappings).
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        /// Writes a contiguous row of 32-bit pixels at 4-byte-aligned `byte_offset`
+        /// using volatile stores (safe for uncached MMIO with zero Rust references).
+        pub fn write_row_u32(&self, byte_offset: usize, pixels: &[u32]) -> Result<(), Error> {
+            if !byte_offset.is_multiple_of(4) {
+                return Err(Error::Address);
+            }
+            let byte_len = pixels.len().checked_mul(4).ok_or(Error::Size)?;
+            if byte_offset
+                .checked_add(byte_len)
+                .is_none_or(|end| end > self.len)
+            {
+                return Err(Error::Address);
+            }
+            if pixels.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: `byte_offset + pixels.len() * 4 <= self.len` stays within the kernel-mapped
+            // framebuffer; `self.base` is 4 KiB-aligned and `byte_offset` is 4-byte aligned, so
+            // `dst` is naturally aligned for `u32`.
+            let dst = unsafe { self.ptr.as_ptr().add(byte_offset) }.cast::<u32>();
+            for (i, &pixel) in pixels.iter().enumerate() {
+                // SAFETY: `i < pixels.len()`, so `dst.add(i)` is within the bounds-checked range;
+                // volatile store creates no Rust reference to uncached MMIO memory.
+                unsafe { dst.add(i).write_volatile(pixel) };
+            }
+            Ok(())
+        }
+
+        /// Writes a contiguous row of raw bytes (e.g. 24-bpp packed pixels) at `byte_offset`
+        /// using volatile byte stores.
+        pub fn write_row_bytes(&self, byte_offset: usize, bytes: &[u8]) -> Result<(), Error> {
+            if byte_offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > self.len)
+            {
+                return Err(Error::Address);
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: `byte_offset + bytes.len() <= self.len` stays within the mapped framebuffer.
+            let dst = unsafe { self.ptr.as_ptr().add(byte_offset) };
+            for (i, &byte) in bytes.iter().enumerate() {
+                // SAFETY: `i < bytes.len()`, so `dst.add(i)` is within the bounds-checked range;
+                // volatile byte store creates no Rust reference to uncached MMIO memory.
+                unsafe { dst.add(i).write_volatile(byte) };
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest::{DmaBuffer, MmioBar, PciDevice};
+pub use guest::{DmaBuffer, Framebuffer, MmioBar, PciDevice};

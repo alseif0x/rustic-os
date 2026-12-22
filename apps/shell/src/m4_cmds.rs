@@ -627,6 +627,9 @@ mod tests {
         fn poll_child(&mut self, _: u64) -> Result<ChildStatus, ClientError> {
             Err(ClientError)
         }
+        fn wait_child(&mut self, _: u64) -> Result<(u64, u64), ClientError> {
+            Ok((supervisor::EXIT_CODE, self.exit_code))
+        }
         fn services(&mut self) -> Result<ServiceInfo, ClientError> {
             Ok(ServiceInfo::default())
         }

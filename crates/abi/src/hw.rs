@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Ring-3 hardware-capability extension 1: PCIe discovery, BAR MMIO mapping, and user DMA.
+//! Ring-3 hardware-capability extension 1: PCIe discovery, BAR MMIO mapping, user DMA,
+//! and UEFI GOP framebuffer discovery/mapping.
 //!
-//! Call numbers live in `36..=41`, disjoint from process (`0..=3`), IPC (`4..=8`),
+//! Call numbers live in `36..=43`, disjoint from process (`0..=3`), IPC (`4..=8`),
 //! block (`9..=14`), runtime (`15..=20`), heap (`21..=23`), VMO (`24..=29`), and
 //! thread (`30..=35`). Errors reuse the [`crate::runtime::Error`] encoding.
 //!
@@ -13,6 +14,8 @@
 //! | 39 | [`MMIO_MAP`] | `dev_handle` | `bar_index` (`0..6`) | 0 | Mapped user VA |
 //! | 40 | [`DMA_ALLOC`] | Pages (`1..=64`) | `out_phys_va` | 0 | Mapped user VA |
 //! | 41 | [`DEVICE_RELEASE`] | `dev_handle` | 0 | 0 | 0 |
+//! | 42 | [`FB_INFO`] | `out_buf_va` | `out_len` | 0 | Encoded byte length |
+//! | 43 | [`FB_MAP`] | 0 | 0 | 0 | Mapped user VA |
 
 pub use crate::runtime::Error;
 
@@ -25,6 +28,8 @@ pub const PCI_ENABLE: u64 = 38;
 pub const MMIO_MAP: u64 = 39;
 pub const DMA_ALLOC: u64 = 40;
 pub const DEVICE_RELEASE: u64 = 41;
+pub const FB_INFO: u64 = 42;
+pub const FB_MAP: u64 = 43;
 
 /// Enable PCI Memory Space decode (PCI Command register bit 1).
 pub const ENABLE_MEM: u64 = 1;
@@ -303,6 +308,92 @@ impl PciDeviceInfo {
             bars,
             virtio_caps,
             virtio_cap_count,
+        })
+    }
+}
+
+/// Fixed-size wire descriptor returned by [`FB_INFO`] for the UEFI GOP framebuffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FramebufferInfo {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u8,
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+    pub flags: u8,
+    pub size_bytes: u64,
+}
+
+impl FramebufferInfo {
+    /// Exact little-endian wire length of [`FramebufferInfo`] (`32` bytes).
+    pub const ENCODED_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..12].copy_from_slice(&self.pitch.to_le_bytes());
+        out[12] = self.bpp;
+        out[13] = self.red_shift;
+        out[14] = self.green_shift;
+        out[15] = self.blue_shift;
+        out[16] = self.flags;
+        // Bytes 17..24 remain zeroed reserved bytes.
+        out[24..32].copy_from_slice(&self.size_bytes.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return Err(Error::Size);
+        }
+        if bytes[17..24] != [0; 7] {
+            return Err(Error::Protocol);
+        }
+        let width = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let height = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let pitch = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let bpp = bytes[12];
+        let red_shift = bytes[13];
+        let green_shift = bytes[14];
+        let blue_shift = bytes[15];
+        let flags = bytes[16];
+        let size_bytes = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        if width == 0
+            || height == 0
+            || (bpp != 24 && bpp != 32)
+            || red_shift >= 32
+            || green_shift >= 32
+            || blue_shift >= 32
+        {
+            return Err(Error::Protocol);
+        }
+        let min_pitch = width
+            .checked_mul(u32::from(bpp / 8))
+            .ok_or(Error::Protocol)?;
+        if pitch < min_pitch {
+            return Err(Error::Protocol);
+        }
+        let min_size = u64::from(pitch)
+            .checked_mul(u64::from(height))
+            .ok_or(Error::Protocol)?;
+        if size_bytes < min_size || size_bytes == 0 {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            width,
+            height,
+            pitch,
+            bpp,
+            red_shift,
+            green_shift,
+            blue_shift,
+            flags,
+            size_bytes,
         })
     }
 }

@@ -12,8 +12,8 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use rustic_abi::hw::{
-    BAR_IO, BAR_MEM32, BAR_MEM64, MAX_BARS, MAX_VIRTIO_CAPS, PCI_MATCH_CLASS, PciBarInfo,
-    PciDeviceInfo, VirtioCapInfo, dma_pages_valid,
+    BAR_IO, BAR_MEM32, BAR_MEM64, FramebufferInfo, MAX_BARS, MAX_VIRTIO_CAPS, PCI_MATCH_CLASS,
+    PciBarInfo, PciDeviceInfo, VirtioCapInfo, dma_pages_valid,
 };
 
 /// First virtual address of the per-process 256 MiB user MMIO mapping window.
@@ -91,6 +91,28 @@ struct MmioMapping {
     pages: u64,
 }
 
+/// Validated physical UEFI GOP framebuffer descriptor registered during boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramebufferDesc {
+    pub phys_base: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u8,
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FbMapping {
+    owner: u64,
+    va_base: u64,
+    phys_base: u64,
+    pages: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DmaMapping {
     owner: u64,
@@ -100,13 +122,15 @@ struct DmaMapping {
 }
 
 /// Pure owner of enumerated PCIe devices, exclusive Ring-3 device claims,
-/// user MMIO BAR windows, and user DMA buffer windows.
+/// user MMIO BAR windows, user DMA buffer windows, and exclusive GOP framebuffer access.
 pub struct HwTable {
     devices: Vec<PciDevice>,
     claimed_by: Vec<Option<u64>>,
     handles: crate::handles::Table<usize, MAX_CLAIMS, CLAIMS_PER_OWNER>,
     mmio: Vec<MmioMapping>,
     dma: Vec<DmaMapping>,
+    framebuffer: Option<FramebufferDesc>,
+    fb_mapping: Option<FbMapping>,
 }
 
 impl Default for HwTable {
@@ -126,6 +150,80 @@ impl HwTable {
             handles: crate::handles::Table::new(HANDLE_DOMAIN, RIGHT_DEVICE, 0),
             mmio: Vec::new(),
             dma: Vec::new(),
+            framebuffer: None,
+            fb_mapping: None,
+        }
+    }
+
+    /// Registers (or clears) the validated UEFI GOP framebuffer before any mapping exists.
+    pub fn register_framebuffer(&mut self, fb: Option<FramebufferDesc>) {
+        assert!(
+            self.fb_mapping.is_none(),
+            "cannot replace framebuffer while mapped"
+        );
+        self.framebuffer = fb;
+    }
+
+    /// Returns the ABI descriptor for the registered framebuffer, if present.
+    pub fn framebuffer_info(&self) -> Option<FramebufferInfo> {
+        self.framebuffer.map(|fb| FramebufferInfo {
+            width: fb.width,
+            height: fb.height,
+            pitch: fb.pitch,
+            bpp: fb.bpp,
+            red_shift: fb.red_shift,
+            green_shift: fb.green_shift,
+            blue_shift: fb.blue_shift,
+            flags: 0,
+            size_bytes: fb.size_bytes,
+        })
+    }
+
+    /// Reserves an exclusive mapping of the registered UEFI GOP framebuffer in
+    /// [`MMIO_WINDOW_BASE`]..[`MMIO_WINDOW_END`] for `owner`, returning
+    /// `(va_base, phys_base, pages)` for the arch layer to map uncached.
+    pub fn prepare_fb_map(&mut self, owner: u64) -> Result<(u64, u64, u64), HwError> {
+        let fb = self.framebuffer.ok_or(HwError::NotFound)?;
+        if self.fb_mapping.is_some() {
+            return Err(HwError::Busy);
+        }
+        if fb.phys_base == 0 || !fb.phys_base.is_multiple_of(PAGE_SIZE) {
+            return Err(HwError::Address);
+        }
+        if fb.size_bytes == 0 {
+            return Err(HwError::Size);
+        }
+        let pages = fb.size_bytes.div_ceil(PAGE_SIZE);
+        let byte_len = pages.checked_mul(PAGE_SIZE).ok_or(HwError::Size)?;
+        if fb.phys_base.checked_add(byte_len).is_none() {
+            return Err(HwError::Address);
+        }
+        let va_base = allocate_window_va(
+            MMIO_WINDOW_BASE,
+            MMIO_WINDOW_END,
+            pages,
+            self.mmio
+                .iter()
+                .filter(|m| m.owner == owner)
+                .map(|m| (m.va_base, m.pages)),
+        )?;
+        let mapping = FbMapping {
+            owner,
+            va_base,
+            phys_base: fb.phys_base,
+            pages,
+        };
+        self.fb_mapping = Some(mapping);
+        Ok((mapping.va_base, mapping.phys_base, mapping.pages))
+    }
+
+    /// Reverts a [`Self::prepare_fb_map`] reservation if arch page-table mapping fails.
+    pub fn rollback_fb_map(&mut self, owner: u64, va_base: u64) {
+        if let Some(fb) = self.fb_mapping
+            && fb.owner == owner
+            && fb.va_base == va_base
+        {
+            self.fb_mapping = None;
         }
     }
 
@@ -300,7 +398,13 @@ impl HwTable {
             self.mmio
                 .iter()
                 .filter(|m| m.owner == owner)
-                .map(|m| (m.va_base, m.pages)),
+                .map(|m| (m.va_base, m.pages))
+                .chain(
+                    self.fb_mapping
+                        .iter()
+                        .filter(|fb| fb.owner == owner)
+                        .map(|fb| (fb.va_base, fb.pages)),
+                ),
         )?;
         self.mmio.push(MmioMapping {
             owner,
@@ -441,6 +545,13 @@ impl HwTable {
             }
         }
 
+        if let Some(fb) = self.fb_mapping
+            && fb.owner == owner
+        {
+            self.fb_mapping = None;
+            mmio_va_pages.push((fb.va_base, fb.pages));
+        }
+
         let mut dma_va_phys_pages = Vec::new();
         let mut dma_idx = 0;
         while dma_idx < self.dma.len() {
@@ -457,7 +568,11 @@ impl HwTable {
 
     /// Live `(claimed_devices, mmio_mappings, dma_buffers)` counts for leak assertions.
     pub fn live_counts(&self) -> (usize, usize, usize) {
-        (self.handles.count(), self.mmio.len(), self.dma.len())
+        (
+            self.handles.count(),
+            self.mmio.len() + usize::from(self.fb_mapping.is_some()),
+            self.dma.len(),
+        )
     }
 
     fn owner_mmio_count(&self, owner: u64) -> usize {

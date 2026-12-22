@@ -90,6 +90,8 @@ impl RuntimeControl<'_> {
             rng_pid: self.net_pids.map(|p| p.0),
             net_drv_pid: self.net_pids.map(|p| p.1),
             net_srv_pid: self.net_pids.map(|p| p.2),
+            compositor_pid: (self.services.compositor_pid != 0)
+                .then_some(self.services.compositor_pid),
         };
         is_protected_pid(pid, &protected)
     }
@@ -469,16 +471,17 @@ pub fn run() -> u64 {
     let mut rbus = vfs.as_mut().and_then(|stack| start_rbus_broker(me, stack));
     let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
     let net = rbus.as_mut().and_then(|broker| start_net_stack(me, broker));
+    let compositor_pid = rbus.as_mut().and_then(start_compositor);
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
-        shutdown_rbus_mcp_and_net(rbus, mcp, net);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
         shutdown_vfs_stack(vfs);
         return 2;
     };
     let shell_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
-        shutdown_rbus_mcp_and_net(rbus, mcp, net);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
         shutdown_vfs_stack(vfs);
         return 3;
     };
@@ -501,6 +504,7 @@ pub fn run() -> u64 {
         rbus_pid: rbus.as_ref().map_or(0, |r| r.rbus_pid),
         vsock_pid: mcp.as_ref().map_or(0, |m| m.vsock_pid),
         net_srv_pid: net.as_ref().map_or(0, |n| n.net_srv_pid),
+        compositor_pid: compositor_pid.unwrap_or(0),
     };
     let net_pids = net
         .as_ref()
@@ -522,7 +526,7 @@ pub fn run() -> u64 {
         let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
         let _ = channel.close();
         kill_and_reap(shell_pid);
-        shutdown_rbus_mcp_and_net(rbus, mcp, net);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
         shutdown_vfs_stack(vfs);
         return 4;
     }
@@ -547,6 +551,7 @@ pub fn run() -> u64 {
         rbus,
         mcp,
         net,
+        compositor_pid,
         vfs,
         jobs,
         pending_rbus,
@@ -1049,18 +1054,80 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
     })
 }
 
+fn start_compositor(rbus: &mut RBusStack) -> Option<u64> {
+    let comp_pid = runtime::control([abi::SPAWN, abi::COMPOSITOR, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, comp_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(comp_pid);
+        return None;
+    };
+    let (rbus_ui_ep, comp_ep) = (pair[0], pair[1]);
+
+    if runtime::control([abi::START, comp_pid, comp_ep, rbus.rbus_pid, 0, 0, 0, 0]).is_err() {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_ui_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(comp_pid);
+        return None;
+    }
+
+    let attach_req = CallRequest {
+        service: String::from("broker"),
+        action: String::from("attach_ui"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("endpoint"), Value::U64(rbus_ui_ep)),
+            (String::from("pid"), Value::U64(comp_pid)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let attached = rbus
+        .client
+        .call(&attach_req)
+        .is_ok_and(|resp| resp.status.is_ok());
+    if !attached {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_ui_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(comp_pid);
+        return None;
+    }
+
+    Some(comp_pid)
+}
+
 fn shutdown_rbus_mcp_and_net(
     rbus: Option<RBusStack>,
     mcp: Option<McpStack>,
     net: Option<NetStack>,
+    compositor_pid: Option<u64>,
 ) {
     // Drop supervisor's primary admin `RBusClient` first so `rbus-broker` closes every
     // client endpoint (signaling `mcp-adapter` to send `OP_EXIT` to `virtio-vsock-drv`),
     // sends `OP_EXIT` to `net-srv` (cascading to `virtio-net-drv` & `virtio-rng-drv`),
+    // sends `UI_OP_EXIT` to `compositor` (releasing its GOP framebuffer cleanly),
     // drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
     if let Some(RBusStack { rbus_pid, client }) = rbus {
         drop(client);
         reap_with_grace(rbus_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(comp_pid) = compositor_pid {
+        reap_with_grace(comp_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
     if let Some(McpStack { vsock_pid, mcp_pid }) = mcp {
         reap_with_grace(mcp_pid, VFS_SHUTDOWN_GRACE_TICKS);
@@ -1188,6 +1255,7 @@ fn shutdown(
     rbus: Option<RBusStack>,
     mcp: Option<McpStack>,
     net: Option<NetStack>,
+    compositor_pid: Option<u64>,
     vfs: Option<VfsStack>,
     mut jobs: Vec<u64>,
     mut pending_rbus: Vec<PendingRBusChild>,
@@ -1217,7 +1285,7 @@ fn shutdown(
         kill_and_reap(pid);
     }
 
-    shutdown_rbus_mcp_and_net(rbus, mcp, net);
+    shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
     shutdown_vfs_stack(vfs);
     reap_remaining(me);
     let _ = runtime::control([abi::SHUTDOWN, 0, 0, 0, 0, 0, 0, 0]);

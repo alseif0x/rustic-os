@@ -24,8 +24,9 @@ NATIVE_APPS = (
     ("mcp-adapter", "mcp-adapter.manifest"),
     ("net-srv", "net-srv.manifest"),
     ("nvme-drv", "nvme-drv.manifest"),
+    ("compositor", "compositor.manifest"),
 )
-STANDALONE_APPS = ("disk-probe", "edit", "guest-agent")
+STANDALONE_APPS = ("disk-probe", "edit", "guest-agent", "browser-tab")
 MAX_ELF_BYTES = 16 * 1024 * 1024
 
 

@@ -52,6 +52,7 @@ pub struct ServiceEndpoints {
     pub rbus_pid: u64,
     pub vsock_pid: u64,
     pub net_srv_pid: u64,
+    pub compositor_pid: u64,
 }
 
 /// System PIDs protected from shell `KILL_CHILD`, `POLL_CHILD`, and `WAIT_CHILD` requests.
@@ -67,6 +68,7 @@ pub struct ProtectedPids {
     pub rng_pid: Option<u64>,
     pub net_drv_pid: Option<u64>,
     pub net_srv_pid: Option<u64>,
+    pub compositor_pid: Option<u64>,
 }
 
 /// Failure returned by a supervisor control operation.
@@ -134,6 +136,11 @@ pub const fn is_protected_pid(pid: u64, protected: &ProtectedPids) -> bool {
     }
     if let Some(net_srv) = protected.net_srv_pid
         && pid == net_srv
+    {
+        return true;
+    }
+    if let Some(comp) = protected.compositor_pid
+        && pid == comp
     {
         return true;
     }
@@ -295,7 +302,7 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                     svc.rbus_pid,
                     svc.vsock_pid,
                     svc.net_srv_pid,
-                    0,
+                    svc.compositor_pid,
                     0,
                 ],
                 shutdown: false,
@@ -396,6 +403,7 @@ mod tests {
                     rbus_pid: 5,
                     vsock_pid: 7,
                     net_srv_pid: 10,
+                    compositor_pid: 13,
                 }),
             }
         }
@@ -412,6 +420,7 @@ mod tests {
                 rng_pid: Some(8),
                 net_drv_pid: Some(11),
                 net_srv_pid: Some(10),
+                compositor_pid: Some(13),
             }
         }
     }
@@ -485,7 +494,7 @@ mod tests {
 
         let svc_reply = handle([supervisor::GET_SERVICES, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
         assert!(!svc_reply.shutdown);
-        assert_eq!(svc_reply.reply, [supervisor::OK, 77, 6, 5, 7, 10, 0, 0]);
+        assert_eq!(svc_reply.reply, [supervisor::OK, 77, 6, 5, 7, 10, 13, 0]);
 
         let exit = handle([supervisor::EXIT, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
         assert!(exit.shutdown);
@@ -520,8 +529,8 @@ mod tests {
         );
 
         // Protected PIDs (supervisor=1, blk=2, vfs=3, shell=4, rbus=5, mcp=6, vsock=7,
-        // rng=8, net_srv=10, net_drv=11) are denied.
-        for protected in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11] {
+        // rng=8, net_srv=10, net_drv=11, compositor=13) are denied.
+        for protected in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13] {
             assert_eq!(
                 handle(
                     [supervisor::KILL_CHILD, protected, 0, 0, 0, 0, 0, 0],

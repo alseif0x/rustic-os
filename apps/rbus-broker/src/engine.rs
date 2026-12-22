@@ -21,6 +21,7 @@ use rustic_rbus::{
 use rustic_sdk::vfs::{DiffEntry, DiffKind, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
 
 use crate::net_client::{NetBackend, NetCallError};
+use crate::ui_client::{UiBackend, UiCallError, UiNode, UiSceneCmd};
 
 /// Monotonic kernel boot generation assigned to all live subjects in this boot.
 pub const BOOT_GEN: u64 = 1;
@@ -93,7 +94,7 @@ pub const fn map_vfs_error(err: VfsError) -> RBusError {
     }
 }
 
-/// Builds the default first-party [`SchemaRegistry`] (`vfs`, `snap`, `audit`).
+/// Builds the default first-party [`SchemaRegistry`] (`vfs`, `snap`, `audit`, `pkg`, `net`, `ui`).
 pub fn default_schema_registry() -> SchemaRegistry {
     let mut registry = SchemaRegistry::new();
 
@@ -417,6 +418,108 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ],
     });
 
+    registry.register(ServiceDesc {
+        name: String::from("ui"),
+        version: String::from("0.1.0"),
+        description: String::from(
+            "Semantic-first desktop compositor, window scenes, actions, and bounded visual capture",
+        ),
+        actions: vec![
+            ActionDesc {
+                name: String::from("info"),
+                description: String::from("Query compositor resolution, GOP status, window count, and blits"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("windows"),
+                description: String::from("List open compositor windows in z-order"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("open"),
+                description: String::from("Open a new top-most window owned by the caller PID"),
+                required_action: ActionMask::CREATE,
+                params: vec![
+                    param("title", ParamType::Str, true, "Window title"),
+                    param("x", ParamType::U64, true, "Desktop X origin in pixels"),
+                    param("y", ParamType::U64, true, "Desktop Y origin in pixels"),
+                    param("w", ParamType::U64, true, "Window width in pixels"),
+                    param("h", ParamType::U64, true, "Window height in pixels"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("activate"),
+                description: String::from("Bring an open window to the front and mark it active"),
+                required_action: ActionMask::WRITE,
+                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+            },
+            ActionDesc {
+                name: String::from("close"),
+                description: String::from("Close an open window (owner PID or admin only)"),
+                required_action: ActionMask::DELETE,
+                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+            },
+            ActionDesc {
+                name: String::from("set_scene"),
+                description: String::from(
+                    "Replace a window's semantic tree and optional draw command scene (owner PID or admin only)",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("window_id", ParamType::U64, true, "Target window ID"),
+                    param("nodes", ParamType::Str, true, "List of semantic node maps"),
+                    param(
+                        "cmds",
+                        ParamType::Str,
+                        false,
+                        "Optional list of draw command maps",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("tree"),
+                description: String::from("Inspect a window's semantic UI tree in deterministic order"),
+                required_action: ActionMask::READ,
+                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+            },
+            ActionDesc {
+                name: String::from("action"),
+                description: String::from("Dispatch a semantic action to a window node"),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("window_id", ParamType::U64, true, "Target window ID"),
+                    param("node_id", ParamType::U64, true, "Target semantic node ID (0 for close)"),
+                    param("action", ParamType::Str, true, "Action name (click, set_value, submit, focus, close)"),
+                    param("arg", ParamType::Str, false, "Optional action argument"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("poll_event"),
+                description: String::from("Pop the oldest queued action event for a window (owner PID or admin only)"),
+                required_action: ActionMask::READ,
+                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+            },
+            ActionDesc {
+                name: String::from("capture"),
+                description: String::from("Perform strictly bounded authorized visual capture for a window"),
+                required_action: ActionMask::READ,
+                params: vec![
+                    param("window_id", ParamType::U64, true, "Target window ID"),
+                    param("auth_x", ParamType::U64, true, "Authorized rectangle X"),
+                    param("auth_y", ParamType::U64, true, "Authorized rectangle Y"),
+                    param("auth_w", ParamType::U64, true, "Authorized rectangle width"),
+                    param("auth_h", ParamType::U64, true, "Authorized rectangle height"),
+                    param("x", ParamType::U64, true, "Requested capture X"),
+                    param("y", ParamType::U64, true, "Requested capture Y"),
+                    param("w", ParamType::U64, true, "Requested capture width"),
+                    param("h", ParamType::U64, true, "Requested capture height"),
+                ],
+            },
+        ],
+    });
+
     registry
 }
 
@@ -447,6 +550,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     audit_dir_ready: bool,
     pkg_manager: PkgManager,
     net: Option<Box<dyn NetBackend>>,
+    ui: Option<Box<dyn UiBackend>>,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -467,12 +571,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
             audit_dir_ready,
             pkg_manager: PkgManager::new(),
             net: None,
+            ui: None,
         }
     }
 
     /// Attaches (or replaces) the isolated Ring-3 `net-srv` backend.
     pub fn attach_net(&mut self, backend: Box<dyn NetBackend>) {
         self.net = Some(backend);
+    }
+
+    /// Attaches (or replaces) the isolated Ring-3 `compositor` backend.
+    pub fn attach_ui(&mut self, backend: Box<dyn UiBackend>) {
+        self.ui = Some(backend);
     }
 
     /// Records an administrative `broker.attach_net` attempt in the audit log.
@@ -490,6 +600,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
             "broker",
             "attach_net",
             "service:net",
+            outcome,
+            detail,
+        )
+    }
+
+    /// Records an administrative `broker.attach_ui` attempt in the audit log.
+    pub fn record_ui_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_ui",
+            "service:ui",
             outcome,
             detail,
         )
@@ -868,6 +998,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "dns") => self.exec_net_dns(req),
             ("net", "https_get") => self.exec_net_https(HttpMethod::Get, req),
             ("net", "https_post") => self.exec_net_https(HttpMethod::Post, req),
+            ("ui", "info") => self.exec_ui_info(),
+            ("ui", "windows") => self.exec_ui_windows(),
+            ("ui", "open") => self.exec_ui_open(caller, req),
+            ("ui", "activate") => self.exec_ui_activate(req),
+            ("ui", "close") => self.exec_ui_close(caller, req),
+            ("ui", "set_scene") => self.exec_ui_set_scene(caller, req),
+            ("ui", "tree") => self.exec_ui_tree(req),
+            ("ui", "action") => self.exec_ui_action(req),
+            ("ui", "poll_event") => self.exec_ui_poll_event(caller, req),
+            ("ui", "capture") => self.exec_ui_capture(req),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
@@ -1503,6 +1643,302 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("https://{host}:{port}{path}")))
     }
 
+    fn exec_ui_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let info = ui.info().map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("width"), Value::U64(u64::from(info.width))),
+            (String::from("height"), Value::U64(u64::from(info.height))),
+            (String::from("bpp"), Value::U64(u64::from(info.bpp))),
+            (String::from("gop"), Value::Bool(info.gop)),
+            (String::from("windows"), Value::U64(info.windows)),
+            (String::from("blits"), Value::U64(info.blits)),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    fn exec_ui_windows(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let windows = ui.list_windows().map_err(ExecFailure::from_ui)?;
+        let items = windows
+            .into_iter()
+            .map(|w| {
+                Value::Map(vec![
+                    (String::from("id"), Value::U64(u64::from(w.id))),
+                    (String::from("owner_pid"), Value::U64(w.owner_pid)),
+                    (String::from("title"), Value::Str(w.title)),
+                    (String::from("x"), Value::U64(w.x.max(0) as u64)),
+                    (String::from("y"), Value::U64(w.y.max(0) as u64)),
+                    (String::from("w"), Value::U64(u64::from(w.w))),
+                    (String::from("h"), Value::U64(u64::from(w.h))),
+                    (String::from("active"), Value::Bool(w.active)),
+                    (String::from("visible"), Value::Bool(w.visible)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![(String::from("windows"), Value::List(items))]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    fn exec_ui_open(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let title = match req.arg("title") {
+            Some(Value::Str(s)) => s.as_str(),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "missing_title",
+                ));
+            }
+        };
+        let x = require_i32_arg(req, "x")?;
+        let y = require_i32_arg(req, "y")?;
+        let w = require_u32_arg(req, "w")?;
+        let h = require_u32_arg(req, "h")?;
+
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let window_id = ui
+            .open_window(caller.subject.pid, title, x, y, w, h)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![(
+            String::from("window_id"),
+            Value::U64(u64::from(window_id)),
+        )]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_activate(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        ui.activate_window(window_id)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![(String::from("activated"), Value::Bool(true))]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_close(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        ui.close_window(window_id, caller.subject.pid, caller.is_admin)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![(String::from("closed"), Value::Bool(true))]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_set_scene(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let raw_nodes = match req.arg("nodes") {
+            Some(Value::List(list)) => list.as_slice(),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "missing_nodes",
+                ));
+            }
+        };
+        let mut nodes = Vec::with_capacity(raw_nodes.len());
+        for item in raw_nodes {
+            nodes.push(parse_ui_node(item)?);
+        }
+
+        let raw_cmds = match req.arg("cmds") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::List(list)) => list.as_slice(),
+            _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_cmds")),
+        };
+        let mut cmds = Vec::with_capacity(raw_cmds.len());
+        for item in raw_cmds {
+            cmds.push(parse_ui_cmd(item)?);
+        }
+
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let res = ui
+            .set_scene(
+                window_id,
+                caller.subject.pid,
+                caller.is_admin,
+                &nodes,
+                &cmds,
+            )
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("ok"), Value::Bool(true)),
+            (
+                String::from("replaced_chars"),
+                Value::U64(res.replaced_chars),
+            ),
+            (String::from("blits"), Value::U64(res.blits)),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_tree(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let nodes = ui.get_tree(window_id).map_err(ExecFailure::from_ui)?;
+        let items = nodes
+            .into_iter()
+            .map(|n| {
+                Value::Map(vec![
+                    (String::from("id"), Value::U64(u64::from(n.id))),
+                    (String::from("role"), Value::Str(n.role)),
+                    (String::from("name"), Value::Str(n.name)),
+                    (String::from("text"), Value::Str(n.text)),
+                    (String::from("value"), Value::Str(n.value)),
+                    (String::from("href"), Value::Str(n.href)),
+                    (String::from("focused"), Value::Bool(n.focused)),
+                    (String::from("x"), Value::U64(n.x.max(0) as u64)),
+                    (String::from("y"), Value::U64(n.y.max(0) as u64)),
+                    (String::from("w"), Value::U64(u64::from(n.w))),
+                    (String::from("h"), Value::U64(u64::from(n.h))),
+                    (
+                        String::from("actions"),
+                        Value::List(n.actions.into_iter().map(Value::Str).collect()),
+                    ),
+                    (
+                        String::from("children"),
+                        Value::List(
+                            n.children
+                                .into_iter()
+                                .map(|c| Value::U64(u64::from(c)))
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            (String::from("window_id"), Value::U64(u64::from(window_id))),
+            (String::from("nodes"), Value::List(items)),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_action(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let node_id = require_u32_arg(req, "node_id")?;
+        let action = require_str_arg(req, "action")?;
+        let arg = match req.arg("arg") {
+            None | Some(Value::Null) => "",
+            Some(Value::Str(s)) => s.as_str(),
+            _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_arg")),
+        };
+
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let queued = ui
+            .dispatch_action(window_id, node_id, action, arg)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("ok"), Value::Bool(true)),
+            (String::from("queued"), Value::U64(queued)),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_poll_event(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let ev = ui
+            .poll_event(window_id, caller.subject.pid, caller.is_admin)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("has_event"), Value::Bool(ev.has_event)),
+            (String::from("node_id"), Value::U64(u64::from(ev.node_id))),
+            (String::from("action"), Value::Str(ev.action)),
+            (String::from("arg"), Value::Str(ev.arg)),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_capture(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let auth_x = require_i32_arg(req, "auth_x")?;
+        let auth_y = require_i32_arg(req, "auth_y")?;
+        let auth_w = require_u32_arg(req, "auth_w")?;
+        let auth_h = require_u32_arg(req, "auth_h")?;
+        let x = require_i32_arg(req, "x")?;
+        let y = require_i32_arg(req, "y")?;
+        let w = require_u32_arg(req, "w")?;
+        let h = require_u32_arg(req, "h")?;
+
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let cap = ui
+            .capture(window_id, auth_x, auth_y, auth_w, auth_h, x, y, w, h)
+            .map_err(|err| {
+                if err.rbus_error == RBusError::Denied
+                    && matches!(err.detail, "capture_unauthorized" | "capture_out_of_bounds")
+                {
+                    ExecFailure {
+                        error: RBusError::Denied,
+                        detail: err.detail,
+                        new_version: None,
+                        payload: Value::Str(String::from(err.detail)),
+                    }
+                } else {
+                    ExecFailure::from_ui(err)
+                }
+            })?;
+        let payload = Value::Map(vec![
+            (String::from("width"), Value::U64(u64::from(cap.width))),
+            (String::from("height"), Value::U64(u64::from(cap.height))),
+            (String::from("hash"), Value::U64(cap.hash)),
+            (
+                String::from("non_bg_pixels"),
+                Value::U64(u64::from(cap.non_bg_pixels)),
+            ),
+            (
+                String::from("distinct_colors"),
+                Value::U64(u64::from(cap.distinct_colors)),
+            ),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
     fn lookup_idempotency(&self, subject: SubjectId, key: u64) -> Option<CallResponse> {
         self.idempotency
             .iter()
@@ -1604,6 +2040,10 @@ impl ExecFailure {
     }
 
     fn from_net(err: NetCallError) -> Self {
+        Self::with_detail(err.rbus_error, err.detail)
+    }
+
+    fn from_ui(err: UiCallError) -> Self {
         Self::with_detail(err.rbus_error, err.detail)
     }
 
@@ -1719,6 +2159,266 @@ fn require_port_arg(req: &CallRequest, key: &str) -> Result<u16, ExecFailure> {
     }
 }
 
+fn require_window_id_arg(req: &CallRequest) -> Result<u32, ExecFailure> {
+    match req.arg("window_id") {
+        Some(Value::U64(n)) => u32::try_from(*n)
+            .ok()
+            .filter(|&id| id != 0)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_window_id")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "missing_window_id",
+        )),
+    }
+}
+
+fn require_u32_arg(req: &CallRequest, key: &str) -> Result<u32, ExecFailure> {
+    match req.arg(key) {
+        Some(Value::U64(n)) => u32::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_argument")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "missing_argument",
+        )),
+    }
+}
+
+fn require_i32_arg(req: &CallRequest, key: &str) -> Result<i32, ExecFailure> {
+    match req.arg(key) {
+        Some(Value::U64(n)) => i32::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_argument")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "missing_argument",
+        )),
+    }
+}
+
+fn map_opt_str(map: &Value, key: &str) -> Result<String, ExecFailure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::Str(s)) => Ok(s.clone()),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_field",
+        )),
+    }
+}
+
+fn map_opt_i32(map: &Value, key: &str) -> Result<i32, ExecFailure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::U64(n)) => i32::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_field",
+        )),
+    }
+}
+
+fn map_opt_u32(map: &Value, key: &str) -> Result<u32, ExecFailure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::U64(n)) => u32::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_field",
+        )),
+    }
+}
+
+fn map_req_i32(map: &Value, key: &str) -> Result<i32, ExecFailure> {
+    match map.get(key) {
+        Some(Value::U64(n)) => i32::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "missing_field",
+        )),
+    }
+}
+
+fn map_req_u32(map: &Value, key: &str) -> Result<u32, ExecFailure> {
+    match map.get(key) {
+        Some(Value::U64(n)) => u32::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "missing_field",
+        )),
+    }
+}
+
+fn parse_ui_node(val: &Value) -> Result<UiNode, ExecFailure> {
+    if val.as_map().is_none() {
+        return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_node"));
+    }
+    let id = map_req_u32(val, "id")?;
+    let role = match val.get("role") {
+        Some(Value::Str(s)) if !s.is_empty() => s.clone(),
+        _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_role")),
+    };
+    let name = map_opt_str(val, "name")?;
+    let text = map_opt_str(val, "text")?;
+    let value = map_opt_str(val, "value")?;
+    let href = map_opt_str(val, "href")?;
+    let focused = match val.get("focused") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_field",
+            ));
+        }
+    };
+    let x = map_opt_i32(val, "x")?;
+    let y = map_opt_i32(val, "y")?;
+    let w = map_opt_u32(val, "w")?;
+    let h = map_opt_u32(val, "h")?;
+
+    let mut actions = Vec::new();
+    match val.get("actions") {
+        None | Some(Value::Null) => {}
+        Some(Value::List(items)) => {
+            actions.reserve(items.len());
+            for item in items {
+                match item {
+                    Value::Str(s) => actions.push(s.clone()),
+                    _ => {
+                        return Err(ExecFailure::with_detail(
+                            RBusError::Invalid,
+                            "invalid_actions",
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_actions",
+            ));
+        }
+    }
+
+    let mut children = Vec::new();
+    match val.get("children") {
+        None | Some(Value::Null) => {}
+        Some(Value::List(items)) => {
+            children.reserve(items.len());
+            for item in items {
+                match item {
+                    Value::U64(n) => {
+                        let cid = u32::try_from(*n).map_err(|_| {
+                            ExecFailure::with_detail(RBusError::Invalid, "invalid_children")
+                        })?;
+                        children.push(cid);
+                    }
+                    _ => {
+                        return Err(ExecFailure::with_detail(
+                            RBusError::Invalid,
+                            "invalid_children",
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_children",
+            ));
+        }
+    }
+
+    Ok(UiNode {
+        id,
+        role,
+        name,
+        text,
+        value,
+        href,
+        focused,
+        x,
+        y,
+        w,
+        h,
+        actions,
+        children,
+    })
+}
+
+fn parse_ui_cmd(val: &Value) -> Result<UiSceneCmd, ExecFailure> {
+    if val.as_map().is_none() {
+        return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_cmd"));
+    }
+    let kind = match val.get("kind") {
+        Some(Value::Str(s)) => s.as_str(),
+        _ => {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "missing_cmd_kind",
+            ));
+        }
+    };
+    match kind {
+        "fill_rect" => Ok(UiSceneCmd::FillRect {
+            x: map_req_i32(val, "x")?,
+            y: map_req_i32(val, "y")?,
+            w: map_req_u32(val, "w")?,
+            h: map_req_u32(val, "h")?,
+            color: map_req_u32(val, "color")?,
+        }),
+        "border" => Ok(UiSceneCmd::Border {
+            x: map_req_i32(val, "x")?,
+            y: map_req_i32(val, "y")?,
+            w: map_req_u32(val, "w")?,
+            h: map_req_u32(val, "h")?,
+            color: map_req_u32(val, "color")?,
+        }),
+        "text" => {
+            let text = match val.get("text") {
+                Some(Value::Str(s)) => s.clone(),
+                _ => {
+                    return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_text"));
+                }
+            };
+            Ok(UiSceneCmd::Text {
+                x: map_req_i32(val, "x")?,
+                y: map_req_i32(val, "y")?,
+                color: map_req_u32(val, "color")?,
+                text,
+            })
+        }
+        "image" => {
+            let x = map_req_i32(val, "x")?;
+            let y = map_req_i32(val, "y")?;
+            let w = map_req_u32(val, "w")?;
+            let h = map_req_u32(val, "h")?;
+            let argb_bytes = match val.get("argb") {
+                Some(Value::Bytes(b)) => b.clone(),
+                _ => {
+                    return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_argb"));
+                }
+            };
+            Ok(UiSceneCmd::Image {
+                x,
+                y,
+                w,
+                h,
+                argb_bytes,
+            })
+        }
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "unknown_cmd_kind",
+        )),
+    }
+}
+
 fn resolve_scope(
     caller: CallerContext,
     req: &CallRequest,
@@ -1745,6 +2445,11 @@ fn resolve_scope(
         "net" => Ok((
             ResourceScope::Service(String::from("net")),
             String::from("service:net"),
+            String::new(),
+        )),
+        "ui" => Ok((
+            ResourceScope::Service(String::from("ui")),
+            String::from("service:ui"),
             String::new(),
         )),
         _ => Err(RBusError::NotFound),
@@ -2167,7 +2872,7 @@ mod tests {
         let reg = default_schema_registry();
         assert_eq!(
             reg.list_services(),
-            vec!["vfs", "snap", "audit", "pkg", "net"]
+            vec!["vfs", "snap", "audit", "pkg", "net", "ui"]
         );
 
         let vfs = reg.describe("vfs").unwrap();
@@ -2204,6 +2909,24 @@ mod tests {
                 "dns",
                 "https_get",
                 "https_post",
+            ]
+        );
+
+        let ui = reg.describe("ui").unwrap();
+        let ui_actions: Vec<&str> = ui.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            ui_actions,
+            vec![
+                "info",
+                "windows",
+                "open",
+                "activate",
+                "close",
+                "set_scene",
+                "tree",
+                "action",
+                "poll_event",
+                "capture",
             ]
         );
     }
@@ -2995,5 +3718,502 @@ mod tests {
             post_ok.payload.get("status").and_then(Value::as_u64),
             Some(200)
         );
+    }
+
+    #[test]
+    fn ui_service_enforces_authority_owner_isolation_and_capture_denials() {
+        use crate::ui_client::{UiCapture, UiEvent, UiInfo, UiSceneResult, UiWindowSummary};
+
+        struct MockUi {
+            windows: Vec<UiWindowSummary>,
+            trees: BTreeMap<u32, Vec<UiNode>>,
+            events: BTreeMap<u32, Vec<(u32, String, String)>>,
+            next_id: u32,
+            blits: u64,
+        }
+
+        impl MockUi {
+            fn new() -> Self {
+                Self {
+                    windows: Vec::new(),
+                    trees: BTreeMap::new(),
+                    events: BTreeMap::new(),
+                    next_id: 1,
+                    blits: 1,
+                }
+            }
+        }
+
+        impl UiBackend for MockUi {
+            fn info(&mut self) -> Result<UiInfo, UiCallError> {
+                Ok(UiInfo {
+                    width: 1024,
+                    height: 768,
+                    bpp: 32,
+                    gop: true,
+                    windows: self.windows.len() as u64,
+                    blits: self.blits,
+                })
+            }
+
+            fn list_windows(&mut self) -> Result<Vec<UiWindowSummary>, UiCallError> {
+                Ok(self.windows.clone())
+            }
+
+            fn open_window(
+                &mut self,
+                owner_pid: u64,
+                title: &str,
+                x: i32,
+                y: i32,
+                w: u32,
+                h: u32,
+            ) -> Result<u32, UiCallError> {
+                let id = self.next_id;
+                self.next_id += 1;
+                for win in &mut self.windows {
+                    win.active = false;
+                }
+                self.windows.push(UiWindowSummary {
+                    id,
+                    owner_pid,
+                    title: String::from(title),
+                    x,
+                    y,
+                    w,
+                    h,
+                    active: true,
+                    visible: true,
+                });
+                self.blits += 1;
+                Ok(id)
+            }
+
+            fn activate_window(&mut self, window_id: u32) -> Result<(), UiCallError> {
+                if !self.windows.iter().any(|w| w.id == window_id) {
+                    return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+                }
+                for win in &mut self.windows {
+                    win.active = win.id == window_id;
+                }
+                Ok(())
+            }
+
+            fn close_window(
+                &mut self,
+                window_id: u32,
+                caller_pid: u64,
+                is_admin: bool,
+            ) -> Result<(), UiCallError> {
+                let pos = self
+                    .windows
+                    .iter()
+                    .position(|w| w.id == window_id)
+                    .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+                if !is_admin && self.windows[pos].owner_pid != caller_pid {
+                    return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+                }
+                self.windows.remove(pos);
+                self.trees.remove(&window_id);
+                self.events.remove(&window_id);
+                Ok(())
+            }
+
+            fn set_scene(
+                &mut self,
+                window_id: u32,
+                caller_pid: u64,
+                is_admin: bool,
+                nodes: &[UiNode],
+                _cmds: &[UiSceneCmd],
+            ) -> Result<UiSceneResult, UiCallError> {
+                let win = self
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window_id)
+                    .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+                if !is_admin && win.owner_pid != caller_pid {
+                    return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+                }
+                self.trees.insert(window_id, nodes.to_vec());
+                self.blits += 1;
+                Ok(UiSceneResult {
+                    replaced_chars: 0,
+                    blits: self.blits,
+                })
+            }
+
+            fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError> {
+                if !self.windows.iter().any(|w| w.id == window_id) {
+                    return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+                }
+                Ok(self.trees.get(&window_id).cloned().unwrap_or_default())
+            }
+
+            fn dispatch_action(
+                &mut self,
+                window_id: u32,
+                node_id: u32,
+                action: &str,
+                arg: &str,
+            ) -> Result<u64, UiCallError> {
+                if !self.windows.iter().any(|w| w.id == window_id) {
+                    return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+                }
+                let q = self.events.entry(window_id).or_default();
+                q.push((node_id, String::from(action), String::from(arg)));
+                Ok(q.len() as u64)
+            }
+
+            fn poll_event(
+                &mut self,
+                window_id: u32,
+                caller_pid: u64,
+                is_admin: bool,
+            ) -> Result<UiEvent, UiCallError> {
+                let win = self
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window_id)
+                    .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+                if !is_admin && win.owner_pid != caller_pid {
+                    return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+                }
+                if let Some(q) = self.events.get_mut(&window_id)
+                    && !q.is_empty()
+                {
+                    let (node_id, action, arg) = q.remove(0);
+                    return Ok(UiEvent {
+                        has_event: true,
+                        node_id,
+                        action,
+                        arg,
+                    });
+                }
+                Ok(UiEvent {
+                    has_event: false,
+                    node_id: 0,
+                    action: String::new(),
+                    arg: String::new(),
+                })
+            }
+
+            fn capture(
+                &mut self,
+                window_id: u32,
+                auth_x: i32,
+                auth_y: i32,
+                auth_w: u32,
+                auth_h: u32,
+                x: i32,
+                y: i32,
+                w: u32,
+                h: u32,
+            ) -> Result<UiCapture, UiCallError> {
+                let win = self
+                    .windows
+                    .iter()
+                    .find(|win| win.id == window_id)
+                    .ok_or(UiCallError::new(RBusError::NotFound, "window_not_found"))?;
+                if w == 0 || h == 0 {
+                    return Err(UiCallError::new(RBusError::Denied, "capture_out_of_bounds"));
+                }
+                let inside_win = auth_x >= win.x
+                    && auth_y >= win.y
+                    && auth_x + auth_w as i32 <= win.x + win.w as i32
+                    && auth_y + auth_h as i32 <= win.y + win.h as i32;
+                let inside_auth = x >= auth_x
+                    && y >= auth_y
+                    && x + w as i32 <= auth_x + auth_w as i32
+                    && y + h as i32 <= auth_y + auth_h as i32;
+                if !inside_win || !inside_auth {
+                    return Err(UiCallError::new(RBusError::Denied, "capture_unauthorized"));
+                }
+                Ok(UiCapture {
+                    width: w,
+                    height: h,
+                    hash: 0xABCD_1234,
+                    non_bg_pixels: 256,
+                    distinct_colors: 4,
+                })
+            }
+        }
+
+        const OTHER_TAB: CallerContext = CallerContext {
+            subject: SubjectId::new(BOOT_GEN, 19),
+            is_admin: false,
+        };
+
+        let mut engine = seeded_engine();
+
+        // Unattached UI backend returns Unsupported + ui_unavailable.
+        let info_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("info"),
+            resource: String::from("service:ui"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let unattached = engine.handle_call(ADMIN, &info_req, 10);
+        assert_eq!(unattached.status, Err(RBusError::Unsupported));
+        assert_eq!(
+            unattached.payload.get("error").and_then(Value::as_str),
+            Some("ui_unavailable")
+        );
+
+        engine.attach_ui(Box::new(MockUi::new()));
+
+        // Non-admin without service:ui grant is denied.
+        assert_eq!(
+            engine.handle_call(AGENT, &info_req, 11).status,
+            Err(RBusError::Denied)
+        );
+
+        // Grant AGENT and OTHER_TAB scoped service:ui authority.
+        for subj in [AGENT.subject, OTHER_TAB.subject] {
+            engine
+                .handle_grant_issue(
+                    ADMIN,
+                    GrantIssuePayload {
+                        subject: subj,
+                        scope: ResourceScope::service("ui").unwrap(),
+                        actions: ActionMask::READ
+                            | ActionMask::CREATE
+                            | ActionMask::WRITE
+                            | ActionMask::DELETE,
+                        autonomy: AutonomyMode::Delegated,
+                        confirmation: ConfirmationPolicy::None,
+                        expires_tick: Some(5000),
+                        snapshot_name: None,
+                    },
+                    12,
+                )
+                .unwrap();
+        }
+
+        let info_ok = engine.handle_call(AGENT, &info_req, 13);
+        assert_eq!(info_ok.status, Ok(()));
+        assert_eq!(
+            info_ok.payload.get("gop").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            info_ok.payload.get("width").and_then(Value::as_u64),
+            Some(1024)
+        );
+
+        // AGENT opens window 1 -> owner_pid bound to AGENT.subject.pid.
+        let open_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("open"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("title"), Value::Str(String::from("Tab 1"))),
+                (String::from("x"), Value::U64(20)),
+                (String::from("y"), Value::U64(20)),
+                (String::from("w"), Value::U64(300)),
+                (String::from("h"), Value::U64(200)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let open_resp = engine.handle_call(AGENT, &open_req, 14);
+        assert_eq!(open_resp.status, Ok(()));
+        assert_eq!(
+            open_resp.payload.get("window_id").and_then(Value::as_u64),
+            Some(1)
+        );
+
+        // Cross-owner tab cannot set_scene, poll_event, or close AGENT's window.
+        let scene_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("set_scene"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(1)),
+                (
+                    String::from("nodes"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("id"), Value::U64(1)),
+                        (String::from("role"), Value::Str(String::from("button"))),
+                        (String::from("name"), Value::Str(String::from("Go"))),
+                        (String::from("x"), Value::U64(8)),
+                        (String::from("y"), Value::U64(8)),
+                        (String::from("w"), Value::U64(60)),
+                        (String::from("h"), Value::U64(24)),
+                    ])]),
+                ),
+                (
+                    String::from("cmds"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("kind"), Value::Str(String::from("text"))),
+                        (String::from("x"), Value::U64(10)),
+                        (String::from("y"), Value::U64(10)),
+                        (String::from("color"), Value::U64(0xFF00_0000)),
+                        (String::from("text"), Value::Str(String::from("Hola"))),
+                    ])]),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(OTHER_TAB, &scene_req, 15).status,
+            Err(RBusError::Denied)
+        );
+        let poll_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("poll_event"),
+            resource: String::from("service:ui"),
+            args: vec![(String::from("window_id"), Value::U64(1))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(OTHER_TAB, &poll_req, 16).status,
+            Err(RBusError::Denied)
+        );
+        let close_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("close"),
+            resource: String::from("service:ui"),
+            args: vec![(String::from("window_id"), Value::U64(1))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(OTHER_TAB, &close_req, 17).status,
+            Err(RBusError::Denied)
+        );
+
+        // Owner sets scene, dispatches action, polls event cleanly.
+        let scene_ok = engine.handle_call(AGENT, &scene_req, 18);
+        assert_eq!(scene_ok.status, Ok(()));
+        assert_eq!(
+            scene_ok
+                .payload
+                .get("replaced_chars")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+
+        let action_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("action"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(1)),
+                (String::from("node_id"), Value::U64(1)),
+                (String::from("action"), Value::Str(String::from("click"))),
+                (String::from("arg"), Value::Str(String::new())),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(ADMIN, &action_req, 19).status, Ok(()));
+
+        let polled = engine.handle_call(AGENT, &poll_req, 20);
+        assert_eq!(polled.status, Ok(()));
+        assert_eq!(
+            polled.payload.get("has_event").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            polled.payload.get("node_id").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            polled.payload.get("action").and_then(Value::as_str),
+            Some("click")
+        );
+
+        // Authorized capture succeeds; unauthorized & OOB captures return exact Str payload!
+        let cap_ok_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("capture"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(1)),
+                (String::from("auth_x"), Value::U64(20)),
+                (String::from("auth_y"), Value::U64(20)),
+                (String::from("auth_w"), Value::U64(300)),
+                (String::from("auth_h"), Value::U64(200)),
+                (String::from("x"), Value::U64(24)),
+                (String::from("y"), Value::U64(24)),
+                (String::from("w"), Value::U64(100)),
+                (String::from("h"), Value::U64(80)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let cap_ok = engine.handle_call(ADMIN, &cap_ok_req, 21);
+        assert_eq!(cap_ok.status, Ok(()));
+        assert_eq!(
+            cap_ok.payload.get("non_bg_pixels").and_then(Value::as_u64),
+            Some(256)
+        );
+
+        let cap_unauth_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("capture"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(1)),
+                (String::from("auth_x"), Value::U64(20)),
+                (String::from("auth_y"), Value::U64(20)),
+                (String::from("auth_w"), Value::U64(100)),
+                (String::from("auth_h"), Value::U64(100)),
+                (String::from("x"), Value::U64(20)),
+                (String::from("y"), Value::U64(20)),
+                (String::from("w"), Value::U64(200)),
+                (String::from("h"), Value::U64(100)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let cap_unauth = engine.handle_call(ADMIN, &cap_unauth_req, 22);
+        assert_eq!(cap_unauth.status, Err(RBusError::Denied));
+        assert_eq!(
+            cap_unauth.payload,
+            Value::Str(String::from("capture_unauthorized"))
+        );
+
+        let cap_oob_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("capture"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(1)),
+                (String::from("auth_x"), Value::U64(20)),
+                (String::from("auth_y"), Value::U64(20)),
+                (String::from("auth_w"), Value::U64(300)),
+                (String::from("auth_h"), Value::U64(200)),
+                (String::from("x"), Value::U64(20)),
+                (String::from("y"), Value::U64(20)),
+                (String::from("w"), Value::U64(0)),
+                (String::from("h"), Value::U64(80)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let cap_oob = engine.handle_call(ADMIN, &cap_oob_req, 23);
+        assert_eq!(cap_oob.status, Err(RBusError::Denied));
+        assert_eq!(
+            cap_oob.payload,
+            Value::Str(String::from("capture_out_of_bounds"))
+        );
+
+        // Owner closes window cleanly.
+        assert_eq!(engine.handle_call(AGENT, &close_req, 24).status, Ok(()));
     }
 }

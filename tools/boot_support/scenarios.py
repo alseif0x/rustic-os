@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reference fixture contract for Tier-2 UEFI boot, memory, block, and shell checks."""
 from .block_evidence import MODES as BLOCK_MODES, verified as block_verified
+from .desktop_evidence import verified as desktop_verified
 from .ipc_evidence import verified as ipc_verified
 from .net_evidence import verified as net_verified
 from .nvme_evidence import verified as nvme_verified
@@ -33,10 +34,13 @@ EXPECTED["shell"] = "success"
 EXPECTED["rbus"] = "success"
 EXPECTED["net"] = "success"
 EXPECTED["nvme"] = "success"
+EXPECTED["desktop"] = "success"
 MODES = tuple(EXPECTED)
 
 
 def reached(mode, serial):
+    if mode == "desktop":
+        return desktop_verified(serial, records)
     if mode == "net":
         return net_verified(serial, records)
     if mode == "nvme":

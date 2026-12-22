@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod engine;
 pub mod net_client;
 pub mod server;
+pub mod ui_client;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use server::run;
