@@ -474,6 +474,60 @@ class LocalDnsServer:
         self._thread.join(timeout=2.0)
 
 
+class LocalNtpServer:
+    """Authoritative local RFC 4330 UDP SNTPv4 server bound to `127.0.0.1:<ephemeral_port>`."""
+
+    NTP_UNIX_EPOCH_DELTA = 2_208_988_800
+
+    def __init__(self, unix_secs):
+        self.unix_secs = int(unix_secs)
+        self.queries = 0
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.settimeout(0.1)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(512)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if len(data) < 48:
+                continue
+            # RFC 4330 SNTPv4 Server reply (LI=0, VN=4, Mode=4 -> 0x24), stratum=1.
+            reply = bytearray(48)
+            reply[0] = 0x24
+            reply[1] = 1
+            reply[12:16] = b"LOCL"
+            # Echo client's Transmit Timestamp (40..48) into Originate Timestamp (24..32).
+            reply[24:32] = data[40:48]
+            ntp_secs = self.unix_secs + self.NTP_UNIX_EPOCH_DELTA
+            ntp_frac = 0x8000_0000  # 0.500000000s
+            ts = struct.pack("!II", ntp_secs, ntp_frac)
+            reply[16:24] = ts
+            reply[32:40] = ts
+            reply[40:48] = ts
+            self.queries += 1
+            try:
+                self._sock.sendto(bytes(reply), addr)
+            except OSError:
+                pass
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
 def _read_http_request(tls_sock):
     raw = bytearray()
     header_end = -1
@@ -562,6 +616,60 @@ class LocalHttpsServer:
                     wire = ("\r\n".join(head_lines) + "\r\n\r\n").encode("ascii") + resp_body
                     tls.sendall(wire)
             except Exception:
+                pass
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+class LocalNtpServer:
+    """Authoritative local RFC 4330 UDP SNTPv4 server bound to `127.0.0.1:<ephemeral_port>`."""
+
+    NTP_UNIX_EPOCH_DELTA = 2_208_988_800
+
+    def __init__(self, unix_secs):
+        self.unix_secs = int(unix_secs)
+        self.queries = 0
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.settimeout(0.1)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(512)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if len(data) < 48:
+                continue
+            # RFC 4330 SNTPv4 Server reply (LI=0, VN=4, Mode=4 -> 0x24), stratum=1.
+            reply = bytearray(48)
+            reply[0] = 0x24
+            reply[1] = 1
+            reply[12:16] = b"LOCL"
+            # Echo client's Transmit Timestamp (40..48) into Originate Timestamp (24..32).
+            reply[24:32] = data[40:48]
+            ntp_secs = self.unix_secs + self.NTP_UNIX_EPOCH_DELTA
+            ntp_frac = 0x8000_0000  # 0.500000000s
+            ts = struct.pack("!II", ntp_secs, ntp_frac)
+            reply[16:24] = ts
+            reply[32:40] = ts
+            reply[40:48] = ts
+            self.queries += 1
+            try:
+                self._sock.sendto(bytes(reply), addr)
+            except OSError:
                 pass
 
     def close(self):
@@ -800,6 +908,18 @@ def execute_net_mission(shell, ports, epoch_secs, deadline):
         raise RuntimeError(f"UDP DNS NXDOMAIN not reported:\n{dns_nx}")
     checks["dns_nxdomain"] = True
 
+    # 3b. Verify default-deny on RFC 4330 SNTPv4 UDP, then allow and sync live UTC time.
+    ntp_deny = shell.run_command(f"net ntp 10.0.2.2 {ports['ntp']}", deadline)
+    if "egress_denied" not in ntp_deny:
+        raise RuntimeError(f"default-deny SNTP did not reject:\n{ntp_deny}")
+    allow_ntp = shell.run_command(f"net allow 10.0.2.2 udp {ports['ntp']}", deadline)
+    if "egress allowed" not in allow_ntp:
+        raise RuntimeError(f"net allow ntp udp failed:\n{allow_ntp}")
+    ntp_ok = shell.run_command(f"net ntp 10.0.2.2 {ports['ntp']}", deadline)
+    if f"ntp unix={epoch_secs}." not in ntp_ok or "stratum=1" not in ntp_ok:
+        raise RuntimeError(f"SNTPv4 sync failed:\n{ntp_ok}")
+    checks["ntp_synced"] = True
+
     # 4. Allow HTTPS fixture, perform real TLS 1.3 GET 200, and verify blocked 302 redirect.
     allow_https = shell.run_command(
         f"net allow fixture.rustic.test https {ports['valid']}", deadline
@@ -978,6 +1098,7 @@ def run(
                 "model.rustic.test": "10.0.2.2",
             }
         )
+        ntp_srv = LocalNtpServer(pki["epoch_secs"])
         valid_srv = LocalHttpsServer(pki["valid_pem"], pki["leaf_key"], _valid_fixture_handler)
         expired_srv = LocalHttpsServer(
             pki["expired_pem"], pki["leaf_key"], _rejected_cert_handler
@@ -996,6 +1117,7 @@ def run(
         )
         servers = (
             dns_srv,
+            ntp_srv,
             valid_srv,
             expired_srv,
             wrongname_srv,
@@ -1007,6 +1129,7 @@ def run(
         try:
             ports = {
                 "dns": dns_srv.port,
+                "ntp": ntp_srv.port,
                 "valid": valid_srv.port,
                 "expired": expired_srv.port,
                 "wrongname": wrongname_srv.port,
@@ -1102,6 +1225,7 @@ def run(
 
             server_summary = {
                 "dns_queries": list(dns_srv.queries),
+                "ntp_queries": ntp_srv.queries,
                 "valid_https_requests": [(m, p) for m, p, _ in valid_srv.requests],
                 "ecdsa_https_requests": [(m, p) for m, p, _ in ecdsa_srv.requests],
                 "rsa_https_requests": [(m, p) for m, p, _ in rsa_srv.requests],

@@ -25,6 +25,10 @@ pub const HANDLES_PER_OWNER: usize = 64;
 pub const MAX_MAPPINGS: usize = 512;
 /// Maximum active VMO mappings per owner.
 pub const MAX_MAPPINGS_PER_OWNER: usize = 64;
+/// Maximum total VMO physical pages (8 MiB) owned/created by a single process.
+pub const MAX_VMO_PAGES_PER_OWNER: u64 = 2048;
+/// Maximum combined physical memory pages (heap + created VMOs = 20 MiB) per process.
+pub const MAX_PROC_MEMORY_PAGES: u64 = 5120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmoError {
@@ -65,6 +69,7 @@ struct VmoId(u64);
 
 struct VmoObject {
     id: VmoId,
+    creator: u64,
     frames: Vec<u64>,
     handle_refs: usize,
     mapping_refs: usize,
@@ -83,6 +88,7 @@ pub struct VmoTable {
     vmos: Vec<Option<VmoObject>>,
     handles: crate::handles::Table<VmoId, MAX_HANDLES, HANDLES_PER_OWNER>,
     owner_handles: Vec<(u64, usize)>,
+    owner_pages: Vec<(u64, u64)>,
     mappings: Vec<MappingRecord>,
     next_id: u64,
 }
@@ -99,24 +105,51 @@ impl VmoTable {
             vmos: Vec::new(),
             handles: crate::handles::Table::new(2, RIGHT_ALL, RIGHT_TRANSFER),
             owner_handles: Vec::new(),
+            owner_pages: Vec::new(),
             mappings: Vec::new(),
             next_id: 1,
         }
     }
 
-    /// Pre-validates size and quota before physical frames are allocated.
-    pub fn can_create(&self, owner: u64, pages: u64) -> Result<(), VmoError> {
+    /// Returns total live VMO physical pages currently charged to `owner`.
+    pub fn owner_vmo_pages(&self, owner: u64) -> u64 {
+        self.owner_pages
+            .iter()
+            .find(|(o, _)| *o == owner)
+            .map_or(0, |(_, pages)| *pages)
+    }
+
+    /// Pre-validates size and per-process VMO + combined physical page quotas before
+    /// allocating physical frames.
+    pub fn can_create_with_heap(
+        &self,
+        owner: u64,
+        pages: u64,
+        heap_pages: u64,
+    ) -> Result<(), VmoError> {
         if !abi::pages_valid(pages) {
             return Err(VmoError::Size);
         }
+        let owned_pages = self.owner_vmo_pages(owner);
+        let next_vmo_pages = owned_pages.checked_add(pages).ok_or(VmoError::Full)?;
+        let next_total_pages = next_vmo_pages
+            .checked_add(heap_pages)
+            .ok_or(VmoError::Full)?;
         if self.live_vmos() >= MAX_VMOS
             || self.handles.count() >= MAX_HANDLES
             || self.owner_handle_count(owner) >= HANDLES_PER_OWNER
+            || next_vmo_pages > MAX_VMO_PAGES_PER_OWNER
+            || next_total_pages > MAX_PROC_MEMORY_PAGES
             || self.next_id == u64::MAX
         {
             return Err(VmoError::Full);
         }
         Ok(())
+    }
+
+    /// Pre-validates size and quota before physical frames are allocated.
+    pub fn can_create(&self, owner: u64, pages: u64) -> Result<(), VmoError> {
+        self.can_create_with_heap(owner, pages, 0)
     }
 
     /// Registers a newly allocated physical frame list and returns a full-rights
@@ -150,6 +183,7 @@ impl VmoTable {
         };
         let object = Some(VmoObject {
             id,
+            creator: owner,
             frames,
             handle_refs: 1,
             mapping_refs: 0,
@@ -160,6 +194,7 @@ impl VmoTable {
         }
         self.next_id = next;
         self.inc_owner_handle(owner);
+        self.inc_owner_pages(owner, pages);
         Ok(handle)
     }
 
@@ -269,7 +304,9 @@ impl VmoTable {
         let vmo = self.vmos[slot].as_mut().expect("live handle owns VMO");
         vmo.handle_refs -= 1;
         if vmo.handle_refs == 0 && vmo.mapping_refs == 0 {
-            return Ok(self.vmos[slot].take().map(|obj| obj.frames));
+            let obj = self.vmos[slot].take().expect("owned VMO slot");
+            self.dec_owner_pages(obj.creator, obj.frames.len() as u64);
+            return Ok(Some(obj.frames));
         }
         Ok(None)
     }
@@ -353,9 +390,28 @@ impl VmoTable {
         let vmo = self.vmos[slot].as_mut().expect("mapped VMO exists");
         vmo.mapping_refs -= 1;
         if vmo.handle_refs == 0 && vmo.mapping_refs == 0 {
-            return self.vmos[slot].take().map(|obj| obj.frames);
+            let obj = self.vmos[slot].take().expect("mapped VMO slot");
+            self.dec_owner_pages(obj.creator, obj.frames.len() as u64);
+            return Some(obj.frames);
         }
         None
+    }
+
+    fn inc_owner_pages(&mut self, owner: u64, pages: u64) {
+        if let Some((_, count)) = self.owner_pages.iter_mut().find(|(o, _)| *o == owner) {
+            *count += pages;
+        } else {
+            self.owner_pages.push((owner, pages));
+        }
+    }
+
+    fn dec_owner_pages(&mut self, owner: u64, pages: u64) {
+        if let Some(pos) = self.owner_pages.iter().position(|(o, _)| *o == owner) {
+            self.owner_pages[pos].1 = self.owner_pages[pos].1.saturating_sub(pages);
+            if self.owner_pages[pos].1 == 0 {
+                self.owner_pages.swap_remove(pos);
+            }
+        }
     }
 
     fn owner_handle_count(&self, owner: u64) -> usize {
@@ -450,5 +506,43 @@ mod tests {
         assert_eq!(table.close(2, read_handle), Ok(None));
         assert_eq!(table.close(3, map_only_handle), Ok(Some(frames)));
         assert_eq!(table.live_counts(), (0, 0, 0));
+        assert_eq!(table.owner_vmo_pages(1), 0);
+    }
+
+    #[test]
+    fn enforces_per_owner_vmo_and_combined_heap_page_quotas() {
+        let mut table = VmoTable::new();
+        // Owner 1 allocates two 1024-page VMOs (reaching MAX_VMO_PAGES_PER_OWNER = 2048).
+        let h1 = table.create(1, vec![0x1000; 1024]).unwrap();
+        let h2 = table.create(1, vec![0x2000; 1024]).unwrap();
+        assert_eq!(table.owner_vmo_pages(1), 2048);
+
+        // One more page for owner 1 is cleanly rejected with VmoError::Full.
+        assert_eq!(table.can_create(1, 1), Err(VmoError::Full));
+        assert!(matches!(
+            table.create_or_return(1, vec![0x3000]),
+            Err((VmoError::Full, returned)) if returned.len() == 1
+        ));
+
+        // Sibling owner 2 is completely unaffected by owner 1's OOM containment.
+        let sibling = table.create(2, vec![0x4000; 512]).unwrap();
+        assert_eq!(table.owner_vmo_pages(2), 512);
+
+        // Combined heap + VMO quota prevents exhausting both pools simultaneously.
+        assert_eq!(
+            table.can_create_with_heap(2, 1024, MAX_PROC_MEMORY_PAGES - 1000),
+            Err(VmoError::Full)
+        );
+
+        // Closing owner 1's VMOs reclaims its quota cleanly.
+        assert!(table.close(1, h1).unwrap().is_some());
+        assert!(table.close(1, h2).unwrap().is_some());
+        assert_eq!(table.owner_vmo_pages(1), 0);
+        let h3 = table.create(1, vec![0x5000; 4]).unwrap();
+        assert!(table.close(1, h3).unwrap().is_some());
+        assert!(table.close(2, sibling).unwrap().is_some());
+        assert_eq!(table.live_counts(), (0, 0, 0));
+        assert_eq!(table.owner_vmo_pages(1), 0);
+        assert_eq!(table.owner_vmo_pages(2), 0);
     }
 }

@@ -238,6 +238,9 @@ dependencies = [
 [[package]]
 name = "rustic-rusticfs"
 version = "0.1.0"
+dependencies = [
+ "rustic-crypto",
+]
 
 [[package]]
 name = "rustic-sdk"

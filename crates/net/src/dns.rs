@@ -18,6 +18,7 @@ pub const MAX_DNS_POINTER_HOPS: usize = 16;
 
 const DNS_TYPE_A: u16 = 1;
 const DNS_TYPE_CNAME: u16 = 5;
+const DNS_TYPE_AAAA: u16 = 28;
 const DNS_CLASS_IN: u16 = 1;
 const DNS_FLAG_QR: u16 = 0x8000;
 const DNS_FLAG_RD: u16 = 0x0100;
@@ -28,6 +29,15 @@ const DNS_RCODE_NXDOMAIN: u16 = 3;
 
 /// Encodes a standard recursive RFC 1035 DNS `A` (`IN`) query for `hostname`.
 pub fn build_a_query(tx_id: u16, hostname: &str) -> Result<Vec<u8>, NetError> {
+    build_query(tx_id, hostname, DNS_TYPE_A)
+}
+
+/// Encodes a standard recursive RFC 3596 DNS `AAAA` (`IN`) IPv6 query for `hostname`.
+pub fn build_aaaa_query(tx_id: u16, hostname: &str) -> Result<Vec<u8>, NetError> {
+    build_query(tx_id, hostname, DNS_TYPE_AAAA)
+}
+
+fn build_query(tx_id: u16, hostname: &str, qtype: u16) -> Result<Vec<u8>, NetError> {
     let trimmed = hostname.strip_suffix('.').unwrap_or(hostname);
     if trimmed.is_empty() {
         return Err(NetError::DnsFormat);
@@ -60,13 +70,31 @@ pub fn build_a_query(tx_id: u16, hostname: &str) -> Result<Vec<u8>, NetError> {
     packet.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
     packet.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
     packet.extend_from_slice(&qname);
-    packet.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+    packet.extend_from_slice(&qtype.to_be_bytes());
     packet.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
     Ok(packet)
 }
 
 /// Parses an RFC 1035 DNS response matching `tx_id` and returns the first `IN/A` IPv4 address.
 pub fn parse_a_response(tx_id: u16, packet: &[u8]) -> Result<[u8; 4], NetError> {
+    let rdata = parse_answer_rdata(tx_id, packet, DNS_TYPE_A, 4)?;
+    Ok([rdata[0], rdata[1], rdata[2], rdata[3]])
+}
+
+/// Parses an RFC 3596 DNS response matching `tx_id` and returns the first `IN/AAAA` IPv6 address.
+pub fn parse_aaaa_response(tx_id: u16, packet: &[u8]) -> Result<[u8; 16], NetError> {
+    let rdata = parse_answer_rdata(tx_id, packet, DNS_TYPE_AAAA, 16)?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(rdata);
+    Ok(out)
+}
+
+fn parse_answer_rdata(
+    tx_id: u16,
+    packet: &[u8],
+    wanted_type: u16,
+    expected_len: usize,
+) -> Result<&[u8], NetError> {
     if packet.len() < DNS_HEADER_LEN {
         return Err(NetError::DnsFormat);
     }
@@ -113,16 +141,11 @@ pub fn parse_a_response(tx_id: u16, packet: &[u8]) -> Result<[u8; 4], NetError> 
             return Err(NetError::DnsFormat);
         }
 
-        if rclass == DNS_CLASS_IN && rtype == DNS_TYPE_A {
-            if rdlength != 4 {
+        if rclass == DNS_CLASS_IN && rtype == wanted_type {
+            if rdlength != expected_len {
                 return Err(NetError::DnsFormat);
             }
-            return Ok([
-                packet[rdata_start],
-                packet[rdata_start + 1],
-                packet[rdata_start + 2],
-                packet[rdata_start + 3],
-            ]);
+            return Ok(&packet[rdata_start..rdata_end]);
         }
 
         if rclass == DNS_CLASS_IN && rtype == DNS_TYPE_CNAME {

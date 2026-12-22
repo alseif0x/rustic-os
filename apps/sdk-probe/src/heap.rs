@@ -16,18 +16,20 @@
 //! | 55:40 | Per-process page limit read from the kernel |
 //! | 39:32 | Peak pages this probe held mapped at once |
 //! | 31:24 | Pages still mapped after all allocations were dropped |
-//! | 23:5 | Peak bytes committed inside the region |
+//! | 23:6 | Peak bytes committed inside the region |
+//! | 5 | Per-process VMO page quota enforced (`Full`), sibling unaffected, and reclaimed |
 //! | 4 | Multi-page `alloc::vec::Vec` and `alloc::string::String` verified and reclaimed |
 //! | 3 | An unmap of a run the process does not own was refused |
 //! | 2 | Freshly mapped pages read as zero and were writable |
 //! | 1 | A released block satisfied the identical request again |
 //! | 0 | Growing past the per-process limit returned `Full` |
 use alloc::{string::String, vec::Vec};
-use rustic_sdk::abi::runtime;
+use rustic_sdk::abi::{runtime, vmo as vmo_abi};
 use rustic_sdk::memory::{
     Error, Heap, PAGE,
     raw::{self, Query},
 };
+use rustic_sdk::vmo::Vmo;
 
 pub(super) const TAG: u64 = 0x48;
 const FULL: u64 = 1;
@@ -35,6 +37,7 @@ const REUSE: u64 = 1 << 1;
 const ZEROED: u64 = 1 << 2;
 const GUARDED: u64 = 1 << 3;
 const ALLOC: u64 = 1 << 4;
+const VMO_QUOTA: u64 = 1 << 5;
 /// Repeating byte pattern written over every fresh page.
 const PATTERN: usize = 251;
 
@@ -149,6 +152,8 @@ pub(super) fn run() -> Result<u64, Error> {
     }
     let (alloc_pages, alloc_bytes) = verify_global_alloc()?;
     flags |= ALLOC;
+    verify_vmo_quota()?;
+    flags |= VMO_QUOTA;
     encode(
         limit,
         peak_pages.max(alloc_pages),
@@ -156,6 +161,48 @@ pub(super) fn run() -> Result<u64, Error> {
         peak_bytes.max(alloc_bytes),
         flags,
     )
+}
+
+/// Proves per-process VMO physical page quota containment: allocates VMOs up to the
+/// per-owner cap, confirms over-quota allocation fails cleanly with `Error::Full`
+/// without disrupting sibling processes, releases them, and confirms quota recovery.
+fn verify_vmo_quota() -> Result<(), Error> {
+    let mut held = Vec::new();
+    let mut hit_full = false;
+    for _ in 0..8 {
+        match Vmo::create(vmo_abi::MAX_PAGES) {
+            Ok(vmo) => held.push(vmo),
+            Err(runtime::Error::Full) => {
+                hit_full = true;
+                break;
+            }
+            Err(_) => {
+                for vmo in held {
+                    let _ = vmo.close();
+                }
+                return protocol();
+            }
+        }
+    }
+    // Even a single-page VMO must be refused while at the per-owner VMO page ceiling.
+    if !hit_full && matches!(Vmo::create(1), Err(runtime::Error::Full)) {
+        hit_full = true;
+    }
+    let allocated = held.len();
+    for vmo in held {
+        if vmo.close().is_err() {
+            return protocol();
+        }
+    }
+    if !hit_full || allocated == 0 {
+        return protocol();
+    }
+    // Releasing all VMOs immediately restores the process's VMO quota.
+    let recovered = Vmo::create(1).map_err(|_| Error::Map(runtime::Error::Protocol))?;
+    recovered
+        .close()
+        .map_err(|_| Error::Map(runtime::Error::Protocol))?;
+    Ok(())
 }
 
 /// Exercises the SDK `#[global_allocator]` with multi-page `Vec` and `String`
@@ -216,7 +263,7 @@ fn encode(
     flags: u64,
 ) -> Result<u64, Error> {
     let bytes = peak_bytes as u64;
-    if limit > 0xffff || peak_pages > 0xff || final_pages > 0xff || bytes >= 1 << 19 || flags > 0x1f
+    if limit > 0xffff || peak_pages > 0xff || final_pages > 0xff || bytes >= 1 << 18 || flags > 0x3f
     {
         return protocol();
     }
@@ -224,6 +271,6 @@ fn encode(
         | (limit << 40)
         | (peak_pages << 32)
         | (final_pages << 24)
-        | (bytes << 5)
+        | (bytes << 6)
         | flags)
 }

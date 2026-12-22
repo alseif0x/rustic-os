@@ -11,17 +11,19 @@ use rustic_abi::runtime::Error;
 use rustic_abi::vmo as abi;
 use rustic_kernel::{ipc::Broker, memory::vmo::VmoTable};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch(
     number: u64,
     args: [u64; 3],
     owner: u64,
+    heap_pages: u64,
     space: &mut UserSpace,
     broker: &Broker,
     vmos: &mut VmoTable,
     memory: &mut Memory,
 ) -> u64 {
     let result = match number {
-        abi::CREATE => create(args, owner, vmos, memory),
+        abi::CREATE => create(args, owner, heap_pages, vmos, memory),
         abi::MAP => map(args, owner, space, vmos, memory),
         abi::UNMAP => unmap(args, owner, space, vmos, memory),
         abi::SHARE => share(args, owner, broker, vmos),
@@ -35,6 +37,7 @@ pub(super) fn dispatch(
 fn create(
     args: [u64; 3],
     owner: u64,
+    heap_pages: u64,
     vmos: &mut VmoTable,
     memory: &mut Memory,
 ) -> Result<u64, Error> {
@@ -42,7 +45,8 @@ fn create(
     if reserved1 != 0 || reserved2 != 0 {
         return Err(Error::Invalid);
     }
-    vmos.can_create(owner, pages).map_err(Error::from)?;
+    vmos.can_create_with_heap(owner, pages, heap_pages)
+        .map_err(Error::from)?;
     let frames = memory.alloc_vmo_frames(pages).map_err(|_| Error::Full)?;
     match vmos.create_or_return(owner, frames) {
         Ok(handle) => Ok(handle),

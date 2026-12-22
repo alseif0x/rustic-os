@@ -7,12 +7,21 @@ use crate::arch::memory::Memory;
 // carry the same names as the kernel heap policy values they select.
 use rustic_abi::memory as abi;
 use rustic_abi::runtime::Error;
-use rustic_kernel::process::heap;
+use rustic_kernel::{
+    memory::vmo::{MAX_PROC_MEMORY_PAGES, VmoTable},
+    process::heap,
+};
 
-pub(super) fn dispatch(number: u64, process: &mut Process, memory: &mut Memory) -> Action {
+pub(super) fn dispatch(
+    number: u64,
+    process: &mut Process,
+    owner: u64,
+    vmos: &VmoTable,
+    memory: &mut Memory,
+) -> Action {
     let [first, second, third] = process.frame.arguments();
     let result = match number {
-        abi::MAP => map(process, memory, first, second, third),
+        abi::MAP => map(process, owner, vmos, memory, first, second, third),
         abi::UNMAP => unmap(process, memory, first, second, third),
         abi::QUERY => query(process, first),
         _ => Err(Error::Invalid),
@@ -32,6 +41,8 @@ fn classify(error: heap::Error) -> Error {
 
 fn map(
     process: &mut Process,
+    owner: u64,
+    vmos: &VmoTable,
     memory: &mut Memory,
     address: u64,
     pages: u64,
@@ -39,6 +50,15 @@ fn map(
 ) -> Result<u64, Error> {
     if !abi::flags_valid(flags) {
         return Err(Error::Invalid);
+    }
+    let combined = process
+        .heap
+        .used()
+        .checked_add(pages)
+        .and_then(|n| n.checked_add(vmos.owner_vmo_pages(owner)))
+        .ok_or(Error::Full)?;
+    if combined > MAX_PROC_MEMORY_PAGES {
+        return Err(Error::Full);
     }
     let requested = (address != 0).then_some(address);
     let base = process.heap.reserve(requested, pages).map_err(classify)?;

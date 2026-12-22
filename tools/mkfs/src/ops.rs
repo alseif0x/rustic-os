@@ -6,14 +6,108 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustic_crypto::ed25519_public_from_seed;
+use rustic_crypto::{ed25519_public_from_seed, sha256};
 use rustic_pkg::{Package, PkgFile};
-use rustic_rusticfs::{BlockDevice, FileKind, FsStats, FsckReport, RusticFs, SnapshotInfo};
+use rustic_rusticfs::{
+    BLOCK_SIZE, BlockDevice, EncryptedBlockDevice, FileKind, FsStats, FsckReport, RusticFs,
+    SnapshotInfo,
+};
 
 use crate::device::FileBlockDevice;
 use crate::error::MkfsError;
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Block device adapter supporting either plain or ChaCha20-Poly1305 encrypted `RusticFS` images.
+enum VolumeDevice {
+    Plain(FileBlockDevice),
+    Encrypted(EncryptedBlockDevice<FileBlockDevice>),
+}
+
+impl BlockDevice for VolumeDevice {
+    fn block_count(&self) -> u64 {
+        match self {
+            Self::Plain(d) => d.block_count(),
+            Self::Encrypted(d) => d.block_count(),
+        }
+    }
+
+    fn read_block(
+        &self,
+        block: u64,
+        out: &mut [u8; BLOCK_SIZE],
+    ) -> Result<(), rustic_rusticfs::Error> {
+        match self {
+            Self::Plain(d) => d.read_block(block, out),
+            Self::Encrypted(d) => d.read_block(block, out),
+        }
+    }
+
+    fn write_block(
+        &mut self,
+        block: u64,
+        data: &[u8; BLOCK_SIZE],
+    ) -> Result<(), rustic_rusticfs::Error> {
+        match self {
+            Self::Plain(d) => d.write_block(block, data),
+            Self::Encrypted(d) => d.write_block(block, data),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), rustic_rusticfs::Error> {
+        match self {
+            Self::Plain(d) => d.flush(),
+            Self::Encrypted(d) => d.flush(),
+        }
+    }
+}
+
+fn open_volume(
+    image: &Path,
+    writable: bool,
+    encrypt_key_hex: Option<&str>,
+) -> Result<VolumeDevice, MkfsError> {
+    let dev = FileBlockDevice::open(image, writable)?;
+    match encrypt_key_hex {
+        Some(hex) => {
+            let key = parse_hex_32("--encrypt-key-hex", hex)?;
+            Ok(VolumeDevice::Encrypted(EncryptedBlockDevice::open(
+                dev, &key,
+            )?))
+        }
+        None => {
+            let mut blk0 = [0u8; BLOCK_SIZE];
+            if dev.block_count() > 0
+                && dev.read_block(0, &mut blk0).is_ok()
+                && EncryptedBlockDevice::<FileBlockDevice>::is_encrypted_header(&blk0)
+            {
+                return Err(MkfsError::Usage(String::from(
+                    "image is encrypted (RFSENC01); supply --encrypt-key-hex <64hex>",
+                )));
+            }
+            Ok(VolumeDevice::Plain(dev))
+        }
+    }
+}
+
+fn derive_default_salt(image: &Path, size_mib: u64) -> [u8; 32] {
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let mut salt = [0u8; 32];
+        if file.read_exact(&mut salt).is_ok() {
+            return salt;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1u128, |d| d.as_nanos());
+    let mut seed_input = Vec::new();
+    seed_input.extend_from_slice(b"rusticfs-enc-salt:");
+    seed_input.extend_from_slice(&nanos.to_le_bytes());
+    seed_input.extend_from_slice(&size_mib.to_le_bytes());
+    seed_input.extend_from_slice(image.to_string_lossy().as_bytes());
+    sha256(&seed_input)
+}
 
 /// Host-to-guest file mapping passed to [`sign_package`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,9 +188,26 @@ fn join_fs_path(parent: &str, name: &str) -> String {
     }
 }
 
-/// Creates/truncates `image` to `size_mib` MiB and formats it with `RusticFS`.
-pub fn format_image(image: &Path, size_mib: u64) -> Result<FsStats, MkfsError> {
-    let dev = FileBlockDevice::create(image, size_mib)?;
+/// Creates/truncates `image` to `size_mib` MiB and formats it with `RusticFS`
+/// (optionally wrapped in a ChaCha20-Poly1305 authenticated encrypted volume).
+pub fn format_image(
+    image: &Path,
+    size_mib: u64,
+    encrypt_key_hex: Option<&str>,
+    encrypt_salt_hex: Option<&str>,
+) -> Result<FsStats, MkfsError> {
+    let raw = FileBlockDevice::create(image, size_mib)?;
+    let dev = match encrypt_key_hex {
+        Some(hex) => {
+            let key = parse_hex_32("--encrypt-key-hex", hex)?;
+            let salt = match encrypt_salt_hex {
+                Some(salt_hex) => parse_hex_32("--encrypt-salt-hex", salt_hex)?,
+                None => derive_default_salt(image, size_mib),
+            };
+            VolumeDevice::Encrypted(EncryptedBlockDevice::format(raw, &key, salt)?)
+        }
+        None => VolumeDevice::Plain(raw),
+    };
     let total_blocks = dev.block_count();
     let mut fs = RusticFs::format(dev, total_blocks)?;
     fs.sync()?;
@@ -104,15 +215,19 @@ pub fn format_image(image: &Path, size_mib: u64) -> Result<FsStats, MkfsError> {
 }
 
 /// Mounts `image` read-only and executes full `RusticFS` `fsck` verification.
-pub fn fsck_image(image: &Path) -> Result<FsckReport, MkfsError> {
-    let dev = FileBlockDevice::open(image, false)?;
+pub fn fsck_image(image: &Path, encrypt_key_hex: Option<&str>) -> Result<FsckReport, MkfsError> {
+    let dev = open_volume(image, false, encrypt_key_hex)?;
     let fs = RusticFs::mount(dev)?;
     Ok(fs.fsck()?)
 }
 
 /// Prints volume statistics, recursive directory tree, and snapshots for `image`.
-pub fn inspect_image(image: &Path, out: &mut dyn Write) -> Result<(), MkfsError> {
-    let dev = FileBlockDevice::open(image, false)?;
+pub fn inspect_image(
+    image: &Path,
+    encrypt_key_hex: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), MkfsError> {
+    let dev = open_volume(image, false, encrypt_key_hex)?;
     let fs = RusticFs::mount(dev)?;
     let stats = fs.stats();
     writeln!(
@@ -171,6 +286,7 @@ pub fn populate_image(
     image: &Path,
     src_dir: &Path,
     dest: &str,
+    encrypt_key_hex: Option<&str>,
 ) -> Result<PopulateReport, MkfsError> {
     let meta = fs::metadata(src_dir)?;
     if !meta.is_dir() {
@@ -182,7 +298,7 @@ pub fn populate_image(
     let dest_norm = normalize_dest_path(dest)?;
     let tick = current_tick();
 
-    let dev = FileBlockDevice::open(image, true)?;
+    let dev = open_volume(image, true, encrypt_key_hex)?;
     let mut fs = RusticFs::mount(dev)?;
     let mut counts = PopulateCounts {
         dirs_created: ensure_dir_chain(&mut fs, &dest_norm, tick)?,
@@ -301,8 +417,13 @@ fn copy_dir_recursive<D: BlockDevice>(
 }
 
 /// Reads the regular file at `path` inside `image` and writes its exact contents to `out`.
-pub fn cat_file(image: &Path, path: &str, out: &mut dyn Write) -> Result<u64, MkfsError> {
-    let dev = FileBlockDevice::open(image, false)?;
+pub fn cat_file(
+    image: &Path,
+    path: &str,
+    encrypt_key_hex: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<u64, MkfsError> {
+    let dev = open_volume(image, false, encrypt_key_hex)?;
     let fs = RusticFs::mount(dev)?;
     let stat = fs.stat(path)?;
     if stat.kind != FileKind::File {
@@ -323,38 +444,47 @@ pub fn cat_file(image: &Path, path: &str, out: &mut dyn Write) -> Result<u64, Mk
 }
 
 /// Creates an O(1) CoW snapshot named `name` inside `image`.
-pub fn create_snapshot(image: &Path, name: &str) -> Result<SnapshotInfo, MkfsError> {
-    let dev = FileBlockDevice::open(image, true)?;
+pub fn create_snapshot(
+    image: &Path,
+    name: &str,
+    encrypt_key_hex: Option<&str>,
+) -> Result<SnapshotInfo, MkfsError> {
+    let dev = open_volume(image, true, encrypt_key_hex)?;
     let mut fs = RusticFs::mount(dev)?;
     let info = fs.snapshot_create(name, current_tick())?;
     fs.sync()?;
     Ok(info)
 }
 
-/// Parses a 64-character hexadecimal Ed25519 seed string into 32 raw bytes.
-pub fn parse_seed_hex(seed_hex: &str) -> Result<[u8; 32], MkfsError> {
-    let raw = seed_hex.trim().as_bytes();
+/// Parses a 64-character hexadecimal string into 32 raw bytes.
+pub fn parse_hex_32(flag: &str, hex: &str) -> Result<[u8; 32], MkfsError> {
+    let raw = hex.trim().as_bytes();
     if raw.len() != 64 {
-        return Err(MkfsError::Usage(String::from(
-            "--seed-hex must be exactly 64 hexadecimal characters",
+        return Err(MkfsError::Usage(format!(
+            "{flag} must be exactly 64 hexadecimal characters"
         )));
     }
     let mut out = [0u8; 32];
     for (slot, pair) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
-        let hi = decode_hex_nibble(pair[0])?;
-        let lo = decode_hex_nibble(pair[1])?;
+        let hi = decode_hex_nibble(flag, pair[0])?;
+        let lo = decode_hex_nibble(flag, pair[1])?;
         *slot = (hi << 4) | lo;
     }
     Ok(out)
 }
 
-fn decode_hex_nibble(b: u8) -> Result<u8, MkfsError> {
+/// Parses a 64-character hexadecimal Ed25519 seed string into 32 raw bytes.
+pub fn parse_seed_hex(seed_hex: &str) -> Result<[u8; 32], MkfsError> {
+    parse_hex_32("--seed-hex", seed_hex)
+}
+
+fn decode_hex_nibble(flag: &str, b: u8) -> Result<u8, MkfsError> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(MkfsError::Usage(String::from(
-            "--seed-hex contains non-hexadecimal character",
+        _ => Err(MkfsError::Usage(format!(
+            "{flag} contains non-hexadecimal character"
         ))),
     }
 }

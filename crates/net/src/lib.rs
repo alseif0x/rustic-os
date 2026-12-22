@@ -14,6 +14,8 @@ pub mod error;
 pub mod frame;
 pub mod http;
 pub mod inflate;
+pub mod ipv6;
+pub mod ntp;
 pub mod policy;
 pub mod stack;
 
@@ -24,7 +26,9 @@ pub use crate::dhcp::{
     DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, build_dhcp_discover, build_dhcp_request,
     parse_dhcp_reply,
 };
-pub use crate::dns::{DNS_PORT, build_a_query, parse_a_response};
+pub use crate::dns::{
+    DNS_PORT, build_a_query, build_aaaa_query, parse_a_response, parse_aaaa_response,
+};
 pub use crate::error::NetError;
 pub use crate::frame::{
     ARP_LEN, ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, BROADCAST_MAC, ETH_HEADER_LEN, ETH_TYPE_ARP,
@@ -40,6 +44,22 @@ pub use crate::http::{
 };
 pub use crate::inflate::{
     InflateError, adler32, crc32_ieee, inflate_gzip, inflate_raw, inflate_zlib,
+};
+pub use crate::ipv6::{
+    ETH_TYPE_IPV6, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, ICMPV6_NEIGHBOR_ADVERT,
+    ICMPV6_NEIGHBOR_SOLICIT, IP_PROTO_ICMPV6, IPV6_ALL_NODES_MULTICAST, IPV6_DEFAULT_HOP_LIMIT,
+    IPV6_HEADER_LEN, IPV6_UNSPECIFIED, Icmpv6Echo, Ipv6Header, NDP_FLAG_OVERRIDE, NDP_FLAG_ROUTER,
+    NDP_FLAG_SOLICITED, NDP_HOP_LIMIT, NDP_OPT_SRC_LINK_ADDR, NDP_OPT_TGT_LINK_ADDR,
+    NdpNeighborAdvert, NdpNeighborSolicit, encode_icmpv6_echo_reply, encode_icmpv6_echo_request,
+    encode_ipv6, encode_ndp_neighbor_advert, encode_ndp_neighbor_solicit, encode_udp_v6,
+    format_ipv6, ipv6_transport_checksum, is_ipv6_multicast, is_ipv6_multicast_mac,
+    link_local_from_mac, multicast_mac_for_ipv6, parse_icmpv6_echo, parse_ipv6, parse_ipv6_literal,
+    parse_ndp_neighbor_advert, parse_ndp_neighbor_solicit, parse_udp_v6,
+    solicited_node_multicast_ip,
+};
+pub use crate::ntp::{
+    NTP_PACKET_LEN, NTP_PORT, NTP_UNIX_EPOCH_DELTA, NtpResponse, NtpTimestamp, build_sntp_request,
+    parse_sntp_response,
 };
 pub use crate::policy::{EgressPolicy, EgressRule, Protocol};
 pub use crate::stack::{NetConfig, NetStack, TcpConnId, TcpState};

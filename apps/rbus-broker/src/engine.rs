@@ -427,6 +427,25 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     param("ip", ParamType::Str, false, "Optional target IPv4 address"),
                 ],
             },
+            ActionDesc {
+                name: String::from("ntp"),
+                description: String::from("Query UTC wall-clock time via RFC 4330 SNTPv4 UDP"),
+                required_action: ActionMask::READ,
+                params: vec![
+                    param(
+                        "server_ip",
+                        ParamType::Str,
+                        true,
+                        "NTP server IPv4 address",
+                    ),
+                    param(
+                        "server_port",
+                        ParamType::U64,
+                        false,
+                        "NTP UDP port (defaults to 123)",
+                    ),
+                ],
+            },
         ],
     });
 
@@ -1171,6 +1190,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "dns") => self.exec_net_dns(req),
             ("net", "https_get") => self.exec_net_https(HttpMethod::Get, req),
             ("net", "https_post") => self.exec_net_https(HttpMethod::Post, req),
+            ("net", "ntp") => self.exec_net_ntp(req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),
@@ -2028,6 +2048,43 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("body"), body_val),
         ]);
         Ok((None, payload, format!("https://{host}:{port}{path}")))
+    }
+
+    fn exec_net_ntp(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let server_str = require_str_arg(req, "server_ip")?;
+        let server_ip = parse_ipv4_literal(server_str)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?;
+        let server_port = match req.arg("server_port") {
+            None | Some(Value::Null) => rustic_net::NTP_PORT,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .ok()
+                .filter(|&v| v != 0)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port"));
+            }
+        };
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let sample = net
+            .ntp_query(server_ip, server_port)
+            .map_err(ExecFailure::from_net)?;
+
+        let payload = Value::Map(vec![
+            (String::from("unix_secs"), Value::U64(sample.unix_secs)),
+            (
+                String::from("unix_nanos"),
+                Value::U64(u64::from(sample.unix_nanos)),
+            ),
+            (
+                String::from("stratum"),
+                Value::U64(u64::from(sample.stratum)),
+            ),
+        ]);
+        Ok((None, payload, format!("ntp://{server_str}:{server_port}")))
     }
 
     fn exec_ui_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
@@ -3392,6 +3449,7 @@ mod tests {
                 "dns",
                 "https_get",
                 "https_post",
+                "ntp",
             ]
         );
 

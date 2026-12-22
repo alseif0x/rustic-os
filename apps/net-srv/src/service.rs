@@ -12,9 +12,10 @@ use alloc::vec::Vec;
 use rustic_crypto::{CryptoError, Tls13Client, parse_ca_bundle};
 use rustic_net::{
     CookieJar, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER, DHCP_SERVER_PORT, DhcpLease, EgressPolicy,
-    EgressRule, HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, Protocol,
-    TcpState, build_a_query, build_dhcp_discover, build_dhcp_request, encode_http_request,
-    parse_a_response, parse_dhcp_reply, parse_http_response_streaming, resolve_redirect,
+    EgressRule, HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, NtpResponse,
+    NtpTimestamp, Protocol, TcpState, build_a_query, build_dhcp_discover, build_dhcp_request,
+    build_sntp_request, encode_http_request, parse_a_response, parse_dhcp_reply,
+    parse_http_response_streaming, parse_sntp_response, resolve_redirect,
 };
 
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
@@ -385,6 +386,13 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     Err(status) => Reply::error(status),
                 }
             }
+            Request::NtpQuery {
+                server_ip,
+                server_port,
+            } => match self.query_ntp(server_ip, server_port) {
+                Ok(resp) => Reply::ntp_ok(resp.unix_secs, resp.unix_nanos, resp.stratum),
+                Err(status) => Reply::error(status),
+            },
             Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
         }
     }
@@ -448,6 +456,57 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     Err(NetError::DnsNxDomain) => return Err(STATUS_DNS_NXDOMAIN),
                     Err(NetError::DnsServFail) => return Err(STATUS_DNS_SERVFAIL),
                     Err(_) => return Err(STATUS_INVALID),
+                }
+            }
+
+            if self.clock.now_ticks() >= deadline {
+                return Err(STATUS_TIMEOUT);
+            }
+        }
+    }
+
+    fn query_ntp(&mut self, server_ip: [u8; 4], server_port: u16) -> Result<NtpResponse, u64> {
+        if self
+            .policy
+            .check(None, Some(server_ip), Protocol::Udp, server_port)
+            .is_err()
+        {
+            return Err(STATUS_EGRESS_DENIED);
+        }
+
+        let mut entropy = [0u8; 10];
+        self.rng.fill(&mut entropy)?;
+        let originate = NtpTimestamp::new(
+            u32::from_be_bytes([entropy[0], entropy[1], entropy[2], entropy[3]]),
+            u32::from_be_bytes([entropy[4], entropy[5], entropy[6], entropy[7]]),
+        );
+        let local_port = self.next_ephemeral_port(u16::from_le_bytes([entropy[8], entropy[9]]));
+        let request = build_sntp_request(originate);
+
+        let start = self.clock.now_ticks();
+        let deadline = start.saturating_add(DNS_TIMEOUT_TICKS);
+        let mut next_send = start;
+
+        loop {
+            let now = self.clock.now_ticks();
+            if now >= next_send {
+                self.flush_tx()?;
+                self.stack
+                    .send_udp(server_ip, local_port, server_port, &request)
+                    .map_err(|_| STATUS_IO)?;
+                self.flush_tx()?;
+                next_send = now.saturating_add(DNS_RETRY_TICKS);
+            }
+
+            self.pump(POLL_STEP_TICKS)?;
+
+            while let Some((src_ip, src_port, payload)) = self.stack.recv_udp(local_port) {
+                if src_ip != server_ip || src_port != server_port {
+                    continue;
+                }
+                if let Ok(resp) = parse_sntp_response(&payload, originate) {
+                    self.now_unix_secs = i64::try_from(resp.unix_secs).unwrap_or(i64::MAX);
+                    return Ok(resp);
                 }
             }
 

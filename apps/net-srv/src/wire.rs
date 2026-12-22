@@ -17,6 +17,7 @@ pub const OP_DNS_RESOLVE: u64 = 5;
 pub const OP_HTTPS_REQUEST: u64 = 6;
 pub const OP_INFO: u64 = 7;
 pub const OP_EXIT: u64 = 8;
+pub const OP_NTP_QUERY: u64 = 9;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -288,6 +289,10 @@ pub enum Request {
     },
     Info,
     Exit,
+    NtpQuery {
+        server_ip: [u8; 4],
+        server_port: u16,
+    },
 }
 
 impl Request {
@@ -352,6 +357,19 @@ impl Request {
             ],
             Self::Info => [OP_INFO, 0, 0, 0, 0, 0, 0, 0],
             Self::Exit => [OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
+            Self::NtpQuery {
+                server_ip,
+                server_port,
+            } => [
+                OP_NTP_QUERY,
+                pack_ipv4(server_ip),
+                u64::from(server_port),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         };
         runtime::encode(words)
     }
@@ -453,6 +471,20 @@ impl Request {
             }
             OP_INFO => (Self::Info, 1),
             OP_EXIT => (Self::Exit, 1),
+            OP_NTP_QUERY => {
+                let server_ip = unpack_ipv4(words[1]).ok_or(WireError::Invalid)?;
+                let server_port = u16::try_from(words[2]).map_err(|_| WireError::Invalid)?;
+                if server_port == 0 {
+                    return Err(WireError::Invalid);
+                }
+                (
+                    Self::NtpQuery {
+                        server_ip,
+                        server_port,
+                    },
+                    3,
+                )
+            }
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -541,6 +573,18 @@ impl Reply {
             w1: pack_ipv4(ip),
             w2: 0,
             w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn ntp_ok(unix_secs: u64, unix_nanos: u32, stratum: u8) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: unix_secs,
+            w2: unix_nanos as u64,
+            w3: stratum as u64,
             w4: 0,
             w5: 0,
             w6: 0,
@@ -668,6 +712,10 @@ mod tests {
             },
             Request::Info,
             Request::Exit,
+            Request::NtpQuery {
+                server_ip: [10, 0, 2, 2],
+                server_port: 123,
+            },
         ];
 
         for req in cases {
@@ -681,6 +729,7 @@ mod tests {
             Reply::trust_set(450, 1_780_272_000),
             Reply::egress_allowed(3),
             Reply::dns_resolved([10, 0, 2, 2]),
+            Reply::ntp_ok(1_780_272_000, 500_000_000, 1),
             Reply::https_ok(200, 42),
             Reply::info(
                 [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
