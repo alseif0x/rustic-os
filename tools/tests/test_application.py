@@ -49,6 +49,10 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(wire[96:], digest)
 
         self.assertIn(("vfs-srv", "vfs-srv.manifest"), NATIVE_APPS)
+        self.assertIn(("virtio-vsock-drv", "virtio-vsock-drv.manifest"), NATIVE_APPS)
+        vsock_doc = tomllib.loads((ROOT / "apps/virtio-vsock-drv/app.toml").read_text())
+        vsock_wire = encode(vsock_doc, bytes(32))
+        self.assertEqual(vsock_wire[24:32], (1 | 2 | 32).to_bytes(8, "little"))
         self.assertIn("disk-probe", STANDALONE_APPS)
         self.assertNotIn("disk-probe", [name for name, _ in NATIVE_APPS])
         self.assertFalse((ROOT / "apps/disk-probe/app.toml").exists())

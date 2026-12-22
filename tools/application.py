@@ -16,6 +16,7 @@ NATIVE_APPS = (
     ("supervisor", "supervisor.manifest"),
     ("shell", "shell.manifest"),
     ("virtio-blk-drv", "virtio-blk-drv.manifest"),
+    ("virtio-vsock-drv", "virtio-vsock-drv.manifest"),
     ("vfs-srv", "vfs-srv.manifest"),
 )
 STANDALONE_APPS = ("disk-probe", "edit")

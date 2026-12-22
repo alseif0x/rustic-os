@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Append-only structured `RBus` audit log with binary VMO/persistence codecs and JSON-lines formatting.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use crate::authority::{GrantId, SubjectId};
+use crate::codec::{BinaryReader, BinaryWriter};
+use crate::error::RBusError;
+use crate::json::write_json_str;
+
+const AUDIT_WIRE_MAGIC: [u8; 4] = *b"RBAL";
+const AUDIT_WIRE_VERSION: u16 = 1;
+const AUDIT_ENTRY_MIN_BYTES: usize = 50;
+
+/// Default maximum in-memory entries retained by [`AuditLog::new`].
+pub const DEFAULT_AUDIT_CAPACITY: usize = 4096;
+
+/// Structured outcome recorded for every audited `RBus` operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AuditOutcome {
+    Allowed = 1,
+    Denied = 2,
+    Revoked = 3,
+    Expired = 4,
+    Conflict = 5,
+    ConfirmationRequired = 6,
+    Error = 7,
+}
+
+impl AuditOutcome {
+    /// Returns the stable wire tag for this audit outcome.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a wire tag back into an [`AuditOutcome`].
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Allowed),
+            2 => Some(Self::Denied),
+            3 => Some(Self::Revoked),
+            4 => Some(Self::Expired),
+            5 => Some(Self::Conflict),
+            6 => Some(Self::ConfirmationRequired),
+            7 => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    /// Returns the stable lowercase string identifier for JSON-lines output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+            Self::Conflict => "conflict",
+            Self::ConfirmationRequired => "confirmation_required",
+            Self::Error => "error",
+        }
+    }
+
+    /// Maps an [`RBusError`] to its corresponding [`AuditOutcome`].
+    pub const fn from_error(err: RBusError) -> Self {
+        match err {
+            RBusError::Denied => Self::Denied,
+            RBusError::Revoked => Self::Revoked,
+            RBusError::Expired => Self::Expired,
+            RBusError::Conflict => Self::Conflict,
+            RBusError::ConfirmationRequired => Self::ConfirmationRequired,
+            _ => Self::Error,
+        }
+    }
+}
+
+/// One append-only audit record emitted by the `RBus` broker or a first-party service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub tick: u64,
+    pub subject: SubjectId,
+    pub grant_id: Option<GrantId>,
+    pub service: String,
+    pub action: String,
+    pub resource: String,
+    pub outcome: AuditOutcome,
+    pub detail: String,
+}
+
+impl AuditEntry {
+    /// Formats this audit entry as a single compact RFC 8259 JSON object line (no trailing `\n`).
+    pub fn to_json_line(&self) -> String {
+        let mut out = String::new();
+        append_entry_json(&mut out, self);
+        out
+    }
+}
+
+/// Bounded append-only audit log assigning strictly monotonic sequence numbers.
+#[derive(Clone, Debug)]
+pub struct AuditLog {
+    entries: Vec<AuditEntry>,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl Default for AuditLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuditLog {
+    /// Creates an empty audit log with [`DEFAULT_AUDIT_CAPACITY`] retention.
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_seq: 1,
+            max_entries: DEFAULT_AUDIT_CAPACITY,
+        }
+    }
+
+    /// Creates an empty audit log retaining at most `max_entries` recent records
+    /// (`0` disables eviction and retains all records).
+    pub const fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            next_seq: 1,
+            max_entries,
+        }
+    }
+
+    /// Appends a new audit record and returns its monotonic sequence number (`>= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        tick: u64,
+        subject: SubjectId,
+        grant_id: Option<GrantId>,
+        service: impl Into<String>,
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        outcome: AuditOutcome,
+        detail: impl Into<String>,
+    ) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+
+        if self.max_entries > 0 && self.entries.len() >= self.max_entries {
+            let drop_count = self.entries.len() - self.max_entries + 1;
+            self.entries.drain(..drop_count);
+        }
+
+        self.entries.push(AuditEntry {
+            seq,
+            tick,
+            subject,
+            grant_id,
+            service: service.into(),
+            action: action.into(),
+            resource: resource.into(),
+            outcome,
+            detail: detail.into(),
+        });
+
+        seq
+    }
+
+    /// Returns up to `max_entries` most recent audit records in chronological order.
+    pub fn tail(&self, max_entries: usize) -> &[AuditEntry] {
+        let start = self.entries.len().saturating_sub(max_entries);
+        &self.entries[start..]
+    }
+
+    /// Returns all currently retained audit records in chronological order.
+    pub fn entries(&self) -> &[AuditEntry] {
+        &self.entries
+    }
+
+    /// Returns the number of currently retained audit entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no audit entries have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the most recently assigned sequence number (`0` when empty).
+    pub const fn last_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    /// Encodes the last `max_entries` audit records for VMO transport or persistence.
+    pub fn encode_tail(&self, max_entries: usize) -> Result<Vec<u8>, RBusError> {
+        encode_entries(self.tail(max_entries))
+    }
+
+    /// Formats the last `max_entries` audit records as newline-delimited JSON lines.
+    pub fn to_jsonl(&self, max_entries: usize) -> String {
+        format_entries_jsonl(self.tail(max_entries))
+    }
+}
+
+/// Encodes a slice of [`AuditEntry`] records into a versioned binary payload suitable
+/// for shared-VMO transport and `/var/audit.log` persistence.
+pub fn encode_entries(entries: &[AuditEntry]) -> Result<Vec<u8>, RBusError> {
+    let mut w = BinaryWriter::new();
+    w.write_raw(&AUDIT_WIRE_MAGIC)?;
+    w.write_u16(AUDIT_WIRE_VERSION)?;
+    w.write_count(entries.len())?;
+    for entry in entries {
+        w.write_u64(entry.seq)?;
+        w.write_u64(entry.tick)?;
+        w.write_u64(entry.subject.boot_gen)?;
+        w.write_u64(entry.subject.pid)?;
+        w.write_opt_u64(entry.grant_id.map(GrantId::raw))?;
+        w.write_str(&entry.service)?;
+        w.write_str(&entry.action)?;
+        w.write_str(&entry.resource)?;
+        w.write_u8(entry.outcome.code())?;
+        w.write_str(&entry.detail)?;
+    }
+    Ok(w.into_vec())
+}
+
+/// Decodes a slice of [`AuditEntry`] records encoded by [`encode_entries`].
+pub fn decode_entries(bytes: &[u8]) -> Result<Vec<AuditEntry>, RBusError> {
+    let mut r = BinaryReader::new(bytes)?;
+    let magic = r.read_exact(4)?;
+    if magic != AUDIT_WIRE_MAGIC {
+        return Err(RBusError::ParseError);
+    }
+    let version = r.read_u16()?;
+    if version != AUDIT_WIRE_VERSION {
+        return Err(RBusError::BadVersion);
+    }
+    let count = r.read_count(AUDIT_ENTRY_MIN_BYTES)?;
+    let mut entries = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        let seq = r.read_u64()?;
+        let tick = r.read_u64()?;
+        let boot_gen = r.read_u64()?;
+        let pid = r.read_u64()?;
+        let grant_id = r.read_opt_u64()?.map(GrantId);
+        let service = r.read_str()?;
+        let action = r.read_str()?;
+        let resource = r.read_str()?;
+        let outcome = AuditOutcome::from_code(r.read_u8()?).ok_or(RBusError::ParseError)?;
+        let detail = r.read_str()?;
+        entries.push(AuditEntry {
+            seq,
+            tick,
+            subject: SubjectId::new(boot_gen, pid),
+            grant_id,
+            service,
+            action,
+            resource,
+            outcome,
+            detail,
+        });
+    }
+    r.finish()?;
+    Ok(entries)
+}
+
+/// Formats a slice of audit entries as newline-delimited JSON (JSONL).
+pub fn format_entries_jsonl(entries: &[AuditEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        append_entry_json(&mut out, entry);
+        out.push('\n');
+    }
+    out
+}
+
+fn append_entry_json(out: &mut String, entry: &AuditEntry) {
+    let _ = write!(
+        out,
+        "{{\"seq\":{},\"tick\":{},\"subject\":{{\"boot_gen\":{},\"pid\":{}}},\"grant_id\":",
+        entry.seq, entry.tick, entry.subject.boot_gen, entry.subject.pid
+    );
+    match entry.grant_id {
+        Some(id) => {
+            let _ = write!(out, "{}", id.raw());
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"service\":");
+    write_json_str(out, &entry.service);
+    out.push_str(",\"action\":");
+    write_json_str(out, &entry.action);
+    out.push_str(",\"resource\":");
+    write_json_str(out, &entry.resource);
+    out.push_str(",\"outcome\":");
+    write_json_str(out, entry.outcome.as_str());
+    out.push_str(",\"detail\":");
+    write_json_str(out, &entry.detail);
+    out.push('}');
+}
