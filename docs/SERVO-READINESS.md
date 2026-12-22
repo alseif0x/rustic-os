@@ -2,7 +2,7 @@
 
 # Stage 2 Servo Integration Readiness Gate
 
-Status: **Architectural readiness gate (M8 substrate updated).**
+Status: **M13 OS substrate complete (`G1`–`G4` RusticOS primitives delivered; upstream Servo/SpiderMonkey build remains external Stage 2 work).**
 Traceability: [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md), [Architecture v2](ARCHITECTURE-V2.md) (Pillar 6 / M5), and web contract cases `W1–W5` in [requirements-v0.1.md](requirements-v0.1.md).
 
 ## Current Delivery Boundary
@@ -18,13 +18,15 @@ The archived `Servo v0.5.0` preflight (`archive/pre-redesign-v7`, commit `b92e91
 
 Stage 1 binaries compile as `#![no_std]` + `alloc` against `rustic-sdk`. Servo and its crate graph (`stylo`, `script`, `net`, `webrender`, `ipc-channel`, `tokio`/`rayon`) require a complete `std` implementation for `x86_64-unknown-rustic` layered over RusticOS user services:
 
-| `std` Subsystem | Required Primitives | Current M8 Substrate | Remaining Gap to Close |
+| `std` Subsystem | Required Primitives | Current M13 Substrate | Remaining External Stage 2 Work |
 | --- | --- | --- | --- |
-| **Threads, Sync & TLS** | `std::thread::spawn`/`join`, `Mutex`, `RwLock`, `Condvar`, futex-style park/unpark, ELF `PT_TLS` / `#[thread_local]` | M7 true SMP scheduler + kernel `FUTEX_WAIT`/`FUTEX_WAKE` + M8.1 Variant-II `PT_TLS` per thread + M8.2 `rustic_std::{thread, sync}` (`Mutex`, `Condvar`, `RwLock`, `Barrier`, `OnceLock`, closure `spawn`, timed `sleep`) & `"has-thread-local": true` | Wire `rustic-std` PAL into upstream `std::sys::pal::rustic` (`-Z build-std`) and verify panic unwinding or `panic=abort` across Servo worker pools |
-| **Networking (`std::net`)** | `TcpStream`, `TcpListener`, `UdpSocket`, `ToSocketAddrs`, non-blocking poll (`mio`-equivalent) | Isolated Ring-3 `net-srv` (IPv4/UDP/DNS/TCP/TLS 1.3) over `RBus` + M8.2 `rustic_std::net` capability-scoped types (`Ipv4Addr`, `SocketAddrV4`, `ScopedNetClient`) | Add non-blocking socket-stream handle / `mio` poller adapter over `net-srv` while preserving default-deny egress |
-| **Filesystem (`std::fs`)** | `File`, `OpenOptions`, `ReadDir`, `Metadata`, temp dirs (scoped cache/profile dirs only) | Ring-3 `vfs-srv` (`RusticFS` CoW + live `FAT32` + `tmpfs`) + M8.2 capability-scoped `rustic_std::{fs, io}` (`File`, `OpenOptions`, `Read`, `Write`, `Seek`, `Cursor`) | Wire into upstream `std::fs` PAL for explicitly granted per-profile VFS roots |
-| **Time (`std::time`)** | Monotonic `Instant` (sub-millisecond precision), `SystemTime` (wall-clock UTC epoch), sleep/timers | M7 calibrated sub-ms TSC (`MONOTONIC_NS`) + hardware CMOS/RTC UTC (`WALL_NS`) + M8.2 `rustic_std::time::{Duration, Instant, SystemTime, UNIX_EPOCH}` | Optional NTP/chrony clock-sync daemon in Ring 3 |
-| **IPC & Process** | Multi-process `ipc-channel` / shared memory for Servo constellation ↔ content processes | Kernel VMOs + IPC endpoints + `SPAWN_ELF_VMO` + M8.1 `ET_DYN` PIE relocation + refcounted `SharedTextCache` read-only `.text` deduplication | Raise `MAX_ELF_BYTES` / demand-paged file-backed VMOs for `>= 64 MiB` Servo binaries + `ipc-channel` transport adapter |
+| **Threads, Sync & TLS** | `std::thread::spawn`/`join`, `Mutex`, `RwLock`, `Condvar`, futex-style park/unpark, ELF `PT_TLS` / `#[thread_local]` | M7 true SMP scheduler + kernel `FUTEX_WAIT`/`FUTEX_WAKE` + M8.1 Variant-II `PT_TLS` per thread + M8.2 `rustic_std::{thread, sync}` (`Mutex`, `Condvar`, `RwLock`, `Barrier`, `OnceLock`, closure `spawn`, timed `sleep`) + `"has-thread-local": true` + M13.2 `targets/pal-rustic-std.md` PAL mapping | Hook `targets/pal-rustic-std.md` into upstream `library/std/src/sys/pal/rustic` (`-Z build-std`) when building Servo |
+| **Networking (`std::net`)** | `TcpStream`, `TcpListener`, `UdpSocket`, `ToSocketAddrs`, non-blocking poll (`mio`-equivalent) | Isolated Ring-3 `net-srv` (IPv4/IPv6/DHCPv4/SNTPv4/UDP/DNS `A`+`AAAA`/TCP/TLS 1.3 + `DEFLATE`/`gzip`/Cookies) over `RBus` + M13.2 non-blocking `rustic_std::net::{TcpStream, UdpSocket}` and `WAIT_SET`-backed `rustic_std::poll::{Poll, Token, Interest, Events, Source}` | Add `mio` platform backend glue pointing at `rustic_std::poll::Poll` when building Servo/tokio |
+| **Filesystem (`std::fs`)** | `File`, `OpenOptions`, `ReadDir`, `Metadata`, temp dirs (scoped cache/profile dirs only) | Ring-3 `vfs-srv` (`RusticFS` CoW + ChaCha20-Poly1305 encryption + live `FAT32` + `tmpfs`) + M8.2 capability-scoped `rustic_std::{fs, io}` + M13.3 `rustic_libc::FdTable` | Wire into upstream `std::fs` PAL for explicitly granted per-profile VFS roots |
+| **Time (`std::time`)** | Monotonic `Instant` (sub-millisecond precision), `SystemTime` (wall-clock UTC epoch), sleep/timers | M7 calibrated sub-ms TSC (`MONOTONIC_NS`) + hardware CMOS/RTC UTC (`WALL_NS`) + M8.2 `rustic_std::time` + M12.1 RFC 4330 SNTPv4 client (`net.ntp`) + M13.3 POSIX `clock_gettime` | Optional continuous background NTP slew daemon |
+| **IPC & Process** | Multi-process `ipc-channel` / shared memory for Servo constellation ↔ content processes | Kernel VMOs + IPC endpoints + `SPAWN_ELF_VMO` + M12.2 per-process VMO/heap OOM quotas + M13.1 `MAX_BYTES = 128 MiB` (`32_768` pages, `65_536` relocations) + live `#PF` demand-paged read-only `PT_LOAD` over refcounted `SharedTextCache` | Build upstream `ipc-channel` transport adapter over kernel IPC + VMO handles |
+| **Narrow C/POSIX Shim** | `malloc`/`calloc`/`realloc`/`free`, `W^X` `mmap`/`munmap`/`mprotect`, `pthread_mutex`/`cond`, `clock_gettime`, `getrandom`, scoped FDs | M13.3 `crates/rustic-libc` (`#![no_std]`, zero kernel changes, strict `W^X` rejecting `PROT_WRITE\|PROT_EXEC` and anonymous exec, fail-closed capability `getrandom`, verified live in Ring 3 `sdk-probe`) | Cross-compile C++17 `libc++` + SpiderMonkey (no-JIT interpreter config) against `rustic-libc` |
+| **Display & Surface Submission** | Offscreen ARGB surface submission (`swgl`/WebRender) into compositor preserving `RBus` semantic UI | M11.5 `apps/virtio-gpu-drv` 2D scanout + M13.4 `UI_OP_PRESENT_SURFACE` (`ui.present_surface` / `ui surface-demo`) presenting VMO-backed little-endian `0xAARRGGBB` surfaces with owner isolation while preserving `win.tree` and bounded `ui.capture` | Wire Servo WebRender `swgl` framebuffer output to `ui.present_surface` + DOM accessibility bridge to `ui.set_scene` |
 
 ## 2. Narrow C / C++ / POSIX Userspace Shim Requirements
 
@@ -46,11 +48,9 @@ Servo links several non-Rust native libraries. These MUST remain strictly inside
 ## 4. Memory & ELF Loader Budgets
 
 - **RAM profile:** Stage 2 Servo requires the integrated **2048 MiB** memory profile (already supported by RusticOS's 16 GiB physical frame bitmap in M1/M4; the 256 MiB / 512 MiB restricted profiles continue to declare degradation to Stage 1 native browser per `R10`).
-- **Large ELF & PIE loading:**
-  - Current `tools/application.py` and kernel `SPAWN_ELF_VMO` target compact static `--no-pie` executables (`MAX_ELF_BYTES = 16 MiB` admission cap).
-  - Servo binaries (even stripped and without GStreamer) typically span **60–150 MiB** and use PIE relocations or dynamic linking.
-  - Required upgrades before Stage 2: raise/configure the disk-ELF VMO staging budget, support `ET_DYN` PIE relocation (`PT_DYNAMIC` / `R_X86_64_RELATIVE`) or a minimal Ring-3 dynamic loader (`ld-rustic`), and add demand-paged/file-backed VMO text mapping so multiple tab processes share read-only code pages instead of duplicating 100+ MiB per tab.
-- **Per-tab memory quotas:** Enforce explicit kernel/supervisor VMO and heap quotas per tab process so a single misbehaving web origin triggers OOM termination of only that tab without impacting the compositor, shell, or sibling tabs.
+- **Large ELF & PIE loading (upgraded in M13.1):**
+  - Kernel `kernel/src/process/elf.rs` now admits up to **`MAX_BYTES = 128 MiB`**, **`MAX_PAGES = 32_768`**, and **`MAX_RELOCATIONS = 65_536`** with `ET_DYN` PIE relocation (`PT_DYNAMIC` / `R_X86_64_RELATIVE`), `PT_TLS`, and live `#PF` demand-paged read-only `PT_LOAD` mapping over `SharedTextCache` (sharing cached read-only frames across concurrent sibling processes while preserving strict `W^X` and `NX`).
+- **Per-tab memory quotas (enforced in M12.2):** Kernel enforces explicit per-owner VMO (`MAX_VMO_PAGES_PER_OWNER = 2048`) and combined heap+VMO (`MAX_PROC_MEMORY_PAGES = 5120`) frame quotas so a single misbehaving tab fails with `Error::Full` without impacting the compositor, shell, or sibling tabs.
 
 ## 5. Objective Go / No-Go Criteria for Starting Stage 2
 

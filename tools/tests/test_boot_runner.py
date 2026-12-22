@@ -224,7 +224,7 @@ class OutcomeTests(unittest.TestCase):
     def test_pie_tls_evidence_requires_pie_relocs_tls_and_shared_text(self):
         good = (
             "RUSTIC PIE_TLS verified=1 pie=1 relocs=1 tls_main=1 tls_worker=1 "
-            "shared_text_frames=1 reclaimed=1 free_before=50000 free_after=50000"
+            "demand_faults=2 shared_text_frames=1 reclaimed=1 free_before=50000 free_after=50000"
         )
         self.assertTrue(pie_tls_verified(good))
         self.assertFalse(pie_tls_verified(good + "\n" + good))
@@ -234,6 +234,7 @@ class OutcomeTests(unittest.TestCase):
             ("relocs=1", "relocs=0"),
             ("tls_main=1", "tls_main=0"),
             ("tls_worker=1", "tls_worker=0"),
+            ("demand_faults=2", "demand_faults=0"),
             ("shared_text_frames=1", "shared_text_frames=0"),
             ("reclaimed=1", "reclaimed=0"),
             ("free_after=50000", "free_after=49999"),

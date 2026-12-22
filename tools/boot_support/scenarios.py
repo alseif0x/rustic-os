@@ -157,6 +157,7 @@ def pie_tls_verified(serial):
             and values.get("relocs", 0) >= 1
             and values.get("tls_main") == 1
             and values.get("tls_worker") == 1
+            and values.get("demand_faults", 0) >= 2
             and values.get("shared_text_frames", 0) >= 1
             and values.get("reclaimed") == 1
             and values["free_before"] == values["free_after"] > 0

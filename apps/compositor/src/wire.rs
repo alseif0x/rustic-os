@@ -26,6 +26,7 @@ pub const UI_OP_RESIZE_WINDOW: u64 = 14;
 pub const UI_OP_POLL_LAUNCH: u64 = 15;
 pub const UI_OP_CLIPBOARD_SET: u64 = 16;
 pub const UI_OP_CLIPBOARD_GET: u64 = 17;
+pub const UI_OP_PRESENT_SURFACE: u64 = 18;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -204,6 +205,16 @@ pub enum Request {
         out_offset: u64,
         out_cap: u64,
     },
+    PresentSurface {
+        window_id: WindowId,
+        caller_pid: u64,
+        is_admin: bool,
+        in_offset: u64,
+        in_len: u64,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+    },
     Exit,
 }
 
@@ -352,6 +363,25 @@ impl Request {
                 out_offset,
                 out_cap,
             } => [UI_OP_CLIPBOARD_GET, out_offset, out_cap, 0, 0, 0, 0, 0],
+            Self::PresentSurface {
+                window_id,
+                caller_pid,
+                is_admin,
+                in_offset,
+                in_len,
+                width,
+                height,
+                stride_pixels,
+            } => [
+                UI_OP_PRESENT_SURFACE,
+                u64::from(window_id),
+                caller_pid,
+                u64::from(is_admin),
+                in_offset,
+                in_len,
+                pack_u32_pair(width, height),
+                u64::from(stride_pixels),
+            ],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -498,6 +528,25 @@ impl Request {
                 },
                 3,
             ),
+            UI_OP_PRESENT_SURFACE if words[5] != 0 => {
+                let window_id = decode_window_id(words[1])?;
+                let is_admin = decode_bool_word(words[3])?;
+                let (width, height) = unpack_u32_pair(words[6]);
+                let stride_pixels = u32::try_from(words[7]).map_err(|_| WireError::Invalid)?;
+                (
+                    Self::PresentSurface {
+                        window_id,
+                        caller_pid: words[2],
+                        is_admin,
+                        in_offset: words[4],
+                        in_len: words[5],
+                        width,
+                        height,
+                        stride_pixels,
+                    },
+                    8,
+                )
+            }
             UI_OP_EXIT => (Self::Exit, 1),
             _ => return Err(WireError::Invalid),
         };
@@ -1162,6 +1211,16 @@ mod tests {
             Request::PollLaunch {
                 out_offset: 65_536,
                 out_cap: 65_536,
+            },
+            Request::PresentSurface {
+                window_id: 1,
+                caller_pid: 7,
+                is_admin: false,
+                in_offset: 0,
+                in_len: 12_288,
+                width: 64,
+                height: 48,
+                stride_pixels: 64,
             },
             Request::Exit,
         ];

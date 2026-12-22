@@ -593,6 +593,30 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 required_action: ActionMask::READ,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("present_surface"),
+                description: String::from(
+                    "Present a VMO-backed offscreen little-endian 0xAARRGGBB pixel surface onto an owned window without replacing its semantic tree",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("window_id", ParamType::U64, true, "Target window ID"),
+                    param("width", ParamType::U64, true, "Surface width in pixels"),
+                    param("height", ParamType::U64, true, "Surface height in pixels"),
+                    param(
+                        "stride",
+                        ParamType::U64,
+                        false,
+                        "Optional row stride in pixels (defaults to width)",
+                    ),
+                    param(
+                        "argb",
+                        ParamType::Bytes,
+                        true,
+                        "Little-endian 0xAARRGGBB pixel buffer bytes",
+                    ),
+                ],
+            },
         ],
     });
 
@@ -1206,6 +1230,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "poll_launch") => self.exec_ui_poll_launch(caller),
             ("ui", "clipboard_set") => self.exec_ui_clipboard_set(req),
             ("ui", "clipboard_get") => self.exec_ui_clipboard_get(),
+            ("ui", "present_surface") => self.exec_ui_present_surface(caller, req),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
@@ -2331,6 +2356,55 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Value::U64(res.replaced_chars),
             ),
             (String::from("blits"), Value::U64(res.blits)),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_present_surface(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let width = require_u32_arg(req, "width")?;
+        let height = require_u32_arg(req, "height")?;
+        let stride = match req.arg("stride") {
+            None | Some(Value::Null) => width,
+            Some(Value::U64(v)) => u32::try_from(*v)
+                .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_stride"))?,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_stride",
+                ));
+            }
+        };
+        let argb = match req.arg("argb") {
+            Some(Value::Bytes(bytes)) if !bytes.is_empty() => bytes.as_slice(),
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_argb"));
+            }
+        };
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let blits = ui
+            .present_surface(
+                window_id,
+                caller.subject.pid,
+                caller.is_admin,
+                width,
+                height,
+                stride,
+                argb,
+            )
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("ok"), Value::Bool(true)),
+            (String::from("width"), Value::U64(u64::from(width))),
+            (String::from("height"), Value::U64(u64::from(height))),
+            (String::from("blits"), Value::U64(blits)),
         ]);
         Ok((None, payload, format!("ui:window:{window_id}")))
     }
@@ -3478,6 +3552,7 @@ mod tests {
                 "poll_launch",
                 "clipboard_set",
                 "clipboard_get",
+                "present_surface",
             ]
         );
     }
@@ -4533,6 +4608,40 @@ mod tests {
         fn clipboard_get(&mut self) -> Result<String, UiCallError> {
             Ok(self.clipboard.clone())
         }
+
+        fn present_surface(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+            width: u32,
+            height: u32,
+            stride_pixels: u32,
+            argb_bytes: &[u8],
+        ) -> Result<u64, UiCallError> {
+            let win = self
+                .windows
+                .iter()
+                .find(|w| w.id == window_id)
+                .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+            if !is_admin && win.owner_pid != caller_pid {
+                return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+            }
+            let stride = if stride_pixels == 0 {
+                width
+            } else {
+                stride_pixels
+            };
+            let needed = (stride as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(UiCallError::new(RBusError::TooLarge, "bounds"))?;
+            if width == 0 || height == 0 || stride < width || argb_bytes.len() < needed {
+                return Err(UiCallError::new(RBusError::Invalid, "invalid"));
+            }
+            self.blits += 1;
+            Ok(self.blits)
+        }
     }
 
     #[test]
@@ -4717,6 +4826,37 @@ mod tests {
         assert_eq!(
             engine.handle_call(OTHER_TAB, &poll_req, 16).status,
             Err(RBusError::Denied)
+        );
+
+        // Gate G4: ui.present_surface enforces owner isolation and advances compositor blits.
+        let present_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("present_surface"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(1)),
+                (String::from("width"), Value::U64(2)),
+                (String::from("height"), Value::U64(2)),
+                (String::from("argb"), Value::Bytes(vec![0xFF; 16])),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(OTHER_TAB, &present_req, 16).status,
+            Err(RBusError::Denied)
+        );
+        let present_ok = engine.handle_call(AGENT, &present_req, 16);
+        assert_eq!(present_ok.status, Ok(()));
+        assert_eq!(present_ok.payload.get("width"), Some(&Value::U64(2)));
+        assert_eq!(present_ok.payload.get("height"), Some(&Value::U64(2)));
+        assert!(
+            present_ok
+                .payload
+                .get("blits")
+                .and_then(Value::as_u64)
+                .is_some_and(|b| b >= 1)
         );
         let close_req = CallRequest {
             service: String::from("ui"),

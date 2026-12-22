@@ -72,8 +72,10 @@ pub(super) struct Process {
     pub(super) text_digest: Option<[u8; 32]>,
     /// Shared read-only `(base_va, pages)` ranges to unmap before `destroy_user`.
     pub(super) shared_ro_ranges: Vec<(u64, u64)>,
-    /// Count of read-only frames reused from `SharedTextCache` on spawn.
+    /// Count of read-only frames reused from `SharedTextCache` (eager or demand-paged).
     pub(super) shared_text_reused: usize,
+    /// Count of Ring-3 `#PF` demand-paged read-only `.text`/`.rodata` pages satisfied.
+    pub(super) demand_faults: usize,
     /// Number of `R_X86_64_RELATIVE` PIE relocations applied on load.
     pub(super) relocations_applied: usize,
     /// Optional `PT_TLS` template cloned onto newly spawned worker thread stacks.

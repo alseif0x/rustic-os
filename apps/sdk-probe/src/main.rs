@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod exchange;
 mod heap;
+mod libc_probe;
 mod threads;
 mod vmo_ring;
 use rustic_sdk::process;
@@ -22,7 +23,7 @@ fn run(handle: u64, role: u64, peer: u64) -> u64 {
         return 4;
     }
     if role == 0
-        && let Err(code) = threads::run()
+        && let Err(code) = threads::run().and_then(|()| libc_probe::run())
     {
         return code;
     }
