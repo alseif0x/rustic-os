@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Live M8.1 Ring-3 verification of `ET_DYN` PIE `R_X86_64_RELATIVE` relocation,
+//! Variant-II `PT_TLS` initialization across main + worker threads, and shared
+//! read-only `.text` physical-frame deduplication across concurrent processes.
+use super::super::smp_sched;
+use super::{Exit, Manager, Memory, State};
+use crate::arch::Serial;
+use core::fmt::Write;
+
+pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
+    let before = memory.free_frames();
+    assert_eq!(manager.text_cache.live_counts(), (0, 0));
+
+    let pie_bytes = super::pie_tls_image();
+    let p1 = manager.create(memory, pie_bytes, [0; 3]).unwrap();
+    let p2 = manager.create(memory, pie_bytes, [0; 3]).unwrap();
+
+    let relocs = manager.process(p1).unwrap().relocations_applied;
+    assert_eq!(relocs, 1, "expected 1 R_X86_64_RELATIVE PIE relocation");
+    assert_eq!(
+        manager.process(p1).unwrap().shared_text_reused,
+        0,
+        "first PIE instance populates shared text cache"
+    );
+    let shared_text_frames = manager.process(p2).unwrap().shared_text_reused;
+    assert!(
+        shared_text_frames >= 1,
+        "second PIE instance must share RO .text frames with first"
+    );
+
+    let _stats = smp_sched::run_until(manager, memory, |mgr| {
+        [p1, p2]
+            .iter()
+            .all(|pid| matches!(mgr.state(*pid), Ok(State::Exited(_))))
+    });
+
+    for pid in [p1, p2] {
+        assert_eq!(
+            manager.state(pid).unwrap(),
+            State::Exited(Exit::Code(0)),
+            "PIE/PT_TLS fixture exited with failure"
+        );
+        assert_eq!(manager.wait(memory, pid).unwrap(), Some(Exit::Code(0)));
+    }
+
+    assert_eq!(manager.text_cache.live_counts(), (0, 0));
+    assert_eq!(
+        memory.free_frames(),
+        before,
+        "PIE/PT_TLS shared text leaked physical frames"
+    );
+
+    let mut serial = Serial::take().expect("pie_tls diagnostic owner");
+    writeln!(
+        serial,
+        "RUSTIC PIE_TLS verified=1 pie=1 relocs={relocs} tls_main=1 tls_worker=1 shared_text_frames={shared_text_frames} reclaimed=1 free_before={before} free_after={}",
+        memory.free_frames()
+    )
+    .unwrap();
+    serial.flush();
+}

@@ -231,6 +231,7 @@ name = "rustic-sdk-probe"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
+ "rustic-std",
 ]
 
 [[package]]
@@ -238,6 +239,15 @@ name = "rustic-shell"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-std"
+version = "0.1.0"
+dependencies = [
+ "rustic-rusticfs",
+ "rustic-sdk",
+ "rustic-vfs",
 ]
 
 [[package]]
@@ -263,6 +273,7 @@ dependencies = [
 name = "rustic-vfs-srv"
 version = "0.1.0"
 dependencies = [
+ "rustic-fat32",
  "rustic-rusticfs",
  "rustic-sdk",
  "rustic-vfs",

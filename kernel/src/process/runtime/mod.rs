@@ -12,6 +12,7 @@ mod record;
 mod smp_sched;
 mod syscall;
 mod tests;
+mod text_cache;
 mod waiters;
 use error::Error;
 pub(crate) use native::run as shell;

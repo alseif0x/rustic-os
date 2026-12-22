@@ -10,18 +10,23 @@ import tempfile
 import time
 
 import environment
-from . import vfs_runner
+from . import nvme_runner, vfs_runner
 
 ROOT = environment.ROOT
 SHELL_PROMPT = "rustic> "
 SMP_CPUS = 2
 DISK_SIZE_MIB = vfs_runner.DISK_SIZE_MIB
 DISK_SIZE_BYTES = vfs_runner.DISK_SIZE_BYTES
+FAT32_DISK_SIZE_MIB = 36
 
 EDIT_REL_PATH = "bin/edit.elf"
 DISK_PROBE_REL_PATH = "bin/disk-probe.elf"
 SEED_README_REL_PATH = "seed/readme.txt"
 SEED_README_BYTES = b"RusticOS M2.3 interactive shell, RusticFS, and RusticEdit seed volume\n"
+FAT32_SEED_NAME = "hello-fat32.txt"
+FAT32_SEED_TEXT = "RusticOS M8.3 FAT32 over PCIe NVMe!\n"
+FAT32_GUEST_NAME = "guest.txt"
+FAT32_GUEST_TEXT = "written-from-rustic-m8"
 
 EDITED_FILE_PATH = "/work/edited.txt"
 EDITED_TEXT = "Saved from RusticOS TUI editor"
@@ -50,6 +55,10 @@ SHELL_INTERACTIONS = (
     ("RusticEdit | /work/edited.txt", EDITED_TEXT.encode("ascii") + b"\x13"),
     ("[saved", b"\x11"),
     (SHELL_PROMPT, b"cat /work/edited.txt\n"),
+    (SHELL_PROMPT, b"ls /mnt/fat\n"),
+    (SHELL_PROMPT, b"cat /mnt/fat/hello-fat32.txt\n"),
+    (SHELL_PROMPT, b"echo written-from-rustic-m8 > /mnt/fat/guest.txt\n"),
+    (SHELL_PROMPT, b"cat /mnt/fat/guest.txt\n"),
     (SHELL_PROMPT, b"history\n"),
     (SHELL_PROMPT, b"exit\n"),
 )
@@ -86,7 +95,58 @@ def prepare_shell_disk(disk_path, mkfs_bin, edit_elf, disk_probe_elf, staging_di
     )
 
 
-def verify_shell_host_oracle(disk_path, mkfs_bin):
+def prepare_fat32_disk(disk_path, staging_dir):
+    """Format a 36 MiB FAT32 volume via host `mkfs.vfat` and seed `hello-fat32.txt` via `mcopy`."""
+    disk_path = Path(disk_path)
+    staging = Path(staging_dir)
+    staging.mkdir(parents=True, exist_ok=True)
+    with disk_path.open("wb") as out:
+        out.truncate(FAT32_DISK_SIZE_MIB * 1024 * 1024)
+    subprocess.run(
+        ["mkfs.vfat", "-F", "32", "-n", "RUSTICFAT", str(disk_path)],
+        check=True,
+        capture_output=True,
+    )
+    seed_file = staging / FAT32_SEED_NAME
+    seed_file.write_text(FAT32_SEED_TEXT, encoding="utf-8")
+    subprocess.run(
+        ["mcopy", "-i", str(disk_path), str(seed_file), f"::/{FAT32_SEED_NAME}"],
+        check=True,
+        capture_output=True,
+    )
+
+
+def verify_fat32_host_oracle(fat_disk_path):
+    """Independently verify guest FAT32 writes with Linux `fsck.fat` and `mtype`."""
+    fsck = subprocess.run(
+        ["fsck.fat", "-n", str(fat_disk_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if fsck.returncode != 0:
+        raise RuntimeError(
+            f"host fsck.fat failed (rc={fsck.returncode}): {(fsck.stdout + fsck.stderr).strip()}"
+        )
+    mtype = subprocess.run(
+        ["mtype", "-i", str(fat_disk_path), f"::/{FAT32_GUEST_NAME}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if mtype.returncode != 0:
+        raise RuntimeError(
+            f"host mtype ::/{FAT32_GUEST_NAME} failed (rc={mtype.returncode}): {mtype.stderr.strip()}"
+        )
+    if FAT32_GUEST_TEXT not in mtype.stdout:
+        raise RuntimeError(
+            f"host FAT32 oracle ::/{FAT32_GUEST_NAME} mismatch: got {mtype.stdout!r}, "
+            f"expected substring {FAT32_GUEST_TEXT!r}"
+        )
+    return {"fat_fsck_ok": True, "fat_guest_bytes": len(mtype.stdout.encode("utf-8"))}
+
+
+def verify_shell_host_oracle(disk_path, mkfs_bin, fat_disk_path=None):
     """Verify guest shell + RusticEdit persistence via independent host `rustic-mkfs`."""
     fsck = subprocess.run(
         [str(mkfs_bin), "fsck", str(disk_path)],
@@ -132,11 +192,14 @@ def verify_shell_host_oracle(disk_path, mkfs_bin):
             f"expected {EXPECTED_NOTES_BYTES!r}"
         )
 
-    return {
+    result = {
         "fsck_ok": True,
         "edited_bytes": len(edited.stdout),
         "notes_bytes": len(notes.stdout),
     }
+    if fat_disk_path is not None:
+        result.update(verify_fat32_host_oracle(fat_disk_path))
+    return result
 
 
 def run(
@@ -188,36 +251,43 @@ def run(
         staging = temp_root / "seed"
         prepare_shell_disk(disk, mkfs_path, edit_path, probe_path, staging)
 
-        command = [
-            "qemu-system-x86_64",
-            "-machine",
-            config["machine"],
-            "-accel",
-            config["accelerator"],
-            "-cpu",
-            config["cpu"],
-            "-smp",
-            str(SMP_CPUS),
-            "-m",
-            f"{memory}M",
-            "-drive",
-            "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
-            "-drive",
-            f"if=pflash,format=raw,file={variables}",
-            "-drive",
-            f"if=virtio,format=raw,readonly=on,file={image}",
-            "-device",
-            "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            "-display",
-            "none",
-            "-serial",
-            "stdio",
-            "-monitor",
-            "none",
-            "-nic",
-            "none",
-            "-no-reboot",
-        ] + vfs_runner.virtio_storage_args(disk)
+        fat_disk = temp_root / "fat32-nvme.raw"
+        prepare_fat32_disk(fat_disk, temp_root / "fat-seed")
+
+        command = (
+            [
+                "qemu-system-x86_64",
+                "-machine",
+                config["machine"],
+                "-accel",
+                config["accelerator"],
+                "-cpu",
+                config["cpu"],
+                "-smp",
+                str(SMP_CPUS),
+                "-m",
+                f"{memory}M",
+                "-drive",
+                "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                "-drive",
+                f"if=pflash,format=raw,file={variables}",
+                "-drive",
+                f"if=virtio,format=raw,readonly=on,file={image}",
+                "-device",
+                "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-display",
+                "none",
+                "-serial",
+                "stdio",
+                "-monitor",
+                "none",
+                "-nic",
+                "none",
+                "-no-reboot",
+            ]
+            + vfs_runner.virtio_storage_args(disk)
+            + nvme_runner.nvme_storage_args(fat_disk)
+        )
 
         with (directory / "qemu.log").open("w") as log:
             process = subprocess.Popen(
@@ -301,7 +371,7 @@ def run(
         outcome = classify(returncode, timed_out, serial, metadata["build_id"])
         if outcome == "success" and returncode == 33:
             try:
-                oracle = verify_shell_host_oracle(disk, mkfs_path)
+                oracle = verify_shell_host_oracle(disk, mkfs_path, fat_disk_path=fat_disk)
             except Exception as err:
                 oracle_error = str(err)
                 outcome = "unexpected"
@@ -311,6 +381,8 @@ def run(
         "logical_bytes": DISK_SIZE_BYTES,
         "allocated_bytes": allocated_bytes,
         "host_fsck_ok": bool(oracle and oracle["fsck_ok"]),
+        "fat_fsck_ok": bool(oracle and oracle.get("fat_fsck_ok")),
+        "fat_guest_bytes": oracle.get("fat_guest_bytes") if oracle else None,
         "edited_bytes": oracle["edited_bytes"] if oracle else None,
         "notes_bytes": oracle["notes_bytes"] if oracle else None,
         "host_verified": oracle is not None,

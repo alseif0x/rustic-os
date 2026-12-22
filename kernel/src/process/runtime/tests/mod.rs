@@ -5,6 +5,7 @@ mod faults;
 mod ipc;
 mod loading;
 mod nvme;
+mod pie_tls;
 mod sdk;
 mod smp_sched;
 mod vfs;
@@ -22,6 +23,16 @@ unsafe extern "C" {
     static rustic_user_elf_end: u8;
     static rustic_victim_elf: u8;
     static rustic_victim_elf_end: u8;
+    static rustic_pie_tls_elf: u8;
+    static rustic_pie_tls_elf_end: u8;
+}
+
+fn pie_tls_image() -> &'static [u8] {
+    let start = &raw const rustic_pie_tls_elf;
+    let end = &raw const rustic_pie_tls_elf_end;
+    // SAFETY: Assembly emits contiguous immutable ELF bytes in resident rodata;
+    // end belongs to that same object and survives every CR3 switch.
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
 fn image(victim: bool) -> &'static [u8] {
@@ -57,6 +68,8 @@ pub(crate) fn verify(memory: &mut Memory) {
     ipc::verify(&mut manager, memory);
     sdk::verify(&mut manager, memory);
     smp_sched::verify(&mut manager, memory);
+    pie_tls::verify(&mut manager, memory);
+    assert_eq!(manager.text_cache.live_counts(), (0, 0));
     assert_eq!(memory.free_frames(), before);
     let mut serial = Serial::take().expect("process diagnostic owner");
     writeln!(

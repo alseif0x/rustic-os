@@ -77,6 +77,7 @@ pub(crate) fn run(
     assert_eq!(manager.block.broker.counts(), (0, 0));
     assert_eq!(manager.hw.live_counts(), (0, 0, 0));
     assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
+    assert_eq!(manager.text_cache.live_counts(), (0, 0));
     assert!(manager.processes.iter().all(Option::is_none));
     assert_eq!(memory.free_frames(), before);
     use core::fmt::Write;

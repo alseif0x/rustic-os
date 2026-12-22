@@ -3,6 +3,7 @@ use super::{
     Error, loader,
     record::{Pending, Process, Thread, ThreadState},
     syscall::{self, Action},
+    text_cache::SharedTextCache,
 };
 use crate::arch::{
     apic,
@@ -19,7 +20,6 @@ use rustic_kernel::{
     memory::vmo::VmoTable,
     pci::PciDevice,
     process::{
-        elf,
         heap::Region,
         lifecycle::{CAPACITY, Error as LifecycleError, Exit, Pid, State, Table},
         threads::StackPool,
@@ -35,6 +35,7 @@ pub(super) struct Manager {
     pub(super) vmos: VmoTable,
     pub(super) hw: HwTable,
     pub(super) mcfg: Vec<McfgEntry>,
+    pub(super) text_cache: SharedTextCache,
 }
 
 impl Manager {
@@ -48,6 +49,7 @@ impl Manager {
             vmos: VmoTable::new(),
             hw: HwTable::new(),
             mcfg: Vec::new(),
+            text_cache: SharedTextCache::new(),
         }
     }
 
@@ -79,7 +81,7 @@ impl Manager {
         args: [u64; 3],
     ) -> Result<Pid, Error> {
         let (slot, pid) = self.table.create()?;
-        let loaded = match loader::load(memory, bytes) {
+        let loaded = match loader::load(memory, &mut self.text_cache, bytes) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.table.finish(pid, Exit::Killed)?;
@@ -94,7 +96,7 @@ impl Manager {
             tid: MAIN_TID,
             frame: Frame::default(),
             fpu: FpuState::initial(),
-            fs_base: 0,
+            fs_base: loaded.initial_fs_base,
             pending: None,
             state: ThreadState::Active,
             stack_slot: None,
@@ -105,8 +107,13 @@ impl Manager {
             program: 0,
             allow_device: false,
             space: loaded.space,
+            text_digest: loaded.text_digest,
+            shared_ro_ranges: loaded.shared_ro_ranges,
+            shared_text_reused: loaded.shared_text_reused,
+            relocations_applied: loaded.relocations_applied,
+            tls_template: loaded.tls_template,
             heap: Region::new(),
-            frame: Frame::user(loaded.entry, elf::STACK_TOP, args),
+            frame: Frame::user(loaded.entry, loaded.initial_rsp, args),
             pending: None,
             threads: vec![main_thread],
             active_thread: 0,
@@ -373,6 +380,17 @@ impl Manager {
         }
         for frames in freed_frames {
             memory.release_vmo_frames(&frames);
+        }
+        // Unmap shared read-only `.text`/`.rodata` pages BEFORE `destroy_user` so
+        // physical frames still mapped by sibling processes are never freed early.
+        let shared_ro_ranges = core::mem::take(&mut process.shared_ro_ranges);
+        for (base, pages) in shared_ro_ranges {
+            memory
+                .unmap_vmo_pages(&mut process.space, base, pages)
+                .map_err(Error::Memory)?;
+        }
+        if let Some(digest) = process.text_digest.take() {
+            self.text_cache.release(digest, memory);
         }
         memory
             .destroy_user(&mut process.space)

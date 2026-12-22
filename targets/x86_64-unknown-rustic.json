@@ -7,6 +7,7 @@
   "disable-redzone": false,
   "executables": true,
   "features": "+sse,+sse2",
+  "has-thread-local": true,
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
   "llvm-target": "x86_64-unknown-none-elf",

@@ -85,6 +85,65 @@ impl Memory {
         result
     }
 
+    /// Allocates one zeroed physical frame and initializes `[offset..offset+data.len()]`
+    /// for a shared read-only ELF `.text`/`.rodata` segment page.
+    pub(crate) fn alloc_and_init_ro_frame(
+        &mut self,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<u64, Error> {
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > rustic_kernel::memory::PAGE_SIZE as usize)
+        {
+            return Err(Error::InvalidAddress);
+        }
+        let frame = self.physical.allocate_zeroed()?;
+        if !data.is_empty() {
+            self.physical.initialize_bytes(frame, offset, data);
+        }
+        Ok(frame)
+    }
+
+    /// Maps `frames` read-only (`writable = false, user = true`) into an inactive
+    /// `UserSpace` starting at `base` with `executable` set per ELF `PT_LOAD` W^X policy.
+    /// Atomic on error: installed PTEs are unmapped without releasing `frames`.
+    pub(crate) fn map_shared_ro_pages(
+        &mut self,
+        space: &mut UserSpace,
+        base: u64,
+        frames: &[u64],
+        executable: bool,
+    ) -> Result<(), Error> {
+        if space.inner.is_active() || frames.is_empty() {
+            return Err(Error::InvalidAddress);
+        }
+        let permissions = PagePermissions {
+            writable: false,
+            executable,
+            user: true,
+        };
+        let mut mapped = 0usize;
+        let result = (|| {
+            while mapped < frames.len() {
+                let page = user::page_of(base, mapped as u64)?;
+                space.inner.map_existing_frame(
+                    &mut self.physical,
+                    page,
+                    frames[mapped],
+                    permissions,
+                )?;
+                mapped += 1;
+            }
+            Ok(())
+        })();
+        if result.is_err() && mapped > 0 {
+            self.unmap_vmo_pages(space, base, mapped as u64)
+                .expect("rollback shared RO pages mapped by this call");
+        }
+        result
+    }
+
     /// Unmaps `pages` VMO PTEs from an inactive `UserSpace` starting at `base`
     /// WITHOUT releasing the shared physical data frames.
     pub(crate) fn unmap_vmo_pages(

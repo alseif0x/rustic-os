@@ -54,7 +54,7 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         probes_done && fixtures_ran
     });
 
-    for (pid, expected_workers) in [(a, 2), (b, 0)] {
+    for (pid, expected_workers) in [(a, 3), (b, 0)] {
         assert_eq!(
             manager.state(pid).unwrap(),
             State::Exited(Exit::Code(0)),

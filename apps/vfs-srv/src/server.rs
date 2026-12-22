@@ -7,6 +7,7 @@ use core::ops::Range;
 use rustic_vfs::{
     CapabilityRoot, ClientId, RequestPayload, Vfs, VfsError, VfsReply, VfsRequest, VfsRights,
     encode_diff_entries, encode_dir_entries, encode_fs_stats, encode_snapshot_list, encode_stat,
+    normalize_path,
 };
 
 /// Default byte quota for the `/tmp` in-memory filesystem (4 MiB).
@@ -83,8 +84,33 @@ pub fn register_dynamic_client(
     Ok(id)
 }
 
+/// Validates a `MountFat32` request on behalf of the bootstrap client (`BOOTSTRAP_CLIENT`).
+///
+/// Only `BOOTSTRAP_CLIENT` may mount secondary volumes; mount paths must normalize to a
+/// non-root path (e.g. `"/mnt/fat"`) and `blk_endpoint_token` must be non-zero.
+pub fn validate_mount_fat32_request(
+    caller: ClientId,
+    blk_endpoint_token: u64,
+    path_offset: u64,
+    path_len: u64,
+    vmo_buf: Option<&[u8]>,
+) -> Result<String, VfsError> {
+    if caller != BOOTSTRAP_CLIENT {
+        return Err(VfsError::Denied);
+    }
+    if blk_endpoint_token == 0 {
+        return Err(VfsError::InvalidArg);
+    }
+    let raw_path = read_vmo_str(vmo_buf, path_offset, path_len, VfsError::InvalidPath)?;
+    let norm = normalize_path(&raw_path)?;
+    if norm == "/" {
+        return Err(VfsError::AlreadyExists);
+    }
+    Ok(norm)
+}
+
 /// Dispatches all per-client VFS wire operations (excluding session-control
-/// `AttachVmo` and `AddClient`) against `vfs` and the client's attached VMO.
+/// `AttachVmo`, `AddClient`, and `MountFat32`) against `vfs` and the client's attached VMO.
 pub fn dispatch_request(
     vfs: &mut Vfs,
     client: ClientId,
@@ -105,7 +131,9 @@ fn dispatch_inner(
 ) -> Result<(u64, u64), VfsError> {
     match payload {
         RequestPayload::AttachVmo { .. } => Err(VfsError::InvalidArg),
-        RequestPayload::AddClient { .. } => Err(VfsError::Denied),
+        RequestPayload::AddClient { .. } | RequestPayload::MountFat32 { .. } => {
+            Err(VfsError::Denied)
+        }
         RequestPayload::Open {
             path_offset,
             path_len,
@@ -408,6 +436,7 @@ mod guest {
     use super::*;
     use crate::blk_client::IpcBlockClient;
     use alloc::{boxed::Box, vec::Vec};
+    use rustic_fat32::{Block4kToSector, Fat32};
     use rustic_rusticfs::RusticFs;
     use rustic_sdk::{
         abi::{ipc as ipc_abi, runtime as rt_abi},
@@ -415,7 +444,7 @@ mod guest {
         runtime as sdk_runtime,
         vmo::{Vmo, VmoMapping},
     };
-    use rustic_vfs::{RusticFsBackend, TmpFs};
+    use rustic_vfs::{Fat32Backend, RusticBlockToFat4k, RusticFsBackend, TmpFs};
 
     const MAX_CLIENTS: usize = rt_abi::MAX_WAIT_HANDLES;
     const POLL_TIMEOUT_TICKS: u64 = 50;
@@ -644,6 +673,65 @@ mod guest {
                                     }
                                 }
                             }
+                            RequestPayload::MountFat32 {
+                                blk_endpoint_token,
+                                blk_pid,
+                                path_offset,
+                                path_len,
+                            } => {
+                                let caller = clients[idx].id;
+                                let vmo_slice =
+                                    clients[idx].vmo.as_ref().and_then(AttachedVmo::slice);
+                                match validate_mount_fat32_request(
+                                    caller,
+                                    blk_endpoint_token,
+                                    path_offset,
+                                    path_len,
+                                    vmo_slice,
+                                ) {
+                                    Err(err) => {
+                                        if caller == BOOTSTRAP_CLIENT && blk_endpoint_token != 0 {
+                                            let _ = Endpoint::from_bootstrap(blk_endpoint_token)
+                                                .close();
+                                        }
+                                        VfsReply::err(request.request_id, err)
+                                    }
+                                    Ok(mount_path) => {
+                                        match IpcBlockClient::new(blk_endpoint_token, blk_pid) {
+                                            Err(_) => {
+                                                VfsReply::err(request.request_id, VfsError::Io)
+                                            }
+                                            Ok(blk_client) => {
+                                                let sector_dev = Block4kToSector::new(
+                                                    RusticBlockToFat4k::new(blk_client),
+                                                );
+                                                match Fat32::mount(sector_dev) {
+                                                    Err(err) => VfsReply::err(
+                                                        request.request_id,
+                                                        VfsError::from(err),
+                                                    ),
+                                                    Ok(fat) => {
+                                                        match vfs.mount(
+                                                            &mount_path,
+                                                            Box::new(Fat32Backend::new(fat)),
+                                                        ) {
+                                                            Ok(()) => VfsReply::ok(
+                                                                request.request_id,
+                                                                0,
+                                                                0,
+                                                            ),
+                                                            Err(err) => VfsReply::err(
+                                                                request.request_id,
+                                                                err,
+                                                            ),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             _ => {
                                 let client_id = clients[idx].id;
                                 let vmo_slice =
@@ -695,7 +783,9 @@ mod guest {
         }
         if let Some(mut primary) = clients.pop() {
             primary.detach_vmo();
-            let _ = vfs.sync_path(primary.id, "/");
+            for mp in vfs.mount_points() {
+                let _ = vfs.sync_path(primary.id, &mp);
+            }
             let _ = vfs.remove_client(primary.id);
             drop(vfs);
             primary.close();
@@ -1265,5 +1355,28 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(r, VfsReply::err(4, VfsError::Denied));
+    }
+
+    #[test]
+    fn mount_fat32_validation_restricts_to_bootstrap_and_non_root_mount_points() {
+        let mut vmo = vec![0u8; 4096];
+        let (off, len) = put_bytes(&mut vmo, 0, b"/mnt/fat/");
+        assert_eq!(
+            validate_mount_fat32_request(BOOTSTRAP_CLIENT, 9, off, len, Some(&vmo)),
+            Ok(String::from("/mnt/fat"))
+        );
+        assert_eq!(
+            validate_mount_fat32_request(ClientId(2), 9, off, len, Some(&vmo)),
+            Err(VfsError::Denied)
+        );
+        assert_eq!(
+            validate_mount_fat32_request(BOOTSTRAP_CLIENT, 0, off, len, Some(&vmo)),
+            Err(VfsError::InvalidArg)
+        );
+        let (root_off, root_len) = put_bytes(&mut vmo, 64, b"/");
+        assert_eq!(
+            validate_mount_fat32_request(BOOTSTRAP_CLIENT, 9, root_off, root_len, Some(&vmo)),
+            Err(VfsError::AlreadyExists)
+        );
     }
 }

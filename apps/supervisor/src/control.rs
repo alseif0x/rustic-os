@@ -61,6 +61,7 @@ pub struct ProtectedPids {
     pub supervisor_pid: u64,
     pub shell_pid: u64,
     pub blk_pid: Option<u64>,
+    pub fat_blk_pid: Option<u64>,
     pub vfs_pid: Option<u64>,
     pub rbus_pid: Option<u64>,
     pub vsock_pid: Option<u64>,
@@ -102,6 +103,11 @@ pub const fn is_protected_pid(pid: u64, protected: &ProtectedPids) -> bool {
     }
     if let Some(blk) = protected.blk_pid
         && pid == blk
+    {
+        return true;
+    }
+    if let Some(fat_blk) = protected.fat_blk_pid
+        && pid == fat_blk
     {
         return true;
     }
@@ -419,6 +425,7 @@ mod tests {
                 supervisor_pid: 1,
                 shell_pid: 4,
                 blk_pid: Some(2),
+                fat_blk_pid: Some(15),
                 vfs_pid: Some(3),
                 rbus_pid: Some(5),
                 mcp_pid: Some(6),

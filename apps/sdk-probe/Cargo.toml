@@ -13,6 +13,7 @@ workspace = true
 native = []
 [dependencies]
 rustic-sdk = { path = "../../crates/sdk" }
+rustic-std = { path = "../../crates/rustic-std" }
 [[bin]]
 name = "sdk-probe"
 path = "src/main.rs"

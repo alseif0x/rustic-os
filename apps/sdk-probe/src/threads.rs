@@ -208,6 +208,89 @@ pub(super) fn run() -> Result<(), u64> {
     core::hint::black_box(&tls1);
     core::hint::black_box(&tls2);
     core::hint::black_box(&main_tls);
+    verify_rustic_std()?;
+    Ok(())
+}
+
+/// Verifies the M8.2 `rustic-std` PAL runtime live in Ring 3:
+/// `Instant`/`SystemTime`, `thread::spawn` returning a typed `JoinHandle<u64>`,
+/// `thread::sleep`, `Arc`, `RwLock`, `Barrier`, `OnceLock`, `io::Cursor`, and `Ipv4Addr`.
+fn verify_rustic_std() -> Result<(), u64> {
+    use alloc::vec::Vec;
+    use rustic_std::{
+        io::{Cursor, Read, Seek, SeekFrom, Write},
+        net::{Ipv4Addr, SocketAddrV4},
+        sync::{Arc, Barrier, OnceLock, RwLock},
+        thread as std_thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    let start = Instant::now();
+    std_thread::sleep(Duration::from_millis(2));
+    let elapsed = start.elapsed();
+    if elapsed.is_zero() {
+        return Err(60);
+    }
+
+    let now = SystemTime::now();
+    let since_epoch = now.duration_since(UNIX_EPOCH).map_err(|_| 61u64)?;
+    if since_epoch.as_secs() < 1_735_689_600 {
+        return Err(62);
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let rw = Arc::new(RwLock::new(10u64));
+    let once = Arc::new(OnceLock::<u64>::new());
+
+    let b_worker = Arc::clone(&barrier);
+    let rw_worker = Arc::clone(&rw);
+    let once_worker = Arc::clone(&once);
+    let main_tid = std_thread::current_id();
+
+    let handle = std_thread::spawn(move || -> u64 {
+        let worker_tid = std_thread::current_id();
+        if worker_tid == main_tid {
+            return 0;
+        }
+        let init_val = *once_worker.get_or_init(|| 0x57d0);
+        let initial_read = *rw_worker.read();
+        let res1 = b_worker.wait();
+        let res2 = b_worker.wait();
+        let updated = *rw_worker.read();
+        let leader_bits = u64::from(res1.is_leader()) + u64::from(res2.is_leader());
+        init_val + initial_read + updated + leader_bits
+    })
+    .map_err(|_| 63u64)?;
+
+    let main_once = *once.get_or_init(|| 0x57d0);
+    let main_res1 = barrier.wait();
+    {
+        let mut w = rw.write();
+        *w += 32;
+    }
+    let main_res2 = barrier.wait();
+
+    let worker_sum = handle.join().map_err(|_| 64u64)?;
+    let main_leaders = u64::from(main_res1.is_leader()) + u64::from(main_res2.is_leader());
+    // Both generations must have exactly 1 leader total (2 across main + worker).
+    let expected_sum = 0x57d0 + 10 + 42 + (2 - main_leaders);
+    if main_once != 0x57d0 || worker_sum != expected_sum {
+        return Err(65);
+    }
+
+    let mut cursor = Cursor::new(Vec::<u8>::new());
+    cursor.write_all(b"rustic-std").map_err(|_| 66u64)?;
+    cursor.seek(SeekFrom::Start(0)).map_err(|_| 67u64)?;
+    let mut buf = [0u8; 10];
+    cursor.read_exact(&mut buf).map_err(|_| 68u64)?;
+    if &buf != b"rustic-std" {
+        return Err(69);
+    }
+
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
+    if !addr.ip().is_loopback() || addr.port() != 8080 {
+        return Err(70);
+    }
     Ok(())
 }
 

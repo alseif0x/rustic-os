@@ -61,6 +61,7 @@ def reached(mode, serial):
             and frames_verified(serial)
             and smp_verified(serial)
             and smp_sched_verified(serial)
+            and pie_tls_verified(serial)
             and process_verified(serial, records)
             and ipc_verified(serial, records)
             and sdk_verified(serial, records)
@@ -137,6 +138,27 @@ def smp_sched_verified(serial):
         return False
 
 
+def pie_tls_verified(serial):
+    """Require ET_DYN PIE relocation, Variant-II PT_TLS (main+worker), and shared .text frames."""
+    try:
+        pie_records = records(serial, "RUSTIC PIE_TLS ")
+        if len(pie_records) != 1:
+            return False
+        values = {key: int(value) for key, value in pie_records[0].items()}
+        return (
+            values.get("verified") == 1
+            and values.get("pie") == 1
+            and values.get("relocs", 0) >= 1
+            and values.get("tls_main") == 1
+            and values.get("tls_worker") == 1
+            and values.get("shared_text_frames", 0) >= 1
+            and values.get("reclaimed") == 1
+            and values["free_before"] == values["free_after"] > 0
+        )
+    except (KeyError, ValueError):
+        return False
+
+
 def shell_verified(serial):
     """Require full M2.3 interactive shell, VFS/CoW rollback, RusticEdit, and clean reclaim."""
     if any(marker in serial for marker in ("RUSTIC PANIC", "RUSTIC FATAL", "RUSTIC EXCEPTION")):
@@ -148,12 +170,16 @@ def shell_verified(serial):
         "supervisor",
         "shell",
         "virtio-blk-drv",
+        "nvme-drv",
         "vfs-srv",
         "uptime:",
         "snapshot 'v1' created",
         "rolled back to snapshot 'v1'",
         "RusticEdit | /work/edited.txt",
         "[saved ",
+        "hello-fat32.txt",
+        "RusticOS M8.3 FAT32 over PCIe NVMe!",
+        "written-from-rustic-m8",
         "shutting down...",
     )
     if any(marker not in serial for marker in required_substrings):

@@ -33,6 +33,8 @@ pub(super) fn run() -> Result<(), String> {
             "-p",
             "rustic-kernel",
             "-p",
+            "rustic-std",
+            "-p",
             "rustic-rusticfs",
             "-p",
             "rustic-fat32",

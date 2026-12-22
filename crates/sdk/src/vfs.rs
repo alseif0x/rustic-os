@@ -559,6 +559,27 @@ mod guest {
             Ok(())
         }
 
+        /// Mounts a secondary FAT32 block device endpoint at `mount_path` (bootstrap client only).
+        pub fn mount_fat32(
+            &mut self,
+            blk_endpoint_token: u64,
+            blk_pid: u64,
+            mount_path: &str,
+        ) -> Result<(), VfsError> {
+            if blk_endpoint_token == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            let (path_offset, path_len) =
+                self.write_slot(INPUT_A_OFF, mount_path, VfsError::InvalidPath)?;
+            self.rpc(RequestPayload::MountFat32 {
+                blk_endpoint_token,
+                blk_pid,
+                path_offset,
+                path_len,
+            })?;
+            Ok(())
+        }
+
         fn read_into_transfer(&mut self, fd: Fd, want: usize) -> Result<usize, VfsError> {
             let chunk = want.min(DATA_CAP);
             let (read_bytes, _) = self.rpc(RequestPayload::Read {

@@ -130,7 +130,7 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         );
         process_a.next_tid - (thread_abi::MAIN_TID + 1)
     };
-    assert_eq!(spawned_workers, 2);
+    assert_eq!(spawned_workers, 3);
     let mut summary = None;
     for pid in [a, b] {
         let process = manager.process(pid).unwrap();
