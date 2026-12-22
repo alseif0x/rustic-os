@@ -80,6 +80,10 @@ name = "rustic-abi"
 version = "0.1.0"
 
 [[package]]
+name = "rustic-fat32"
+version = "0.1.0"
+
+[[package]]
 name = "rustic-kernel"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +91,17 @@ dependencies = [
  "rustic-abi",
  "sha2",
 ]
+
+[[package]]
+name = "rustic-mkfs"
+version = "0.1.0"
+dependencies = [
+ "rustic-rusticfs",
+]
+
+[[package]]
+name = "rustic-rusticfs"
+version = "0.1.0"
 
 [[package]]
 name = "rustic-sdk"
@@ -114,6 +129,14 @@ name = "rustic-supervisor"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-vfs"
+version = "0.1.0"
+dependencies = [
+ "rustic-fat32",
+ "rustic-rusticfs",
 ]
 
 [[package]]

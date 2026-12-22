@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Host integration tests for `rustic-mkfs` exercising the full CLI lifecycle.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "rustic_mkfs_test_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn mkfs_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rustic-mkfs")
+}
+
+#[test]
+fn cli_format_populate_inspect_cat_snap_create_and_fsck() {
+    let tmp = TempDir::new("lifecycle");
+    let img = tmp.path().join("disk.img");
+    let src = tmp.path().join("rootfs");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::create_dir_all(src.join("etc/nested")).unwrap();
+
+    let greeting = b"Welcome to RusticOS RusticFS!\n";
+    fs::write(src.join("etc/motd.txt"), greeting).unwrap();
+
+    // Multi-block deterministic binary payload (20 KiB > 4 blocks).
+    let binary: Vec<u8> = (0..20_480usize)
+        .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+        .collect();
+    fs::write(src.join("bin/demo.elf"), &binary).unwrap();
+    fs::write(src.join("etc/nested/config.toml"), b"mode = \"cow\"\n").unwrap();
+
+    // 1. format
+    let out = Command::new(mkfs_bin())
+        .args(["format", img.to_str().unwrap(), "--size-mib", "4"])
+        .output()
+        .expect("run format");
+    assert!(
+        out.status.success(),
+        "format failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::metadata(&img).unwrap().len(), 4 * 1024 * 1024);
+
+    // 2. populate (into `/sys`)
+    let out = Command::new(mkfs_bin())
+        .args([
+            "populate",
+            img.to_str().unwrap(),
+            "--src",
+            src.to_str().unwrap(),
+            "--dest",
+            "/sys",
+        ])
+        .output()
+        .expect("run populate");
+    assert!(
+        out.status.success(),
+        "populate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. inspect
+    let out = Command::new(mkfs_bin())
+        .args(["inspect", img.to_str().unwrap()])
+        .output()
+        .expect("run inspect");
+    assert!(
+        out.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let inspect_text = String::from_utf8(out.stdout).unwrap();
+    assert!(inspect_text.contains("/sys/etc/motd.txt"));
+    assert!(inspect_text.contains("/sys/bin/demo.elf"));
+    assert!(inspect_text.contains("/sys/etc/nested/config.toml"));
+
+    // 4. cat (exact byte match for text and multi-block binary)
+    let out = Command::new(mkfs_bin())
+        .args(["cat", img.to_str().unwrap(), "/sys/etc/motd.txt"])
+        .output()
+        .expect("run cat text");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, greeting);
+
+    let out = Command::new(mkfs_bin())
+        .args(["cat", img.to_str().unwrap(), "/sys/bin/demo.elf"])
+        .output()
+        .expect("run cat binary");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, binary);
+
+    // 5. snap-create
+    let out = Command::new(mkfs_bin())
+        .args(["snap-create", img.to_str().unwrap(), "initial-release"])
+        .output()
+        .expect("run snap-create");
+    assert!(
+        out.status.success(),
+        "snap-create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Confirm inspect lists the snapshot.
+    let out = Command::new(mkfs_bin())
+        .args(["inspect", img.to_str().unwrap()])
+        .output()
+        .expect("run inspect after snap");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("name=initial-release"));
+
+    // 6. fsck
+    let out = Command::new(mkfs_bin())
+        .args(["fsck", img.to_str().unwrap()])
+        .output()
+        .expect("run fsck");
+    assert!(
+        out.status.success(),
+        "fsck failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("fsck ok:"));
+}
+
+#[test]
+fn cli_fsck_exits_nonzero_on_corrupt_image_and_missing_cat() {
+    let tmp = TempDir::new("failures");
+    let img = tmp.path().join("corrupt.img");
+
+    let out = Command::new(mkfs_bin())
+        .args(["format", img.to_str().unwrap(), "--size-mib", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // `cat` on missing path exits non-zero.
+    let out = Command::new(mkfs_bin())
+        .args(["cat", img.to_str().unwrap(), "/does-not-exist"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    // Corrupt BOTH superblocks (blocks 0 and 1) so mount/fsck must fail non-zero.
+    let mut file = OpenOptions::new().write(true).open(&img).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(&[0xFF; 8192]).unwrap();
+    file.sync_all().unwrap();
+
+    let out = Command::new(mkfs_bin())
+        .args(["fsck", img.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    // Invalid CLI arguments exit non-zero.
+    let out = Command::new(mkfs_bin())
+        .args(["format", img.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
