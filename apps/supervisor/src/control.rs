@@ -35,6 +35,27 @@ pub enum ChildStatus {
     Exited { kind: u64, code: u64 },
 }
 
+/// Provisioned Ring-3 service endpoints and PIDs returned by [`supervisor::GET_SERVICES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ServiceEndpoints {
+    pub rbus_ep: u64,
+    pub mcp_pid: u64,
+    pub rbus_pid: u64,
+    pub vsock_pid: u64,
+}
+
+/// System PIDs protected from shell `KILL_CHILD`, `POLL_CHILD`, and `WAIT_CHILD` requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ProtectedPids {
+    pub supervisor_pid: u64,
+    pub shell_pid: u64,
+    pub blk_pid: Option<u64>,
+    pub vfs_pid: Option<u64>,
+    pub rbus_pid: Option<u64>,
+    pub vsock_pid: Option<u64>,
+    pub mcp_pid: Option<u64>,
+}
+
 /// Failure returned by a supervisor control operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlError {
@@ -52,27 +73,37 @@ pub trait KernelControl {
     fn kill_child(&mut self, pid: u64) -> Result<(), ControlError>;
     fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ControlError>;
     fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ControlError>;
+    fn services(&mut self) -> Result<ServiceEndpoints, ControlError>;
 }
 
 /// Returns `true` when `pid` refers to a protected core system service that the
 /// shell may not kill, poll, or wait on.
-pub const fn is_protected_pid(
-    pid: u64,
-    supervisor_pid: u64,
-    shell_pid: u64,
-    blk_pid: Option<u64>,
-    vfs_pid: Option<u64>,
-) -> bool {
-    if pid == 0 || pid == supervisor_pid || pid == shell_pid {
+pub const fn is_protected_pid(pid: u64, protected: &ProtectedPids) -> bool {
+    if pid == 0 || pid == protected.supervisor_pid || pid == protected.shell_pid {
         return true;
     }
-    if let Some(blk) = blk_pid
+    if let Some(blk) = protected.blk_pid
         && pid == blk
     {
         return true;
     }
-    if let Some(vfs) = vfs_pid
+    if let Some(vfs) = protected.vfs_pid
         && pid == vfs
+    {
+        return true;
+    }
+    if let Some(rbus) = protected.rbus_pid
+        && pid == rbus
+    {
+        return true;
+    }
+    if let Some(vsock) = protected.vsock_pid
+        && pid == vsock
+    {
+        return true;
+    }
+    if let Some(mcp) = protected.mcp_pid
+        && pid == mcp
     {
         return true;
     }
@@ -225,6 +256,25 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
                 shutdown: false,
             },
         },
+        supervisor::GET_SERVICES => match kernel.services() {
+            Ok(svc) => Response {
+                reply: [
+                    supervisor::OK,
+                    svc.rbus_ep,
+                    svc.mcp_pid,
+                    svc.rbus_pid,
+                    svc.vsock_pid,
+                    0,
+                    0,
+                    0,
+                ],
+                shutdown: false,
+            },
+            Err(err) => Response {
+                reply: error_status(err),
+                shutdown: false,
+            },
+        },
         _ => Response {
             reply: status(supervisor::INVALID),
             shutdown: false,
@@ -244,6 +294,7 @@ mod tests {
         kill_res: Result<(), ControlError>,
         poll_res: Result<ChildStatus, ControlError>,
         wait_res: Result<(u64, u64), ControlError>,
+        services_res: Result<ServiceEndpoints, ControlError>,
     }
 
     impl FakeKernel {
@@ -260,6 +311,24 @@ mod tests {
                 kill_res: Ok(()),
                 poll_res: Ok(ChildStatus::Running),
                 wait_res: Ok((supervisor::EXIT_CODE, 0)),
+                services_res: Ok(ServiceEndpoints {
+                    rbus_ep: 77,
+                    mcp_pid: 6,
+                    rbus_pid: 5,
+                    vsock_pid: 7,
+                }),
+            }
+        }
+
+        fn protected() -> ProtectedPids {
+            ProtectedPids {
+                supervisor_pid: 1,
+                shell_pid: 4,
+                blk_pid: Some(2),
+                vfs_pid: Some(3),
+                rbus_pid: Some(5),
+                mcp_pid: Some(6),
+                vsock_pid: Some(7),
             }
         }
     }
@@ -283,29 +352,33 @@ mod tests {
         }
 
         fn kill_child(&mut self, pid: u64) -> Result<(), ControlError> {
-            if is_protected_pid(pid, 1, 4, Some(2), Some(3)) {
+            if is_protected_pid(pid, &Self::protected()) {
                 return Err(ControlError::Denied);
             }
             self.kill_res
         }
 
         fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ControlError> {
-            if is_protected_pid(pid, 1, 4, Some(2), Some(3)) {
+            if is_protected_pid(pid, &Self::protected()) {
                 return Err(ControlError::Denied);
             }
             self.poll_res
         }
 
         fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ControlError> {
-            if is_protected_pid(pid, 1, 4, Some(2), Some(3)) {
+            if is_protected_pid(pid, &Self::protected()) {
                 return Err(ControlError::Denied);
             }
             self.wait_res
         }
+
+        fn services(&mut self) -> Result<ServiceEndpoints, ControlError> {
+            self.services_res
+        }
     }
 
     #[test]
-    fn maps_info_process_and_exit_cleanly() {
+    fn maps_info_process_services_and_exit_cleanly() {
         let mut kernel = FakeKernel::new();
 
         let info = handle([supervisor::INFO, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
@@ -316,6 +389,10 @@ mod tests {
         assert!(!proc_reply.shutdown);
         let expected_proc = [supervisor::OK, 2, supervisor::STATE_RUNNING, 0, 0, 7, 1, 1];
         assert_eq!(proc_reply.reply, expected_proc);
+
+        let svc_reply = handle([supervisor::GET_SERVICES, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
+        assert!(!svc_reply.shutdown);
+        assert_eq!(svc_reply.reply, [supervisor::OK, 77, 6, 5, 7, 0, 0, 0]);
 
         let exit = handle([supervisor::EXIT, 0, 0, 0, 0, 0, 0, 0], &mut kernel);
         assert!(exit.shutdown);
@@ -349,8 +426,8 @@ mod tests {
             })
         );
 
-        // Protected PIDs (supervisor=1, blk=2, vfs=3, shell=4) are denied.
-        for protected in [1, 2, 3, 4] {
+        // Protected PIDs (supervisor=1, blk=2, vfs=3, shell=4, rbus=5, mcp=6, vsock=7) are denied.
+        for protected in [1, 2, 3, 4, 5, 6, 7] {
             assert_eq!(
                 handle(
                     [supervisor::KILL_CHILD, protected, 0, 0, 0, 0, 0, 0],
@@ -433,6 +510,13 @@ mod tests {
         );
         assert_eq!(
             handle([supervisor::INFO, 1, 0, 0, 0, 0, 0, 0], &mut kernel),
+            Response {
+                reply: status(supervisor::INVALID),
+                shutdown: false,
+            }
+        );
+        assert_eq!(
+            handle([supervisor::GET_SERVICES, 1, 0, 0, 0, 0, 0, 0], &mut kernel),
             Response {
                 reply: status(supervisor::INVALID),
                 shutdown: false,

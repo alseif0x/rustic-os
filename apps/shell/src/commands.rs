@@ -9,6 +9,7 @@ use crate::{
     fs_cmds::{self, ExecVmoBundle, ShellVfs, resolve_path},
     jobs::{self, JobTable},
     parser::{self, CommandLine, OutputRedirect, Stage},
+    rbus_cmds::{self, ShellRBus},
 };
 
 /// Failure returned by a supervisor IPC query or control request.
@@ -30,6 +31,15 @@ pub enum ChildStatus {
     Exited { exit_kind: u64, exit_code: u64 },
 }
 
+/// Provisioned Ring-3 service endpoints and PIDs returned by `supervisor::GET_SERVICES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ServiceInfo {
+    pub rbus_ep: u64,
+    pub mcp_pid: u64,
+    pub rbus_pid: u64,
+    pub vsock_pid: u64,
+}
+
 /// Supervisor IPC operations needed by shell commands.
 pub trait SupervisorClient {
     fn info(&mut self) -> Result<[u64; 8], ClientError>;
@@ -38,6 +48,7 @@ pub trait SupervisorClient {
     fn exec_vmo(&mut self, bundle: ExecVmoBundle, flags: u64) -> Result<ExecOutcome, ClientError>;
     fn kill_child(&mut self, pid: u64) -> Result<(), ClientError>;
     fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ClientError>;
+    fn services(&mut self) -> Result<ServiceInfo, ClientError>;
 }
 
 /// Mutable shell session state (working directory and background job table).
@@ -75,13 +86,14 @@ pub fn execute_line(
     history: &[&str],
     sup: &mut impl SupervisorClient,
     vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
 ) -> LineResult {
     match parser::parse(line) {
         Ok(None) => LineResult {
             output: Vec::new(),
             should_exit: false,
         },
-        Ok(Some(cmd_line)) => execute_command_line(&cmd_line, state, history, sup, vfs),
+        Ok(Some(cmd_line)) => execute_command_line(&cmd_line, state, history, sup, vfs, rbus),
         Err(err) => LineResult {
             output: format!("parse error: {err}\n").into_bytes(),
             should_exit: false,
@@ -96,6 +108,7 @@ pub fn execute_command_line(
     history: &[&str],
     sup: &mut impl SupervisorClient,
     vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
 ) -> LineResult {
     if cmd_line.background {
         let single = cmd_line.stages.len() == 1
@@ -168,6 +181,7 @@ pub fn execute_command_line(
             history,
             sup,
             vfs,
+            rbus,
             &mut stage_out,
         ) {
             Ok(exit_now) => {
@@ -231,6 +245,7 @@ fn execute_stage(
     history: &[&str],
     sup: &mut impl SupervisorClient,
     vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<bool, String> {
     let cmd = stage.argv[0].as_str();
@@ -399,6 +414,26 @@ fn execute_stage(
             jobs::cmd_kill(args, &mut state.jobs, sup, out)?;
             Ok(false)
         }
+        "rbus" => {
+            rbus_cmds::cmd_rbus(&state.cwd, args, rbus, out)?;
+            Ok(false)
+        }
+        "grant" => {
+            rbus_cmds::cmd_grant(&state.cwd, args, rbus, out)?;
+            Ok(false)
+        }
+        "grants" => {
+            rbus_cmds::cmd_grants(args, rbus, out)?;
+            Ok(false)
+        }
+        "revoke" => {
+            rbus_cmds::cmd_revoke(args, rbus, out)?;
+            Ok(false)
+        }
+        "audit" => {
+            rbus_cmds::cmd_audit(args, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
@@ -421,6 +456,9 @@ fn write_help(out: &mut Vec<u8>) {
         "  exec <elf> [arg] [&]         Execute disk-resident ELF64 binary\n",
         "  edit <path>                  Open RusticEdit TUI text editor\n",
         "  jobs / kill <pid>            List or terminate background jobs\n",
+        "  rbus <list|describe|read|write>  Interact with typed RBus services\n",
+        "  grant / grants / revoke      Manage scoped ADR-0002 capability grants\n",
+        "  audit [limit]                Inspect append-only RBus audit log\n",
         "  exit                         Shut down cleanly\n",
     );
     out.extend_from_slice(text.as_bytes());
@@ -596,6 +634,9 @@ fn program_name(program: u64) -> &'static str {
         runtime::SHELL => "shell",
         runtime::VIRTIO_BLK_DRV => "virtio-blk-drv",
         runtime::VFS_SRV => "vfs-srv",
+        runtime::VIRTIO_VSOCK_DRV => "virtio-vsock-drv",
+        runtime::RBUS_BROKER => "rbus-broker",
+        runtime::MCP_ADAPTER => "mcp-adapter",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }
@@ -608,6 +649,11 @@ mod tests {
         collections::{BTreeMap, BTreeSet},
         string::ToString,
         vec,
+    };
+    use rustic_sdk::rbus::{
+        ActionDesc, ActionMask, AuditEntry, AuditOutcome, CallRequest, CallResponse,
+        DEFAULT_BOOT_GEN, GrantId, GrantIssuePayload, GrantRecord, ParamDesc, ParamType, RBusError,
+        ServiceDesc, SubjectId, Value,
     };
     use rustic_sdk::vfs::{
         DiffEntry, DiffKind, DirEntry, FileKind, FsStats, SnapshotInfo, Stat, VfsError,
@@ -1017,6 +1063,36 @@ mod tests {
                 4 => Ok([
                     supervisor::OK,
                     5,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    1,
+                    1,
+                    runtime::VIRTIO_VSOCK_DRV,
+                ]),
+                5 => Ok([
+                    supervisor::OK,
+                    6,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    1,
+                    1,
+                    runtime::RBUS_BROKER,
+                ]),
+                6 => Ok([
+                    supervisor::OK,
+                    7,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    1,
+                    1,
+                    runtime::MCP_ADAPTER,
+                ]),
+                7 => Ok([
+                    supervisor::OK,
+                    8,
                     supervisor::STATE_RUNNING,
                     0,
                     0,
@@ -1069,6 +1145,163 @@ mod tests {
         fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ClientError> {
             self.poll_states.get(&pid).copied().ok_or(ClientError)
         }
+
+        fn services(&mut self) -> Result<ServiceInfo, ClientError> {
+            Ok(ServiceInfo {
+                rbus_ep: 99,
+                mcp_pid: 7,
+                rbus_pid: 6,
+                vsock_pid: 5,
+            })
+        }
+    }
+
+    struct StubRBus {
+        grants: Vec<GrantRecord>,
+        audit: Vec<AuditEntry>,
+    }
+
+    impl StubRBus {
+        fn new() -> Self {
+            Self {
+                grants: Vec::new(),
+                audit: vec![
+                    AuditEntry {
+                        seq: 1,
+                        tick: 50,
+                        subject: SubjectId::new(DEFAULT_BOOT_GEN, 7),
+                        grant_id: Some(GrantId(1)),
+                        service: String::from("vfs"),
+                        action: String::from("read"),
+                        resource: String::from("/work/alpha/doc.txt"),
+                        outcome: AuditOutcome::Allowed,
+                        detail: String::from("ok"),
+                    },
+                    AuditEntry {
+                        seq: 2,
+                        tick: 51,
+                        subject: SubjectId::new(DEFAULT_BOOT_GEN, 7),
+                        grant_id: None,
+                        service: String::from("vfs"),
+                        action: String::from("read"),
+                        resource: String::from("/work/beta/secret.txt"),
+                        outcome: AuditOutcome::Denied,
+                        detail: String::from("outside scope"),
+                    },
+                ],
+            }
+        }
+    }
+
+    impl ShellRBus for StubRBus {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn mcp_pid(&self) -> u64 {
+            7
+        }
+
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+
+        fn list(&mut self) -> Result<Vec<String>, RBusError> {
+            Ok(vec![
+                String::from("vfs"),
+                String::from("snap"),
+                String::from("audit"),
+            ])
+        }
+
+        fn describe(&mut self, service: &str) -> Result<ServiceDesc, RBusError> {
+            Ok(ServiceDesc {
+                name: String::from(service),
+                version: String::from("1.0"),
+                description: String::from("test service"),
+                actions: vec![ActionDesc {
+                    name: String::from("read"),
+                    description: String::from("read file"),
+                    required_action: ActionMask::READ,
+                    params: vec![ParamDesc {
+                        name: String::from("path"),
+                        kind: ParamType::Str,
+                        required: true,
+                        description: String::from("path"),
+                    }],
+                }],
+            })
+        }
+
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            match req.action.as_str() {
+                "read" => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![
+                        (String::from("content"), Value::Str(String::from("hello\n"))),
+                        (String::from("version"), Value::U64(1)),
+                    ]),
+                    audit_seq: 3,
+                }),
+                "write" => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(3),
+                    payload: Value::Map(vec![(String::from("version"), Value::U64(3))]),
+                    audit_seq: 4,
+                }),
+                _ => Err(RBusError::NotFound),
+            }
+        }
+
+        fn grant_issue(&mut self, payload: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+            let id = GrantId((self.grants.len() + 1) as u64);
+            self.grants.push(GrantRecord {
+                id,
+                subject: payload.subject,
+                scope: payload.scope.clone(),
+                actions: payload.actions,
+                autonomy: payload.autonomy,
+                confirmation: payload.confirmation,
+                issued_tick: 100,
+                expires_tick: payload.expires_tick,
+                generation: id.raw(),
+                revoked: false,
+                revoked_tick: None,
+                snapshot_name: payload.snapshot_name.clone(),
+            });
+            Ok(id)
+        }
+
+        fn grant_revoke(&mut self, id: GrantId) -> Result<(), RBusError> {
+            let g = self
+                .grants
+                .iter_mut()
+                .find(|g| g.id == id)
+                .ok_or(RBusError::NotFound)?;
+            g.revoked = true;
+            Ok(())
+        }
+
+        fn revoke_subject(&mut self, subject: SubjectId) -> Result<u64, RBusError> {
+            let mut n = 0;
+            for g in &mut self.grants {
+                if g.subject == subject && !g.revoked {
+                    g.revoked = true;
+                    n += 1;
+                }
+            }
+            Ok(n)
+        }
+
+        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+            Ok(self.grants.clone())
+        }
+
+        fn audit_tail(&mut self, max_entries: usize) -> Result<Vec<AuditEntry>, RBusError> {
+            let start = self.audit.len().saturating_sub(max_entries);
+            Ok(self.audit[start..].to_vec())
+        }
     }
 
     fn run_str(
@@ -1078,7 +1311,8 @@ mod tests {
         sup: &mut FakeSup,
         vfs: &mut MockVfs,
     ) -> (String, bool) {
-        let res = execute_line(line, state, hist, sup, vfs);
+        let mut rbus = StubRBus::new();
+        let res = execute_line(line, state, hist, sup, vfs, &mut rbus);
         (String::from_utf8(res.output).unwrap(), res.should_exit)
     }
 
@@ -1104,6 +1338,9 @@ mod tests {
             "shell",
             "virtio-blk-drv",
             "vfs-srv",
+            "virtio-vsock-drv",
+            "rbus-broker",
+            "mcp-adapter",
             "disk-app",
         ] {
             assert!(out.contains(name), "missing {name} in:\n{out}");
@@ -1276,5 +1513,66 @@ mod tests {
         assert_eq!(kill_out, "killed pid=12\n");
         assert_eq!(sup.killed, vec![12]);
         assert!(state.jobs.entries().is_empty());
+    }
+
+    #[test]
+    fn executes_rbus_grant_revoke_and_piped_audit_commands() {
+        let mut state = ShellState::new();
+        let mut sup = FakeSup::new();
+        let mut vfs = MockVfs::new();
+        let mut rbus = StubRBus::new();
+
+        let list = execute_line("rbus list", &mut state, &[], &mut sup, &mut vfs, &mut rbus);
+        assert_eq!(
+            String::from_utf8(list.output).unwrap(),
+            "vfs\nsnap\naudit\n"
+        );
+
+        let grant = execute_line(
+            "grant mcp /work/alpha read,write,snapshot ttl=60000 snap=agent-base",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+        );
+        assert!(
+            String::from_utf8(grant.output)
+                .unwrap()
+                .contains("grant 1 issued")
+        );
+
+        let write = execute_line(
+            "rbus write /work/alpha/doc.txt \"human override\"",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+        );
+        assert!(
+            String::from_utf8(write.output)
+                .unwrap()
+                .contains("new_version=3")
+        );
+
+        let revoke = execute_line("revoke mcp", &mut state, &[], &mut sup, &mut vfs, &mut rbus);
+        assert!(
+            String::from_utf8(revoke.output)
+                .unwrap()
+                .contains("revoked")
+        );
+
+        let piped_audit = execute_line(
+            "audit 20 | grep denied",
+            &mut state,
+            &[],
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+        );
+        let piped_text = String::from_utf8(piped_audit.output).unwrap();
+        assert!(piped_text.contains("/work/beta/secret.txt"));
+        assert!(!piped_text.contains("outcome=allowed"));
     }
 }

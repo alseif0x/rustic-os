@@ -146,7 +146,10 @@ impl Manager {
                 ];
             }
             SPAWN => {
-                if !matches!(w[1], SHELL | VIRTIO_BLK_DRV | VFS_SRV) {
+                if !matches!(
+                    w[1],
+                    SHELL | VIRTIO_BLK_DRV | VFS_SRV | VIRTIO_VSOCK_DRV | RBUS_BROKER | MCP_ADAPTER
+                ) {
                     return Err(Error::Invalid);
                 }
                 let child = catalog::launch(self, memory, w[1])?;

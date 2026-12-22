@@ -31,6 +31,9 @@ pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
 pub const VIRTIO_BLK_DRV: u64 = 2;
 pub const VFS_SRV: u64 = 3;
+pub const VIRTIO_VSOCK_DRV: u64 = 4;
+pub const RBUS_BROKER: u64 = 5;
+pub const MCP_ADAPTER: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

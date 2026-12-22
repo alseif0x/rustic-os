@@ -69,6 +69,13 @@ pub const POLL_CHILD: u64 = 6;
 /// Reply: `[OK, STATE_EXITED, exit_kind, exit_code, 0, 0, 0, 0]` (or `DENIED` / `FAILED`)
 pub const WAIT_CHILD: u64 = 7;
 
+/// Query supervisor-provisioned Ring-3 service endpoints and PIDs for the shell.
+///
+/// Request: `[GET_SERVICES, 0, ..]`
+/// Reply: `[OK, rbus_ep, mcp_pid, rbus_pid, vsock_pid, 0, 0, 0]`
+/// Any unavailable optional service reports `0` in its corresponding word.
+pub const GET_SERVICES: u64 = 8;
+
 /// Grant interactive console ownership to the foreground child until it exits.
 pub const EXEC_FLAG_CONSOLE: u64 = 1;
 /// Connect the child to `vfs-srv` and pass the client endpoint in bootstrap arg 0.
@@ -97,7 +104,7 @@ pub const PROGRAM_DISK_APP: u64 = u64::MAX;
 /// Verify that a request carries a known opcode, valid field invariants, and zeroed trailing words.
 pub fn validate_request(words: [u64; 8]) -> bool {
     let end = match words[0] {
-        INFO | EXIT => 1,
+        INFO | EXIT | GET_SERVICES => 1,
         PROCESS => 2,
         KILL_CHILD | POLL_CHILD | WAIT_CHILD => {
             if words[1] == 0 {
@@ -128,4 +135,16 @@ pub fn validate_request(words: [u64; 8]) -> bool {
         _ => return false,
     };
     words[end..].iter().all(|v| *v == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_get_services_and_rejects_trailing_words() {
+        assert!(validate_request([GET_SERVICES, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!validate_request([GET_SERVICES, 1, 0, 0, 0, 0, 0, 0]));
+        assert!(!validate_request([GET_SERVICES, 0, 0, 0, 0, 0, 0, 1]));
+    }
 }

@@ -4,10 +4,10 @@
 
 Updated 2026-12-22. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 (**M0, M1 & M2 COMPLETE; Starting M3**)
+## Active Checkpoint — Architecture v2 (**M0, M1, M2 & M3 COMPLETE; Starting M4**)
 
 - **Active branch:** `redesign/v2` (Draft PR #122)
-- **Active milestone:** **M3 — `RBus`, `ADR-0002` Authority/TTL/O(1) Revocation/Snapshots, MCP over VirtIO & Dual Human/Agent OS** (M0, M1, and **M2** [M2.1, M2.2, M2.3] complete & verified; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
+- **Active milestone:** **M4 — Isolated Ring-3 Networking/TLS 1.3 + Guest Agent + Signed Atomic Packages + Bare-Metal Reference Drivers** (M0, M1, M2, and **M3** [M3.1, M3.2] complete & verified; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -82,18 +82,17 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - Implemented pure `#![no_std]` + `alloc` + `#![forbid(unsafe_code)]` **`crates/rbus`** (`rustic-rbus`, zero external deps): typed service/action `SchemaRegistry`, full `ADR-0002` `AuthorityTable` (kernel-authenticated `SubjectId`, explicit `ActionMask` without fixed tiers, separate `AutonomyMode`/`ConfirmationPolicy`, component-boundary `ResourceScope`, monotonic TTL expiry, O(1) non-revivable grant & subject revocation, snapshot binding), append-only structured `AuditLog` (binary + JSONL), versioned 64-byte + VMO binary `RBus` wire protocol (`RBUS_WIRE_VERSION = 1`), zero-dep RFC 8259 JSON parser/serializer, and edge MCP JSON-RPC 2.0 translator (`initialize`, `tools/list`, `tools/call`, `ping`).
   - Implemented isolated Ring-3 modern VirtIO 1.0 dual-transport stream driver **`apps/virtio-vsock-drv`** (`#![no_std]` + `#![forbid(unsafe_code)]`, supporting both `virtio-vsock` `0x1af4:0x1053` with full 44-byte header/credit state machine and unprivileged TCG/CI-compatible `virtio-serial` `0x1af4:0x1043` over `rustic_sdk::hw`).
   - `cargo xtask check` (including guest `x86_64-unknown-none` Clippy `-D warnings` on `rustic-rbus` and `rustic-virtio-vsock-drv` + all host Tier-1 `authority`/`wire_audit`/`mcp`/`protocol` tests) + `tools/tests`: passed.
-- **Honest scope boundary:** M3.2 (Ring-3 `apps/rbus-broker` + unprivileged Ring-3 `apps/mcp-adapter` bridged over `virtio-vsock-drv` + `shell` `rbus`/`grant`/`revoke`/`audit` commands + live QEMU `mode=rbus` dual human+external-MCP verification) and M4–M5 remain pending.
+  - Remote GitHub Actions CI on M3.1 (`103440e`, PR #122): passed 2/2 (`check` 1m00s, `boot` 3m00s on Ubuntu 24.04 `-smp 2`).
+- **Observed local M3.2 checks — M3 COMPLETE (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4):**
+  - Wired `VIRTIO_VSOCK_DRV = 4`, `RBUS_BROKER = 5`, `MCP_ADAPTER = 6`, `BootMode::Rbus`, `supervisor::GET_SERVICES = 8`, and ergonomic zero-copy VMO-backed `rustic_sdk::rbus::RBusClient`.
+  - Built isolated Ring-3 **`apps/rbus-broker`** (`ADR-0002` grants/TTL/O(1) revocation, `vfs`/`snap`/`audit` services, optimistic file versioning, bounded `(SubjectId, idempotency_key)` cache, `/var/audit.log` persistence, kernel `msg.sender()` PID pinning) and unprivileged Ring-3 **`apps/mcp-adapter`** (zero `device` cap, zero VFS handle, bridging external MCP JSON-RPC 2.0 over `virtio-vsock-drv` -> `rbus-broker`).
+  - Integrated `rbus`/`grant`/`grants`/`revoke`/`audit` into `apps/shell` and automatic service lifecycle into `apps/supervisor`.
+  - `cargo xtask check` + `python3 -m unittest discover -s tools/tests` (74/74 passed): passed.
+  - Real `-smp 2` UEFI QEMU suite (**all 22 scenarios verified in 2m 15s**): `mode=rbus` passed in 3.31s with 7 isolated Ring-3 processes and a real external `AF_UNIX` MCP JSON-RPC 2.0 client running concurrently with manual shell editing — verifying `initialize`, `tools/list`, scoped grant + CoW snapshot `agent-base`, optimistic `vfs.write` + idempotent retry, `/work/beta` and `../` denial, human concurrent edit + stale `Conflict`, O(1) instant `revoke mcp` -> `Revoked`, 12-entry `/var/audit.log`, `snap diff`/`rollback` without AI, host `rustic-mkfs fsck` & file oracle, and zero leaked frames (`free_before=50874 free_after=50874`).
+- **Honest scope boundary:** M4 (Ring-3 networking/DNS/TLS 1.3/entropy/egress + optional guest agent + signed atomic packages + bare-metal reference Ring-3 drivers) and M5 (semantic-first GUI compositor + Stage 1 isolated native browser passing W1–W5) remain pending.
 
-## Next Increment — M3.2 (Closes M3! Live Dual Human + External MCP Agent OS)
+## Next Increment — M4.1 (Pure Crypto/TLS 1.3/Signed Packages + Pure TCP/IP/DNS/HTTP/Egress + Ring-3 `virtio-rng` & `virtio-net`)
 
-1. Wire `VIRTIO_VSOCK_DRV = 4`, `RBUS_BROKER = 5`, `MCP_ADAPTER = 6` into `crates/abi/src/runtime.rs` & kernel `native/{catalog.rs,control.rs}`, and add `crates/sdk/src/rbus.rs` ergonomic `RBusClient`.
-2. Build isolated Ring-3 **`apps/rbus-broker`** (zero `device` cap! Owns `SchemaRegistry`, `AuthorityTable`, `AuditLog` persisted to `/var/audit.log`, file version table for optimistic concurrency + idempotency cache, `vfs`/`proc`/`snap`/`audit` first-party services routed through `VfsClient` + `supervisor`!) and unprivileged Ring-3 **`apps/mcp-adapter`** (zero `device` cap, zero direct VFS cap — ONLY an IPC channel to `virtio-vsock-drv` and a non-admin client channel to `rbus-broker`, translating newline-delimited MCP JSON-RPC 2.0 lines into `RBus` calls under kernel-authenticated subject identity!).
-3. Add `BootMode::Rbus` (`mode=rbus`) + QEMU host external MCP client harness (`rbus_runner.py` + `rbus_evidence.py`): boots real `-smp 2` UEFI QEMU with both a `RusticFS` disk (`virtio-blk-pci`) AND a host Unix socket (`virtio-serial-pci` modern VirtIO 1.0), connects a REAL external Python MCP JSON-RPC 2.0 client over the Unix socket alongside concurrent manual owner operations — proving:
-   - `initialize` & `tools/list` discovery (granting zero authority)
-   - Owner issues scoped grant (`Workspace("/work/alpha")`, `READ | WRITE | SNAPSHOT`, TTL, bound to `RusticFS` O(1) snapshot `agent-base`)
-   - External MCP client reads & updates `/work/alpha/doc.txt` with `expected_version` + `idempotency_key` (idempotent retry succeeds without duplicating!)
-   - External MCP client attempts `/work/beta/secret.txt` -> **DENIED** (`ADR-0002` scope boundary!)
-   - Concurrent manual human edit bumps `/work/alpha/doc.txt` version -> stale MCP write fails with **`Conflict`** (preserving human edit!)
-   - Owner runs **O(1) instant `revoke`** -> subsequent MCP call fails immediately with **`Revoked`**!
-   - Owner inspects **`audit.tail`** (complete structured trail persisted in `/var/audit.log` on `RusticFS`), inspects `RusticFS` snapshot diff, and rolls back cleanly without AI!
-   - Clean shutdown with zero leaked frames (`free_before == free_after`) and host `rustic-mkfs fsck` green!
+1. Implement pure `#![no_std]` + `alloc` + `#![forbid(unsafe_code)]` **`crates/crypto`** (building on existing Apache-2.0/MIT `sha2 = 0.11.0`, zero new external dependencies): RFC 8032 `Ed25519` signing/verification, RFC 7748 `X25519` ECDHE, RFC 8439 `ChaCha20-Poly1305`, RFC 5869 `HMAC-SHA256`/`HKDF-SHA256`, X.509 v3 DER certificate parser/verifier (CA signature, validity window, SAN DNS hostname), and RFC 8446 **TLS 1.3** (`TLS_CHACHA20_POLY1305_SHA256`) client verified against RFC test vectors + live OpenSSL 3.x TLS 1.3 handshake! Plus **`crates/pkg`** (Ed25519-signed atomic package format & CoW snapshot activation/rollback manager).
+2. Implement pure `#![no_std]` + `alloc` + `#![forbid(unsafe_code)]` **`crates/net`** (Ethernet, ARP, IPv4, UDP, RFC 1035 DNS resolver, TCP state machine, HTTP/1.1 client, `ADR-0002` capability-scoped `EgressPolicy` blocking unapproved hosts/ports/redirects) AND isolated Ring-3 modern VirtIO 1.0 drivers **`apps/virtio-rng-drv`** (`0x1af4:0x1044`) and **`apps/virtio-net-drv`** (`0x1af4:0x1041`) over `rustic_sdk::hw`.
+3. Next in M4.2: Ring-3 **`apps/net-srv`** (`net`/`http`/`dns` over `RBus` + `virtio-net-drv` + `virtio-rng-drv`), Ring-3 **`apps/pkg-srv`** (signed package install/activate/rollback over `RusticFS` snapshots), optional Ring-3 **`apps/guest-agent`** (talking `RBus` + HTTPS provider API), bare-metal reference Ring-3 **`apps/nvme-drv`** (modern PCIe NVMe `01:08:02` verified on live QEMU `-device nvme`!), and Tier-2 QEMU `mode=net` + `mode=nvme` proving real DNS + OpenSSL TLS 1.3 valid/expired/wrong-name/untrusted-CA cert checks, egress denial, guest agent, signed package rollback, and Ring-3 NVMe persistence!

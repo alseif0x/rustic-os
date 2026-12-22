@@ -10,6 +10,7 @@ pub mod fs_cmds;
 pub mod io;
 pub mod jobs;
 pub mod parser;
+pub mod rbus_cmds;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod session {
@@ -19,6 +20,10 @@ mod session {
         Error as SdkError,
         abi::{ipc as ipc_abi, runtime as runtime_abi, supervisor},
         ipc::Endpoint,
+        rbus::{
+            AuditEntry, CallRequest, CallResponse, GrantId, GrantIssuePayload, GrantRecord,
+            RBusClient, RBusError, ServiceDesc, SubjectId,
+        },
         rpc::Rpc,
         runtime,
         vfs::{DiffEntry, DirEntry, FsStats, SnapshotInfo, Stat, VfsClient, VfsError},
@@ -26,9 +31,12 @@ mod session {
     };
 
     use crate::{
-        commands::{self, ChildStatus, ClientError, ExecOutcome, ShellState, SupervisorClient},
+        commands::{
+            self, ChildStatus, ClientError, ExecOutcome, ServiceInfo, ShellState, SupervisorClient,
+        },
         fs_cmds::{ExecVmoBundle, ShellVfs},
         io::{self, LineEditor, LineEvent, SerialConsole},
+        rbus_cmds::ShellRBus,
     };
 
     const BANNER: &str = "RusticOS v2 shell\nType 'help' for commands.\n";
@@ -166,6 +174,22 @@ mod session {
             } else {
                 Ok(ChildStatus::Running)
             }
+        }
+
+        fn services(&mut self) -> Result<ServiceInfo, ClientError> {
+            let reply = self
+                .rpc
+                .words([supervisor::GET_SERVICES, 0, 0, 0, 0, 0, 0, 0])
+                .map_err(|_| ClientError)?;
+            if reply[0] != supervisor::OK {
+                return Err(ClientError);
+            }
+            Ok(ServiceInfo {
+                rbus_ep: reply[1],
+                mcp_pid: reply[2],
+                rbus_pid: reply[3],
+                vsock_pid: reply[4],
+            })
         }
     }
 
@@ -313,18 +337,87 @@ mod session {
         }
     }
 
+    struct GuestRBus {
+        client: Option<RBusClient>,
+        mcp_pid: u64,
+    }
+
+    impl GuestRBus {
+        fn new(rbus_ep: u64, mcp_pid: u64) -> Self {
+            let client = if rbus_ep != 0 {
+                RBusClient::connect(rbus_ep).ok()
+            } else {
+                None
+            };
+            Self { client, mcp_pid }
+        }
+
+        fn client_mut(&mut self) -> Result<&mut RBusClient, RBusError> {
+            self.client.as_mut().ok_or(RBusError::Unsupported)
+        }
+    }
+
+    impl ShellRBus for GuestRBus {
+        fn available(&self) -> bool {
+            self.client.is_some()
+        }
+
+        fn mcp_pid(&self) -> u64 {
+            self.mcp_pid
+        }
+
+        fn clock_ticks(&self) -> u64 {
+            runtime::clock()
+        }
+
+        fn list(&mut self) -> Result<Vec<String>, RBusError> {
+            self.client_mut()?.list()
+        }
+
+        fn describe(&mut self, service: &str) -> Result<ServiceDesc, RBusError> {
+            self.client_mut()?.describe(service)
+        }
+
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            self.client_mut()?.call(req)
+        }
+
+        fn grant_issue(&mut self, payload: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+            self.client_mut()?.grant_issue(payload)
+        }
+
+        fn grant_revoke(&mut self, id: GrantId) -> Result<(), RBusError> {
+            self.client_mut()?.grant_revoke(id)
+        }
+
+        fn revoke_subject(&mut self, subject: SubjectId) -> Result<u64, RBusError> {
+            self.client_mut()?.revoke_subject(subject)
+        }
+
+        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+            self.client_mut()?.grant_list()
+        }
+
+        fn audit_tail(&mut self, max_entries: usize) -> Result<Vec<AuditEntry>, RBusError> {
+            self.client_mut()?.audit_tail(max_entries)
+        }
+    }
+
     pub fn run(control: u64, supervisor_pid: u64, vfs_ep: u64) -> u64 {
         let mut console = SerialConsole::new();
         let mut sup = RpcSupervisor {
             rpc: Rpc::new(control, supervisor_pid),
         };
         let mut vfs = GuestVfs::new(vfs_ep, control);
+        let svc = sup.services().unwrap_or_default();
+        let mut rbus = GuestRBus::new(svc.rbus_ep, svc.mcp_pid);
         let mut state = ShellState::new();
         let mut editor = LineEditor::new();
         let _ = write!(console, "{BANNER}{PROMPT}");
 
         loop {
             let Some(byte) = console.read_byte() else {
+                drop(rbus);
                 drop(vfs);
                 sup.close();
                 return 1;
@@ -347,6 +440,7 @@ mod session {
                             &history,
                             &mut sup,
                             &mut vfs,
+                            &mut rbus,
                         )
                     };
                     editor.clear();
@@ -358,6 +452,7 @@ mod session {
                         }
                     }
                     if result.should_exit {
+                        drop(rbus);
                         drop(vfs);
                         sup.close();
                         return 0;

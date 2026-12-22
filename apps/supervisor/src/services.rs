@@ -1,25 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Guest lifecycle owner: brings up optional Ring-3 storage (`virtio-blk-drv` +
-//! `vfs-srv`), spawns the interactive shell, serves control & `EXEC_VMO` requests,
-//! manages background jobs, and tears down cleanly without leaking frames or handles.
+//! `vfs-srv`), `rbus-broker`, optional `virtio-vsock-drv` + `mcp-adapter`, and
+//! the interactive shell; serves control & `EXEC_VMO` requests; manages
+//! background jobs; and tears down in clean reverse dependency order without
+//! leaking frames, VMOs, or hardware claims.
 
 use alloc::vec::Vec;
 
 use crate::control::{
-    self, ChildStatus, ControlError, ExecOutcome, ExecRequest, KernelControl, is_protected_pid,
+    self, ChildStatus, ControlError, ExecOutcome, ExecRequest, KernelControl, ProtectedPids,
+    ServiceEndpoints, is_protected_pid,
 };
 use rustic_sdk::{
     Error,
     abi::{ipc, runtime as abi, supervisor},
     ipc::{Endpoint, Message},
-    process, runtime,
+    process,
+    rbus::RBusClient,
+    runtime,
     vfs::{VfsClient, VfsRights},
     vmo::{RIGHT_MAP, RIGHT_READ, Vmo},
 };
 
 const SHUTDOWN_GRACE_TICKS: u64 = 200;
 const VFS_SHUTDOWN_GRACE_TICKS: u64 = 400;
+const VSOCK_PROBE_TIMEOUT_TICKS: u64 = 200;
 const MAX_JOBS: usize = 12;
+
+/// `virtio-vsock-drv` 64-byte IPC wire opcodes used for startup probing.
+const VSOCK_OP_INFO: u64 = 2;
+const VSOCK_OP_EXIT: u64 = 5;
+const VSOCK_STATUS_OK: u64 = 0;
 
 struct VfsStack {
     blk_pid: u64,
@@ -27,20 +38,38 @@ struct VfsStack {
     client: VfsClient,
 }
 
+struct RBusStack {
+    rbus_pid: u64,
+    client: RBusClient,
+}
+
+struct McpStack {
+    vsock_pid: u64,
+    mcp_pid: u64,
+}
+
 struct RuntimeControl<'a> {
     me: u64,
     shell_pid: u64,
     shell_channel_token: u64,
     vfs: &'a mut Option<VfsStack>,
+    services: ServiceEndpoints,
     jobs: &'a mut Vec<u64>,
     shell_dead: bool,
 }
 
 impl RuntimeControl<'_> {
     fn is_protected(&self, pid: u64) -> bool {
-        let blk = self.vfs.as_ref().map(|v| v.blk_pid);
-        let vfs = self.vfs.as_ref().map(|v| v.vfs_pid);
-        is_protected_pid(pid, self.me, self.shell_pid, blk, vfs)
+        let protected = ProtectedPids {
+            supervisor_pid: self.me,
+            shell_pid: self.shell_pid,
+            blk_pid: self.vfs.as_ref().map(|v| v.blk_pid),
+            vfs_pid: self.vfs.as_ref().map(|v| v.vfs_pid),
+            rbus_pid: (self.services.rbus_pid != 0).then_some(self.services.rbus_pid),
+            vsock_pid: (self.services.vsock_pid != 0).then_some(self.services.vsock_pid),
+            mcp_pid: (self.services.mcp_pid != 0).then_some(self.services.mcp_pid),
+        };
+        is_protected_pid(pid, &protected)
     }
 
     fn wait_for_child(&mut self, child_pid: u64) -> (u64, u64) {
@@ -251,6 +280,10 @@ impl KernelControl for RuntimeControl<'_> {
         self.jobs.swap_remove(pos);
         Ok(result)
     }
+
+    fn services(&mut self) -> Result<ServiceEndpoints, ControlError> {
+        Ok(self.services)
+    }
 }
 
 pub fn run() -> u64 {
@@ -262,13 +295,20 @@ pub fn run() -> u64 {
     // disk is attached, cleanly tear down both services and fall back to `shell_vfs_ep = 0`.
     let mut vfs = start_vfs_stack(me);
 
+    // When VFS is online, bring up `rbus-broker` and probe optional `virtio-vsock-drv` +
+    // unprivileged `mcp-adapter` (skipped cleanly when no vsock/serial PCI device is attached).
+    let mut rbus = vfs.as_mut().and_then(|stack| start_rbus_broker(me, stack));
+    let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
+
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
+        shutdown_rbus_and_mcp(rbus, mcp);
         shutdown_vfs_stack(vfs);
         return 2;
     };
     let shell_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
+        shutdown_rbus_and_mcp(rbus, mcp);
         shutdown_vfs_stack(vfs);
         return 3;
     };
@@ -276,44 +316,20 @@ pub fn run() -> u64 {
     let channel = Endpoint::from_bootstrap(supervisor_token);
 
     let shell_vfs_token = match vfs.as_mut() {
-        Some(stack) => {
-            match runtime::control([abi::CONNECT, stack.vfs_pid, shell_pid, 0, 0, 0, 0, 0]) {
-                Ok(vfs_pair) => {
-                    let (vfs_ep, shell_ep) = (vfs_pair[0], vfs_pair[1]);
-                    if stack
-                        .client
-                        .add_client(vfs_ep, shell_pid, VfsRights::ALL, "/")
-                        .is_ok()
-                    {
-                        shell_ep
-                    } else {
-                        let _ = runtime::control([
-                            abi::CLOSE_ENDPOINT,
-                            stack.vfs_pid,
-                            vfs_ep,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ]);
-                        let _ = runtime::control([
-                            abi::CLOSE_ENDPOINT,
-                            shell_pid,
-                            shell_ep,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ]);
-                        0
-                    }
-                }
-                Err(_) => 0,
-            }
-        }
+        Some(stack) => connect_shell_vfs(stack, shell_pid),
         None => 0,
+    };
+
+    let shell_rbus_token = match rbus.as_mut() {
+        Some(broker) => connect_shell_rbus(broker, shell_pid),
+        None => 0,
+    };
+
+    let services = ServiceEndpoints {
+        rbus_ep: shell_rbus_token,
+        mcp_pid: mcp.as_ref().map_or(0, |m| m.mcp_pid),
+        rbus_pid: rbus.as_ref().map_or(0, |r| r.rbus_pid),
+        vsock_pid: mcp.as_ref().map_or(0, |m| m.vsock_pid),
     };
 
     if runtime::control([abi::CONSOLE_GRANT, shell_pid, 0, 0, 0, 0, 0, 0]).is_err()
@@ -332,14 +348,53 @@ pub fn run() -> u64 {
         let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
         let _ = channel.close();
         kill_and_reap(shell_pid);
+        shutdown_rbus_and_mcp(rbus, mcp);
         shutdown_vfs_stack(vfs);
         return 4;
     }
 
     let mut jobs = Vec::new();
-    serve(me, shell_pid, &channel, &mut vfs, &mut jobs);
-    shutdown(me, shell_pid, channel, vfs, jobs);
+    serve(me, shell_pid, &channel, &mut vfs, services, &mut jobs);
+    shutdown(me, shell_pid, channel, rbus, mcp, vfs, jobs);
     0
+}
+
+fn connect_shell_vfs(stack: &mut VfsStack, shell_pid: u64) -> u64 {
+    let Ok(vfs_pair) = runtime::control([abi::CONNECT, stack.vfs_pid, shell_pid, 0, 0, 0, 0, 0])
+    else {
+        return 0;
+    };
+    let (vfs_ep, shell_ep) = (vfs_pair[0], vfs_pair[1]);
+    if stack
+        .client
+        .add_client(vfs_ep, shell_pid, VfsRights::ALL, "/")
+        .is_ok()
+    {
+        shell_ep
+    } else {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, stack.vfs_pid, vfs_ep, 0, 0, 0, 0, 0]);
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, shell_pid, shell_ep, 0, 0, 0, 0, 0]);
+        0
+    }
+}
+
+fn connect_shell_rbus(broker: &mut RBusStack, shell_pid: u64) -> u64 {
+    let Ok(rbus_pair) = runtime::control([abi::CONNECT, broker.rbus_pid, shell_pid, 0, 0, 0, 0, 0])
+    else {
+        return 0;
+    };
+    let (rbus_ep, shell_ep) = (rbus_pair[0], rbus_pair[1]);
+    if broker
+        .client
+        .register_client(rbus_ep, shell_pid, true)
+        .is_ok()
+    {
+        shell_ep
+    } else {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, broker.rbus_pid, rbus_ep, 0, 0, 0, 0, 0]);
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, shell_pid, shell_ep, 0, 0, 0, 0, 0]);
+        0
+    }
 }
 
 fn start_vfs_stack(me: u64) -> Option<VfsStack> {
@@ -402,6 +457,231 @@ fn start_vfs_stack(me: u64) -> Option<VfsStack> {
     })
 }
 
+fn start_rbus_broker(me: u64, vfs: &mut VfsStack) -> Option<RBusStack> {
+    let rbus_pid = runtime::control([abi::SPAWN, abi::RBUS_BROKER, 0, 0, 0, 0, 0, 0]).ok()?[0];
+
+    let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, rbus_pid, 0, 0, 0, 0, 0])
+    else {
+        kill_and_reap(rbus_pid);
+        return None;
+    };
+    let (vfs_rbus_ep, rbus_vfs_ep) = (vfs_pair[0], vfs_pair[1]);
+
+    if vfs
+        .client
+        .add_client(vfs_rbus_ep, rbus_pid, VfsRights::ALL, "/")
+        .is_err()
+    {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, vfs.vfs_pid, vfs_rbus_ep, 0, 0, 0, 0, 0]);
+        kill_and_reap(rbus_pid);
+        return None;
+    }
+
+    let Ok(sup_pair) = runtime::control([abi::CONNECT, me, rbus_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(rbus_pid);
+        return None;
+    };
+    let (sup_rbus_ep, rbus_primary_ep) = (sup_pair[0], sup_pair[1]);
+
+    if runtime::control([
+        abi::START,
+        rbus_pid,
+        rbus_vfs_ep,
+        rbus_primary_ep,
+        me,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        let _ = Endpoint::from_bootstrap(sup_rbus_ep).close();
+        kill_and_reap(rbus_pid);
+        return None;
+    }
+
+    let Ok(mut client) = RBusClient::connect(sup_rbus_ep) else {
+        kill_and_reap(rbus_pid);
+        return None;
+    };
+    if client.list().is_err() {
+        drop(client);
+        reap_with_grace(rbus_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    Some(RBusStack { rbus_pid, client })
+}
+
+fn probe_vsock_alive(endpoint: &Endpoint, vsock_pid: u64) -> bool {
+    let req = abi::encode([VSOCK_OP_INFO, 0, 0, 0, 0, 0, 0, 0]);
+    let Ok(msg) = Message::new(1, &req) else {
+        return false;
+    };
+    let deadline = runtime::clock().saturating_add(VSOCK_PROBE_TIMEOUT_TICKS);
+
+    loop {
+        match endpoint.send(&msg) {
+            Ok(()) => break,
+            Err(Error::Ipc(ipc::Error::WouldBlock)) => {
+                if runtime::clock() >= deadline {
+                    return false;
+                }
+                if runtime::wait_set(&[endpoint.token()], 10).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+
+    loop {
+        match endpoint.receive() {
+            Ok(reply) => {
+                if reply.correlation() != 1 || reply.sender() != vsock_pid {
+                    return false;
+                }
+                let Ok(words) = abi::decode(reply.payload()) else {
+                    return false;
+                };
+                return words[0] == VSOCK_STATUS_OK;
+            }
+            Err(Error::Ipc(ipc::Error::WouldBlock)) => {
+                if runtime::clock() >= deadline {
+                    return false;
+                }
+                if runtime::wait_set(&[endpoint.token()], 10).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn send_vsock_exit(endpoint: &Endpoint) {
+    let req = abi::encode([VSOCK_OP_EXIT, 0, 0, 0, 0, 0, 0, 0]);
+    if let Ok(msg) = Message::new(2, &req) {
+        let _ = endpoint.send(&msg);
+    }
+}
+
+fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack> {
+    let vsock_pid =
+        runtime::control([abi::SPAWN, abi::VIRTIO_VSOCK_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(vsock_pair) = runtime::control([abi::CONNECT, me, vsock_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(vsock_pid);
+        return None;
+    };
+    let (sup_vsock_ep, vsock_ep) = (vsock_pair[0], vsock_pair[1]);
+
+    // Start `virtio-vsock-drv` with `client_pid = 0` so supervisor can probe `OP_INFO`
+    // and then move the sole private endpoint exclusively to `mcp-adapter`.
+    if runtime::control([abi::START, vsock_pid, vsock_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_vsock_ep).close();
+        kill_and_reap(vsock_pid);
+        return None;
+    }
+
+    let probe_ep = Endpoint::from_bootstrap(sup_vsock_ep);
+    if !probe_vsock_alive(&probe_ep, vsock_pid) {
+        let _ = probe_ep.close();
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    let Ok(mcp_spawned) = runtime::control([abi::SPAWN, abi::MCP_ADAPTER, 0, 0, 0, 0, 0, 0]) else {
+        send_vsock_exit(&probe_ep);
+        let _ = probe_ep.close();
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let mcp_pid = mcp_spawned[0];
+
+    // Move the private `virtio-vsock-drv` endpoint exclusively to `mcp-adapter` without
+    // `ipc::TRANSFER` right; supervisor no longer owns `sup_vsock_ep` after transfer succeeds.
+    let Ok(moved) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_vsock_ep,
+        mcp_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        send_vsock_exit(&probe_ep);
+        let _ = probe_ep.close();
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let mcp_vsock_ep = moved[0];
+
+    let Ok(rbus_pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, mcp_pid, 0, 0, 0, 0, 0])
+    else {
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let (rbus_mcp_ep, mcp_rbus_ep) = (rbus_pair[0], rbus_pair[1]);
+
+    // Strictly unprivileged registration (`is_admin = false`): `mcp-adapter` gets zero
+    // ambient authority and must hold explicit `ADR-0002` grants issued by the human shell.
+    if rbus
+        .client
+        .register_client(rbus_mcp_ep, mcp_pid, false)
+        .is_err()
+    {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_mcp_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    if runtime::control([
+        abi::START,
+        mcp_pid,
+        mcp_vsock_ep,
+        vsock_pid,
+        mcp_rbus_ep,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    Some(McpStack { vsock_pid, mcp_pid })
+}
+
+fn shutdown_rbus_and_mcp(rbus: Option<RBusStack>, mcp: Option<McpStack>) {
+    // Drop supervisor's primary admin `RBusClient` first so `rbus-broker` closes every
+    // client endpoint (signaling `mcp-adapter` to send `OP_EXIT` to `virtio-vsock-drv`),
+    // drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
+    if let Some(RBusStack { rbus_pid, client }) = rbus {
+        drop(client);
+        reap_with_grace(rbus_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(McpStack { vsock_pid, mcp_pid }) = mcp {
+        reap_with_grace(mcp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(vsock_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+}
+
 fn shutdown_vfs_stack(vfs: Option<VfsStack>) {
     let Some(VfsStack {
         blk_pid,
@@ -423,6 +703,7 @@ fn serve(
     shell_pid: u64,
     channel: &Endpoint,
     vfs: &mut Option<VfsStack>,
+    services: ServiceEndpoints,
     jobs: &mut Vec<u64>,
 ) {
     loop {
@@ -455,6 +736,7 @@ fn serve(
                             shell_pid,
                             shell_channel_token: channel.token(),
                             vfs,
+                            services,
                             jobs,
                             shell_dead: false,
                         };
@@ -495,7 +777,15 @@ fn serve(
     }
 }
 
-fn shutdown(me: u64, shell_pid: u64, channel: Endpoint, vfs: Option<VfsStack>, mut jobs: Vec<u64>) {
+fn shutdown(
+    me: u64,
+    shell_pid: u64,
+    channel: Endpoint,
+    rbus: Option<RBusStack>,
+    mcp: Option<McpStack>,
+    vfs: Option<VfsStack>,
+    mut jobs: Vec<u64>,
+) {
     let deadline = runtime::clock().saturating_add(SHUTDOWN_GRACE_TICKS);
     while !try_reap(shell_pid) {
         if runtime::clock() >= deadline {
@@ -513,11 +803,12 @@ fn shutdown(me: u64, shell_pid: u64, channel: Endpoint, vfs: Option<VfsStack>, m
     let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
     let _ = channel.close();
 
-    // Reap all remaining background jobs before flushing and stopping VFS.
+    // Reap all remaining background jobs before shutting down RBus/MCP and VFS.
     for pid in jobs.drain(..) {
         kill_and_reap(pid);
     }
 
+    shutdown_rbus_and_mcp(rbus, mcp);
     shutdown_vfs_stack(vfs);
     reap_remaining(me);
     let _ = runtime::control([abi::SHUTDOWN, 0, 0, 0, 0, 0, 0, 0]);

@@ -2,7 +2,9 @@
 //! Opaque trusted executable catalog. Manifests request features, never mint authority.
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
-use rustic_abi::runtime::{Error, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV};
+use rustic_abi::runtime::{
+    Error, MCP_ADAPTER, RBUS_BROKER, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV, VIRTIO_VSOCK_DRV,
+};
 use rustic_kernel::process::lifecycle::Pid;
 
 macro_rules! image {
@@ -42,15 +44,32 @@ pub(in super::super) fn launch(
             "vfs-srv.elf",
             image!("vfs-srv", ".elf"),
         ),
+        VIRTIO_VSOCK_DRV => (
+            image!("virtio-vsock-drv", ".manifest"),
+            "virtio-vsock-drv.elf",
+            image!("virtio-vsock-drv", ".elf"),
+        ),
+        RBUS_BROKER => (
+            image!("rbus-broker", ".manifest"),
+            "rbus-broker.elf",
+            image!("rbus-broker", ".elf"),
+        ),
+        MCP_ADAPTER => (
+            image!("mcp-adapter", ".manifest"),
+            "mcp-adapter.elf",
+            image!("mcp-adapter", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
     let available = match program {
-        VFS_SRV => rustic_abi::application::IPC | rustic_abi::application::DIAGNOSTIC,
+        VFS_SRV | RBUS_BROKER | MCP_ADAPTER => {
+            rustic_abi::application::IPC | rustic_abi::application::DIAGNOSTIC
+        }
         _ => rustic_abi::application::KNOWN,
     };
     let pid = application::launch(manager, memory, manifest, name, elf, available)
         .map_err(|_| Error::Full)?;
-    if program == VIRTIO_BLK_DRV {
+    if matches!(program, VIRTIO_BLK_DRV | VIRTIO_VSOCK_DRV) {
         manager.grant_device_cap(pid).map_err(|_| Error::Invalid)?;
     }
     Ok(pid)

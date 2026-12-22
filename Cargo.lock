@@ -107,6 +107,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-mcp-adapter"
+version = "0.1.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-mkfs"
 version = "0.1.0"
 dependencies = [
@@ -118,6 +126,14 @@ name = "rustic-rbus"
 version = "0.1.0"
 
 [[package]]
+name = "rustic-rbus-broker"
+version = "0.1.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-rusticfs"
 version = "0.1.0"
 
@@ -126,6 +142,7 @@ name = "rustic-sdk"
 version = "0.1.0"
 dependencies = [
  "rustic-abi",
+ "rustic-rbus",
  "rustic-vfs",
 ]
 

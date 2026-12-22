@@ -14,6 +14,8 @@ pub mod ipc;
 pub mod memory;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod process;
+#[forbid(unsafe_code)]
+pub mod rbus;
 pub mod ring;
 pub mod rpc;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

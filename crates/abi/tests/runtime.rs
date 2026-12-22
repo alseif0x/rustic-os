@@ -33,6 +33,9 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(SHELL, 1);
     assert_eq!(VIRTIO_BLK_DRV, 2);
     assert_eq!(VFS_SRV, 3);
+    assert_eq!(VIRTIO_VSOCK_DRV, 4);
+    assert_eq!(RBUS_BROKER, 5);
+    assert_eq!(MCP_ADAPTER, 6);
     assert_eq!(SPAWN_ELF_VMO, 14);
 
     // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.

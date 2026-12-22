@@ -13,4 +13,5 @@ workspace = true
 
 [dependencies]
 rustic-abi = { path = "../abi" }
+rustic-rbus = { path = "../rbus" }
 rustic-vfs = { path = "../vfs" }

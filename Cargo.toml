@@ -14,6 +14,8 @@ members = [
     "apps/virtio-blk-drv",
     "apps/virtio-vsock-drv",
     "apps/vfs-srv",
+    "apps/rbus-broker",
+    "apps/mcp-adapter",
     "apps/disk-probe",
     "apps/edit",
     "tools/xtask",

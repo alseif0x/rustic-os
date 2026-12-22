@@ -15,7 +15,7 @@ from boot_support.image import (
 )
 from boot_support.runner import SMP_CPUS, classify, guest_memory
 from boot_support.scenarios import MODES, reached, smp_verified
-from boot_support import shell_runner
+from boot_support import rbus_runner, shell_runner
 
 
 class OutcomeTests(unittest.TestCase):
@@ -52,7 +52,8 @@ class OutcomeTests(unittest.TestCase):
     def test_memory_profile_bounds_and_declared_modes(self):
         self.assertEqual(IMAGE_MODES, MODES)
         self.assertIn("shell", MODES)
-        for mode in ("ok", "block-persist", "shell"):
+        self.assertIn("rbus", MODES)
+        for mode in ("ok", "block-persist", "shell", "rbus"):
             for value in MEMORY_PROFILES:
                 self.assertTrue(memory_supported(mode, value))
         self.assertTrue(memory_supported("ok", 4096))
@@ -154,6 +155,7 @@ class OutcomeTests(unittest.TestCase):
     def test_qemu_runners_request_two_vcpus(self):
         self.assertEqual(SMP_CPUS, 2)
         self.assertEqual(shell_runner.SMP_CPUS, 2)
+        self.assertEqual(rbus_runner.SMP_CPUS, 2)
 
     def test_smp_evidence_requires_two_online_cpus_acpi_pcie_tsc_and_ipis(self):
         good = (

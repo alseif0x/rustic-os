@@ -22,6 +22,7 @@ pub enum BootMode {
     BlockMissing,
     BlockRing3,
     Vfs,
+    Rbus,
 }
 
 impl BootMode {
@@ -48,6 +49,7 @@ impl BootMode {
             b"mode=block-missing" => Some(Self::BlockMissing),
             b"mode=block-ring3" => Some(Self::BlockRing3),
             b"mode=vfs" => Some(Self::Vfs),
+            b"mode=rbus" => Some(Self::Rbus),
             _ => None,
         }
     }

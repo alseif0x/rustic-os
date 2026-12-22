@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Isolated Ring-3 `RBus` broker enforcing `ADR-0002` authority, optimistic concurrency,
+//! idempotent mutations, first-party service dispatch, and append-only audit logging.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod engine;
+pub mod server;
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use server::run;

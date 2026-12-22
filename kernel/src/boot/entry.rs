@@ -44,7 +44,7 @@ pub(crate) fn run() -> ! {
     let mut memory = arch::memory::Memory::initialize(layout, adapter::memory_regions())
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
     match mode {
-        BootMode::Shell => {
+        BootMode::Shell | BootMode::Rbus => {
             let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
             crate::process::shell(&mut memory, &mut interrupts, mcfg_entries)
         }
