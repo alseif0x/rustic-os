@@ -533,6 +533,94 @@ pub fn cmd_audit(
     Ok(())
 }
 
+/// Executes `approvals` to list queued human-in-the-loop confirmation tickets.
+pub fn cmd_approvals(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    if !args.is_empty() {
+        return Err(String::from("usage: approvals"));
+    }
+    let req = CallRequest {
+        service: String::from("approval"),
+        action: String::from("list"),
+        resource: String::from("service:approval"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("approvals: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!("approvals: {err}"));
+    }
+    let mut text = String::new();
+    let entries = resp
+        .payload
+        .get("entries")
+        .and_then(Value::as_list)
+        .unwrap_or(&[]);
+    if entries.is_empty() {
+        let _ = writeln!(text, "(no approvals)");
+    } else {
+        let _ = writeln!(text, "ID   PID   STATE     CALL             RESOURCE");
+        for item in entries {
+            let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let pid = item.get("pid").and_then(Value::as_u64).unwrap_or(0);
+            let state = item.get("state").and_then(Value::as_str).unwrap_or("?");
+            let svc = item.get("service").and_then(Value::as_str).unwrap_or("?");
+            let act = item.get("action").and_then(Value::as_str).unwrap_or("?");
+            let res = item.get("resource").and_then(Value::as_str).unwrap_or("?");
+            let call = format!("{svc}.{act}");
+            let _ = writeln!(text, "{id:<4} {pid:<5} {state:<9} {call:<16} {res}");
+        }
+    }
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+/// Executes `approve <id>` or `deny <id>` for a queued human confirmation ticket.
+pub fn cmd_approval_decide(
+    approve: bool,
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    let verb = if approve { "approve" } else { "deny" };
+    if args.len() != 1 {
+        return Err(format!("usage: {verb} <approval_id>"));
+    }
+    let id = args[0]
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("{verb}: invalid approval id '{}'", args[0]))?;
+    let req = CallRequest {
+        service: String::from("approval"),
+        action: String::from(verb),
+        resource: String::from("service:approval"),
+        args: vec![(String::from("id"), Value::U64(id))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("{verb}: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!("{verb}: {err}"));
+    }
+    let state = resp
+        .payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or(verb);
+    let line = format!("approval {id} {state}\n");
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,6 +744,43 @@ mod tests {
                         (String::from("version"), Value::U64(3)),
                     ]),
                     audit_seq: 4,
+                }),
+                ("approval", "list") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("entries"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("id"), Value::U64(1)),
+                            (String::from("pid"), Value::U64(6)),
+                            (String::from("state"), Value::Str(String::from("pending"))),
+                            (String::from("service"), Value::Str(String::from("vfs"))),
+                            (String::from("action"), Value::Str(String::from("write"))),
+                            (
+                                String::from("resource"),
+                                Value::Str(String::from("/work/alpha/doc.txt")),
+                            ),
+                        ])]),
+                    )]),
+                    audit_seq: 5,
+                }),
+                ("approval", "approve") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("id"), Value::U64(1)),
+                        (String::from("state"), Value::Str(String::from("approved"))),
+                    ]),
+                    audit_seq: 6,
+                }),
+                ("approval", "deny") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("id"), Value::U64(2)),
+                        (String::from("state"), Value::Str(String::from("denied"))),
+                    ]),
+                    audit_seq: 7,
                 }),
                 _ => Err(RBusError::NotFound),
             }
@@ -862,5 +987,28 @@ mod tests {
 
         rbus.available = false;
         assert!(cmd_rbus("/", &[s("list")], &mut rbus, &mut out).is_err());
+    }
+
+    #[test]
+    fn executes_approvals_approve_and_deny_commands() {
+        let mut rbus = MockRBus::new();
+
+        let mut out = Vec::new();
+        cmd_approvals(&[], &mut rbus, &mut out).unwrap();
+        let list_out = String::from_utf8(out).unwrap();
+        assert!(list_out.contains("pending"));
+        assert!(list_out.contains("vfs.write"));
+        assert!(list_out.contains("/work/alpha/doc.txt"));
+
+        let mut out = Vec::new();
+        cmd_approval_decide(true, &[s("1")], &mut rbus, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "approval 1 approved\n");
+
+        let mut out = Vec::new();
+        cmd_approval_decide(false, &[s("2")], &mut rbus, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "approval 2 denied\n");
+
+        assert!(cmd_approval_decide(true, &[s("0")], &mut rbus, &mut Vec::new()).is_err());
+        assert!(cmd_approvals(&[s("extra")], &mut rbus, &mut Vec::new()).is_err());
     }
 }

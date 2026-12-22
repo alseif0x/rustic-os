@@ -29,6 +29,8 @@ TEST_EPOCH_OFFSET_SECS = 30 * 86400
 PKG_SIGNING_SEED_HEX = "11223344556677889900aabbccddeeff102030405060708090a0b0c0d0e0f001"
 
 HELLO_BODY = "hello from rustic tls13 fixture\n"
+ECDSA_BODY = "ecdsa-p256 tls13 ok\n"
+RSA_BODY = "rsa-2048 tls13 ok\n"
 AGENT_INITIAL_TASK = b"initial task pending\n"
 AGENT_PLANNED_CONTENT = "planned by guest agent over tls13\n"
 PKG_DEMO_VERSION_CONTENT = b"v2.0\n"
@@ -88,6 +90,14 @@ def generate_test_pki(pki_dir):
     (d / "untrusted.ext").write_text(
         "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
         "subjectAltName=DNS:untrusted.rustic.test\n"
+    )
+    (d / "ecdsa.ext").write_text(
+        "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "subjectAltName=DNS:ecdsa.rustic.test\n"
+    )
+    (d / "rsa.ext").write_text(
+        "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "subjectAltName=DNS:rsa.rustic.test\n"
     )
 
     # 1. Trusted Root CA (Ed25519, valid 3650 days — universal OpenSSL 3.0+ `-days` flag)
@@ -236,13 +246,151 @@ def generate_test_pki(pki_dir):
         ],
     )
 
+    # 4. Trusted ECDSA P-256 Root CA + leaf cert (M9.1)
+    _run_openssl(
+        d,
+        ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", "ecdsa_ca.key"],
+    )
+    _run_openssl(
+        d,
+        ["req", "-new", "-key", "ecdsa_ca.key", "-subj", "/CN=RusticOS ECDSA P-256 Root CA", "-out", "ecdsa_ca.csr"],
+    )
+    _run_openssl(
+        d,
+        [
+            "x509",
+            "-req",
+            "-in",
+            "ecdsa_ca.csr",
+            "-signkey",
+            "ecdsa_ca.key",
+            "-sha256",
+            "-set_serial",
+            "0x3000",
+            "-days",
+            "3650",
+            "-extfile",
+            "ca.ext",
+            "-extensions",
+            "v3_ca",
+            "-out",
+            "ecdsa_ca.pem",
+        ],
+    )
+    _run_openssl(
+        d,
+        ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", "ecdsa_leaf.key"],
+    )
+    _run_openssl(
+        d,
+        ["req", "-new", "-key", "ecdsa_leaf.key", "-subj", "/CN=ecdsa.rustic.test", "-out", "ecdsa_leaf.csr"],
+    )
+    _run_openssl(
+        d,
+        [
+            "x509",
+            "-req",
+            "-in",
+            "ecdsa_leaf.csr",
+            "-CA",
+            "ecdsa_ca.pem",
+            "-CAkey",
+            "ecdsa_ca.key",
+            "-sha256",
+            "-set_serial",
+            "0x3001",
+            "-days",
+            "3650",
+            "-extfile",
+            "ecdsa.ext",
+            "-extensions",
+            "v3_leaf",
+            "-out",
+            "ecdsa_leaf.pem",
+        ],
+    )
+
+    # 5. Trusted RSA-2048 Root CA + leaf cert (M9.1)
+    _run_openssl(
+        d,
+        ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "rsa_ca.key"],
+    )
+    _run_openssl(
+        d,
+        ["req", "-new", "-key", "rsa_ca.key", "-subj", "/CN=RusticOS RSA-2048 Root CA", "-out", "rsa_ca.csr"],
+    )
+    _run_openssl(
+        d,
+        [
+            "x509",
+            "-req",
+            "-in",
+            "rsa_ca.csr",
+            "-signkey",
+            "rsa_ca.key",
+            "-sha256",
+            "-set_serial",
+            "0x4000",
+            "-days",
+            "3650",
+            "-extfile",
+            "ca.ext",
+            "-extensions",
+            "v3_ca",
+            "-out",
+            "rsa_ca.pem",
+        ],
+    )
+    _run_openssl(
+        d,
+        ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "rsa_leaf.key"],
+    )
+    _run_openssl(
+        d,
+        ["req", "-new", "-key", "rsa_leaf.key", "-subj", "/CN=rsa.rustic.test", "-out", "rsa_leaf.csr"],
+    )
+    _run_openssl(
+        d,
+        [
+            "x509",
+            "-req",
+            "-in",
+            "rsa_leaf.csr",
+            "-CA",
+            "rsa_ca.pem",
+            "-CAkey",
+            "rsa_ca.key",
+            "-sha256",
+            "-set_serial",
+            "0x4001",
+            "-days",
+            "3650",
+            "-extfile",
+            "rsa.ext",
+            "-extensions",
+            "v3_leaf",
+            "-out",
+            "rsa_leaf.pem",
+        ],
+    )
+
+    # Combined multi-CA PEM bundle (Ed25519 + ECDSA P-256 + RSA-2048).
+    (d / "ca-bundle.pem").write_text(
+        (d / "ca.pem").read_text() + (d / "ecdsa_ca.pem").read_text() + (d / "rsa_ca.pem").read_text()
+    )
+
     epoch_secs = int(time.time()) + TEST_EPOCH_OFFSET_SECS
     return {
         "ca_der": d / "ca.der",
+        "ca_bundle_pem": d / "ca-bundle.pem",
         "valid_pem": d / "valid.pem",
         "expired_pem": d / "expired.pem",
         "wrongname_pem": d / "wrongname.pem",
         "untrusted_pem": d / "untrusted.pem",
+        "ecdsa_pem": d / "ecdsa_leaf.pem",
+        "ecdsa_key": d / "ecdsa_leaf.key",
+        "rsa_pem": d / "rsa_leaf.pem",
+        "rsa_key": d / "rsa_leaf.key",
         "leaf_key": d / "leaf.key",
         "rogue_leaf_key": d / "rogue_leaf.key",
         "epoch_secs": epoch_secs,
@@ -456,6 +604,18 @@ def _rejected_cert_handler(_method, _path, _headers, _body):
     return "200 OK", ["Content-Type: text/plain"], b"should-never-be-accepted\n"
 
 
+def _ecdsa_fixture_handler(method, path, _headers, _body):
+    if method == "GET" and path == "/hello":
+        return "200 OK", ["Content-Type: text/plain"], ECDSA_BODY.encode("utf-8")
+    return "404 Not Found", ["Content-Type: text/plain"], b"not found\n"
+
+
+def _rsa_fixture_handler(method, path, _headers, _body):
+    if method == "GET" and path == "/hello":
+        return "200 OK", ["Content-Type: text/plain"], RSA_BODY.encode("utf-8")
+    return "404 Not Found", ["Content-Type: text/plain"], b"not found\n"
+
+
 def tamper_rpkg_signature(rpkg_bytes):
     """Flip 1 bit in the Ed25519 signature field of a canonical `RUSTPKG1` archive."""
     if len(rpkg_bytes) < 12 + 2 + 2 + 32 + 4 + 32 + 64 or rpkg_bytes[:8] != b"RUSTPKG1":
@@ -475,7 +635,14 @@ def tamper_rpkg_signature(rpkg_bytes):
 
 
 def prepare_net_disk(
-    disk_path, mkfs_bin, guest_agent_elf, ca_der_path, epoch_secs, staging_dir, work_dir
+    disk_path,
+    mkfs_bin,
+    guest_agent_elf,
+    ca_der_path,
+    epoch_secs,
+    staging_dir,
+    work_dir,
+    ca_bundle_pem_path=None,
 ):
     """Build signed & tampered packages, seed trust + guest-agent + workspace, and format disk."""
     staging = Path(staging_dir)
@@ -493,6 +660,8 @@ def prepare_net_disk(
     shutil.copyfile(guest_agent_elf, staging / GUEST_AGENT_REL_PATH)
     (staging / AGENT_TASK_REL_PATH).write_bytes(AGENT_INITIAL_TASK)
     shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
+    if ca_bundle_pem_path is not None:
+        shutil.copyfile(ca_bundle_pem_path, staging / "etc/ssl/ca-bundle.pem")
     (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n")
 
     # Generate 32-byte raw Ed25519 trusted public key and signed demo.rpkg via rustic-mkfs.
@@ -596,6 +765,12 @@ def execute_net_mission(shell, ports, epoch_secs, deadline):
         if svc not in ps_out:
             raise RuntimeError(f"missing {svc!r} in `ps` output:\n{ps_out}")
 
+    # 0. Verify live RFC 2131 DHCPv4 lease acquired on startup via QEMU SLiRP.
+    info_out = shell.run_command("net info", deadline)
+    if "dhcp=1" not in info_out or "ip=10.0.2.15" not in info_out:
+        raise RuntimeError(f"net info did not report active DHCPv4 lease:\n{info_out}")
+    checks["dhcp_acquired"] = True
+
     # 1. Load Ed25519 trust anchor + epoch from RusticFS.
     trust_out = shell.run_command("net load-trust", deadline)
     if f"trust loaded epoch={epoch_secs}" not in trust_out:
@@ -661,6 +836,27 @@ def execute_net_mission(shell, ports, epoch_secs, deadline):
         if expected_err not in bad_out:
             raise RuntimeError(f"TLS rejection {expected_err!r} missing for {host}:\n{bad_out}")
         checks[expected_err] = True
+
+    # 5b. Load multi-CA PEM bundle (Ed25519 + ECDSA P-256 + RSA-2048) using hardware CMOS/RTC
+    # wall clock (`rtc`) and execute live Ring-3 TLS 1.3 GETs for ECDSA P-256 and RSA-2048.
+    rtc_trust = shell.run_command("net load-trust /etc/ssl/ca-bundle.pem rtc", deadline)
+    if "trust loaded epoch=" not in rtc_trust or "rtc=1" not in rtc_trust:
+        raise RuntimeError(f"net load-trust multi-CA PEM + RTC failed:\n{rtc_trust}")
+    checks["multi_ca_rtc_loaded"] = True
+
+    for host, port_key, expected_body, check_key in (
+        ("ecdsa.rustic.test", "ecdsa", ECDSA_BODY, "https_ecdsa_p256_ok"),
+        ("rsa.rustic.test", "rsa", RSA_BODY, "https_rsa2048_ok"),
+    ):
+        allow_m9 = shell.run_command(f"net allow {host} https {ports[port_key]}", deadline)
+        if "egress allowed" not in allow_m9:
+            raise RuntimeError(f"net allow {host} failed:\n{allow_m9}")
+        m9_out = shell.run_command(
+            f"net get {host} {ports[port_key]} /hello 10.0.2.2", deadline
+        )
+        if "status=200" not in m9_out or expected_body.strip() not in m9_out:
+            raise RuntimeError(f"TLS 1.3 HTTPS GET {host} failed:\n{m9_out}")
+        checks[check_key] = True
 
     # 6. Live Ring-3 optional guest-native agent over scoped RBus grants + TLS 1.3 model plan.
     allow_model = shell.run_command(
@@ -792,7 +988,21 @@ def run(
         untrusted_srv = LocalHttpsServer(
             pki["untrusted_pem"], pki["rogue_leaf_key"], _rejected_cert_handler
         )
-        servers = (dns_srv, valid_srv, expired_srv, wrongname_srv, untrusted_srv)
+        ecdsa_srv = LocalHttpsServer(
+            pki["ecdsa_pem"], pki["ecdsa_key"], _ecdsa_fixture_handler
+        )
+        rsa_srv = LocalHttpsServer(
+            pki["rsa_pem"], pki["rsa_key"], _rsa_fixture_handler
+        )
+        servers = (
+            dns_srv,
+            valid_srv,
+            expired_srv,
+            wrongname_srv,
+            untrusted_srv,
+            ecdsa_srv,
+            rsa_srv,
+        )
 
         try:
             ports = {
@@ -801,6 +1011,8 @@ def run(
                 "expired": expired_srv.port,
                 "wrongname": wrongname_srv.port,
                 "untrusted": untrusted_srv.port,
+                "ecdsa": ecdsa_srv.port,
+                "rsa": rsa_srv.port,
             }
 
             disk = temp_root / "rusticfs-net.raw"
@@ -808,7 +1020,14 @@ def run(
             pkg_work = temp_root / "pkg-work"
             pkg_work.mkdir(parents=True, exist_ok=True)
             prepare_net_disk(
-                disk, mkfs_path, agent_path, pki["ca_der"], pki["epoch_secs"], staging, pkg_work
+                disk,
+                mkfs_path,
+                agent_path,
+                pki["ca_der"],
+                pki["epoch_secs"],
+                staging,
+                pkg_work,
+                ca_bundle_pem_path=pki["ca_bundle_pem"],
             )
 
             command = (
@@ -884,6 +1103,8 @@ def run(
             server_summary = {
                 "dns_queries": list(dns_srv.queries),
                 "valid_https_requests": [(m, p) for m, p, _ in valid_srv.requests],
+                "ecdsa_https_requests": [(m, p) for m, p, _ in ecdsa_srv.requests],
+                "rsa_https_requests": [(m, p) for m, p, _ in rsa_srv.requests],
                 "expired_requests_served": len(expired_srv.requests),
                 "wrongname_requests_served": len(wrongname_srv.requests),
                 "untrusted_requests_served": len(untrusted_srv.requests),

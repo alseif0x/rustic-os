@@ -31,6 +31,7 @@ BETA_INITIAL_BYTES = b"top secret beta\n"
 AGENT_EDIT_TEXT = "agent edit 1\n"
 HUMAN_OVERRIDE_TEXT = "human override"
 STALE_OVERWRITE_TEXT = "stale overwrite\n"
+APPROVED_AGENT_TEXT = "approved agent edit\n"
 GRANT_SNAP_NAME = "agent-base"
 
 # Match shell_runner's COM1 pacing so the 16-byte polled UART FIFO never drops bytes.
@@ -371,7 +372,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
             raise RuntimeError(f"missing {service!r} in human `ps` output:\n{ps_out}")
 
     list_out = shell.run_command("rbus list", deadline)
-    for svc in ("vfs", "snap", "audit"):
+    for svc in ("vfs", "snap", "audit", "approval"):
         if svc not in list_out:
             raise RuntimeError(f"missing {svc!r} in `rbus list` output:\n{list_out}")
 
@@ -508,13 +509,88 @@ def execute_dual_operator_mission(shell, mcp, deadline):
             f"MCP post-revocation read did not return revoked: isError={is_err} {post_rev!r}"
         )
     checks["post_revoke_revoked"] = True
+
+    # 6b. M9.3 Live human-in-the-loop ConfirmationPolicy::Required approval queue:
+    # grant confirm=required -> MCP write queued (id=1) -> human lists & approves ->
+    # retry succeeds once -> repeat re-gated (id=2, single-use) -> human denies id=2.
+    confirm_grant = shell.run_command(
+        "grant mcp /work/alpha read,write ttl=60000 confirm=required", deadline
+    )
+    if "grant " not in confirm_grant or "issued" not in confirm_grant:
+        raise RuntimeError(f"confirm=required grant issuance failed:\n{confirm_grant}")
+
+    approved_write_args = {
+        "path": ALPHA_GUEST_PATH,
+        "content": APPROVED_AGENT_TEXT,
+    }
+    is_err, pending_resp = mcp.call_tool(
+        "vfs.write", approved_write_args, 10, deadline, pump=pump
+    )
+    if (
+        not is_err
+        or pending_resp.get("error") != "confirmation_required"
+        or pending_resp.get("payload", {}).get("approval_id") != 1
+    ):
+        raise RuntimeError(
+            f"MCP confirm=required write did not queue approval 1: isError={is_err} {pending_resp!r}"
+        )
+    checks["approval_required"] = True
+
+    approvals_out = shell.run_command("approvals", deadline)
+    if (
+        "pending" not in approvals_out
+        or "vfs.write" not in approvals_out
+        or ALPHA_GUEST_PATH not in approvals_out
+    ):
+        raise RuntimeError(f"human `approvals` missing pending ticket 1:\n{approvals_out}")
+    checks["approval_listed"] = True
+
+    approve_out = shell.run_command("approve 1", deadline)
+    if "approval 1 approved" not in approve_out:
+        raise RuntimeError(f"human `approve 1` failed:\n{approve_out}")
+    checks["approval_approved"] = True
+
+    is_err, approved_resp = mcp.call_tool(
+        "vfs.write", approved_write_args, 11, deadline, pump=pump
+    )
+    if is_err or not approved_resp.get("ok") or approved_resp.get("new_version") != 4:
+        raise RuntimeError(
+            f"MCP approved write failed: isError={is_err} {approved_resp!r}"
+        )
+    checks["approved_write_ok"] = True
+
+    approved_cat = shell.run_command(f"cat {ALPHA_GUEST_PATH}", deadline)
+    if APPROVED_AGENT_TEXT.strip() not in approved_cat:
+        raise RuntimeError(f"approved agent write missing in cat:\n{approved_cat}")
+
+    is_err, replay_resp = mcp.call_tool(
+        "vfs.write", approved_write_args, 12, deadline, pump=pump
+    )
+    if (
+        not is_err
+        or replay_resp.get("error") != "confirmation_required"
+        or replay_resp.get("payload", {}).get("approval_id") != 2
+    ):
+        raise RuntimeError(
+            f"MCP single-use replay was not re-gated: isError={is_err} {replay_resp!r}"
+        )
+    checks["approval_single_use"] = True
+
+    deny_out = shell.run_command("deny 2", deadline)
+    if "approval 2 denied" not in deny_out:
+        raise RuntimeError(f"human `deny 2` failed:\n{deny_out}")
+    checks["approval_denied"] = True
+
+    rev_final = shell.run_command("revoke mcp", deadline)
+    if "revoked" not in rev_final:
+        raise RuntimeError(f"final human revoke mcp failed:\n{rev_final}")
     mcp.close()
 
     # 7. Human audits trail, diffs snapshot, rolls back without AI, verifies restore, exits.
-    audit_out = shell.run_command("audit 20", deadline)
+    audit_out = shell.run_command("audit 32", deadline)
     for marker in rbus_evidence.REQUIRED_AUDIT_OUTCOMES:
         if marker not in audit_out:
-            raise RuntimeError(f"missing {marker!r} in `audit 20` output:\n{audit_out}")
+            raise RuntimeError(f"missing {marker!r} in `audit 32` output:\n{audit_out}")
 
     diff_out = shell.run_command(f"snap diff {GRANT_SNAP_NAME}", deadline)
     if ALPHA_GUEST_PATH not in diff_out:
@@ -525,7 +601,11 @@ def execute_dual_operator_mission(shell, mcp, deadline):
         raise RuntimeError(f"snap rollback failed:\n{rb_out}")
 
     final_cat = shell.run_command(f"cat {ALPHA_GUEST_PATH}", deadline)
-    if "initial alpha content" not in final_cat or HUMAN_OVERRIDE_TEXT in final_cat:
+    if (
+        "initial alpha content" not in final_cat
+        or HUMAN_OVERRIDE_TEXT in final_cat
+        or APPROVED_AGENT_TEXT.strip() in final_cat
+    ):
         raise RuntimeError(f"post-rollback cat mismatch:\n{final_cat}")
 
     shell.finish_and_exit(deadline)

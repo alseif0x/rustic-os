@@ -768,10 +768,13 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(list_reply.status, Ok(()));
-        assert_eq!(list_reply.value0, 6);
+        assert_eq!(list_reply.value0, 7);
         let services =
             decode_service_list(&vmo[..list_reply.bytes_written as usize]).expect("decode list");
-        assert_eq!(services, vec!["vfs", "snap", "audit", "pkg", "net", "ui"]);
+        assert_eq!(
+            services,
+            vec!["vfs", "snap", "audit", "pkg", "net", "ui", "approval"]
+        );
 
         // Describe "vfs".
         vmo[..3].copy_from_slice(b"vfs");

@@ -35,6 +35,8 @@ def _sample_net_serial():
             "6 virtio-net-drv",
             "7 net-srv",
             "8 shell",
+            "rustic> net info",
+            "net ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 mac=52:54:00:12:34:56 dhcp=1 rules=0 anchors=0",
             "rustic> net load-trust",
             "trust loaded epoch=1780272000 ca_bytes=410",
             "rustic> net get fixture.rustic.test 8443 /hello 10.0.2.2",
@@ -54,6 +56,14 @@ def _sample_net_serial():
             "net get: wrongname.rustic.test: hostname_mismatch",
             "rustic> net get untrusted.rustic.test 8446 /hello 10.0.2.2",
             "net get: untrusted.rustic.test: untrusted_ca",
+            "rustic> net load-trust /etc/ssl/ca-bundle.pem rtc",
+            "trust loaded epoch=1780000000 ca_bytes=2167 rtc=1",
+            "rustic> net get ecdsa.rustic.test 8447 /hello 10.0.2.2",
+            "status=200",
+            "ecdsa-p256 tls13 ok",
+            "rustic> net get rsa.rustic.test 8448 /hello 10.0.2.2",
+            "status=200",
+            "rsa-2048 tls13 ok",
             "rustic> agent /bin/guest-agent.elf provider_host=model.rustic.test port=8443 workspace=/work/agent file=/work/agent/task.txt max_steps=4 ip=10.0.2.2",
             "GUEST_AGENT ok action=vfs.write path=/work/agent/task.txt version=2 steps=3",
             "agent pid=12 exited (code=0)",
@@ -80,6 +90,7 @@ def _sample_net_serial():
 
 def _sample_net_checks():
     return {
+        "dhcp_acquired": True,
         "trust_loaded": True,
         "default_deny_egress": True,
         "dns_resolved": True,
@@ -89,6 +100,9 @@ def _sample_net_checks():
         "cert_expired": True,
         "hostname_mismatch": True,
         "untrusted_ca": True,
+        "multi_ca_rtc_loaded": True,
+        "https_ecdsa_p256_ok": True,
+        "https_rsa2048_ok": True,
         "guest_agent_ok": True,
         "agent_file_updated": True,
         "pkg_tampered_rejected": True,
@@ -148,6 +162,7 @@ class NetAndNvmeHarnessTests(unittest.TestCase):
         self.assertTrue(net_evidence.verify_net_evidence(_sample_net_checks()))
 
         for marker in (
+            "dhcp=1",
             "egress_denied",
             "dns_nxdomain",
             "hello from rustic tls13 fixture",
@@ -155,6 +170,9 @@ class NetAndNvmeHarnessTests(unittest.TestCase):
             "hostname_mismatch",
             "untrusted_ca",
             "redirect_blocked",
+            "rtc=1",
+            "ecdsa-p256 tls13 ok",
+            "rsa-2048 tls13 ok",
             "GUEST_AGENT ok action=vfs.write",
             "planned by guest agent over tls13",
             "invalid_signature",
@@ -218,6 +236,8 @@ class NetAndNvmeHarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rustic-pki-test-") as tmp:
             pki = net_runner.generate_test_pki(tmp)
             self.assertTrue(pki["ca_der"].stat().st_size > 100)
+            bundle_text = pki["ca_bundle_pem"].read_text()
+            self.assertEqual(bundle_text.count("-----BEGIN CERTIFICATE-----"), 3)
             self.assertGreater(pki["epoch_secs"], 1_700_000_000)
             srv = net_runner.LocalHttpsServer(
                 pki["valid_pem"], pki["leaf_key"], net_runner._valid_fixture_handler

@@ -31,6 +31,10 @@ pub const AUDIT_LOG_DIR: &str = "/var";
 pub const AUDIT_LOG_PATH: &str = "/var/audit.log";
 /// Maximum cached `(SubjectId, idempotency_key)` responses retained in memory.
 pub const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
+/// Maximum pending/recent human-in-the-loop approval tickets retained in memory.
+pub const MAX_APPROVAL_ENTRIES: usize = 64;
+/// Default monotonic tick lifetime of a queued pending approval ticket.
+pub const DEFAULT_APPROVAL_TTL_TICKS: u64 = 30_000;
 /// Default entry count returned by `audit.tail` when `limit` is omitted.
 pub const DEFAULT_AUDIT_TAIL_LIMIT: usize = 20;
 /// Upper bound on entries returned by a single `audit.tail` or `AuditTail` call.
@@ -325,9 +329,17 @@ pub fn default_schema_registry() -> SchemaRegistry {
         description: String::from("Capability-scoped DNS, TLS 1.3, and HTTPS client service"),
         actions: vec![
             ActionDesc {
+                name: String::from("info"),
+                description: String::from(
+                    "Query active IPv4 lease (DHCP or static), gateway, DNS, MAC, rules, and CA anchors",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
                 name: String::from("load_trust"),
                 description: String::from(
-                    "Load X.509 CA DER anchor and UTC epoch from RusticFS into net-srv",
+                    "Load X.509 CA DER/PEM trust bundle and optional UTC epoch (or hardware CMOS RTC) into net-srv",
                 ),
                 required_action: ActionMask::ADMIN,
                 params: vec![
@@ -335,13 +347,13 @@ pub fn default_schema_registry() -> SchemaRegistry {
                         "ca_path",
                         ParamType::Str,
                         false,
-                        "DER CA certificate path (defaults to /etc/ssl/ca.der)",
+                        "DER/PEM CA bundle path (defaults to /etc/ssl/ca.der)",
                     ),
                     param(
                         "epoch_path",
                         ParamType::Str,
                         false,
-                        "UTC Unix epoch file path (defaults to /etc/ssl/epoch.txt)",
+                        "UTC Unix epoch file path or 'rtc' for live hardware CMOS RTC",
                     ),
                 ],
             },
@@ -553,6 +565,40 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ],
     });
 
+    registry.register(ServiceDesc {
+        name: String::from("approval"),
+        version: String::from("0.1.0"),
+        description: String::from(
+            "Human-in-the-loop ADR-0002 confirmation queue for ConfirmationPolicy::Required grants",
+        ),
+        actions: vec![
+            ActionDesc {
+                name: String::from("list"),
+                description: String::from(
+                    "List pending and decided human approval tickets (admin only)",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("approve"),
+                description: String::from(
+                    "Approve one pending ticket for single-use execution (admin only)",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![param("id", ParamType::U64, true, "Approval ticket ID")],
+            },
+            ActionDesc {
+                name: String::from("deny"),
+                description: String::from(
+                    "Deny one pending or approved ticket permanently (admin only)",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![param("id", ParamType::U64, true, "Approval ticket ID")],
+            },
+        ],
+    });
+
     registry
 }
 
@@ -571,8 +617,38 @@ struct IdempotencyEntry {
     response: CallResponse,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalState {
+    Pending,
+    Approved,
+    Denied,
+    Consumed,
+}
+
+impl ApprovalState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Consumed => "consumed",
+        }
+    }
+}
+
+struct ApprovalRecord {
+    id: u64,
+    subject: SubjectId,
+    service: String,
+    action: String,
+    resource: String,
+    state: ApprovalState,
+    created_tick: u64,
+    expires_tick: u64,
+}
+
 /// Core `RBus` broker state machine owning schemas, authority grants, optimistic
-/// file versions, bounded idempotency cache, and append-only audit persistence.
+/// file versions, bounded idempotency cache, human approval queue, and append-only audit persistence.
 pub struct BrokerEngine<F: BrokerFs> {
     fs: F,
     schema: SchemaRegistry,
@@ -580,6 +656,8 @@ pub struct BrokerEngine<F: BrokerFs> {
     audit: AuditLog,
     versions: BTreeMap<String, u64>,
     idempotency: Vec<IdempotencyEntry>,
+    approvals: Vec<ApprovalRecord>,
+    next_approval_id: u64,
     audit_dir_ready: bool,
     pkg_manager: PkgManager,
     net: Option<Box<dyn NetBackend>>,
@@ -601,6 +679,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             audit: AuditLog::new(),
             versions: BTreeMap::new(),
             idempotency: Vec::new(),
+            approvals: Vec::new(),
+            next_approval_id: 1,
             audit_dir_ready,
             pkg_manager: PkgManager::new(),
             net: None,
@@ -961,17 +1041,64 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
 
         // Enforce ADR-0002 authority BEFORE idempotency replay or filesystem access.
+        // If a human operator previously approved a single-use ticket for this exact
+        // `(subject, service, action, resource)` tuple, authorize with `confirmed = true`
+        // (still enforcing live non-revoked, non-expired grant validity) and consume it.
+        let mut consumed_approval_id: Option<u64> = None;
         let grant_id = if caller.is_admin {
             None
         } else {
+            let preapproved_idx = self.find_approved_ticket(
+                caller.subject,
+                &req.service,
+                &req.action,
+                &resource_label,
+                tick,
+            );
+            let effective_confirmed = req.confirmed || preapproved_idx.is_some();
             match self.authority.authorize(
                 caller.subject,
                 &scope,
                 required_action,
                 tick,
-                req.confirmed,
+                effective_confirmed,
             ) {
-                Ok(gid) => Some(gid),
+                Ok(gid) => {
+                    if let Some(idx) = preapproved_idx {
+                        self.approvals[idx].state = ApprovalState::Consumed;
+                        consumed_approval_id = Some(self.approvals[idx].id);
+                    }
+                    Some(gid)
+                }
+                Err(RBusError::ConfirmationRequired) => {
+                    let approval_id = self.enqueue_pending_approval(
+                        caller.subject,
+                        &req.service,
+                        &req.action,
+                        &resource_label,
+                        tick,
+                    );
+                    let detail = format!("approval_id={approval_id}");
+                    let audit_seq = self.record_audit(
+                        tick,
+                        caller.subject,
+                        None,
+                        &req.service,
+                        &req.action,
+                        &resource_label,
+                        AuditOutcome::from_error(RBusError::ConfirmationRequired),
+                        &detail,
+                    );
+                    return CallResponse {
+                        status: Err(RBusError::ConfirmationRequired),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("approval_id"), Value::U64(approval_id)),
+                            (String::from("state"), Value::Str(String::from("pending"))),
+                        ]),
+                        audit_seq,
+                    };
+                }
                 Err(err) => {
                     let audit_seq = self.record_audit(
                         tick,
@@ -1025,6 +1152,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("pkg", "install") => self.exec_pkg_install(req, tick),
             ("pkg", "rollback") => self.exec_pkg_rollback(req),
             ("pkg", "list") => self.exec_pkg_list(),
+            ("net", "info") => self.exec_net_info(),
             ("net", "load_trust") => self.exec_net_load_trust(req),
             ("net", "allow_egress") => self.exec_net_allow_egress(req),
             ("net", "clear_egress") => self.exec_net_clear_egress(),
@@ -1044,6 +1172,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "cursor") => self.exec_ui_cursor(),
             ("ui", "resize") => self.exec_ui_resize(req),
             ("ui", "poll_launch") => self.exec_ui_poll_launch(caller),
+            ("approval", "list") => self.exec_approval_list(caller, tick),
+            ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
+            ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
@@ -1054,6 +1185,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 let skip_idle_audit = req.service == "ui"
                     && req.action == "poll_launch"
                     && payload.get("has_launch").and_then(Value::as_bool) == Some(false);
+                let audit_detail = match consumed_approval_id {
+                    Some(id) => format!("approved_id={id}"),
+                    None => String::from("ok"),
+                };
                 let audit_seq = if skip_idle_audit {
                     0
                 } else {
@@ -1065,7 +1200,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         &req.action,
                         &canonical_resource,
                         AuditOutcome::Allowed,
-                        "ok",
+                        &audit_detail,
                     )
                 };
                 let resp = CallResponse {
@@ -1527,28 +1662,78 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from(RECEIPT_DIR)))
     }
 
+    fn exec_net_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let info = net.info().map_err(ExecFailure::from_net)?;
+        let mac_str = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]
+        );
+        let fmt_ip = |ip: [u8; 4]| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+        let payload = Value::Map(vec![
+            (String::from("mac"), Value::Str(mac_str)),
+            (String::from("ip"), Value::Str(fmt_ip(info.ip))),
+            (String::from("gateway"), Value::Str(fmt_ip(info.gateway))),
+            (String::from("dns"), Value::Str(fmt_ip(info.dns_server))),
+            (String::from("rules"), Value::U64(info.rules)),
+            (String::from("anchors"), Value::U64(info.anchors)),
+            (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
     fn exec_net_load_trust(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
         let ca_raw = optional_str_arg(req, "ca_path")?.unwrap_or(DEFAULT_SSL_CA_PATH);
-        let epoch_raw = optional_str_arg(req, "epoch_path")?.unwrap_or(DEFAULT_SSL_EPOCH_PATH);
+        let epoch_opt = optional_str_arg(req, "epoch_path")?;
         let ca_path = normalize_workspace_path(ca_raw)
-            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
-        let epoch_path = normalize_workspace_path(epoch_raw)
             .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
 
         let ca_der = self
             .fs
             .read_file(&ca_path)
             .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "missing_ca_der"))?;
-        let epoch_bytes = self
-            .fs
-            .read_file(&epoch_path)
-            .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "missing_epoch"))?;
-        let epoch_str = core::str::from_utf8(&epoch_bytes)
-            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
-            .trim();
-        let epoch = epoch_str
-            .parse::<u64>()
-            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?;
+
+        // When `epoch_path == "rtc"`, pass `epoch = 0` so `net-srv` validates X.509
+        // timestamps directly against the live hardware CMOS/RTC wall-clock (`WALL_NS`).
+        // When `epoch_path` is omitted, read `/etc/ssl/epoch.txt` if present, or fall back
+        // to live hardware CMOS/RTC (`0`) if no static epoch file exists.
+        let epoch = match epoch_opt {
+            Some("rtc") => 0u64,
+            Some(explicit) => {
+                let epoch_path = normalize_workspace_path(explicit)
+                    .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+                let epoch_bytes = self
+                    .fs
+                    .read_file(&epoch_path)
+                    .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "missing_epoch"))?;
+                let epoch_str = core::str::from_utf8(&epoch_bytes)
+                    .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
+                    .trim();
+                epoch_str
+                    .parse::<u64>()
+                    .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
+            }
+            None => match self.fs.read_file(DEFAULT_SSL_EPOCH_PATH) {
+                Ok(epoch_bytes) => {
+                    let epoch_str = core::str::from_utf8(&epoch_bytes)
+                        .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
+                        .trim();
+                    epoch_str.parse::<u64>().map_err(|_| {
+                        ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch")
+                    })?
+                }
+                Err(VfsError::NotFound) => 0u64,
+                Err(err) => {
+                    return Err(ExecFailure::with_detail(
+                        map_vfs_error(err),
+                        "missing_epoch",
+                    ));
+                }
+            },
+        };
 
         let net = self
             .net
@@ -1561,8 +1746,151 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("epoch"), Value::U64(installed_epoch)),
             (String::from("ca_bytes"), Value::U64(ca_bytes)),
+            (String::from("rtc"), Value::Bool(epoch == 0)),
         ]);
         Ok((None, payload, String::from("service:net")))
+    }
+
+    fn find_approved_ticket(
+        &self,
+        subject: SubjectId,
+        service: &str,
+        action: &str,
+        resource: &str,
+        tick: u64,
+    ) -> Option<usize> {
+        self.approvals.iter().position(|rec| {
+            rec.state == ApprovalState::Approved
+                && rec.subject == subject
+                && rec.service == service
+                && rec.action == action
+                && rec.resource == resource
+                && tick < rec.expires_tick
+        })
+    }
+
+    fn enqueue_pending_approval(
+        &mut self,
+        subject: SubjectId,
+        service: &str,
+        action: &str,
+        resource: &str,
+        tick: u64,
+    ) -> u64 {
+        if let Some(existing) = self.approvals.iter().find(|rec| {
+            rec.state == ApprovalState::Pending
+                && rec.subject == subject
+                && rec.service == service
+                && rec.action == action
+                && rec.resource == resource
+                && tick < rec.expires_tick
+        }) {
+            return existing.id;
+        }
+        if self.approvals.len() >= MAX_APPROVAL_ENTRIES {
+            self.approvals.remove(0);
+        }
+        let id = self.next_approval_id;
+        self.next_approval_id = self.next_approval_id.saturating_add(1);
+        self.approvals.push(ApprovalRecord {
+            id,
+            subject,
+            service: String::from(service),
+            action: String::from(action),
+            resource: String::from(resource),
+            state: ApprovalState::Pending,
+            created_tick: tick,
+            expires_tick: tick.saturating_add(DEFAULT_APPROVAL_TTL_TICKS),
+        });
+        id
+    }
+
+    fn exec_approval_list(
+        &self,
+        caller: CallerContext,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::simple(RBusError::Denied, "admin_required"));
+        }
+        let entries = self
+            .approvals
+            .iter()
+            .map(|rec| {
+                let state_str = if rec.state == ApprovalState::Pending && tick >= rec.expires_tick {
+                    "expired"
+                } else {
+                    rec.state.as_str()
+                };
+                Value::Map(vec![
+                    (String::from("id"), Value::U64(rec.id)),
+                    (String::from("pid"), Value::U64(rec.subject.pid)),
+                    (String::from("service"), Value::Str(rec.service.clone())),
+                    (String::from("action"), Value::Str(rec.action.clone())),
+                    (String::from("resource"), Value::Str(rec.resource.clone())),
+                    (String::from("state"), Value::Str(String::from(state_str))),
+                    (String::from("created_tick"), Value::U64(rec.created_tick)),
+                    (String::from("expires_tick"), Value::U64(rec.expires_tick)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![(String::from("entries"), Value::List(entries))]);
+        Ok((None, payload, String::from("service:approval")))
+    }
+
+    fn exec_approval_decide(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        approve: bool,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::simple(RBusError::Denied, "admin_required"));
+        }
+        let id = match req.arg("id") {
+            Some(Value::U64(v)) if *v > 0 => *v,
+            _ => return Err(ExecFailure::simple(RBusError::Invalid, "missing_id")),
+        };
+        let Some(rec) = self.approvals.iter_mut().find(|r| r.id == id) else {
+            return Err(ExecFailure::simple(
+                RBusError::NotFound,
+                "approval_not_found",
+            ));
+        };
+        if approve {
+            if rec.state != ApprovalState::Pending {
+                return Err(ExecFailure::simple(
+                    RBusError::Invalid,
+                    "approval_not_pending",
+                ));
+            }
+            if tick >= rec.expires_tick {
+                return Err(ExecFailure::simple(RBusError::Expired, "approval_expired"));
+            }
+            rec.state = ApprovalState::Approved;
+        } else {
+            if matches!(rec.state, ApprovalState::Consumed | ApprovalState::Denied) {
+                return Err(ExecFailure::simple(
+                    RBusError::Invalid,
+                    "approval_already_final",
+                ));
+            }
+            rec.state = ApprovalState::Denied;
+        }
+        let payload = Value::Map(vec![
+            (String::from("id"), Value::U64(rec.id)),
+            (String::from("pid"), Value::U64(rec.subject.pid)),
+            (String::from("service"), Value::Str(rec.service.clone())),
+            (String::from("action"), Value::Str(rec.action.clone())),
+            (String::from("resource"), Value::Str(rec.resource.clone())),
+            (
+                String::from("state"),
+                Value::Str(String::from(rec.state.as_str())),
+            ),
+        ]);
+        let res = format!("approval:{id}");
+        Ok((None, payload, res))
     }
 
     fn exec_net_allow_egress(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
@@ -2561,6 +2889,11 @@ fn resolve_scope(
             String::from("service:ui"),
             String::new(),
         )),
+        "approval" => Ok((
+            ResourceScope::Service(String::from("approval")),
+            String::from("service:approval"),
+            String::new(),
+        )),
         _ => Err(RBusError::NotFound),
     }
 }
@@ -2981,7 +3314,7 @@ mod tests {
         let reg = default_schema_registry();
         assert_eq!(
             reg.list_services(),
-            vec!["vfs", "snap", "audit", "pkg", "net", "ui"]
+            vec!["vfs", "snap", "audit", "pkg", "net", "ui", "approval"]
         );
 
         let vfs = reg.describe("vfs").unwrap();
@@ -3012,6 +3345,7 @@ mod tests {
         assert_eq!(
             net_actions,
             vec![
+                "info",
                 "load_trust",
                 "allow_egress",
                 "clear_egress",
@@ -3020,6 +3354,11 @@ mod tests {
                 "https_post",
             ]
         );
+
+        let approval = reg.describe("approval").unwrap();
+        let approval_actions: Vec<&str> =
+            approval.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(approval_actions, vec!["list", "approve", "deny"]);
 
         let ui = reg.describe("ui").unwrap();
         let ui_actions: Vec<&str> = ui.actions.iter().map(|a| a.name.as_str()).collect();
@@ -4546,5 +4885,150 @@ mod tests {
             Some(false)
         );
         assert_eq!(p3.payload.get("app").and_then(Value::as_str), Some(""));
+    }
+
+    #[test]
+    fn live_confirmation_required_approval_queue_enforces_single_use_admin_only_and_deny() {
+        let mut fs = MockFs::new();
+        fs.seed_file("/work/alpha/doc.txt", b"initial\n");
+        let mut engine = BrokerEngine::new(fs);
+
+        // Issue grant with `ConfirmationPolicy::Required`.
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::workspace("/work/alpha").unwrap(),
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::Required,
+                    expires_tick: Some(5000),
+                    snapshot_name: None,
+                },
+                10,
+            )
+            .unwrap();
+
+        let write_req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("write"),
+            resource: String::from("/work/alpha/doc.txt"),
+            args: vec![
+                (
+                    String::from("path"),
+                    Value::Str(String::from("/work/alpha/doc.txt")),
+                ),
+                (
+                    String::from("content"),
+                    Value::Str(String::from("approved-write\n")),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+
+        // 1. First unconfirmed call queues pending approval_id=1 and returns ConfirmationRequired.
+        let r1 = engine.handle_call(AGENT, &write_req, 11);
+        assert_eq!(r1.status, Err(RBusError::ConfirmationRequired));
+        let approval_id = r1
+            .payload
+            .get("approval_id")
+            .and_then(Value::as_u64)
+            .unwrap();
+        assert_eq!(approval_id, 1);
+
+        // Retrying before approval deduplicates to the exact same pending ticket id=1.
+        let r1_dup = engine.handle_call(AGENT, &write_req, 12);
+        assert_eq!(r1_dup.status, Err(RBusError::ConfirmationRequired));
+        assert_eq!(
+            r1_dup.payload.get("approval_id").and_then(Value::as_u64),
+            Some(1)
+        );
+
+        // 2. Non-admin agent CANNOT self-approve!
+        let self_approve = CallRequest {
+            service: String::from("approval"),
+            action: String::from("approve"),
+            resource: String::from("service:approval"),
+            args: vec![(String::from("id"), Value::U64(approval_id))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &self_approve, 13).status,
+            Err(RBusError::Denied)
+        );
+
+        // 3. Human admin inspects `approval.list` and approves ticket #1.
+        let list_req = CallRequest {
+            service: String::from("approval"),
+            action: String::from("list"),
+            resource: String::from("service:approval"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let listed = engine.handle_call(ADMIN, &list_req, 14);
+        assert_eq!(listed.status, Ok(()));
+        let entries = listed
+            .payload
+            .get("entries")
+            .and_then(Value::as_list)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].get("state").and_then(Value::as_str),
+            Some("pending")
+        );
+
+        let approve_resp = engine.handle_call(ADMIN, &self_approve, 15);
+        assert_eq!(approve_resp.status, Ok(()));
+        assert_eq!(
+            approve_resp.payload.get("state").and_then(Value::as_str),
+            Some("approved")
+        );
+
+        // 4. Agent retry now succeeds ONCE and consumes ticket #1!
+        let r2 = engine.handle_call(AGENT, &write_req, 16);
+        assert_eq!(r2.status, Ok(()));
+        assert_eq!(
+            engine.fs().files.get("/work/alpha/doc.txt").unwrap(),
+            b"approved-write\n"
+        );
+
+        // 5. Replay is blocked again (single-use ticket consumed) -> queues ticket #2!
+        let r3 = engine.handle_call(AGENT, &write_req, 17);
+        assert_eq!(r3.status, Err(RBusError::ConfirmationRequired));
+        let id2 = r3
+            .payload
+            .get("approval_id")
+            .and_then(Value::as_u64)
+            .unwrap();
+        assert_eq!(id2, 2);
+
+        // 6. Admin denies ticket #2 -> stays denied and retry never runs.
+        let deny_req = CallRequest {
+            service: String::from("approval"),
+            action: String::from("deny"),
+            resource: String::from("service:approval"),
+            args: vec![(String::from("id"), Value::U64(id2))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let denied = engine.handle_call(ADMIN, &deny_req, 18);
+        assert_eq!(denied.status, Ok(()));
+        assert_eq!(
+            denied.payload.get("state").and_then(Value::as_str),
+            Some("denied")
+        );
+        assert_eq!(
+            engine.handle_call(AGENT, &write_req, 19).status,
+            Err(RBusError::ConfirmationRequired)
+        );
     }
 }

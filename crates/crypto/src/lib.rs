@@ -13,6 +13,8 @@ pub mod chacha20;
 pub mod curve25519;
 pub mod error;
 pub mod hmac;
+pub mod p256;
+pub mod rsa;
 pub mod sha512;
 pub mod tls13;
 pub mod x509;
@@ -24,9 +26,12 @@ pub use curve25519::{
 };
 pub use error::CryptoError;
 pub use hmac::{derive_secret, hkdf_expand, hkdf_expand_label, hkdf_extract, hmac_sha256, sha256};
+pub use p256::{ecdsa_p256_verify_der, ecdsa_p256_verify_raw, parse_p256_public_key};
+pub use rsa::RsaPublicKey;
 pub use sha512::{Sha512, sha512};
 pub use tls13::Tls13Client;
 pub use x509::{
-    OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_ED25519, OID_SUBJECT_ALT_NAME, X509Cert,
-    dns_name_matches, verify_chain,
+    OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_EC_PUBLIC_KEY, OID_ECDSA_WITH_SHA256, OID_ED25519,
+    OID_PRIME256V1, OID_RSA_ENCRYPTION, OID_RSASSA_PSS, OID_SHA256_WITH_RSA, OID_SUBJECT_ALT_NAME,
+    SubjectPublicKey, X509Cert, dns_name_matches, parse_ca_bundle, verify_chain,
 };

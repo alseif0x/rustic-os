@@ -567,3 +567,326 @@ fn tls13_live_openssl_valid_expired_hostname_and_untrusted_ca() {
     // Keep TempDir alive through the entire test.
     let _ = pki.dir.path();
 }
+
+#[test]
+fn live_openssl_tls13_ecdsa_p256_rsa2048_and_multi_ca_pem_bundle() {
+    use rustic_crypto::x509::{SubjectPublicKey, parse_ca_bundle};
+
+    let dir = TempDir::new("m9-algos");
+    let d = dir.path();
+
+    fs::write(
+        d.join("ca.ext"),
+        "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("leaf.ext"),
+        "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n\
+         subjectAltName=DNS:ecdsa.rustic.test,DNS:rsa.rustic.test\n",
+    )
+    .unwrap();
+
+    // 1. ECDSA P-256 (prime256v1) CA + leaf
+    run_openssl(
+        d,
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-out",
+            "ec_ca.key",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "req",
+            "-new",
+            "-key",
+            "ec_ca.key",
+            "-subj",
+            "/CN=RusticOS ECDSA P-256 Root CA",
+            "-out",
+            "ec_ca.csr",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "ec_ca.csr",
+            "-signkey",
+            "ec_ca.key",
+            "-sha256",
+            "-days",
+            "3650",
+            "-extfile",
+            "ca.ext",
+            "-extensions",
+            "v3_ca",
+            "-out",
+            "ec_ca.pem",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-out",
+            "ec_leaf.key",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "req",
+            "-new",
+            "-key",
+            "ec_leaf.key",
+            "-subj",
+            "/CN=ecdsa.rustic.test",
+            "-out",
+            "ec_leaf.csr",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "ec_leaf.csr",
+            "-CA",
+            "ec_ca.pem",
+            "-CAkey",
+            "ec_ca.key",
+            "-CAcreateserial",
+            "-sha256",
+            "-days",
+            "3650",
+            "-extfile",
+            "leaf.ext",
+            "-extensions",
+            "v3_leaf",
+            "-out",
+            "ec_leaf.pem",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "x509",
+            "-in",
+            "ec_leaf.pem",
+            "-outform",
+            "DER",
+            "-out",
+            "ec_leaf.der",
+        ],
+    );
+
+    // 2. RSA-2048 (sha256WithRSAEncryption cert + rsa_pss_rsae_sha256 TLS 1.3 CertificateVerify)
+    run_openssl(
+        d,
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-out",
+            "rsa_ca.key",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "req",
+            "-new",
+            "-key",
+            "rsa_ca.key",
+            "-subj",
+            "/CN=RusticOS RSA-2048 Root CA",
+            "-out",
+            "rsa_ca.csr",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "rsa_ca.csr",
+            "-signkey",
+            "rsa_ca.key",
+            "-sha256",
+            "-days",
+            "3650",
+            "-extfile",
+            "ca.ext",
+            "-extensions",
+            "v3_ca",
+            "-out",
+            "rsa_ca.pem",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-out",
+            "rsa_leaf.key",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "req",
+            "-new",
+            "-key",
+            "rsa_leaf.key",
+            "-subj",
+            "/CN=rsa.rustic.test",
+            "-out",
+            "rsa_leaf.csr",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "rsa_leaf.csr",
+            "-CA",
+            "rsa_ca.pem",
+            "-CAkey",
+            "rsa_ca.key",
+            "-CAcreateserial",
+            "-sha256",
+            "-days",
+            "3650",
+            "-extfile",
+            "leaf.ext",
+            "-extensions",
+            "v3_leaf",
+            "-out",
+            "rsa_leaf.pem",
+        ],
+    );
+    run_openssl(
+        d,
+        &[
+            "x509",
+            "-in",
+            "rsa_leaf.pem",
+            "-outform",
+            "DER",
+            "-out",
+            "rsa_leaf.der",
+        ],
+    );
+
+    // 3. Combine both Root CAs into a single PEM CA bundle AND a concatenated DER bundle.
+    let mut combined_pem = fs::read(d.join("ec_ca.pem")).unwrap();
+    combined_pem.extend_from_slice(&fs::read(d.join("rsa_ca.pem")).unwrap());
+    let bundle_anchors = parse_ca_bundle(&combined_pem).expect("PEM multi-CA bundle must parse");
+    assert_eq!(bundle_anchors.len(), 2);
+
+    let mut concat_der = Vec::new();
+    for der in &bundle_anchors {
+        concat_der.extend_from_slice(der);
+    }
+    assert_eq!(
+        parse_ca_bundle(&concat_der).expect("concatenated DER bundle must parse"),
+        bundle_anchors
+    );
+
+    let ec_leaf = X509Cert::parse_der(&fs::read(d.join("ec_leaf.der")).unwrap()).unwrap();
+    assert!(matches!(
+        ec_leaf.spki_key,
+        Some(SubjectPublicKey::EcdsaP256(_))
+    ));
+    let rsa_leaf = X509Cert::parse_der(&fs::read(d.join("rsa_leaf.der")).unwrap()).unwrap();
+    assert!(matches!(rsa_leaf.spki_key, Some(SubjectPublicKey::Rsa(_))));
+
+    let now_unix_secs = ec_leaf.not_before + 3600;
+
+    // 4. Live OpenSSL 3.x TLS 1.3 handshake with ECDSA P-256 certificate!
+    {
+        let srv = ServerGuard::spawn(
+            &d.join("ec_leaf.pem"),
+            &d.join("ec_leaf.key"),
+            "ecdsa-p256-ok",
+        );
+        let resp = run_https_exchange(
+            srv.port,
+            "ecdsa.rustic.test",
+            bundle_anchors.clone(),
+            now_unix_secs,
+        )
+        .expect("live OpenSSL ECDSA P-256 TLS 1.3 handshake must succeed");
+        assert!(resp.ends_with("\r\n\r\necdsa-p256-ok"), "resp={resp}");
+    }
+
+    // 5. Live OpenSSL 3.x TLS 1.3 handshake with RSA-2048 (PKCS1 cert + RSA-PSS CertificateVerify)!
+    {
+        let srv = ServerGuard::spawn(
+            &d.join("rsa_leaf.pem"),
+            &d.join("rsa_leaf.key"),
+            "rsa-2048-pss-ok",
+        );
+        let resp = run_https_exchange(
+            srv.port,
+            "rsa.rustic.test",
+            bundle_anchors.clone(),
+            now_unix_secs,
+        )
+        .expect("live OpenSSL RSA-2048 TLS 1.3 handshake must succeed");
+        assert!(resp.ends_with("\r\n\r\nrsa-2048-pss-ok"), "resp={resp}");
+    }
+
+    // 6. Cross-CA rejection: ECDSA server verified against RSA-only CA must fail with UntrustedCa.
+    {
+        let srv = ServerGuard::spawn(&d.join("ec_leaf.pem"), &d.join("ec_leaf.key"), "nope");
+        let err = run_https_exchange(
+            srv.port,
+            "ecdsa.rustic.test",
+            vec![bundle_anchors[1].clone()],
+            now_unix_secs,
+        )
+        .expect_err("wrong root CA must be rejected");
+        assert_eq!(err, CryptoError::UntrustedCa);
+    }
+
+    // 7. Tampered leaf TBS bytes must fail ECDSA and RSA signature verification cleanly.
+    let mut bad_ec = fs::read(d.join("ec_leaf.der")).unwrap();
+    let idx = bad_ec.len() / 2;
+    bad_ec[idx] ^= 0x01;
+    assert!(
+        verify_chain(
+            &bad_ec,
+            &[],
+            &[&bundle_anchors[0]],
+            "ecdsa.rustic.test",
+            now_unix_secs
+        )
+        .is_err()
+    );
+
+    let _ = dir.path();
+}

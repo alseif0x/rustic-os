@@ -49,7 +49,7 @@ fn parse_port(raw: &str, label: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("{label}: invalid port '{raw}'"))
 }
 
-/// Executes `net <load-trust|allow|clear|dns|get|post> ...` over `RBus`.
+/// Executes `net <info|load-trust|allow|clear|dns|get|post> ...` over `RBus`.
 pub fn cmd_net(
     args: &[String],
     rbus: &mut impl ShellRBus,
@@ -58,20 +58,92 @@ pub fn cmd_net(
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: net <load-trust|allow|clear|dns|get|post> ...",
+            "usage: net <info|load-trust|allow|clear|dns|get|post> ...",
         ));
     };
     let rest = &args[1..];
     match sub {
-        "load-trust" => {
+        "info" => {
             if !rest.is_empty() {
-                return Err(String::from("usage: net load-trust"));
+                return Err(String::from("usage: net info"));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("info"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net info: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net info: {}", call_error_detail(&resp, err)));
+            }
+            let ip = resp
+                .payload
+                .get("ip")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0");
+            let gw = resp
+                .payload
+                .get("gateway")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0");
+            let dns = resp
+                .payload
+                .get("dns")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0");
+            let mac = resp
+                .payload
+                .get("mac")
+                .and_then(Value::as_str)
+                .unwrap_or("00:00:00:00:00:00");
+            let dhcp = u8::from(
+                resp.payload
+                    .get("dhcp")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let rules = resp
+                .payload
+                .get("rules")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let anchors = resp
+                .payload
+                .get("anchors")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!(
+                "net ip={ip} gw={gw} dns={dns} mac={mac} dhcp={dhcp} rules={rules} anchors={anchors}\n"
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "load-trust" => {
+            if rest.len() > 2 {
+                return Err(String::from(
+                    "usage: net load-trust [ca_path] [epoch_path|rtc]",
+                ));
+            }
+            let mut call_args = Vec::new();
+            if let Some(first) = rest.first() {
+                if first == "rtc" && rest.len() == 1 {
+                    call_args.push((String::from("epoch_path"), Value::Str(String::from("rtc"))));
+                } else {
+                    call_args.push((String::from("ca_path"), Value::Str(first.clone())));
+                    if let Some(second) = rest.get(1) {
+                        call_args.push((String::from("epoch_path"), Value::Str(second.clone())));
+                    }
+                }
             }
             let req = CallRequest {
                 service: String::from("net"),
                 action: String::from("load_trust"),
                 resource: String::from("service:net"),
-                args: Vec::new(),
+                args: call_args,
                 expected_version: None,
                 idempotency_key: None,
                 confirmed: false,
@@ -92,7 +164,17 @@ pub fn cmd_net(
                 .get("ca_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let line = format!("trust loaded epoch={epoch} ca_bytes={ca_bytes}\n");
+            let rtc = u8::from(
+                resp.payload
+                    .get("rtc")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let line = if rtc == 1 {
+                format!("trust loaded epoch={epoch} ca_bytes={ca_bytes} rtc=1\n")
+            } else {
+                format!("trust loaded epoch={epoch} ca_bytes={ca_bytes}\n")
+            };
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
@@ -754,15 +836,45 @@ mod tests {
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
             self.calls.push(req.clone());
             match (req.service.as_str(), req.action.as_str()) {
-                ("net", "load_trust") => Ok(CallResponse {
+                ("net", "info") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
                     payload: Value::Map(vec![
-                        (String::from("epoch"), Value::U64(1_770_000_000)),
-                        (String::from("ca_bytes"), Value::U64(420)),
+                        (String::from("ip"), Value::Str(String::from("10.0.2.15"))),
+                        (
+                            String::from("gateway"),
+                            Value::Str(String::from("10.0.2.2")),
+                        ),
+                        (String::from("dns"), Value::Str(String::from("10.0.2.3"))),
+                        (
+                            String::from("mac"),
+                            Value::Str(String::from("52:54:00:12:34:56")),
+                        ),
+                        (String::from("dhcp"), Value::Bool(true)),
+                        (String::from("rules"), Value::U64(2)),
+                        (String::from("anchors"), Value::U64(3)),
                     ]),
                     audit_seq: 1,
                 }),
+                ("net", "load_trust") => {
+                    let is_rtc = req.arg("epoch_path").and_then(Value::as_str) == Some("rtc");
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (
+                                String::from("epoch"),
+                                Value::U64(if is_rtc { 0 } else { 1_770_000_000 }),
+                            ),
+                            (
+                                String::from("ca_bytes"),
+                                Value::U64(if is_rtc { 3200 } else { 420 }),
+                            ),
+                            (String::from("rtc"), Value::Bool(is_rtc)),
+                        ]),
+                        audit_seq: 1,
+                    })
+                }
                 ("net", "allow_egress") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
@@ -909,10 +1021,29 @@ mod tests {
         let mut rbus = MockM4RBus::new();
 
         let mut out = Vec::new();
+        cmd_net(&[s("info")], &mut rbus, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "net ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 mac=52:54:00:12:34:56 dhcp=1 rules=2 anchors=3\n"
+        );
+
+        let mut out = Vec::new();
         cmd_net(&[s("load-trust")], &mut rbus, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "trust loaded epoch=1770000000 ca_bytes=420\n"
+        );
+
+        let mut out = Vec::new();
+        cmd_net(
+            &[s("load-trust"), s("/etc/ssl/ca-bundle.pem"), s("rtc")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "trust loaded epoch=0 ca_bytes=3200 rtc=1\n"
         );
 
         let mut out = Vec::new();

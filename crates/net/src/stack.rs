@@ -254,6 +254,37 @@ impl NetStack {
         self.config
     }
 
+    /// Reconfigures IPv4 address, netmask, and gateway (e.g. after DHCP lease acquisition),
+    /// clearing stale ARP entries and pending packets.
+    pub fn reconfigure(&mut self, config: NetConfig) {
+        self.config = config;
+        self.arp_cache.clear();
+        self.arp_last_req.clear();
+        self.pending_arp.clear();
+    }
+
+    /// Emits a limited-broadcast (`255.255.255.255`) UDP datagram directly over Ethernet
+    /// broadcast (used by DHCPv4 before an IPv4 address is bound).
+    pub fn send_udp_broadcast(
+        &mut self,
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<(), NetError> {
+        let dst_ip = [255, 255, 255, 255];
+        let udp = encode_udp(src_ip, dst_ip, src_port, dst_port, payload)?;
+        let ip_id = self.alloc_ip_id();
+        let ipv4 = encode_ipv4(src_ip, dst_ip, IP_PROTO_UDP, ip_id, IPV4_DEFAULT_TTL, &udp)?;
+        self.tx_queue.push(encode_ethernet(
+            BROADCAST_MAC,
+            self.config.mac,
+            ETH_TYPE_IPV4,
+            &ipv4,
+        ));
+        Ok(())
+    }
+
     /// Overrides the base TCP retransmission timeout in ticks (minimum 1).
     pub fn set_retransmit_ticks(&mut self, ticks: u64) {
         self.base_rto_ticks = ticks.max(1);
@@ -654,7 +685,12 @@ impl NetStack {
         if self.next_hop(ip_hdr.src_ip).ok() == Some(ip_hdr.src_ip) && src_mac != BROADCAST_MAC {
             self.arp_cache.entry(ip_hdr.src_ip).or_insert(src_mac);
         }
-        if ip_hdr.dst_ip != self.config.ip && ip_hdr.dst_ip != [255, 255, 255, 255] {
+        let accept_unconfigured_dhcp =
+            self.config.ip == [0, 0, 0, 0] && ip_hdr.protocol == IP_PROTO_UDP;
+        if ip_hdr.dst_ip != self.config.ip
+            && ip_hdr.dst_ip != [255, 255, 255, 255]
+            && !accept_unconfigured_dhcp
+        {
             return;
         }
         match ip_hdr.protocol {

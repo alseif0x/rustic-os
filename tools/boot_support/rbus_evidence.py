@@ -12,7 +12,7 @@ REQUIRED_SERVICES = (
     "rbus-broker",
     "mcp-adapter",
 )
-REQUIRED_RBUS_SERVICES = ("vfs", "snap", "audit")
+REQUIRED_RBUS_SERVICES = ("vfs", "snap", "audit", "approval")
 REQUIRED_MCP_TOOLS = (
     "vfs.read",
     "vfs.write",
@@ -25,6 +25,7 @@ REQUIRED_AUDIT_OUTCOMES = (
     "outcome=denied",
     "outcome=conflict",
     "outcome=revoked",
+    "outcome=confirmation_required",
 )
 _GRANT_ISSUED_RE = re.compile(r"grant [1-9][0-9]* issued")
 
@@ -50,6 +51,12 @@ def verify_mcp_evidence(mcp_checks):
         and mcp_checks.get("traversal_denied") is True
         and mcp_checks.get("stale_conflict") is True
         and mcp_checks.get("post_revoke_revoked") is True
+        and mcp_checks.get("approval_required") is True
+        and mcp_checks.get("approval_listed") is True
+        and mcp_checks.get("approval_approved") is True
+        and mcp_checks.get("approved_write_ok") is True
+        and mcp_checks.get("approval_single_use") is True
+        and mcp_checks.get("approval_denied") is True
     )
 
 
@@ -83,10 +90,22 @@ def verified(serial, records):
     if "human override" not in mid_cat:
         return False
 
-    audit_idx = serial.find("audit 20", revoke_idx)
-    if audit_idx == -1:
+    approve_idx = serial.find("approval 1 approved", revoke_idx)
+    if approve_idx == -1:
         return False
-    if "revoked" not in serial[revoke_idx:audit_idx]:
+    if "revoked" not in serial[revoke_idx:approve_idx]:
+        return False
+    if "pending" not in serial[revoke_idx:approve_idx]:
+        return False
+
+    deny_idx = serial.find("approval 2 denied", approve_idx)
+    if deny_idx == -1:
+        return False
+    if "approved agent edit" not in serial[approve_idx:deny_idx]:
+        return False
+
+    audit_idx = serial.find("audit 32", deny_idx)
+    if audit_idx == -1:
         return False
 
     diff_idx = serial.find("snap diff agent-base", audit_idx)
