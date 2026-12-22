@@ -5,8 +5,16 @@ use super::{
     catalog,
 };
 use crate::arch::{interrupts, memory::Memory};
+use alloc::vec::Vec;
 use rustic_abi::runtime::*;
-use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
+use rustic_kernel::{
+    memory::PAGE_SIZE,
+    process::{
+        elf,
+        lifecycle::{CAPACITY, Exit, Pid, State},
+    },
+};
+
 impl Manager {
     fn owned(&self, pid: u64) -> Result<Pid, Error> {
         let p = Pid(pid);
@@ -16,8 +24,8 @@ impl Manager {
         }
         Ok(p)
     }
+
     pub(in super::super) fn control(&mut self, pid: Pid, memory: &mut Memory) -> Action {
-        let mut request_words = None;
         let result = (|| {
             if pid.0 != self.session.supervisor || pid.0 == 0 {
                 return Err(Error::Denied);
@@ -35,7 +43,6 @@ impl Manager {
                 .copy_from_user(&process.space, address, &mut bytes)
                 .map_err(|_| Error::Address)?;
             let words = decode(&bytes)?;
-            request_words = Some(words);
             let output = self.operation(words, memory)?;
             let process = self.process(pid).map_err(|_| Error::NotFound)?;
             memory
@@ -43,20 +50,67 @@ impl Manager {
                 .map_err(|_| Error::Address)?;
             Ok(64)
         })();
-        if result.is_err() && pid.0 != 0 && pid.0 == self.session.supervisor {
-            let failed_stage = request_words.is_some_and(|words| {
-                matches!(
-                    words[0],
-                    STAGE_BEGIN | STAGE_COPY | STAGE_COMMIT | STAGE_ABORT
-                ) && !self.preserve_stage_on_refusal(words)
-            });
-            if failed_stage {
-                self.clear_image_stage(memory);
-            }
-        }
         Action::Return(result.unwrap_or_else(Error::code))
     }
-    fn operation(&mut self, w: [u64; 8], memory: &mut Memory) -> Result<[u64; 8], Error> {
+
+    fn spawn_elf_from_vmo(
+        &mut self,
+        memory: &mut Memory,
+        owner: u64,
+        vmo_handle: u64,
+        byte_len: usize,
+    ) -> Result<Pid, Error> {
+        if byte_len == 0 || byte_len > elf::MAX_BYTES {
+            return Err(Error::Size);
+        }
+        let frames = self.vmos.read_frames(owner, vmo_handle)?;
+        let page_bytes = PAGE_SIZE as usize;
+        let vmo_bytes = frames.len().checked_mul(page_bytes).ok_or(Error::Size)?;
+        if byte_len > vmo_bytes {
+            return Err(Error::Size);
+        }
+        let mut elf_bytes = Vec::new();
+        if elf_bytes.try_reserve_exact(byte_len).is_err() {
+            return Err(Error::Full);
+        }
+        elf_bytes.resize(byte_len, 0);
+        let hhdm = memory.hhdm();
+        let mut copied = 0usize;
+        for &frame in frames {
+            if copied >= byte_len {
+                break;
+            }
+            let chunk = page_bytes.min(byte_len - copied);
+            let src = (hhdm + frame) as *const u8;
+            // SAFETY: `frame` is a live 4 KiB physical RAM frame owned by `self.vmos`,
+            // wholly mapped RW/NX in HHDM. No Ring-3 process executes during synchronous
+            // kernel control dispatch, `elf_bytes` is disjoint kernel heap storage, and
+            // `chunk <= PAGE_SIZE` stays strictly within this single frame.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, elf_bytes.as_mut_ptr().add(copied), chunk);
+            }
+            copied += chunk;
+        }
+        elf::Image::parse(&elf_bytes).map_err(|_| Error::Invalid)?;
+        let child = self
+            .create(memory, &elf_bytes, [0; 3])
+            .map_err(|error| match error {
+                super::super::Error::Elf(_) => Error::Invalid,
+                _ => Error::Full,
+            })?;
+        self.table.hold(child).map_err(|_| Error::Busy)?;
+        let slot = self.table.slot(child).unwrap();
+        let process = self.processes[slot].as_mut().unwrap();
+        process.parent = owner;
+        process.program = u64::MAX;
+        Ok(child)
+    }
+
+    pub(in super::super) fn operation(
+        &mut self,
+        w: [u64; 8],
+        memory: &mut Memory,
+    ) -> Result<[u64; 8], Error> {
         validate_control(w)?;
         let mut r = [0; 8];
         match w[0] {
@@ -92,7 +146,21 @@ impl Manager {
                 ];
             }
             SPAWN => {
-                if !matches!(w[1], FILES | SHELL | UTILITY | TASKS) {
+                if !matches!(
+                    w[1],
+                    SHELL
+                        | VIRTIO_BLK_DRV
+                        | VFS_SRV
+                        | VIRTIO_VSOCK_DRV
+                        | RBUS_BROKER
+                        | MCP_ADAPTER
+                        | VIRTIO_RNG_DRV
+                        | VIRTIO_NET_DRV
+                        | NET_SRV
+                        | NVME_DRV
+                        | COMPOSITOR
+                        | VIRTIO_INPUT_DRV
+                ) {
                     return Err(Error::Invalid);
                 }
                 let child = catalog::launch(self, memory, w[1])?;
@@ -101,6 +169,12 @@ impl Manager {
                 let process = self.processes[slot].as_mut().unwrap();
                 process.parent = self.session.supervisor;
                 process.program = w[1];
+                r[0] = child.0;
+            }
+            SPAWN_ELF_VMO => {
+                let byte_len = usize::try_from(w[2]).map_err(|_| Error::Size)?;
+                let child =
+                    self.spawn_elf_from_vmo(memory, self.session.supervisor, w[1], byte_len)?;
                 r[0] = child.0;
             }
             START => {
@@ -194,21 +268,7 @@ impl Manager {
                 }
             }
             SHUTDOWN => {
-                self.clear_image_stage(memory);
                 self.session.shutdown = true;
-            }
-            #[cfg(feature = "sdk-test")]
-            HOLD_COMPLETION => {
-                let owner = self.owned(w[1])?;
-                self.live(owner).map_err(|_| Error::NotFound)?;
-                if !self.block.observation.arm(owner.0, w[2], w[3]) {
-                    return Err(Error::Invalid);
-                }
-            }
-            #[cfg(feature = "sdk-test")]
-            OBSERVATION_STATUS => r = self.block.observation.status(),
-            STAGE_BEGIN | STAGE_COPY | STAGE_COMMIT | STAGE_ABORT => {
-                r = self.staging_operation(self.session.supervisor, w, memory)?;
             }
             DEVICE => {
                 let g = self.block.geometry().map_err(|_| Error::NotFound)?;
@@ -220,6 +280,7 @@ impl Manager {
         Ok(r)
     }
 }
+
 fn exit_words(exit: Exit) -> (u64, u64) {
     match exit {
         Exit::Code(code) => (1, code),

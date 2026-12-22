@@ -98,28 +98,47 @@ class BaselineApplication(unittest.TestCase):
 
         with patch.object(environment, "CONFIG", config), \
                 patch("environment.subprocess.check_output", side_effect=check_output), \
-                patch("environment.digest", side_effect=lambda path: hashes[str(path)]):
+                patch("environment.digest", side_effect=lambda path: hashes[str(path)]), \
+                patch("environment.Path.is_file", return_value=True), \
+                patch("environment.Path.stat") as mock_stat:
+            mock_stat.return_value.st_size = 4096
             with contextlib.redirect_stdout(io.StringIO()):
                 environment.verify()
 
-    def test_install_installs_the_selected_baseline_pins(self):
+    def test_install_installs_the_selected_baseline_packages(self):
         for release in ("24.04", "26.04"):
             with self.subTest(release=release), \
                     patch.object(environment, "CONFIG", environment.resolve(DOCUMENT, release)), \
                     patch("environment.subprocess.run") as run:
                 environment.install()
             update, install = run.call_args_list
-            self.assertEqual(update.args[0], ["sudo", "apt-get", "update"])
-            self.assertEqual(install.args[0][:5],
-                             ["sudo", "apt-get", "install", "-y", "--no-install-recommends"])
-            self.assertEqual(install.args[0][5:],
-                             [f"{name}={version}" for name, version in
-                              DOCUMENT["baselines"][release]["packages"].items()])
+            self.assertEqual(
+                update.args[0], ["sudo", "apt-get", "-o", "Acquire::Retries=3", "update"]
+            )
+            self.assertEqual(
+                install.args[0][:8],
+                [
+                    "sudo",
+                    "apt-get",
+                    "-o",
+                    "Acquire::Retries=3",
+                    "install",
+                    "-y",
+                    "--fix-missing",
+                    "--no-install-recommends",
+                ],
+            )
+            self.assertEqual(
+                install.args[0][8:],
+                list(DOCUMENT["baselines"][release]["packages"]),
+            )
 
-    def test_verify_accepts_each_reviewed_baseline(self):
+    def test_verify_accepts_each_reviewed_baseline_and_security_revisions(self):
         for release in ("24.04", "26.04"):
             with self.subTest(release=release):
                 self.verify_with(release)
+        self.verify_with("24.04", versions={"qemu-system-x86": "1:8.2.2+ds-0ubuntu1.99"})
+        self.verify_with("26.04", firmware={"/usr/share/OVMF/OVMF_CODE_4M.fd": "a" * 64})
 
     def test_verify_refuses_a_package_version_that_differs(self):
         for release in ("24.04", "26.04"):
@@ -130,11 +149,15 @@ class BaselineApplication(unittest.TestCase):
                 self.assertIn(name, str(refusal.exception))
                 self.assertIn("0:9.9.9-replaced", str(refusal.exception))
 
-    def test_verify_refuses_firmware_bytes_that_differs(self):
-        name = sorted(DOCUMENT["baselines"]["26.04"]["firmware"])[0]
-        with self.assertRaises(RuntimeError) as refusal:
-            self.verify_with("26.04", firmware={name: "0" * 64})
-        self.assertIn(name, str(refusal.exception))
+    def test_verify_refuses_missing_firmware(self):
+        config = environment.resolve(DOCUMENT, "26.04")
+        with patch.object(environment, "CONFIG", config), \
+                patch("environment.subprocess.check_output", side_effect=lambda cmd, **_: config["packages"][cmd[-1]] if cmd[0] == "dpkg-query" else "pc-q35-8.2\n"), \
+                patch("environment.Path.is_file", return_value=False):
+            with self.assertRaises(RuntimeError) as refusal:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    environment.verify()
+        self.assertIn("firmware", str(refusal.exception))
 
     def test_verify_refuses_a_host_without_the_reference_machine(self):
         with self.assertRaises(RuntimeError) as refusal:

@@ -1,163 +1,1441 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::children::Child;
-use super::work::tasks::Cached;
-use rustic_sdk::{
-    files::Client,
-    ipc::Endpoint,
-    rpc::Rpc,
-    runtime::{self, abi as k},
+//! Guest lifecycle owner: brings up optional Ring-3 storage (`virtio-blk-drv` +
+//! `vfs-srv`), `rbus-broker`, optional `virtio-vsock-drv` + `mcp-adapter`,
+//! optional `virtio-rng-drv` + `virtio-net-drv` + `net-srv`, and the
+//! interactive shell; serves control, `EXEC_VMO`, and zero-race `SPAWN_RBUS` /
+//! `START_WAIT` requests; manages background jobs; and tears down in clean
+//! reverse dependency order without leaking frames, VMOs, or hardware claims.
+
+use alloc::{string::String, vec, vec::Vec};
+
+use crate::control::{
+    self, ChildStatus, ControlError, ExecOutcome, ExecRequest, KernelControl, ProtectedPids,
+    ServiceEndpoints, SpawnRBusRequest, is_protected_pid,
 };
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileProfile {
-    V5,
-    V7,
+use rustic_sdk::{
+    Error,
+    abi::{ipc, runtime as abi, supervisor},
+    ipc::{Endpoint, Message},
+    process,
+    rbus::{CallRequest, RBusClient, Value},
+    runtime,
+    vfs::{VfsClient, VfsRights},
+    vmo::{RIGHT_MAP, RIGHT_READ, Vmo},
+};
+
+const SHUTDOWN_GRACE_TICKS: u64 = 200;
+const VFS_SHUTDOWN_GRACE_TICKS: u64 = 400;
+const PROBE_TIMEOUT_TICKS: u64 = 200;
+const MAX_JOBS: usize = 12;
+
+/// 64-byte IPC wire opcodes used for startup probing of optional VirtIO drivers.
+const DRIVER_OP_INFO: u64 = 2;
+const DRIVER_STATUS_OK: u64 = 0;
+const VSOCK_OP_EXIT: u64 = 5;
+const RNG_OP_EXIT: u64 = 4;
+const NET_OP_EXIT: u64 = 5;
+const INPUT_OP_EXIT: u64 = 4;
+
+struct InputDriverProbe {
+    pid: u64,
+    sup_ep: u64,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileSource {
-    Embedded,
-    Storage,
+
+struct VfsStack {
+    blk_pid: u64,
+    vfs_pid: u64,
+    client: VfsClient,
 }
-pub struct State {
-    pub profile: FileProfile,
-    pub files: u64,
-    pub(super) files_source: FileSource,
-    /// A staged image cancelled before it became `files`, awaiting restart's
-    /// normal pending-I/O drain and reap path.
-    pub(super) deferred_adopted: u64,
-    pub shell: u64,
-    pub admin: Rpc,
-    pub owner: Client,
-    pub control: Endpoint,
-    pub children: [Option<Child>; rustic_supervisor::topology::CHILD_POOL_SIZE],
-    pub(super) task_result: Option<Cached>,
-    pub(super) admin_drain: bool,
-    pub policy: u32,
-    pub(super) takeover: super::takeover::Takeover,
-    pub(super) degraded: bool,
-    pub(super) stopping: bool,
-    pub(super) work: super::work::Work,
-    /// The one dormant child staged from storage, until the owner reaps it.
-    pub(super) staged: Option<super::work::stage::Staged>,
-    #[cfg(feature = "tasks-acceptance")]
-    pub(super) acceptance: super::acceptance::Fixture,
+
+struct RBusStack {
+    rbus_pid: u64,
+    client: RBusClient,
 }
-pub fn call(w: [u64; 8]) -> Result<[u64; 8], ()> {
-    runtime::control(w).map_err(|_| ())
+
+struct McpStack {
+    vsock_pid: u64,
+    mcp_pid: u64,
 }
-pub fn spawn(program: u64) -> Result<u64, ()> {
-    Ok(call([k::SPAWN, program, 0, 0, 0, 0, 0, 0])?[0])
+
+struct NetStack {
+    rng_pid: u64,
+    net_drv_pid: u64,
+    net_srv_pid: u64,
 }
-pub fn connect(a: u64, b: u64) -> Result<[u64; 2], ()> {
-    let r = call([k::CONNECT, a, b, 0, 0, 0, 0, 0])?;
-    Ok([r[0], r[1]])
+
+struct PendingRBusChild {
+    pid: u64,
+    rbus_ep: u64,
+    arg_vmo: u64,
+    arg_len: u64,
 }
-pub fn start(pid: u64, args: [u64; 3]) -> Result<(), ()> {
-    call([k::START, pid, args[0], args[1], args[2], 0, 0, 0])?;
-    Ok(())
+
+struct RuntimeControl<'a> {
+    me: u64,
+    shell_pid: u64,
+    shell_channel_token: u64,
+    vfs: &'a mut Option<VfsStack>,
+    rbus: &'a mut Option<RBusStack>,
+    net_pids: Option<(u64, u64, u64)>,
+    input_drv_pid: Option<u64>,
+    services: ServiceEndpoints,
+    jobs: &'a mut Vec<u64>,
+    pending_rbus: &'a mut Vec<PendingRBusChild>,
+    shell_dead: bool,
 }
-/// Why a dormant child was not handed its role.
-pub enum BeginError {
-    /// The role message was not queued; the kernel was not asked to start.
-    Message,
-    /// The role message is queued but the kernel refused the start.
-    Start(runtime::Error),
-}
-/// Hand a dormant child its role: the role message is queued on the supervisor's
-/// end of the child's control channel before the kernel starts the child with
-/// `args`, so the child's first receive finds it. On failure the caller still
-/// owns both channel ends and the dormant child.
-pub fn begin(control: u64, pid: u64, role: [u64; 8], args: [u64; 3]) -> Result<(), BeginError> {
-    let message =
-        rustic_sdk::ipc::Message::new(0, &k::encode(role)).map_err(|_| BeginError::Message)?;
-    Endpoint::from_bootstrap(control)
-        .send(&message)
-        .map_err(|_| BeginError::Message)?;
-    runtime::control([k::START, pid, args[0], args[1], args[2], 0, 0, 0])
-        .map_err(BeginError::Start)?;
-    Ok(())
-}
-pub fn close(owner: u64, token: u64) {
-    if token != 0 {
-        let _ = call([k::CLOSE_ENDPOINT, owner, token, 0, 0, 0, 0, 0]);
+
+impl RuntimeControl<'_> {
+    fn is_protected(&self, pid: u64) -> bool {
+        let protected = ProtectedPids {
+            supervisor_pid: self.me,
+            shell_pid: self.shell_pid,
+            blk_pid: self.vfs.as_ref().map(|v| v.blk_pid),
+            vfs_pid: self.vfs.as_ref().map(|v| v.vfs_pid),
+            rbus_pid: (self.services.rbus_pid != 0).then_some(self.services.rbus_pid),
+            vsock_pid: (self.services.vsock_pid != 0).then_some(self.services.vsock_pid),
+            mcp_pid: (self.services.mcp_pid != 0).then_some(self.services.mcp_pid),
+            rng_pid: self.net_pids.map(|p| p.0),
+            net_drv_pid: self.net_pids.map(|p| p.1),
+            net_srv_pid: self.net_pids.map(|p| p.2),
+            compositor_pid: (self.services.compositor_pid != 0)
+                .then_some(self.services.compositor_pid),
+            input_drv_pid: self.input_drv_pid,
+        };
+        is_protected_pid(pid, &protected)
     }
-}
-pub fn stop(pid: u64) {
-    let _ = call([k::KILL, pid, 0, 0, 0, 0, 0, 0]);
-    let _ = call([k::REAP, pid, 0, 0, 0, 0, 0, 0]);
-}
-impl State {
-    pub fn serve(&mut self) -> u64 {
+
+    fn wait_for_child(&mut self, child_pid: u64) -> (u64, u64) {
         loop {
-            self.expire_task_result();
-            self.collect();
-            self.collect_staged();
-            self.poll_admin_drain();
-            self.poll_takeover();
-            self.poll_work();
-            match self.control.receive() {
-                Ok(message) => {
-                    if message.sender() != self.shell {
-                        return 2;
-                    }
-                    let result = match k::decode(message.payload()) {
-                        Ok(w) => self.request(w),
-                        Err(_) => Err(1),
-                    };
-                    let words = match result {
-                        Ok(w) => w,
-                        Err(code) => [code, 0, 0, 0, 0, 0, 0, 0],
-                    };
-                    let response =
-                        rustic_sdk::ipc::Message::new(message.correlation(), &k::encode(words))
-                            .unwrap();
-                    if self.control.send(&response).is_err() {
-                        return 3;
-                    }
-                }
-                Err(rustic_sdk::Error::Ipc(rustic_sdk::abi::ipc::Error::WouldBlock)) => {
-                    // Shell control, each declared child, the staged child, the
-                    // administrative channel and the owner client always fit.
-                    const _: () = assert!(
-                        4 + rustic_supervisor::topology::CHILD_POOL_SIZE
-                            <= runtime::abi::MAX_WAIT_HANDLES
-                    );
-                    let mut tokens = [0; runtime::abi::MAX_WAIT_HANDLES];
-                    tokens[0] = self.control.token();
-                    let mut n = 1;
-                    for c in self.children.iter().flatten() {
-                        if !c.closed {
-                            tokens[n] = c.control.endpoint.token();
-                            n += 1;
-                        }
-                    }
-                    if let Some(token) = self.staged_control() {
-                        tokens[n] = token;
-                        n += 1;
-                    }
-                    if self.admin.pending() && !self.admin.failed() {
-                        tokens[n] = self.admin.endpoint.token();
-                        n += 1;
-                    }
-                    // A stage job waits for its range replies instead of a tick.
-                    if self.work.reads_owner() && self.owner.token() != 0 {
-                        tokens[n] = self.owner.token();
-                        n += 1;
-                    }
-                    let timeout = if self.work.pending()
-                        || self.takeover.pending()
-                        || self.children.iter().flatten().any(|c| c.control.pending())
-                    {
-                        1
-                    } else {
-                        100
-                    };
-                    let _ = runtime::wait_set(&tokens[..n], timeout);
-                }
+            match runtime::control([abi::REAP, child_pid, 0, 0, 0, 0, 0, 0]) {
+                Ok(reaped) => return (reaped[0], reaped[1]),
+                Err(abi::Error::NotFound) => return (supervisor::EXIT_KILLED, 0),
                 Err(_) => {
-                    let _ = call([k::SHUTDOWN, 0, 0, 0, 0, 0, 0, 0]);
-                    return 0;
+                    if matches!(
+                        runtime::wait_set(&[self.shell_channel_token], 5),
+                        Err(abi::Error::Closed)
+                    ) {
+                        kill_and_reap(child_pid);
+                        self.shell_dead = true;
+                        return (supervisor::EXIT_KILLED, 0);
+                    }
+                    // Yield so the child and services make progress even if
+                    // the shell channel already had an unread message.
+                    let _ = runtime::clock();
                 }
             }
+        }
+    }
+}
+
+fn share_arg_vmo(me: u64, child_pid: u64, arg_vmo: Option<Vmo>) -> Result<u64, ControlError> {
+    let Some(arg) = arg_vmo else {
+        return Ok(0);
+    };
+    let Ok(pair) = runtime::control([abi::CONNECT, me, child_pid, 0, 0, 0, 0, 0]) else {
+        drop(arg);
+        return Err(ControlError::Failed);
+    };
+    let (tmp_sup_ep, tmp_child_ep) = (pair[0], pair[1]);
+    let tmp_endpoint = Endpoint::from_bootstrap(tmp_sup_ep);
+    let shared = arg.share(&tmp_endpoint, RIGHT_READ | RIGHT_MAP);
+    let _ = tmp_endpoint.close();
+    let _ = runtime::control([abi::CLOSE_ENDPOINT, child_pid, tmp_child_ep, 0, 0, 0, 0, 0]);
+    drop(arg);
+    shared.map_err(|_| ControlError::Failed)
+}
+
+fn connect_unprivileged_rbus(rbus: &mut RBusStack, child_pid: u64) -> Result<u64, ControlError> {
+    let Ok(pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, child_pid, 0, 0, 0, 0, 0]) else {
+        return Err(ControlError::Failed);
+    };
+    let (rbus_ep, child_ep) = (pair[0], pair[1]);
+    if rbus
+        .client
+        .register_client(rbus_ep, child_pid, false)
+        .is_err()
+    {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, rbus.rbus_pid, rbus_ep, 0, 0, 0, 0, 0]);
+        return Err(ControlError::Failed);
+    }
+    Ok(child_ep)
+}
+
+impl KernelControl for RuntimeControl<'_> {
+    fn info(&mut self) -> Result<[u64; 8], ControlError> {
+        runtime::control([abi::INFO, 0, 0, 0, 0, 0, 0, 0]).map_err(|_| ControlError::Failed)
+    }
+
+    fn process(&mut self, slot: u64) -> Result<[u64; 8], ControlError> {
+        runtime::control([abi::PROCESS, slot, 0, 0, 0, 0, 0, 0]).map_err(|_| ControlError::Invalid)
+    }
+
+    fn exec_vmo(&mut self, req: ExecRequest) -> Result<ExecOutcome, ControlError> {
+        // Wrap supervisor-owned VMO handles immediately so every early return closes them.
+        let elf_vmo = Vmo::from_handle(req.elf_vmo);
+        let arg_vmo = (req.arg_vmo != 0).then(|| Vmo::from_handle(req.arg_vmo));
+
+        let want_console = req.flags & supervisor::EXEC_FLAG_CONSOLE != 0;
+        let want_vfs = req.flags & supervisor::EXEC_FLAG_VFS != 0;
+        let want_rbus = req.flags & supervisor::EXEC_FLAG_RBUS != 0;
+        let foreground = req.flags & supervisor::EXEC_FLAG_FOREGROUND != 0;
+
+        if (want_console && !foreground) || (want_vfs && want_rbus) {
+            return Err(ControlError::Invalid);
+        }
+        if want_vfs && self.vfs.is_none() {
+            return Err(ControlError::Failed);
+        }
+        if want_rbus && self.rbus.is_none() {
+            return Err(ControlError::Failed);
+        }
+        if !foreground && self.jobs.len() + self.pending_rbus.len() >= MAX_JOBS {
+            return Err(ControlError::Busy);
+        }
+
+        let spawned = runtime::control([
+            abi::SPAWN_ELF_VMO,
+            elf_vmo.handle(),
+            req.elf_len,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
+        .map_err(|_| ControlError::Failed)?;
+        let child_pid = spawned[0];
+        // ELF bytes are already loaded into the child's address space.
+        drop(elf_vmo);
+
+        let Ok(child_arg_vmo) = share_arg_vmo(self.me, child_pid, arg_vmo) else {
+            kill_and_reap(child_pid);
+            return Err(ControlError::Failed);
+        };
+
+        // Optionally provision a dedicated VFS or unprivileged RBus client channel.
+        let child_service_ep = if want_vfs {
+            let Some(vfs) = self.vfs.as_mut() else {
+                kill_and_reap(child_pid);
+                return Err(ControlError::Failed);
+            };
+            let Ok(pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, child_pid, 0, 0, 0, 0, 0])
+            else {
+                kill_and_reap(child_pid);
+                return Err(ControlError::Failed);
+            };
+            let (vfs_ep, child_ep) = (pair[0], pair[1]);
+            if vfs
+                .client
+                .add_client(vfs_ep, child_pid, VfsRights::ALL, "/")
+                .is_err()
+            {
+                let _ = runtime::control([abi::CLOSE_ENDPOINT, vfs.vfs_pid, vfs_ep, 0, 0, 0, 0, 0]);
+                kill_and_reap(child_pid);
+                return Err(ControlError::Failed);
+            }
+            child_ep
+        } else if want_rbus {
+            let Some(rbus) = self.rbus.as_mut() else {
+                kill_and_reap(child_pid);
+                return Err(ControlError::Failed);
+            };
+            match connect_unprivileged_rbus(rbus, child_pid) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    kill_and_reap(child_pid);
+                    return Err(err);
+                }
+            }
+        } else {
+            0
+        };
+
+        if want_console
+            && runtime::control([abi::CONSOLE_GRANT, child_pid, 0, 0, 0, 0, 0, 0]).is_err()
+        {
+            let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+            kill_and_reap(child_pid);
+            return Err(ControlError::Failed);
+        }
+
+        if runtime::control([
+            abi::START,
+            child_pid,
+            child_service_ep,
+            child_arg_vmo,
+            req.arg_len,
+            0,
+            0,
+            0,
+        ])
+        .is_err()
+        {
+            if want_console {
+                let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+            }
+            kill_and_reap(child_pid);
+            return Err(ControlError::Failed);
+        }
+
+        if foreground {
+            let (exit_kind, exit_code) = self.wait_for_child(child_pid);
+            if want_console && !self.shell_dead {
+                let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+            }
+            Ok(ExecOutcome {
+                child_pid,
+                exit_kind,
+                exit_code,
+            })
+        } else {
+            self.jobs.push(child_pid);
+            Ok(ExecOutcome {
+                child_pid,
+                exit_kind: 0,
+                exit_code: 0,
+            })
+        }
+    }
+
+    fn spawn_rbus(&mut self, req: SpawnRBusRequest) -> Result<u64, ControlError> {
+        let elf_vmo = Vmo::from_handle(req.elf_vmo);
+        let arg_vmo = (req.arg_vmo != 0).then(|| Vmo::from_handle(req.arg_vmo));
+
+        if self.rbus.is_none() {
+            return Err(ControlError::Failed);
+        }
+        if self.jobs.len() + self.pending_rbus.len() >= MAX_JOBS {
+            return Err(ControlError::Busy);
+        }
+
+        let spawned = runtime::control([
+            abi::SPAWN_ELF_VMO,
+            elf_vmo.handle(),
+            req.elf_len,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
+        .map_err(|_| ControlError::Failed)?;
+        let child_pid = spawned[0];
+        drop(elf_vmo);
+
+        let Ok(child_arg_vmo) = share_arg_vmo(self.me, child_pid, arg_vmo) else {
+            kill_and_reap(child_pid);
+            return Err(ControlError::Failed);
+        };
+
+        let Some(rbus) = self.rbus.as_mut() else {
+            kill_and_reap(child_pid);
+            return Err(ControlError::Failed);
+        };
+        let child_rbus_ep = match connect_unprivileged_rbus(rbus, child_pid) {
+            Ok(ep) => ep,
+            Err(err) => {
+                kill_and_reap(child_pid);
+                return Err(err);
+            }
+        };
+
+        self.pending_rbus.push(PendingRBusChild {
+            pid: child_pid,
+            rbus_ep: child_rbus_ep,
+            arg_vmo: child_arg_vmo,
+            arg_len: req.arg_len,
+        });
+        Ok(child_pid)
+    }
+
+    fn start_wait(&mut self, child_pid: u64, flags: u64) -> Result<ExecOutcome, ControlError> {
+        if self.is_protected(child_pid) {
+            return Err(ControlError::Denied);
+        }
+        let Some(pos) = self.pending_rbus.iter().position(|c| c.pid == child_pid) else {
+            return Err(ControlError::Failed);
+        };
+        let pending = self.pending_rbus.swap_remove(pos);
+
+        let want_console = flags & supervisor::EXEC_FLAG_CONSOLE != 0;
+        let foreground = flags & supervisor::EXEC_FLAG_FOREGROUND != 0;
+
+        if want_console
+            && runtime::control([abi::CONSOLE_GRANT, child_pid, 0, 0, 0, 0, 0, 0]).is_err()
+        {
+            let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+            kill_and_reap(child_pid);
+            return Err(ControlError::Failed);
+        }
+
+        if runtime::control([
+            abi::START,
+            child_pid,
+            pending.rbus_ep,
+            pending.arg_vmo,
+            pending.arg_len,
+            0,
+            0,
+            0,
+        ])
+        .is_err()
+        {
+            if want_console {
+                let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+            }
+            kill_and_reap(child_pid);
+            return Err(ControlError::Failed);
+        }
+
+        if foreground {
+            let (exit_kind, exit_code) = self.wait_for_child(child_pid);
+            if want_console && !self.shell_dead {
+                let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+            }
+            Ok(ExecOutcome {
+                child_pid,
+                exit_kind,
+                exit_code,
+            })
+        } else {
+            self.jobs.push(child_pid);
+            Ok(ExecOutcome {
+                child_pid,
+                exit_kind: 0,
+                exit_code: 0,
+            })
+        }
+    }
+
+    fn kill_child(&mut self, pid: u64) -> Result<(), ControlError> {
+        if self.is_protected(pid) {
+            return Err(ControlError::Denied);
+        }
+        if let Some(pos) = self.pending_rbus.iter().position(|c| c.pid == pid) {
+            kill_and_reap(pid);
+            self.pending_rbus.swap_remove(pos);
+            return Ok(());
+        }
+        let Some(pos) = self.jobs.iter().position(|&job| job == pid) else {
+            return Err(ControlError::Failed);
+        };
+        kill_and_reap(pid);
+        self.jobs.swap_remove(pos);
+        Ok(())
+    }
+
+    fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ControlError> {
+        if self.is_protected(pid) {
+            return Err(ControlError::Denied);
+        }
+        let Some(pos) = self.jobs.iter().position(|&job| job == pid) else {
+            return Err(ControlError::Failed);
+        };
+        match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
+            Ok(reaped) => {
+                self.jobs.swap_remove(pos);
+                Ok(ChildStatus::Exited {
+                    kind: reaped[0],
+                    code: reaped[1],
+                })
+            }
+            Err(abi::Error::Busy) => Ok(ChildStatus::Running),
+            Err(_) => {
+                self.jobs.swap_remove(pos);
+                Err(ControlError::Failed)
+            }
+        }
+    }
+
+    fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ControlError> {
+        if self.is_protected(pid) {
+            return Err(ControlError::Denied);
+        }
+        let Some(pos) = self.jobs.iter().position(|&job| job == pid) else {
+            return Err(ControlError::Failed);
+        };
+        let result = self.wait_for_child(pid);
+        self.jobs.swap_remove(pos);
+        Ok(result)
+    }
+
+    fn services(&mut self) -> Result<ServiceEndpoints, ControlError> {
+        Ok(self.services)
+    }
+}
+
+pub fn run() -> u64 {
+    let Ok(me) = process::id() else {
+        return 1;
+    };
+
+    // Attempt to bring up Ring-3 `virtio-blk-drv` + `vfs-srv`. If no modern VirtIO 1.0
+    // disk is attached, cleanly tear down both services and fall back to `shell_vfs_ep = 0`.
+    let mut vfs = start_vfs_stack(me);
+
+    // When VFS is online, bring up `rbus-broker` and probe optional `virtio-vsock-drv` +
+    // unprivileged `mcp-adapter`, plus optional `virtio-rng-drv` + `virtio-net-drv` +
+    // `net-srv` (each skipped cleanly with zero leak when its PCIe hardware is absent).
+    let mut rbus = vfs.as_mut().and_then(|stack| start_rbus_broker(me, stack));
+    let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
+    let net = rbus.as_mut().and_then(|broker| start_net_stack(me, broker));
+    let comp_stack = rbus.as_mut().and_then(|broker| {
+        let input_drv = start_input_driver(me);
+        start_compositor(me, broker, input_drv)
+    });
+    let compositor_pid = comp_stack.map(|(comp, _)| comp);
+    let input_drv_pid = comp_stack.and_then(|(_, inp)| inp);
+
+    let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
+        shutdown_vfs_stack(vfs);
+        return 2;
+    };
+    let shell_pid = spawned[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(shell_pid);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
+        shutdown_vfs_stack(vfs);
+        return 3;
+    };
+    let (supervisor_token, shell_token) = (pair[0], pair[1]);
+    let channel = Endpoint::from_bootstrap(supervisor_token);
+
+    let shell_vfs_token = match vfs.as_mut() {
+        Some(stack) => connect_shell_vfs(stack, shell_pid),
+        None => 0,
+    };
+
+    let shell_rbus_token = match rbus.as_mut() {
+        Some(broker) => connect_shell_rbus(broker, shell_pid),
+        None => 0,
+    };
+
+    let services = ServiceEndpoints {
+        rbus_ep: shell_rbus_token,
+        mcp_pid: mcp.as_ref().map_or(0, |m| m.mcp_pid),
+        rbus_pid: rbus.as_ref().map_or(0, |r| r.rbus_pid),
+        vsock_pid: mcp.as_ref().map_or(0, |m| m.vsock_pid),
+        net_srv_pid: net.as_ref().map_or(0, |n| n.net_srv_pid),
+        compositor_pid: compositor_pid.unwrap_or(0),
+    };
+    let net_pids = net
+        .as_ref()
+        .map(|n| (n.rng_pid, n.net_drv_pid, n.net_srv_pid));
+
+    if runtime::control([abi::CONSOLE_GRANT, shell_pid, 0, 0, 0, 0, 0, 0]).is_err()
+        || runtime::control([
+            abi::START,
+            shell_pid,
+            shell_token,
+            me,
+            shell_vfs_token,
+            0,
+            0,
+            0,
+        ])
+        .is_err()
+    {
+        let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
+        let _ = channel.close();
+        kill_and_reap(shell_pid);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
+        shutdown_vfs_stack(vfs);
+        return 4;
+    }
+
+    let mut jobs = Vec::new();
+    let mut pending_rbus = Vec::new();
+    serve(
+        me,
+        shell_pid,
+        &channel,
+        &mut vfs,
+        &mut rbus,
+        net_pids,
+        input_drv_pid,
+        services,
+        &mut jobs,
+        &mut pending_rbus,
+    );
+    shutdown(
+        me,
+        shell_pid,
+        channel,
+        rbus,
+        mcp,
+        net,
+        compositor_pid,
+        input_drv_pid,
+        vfs,
+        jobs,
+        pending_rbus,
+    );
+    0
+}
+
+fn connect_shell_vfs(stack: &mut VfsStack, shell_pid: u64) -> u64 {
+    let Ok(vfs_pair) = runtime::control([abi::CONNECT, stack.vfs_pid, shell_pid, 0, 0, 0, 0, 0])
+    else {
+        return 0;
+    };
+    let (vfs_ep, shell_ep) = (vfs_pair[0], vfs_pair[1]);
+    if stack
+        .client
+        .add_client(vfs_ep, shell_pid, VfsRights::ALL, "/")
+        .is_ok()
+    {
+        shell_ep
+    } else {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, stack.vfs_pid, vfs_ep, 0, 0, 0, 0, 0]);
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, shell_pid, shell_ep, 0, 0, 0, 0, 0]);
+        0
+    }
+}
+
+fn connect_shell_rbus(broker: &mut RBusStack, shell_pid: u64) -> u64 {
+    let Ok(rbus_pair) = runtime::control([abi::CONNECT, broker.rbus_pid, shell_pid, 0, 0, 0, 0, 0])
+    else {
+        return 0;
+    };
+    let (rbus_ep, shell_ep) = (rbus_pair[0], rbus_pair[1]);
+    if broker
+        .client
+        .register_client(rbus_ep, shell_pid, true)
+        .is_ok()
+    {
+        shell_ep
+    } else {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, broker.rbus_pid, rbus_ep, 0, 0, 0, 0, 0]);
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, shell_pid, shell_ep, 0, 0, 0, 0, 0]);
+        0
+    }
+}
+
+fn start_vfs_stack(me: u64) -> Option<VfsStack> {
+    let blk_pid = runtime::control([abi::SPAWN, abi::VIRTIO_BLK_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(vfs_spawned) = runtime::control([abi::SPAWN, abi::VFS_SRV, 0, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(blk_pid);
+        return None;
+    };
+    let vfs_pid = vfs_spawned[0];
+
+    let Ok(blk_pair) = runtime::control([abi::CONNECT, vfs_pid, blk_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(vfs_pid);
+        kill_and_reap(blk_pid);
+        return None;
+    };
+    let (vfs_blk_ep, blk_srv_ep) = (blk_pair[0], blk_pair[1]);
+
+    let Ok(sup_pair) = runtime::control([abi::CONNECT, me, vfs_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(vfs_pid);
+        kill_and_reap(blk_pid);
+        return None;
+    };
+    let (sup_vfs_ep, vfs_sup_ep) = (sup_pair[0], sup_pair[1]);
+
+    if runtime::control([abi::START, blk_pid, blk_srv_ep, 0, 0, 0, 0, 0]).is_err()
+        || runtime::control([
+            abi::START,
+            vfs_pid,
+            vfs_blk_ep,
+            blk_pid,
+            vfs_sup_ep,
+            0,
+            0,
+            0,
+        ])
+        .is_err()
+    {
+        let _ = Endpoint::from_bootstrap(sup_vfs_ep).close();
+        kill_and_reap(vfs_pid);
+        kill_and_reap(blk_pid);
+        return None;
+    }
+
+    let Ok(mut client) = VfsClient::connect(sup_vfs_ep) else {
+        kill_and_reap(vfs_pid);
+        kill_and_reap(blk_pid);
+        return None;
+    };
+    if client.statfs("/").is_err() {
+        drop(client);
+        kill_and_reap(vfs_pid);
+        kill_and_reap(blk_pid);
+        return None;
+    }
+
+    Some(VfsStack {
+        blk_pid,
+        vfs_pid,
+        client,
+    })
+}
+
+fn start_rbus_broker(me: u64, vfs: &mut VfsStack) -> Option<RBusStack> {
+    let rbus_pid = runtime::control([abi::SPAWN, abi::RBUS_BROKER, 0, 0, 0, 0, 0, 0]).ok()?[0];
+
+    let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, rbus_pid, 0, 0, 0, 0, 0])
+    else {
+        kill_and_reap(rbus_pid);
+        return None;
+    };
+    let (vfs_rbus_ep, rbus_vfs_ep) = (vfs_pair[0], vfs_pair[1]);
+
+    if vfs
+        .client
+        .add_client(vfs_rbus_ep, rbus_pid, VfsRights::ALL, "/")
+        .is_err()
+    {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, vfs.vfs_pid, vfs_rbus_ep, 0, 0, 0, 0, 0]);
+        kill_and_reap(rbus_pid);
+        return None;
+    }
+
+    let Ok(sup_pair) = runtime::control([abi::CONNECT, me, rbus_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(rbus_pid);
+        return None;
+    };
+    let (sup_rbus_ep, rbus_primary_ep) = (sup_pair[0], sup_pair[1]);
+
+    if runtime::control([
+        abi::START,
+        rbus_pid,
+        rbus_vfs_ep,
+        rbus_primary_ep,
+        me,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        let _ = Endpoint::from_bootstrap(sup_rbus_ep).close();
+        kill_and_reap(rbus_pid);
+        return None;
+    }
+
+    let Ok(mut client) = RBusClient::connect(sup_rbus_ep) else {
+        kill_and_reap(rbus_pid);
+        return None;
+    };
+    if client.list().is_err() {
+        drop(client);
+        reap_with_grace(rbus_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    Some(RBusStack { rbus_pid, client })
+}
+
+fn probe_driver_info(endpoint: &Endpoint, driver_pid: u64) -> bool {
+    let req = abi::encode([DRIVER_OP_INFO, 0, 0, 0, 0, 0, 0, 0]);
+    let Ok(msg) = Message::new(1, &req) else {
+        return false;
+    };
+    let deadline = runtime::clock().saturating_add(PROBE_TIMEOUT_TICKS);
+
+    loop {
+        match endpoint.send(&msg) {
+            Ok(()) => break,
+            Err(Error::Ipc(ipc::Error::WouldBlock)) => {
+                if runtime::clock() >= deadline {
+                    return false;
+                }
+                if runtime::wait_set(&[endpoint.token()], 10).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+
+    loop {
+        match endpoint.receive() {
+            Ok(reply) => {
+                if reply.correlation() != 1 || reply.sender() != driver_pid {
+                    return false;
+                }
+                let Ok(words) = abi::decode(reply.payload()) else {
+                    return false;
+                };
+                return words[0] == DRIVER_STATUS_OK;
+            }
+            Err(Error::Ipc(ipc::Error::WouldBlock)) => {
+                if runtime::clock() >= deadline {
+                    return false;
+                }
+                if runtime::wait_set(&[endpoint.token()], 10).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn send_driver_exit(endpoint: &Endpoint, exit_op: u64) {
+    let req = abi::encode([exit_op, 0, 0, 0, 0, 0, 0, 0]);
+    if let Ok(msg) = Message::new(2, &req) {
+        let _ = endpoint.send(&msg);
+    }
+}
+
+fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack> {
+    let vsock_pid =
+        runtime::control([abi::SPAWN, abi::VIRTIO_VSOCK_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(vsock_pair) = runtime::control([abi::CONNECT, me, vsock_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(vsock_pid);
+        return None;
+    };
+    let (sup_vsock_ep, vsock_ep) = (vsock_pair[0], vsock_pair[1]);
+
+    // Start `virtio-vsock-drv` with `client_pid = 0` so supervisor can probe `OP_INFO`
+    // and then move the sole private endpoint exclusively to `mcp-adapter`.
+    if runtime::control([abi::START, vsock_pid, vsock_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_vsock_ep).close();
+        kill_and_reap(vsock_pid);
+        return None;
+    }
+
+    let probe_ep = Endpoint::from_bootstrap(sup_vsock_ep);
+    if !probe_driver_info(&probe_ep, vsock_pid) {
+        let _ = probe_ep.close();
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    let Ok(mcp_spawned) = runtime::control([abi::SPAWN, abi::MCP_ADAPTER, 0, 0, 0, 0, 0, 0]) else {
+        send_driver_exit(&probe_ep, VSOCK_OP_EXIT);
+        let _ = probe_ep.close();
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let mcp_pid = mcp_spawned[0];
+
+    // Move the private `virtio-vsock-drv` endpoint exclusively to `mcp-adapter` without
+    // `ipc::TRANSFER` right; supervisor no longer owns `sup_vsock_ep` after transfer succeeds.
+    let Ok(moved) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_vsock_ep,
+        mcp_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        send_driver_exit(&probe_ep, VSOCK_OP_EXIT);
+        let _ = probe_ep.close();
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let mcp_vsock_ep = moved[0];
+
+    let Ok(rbus_pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, mcp_pid, 0, 0, 0, 0, 0])
+    else {
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let (rbus_mcp_ep, mcp_rbus_ep) = (rbus_pair[0], rbus_pair[1]);
+
+    // Strictly unprivileged registration (`is_admin = false`): `mcp-adapter` gets zero
+    // ambient authority and must hold explicit `ADR-0002` grants issued by the human shell.
+    if rbus
+        .client
+        .register_client(rbus_mcp_ep, mcp_pid, false)
+        .is_err()
+    {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_mcp_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    if runtime::control([
+        abi::START,
+        mcp_pid,
+        mcp_vsock_ep,
+        vsock_pid,
+        mcp_rbus_ep,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        kill_and_reap(mcp_pid);
+        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    Some(McpStack { vsock_pid, mcp_pid })
+}
+
+fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
+    // 1. Probe modern VirtIO 1.0 entropy driver (`virtio-rng-drv`, 0x1af4:0x1044).
+    let rng_pid = runtime::control([abi::SPAWN, abi::VIRTIO_RNG_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(rng_pair) = runtime::control([abi::CONNECT, me, rng_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(rng_pid);
+        return None;
+    };
+    let (sup_rng_ep, rng_ep) = (rng_pair[0], rng_pair[1]);
+    if runtime::control([abi::START, rng_pid, rng_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_rng_ep).close();
+        kill_and_reap(rng_pid);
+        return None;
+    }
+    let rng_probe = Endpoint::from_bootstrap(sup_rng_ep);
+    if !probe_driver_info(&rng_probe, rng_pid) {
+        let _ = rng_probe.close();
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    // 2. Probe modern VirtIO 1.0 Ethernet driver (`virtio-net-drv`, 0x1af4:0x1041).
+    let Ok(net_drv_spawned) = runtime::control([abi::SPAWN, abi::VIRTIO_NET_DRV, 0, 0, 0, 0, 0, 0])
+    else {
+        send_driver_exit(&rng_probe, RNG_OP_EXIT);
+        let _ = rng_probe.close();
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let net_drv_pid = net_drv_spawned[0];
+    let Ok(net_pair) = runtime::control([abi::CONNECT, me, net_drv_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(net_drv_pid);
+        send_driver_exit(&rng_probe, RNG_OP_EXIT);
+        let _ = rng_probe.close();
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let (sup_net_ep, net_ep) = (net_pair[0], net_pair[1]);
+    if runtime::control([abi::START, net_drv_pid, net_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_net_ep).close();
+        kill_and_reap(net_drv_pid);
+        send_driver_exit(&rng_probe, RNG_OP_EXIT);
+        let _ = rng_probe.close();
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+    let net_probe = Endpoint::from_bootstrap(sup_net_ep);
+    if !probe_driver_info(&net_probe, net_drv_pid) {
+        let _ = net_probe.close();
+        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        send_driver_exit(&rng_probe, RNG_OP_EXIT);
+        let _ = rng_probe.close();
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    // 3. Spawn isolated `net-srv` (no device capability), move both private driver endpoints
+    //    exclusively to `net-srv`, and connect `(rbus-broker, net-srv)`.
+    let Ok(net_srv_spawned) = runtime::control([abi::SPAWN, abi::NET_SRV, 0, 0, 0, 0, 0, 0]) else {
+        send_driver_exit(&net_probe, NET_OP_EXIT);
+        let _ = net_probe.close();
+        send_driver_exit(&rng_probe, RNG_OP_EXIT);
+        let _ = rng_probe.close();
+        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let net_srv_pid = net_srv_spawned[0];
+
+    let Ok(moved_net) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_net_ep,
+        net_srv_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        send_driver_exit(&net_probe, NET_OP_EXIT);
+        let _ = net_probe.close();
+        send_driver_exit(&rng_probe, RNG_OP_EXIT);
+        let _ = rng_probe.close();
+        kill_and_reap(net_srv_pid);
+        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let net_srv_net_ep = moved_net[0];
+
+    let Ok(moved_rng) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_rng_ep,
+        net_srv_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        send_driver_exit(&rng_probe, RNG_OP_EXIT);
+        let _ = rng_probe.close();
+        kill_and_reap(net_srv_pid);
+        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let net_srv_rng_ep = moved_rng[0];
+
+    let Ok(rbus_pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, net_srv_pid, 0, 0, 0, 0, 0])
+    else {
+        kill_and_reap(net_srv_pid);
+        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let (rbus_net_ep, net_srv_client_ep) = (rbus_pair[0], rbus_pair[1]);
+
+    if runtime::control([
+        abi::START,
+        net_srv_pid,
+        net_srv_net_ep,
+        net_srv_rng_ep,
+        net_srv_client_ep,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_net_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(net_srv_pid);
+        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    // 4. Attach `net-srv` to `rbus-broker` via admin `broker.attach_net`.
+    let attach_req = CallRequest {
+        service: String::from("broker"),
+        action: String::from("attach_net"),
+        resource: String::from("service:net"),
+        args: vec![
+            (String::from("endpoint"), Value::U64(rbus_net_ep)),
+            (String::from("pid"), Value::U64(net_srv_pid)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let attached = rbus
+        .client
+        .call(&attach_req)
+        .is_ok_and(|resp| resp.status.is_ok());
+    if !attached {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_net_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(net_srv_pid);
+        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    Some(NetStack {
+        rng_pid,
+        net_drv_pid,
+        net_srv_pid,
+    })
+}
+
+fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
+    let input_pid =
+        runtime::control([abi::SPAWN, abi::VIRTIO_INPUT_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(input_pid);
+        return None;
+    };
+    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+
+    // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
+    // the private endpoint exclusively to `compositor`.
+    if runtime::control([abi::START, input_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        kill_and_reap(input_pid);
+        return None;
+    }
+
+    let probe_ep = Endpoint::from_bootstrap(sup_ep);
+    if !probe_driver_info(&probe_ep, input_pid) {
+        let _ = probe_ep.close();
+        reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    Some(InputDriverProbe {
+        pid: input_pid,
+        sup_ep,
+    })
+}
+
+fn teardown_input_probe(probe: InputDriverProbe) {
+    let ep = Endpoint::from_bootstrap(probe.sup_ep);
+    send_driver_exit(&ep, INPUT_OP_EXIT);
+    let _ = ep.close();
+    reap_with_grace(probe.pid, SHUTDOWN_GRACE_TICKS);
+}
+
+fn start_compositor(
+    me: u64,
+    rbus: &mut RBusStack,
+    input_drv: Option<InputDriverProbe>,
+) -> Option<(u64, Option<u64>)> {
+    let Ok(spawned) = runtime::control([abi::SPAWN, abi::COMPOSITOR, 0, 0, 0, 0, 0, 0]) else {
+        if let Some(probe) = input_drv {
+            teardown_input_probe(probe);
+        }
+        return None;
+    };
+    let comp_pid = spawned[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, comp_pid, 0, 0, 0, 0, 0]) else {
+        if let Some(probe) = input_drv {
+            teardown_input_probe(probe);
+        }
+        kill_and_reap(comp_pid);
+        return None;
+    };
+    let (rbus_ui_ep, comp_ep) = (pair[0], pair[1]);
+
+    let (comp_input_ep, input_drv_pid) = match input_drv {
+        Some(probe) => match runtime::control([
+            abi::MOVE_ENDPOINT,
+            me,
+            probe.sup_ep,
+            comp_pid,
+            u64::from(ipc::READ | ipc::WRITE),
+            0,
+            0,
+            0,
+        ]) {
+            Ok(moved) => (moved[0], Some(probe.pid)),
+            Err(_) => {
+                teardown_input_probe(probe);
+                (0, None)
+            }
+        },
+        None => (0, None),
+    };
+
+    if runtime::control([
+        abi::START,
+        comp_pid,
+        comp_ep,
+        rbus.rbus_pid,
+        comp_input_ep,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_ui_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(comp_pid);
+        if let Some(inp_pid) = input_drv_pid {
+            reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
+        }
+        return None;
+    }
+
+    let attach_req = CallRequest {
+        service: String::from("broker"),
+        action: String::from("attach_ui"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("endpoint"), Value::U64(rbus_ui_ep)),
+            (String::from("pid"), Value::U64(comp_pid)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let attached = rbus
+        .client
+        .call(&attach_req)
+        .is_ok_and(|resp| resp.status.is_ok());
+    if !attached {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_ui_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(comp_pid);
+        if let Some(inp_pid) = input_drv_pid {
+            reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
+        }
+        return None;
+    }
+
+    Some((comp_pid, input_drv_pid))
+}
+
+fn shutdown_rbus_mcp_and_net(
+    rbus: Option<RBusStack>,
+    mcp: Option<McpStack>,
+    net: Option<NetStack>,
+    compositor_pid: Option<u64>,
+    input_drv_pid: Option<u64>,
+) {
+    // Drop supervisor's primary admin `RBusClient` first so `rbus-broker` closes every
+    // client endpoint (signaling `mcp-adapter` to send `OP_EXIT` to `virtio-vsock-drv`),
+    // sends `OP_EXIT` to `net-srv` (cascading to `virtio-net-drv` & `virtio-rng-drv`),
+    // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` to `virtio-input-drv`
+    // and releasing its GOP framebuffer cleanly), drops its `VfsClient` while `vfs-srv`
+    // is still live, and exits 0 cleanly.
+    if let Some(RBusStack { rbus_pid, client }) = rbus {
+        drop(client);
+        reap_with_grace(rbus_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(comp_pid) = compositor_pid {
+        reap_with_grace(comp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(inp_pid) = input_drv_pid {
+        reap_with_grace(inp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(McpStack { vsock_pid, mcp_pid }) = mcp {
+        reap_with_grace(mcp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(vsock_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(NetStack {
+        rng_pid,
+        net_drv_pid,
+        net_srv_pid,
+    }) = net
+    {
+        reap_with_grace(net_srv_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(net_drv_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(rng_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+}
+
+fn shutdown_vfs_stack(vfs: Option<VfsStack>) {
+    let Some(VfsStack {
+        blk_pid,
+        vfs_pid,
+        client,
+    }) = vfs
+    else {
+        return;
+    };
+    // Dropping the primary bootstrap VFS client closes its endpoint, triggering `vfs-srv`
+    // to sync `/`, send `OP_EXIT` to `virtio-blk-drv`, and exit cleanly.
+    drop(client);
+    reap_with_grace(vfs_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    me: u64,
+    shell_pid: u64,
+    channel: &Endpoint,
+    vfs: &mut Option<VfsStack>,
+    rbus: &mut Option<RBusStack>,
+    net_pids: Option<(u64, u64, u64)>,
+    input_drv_pid: Option<u64>,
+    services: ServiceEndpoints,
+    jobs: &mut Vec<u64>,
+    pending_rbus: &mut Vec<PendingRBusChild>,
+) {
+    loop {
+        match channel.receive() {
+            Ok(message) => {
+                let mut shell_dead = false;
+                let response = if message.sender() != shell_pid {
+                    control::Response {
+                        reply: control::status(supervisor::DENIED),
+                        shutdown: false,
+                    }
+                } else if let Ok(words) = abi::decode(message.payload()) {
+                    if !supervisor::validate_request(words) {
+                        if matches!(words[0], supervisor::EXEC_VMO | supervisor::SPAWN_RBUS) {
+                            // Close any VMO handles passed in a malformed launch frame.
+                            if words[1] != 0 {
+                                let _ = Vmo::from_handle(words[1]).close();
+                            }
+                            if words[4] != 0 {
+                                let _ = Vmo::from_handle(words[4]).close();
+                            }
+                        }
+                        control::Response {
+                            reply: control::status(supervisor::INVALID),
+                            shutdown: false,
+                        }
+                    } else {
+                        let mut ctrl = RuntimeControl {
+                            me,
+                            shell_pid,
+                            shell_channel_token: channel.token(),
+                            vfs,
+                            rbus,
+                            net_pids,
+                            input_drv_pid,
+                            services,
+                            jobs,
+                            pending_rbus,
+                            shell_dead: false,
+                        };
+                        let resp = control::handle(words, &mut ctrl);
+                        shell_dead = ctrl.shell_dead;
+                        resp
+                    }
+                } else {
+                    control::Response {
+                        reply: control::status(supervisor::INVALID),
+                        shutdown: false,
+                    }
+                };
+                if shell_dead {
+                    break;
+                }
+                let encoded = abi::encode(response.reply);
+                if let Ok(reply) = Message::new(message.correlation(), &encoded) {
+                    let _ = channel.send(&reply);
+                }
+                if response.shutdown {
+                    break;
+                }
+            }
+            Err(Error::Ipc(ipc::Error::WouldBlock)) => {
+                if try_reap(shell_pid) {
+                    break;
+                }
+                if matches!(
+                    runtime::wait_set(&[channel.token()], 20),
+                    Err(abi::Error::Closed)
+                ) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shutdown(
+    me: u64,
+    shell_pid: u64,
+    channel: Endpoint,
+    rbus: Option<RBusStack>,
+    mcp: Option<McpStack>,
+    net: Option<NetStack>,
+    compositor_pid: Option<u64>,
+    input_drv_pid: Option<u64>,
+    vfs: Option<VfsStack>,
+    mut jobs: Vec<u64>,
+    mut pending_rbus: Vec<PendingRBusChild>,
+) {
+    let deadline = runtime::clock().saturating_add(SHUTDOWN_GRACE_TICKS);
+    while !try_reap(shell_pid) {
+        if runtime::clock() >= deadline {
+            kill_and_reap(shell_pid);
+            break;
+        }
+        if matches!(
+            runtime::wait_set(&[channel.token()], 10),
+            Err(abi::Error::Closed)
+        ) {
+            // Yield so an exiting child finishes kernel exit accounting before reap.
+            let _ = runtime::clock();
+        }
+    }
+    let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
+    let _ = channel.close();
+
+    // Reap all remaining pending or background jobs before shutting down services.
+    for child in pending_rbus.drain(..) {
+        kill_and_reap(child.pid);
+    }
+    for pid in jobs.drain(..) {
+        kill_and_reap(pid);
+    }
+
+    shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
+    shutdown_vfs_stack(vfs);
+    reap_remaining(me);
+    let _ = runtime::control([abi::SHUTDOWN, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+fn reap_with_grace(pid: u64, grace_ticks: u64) {
+    let deadline = runtime::clock().saturating_add(grace_ticks);
+    while !try_reap(pid) {
+        if runtime::clock() >= deadline {
+            kill_and_reap(pid);
+            break;
+        }
+        let _ = runtime::clock();
+    }
+}
+
+fn try_reap(pid: u64) -> bool {
+    match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
+        Ok(_) | Err(abi::Error::NotFound) => true,
+        Err(_) => false,
+    }
+}
+
+fn kill_and_reap(pid: u64) {
+    let _ = runtime::control([abi::KILL, pid, 0, 0, 0, 0, 0, 0]);
+    let _ = runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]);
+}
+
+fn reap_remaining(me: u64) {
+    let Ok(info) = runtime::control([abi::INFO, 0, 0, 0, 0, 0, 0, 0]) else {
+        return;
+    };
+    let capacity = info[3].min(256);
+    for slot in 0..capacity {
+        let Ok(proc_info) = runtime::control([abi::PROCESS, slot, 0, 0, 0, 0, 0, 0]) else {
+            continue;
+        };
+        let pid = proc_info[0];
+        if pid != 0 && pid != me {
+            kill_and_reap(pid);
         }
     }
 }

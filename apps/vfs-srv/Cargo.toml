@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "rustic-vfs-srv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+native = []
+
+[dependencies]
+rustic-rusticfs = { path = "../../crates/rusticfs" }
+rustic-sdk = { path = "../../crates/sdk" }
+rustic-vfs = { path = "../../crates/vfs" }
+
+[[bin]]
+name = "vfs-srv"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

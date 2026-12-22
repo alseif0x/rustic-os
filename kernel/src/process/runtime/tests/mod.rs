@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-#[cfg(feature = "sdk-test")]
-mod block_access;
-#[cfg(feature = "sdk-test")]
-pub(crate) use block_access::verify as verify_block;
+mod block_ring3;
 mod execution;
 mod faults;
 mod ipc;
 mod loading;
-#[cfg(feature = "sdk-test")]
+mod nvme;
 mod sdk;
-#[cfg(feature = "sdk-test")]
-mod staged;
+mod vfs;
 use super::{Error, manager::Manager};
 use crate::arch::{Serial, memory::Memory};
+pub(crate) use block_ring3::verify as verify_block_ring3;
 use core::fmt::Write;
+pub(crate) use nvme::verify as verify_nvme;
 use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
+pub(crate) use vfs::verify as verify_vfs;
 
 core::arch::global_asm!(include_str!("../fixture.S"));
 unsafe extern "C" {
@@ -55,11 +54,21 @@ pub(crate) fn verify(memory: &mut Memory) {
     let preemptions = execution::verify(&mut manager, memory);
     let faults = faults::verify(&mut manager, memory);
     ipc::verify(&mut manager, memory);
-    #[cfg(feature = "sdk-test")]
     sdk::verify(&mut manager, memory);
     assert_eq!(memory.free_frames(), before);
     let mut serial = Serial::take().expect("process diagnostic owner");
-    writeln!(serial, "RUSTIC PROCESS_MEMORY slots={} peak_frames={peak_frames} metadata_bytes={} entry_stack_bytes=20480 oom_cases=3", CAPACITY, core::mem::size_of::<Manager>()).unwrap();
-    writeln!(serial, "RUSTIC PROCESS verified=1 ring=3 elf=1 preemptions={preemptions} isolated_faults={faults} repeats=16 reclaimed=1 abi=65536 free_before={before} free_after={}", memory.free_frames()).unwrap();
+    writeln!(
+        serial,
+        "RUSTIC PROCESS_MEMORY slots={} peak_frames={peak_frames} metadata_bytes={} entry_stack_bytes=20480 oom_cases=3",
+        CAPACITY,
+        core::mem::size_of::<Manager>()
+    )
+    .unwrap();
+    writeln!(
+        serial,
+        "RUSTIC PROCESS verified=1 ring=3 elf=1 syscall=1 fpu=1 preemptions={preemptions} isolated_faults={faults} repeats=16 reclaimed=1 abi=65536 free_before={before} free_after={}",
+        memory.free_frames()
+    )
+    .unwrap();
     serial.flush();
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fixed-capacity round robin; PID allocation is monotonic and fails on overflow.
-pub const CAPACITY: usize = 16;
+//! Quota-bounded round robin; PID allocation is monotonic and fails on overflow.
+use alloc::vec::Vec;
+
+pub const CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pid(pub u64);
@@ -44,7 +46,7 @@ struct Record {
 }
 
 pub struct Table {
-    slots: [Option<Record>; CAPACITY],
+    slots: Vec<Option<Record>>,
     next: u64,
     cursor: usize,
 }
@@ -58,24 +60,34 @@ impl Default for Table {
 impl Table {
     pub const fn new() -> Self {
         Self {
-            slots: [None; CAPACITY],
+            slots: Vec::new(),
             next: 1,
             cursor: CAPACITY - 1,
         }
     }
     pub fn create(&mut self) -> Result<(usize, Pid), Error> {
-        let slot = self
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Full)?;
+        let existing = self.slots.iter().position(Option::is_none);
+        if existing.is_none() && self.slots.len() >= CAPACITY {
+            return Err(Error::Full);
+        }
         let next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
         let pid = Pid(self.next);
         self.next = next;
-        self.slots[slot] = Some(Record {
+        let record = Some(Record {
             pid,
             state: State::Ready,
         });
+        let slot = match existing {
+            Some(slot) => {
+                self.slots[slot] = record;
+                slot
+            }
+            None => {
+                let slot = self.slots.len();
+                self.slots.push(record);
+                slot
+            }
+        };
         Ok((slot, pid))
     }
     /// Hold a newly created child until its owner finishes provisioning.
@@ -117,7 +129,7 @@ impl Table {
         }
         for distance in 1..=CAPACITY {
             let slot = (self.cursor + distance) % CAPACITY;
-            if let Some(record) = &mut self.slots[slot]
+            if let Some(Some(record)) = self.slots.get_mut(slot)
                 && record.state == State::Ready
             {
                 record.state = State::Running;
@@ -128,7 +140,8 @@ impl Table {
         Ok(None)
     }
     pub fn suspend(&mut self, pid: Pid) -> Result<(), Error> {
-        let record = self.slots[self.slot(pid)?].as_mut().unwrap();
+        let slot = self.slot(pid)?;
+        let record = self.slots[slot].as_mut().unwrap();
         if record.state != State::Running {
             return Err(Error::NotRunning);
         }
@@ -136,7 +149,8 @@ impl Table {
         Ok(())
     }
     pub fn finish(&mut self, pid: Pid, exit: Exit) -> Result<(), Error> {
-        let record = self.slots[self.slot(pid)?].as_mut().unwrap();
+        let slot = self.slot(pid)?;
+        let record = self.slots[slot].as_mut().unwrap();
         if matches!(record.state, State::Exited(_)) {
             return Err(Error::AlreadyExited);
         }
@@ -144,7 +158,8 @@ impl Table {
         Ok(())
     }
     pub fn block(&mut self, pid: Pid) -> Result<(), Error> {
-        let record = self.slots[self.slot(pid)?].as_mut().unwrap();
+        let slot = self.slot(pid)?;
+        let record = self.slots[slot].as_mut().unwrap();
         if record.state != State::Running {
             return Err(Error::NotRunning);
         }
@@ -152,7 +167,8 @@ impl Table {
         Ok(())
     }
     pub fn wake(&mut self, pid: Pid) -> Result<(), Error> {
-        let record = self.slots[self.slot(pid)?].as_mut().unwrap();
+        let slot = self.slot(pid)?;
+        let record = self.slots[slot].as_mut().unwrap();
         if record.state != State::Blocked {
             return Err(Error::NotBlocked);
         }

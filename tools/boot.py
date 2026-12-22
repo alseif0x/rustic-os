@@ -1,60 +1,65 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build and test the R0 UEFI image from the repository root."""
+"""Build and test the RusticOS UEFI image from the repository root."""
 import argparse
-from pathlib import Path
-import subprocess
-import sys
-from boot_support.image import DEFAULT_MEMORY_MIB, MAX_MEMORY_MIB, MEMORY_PROFILES, build, memory_supported
+from boot_support import gui_launcher
+from boot_support.image import DEFAULT_MEMORY_MIB, MAX_MEMORY_MIB, build, memory_supported
 from boot_support.runner import run, suite
 from boot_support.scenarios import MODES
 
-# Disposable V7 workspace harnesses. `test` runs them after the reference suite;
-# CI runs them as their own job (`v7`) so neither job outgrows its time budget.
-V7_HARNESSES = ("v7_read_test.py", "v7_launch_test.py", "v7_adopt_test.py", "v7_corrupt_test.py", "v7_write_test.py",
-                "v7_retention_test.py", "v7_faults_test.py", "v7_admission_test.py",
-                "v7_authority_test.py", "v7_migration_test.py", "v7_capacity_test.py")
-CAPACITY_HARNESSES = ("capacity_topology_test.py",)
-
-
-def run_v7_harnesses():
-    root = Path(__file__).resolve().parent.parent
-    for harness in V7_HARNESSES:
-        subprocess.run([sys.executable, str(root / "tools" / harness)], cwd=root, check=True)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["image", "run", "test", "v7"])
+    parser.add_argument("action", choices=["image", "run", "test", "gui"])
     parser.add_argument("--mode", choices=MODES, default="ok")
-    parser.add_argument("--memory", type=int, default=DEFAULT_MEMORY_MIB,
-                        help=f"guest RAM in MiB, 256..{MAX_MEMORY_MIB} in 256 MiB steps (#48); the "
-                             "reference `test` suite and the terminal/recovery harnesses remain "
-                             f"{DEFAULT_MEMORY_MIB} MiB")
+    parser.add_argument(
+        "--display",
+        choices=["auto", "gtk", "sdl", "vnc"],
+        default="auto",
+        help="display backend for `gui` action (auto prefers gtk -> sdl -> vnc)",
+    )
+    parser.add_argument(
+        "--vnc-port",
+        type=int,
+        default=5900,
+        help="TCP port for VNC display when using `gui` with vnc backend (default: 5900)",
+    )
+    parser.add_argument(
+        "--memory",
+        type=int,
+        default=DEFAULT_MEMORY_MIB,
+        help=f"guest RAM in MiB, 256..{MAX_MEMORY_MIB} in 256 MiB steps (#48); the "
+        f"reference `test` suite stays at {DEFAULT_MEMORY_MIB} MiB",
+    )
     parser.add_argument("--timeout", type=float, default=30)
-    parser.add_argument("--skip-v7", action="store_true",
-                        help="with `test`, run only the reference suite; `v7` runs the V7 harnesses alone")
     args = parser.parse_args()
     if not 1 <= args.timeout <= 120:
         parser.error("timeout must be between 1 and 120 seconds")
-    # The terminal and recovery harnesses own their own QEMU invocation and stay
-    # at the reference size. Refuse a profile those paths cannot honor instead of
-    # writing a memory_mib that the boot never used. `image.build` enforces the
-    # same rule for any caller.
-    fixed = args.action == "test" or not memory_supported(args.mode, args.memory)
+    if args.action == "gui" and not 5900 <= args.vnc_port <= 65535:
+        parser.error("--vnc-port must be between 5900 and 65535")
+    effective_mode = "desktop" if args.action == "gui" else args.mode
+    fixed = args.action == "test" or not memory_supported(effective_mode, args.memory)
     if args.memory != DEFAULT_MEMORY_MIB and fixed:
-        parser.error(f"--memory {args.memory} is not available for `{args.action} --mode {args.mode}`; "
-                     "use tools/memory_profiles_test.py or `run --mode ok|block-*`")
+        parser.error(
+            f"--memory {args.memory} is not available for `{args.action} --mode {effective_mode}`; "
+            "use tools/memory_profiles_test.py or `run --mode ok|block-*|shell`"
+        )
     if args.action == "image":
         print(build(args.mode, args.memory))
     elif args.action == "run":
         result = run(build(args.mode, args.memory), args.timeout, memory=args.memory)
         print(result)
-        raise SystemExit({"success": 0, "panic": 1, "fatal": 1, "exception": 1, "timeout": 124}.get(result["outcome"], 2))
-    elif args.action == "v7":
-        run_v7_harnesses()
+        raise SystemExit(
+            {"success": 0, "panic": 1, "fatal": 1, "exception": 1, "timeout": 124}.get(
+                result["outcome"], 2
+            )
+        )
+    elif args.action == "gui":
+        raise SystemExit(
+            gui_launcher.run(
+                display=args.display,
+                vnc_port=args.vnc_port,
+                memory=args.memory,
+            )
+        )
     else:
         suite(args.timeout)
-        for harness in CAPACITY_HARNESSES:
-            root = Path(__file__).resolve().parent.parent
-            subprocess.run([sys.executable, str(root / "tools" / harness)], cwd=root, check=True)
-        if not args.skip_v7:
-            run_v7_harnesses()

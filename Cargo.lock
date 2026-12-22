@@ -80,35 +80,62 @@ name = "rustic-abi"
 version = "0.1.0"
 
 [[package]]
-name = "rustic-block-probe"
+name = "rustic-browser-tab"
 version = "0.1.0"
 dependencies = [
- "rustic-file-service",
- "rustic-fs",
  "rustic-sdk",
+ "rustic-ui",
+ "rustic-web",
 ]
 
 [[package]]
-name = "rustic-file-server"
+name = "rustic-compositor"
 version = "0.1.0"
 dependencies = [
- "rustic-file-service",
- "rustic-fs",
  "rustic-sdk",
+ "rustic-ui",
 ]
 
 [[package]]
-name = "rustic-file-service"
+name = "rustic-crypto"
 version = "0.1.0"
 dependencies = [
- "rustic-abi",
- "rustic-fs",
  "sha2",
 ]
 
 [[package]]
-name = "rustic-fs"
+name = "rustic-desktop-term"
 version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+ "rustic-ui",
+]
+
+[[package]]
+name = "rustic-disk-probe"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-edit"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-fat32"
+version = "0.1.0"
+
+[[package]]
+name = "rustic-guest-agent"
+version = "0.1.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+]
 
 [[package]]
 name = "rustic-kernel"
@@ -120,11 +147,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-mcp-adapter"
+version = "0.1.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-mkfs"
+version = "0.1.0"
+dependencies = [
+ "rustic-crypto",
+ "rustic-pkg",
+ "rustic-rusticfs",
+]
+
+[[package]]
+name = "rustic-net"
+version = "0.1.0"
+
+[[package]]
+name = "rustic-net-srv"
+version = "0.1.0"
+dependencies = [
+ "rustic-crypto",
+ "rustic-net",
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-nvme-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-pkg"
+version = "0.1.0"
+dependencies = [
+ "rustic-crypto",
+ "sha2",
+]
+
+[[package]]
+name = "rustic-rbus"
+version = "0.1.0"
+
+[[package]]
+name = "rustic-rbus-broker"
+version = "0.1.0"
+dependencies = [
+ "rustic-net",
+ "rustic-pkg",
+ "rustic-rbus",
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-rusticfs"
+version = "0.1.0"
+
+[[package]]
 name = "rustic-sdk"
 version = "0.1.0"
 dependencies = [
  "rustic-abi",
- "sha2",
+ "rustic-rbus",
+ "rustic-vfs",
 ]
 
 [[package]]
@@ -139,8 +230,6 @@ name = "rustic-shell"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
- "rustic-tasks-client",
- "rustic-tasks-contract",
 ]
 
 [[package]]
@@ -148,47 +237,67 @@ name = "rustic-supervisor"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
- "rustic-tasks-contract",
 ]
 
 [[package]]
-name = "rustic-tasks"
+name = "rustic-ui"
+version = "0.1.0"
+
+[[package]]
+name = "rustic-vfs"
+version = "0.1.0"
+dependencies = [
+ "rustic-fat32",
+ "rustic-rusticfs",
+]
+
+[[package]]
+name = "rustic-vfs-srv"
+version = "0.1.0"
+dependencies = [
+ "rustic-rusticfs",
+ "rustic-sdk",
+ "rustic-vfs",
+]
+
+[[package]]
+name = "rustic-virtio-blk-drv"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
- "rustic-tasks-contract",
 ]
 
 [[package]]
-name = "rustic-tasks-client"
+name = "rustic-virtio-input-drv"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
- "rustic-tasks-contract",
- "sha2",
 ]
 
 [[package]]
-name = "rustic-tasks-contract"
-version = "0.1.0"
-
-[[package]]
-name = "rustic-utility"
+name = "rustic-virtio-net-drv"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",
- "rustic-tasks-client",
- "rustic-tasks-contract",
 ]
 
 [[package]]
-name = "rustic-volume"
+name = "rustic-virtio-rng-drv"
 version = "0.1.0"
 dependencies = [
- "rustic-abi",
- "rustic-fs",
- "sha2",
+ "rustic-sdk",
 ]
+
+[[package]]
+name = "rustic-virtio-vsock-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-web"
+version = "0.1.0"
 
 [[package]]
 name = "sha2"

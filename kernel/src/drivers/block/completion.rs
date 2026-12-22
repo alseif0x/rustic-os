@@ -12,15 +12,14 @@ impl Device {
     pub(crate) fn poll_request(
         &mut self,
         data: &mut [u8],
-        _request: u64,
+        request: u64,
     ) -> Option<Result<(), Error>> {
         let pending = self.pending.as_mut()?;
         assert!(data.len() >= pending.length);
         let device_status = self.transport.read8(18);
         if device_status != 7 {
-            #[cfg(feature = "sdk-test")]
             super::diagnostics::Completion {
-                request: _request,
+                request,
                 kind: pending.kind,
                 started: pending.budget.started(),
                 now: ticks(),
@@ -47,10 +46,9 @@ impl Device {
             ) as u32;
             let status = self.dma.read(base + 528, 1) as u8;
             let result = Layout::completed(self.index, observed, id, status);
-            #[cfg(feature = "sdk-test")]
             if let Err(error) = result {
                 super::diagnostics::Completion {
-                    request: _request,
+                    request,
                     kind: pending.kind,
                     started: pending.budget.started(),
                     now: ticks(),
@@ -79,9 +77,8 @@ impl Device {
         }
         let now = ticks();
         if pending.budget.expired_pending(now) {
-            #[cfg(feature = "sdk-test")]
             super::diagnostics::Completion {
-                request: _request,
+                request,
                 kind: pending.kind,
                 started: pending.budget.started(),
                 now,

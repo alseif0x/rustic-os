@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Isolated Ring-3 bare-metal PCIe NVMe 1.4 controller driver.
+//!
+//! Uses exclusively `rustic_sdk::hw::{PciDevice, MmioBar, DmaBuffer}` under
+//! `#![forbid(unsafe_code)]`, claiming any PCIe NVMe controller via
+//! `PCI_MATCH_CLASS` (`01:08`) without hardcoding vendor IDs.
+
+use alloc::vec;
+use core::sync::atomic::{Ordering, fence};
+use rustic_sdk::{
+    abi::{hw as hw_abi, runtime as rt_abi},
+    hw::{self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MmioBar, PciDevice},
+    runtime as sdk_runtime,
+    vmo::VmoMapping,
+};
+
+use crate::protocol::{
+    ADMIN_CQ_OFFSET, ADMIN_QID, ADMIN_SQ_OFFSET, CC_EN, CC_ENABLE_NVM, CC_SHN_MASK, CC_SHN_NORMAL,
+    CQE_BYTES, CSTS_CFS, CSTS_RDY, CSTS_SHST_COMPLETE, CSTS_SHST_MASK, Capabilities, Cqe,
+    DATA_BUF_OFFSET, DEFAULT_NSID, DMA_PAGES, IDENTIFY_BUF_OFFSET, IO_CQ_OFFSET, IO_QID,
+    IO_SQ_OFFSET, MAX_PCI_SCAN_INDEX, MIN_BAR0_BYTES, NVME_CLASS_SUBCLASS, PAGE_BYTES,
+    QUEUE_ENTRIES, QUEUE_SIZE_ZERO_BASED, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
+    REG_INTMS, SECTOR_BYTES, SQE_BYTES, STATUS_IO, STATUS_TIMEOUT, Sqe, decode_identify_namespace,
+    doorbell_offset, encode_aqa, validate_io_bounds,
+};
+
+const CTRL_POLL_BUDGET: usize = 2_000_000;
+const FAST_SPIN_BUDGET: usize = 200_000;
+const SLOW_SPIN_BUDGET: usize = 20_000_000;
+const IO_WAIT_TICKS: u64 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverError {
+    NotFound,
+    Hardware,
+    Protocol,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QueuePair {
+    sq_offset: usize,
+    cq_offset: usize,
+    sq_doorbell: usize,
+    cq_doorbell: usize,
+    sq_tail: u16,
+    cq_head: u16,
+    cq_phase: bool,
+    next_cid: u16,
+}
+
+impl QueuePair {
+    const fn new(
+        sq_offset: usize,
+        cq_offset: usize,
+        sq_doorbell: usize,
+        cq_doorbell: usize,
+    ) -> Self {
+        Self {
+            sq_offset,
+            cq_offset,
+            sq_doorbell,
+            cq_doorbell,
+            sq_tail: 0,
+            cq_head: 0,
+            cq_phase: true,
+            next_cid: 1,
+        }
+    }
+
+    fn alloc_cid(&mut self) -> u16 {
+        let cid = self.next_cid;
+        self.next_cid = self.next_cid.wrapping_add(1).max(1);
+        cid
+    }
+
+    fn submit_and_wait(
+        &mut self,
+        bar0: &MmioBar,
+        dma: &DmaBuffer,
+        sqe: Sqe,
+        expected_cid: u16,
+        wait_token: Option<u64>,
+    ) -> Result<Cqe, u64> {
+        let sqe_off = self.sq_offset + usize::from(self.sq_tail) * SQE_BYTES;
+        for (idx, &dword) in sqe.dwords.iter().enumerate() {
+            dma.write32(sqe_off + idx * 4, dword)
+                .map_err(|_| STATUS_IO)?;
+        }
+
+        self.sq_tail = (self.sq_tail + 1) % QUEUE_ENTRIES;
+        fence(Ordering::SeqCst);
+        bar0.write32(self.sq_doorbell, u32::from(self.sq_tail))
+            .map_err(|_| STATUS_IO)?;
+
+        let cqe_off = self.cq_offset + usize::from(self.cq_head) * CQE_BYTES;
+        let expected_phase = u32::from(self.cq_phase);
+
+        let mut dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+        if ((dw3 >> 16) & 1) != expected_phase {
+            for _ in 0..FAST_SPIN_BUDGET {
+                dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+                if ((dw3 >> 16) & 1) == expected_phase {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        if ((dw3 >> 16) & 1) != expected_phase {
+            if let Some(token) = wait_token {
+                let deadline = sdk_runtime::clock().saturating_add(IO_WAIT_TICKS);
+                while ((dw3 >> 16) & 1) != expected_phase {
+                    let now = sdk_runtime::clock();
+                    if now >= deadline {
+                        break;
+                    }
+                    match sdk_runtime::wait_set(&[token], 1) {
+                        Ok(()) => {
+                            if sdk_runtime::clock() == now {
+                                core::hint::spin_loop();
+                            }
+                        }
+                        Err(rt_abi::Error::Closed) => break,
+                        Err(_) => core::hint::spin_loop(),
+                    }
+                    dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+                }
+            } else {
+                for _ in 0..SLOW_SPIN_BUDGET {
+                    dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+                    if ((dw3 >> 16) & 1) == expected_phase {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+        }
+
+        if ((dw3 >> 16) & 1) != expected_phase {
+            return Err(STATUS_TIMEOUT);
+        }
+        fence(Ordering::SeqCst);
+
+        let dw0 = dma.read32(cqe_off).map_err(|_| STATUS_IO)?;
+        let dw1 = dma.read32(cqe_off + 4).map_err(|_| STATUS_IO)?;
+        let dw2 = dma.read32(cqe_off + 8).map_err(|_| STATUS_IO)?;
+        let cqe = Cqe::from_dwords([dw0, dw1, dw2, dw3]);
+
+        self.cq_head = (self.cq_head + 1) % QUEUE_ENTRIES;
+        if self.cq_head == 0 {
+            self.cq_phase = !self.cq_phase;
+        }
+        bar0.write32(self.cq_doorbell, u32::from(self.cq_head))
+            .map_err(|_| STATUS_IO)?;
+
+        if cqe.cid != expected_cid || !cqe.is_success() {
+            return Err(STATUS_IO);
+        }
+        Ok(cqe)
+    }
+}
+
+pub struct NvmeDriver {
+    dev: PciDevice,
+    bar0: Option<MmioBar>,
+    dma: DmaBuffer,
+    _admin_q: QueuePair,
+    io_q: QueuePair,
+    sectors: u64,
+}
+
+impl NvmeDriver {
+    /// Claims and initializes the first PCIe NVMe controller (class `01:08`).
+    pub fn open() -> Result<Self, DriverError> {
+        for index in 0..MAX_PCI_SCAN_INDEX {
+            let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, NVME_CLASS_SUBCLASS, index) {
+                Ok(device) => device,
+                Err(hw::Error::NotFound | hw::Error::Denied) => break,
+                Err(_) => continue,
+            };
+            match Self::init_controller(dev) {
+                Ok(driver) => return Ok(driver),
+                Err(_) => continue,
+            }
+        }
+        Err(DriverError::NotFound)
+    }
+
+    fn init_controller(dev: PciDevice) -> Result<Self, DriverError> {
+        if dev
+            .enable(ENABLE_MEM | ENABLE_BUS_MASTER | DISABLE_INTX)
+            .is_err()
+        {
+            let _ = dev.release();
+            return Err(DriverError::Hardware);
+        }
+
+        let bar0 = match dev.map_bar(0) {
+            Ok(bar) if bar.len() >= MIN_BAR0_BYTES => bar,
+            _ => {
+                let _ = dev.release();
+                return Err(DriverError::Hardware);
+            }
+        };
+
+        let setup = (|| -> Result<(DmaBuffer, QueuePair, QueuePair, u64), DriverError> {
+            let cap_raw = bar0.read64(REG_CAP).map_err(|_| DriverError::Hardware)?;
+            let cap = Capabilities::decode(cap_raw);
+            if !cap.supports_4k_pages()
+                || !cap.supports_nvm_command_set()
+                || cap.max_queue_entries() < u32::from(QUEUE_ENTRIES)
+            {
+                return Err(DriverError::Protocol);
+            }
+
+            let admin_sq_db = doorbell_offset(ADMIN_QID, false, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+            let admin_cq_db = doorbell_offset(ADMIN_QID, true, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+            let io_sq_db = doorbell_offset(IO_QID, false, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+            let io_cq_db = doorbell_offset(IO_QID, true, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+
+            // 1. Disable controller (`CC.EN = 0`) and wait until `CSTS.RDY == 0`.
+            let cc = bar0.read32(REG_CC).map_err(|_| DriverError::Hardware)?;
+            if cc & CC_EN != 0 {
+                bar0.write32(REG_CC, cc & !CC_EN)
+                    .map_err(|_| DriverError::Hardware)?;
+            }
+            poll_csts_ready(&bar0, false)?;
+
+            // Mask legacy/MSI interrupts since Ring-3 polls CQ completions.
+            bar0.write32(REG_INTMS, 0xffff_ffff)
+                .map_err(|_| DriverError::Hardware)?;
+
+            // 2. Allocate contiguous 6-page (24 KiB) zeroed DMA buffer and program Admin queues.
+            let dma = DmaBuffer::alloc(DMA_PAGES).map_err(|_| DriverError::Hardware)?;
+            let dma_phys = dma.phys();
+
+            let aqa =
+                encode_aqa(QUEUE_ENTRIES, QUEUE_ENTRIES).map_err(|_| DriverError::Protocol)?;
+            bar0.write32(REG_AQA, aqa)
+                .map_err(|_| DriverError::Hardware)?;
+            bar0.write64(REG_ASQ, dma_phys + ADMIN_SQ_OFFSET as u64)
+                .map_err(|_| DriverError::Hardware)?;
+            bar0.write64(REG_ACQ, dma_phys + ADMIN_CQ_OFFSET as u64)
+                .map_err(|_| DriverError::Hardware)?;
+            fence(Ordering::SeqCst);
+
+            // 3. Enable controller (`EN=1, MPS=0, IOSQES=6, IOCQES=4`) and wait `CSTS.RDY == 1`.
+            bar0.write32(REG_CC, CC_ENABLE_NVM)
+                .map_err(|_| DriverError::Hardware)?;
+            poll_csts_ready(&bar0, true)?;
+
+            let mut admin_q =
+                QueuePair::new(ADMIN_SQ_OFFSET, ADMIN_CQ_OFFSET, admin_sq_db, admin_cq_db);
+            let io_q = QueuePair::new(IO_SQ_OFFSET, IO_CQ_OFFSET, io_sq_db, io_cq_db);
+
+            // 4. Identify Controller (CNS = 1).
+            let identify_phys = dma_phys + IDENTIFY_BUF_OFFSET as u64;
+            let cid = admin_q.alloc_cid();
+            admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::identify_controller(cid, identify_phys),
+                    cid,
+                    None,
+                )
+                .map_err(|_| DriverError::Hardware)?;
+
+            // 5. Identify Namespace 1 (CNS = 0) and validate 512-byte LBA format.
+            let cid = admin_q.alloc_cid();
+            admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::identify_namespace(cid, DEFAULT_NSID, identify_phys),
+                    cid,
+                    None,
+                )
+                .map_err(|_| DriverError::Hardware)?;
+
+            let mut ns_buf = vec![0u8; PAGE_BYTES];
+            dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut ns_buf)
+                .map_err(|_| DriverError::Hardware)?;
+            let geom = decode_identify_namespace(&ns_buf).map_err(|_| DriverError::Protocol)?;
+            if geom.lba_bytes as usize != SECTOR_BYTES {
+                return Err(DriverError::Protocol);
+            }
+
+            // 6. Create I/O Completion Queue (qid = 1) and I/O Submission Queue (qid = 1).
+            let cid = admin_q.alloc_cid();
+            admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::create_io_cq(
+                        cid,
+                        IO_QID,
+                        QUEUE_SIZE_ZERO_BASED,
+                        dma_phys + IO_CQ_OFFSET as u64,
+                    ),
+                    cid,
+                    None,
+                )
+                .map_err(|_| DriverError::Hardware)?;
+
+            let cid = admin_q.alloc_cid();
+            admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::create_io_sq(
+                        cid,
+                        IO_QID,
+                        IO_QID,
+                        QUEUE_SIZE_ZERO_BASED,
+                        dma_phys + IO_SQ_OFFSET as u64,
+                    ),
+                    cid,
+                    None,
+                )
+                .map_err(|_| DriverError::Hardware)?;
+
+            Ok((dma, admin_q, io_q, geom.nsze))
+        })();
+
+        match setup {
+            Ok((dma, admin_q, io_q, sectors)) => Ok(Self {
+                dev,
+                bar0: Some(bar0),
+                dma,
+                _admin_q: admin_q,
+                io_q,
+                sectors,
+            }),
+            Err(err) => {
+                let _ = disable_controller(&bar0);
+                let _ = dev.release();
+                Err(err)
+            }
+        }
+    }
+
+    pub const fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    pub fn read(
+        &mut self,
+        sector: u64,
+        count: u64,
+        vmo_offset: u64,
+        mapping: &mut VmoMapping,
+        wait_token: Option<u64>,
+    ) -> Result<(), u64> {
+        let slice = mapping.as_mut_slice().ok_or(STATUS_IO)?;
+        let (offset, byte_len) =
+            validate_io_bounds(self.sectors, sector, count, vmo_offset, slice.len())?;
+        let bar0 = self.bar0.as_ref().ok_or(STATUS_IO)?;
+        let data_phys = self.dma.phys() + DATA_BUF_OFFSET as u64;
+        let cid = self.io_q.alloc_cid();
+        let sqe = Sqe::nvm_read(cid, DEFAULT_NSID, sector, count as u16, data_phys)
+            .map_err(|_| STATUS_IO)?;
+        self.io_q
+            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token)?;
+        dma_copy_from(
+            &self.dma,
+            DATA_BUF_OFFSET,
+            &mut slice[offset..offset + byte_len],
+        )
+    }
+
+    pub fn write(
+        &mut self,
+        sector: u64,
+        count: u64,
+        vmo_offset: u64,
+        mapping: &VmoMapping,
+        wait_token: Option<u64>,
+    ) -> Result<(), u64> {
+        let slice = mapping.as_slice();
+        let (offset, byte_len) =
+            validate_io_bounds(self.sectors, sector, count, vmo_offset, slice.len())?;
+        dma_copy_to(
+            &self.dma,
+            DATA_BUF_OFFSET,
+            &slice[offset..offset + byte_len],
+        )?;
+        let bar0 = self.bar0.as_ref().ok_or(STATUS_IO)?;
+        let data_phys = self.dma.phys() + DATA_BUF_OFFSET as u64;
+        let cid = self.io_q.alloc_cid();
+        let sqe = Sqe::nvm_write(cid, DEFAULT_NSID, sector, count as u16, data_phys)
+            .map_err(|_| STATUS_IO)?;
+        self.io_q
+            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token)?;
+        Ok(())
+    }
+
+    pub fn flush(&mut self, wait_token: Option<u64>) -> Result<(), u64> {
+        let bar0 = self.bar0.as_ref().ok_or(STATUS_IO)?;
+        let cid = self.io_q.alloc_cid();
+        let sqe = Sqe::nvm_flush(cid, DEFAULT_NSID);
+        self.io_q
+            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token)?;
+        Ok(())
+    }
+
+    /// Performs NVMe 1.4 normal shutdown (`CC.SHN = 1`, polls `CSTS.SHST == 2`),
+    /// disables `CC.EN = 0`, drops BAR0, and releases the exclusive PCIe claim.
+    pub fn shutdown(mut self) -> Result<(), DriverError> {
+        if let Some(bar0) = self.bar0.take() {
+            let _ = normal_shutdown(&bar0);
+            let _ = disable_controller(&bar0);
+            fence(Ordering::SeqCst);
+        }
+        self.dev.release().map_err(|_| DriverError::Hardware)
+    }
+}
+
+fn poll_csts_ready(bar0: &MmioBar, expect_ready: bool) -> Result<(), DriverError> {
+    for _ in 0..CTRL_POLL_BUDGET {
+        let csts = bar0.read32(REG_CSTS).map_err(|_| DriverError::Hardware)?;
+        if csts & CSTS_CFS != 0 {
+            return Err(DriverError::Hardware);
+        }
+        let is_ready = (csts & CSTS_RDY) != 0;
+        if is_ready == expect_ready {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(DriverError::Hardware)
+}
+
+fn normal_shutdown(bar0: &MmioBar) -> Result<(), DriverError> {
+    let cc = bar0.read32(REG_CC).map_err(|_| DriverError::Hardware)?;
+    bar0.write32(REG_CC, (cc & !CC_SHN_MASK) | CC_SHN_NORMAL)
+        .map_err(|_| DriverError::Hardware)?;
+    for _ in 0..CTRL_POLL_BUDGET {
+        let csts = bar0.read32(REG_CSTS).map_err(|_| DriverError::Hardware)?;
+        if (csts & CSTS_SHST_MASK) == CSTS_SHST_COMPLETE {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(DriverError::Hardware)
+}
+
+fn disable_controller(bar0: &MmioBar) -> Result<(), DriverError> {
+    let cc = bar0.read32(REG_CC).map_err(|_| DriverError::Hardware)?;
+    bar0.write32(REG_CC, cc & !CC_EN)
+        .map_err(|_| DriverError::Hardware)?;
+    poll_csts_ready(bar0, false)
+}
+
+fn dma_copy_from(dma: &DmaBuffer, mut offset: usize, mut dst: &mut [u8]) -> Result<(), u64> {
+    while !dst.is_empty() && !offset.is_multiple_of(8) {
+        dst[0] = dma.read8(offset).map_err(|_| STATUS_IO)?;
+        offset += 1;
+        dst = &mut dst[1..];
+    }
+    while dst.len() >= 8 {
+        let word = dma.read64(offset).map_err(|_| STATUS_IO)?;
+        dst[..8].copy_from_slice(&word.to_le_bytes());
+        offset += 8;
+        dst = &mut dst[8..];
+    }
+    for byte in dst {
+        *byte = dma.read8(offset).map_err(|_| STATUS_IO)?;
+        offset += 1;
+    }
+    Ok(())
+}
+
+fn dma_copy_to(dma: &DmaBuffer, mut offset: usize, mut src: &[u8]) -> Result<(), u64> {
+    while !src.is_empty() && !offset.is_multiple_of(8) {
+        dma.write8(offset, src[0]).map_err(|_| STATUS_IO)?;
+        offset += 1;
+        src = &src[1..];
+    }
+    while src.len() >= 8 {
+        let word = u64::from_le_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ]);
+        dma.write64(offset, word).map_err(|_| STATUS_IO)?;
+        offset += 8;
+        src = &src[8..];
+    }
+    for &byte in src {
+        dma.write8(offset, byte).map_err(|_| STATUS_IO)?;
+        offset += 1;
+    }
+    Ok(())
+}

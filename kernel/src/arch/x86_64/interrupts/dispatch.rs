@@ -9,13 +9,43 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub(crate) const VECTOR_PING: u8 = 253;
+pub(crate) const VECTOR_TLB_SHOOTDOWN: u8 = 254;
+pub(crate) const VECTOR_LAPIC_SPURIOUS: u8 = 255;
+
 pub(super) static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PING_ACKS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAPIC_SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: Unique assembly entry symbol. Stub supplies an aligned live frame and
 // preserves all GPRs, DF, IF and the target's no-SIMD ABI. User transitions use the scoped exchange bridge.
 #[unsafe(no_mangle)]
 extern "C" fn rustic_interrupt(frame: &mut Frame) {
+    // Handle LAPIC IPI and spurious vectors first so APs never touch PIC or BSP user bridge state.
+    if frame.vector == u64::from(VECTOR_PING) {
+        if let Some(cpu) = super::super::percpu::current() {
+            cpu.ping_ipis.fetch_add(1, Ordering::Relaxed);
+        }
+        super::super::apic::eoi();
+        PING_ACKS.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if frame.vector == u64::from(VECTOR_TLB_SHOOTDOWN) {
+        super::super::smp::handle_tlb_shootdown_ipi();
+        if let Some(cpu) = super::super::percpu::current() {
+            cpu.tlb_shootdowns.fetch_add(1, Ordering::Relaxed);
+        }
+        super::super::apic::eoi();
+        SHOOTDOWN_ACKS.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if frame.vector == u64::from(VECTOR_LAPIC_SPURIOUS) {
+        // Spurious LAPIC interrupts must never trigger an EOI write.
+        LAPIC_SPURIOUS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if (32..=47).contains(&frame.vector) {
         if !pic::acknowledge(frame.vector) {
             SPURIOUS.fetch_add(1, Ordering::Relaxed);

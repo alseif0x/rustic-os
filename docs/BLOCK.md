@@ -2,13 +2,9 @@
 
 # Bounded block storage
 
-Implemented for #35, before a filesystem or storage service. The kernel can discover the dedicated R0 virtual disk, read/write one sector, flush, reject invalid requests and reclaim DMA memory after a confirmed reset. Filesystem policy remains outside this driver. #44 now adds [bounded user-mode access](BLOCK-ACCESS.md) and SDK clients above it.
+> **Architecture v2 note (2026-12-22):** This document records the verified M0 kernel `virtio-blk` legacy-PCI baseline. In **M1**, PCIe ECAM/MSI-X and Ring-3 driver isolation replace the fixed-PCI kernel driver with a Ring-3 modern VirtIO 1.0 `virtio-blk` driver ([ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md)); in **M2**, Ring-3 VFS + `RusticFS` CoW + `FAT32` layer above it ([ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md)). Historical pre-redesign v5/v6/v7 storage and delayed-device harnesses are preserved in `archive/pre-redesign-v7` (`b92e91e`).
 
-The `block-user` journey also mounts a v6 workspace volume: role 14 of `block-probe`
-reads a host-provisioned 16 KiB artifact in 4 KiB ranges and leaves a 64-bit FNV
-digest in the sector before the volume, which the host recomputes from its own copy
-and cross-checks with the independent v6 reader (`tools/boot_support/workspace_evidence.py`).
-The mode's timeout floor is 90 s because the mount costs 96 real block requests and the guest's tracked write commits a whole generation.
+Implemented for #35, before a filesystem or storage service. The kernel can discover the dedicated R0 virtual disk, read/write one sector, flush, reject invalid requests and reclaim DMA memory after a confirmed reset. Filesystem policy remains outside this driver. #44 added [bounded user-mode access](BLOCK-ACCESS.md) and SDK clients above it.
 
 ## Transport decision and reference device
 
@@ -93,16 +89,8 @@ The isolated worker uses the same trusted disk runner. Its logical per-file limi
 
 The `sdk-test` image emits `RUSTIC BLOCK_FAILURE` only when a completion or start fails. Completion records retain the broker request ID (zero for direct kernel fixtures), operation kind, error, start/current tick, poll count, expected/observed ring index, device status and any observed descriptor/status byte. Start records include the owner, request, operation and sector. Payloads, DMA addresses and grant tokens are excluded. The driver owns these observations; the file server gains no UART authority.
 
-The timeout fixture must show an uncompleted request reaching 500 ticks or the 5,000,000 consecutive stalled-poll limit. Diagnostics retain total and stalled polls separately. The error fixture must show the actual device I/O and unsupported statuses. Missing or inconsistent diagnostics fail acceptance. A completed request is still examined before the deadline, so an already completed I/O may succeed after delayed polling; holding completion observation is not equivalent to delaying the device itself. See [recovery failure evidence](FILE-RECOVERY.md#unexpected-failures-and-retained-evidence) for how these records help investigate an uncertain mutation.
+The timeout fixture must show an uncompleted request reaching 500 ticks or the 5,000,000 consecutive stalled-poll limit. Diagnostics retain total and stalled polls separately. The error fixture must show the actual device I/O and unsupported statuses. Missing or inconsistent diagnostics fail acceptance. A completed request is still examined before the deadline, so an already completed I/O may succeed after delayed polling; holding completion observation is not equivalent to delaying the device itself.
 
-## Delayed-device regression
+## Architecture v2 Evolution
 
-`python3 tools/latency_test.py` owns two fixed cases and their disposable disks. A [QEMU blkdebug breakpoint](https://www.qemu.org/docs/master/devel/testing/blkdebug.html) suspends the actual first data-publication FLUSH of a tracked replacement. With a 0.6-second suspension, the replacement must commit once, retain its receipt, preserve the other file and return resource counts to baseline. With a six-second suspension, the driver must record the 500-tick timeout while the backend is still suspended; after resumption the caller must receive `Uncertain`, and explicit file-service restart must recover the previous content with no new receipt. The raw disk oracle independently checks content, version and receipt consistency after shutdown.
-
-The reference guest retains its VirtIO block interface. A separate 16 MiB host QEMU exports the dedicated disk over a private Unix NBD socket and owns the breakpoint. Its independent QMP connection can resume storage even when guest reset is draining I/O. Holding an in-process QEMU breakpoint beyond guest timeout can block the same monitor needed to resume it; that unsuccessful experiment is not accepted recovery evidence. No TCP listener, model, guest diagnostic delay or automatic write retry is involved. Report this topology explicitly, separately from ordinary direct-file R0 boots and performance measurements.
-
-Exploratory comparison used the previous instrumented 25-tick ELF `dcf4421c9448e68ae364455ca04b5753668f3166a3284b5a9585301e021eccbe` and a 500-tick candidate ELF `6bc70397f375f1f490415871d0301424523b8e8f26e2ab28e359b66ab5ad553a`: the same 0.6-second suspension caused timeout/uncertainty only under the old deadline; the candidate also rejected the six-second suspension at 500 ticks. These hashes identify the comparison images, not subsequent builds. Maintained regression results must record the image actually executed.
-
-## Service integration
-
-The native [file service](FILES.md) uses #44's [block API](BLOCK-ACCESS.md) under [ADR-0002](architecture/ADR-0002-authority-and-delegation.md), with bounded file packets and [durable recovery receipts](FILE-RECOVERY.md) over 64-byte IPC. Stable [read references](FILES-READ.md) are implemented; logical mutation/operation integration remains in #12/#13/#22/#43, and #46 records the recovery deadline investigation. SDK clients, filesystem consistency and product permission policy stay above this driver.
+Legacy pre-redesign file services (`FILES.md`, `FILE-RECOVERY.md`, `FILES-READ.md`) and `tools/latency_test.py` are retired in M0 and archived in `archive/pre-redesign-v7` (`b92e91e`). In M1–M2, block I/O transitions to a Ring-3 modern VirtIO 1.0 driver ([ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md)) serving the Ring-3 VFS and `RusticFS` CoW filesystem ([ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md)).

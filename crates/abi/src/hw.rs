@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Ring-3 hardware-capability extension 1: PCIe discovery, BAR MMIO mapping, user DMA,
+//! and UEFI GOP framebuffer discovery/mapping.
+//!
+//! Call numbers live in `36..=43`, disjoint from process (`0..=3`), IPC (`4..=8`),
+//! block (`9..=14`), runtime (`15..=20`), heap (`21..=23`), VMO (`24..=29`), and
+//! thread (`30..=35`). Errors reuse the [`crate::runtime::Error`] encoding.
+//!
+//! | RAX | Name | RDI | RSI | RDX | Result |
+//! | --- | --- | --- | --- | --- | --- |
+//! | 36 | [`PCI_FIND`] | `(vendor << 16) \| device` | Match index | 0 | `dev_handle` |
+//! | 37 | [`PCI_INFO`] | `dev_handle` | `out_buf_va` | `out_len` | Encoded byte length |
+//! | 38 | [`PCI_ENABLE`] | `dev_handle` | Enable flags | 0 | 0 |
+//! | 39 | [`MMIO_MAP`] | `dev_handle` | `bar_index` (`0..6`) | 0 | Mapped user VA |
+//! | 40 | [`DMA_ALLOC`] | Pages (`1..=64`) | `out_phys_va` | 0 | Mapped user VA |
+//! | 41 | [`DEVICE_RELEASE`] | `dev_handle` | 0 | 0 | 0 |
+//! | 42 | [`FB_INFO`] | `out_buf_va` | `out_len` | 0 | Encoded byte length |
+//! | 43 | [`FB_MAP`] | 0 | 0 | 0 | Mapped user VA |
+
+pub use crate::runtime::Error;
+
+/// Extension version of the hardware-capability contract.
+pub const VERSION: u32 = 1;
+
+pub const PCI_FIND: u64 = 36;
+pub const PCI_INFO: u64 = 37;
+pub const PCI_ENABLE: u64 = 38;
+pub const MMIO_MAP: u64 = 39;
+pub const DMA_ALLOC: u64 = 40;
+pub const DEVICE_RELEASE: u64 = 41;
+pub const FB_INFO: u64 = 42;
+pub const FB_MAP: u64 = 43;
+
+/// Enable PCI Memory Space decode (PCI Command register bit 1).
+pub const ENABLE_MEM: u64 = 1;
+/// Enable PCI Bus Master DMA (PCI Command register bit 2).
+pub const ENABLE_BUS_MASTER: u64 = 2;
+/// Disable legacy PCI INTx# assertion (PCI Command register bit 10).
+pub const DISABLE_INTX: u64 = 4;
+/// All valid [`PCI_ENABLE`] flag bits.
+pub const ENABLE_ALL: u64 = ENABLE_MEM | ENABLE_BUS_MASTER | DISABLE_INTX;
+
+/// Size of one DMA or MMIO page in bytes.
+pub const PAGE_SIZE: u64 = 4096;
+/// Maximum number of contiguous 4 KiB pages per [`DMA_ALLOC`] call (256 KiB).
+pub const MAX_DMA_PAGES: u64 = 64;
+/// Number of PCI Type-0 Base Address Register slots.
+pub const MAX_BARS: usize = 6;
+/// Maximum VirtIO PCI vendor capabilities serialized in [`PciDeviceInfo`].
+pub const MAX_VIRTIO_CAPS: usize = 6;
+
+/// Unimplemented or unused PCI BAR slot.
+pub const BAR_NONE: u8 = 0;
+/// 32-bit memory-mapped PCI BAR.
+pub const BAR_MEM32: u8 = 1;
+/// 64-bit memory-mapped PCI BAR.
+pub const BAR_MEM64: u8 = 2;
+/// Port I/O PCI BAR (not mappable via [`MMIO_MAP`]).
+pub const BAR_IO: u8 = 3;
+
+/// VirtIO 1.0 PCI capability types (`cfg_type` in [`VirtioCapInfo`]).
+pub const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+pub const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+pub const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+pub const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+pub const VIRTIO_PCI_CAP_PCI_CFG: u8 = 5;
+
+/// Only [`ENABLE_MEM`], [`ENABLE_BUS_MASTER`], and [`DISABLE_INTX`] are valid flags.
+pub const fn enable_flags_valid(flags: u64) -> bool {
+    flags & !ENABLE_ALL == 0
+}
+
+/// Valid [`DMA_ALLOC`] page counts are non-zero and bounded by [`MAX_DMA_PAGES`].
+pub const fn dma_pages_valid(pages: u64) -> bool {
+    pages >= 1 && pages <= MAX_DMA_PAGES
+}
+
+/// Sentinel `vendor_id` for [`PCI_FIND`] selecting PCI class/subclass matching
+/// instead of vendor/device matching (`device_id = (class << 8) | subclass`).
+pub const PCI_MATCH_CLASS: u16 = 0xFFFE;
+
+/// Packs `(vendor_id, device_id)` into the `RDI` argument word for [`PCI_FIND`].
+pub const fn pack_vendor_device(vendor_id: u16, device_id: u16) -> u64 {
+    ((vendor_id as u64) << 16) | (device_id as u64)
+}
+
+/// Packs a PCI `(class, subclass)` pair into the `RDI` argument word for [`PCI_FIND`]
+/// using [`PCI_MATCH_CLASS`].
+pub const fn pack_class_match(class: u8, subclass: u8) -> u64 {
+    pack_vendor_device(PCI_MATCH_CLASS, ((class as u16) << 8) | (subclass as u16))
+}
+
+/// Unpacks `(vendor_id, device_id)` from [`PCI_FIND`]'s `RDI`, rejecting non-zero upper bits.
+pub const fn unpack_vendor_device(word: u64) -> Option<(u16, u16)> {
+    if word >> 32 != 0 {
+        return None;
+    }
+    Some((((word >> 16) & 0xffff) as u16, (word & 0xffff) as u16))
+}
+
+/// Decoded description of one PCI Base Address Register.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciBarInfo {
+    pub kind: u8,
+    pub prefetchable: bool,
+    pub address: u64,
+    pub size: u64,
+}
+
+impl PciBarInfo {
+    /// Wire byte length of one encoded [`PciBarInfo`].
+    pub const ENCODED_LEN: usize = 24;
+
+    /// Returns `true` if this BAR is a non-empty memory BAR (`BAR_MEM32` or `BAR_MEM64`).
+    pub const fn is_mmio(self) -> bool {
+        (self.kind == BAR_MEM32 || self.kind == BAR_MEM64) && self.size != 0
+    }
+
+    /// Returns `true` if this BAR slot is implemented.
+    pub const fn is_present(self) -> bool {
+        self.kind != BAR_NONE && self.size != 0
+    }
+
+    pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0] = self.kind;
+        out[1] = u8::from(self.prefetchable);
+        out[8..16].copy_from_slice(&self.address.to_le_bytes());
+        out[16..24].copy_from_slice(&self.size.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return Err(Error::Size);
+        }
+        let kind = bytes[0];
+        if kind > BAR_IO {
+            return Err(Error::Protocol);
+        }
+        let prefetchable = match bytes[1] {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Protocol),
+        };
+        if bytes[2..8] != [0; 6] {
+            return Err(Error::Protocol);
+        }
+        let address = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let size = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        if kind == BAR_NONE && (prefetchable || address != 0 || size != 0) {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            kind,
+            prefetchable,
+            address,
+            size,
+        })
+    }
+}
+
+/// Decoded description of one VirtIO 1.0 PCI vendor capability (`cap_id == 0x09`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtioCapInfo {
+    pub cfg_type: u8,
+    pub bar: u8,
+    pub offset: u32,
+    pub length: u32,
+    pub notify_off_multiplier: u32,
+}
+
+impl VirtioCapInfo {
+    /// Wire byte length of one encoded [`VirtioCapInfo`].
+    pub const ENCODED_LEN: usize = 16;
+
+    pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0] = self.cfg_type;
+        out[1] = self.bar;
+        out[4..8].copy_from_slice(&self.offset.to_le_bytes());
+        out[8..12].copy_from_slice(&self.length.to_le_bytes());
+        out[12..16].copy_from_slice(&self.notify_off_multiplier.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return Err(Error::Size);
+        }
+        if bytes[2..4] != [0; 2] {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            cfg_type: bytes[0],
+            bar: bytes[1],
+            offset: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            length: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            notify_off_multiplier: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        })
+    }
+}
+
+/// Fixed-size wire descriptor returned by [`PCI_INFO`] for a claimed PCIe device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciDeviceInfo {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub bars: [PciBarInfo; MAX_BARS],
+    pub virtio_caps: [VirtioCapInfo; MAX_VIRTIO_CAPS],
+    pub virtio_cap_count: u8,
+}
+
+impl PciDeviceInfo {
+    /// Exact little-endian wire length of [`PciDeviceInfo`] (`248` bytes).
+    pub const ENCODED_LEN: usize =
+        8 + MAX_BARS * PciBarInfo::ENCODED_LEN + MAX_VIRTIO_CAPS * VirtioCapInfo::ENCODED_LEN;
+
+    /// Returns the valid prefix of [`Self::virtio_caps`] bounded by [`Self::virtio_cap_count`].
+    pub fn virtio_caps(&self) -> &[VirtioCapInfo] {
+        let count = usize::from(self.virtio_cap_count).min(MAX_VIRTIO_CAPS);
+        &self.virtio_caps[..count]
+    }
+
+    /// Finds the first decoded VirtIO PCI capability matching `cfg_type`.
+    pub fn find_virtio_cap(&self, cfg_type: u8) -> Option<VirtioCapInfo> {
+        self.virtio_caps()
+            .iter()
+            .copied()
+            .find(|cap| cap.cfg_type == cfg_type)
+    }
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        let cap_count = self.virtio_cap_count.min(MAX_VIRTIO_CAPS as u8);
+        out[0] = self.bus;
+        out[1] = self.device;
+        out[2] = self.function;
+        out[3] = cap_count;
+        out[4..6].copy_from_slice(&self.vendor_id.to_le_bytes());
+        out[6..8].copy_from_slice(&self.device_id.to_le_bytes());
+
+        let bars_base = 8;
+        for (i, bar) in self.bars.iter().enumerate() {
+            let start = bars_base + i * PciBarInfo::ENCODED_LEN;
+            out[start..start + PciBarInfo::ENCODED_LEN].copy_from_slice(&bar.encode());
+        }
+
+        let caps_base = bars_base + MAX_BARS * PciBarInfo::ENCODED_LEN;
+        for (i, cap) in self.virtio_caps.iter().enumerate() {
+            let start = caps_base + i * VirtioCapInfo::ENCODED_LEN;
+            let wire = if i < usize::from(cap_count) {
+                *cap
+            } else {
+                VirtioCapInfo::default()
+            };
+            out[start..start + VirtioCapInfo::ENCODED_LEN].copy_from_slice(&wire.encode());
+        }
+
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return Err(Error::Size);
+        }
+        let bus = bytes[0];
+        let device = bytes[1];
+        let function = bytes[2];
+        let virtio_cap_count = bytes[3];
+        if device >= 32 || function >= 8 || usize::from(virtio_cap_count) > MAX_VIRTIO_CAPS {
+            return Err(Error::Protocol);
+        }
+        let vendor_id = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let device_id = u16::from_le_bytes([bytes[6], bytes[7]]);
+
+        let bars_base = 8;
+        let mut bars = [PciBarInfo::default(); MAX_BARS];
+        for (i, slot) in bars.iter_mut().enumerate() {
+            let start = bars_base + i * PciBarInfo::ENCODED_LEN;
+            *slot = PciBarInfo::decode(&bytes[start..start + PciBarInfo::ENCODED_LEN])?;
+        }
+
+        let caps_base = bars_base + MAX_BARS * PciBarInfo::ENCODED_LEN;
+        let mut virtio_caps = [VirtioCapInfo::default(); MAX_VIRTIO_CAPS];
+        for (i, slot) in virtio_caps.iter_mut().enumerate() {
+            let start = caps_base + i * VirtioCapInfo::ENCODED_LEN;
+            let cap = VirtioCapInfo::decode(&bytes[start..start + VirtioCapInfo::ENCODED_LEN])?;
+            if i >= usize::from(virtio_cap_count) && cap != VirtioCapInfo::default() {
+                return Err(Error::Protocol);
+            }
+            *slot = cap;
+        }
+
+        Ok(Self {
+            bus,
+            device,
+            function,
+            vendor_id,
+            device_id,
+            bars,
+            virtio_caps,
+            virtio_cap_count,
+        })
+    }
+}
+
+/// Fixed-size wire descriptor returned by [`FB_INFO`] for the UEFI GOP framebuffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FramebufferInfo {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u8,
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+    pub flags: u8,
+    pub size_bytes: u64,
+}
+
+impl FramebufferInfo {
+    /// Exact little-endian wire length of [`FramebufferInfo`] (`32` bytes).
+    pub const ENCODED_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..12].copy_from_slice(&self.pitch.to_le_bytes());
+        out[12] = self.bpp;
+        out[13] = self.red_shift;
+        out[14] = self.green_shift;
+        out[15] = self.blue_shift;
+        out[16] = self.flags;
+        // Bytes 17..24 remain zeroed reserved bytes.
+        out[24..32].copy_from_slice(&self.size_bytes.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return Err(Error::Size);
+        }
+        if bytes[17..24] != [0; 7] {
+            return Err(Error::Protocol);
+        }
+        let width = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let height = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let pitch = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let bpp = bytes[12];
+        let red_shift = bytes[13];
+        let green_shift = bytes[14];
+        let blue_shift = bytes[15];
+        let flags = bytes[16];
+        let size_bytes = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        if width == 0
+            || height == 0
+            || (bpp != 24 && bpp != 32)
+            || red_shift >= 32
+            || green_shift >= 32
+            || blue_shift >= 32
+        {
+            return Err(Error::Protocol);
+        }
+        let min_pitch = width
+            .checked_mul(u32::from(bpp / 8))
+            .ok_or(Error::Protocol)?;
+        if pitch < min_pitch {
+            return Err(Error::Protocol);
+        }
+        let min_size = u64::from(pitch)
+            .checked_mul(u64::from(height))
+            .ok_or(Error::Protocol)?;
+        if size_bytes < min_size || size_bytes == 0 {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            width,
+            height,
+            pitch,
+            bpp,
+            red_shift,
+            green_shift,
+            blue_shift,
+            flags,
+            size_bytes,
+        })
+    }
+}

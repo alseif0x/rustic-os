@@ -5,8 +5,9 @@ use limine::{
     BaseRevision,
     memory_map::EntryType,
     request::{
-        ExecutableAddressRequest, ExecutableCmdlineRequest, HhdmRequest, MemoryMapRequest,
-        RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
+        ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest, HhdmRequest,
+        MemoryMapRequest, MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
+        StackSizeRequest,
     },
 };
 use rustic_kernel::boot::{BootMode, MapSummary, validate_map};
@@ -39,6 +40,18 @@ static HHDM: HhdmRequest = HhdmRequest::new();
 // SAFETY: Resident protocol request supplies the loaded ELF's physical base.
 #[unsafe(link_section = ".limine_requests")]
 static ADDRESS: ExecutableAddressRequest = ExecutableAddressRequest::new();
+#[used]
+// SAFETY: Resident protocol request supplies the firmware RSDP address.
+#[unsafe(link_section = ".limine_requests")]
+static RSDP: RsdpRequest = RsdpRequest::new();
+#[used]
+// SAFETY: Resident protocol request boots secondary processors in xAPIC mode.
+#[unsafe(link_section = ".limine_requests")]
+static MP: MpRequest = MpRequest::new();
+#[used]
+// SAFETY: Resident protocol request supplies UEFI GOP framebuffer metadata.
+#[unsafe(link_section = ".limine_requests")]
+static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 #[used]
 // SAFETY: Linker retains this marker after all request records.
 #[unsafe(link_section = ".limine_requests_end")]
@@ -87,4 +100,57 @@ pub(super) fn memory_regions() -> impl Iterator<Item = (u64, u64, bool)> + Clone
                 entry.entry_type == EntryType::USABLE,
             )
         })
+}
+
+pub(super) fn rsdp_address() -> Option<u64> {
+    let addr = RSDP.get_response()?.address() as u64;
+    (addr != 0).then_some(addr)
+}
+
+pub(super) fn mp_response() -> Option<&'static limine::response::MpResponse> {
+    MP.get_response()
+}
+
+pub(super) fn framebuffer(hhdm: u64) -> Option<rustic_kernel::hw::FramebufferDesc> {
+    let fb = FRAMEBUFFER.get_response()?.framebuffers().next()?;
+    let bpp = u8::try_from(fb.bpp()).ok()?;
+    if bpp != 32 && bpp != 24 {
+        return None;
+    }
+    let width = u32::try_from(fb.width()).ok()?;
+    let height = u32::try_from(fb.height()).ok()?;
+    if !(320..=4096).contains(&width) || !(200..=2160).contains(&height) {
+        return None;
+    }
+    let pitch = u32::try_from(fb.pitch()).ok()?;
+    let min_pitch = width.checked_mul(u32::from(bpp / 8))?;
+    if pitch < min_pitch {
+        return None;
+    }
+    let size_bytes = u64::from(pitch).checked_mul(u64::from(height))?;
+    if size_bytes == 0 || size_bytes > 64 * 1024 * 1024 {
+        return None;
+    }
+    let raw = fb.addr() as u64;
+    let phys_base = if raw >= hhdm { raw - hhdm } else { raw };
+    if phys_base == 0 || !phys_base.is_multiple_of(4096) {
+        return None;
+    }
+    let red_shift = fb.red_mask_shift();
+    let green_shift = fb.green_mask_shift();
+    let blue_shift = fb.blue_mask_shift();
+    if red_shift >= 32 || green_shift >= 32 || blue_shift >= 32 {
+        return None;
+    }
+    Some(rustic_kernel::hw::FramebufferDesc {
+        phys_base,
+        width,
+        height,
+        pitch,
+        bpp,
+        red_shift,
+        green_shift,
+        blue_shift,
+        size_bytes,
+    })
 }

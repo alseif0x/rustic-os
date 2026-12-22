@@ -1,0 +1,132 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# RusticOS Architecture v2
+
+Status: **Architecture v2 Master Plan complete (M0–M5 implemented and verified, 2026-12-22)** on branch `redesign/v2` (PR #122). Stage 2 Servo integration remains a documented post-M5 milestone gated by [SERVO-READINESS.md](SERVO-READINESS.md).
+
+## Why Architecture v2
+
+RusticOS exists to build an independent Rust operating system where people and AI agents operate the same first-party capabilities through structured, authority-checked interfaces, with full manual usability and recovery without AI.
+
+The pre-redesign codebase (`v7-single-format`, preserved permanently at Git tag `archive/pre-redesign-v7`, commit `b92e91e`; Draft PR #121 closed) proved real low-level foundations: UEFI/Limine v3 boot, HHDM 4-level W^X paging, Ring-3 ELF64 process isolation, kernel-authenticated opaque handles with rights attenuation, and the shared authority principles in [ADR-0002](architecture/ADR-0002-authority-and-delegation.md).
+
+However, building product storage workflows directly atop single-CPU static-array ceilings (`16` processes, `24` IPC channels, `64 B` IPC payloads, `256 KiB` user heaps, `512 KiB` max files, zero kernel `alloc`, zero user `std`, zero threads) caused severe architectural inversion: **42.7k Rust LOC** and **~30k Python LOC** accumulated in bespoke storage-admission, scheduling, prevention-cause, and wire-profile bureaucracy while delivering zero SMP, zero VFS, zero networking, zero GUI, and zero live agent/MCP execution, with PR CI taking ~75 minutes.
+
+Architecture v2 resets RusticOS onto a clean, modular, dependency-ordered foundation: real multi-core capability kernel primitives first, real CoW filesystem and `std` userspace next, then the unified `RBus` agent/human service layer, isolated networking and signed atomic packages, and finally a semantic-first graphical desktop and isolated native browser.
+
+## System Architecture: Six Pillars
+
+```mermaid
+flowchart BT
+    HW["Hardware & VM Targets (QEMU VirtIO 1.0 + Bare-Metal PCIe/NVMe/xHCI/NIC/GOP)"]
+    P1["Pillar 1: Multi-Core Capability Microkernel / Hybrid (SMP, alloc, VMOs, SYSCALL, Threads, PCIe/MSI-X)"]
+    DRV["Ring-3 Isolated Drivers (virtio-blk, virtio-net, virtio-vsock, virtio-gpu, NVMe, AHCI, xHCI, NIC, GOP)"]
+    P2["Pillar 2: Ring-3 VFS + RusticFS CoW + FAT32 + tmpfs"]
+    P3["Pillar 3: Userspace Runtime (Disk ELF64 + x86_64-unknown-rustic std + C/POSIX Shim)"]
+    P5["Pillar 5: Ring-3 Networking (smoltcp, DNS, rustls TLS 1.3, Entropy, Egress) + Signed Atomic Packages"]
+    P4["Pillar 4: RBus Unified Typed Capability/Action/State/Audit Bus (ADR-0002 Authority + CoW Snapshots)"]
+    P6["Pillar 6: Semantic-First GUI Compositor (virtio-gpu/GOP, cosmic-text) + Two-Stage Isolated Browser"]
+    CLIENTS["Humans (Shell/GUI) · Optional Native Guest Agent · External MCP over virtio-vsock/TLS"]
+
+    HW --> P1
+    P1 --> DRV
+    DRV --> P2
+    DRV --> P5
+    P1 --> P3
+    P2 --> P3
+    P3 --> P4
+    P2 --> P4
+    P5 --> P4
+    P4 --> P6
+    P5 --> P6
+    P4 --> CLIENTS
+    P6 --> CLIENTS
+```
+
+Arrows indicate provided substrate support. The kernel never depends on the user SDK, filesystems, networking stacks, GUI toolkits, MCP, or AI models.
+
+### Pillar 1 — Multi-Core Capability Microkernel / Hybrid in Rust
+*Decision record: [ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md) (supersedes single-CPU/monolithic limits of [ADR-0001](architecture/ADR-0001-kernel-and-boot.md)).*
+
+- **Multi-core & modern interrupts:** ACPI `MADT`/`MCFG` parsing, per-CPU state, `LAPIC` + `IOAPIC` + calibrated `TSC`/LAPIC timers, SMP bring-up, and synchronized TLB shootdowns.
+- **Dynamic, quota-bounded kernel state:** Kernel heap (`alloc`) layered over the physical frame allocator replaces fixed static tables (`16` processes / `24` channels / `64` handles) with explicit per-principal quotas.
+- **Fast ABI & real execution context:** `SYSCALL/SYSRET` syscall entry, `FXSAVE/XSAVE` per-thread FP/SIMD state (unlocking standard Rust cryptography, graphics, and runtimes), and multi-threaded processes (multiple thread control blocks per address space).
+- **VMOs & zero-copy IPC:** First-class Virtual Memory Objects (`VMO`) enabling shared-memory IPC rings, zero-copy bulk transfers, and explicit kernel-mediated capability/handle transfer.
+- **Ring-3 driver isolation:** PCIe `ECAM` enumeration, `MSI-X` routing, and capability-scoped user-mode MMIO/IRQ/DMA grants supporting Ring-3 isolated drivers for both **VirtIO 1.0 modern transport** (`blk`, `net`, `vsock`, `gpu`, `input`, `rng`) and **bare-metal reference hardware** (NVMe, AHCI, xHCI, physical NICs, UEFI GOP).
+
+### Pillar 2 — Modular Ring-3 VFS + `RusticFS` (CoW) + `FAT32` / `tmpfs`
+*Decision record: [ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md).*
+
+- **Uniform Ring-3 VFS:** Standard file/directory namespace operations (`open`, `read`, `write`, `seek`, `stat`, `readdir`, `mkdir`, `unlink`, `rename`, `fsync`) plus explicit snapshot/rollback control for CoW-capable mounts.
+- **`RusticFS` (primary persistent filesystem):** Crash-safe Copy-on-Write filesystem built on 4 KiB blocks, extent/B-tree indexing, end-to-end CRC32C/BLAKE3 data and metadata checksums, atomic dual-root commits, multi-GiB files and volumes, and **O(1) workspace snapshots** for safe transactional agent work and instant human rollback.
+- **`FAT32` and `tmpfs`:** Native `FAT32` for UEFI boot volumes and host disk interchange; `tmpfs` for fast ephemeral runtime state.
+- **Zero RPC ceremony in disk sectors:** No staged RPC admission records, volatile scheduling queues, retry-epoch tables, or wire-profile negotiations are stored in filesystem blocks.
+
+### Pillar 3 — Real Userspace Runtime
+- **Disk-loaded ELF64 binaries:** Applications and services load as independent ELF64 executables from VFS mounts rather than being embedded in the kernel binary with `include_bytes!` or capped by a 512 KiB staging buffer. Only minimal bootstrap components ship in the boot module/initramfs.
+- **`x86_64-unknown-rustic` full `alloc`/`std` target:** First-class Rust standard library target layered cleanly over RusticOS VMOs, threads, VFS, and networking so applications and services use standard `alloc`/`std` idioms instead of hand-rolled `no_std` static arrays.
+- **Focused C/POSIX shim:** A narrow userspace compatibility layer where needed for third-party libraries and web-engine components, without compromising native RusticOS capability boundaries in the kernel.
+
+### Pillar 4 — `RBus` Unified Typed Capability / Action / State / Audit Bus
+*Decision records: [ADR-0002](architecture/ADR-0002-authority-and-delegation.md) (active) and [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md) (supersedes [ADR-0003](architecture/ADR-0003-service-contracts.md)).*
+
+- **One typed binary bus:** Services publish capabilities, schemas, live state, actions, and events (`list`, `describe`, `call`, `state`, `events`) over VMO-backed shared-memory IPC, paired with an append-only structured audit log.
+- **Shared across every client:** Native CLI tools, GUI widgets, the optional guest agent, and the external MCP adapter (over `virtio-vsock` and TLS) call the exact same `RBus` endpoints under identical authority enforcement.
+- **Preserved `ADR-0002` authority invariants:**
+  - Kernel-authenticated subject identity (never trusted from caller arguments or model text).
+  - No mandatory `Low`/`Medium`/`Total` permission tiers.
+  - Strict separation of **authority** (what is permitted), **autonomy** (manual vs delegated execution), and **confirmation** (human approval policy).
+  - Explicit resource/action grants with bounded TTL and **O(1) revocation**; capability discovery never grants authority.
+  - Full manual-first usability and recovery without AI or a running model.
+- **CoW transactional safety:** Agent workspace sessions can bind to `RusticFS` O(1) snapshots, letting humans inspect diffs, commit, or roll back instantaneously alongside live grant revocation.
+
+### Pillar 5 — Isolated Ring-3 Networking & Signed Atomic Packages
+- **Isolated network stack:** Ring-3 `virtio-net` and physical NIC drivers feed an isolated `smoltcp` TCP/IP daemon, DNS resolver, TLS 1.3 via `rustls`, and real cryptographic entropy (`virtio-rng` / hardware RNG; never derived from system clocks).
+- **Capability-scoped egress:** Network access is granted per destination, protocol, and port; reading local files never implies permission to transmit them, and brokered model/external calls mediate selected payloads without exposing credentials to untrusted callers.
+- **Signed atomic packages:** Applications and system services are packaged with cryptographic signatures and activated atomically atop `RusticFS` O(1) CoW snapshots, providing verified installation and deterministic rollback without AI.
+
+### Pillar 6 — Semantic-First Ring-3 GUI Compositor & Two-Stage Isolated Native Browser
+*Decision record: [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md).*
+
+- **Semantic-first compositor:** Ring-3 compositor targeting `virtio-gpu` and UEFI GOP with full Unicode shaping and layout via `cosmic-text`. Every window and widget exposes a live semantic tree and typed actions directly on `RBus`, eliminating mandatory OCR or fragile pixel clicking for first-party apps while still supporting bounded, capability-checked visual region capture.
+- **Two-stage real isolated native browser:**
+  - **Stage 1 (M5):** Process-per-tab native Rust browser combining an HTML5 parser, CSS layout, sandboxed JavaScript execution, and Ring-3 TLS 1.3 to pass web contract cases **W1–W5** (`docs/requirements-v0.1.md`) cleanly on RusticOS without requiring a full Linux/C++ compatibility layer first.
+  - **Stage 2 (post-Stage 1):** Servo integration once `x86_64-unknown-rustic` `std`, multi-threading, and GPU/compositor substrates satisfy Servo's runtime requirements.
+
+## Milestone Roadmap (M0–M5)
+
+| Milestone | Scope | Primary Exit Criteria | Status |
+| --- | --- | --- | --- |
+| **M0** | **Clean Reset & Constitution v2** | Archive `v7-single-format` (`archive/pre-redesign-v7`); delete legacy storage/V7/JEV bloat; shrink workspace to 7 core packages; lean v2 `supervisor` + serial `shell` (`BootMode::Shell`); publish `ARCHITECTURE-V2.md` and `ADR-0004`–`ADR-0006`; fast `<5 min` PR CI (`check` + `boot`) green. | **Complete** |
+| **M1** | **Multi-Core Capability Kernel, Threads, Zero-Copy IPC & Ring-3 `virtio-blk`** | Kernel `alloc` + dynamic quota-bounded tables; `SYSCALL/SYSRET`; `FXSAVE/XSAVE`; ACPI `MADT`/`MCFG` + `LAPIC`/`IOAPIC`/`TSC` + SMP boot (`>=2` vCPUs); user threads; VMOs + zero-copy IPC rings + handle transfer; PCIe ECAM + MSI-X + Ring-3 isolated VirtIO 1.0 `virtio-blk` passing persistence/fault checks. | **Complete** |
+| **M2** | **VFS + `RusticFS` CoW + `FAT32` + `std` Runtime + Disk ELF + Real Shell/Editor** | Ring-3 VFS mounting `RusticFS` (4 KiB blocks, extents/B-tree, checksums, multi-GiB files, O(1) snapshots/rollback, crash-safe dual-root commits), `FAT32`, and `tmpfs`; `x86_64-unknown-rustic` `alloc`/`std` toolchain target; disk-loaded ELF64 execution; real shell (pipes, jobs, history) and terminal text editor. | **Complete** |
+| **M3** | **`RBus` + Authority/Snapshots + MCP over `virtio-vsock` + First Dual Human/Agent OS** | Typed binary `RBus` over shared-memory IPC (`list`/`describe`/`call`/`state`/`events`/audit); `ADR-0002` scoped grants + TTL + O(1) revocation bound to `RusticFS` O(1) workspace snapshots; external MCP adapter over `virtio-vsock`/TLS; verified dual human + external AI agent workspace mission with denial, conflict safety, live revocation, and manual recovery. | **Complete** |
+| **M4** | **Networking/TLS + Guest Agent + Signed Atomic Packages + Bare-Metal Reference Drivers** | Ring-3 `virtio-net` + pure IPv4/UDP/DNS/TCP/HTTP + pure RFC 8446 TLS 1.3 (`crates/crypto`, `crates/net`) + `virtio-rng` entropy + default-deny `EgressPolicy`; optional disk-resident guest-native agent (`/bin/guest-agent.elf`) over `RBus`/HTTPS; Ed25519-signed atomic packages (`crates/pkg`) with CoW snapshot rollback; bare-metal Ring-3 PCIe NVMe 1.4 (`nvme-drv`) & UEFI GOP hardware capabilities. | **Complete** |
+| **M5** | **Interactive Semantic Desktop Compositor + Isolated Native Browser** | Ring-3 UEFI GOP compositor (`apps/compositor` + `crates/ui`) + Ring-3 VirtIO 1.0 input driver (`apps/virtio-input-drv` for `virtio-keyboard`/`virtio-tablet`) + cursor, window drag/`[X]` close, taskbar, and graphical terminal (`/bin/desktop-term.elf`, launchable interactively via `python3 tools/boot.py gui`); original multi-script Unicode bitmap rasterizer (ASCII, Spanish/Latin-1, Greek, CJK); semantic UI tree/actions exposed on `RBus` (`ui.*`) + bounded authorized capture; Stage 1 process-per-tab isolated native Rust browser (`crates/web` + `/bin/browser-tab.elf`) passing **W1–W5** (`HTML/CSS`, `Unicode`, `JS`, `Forms`, `HTTPS`) live in `-smp 2` UEFI QEMU (`mode=desktop`); documented Stage 2 Servo readiness gate ([SERVO-READINESS.md](SERVO-READINESS.md)). | **Complete** |
+
+## Four Anti-Bloat Engineering Rules
+
+Every Architecture v2 change is reviewed against four hard rules derived directly from the pre-redesign post-mortem:
+
+1. **Right layer, zero ceremony leakage.** Filesystems store durable blocks, trees, checksums, and CoW snapshots — never RPC admission tickets, scheduling queues, prevention causes, or wire-profile negotiations. Kernel syscalls enforce memory, scheduling, handles, and hardware capabilities — never JSON, MCP, or product workflows. Authority, audit, and retries belong in `RBus` and owning services.
+2. **Real substrates before product bureaucracy.** When an OS ceiling blocks a real feature (static arrays, missing `alloc`, `64 B` IPC, `512 KiB` files, no threads, no `std`), fix the substrate in dependency order (`M1 -> M2 -> M3 -> M4 -> M5`). Never write thousands of lines of workarounds or multi-profile protocols to live inside toy limits.
+3. **Fast, tiered verification pyramid (`<5 min` PR CI).**
+   - *Tier 1 (Host Rust tests, seconds):* Pure logic, codecs, allocators, VFS/`RusticFS` invariants, crash-cut and property sweeps against in-memory fakes.
+   - *Tier 2 (QEMU smoke & integration suite, `<5 min` PR wall time):* Real UEFI boot, exceptions, memory protection, SMP/threads, Ring-3 drivers, persistence, `RBus`, and interactive shell/MCP smoke tests.
+   - *Tier 3 (Nightly / release):* Long fault-injection sweeps, stress workloads, physical hardware validation, and reproducible performance benchmarks.
+   Do not rebuild multi-hour CI suites or tens of thousands of lines of bespoke Python harnesses to test logic that belongs in Tier 1 Rust tests.
+4. **Strict modularity, narrow `unsafe`, and honest evidence.** Enforce [AGENTS.md](../AGENTS.md) continuously: cohesive submodules, minimal visibility (`pub(super)`/`pub(crate)`), acyclic dependencies, `#![forbid(unsafe_code)]` on pure libraries, documented safety invariants on narrow `unsafe` boundaries, no speculative empty trees, and zero claims that unimplemented or host-mocked behavior runs inside RusticOS.
+
+## Traceability to `archive/pre-redesign-v7` and v0.1 Requirements
+
+- **Historical archive:** All pre-redesign code, V5/V7 storage formats, `contracts/` JSON schemas, JEV experiments, evidence logs, and prior design docs remain untouched at Git tag `archive/pre-redesign-v7` (commit `b92e91e`). Draft PR #121 was closed without merging `RUSTFS1`/V7 single-format complexity into the v2 baseline.
+- **Active vs superseded ADRs:**
+  - [ADR-0001](architecture/ADR-0001-kernel-and-boot.md): Single-CPU/monolithic kernel-driver scope superseded by [ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md); UEFI/Limine boot, W^X paging, modular Rust rules, and diagnostic exit checks remain retained foundations.
+  - [ADR-0002](architecture/ADR-0002-authority-and-delegation.md): **Active.** Core authority invariants carry directly into M3 `RBus` and M4/M5 services.
+  - [ADR-0003](architecture/ADR-0003-service-contracts.md): Superseded by [ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md) (storage) and [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md) (`RBus`, semantic UI, browser).
+- **Requirement continuity ([requirements-v0.1.md](requirements-v0.1.md)):**
+  - `R01` (boot/failure diagnostics) & `R12` (licensing/provenance): preserved in **M0** and maintained through **M5**.
+  - `R02` (manual OS, isolated processes, persistent files): kernel isolation preserved in **M0**, scaled in **M1**, full VFS/`RusticFS`/shell/editor in **M2**.
+  - `R03`, `R04`, `R06` (structured capabilities, shared authority, revocation, external MCP): unified in **M3** (`RBus` + `ADR-0002` + CoW snapshots + `virtio-vsock` MCP).
+  - `R05`, `R07`, `R10`, `R11` (optional guest agent, DNS/HTTPS/entropy, deterministic capability adaptation, verified activation & recovery): delivered in **M4** (networking/TLS, guest agent, signed atomic packages).
+  - `R08`, `R09` (semantic desktop, bounded optional vision, local browser W1–W5): delivered in **M5** (semantic compositor + two-stage isolated native browser).

@@ -2,7 +2,9 @@
 
 # ADR-0002: minimum shared authority for useful service work
 
-Date: 2026-09-10. Status: adopted design baseline for #5 under the owner's instruction to proceed and reassess the approach. **This decision is not implemented product authorization.** Requirements R02/R03/R04/R11. Implementation: #6, #44, #12, #13 and later domain services. [Decision cases](authority-cases.md).
+> **Status (2026-12-22 — Active in Architecture v2):** The authority invariants in this decision — kernel-authenticated subject identity, rejection of fixed `Low`/`Medium`/`Total` tiers, separation of authority, autonomy, and confirmation, explicit resource/action grants with bounded lifetimes and prompt revocation, discovery granting zero authority, and manual-first recovery — remain **active** in [RusticOS Architecture v2](../ARCHITECTURE-V2.md) and govern `RBus` and service boundaries in [ADR-0006](ADR-0006-rbus-semantic-ui-and-web.md). The pre-redesign walkthrough files (`authority-cases.md`, `operation-model.md`) are preserved in Git tag `archive/pre-redesign-v7` (`b92e91e`).
+
+Date: 2026-09-10. Original status: adopted design baseline for #5 under the owner's instruction to proceed and reassess the approach. **This decision is not implemented product authorization.** Requirements R02/R03/R04/R11. Historical case walkthroughs (`authority-cases.md`) are preserved in `archive/pre-redesign-v7`.
 
 ## Problem and decision
 
@@ -95,7 +97,7 @@ Defer configurable tier/template UX, a general grant language, unbounded delegat
 
 ## Decision validation and review conditions
 
-The [20 case walkthroughs](authority-cases.md) specify expected decisions and their future runtime owners, including six client paths. They are design review evidence, not executed guest authorization tests. The existing [finite model](operation-model.md) illustrates local version/revocation races; it does not validate this policy or a cross-service protocol.
+The historical 20 case walkthroughs (`authority-cases.md`, archived in `archive/pre-redesign-v7`) specify expected decisions and their runtime owners, including six client paths. They are design review evidence, not executed guest authorization tests. The archived finite model (`operation-model.md` in `archive/pre-redesign-v7`) illustrates local version/revocation races; it does not validate this policy or a cross-service protocol.
 
 Review by the implementing agent; no independent security audit. Publication/verification evidence is recorded in #5. Revisit if the first file mission cannot meet these rules with bounded service state, if invalidation starves manual control, or before enabling unrestricted delegation, shared memory/DMA or offline/remote authority. Do not widen the abstraction merely to satisfy an old issue checklist.
 

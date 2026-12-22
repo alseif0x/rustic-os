@@ -311,6 +311,24 @@ impl<'a> Allocator<'a> {
 
     pub fn free(&mut self, block: Block) -> Result<(), AllocError> {
         let offset = self.start_of(&block)?;
+        self.free_at(offset)
+    }
+
+    /// Allocates a raw payload pointer for `GlobalAlloc` integration.
+    pub fn alloc_raw(&mut self, size: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        self.alloc(size, align).map(|block| block.ptr)
+    }
+
+    /// Releases a live block previously obtained from [`Allocator::alloc_raw`].
+    pub fn free_raw(&mut self, ptr: NonNull<u8>, size: usize) -> Result<(), AllocError> {
+        if size == 0 {
+            return Err(AllocError::Request);
+        }
+        let offset = self.start_of_raw(ptr.addr().get(), size)?;
+        self.free_at(offset)
+    }
+
+    fn free_at(&mut self, offset: usize) -> Result<(), AllocError> {
         let mut header = self.read(offset)?;
         // Clearing the whole word also drops the generation, so every copy of
         // the handle stops matching this block from here on.
@@ -461,6 +479,29 @@ impl<'a> Allocator<'a> {
                     && block.size <= header.size - HEADER
                     && block.generation == generation(&header)
                 {
+                    return Ok(offset);
+                }
+                return Err(AllocError::Unowned);
+            }
+            offset = next;
+        }
+        Err(AllocError::Unowned)
+    }
+
+    /// Offset of the live block starting at payload `address` for `free_raw`.
+    fn start_of_raw(&self, address: usize, size: usize) -> Result<usize, AllocError> {
+        let base = self.region.address();
+        if address < base || address - base >= self.region.len() {
+            return Err(AllocError::Unowned);
+        }
+        let target = address - base;
+        let mut offset = 0;
+        while let Some((next, header)) = self.step(offset) {
+            if target < next {
+                if state(&header) == FREE {
+                    return Err(AllocError::DoubleFree);
+                }
+                if target == offset + HEADER && size <= header.size - HEADER {
                     return Ok(offset);
                 }
                 return Err(AllocError::Unowned);

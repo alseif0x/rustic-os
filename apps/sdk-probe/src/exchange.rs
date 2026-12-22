@@ -5,7 +5,10 @@ use rustic_sdk::{
     ipc::{Endpoint, Message},
     process,
 };
-pub(super) fn run(handle: u64, role: u64, peer: u64) -> Result<(), Error> {
+
+/// Run the four bidirectional IPC exchanges and return the still-open endpoint
+/// for the subsequent shared-VMO ring phase.
+pub(super) fn run(handle: u64, role: u64, peer: u64) -> Result<Endpoint, Error> {
     if role > 1 || peer == 0 || process::id()? == peer {
         return Err(Error::Protocol);
     }
@@ -33,7 +36,6 @@ pub(super) fn run(handle: u64, role: u64, peer: u64) -> Result<(), Error> {
             endpoint.send(&Message::new(sequence, received.payload())?)?;
         }
     }
-    endpoint.close()?;
     process::report(0x53444b)?;
-    Ok(())
+    Ok(endpoint)
 }

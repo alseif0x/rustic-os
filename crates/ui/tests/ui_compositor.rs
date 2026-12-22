@@ -1,0 +1,928 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tier-1 verification tests for `rustic-ui`: multi-window compositor z-order & damage,
+//! semantic tree focus/action dispatch, W2 Unicode bitmap font coverage, strictly bounded
+//! authorized capture, and linear framebuffer pixel blitting.
+
+use std::collections::BTreeSet;
+
+use rustic_ui::input::{
+    KEY_1, KEY_A, KEY_BACKSPACE, KEY_ENTER, KEY_ESC, KEY_LEFTSHIFT, KEY_SLASH, KEY_SPACE, KEY_TAB,
+    KEY_UP, REL_X, REL_Y,
+};
+use rustic_ui::{
+    ABS_MAX, ActionEvent, BTN_LEFT, BTN_RIGHT, Color, DamageTracker, Desktop, DesktopOutcome,
+    EV_KEY, EV_REL, EV_SYN, GLYPH_HEIGHT, GLYPH_WIDTH, InputEvent, KeyKind, MAX_DAMAGE_RECTS,
+    MAX_WINDOWS, MouseButton, PixelFormat, Rect, Role, SemanticNode, SemanticTree, Surface,
+    UiError, WindowChrome, decode_evdev, draw_text, evdev_key_to_kind, lookup_glyph, measure_text,
+};
+
+#[test]
+fn multi_window_z_order_activation_close_and_damage() {
+    let mut desktop = Desktop::new(640, 480);
+
+    // First render drains initial full-screen damage; second render with no changes is clean.
+    {
+        let (surf, dirty) = desktop.render();
+        assert_eq!(surf.width(), 640);
+        assert_eq!(surf.height(), 480);
+        assert_eq!(dirty, &[Rect::new(0, 0, 640, 480)]);
+    }
+    {
+        let (_, dirty) = desktop.render();
+        assert!(dirty.is_empty());
+    }
+
+    // Degenerate window bounds are rejected cleanly.
+    assert_eq!(
+        desktop.open_window(1, String::from("Tiny"), Rect::new(10, 10, 8, 8)),
+        Err(UiError::InvalidGeometry)
+    );
+
+    let w1 = desktop
+        .open_window(10, String::from("Terminal"), Rect::new(20, 20, 200, 140))
+        .expect("open w1");
+    let w2 = desktop
+        .open_window(11, String::from("Editor"), Rect::new(250, 20, 200, 140))
+        .expect("open w2");
+    let w3 = desktop
+        .open_window(12, String::from("Browser"), Rect::new(120, 200, 240, 160))
+        .expect("open w3");
+
+    let list = desktop.list_windows();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0].id, w1);
+    assert_eq!(list[0].z_order, 0);
+    assert!(!list[0].active);
+    assert_eq!(list[1].id, w2);
+    assert_eq!(list[1].z_order, 1);
+    assert!(!list[1].active);
+    assert_eq!(list[2].id, w3);
+    assert_eq!(list[2].z_order, 2);
+    assert!(list[2].active);
+    assert_eq!(desktop.active_window_id(), Some(w3));
+
+    {
+        let (_, dirty) = desktop.render();
+        assert!(!dirty.is_empty());
+    }
+
+    // Activate w1 -> promoted to top z-order; w3 becomes inactive.
+    desktop.activate_window(w1).expect("activate w1");
+    let list = desktop.list_windows();
+    assert_eq!(list[2].id, w1);
+    assert!(list[2].active);
+    assert!(!list[1].active);
+    assert_eq!(desktop.active_window_id(), Some(w1));
+
+    {
+        let (surf, dirty) = desktop.render();
+        assert!(!dirty.is_empty());
+        // Check title-bar fill (left of close button avoids both title text and `[X]` pixels).
+        let w1_title = WindowChrome::title_bar_rect(Rect::new(20, 20, 200, 140));
+        let w3_title = WindowChrome::title_bar_rect(Rect::new(120, 200, 240, 160));
+        assert_eq!(
+            surf.get_pixel(w1_title.right() - 24, w1_title.y + 4),
+            Some(Color::TITLE_ACTIVE)
+        );
+        assert_eq!(
+            surf.get_pixel(w3_title.right() - 24, w3_title.y + 4),
+            Some(Color::TITLE_INACTIVE)
+        );
+        // Check `[X]` close button fill colors for active vs inactive windows.
+        let w1_close = WindowChrome::close_button_rect(Rect::new(20, 20, 200, 140));
+        let w3_close = WindowChrome::close_button_rect(Rect::new(120, 200, 240, 160));
+        assert_eq!(
+            surf.get_pixel(w1_close.x + 1, w1_close.y + 1),
+            Some(WindowChrome::CLOSE_BUTTON_ACTIVE)
+        );
+        assert_eq!(
+            surf.get_pixel(w3_close.x + 1, w3_close.y + 1),
+            Some(WindowChrome::CLOSE_BUTTON_INACTIVE)
+        );
+    }
+
+    // Close active top window w1 -> top remaining visible window (w3) becomes active.
+    desktop.close_window(w1).expect("close w1");
+    assert!(desktop.window(w1).is_none());
+    assert_eq!(desktop.active_window_id(), Some(w3));
+    assert_eq!(desktop.list_windows().len(), 2);
+
+    {
+        let (surf, dirty) = desktop.render();
+        assert!(!dirty.is_empty());
+        // Former w1 interior reverts cleanly to desktop backdrop.
+        assert_eq!(surf.get_pixel(40, 40), Some(Color::DESKTOP_BG));
+    }
+
+    // Verify MAX_WINDOWS limit enforcement.
+    for i in 2..MAX_WINDOWS {
+        desktop
+            .open_window(
+                100 + i as u64,
+                format!("Win {i}"),
+                Rect::new((i as i32) * 10, 40, 100, 80),
+            )
+            .expect("open up to MAX_WINDOWS");
+    }
+    assert_eq!(
+        desktop.open_window(999, String::from("Overflow"), Rect::new(0, 0, 100, 80)),
+        Err(UiError::TooManyWindows)
+    );
+
+    // Verify DamageTracker coalesces cleanly when exceeding MAX_DAMAGE_RECTS.
+    let mut tracker = DamageTracker::new();
+    for i in 0..MAX_DAMAGE_RECTS {
+        tracker.mark_dirty(Rect::new((i as i32) * 12, 0, 10, 10));
+    }
+    assert_eq!(tracker.rects().len(), MAX_DAMAGE_RECTS);
+    tracker.mark_dirty(Rect::new(300, 50, 20, 30));
+    assert!(tracker.is_dirty());
+    assert_eq!(tracker.rects().len(), 1);
+    assert_eq!(tracker.rects()[0], Rect::new(0, 0, 320, 80));
+    tracker.clear();
+    assert!(!tracker.is_dirty());
+}
+
+#[test]
+fn semantic_tree_focus_actions_and_visible_focus_ring() {
+    // Roundtrip all semantic roles.
+    let all_roles = [
+        Role::Window,
+        Role::Document,
+        Role::Heading,
+        Role::Paragraph,
+        Role::Link,
+        Role::List,
+        Role::ListItem,
+        Role::Container,
+        Role::Image,
+        Role::Button,
+        Role::Form,
+        Role::Label,
+        Role::TextInput,
+        Role::StatusBar,
+    ];
+    for role in all_roles {
+        assert_eq!(Role::from_str(role.as_str()), Some(role));
+    }
+    assert_eq!(Role::from_str("unknown_role"), None);
+
+    let mut desktop = Desktop::new(640, 480);
+    let win_bounds = Rect::new(40, 30, 360, 240);
+    let wid = desktop
+        .open_window(42, String::from("Login"), win_bounds)
+        .expect("open window");
+    let client = desktop.window(wid).expect("win").client_rect();
+
+    let mut tree = SemanticTree::for_window("Login", client);
+    let heading_id = tree.add_node(
+        0,
+        SemanticNode {
+            text: String::from("Sign In"),
+            ..SemanticNode::new(0, Role::Heading, "Heading", Rect::new(12, 8, 200, 20))
+        },
+    );
+    let label_id = tree.add_node(
+        0,
+        SemanticNode {
+            text: String::from("User:"),
+            ..SemanticNode::new(0, Role::Label, "UserLabel", Rect::new(12, 36, 80, 20))
+        },
+    );
+    let input_rect = Rect::new(12, 60, 200, 28);
+    let input_id = tree.add_node(
+        0,
+        SemanticNode {
+            actions: vec![String::from("focus"), String::from("set_value")],
+            ..SemanticNode::new(0, Role::TextInput, "Username", input_rect)
+        },
+    );
+    let button_rect = Rect::new(12, 100, 120, 28);
+    let button_id = tree.add_node(
+        0,
+        SemanticNode {
+            text: String::from("Submit"),
+            actions: vec![String::from("focus"), String::from("click")],
+            ..SemanticNode::new(0, Role::Button, "Submit", button_rect)
+        },
+    );
+    let link_id = tree.add_node(
+        0,
+        SemanticNode {
+            text: String::from("Help"),
+            href: String::from("https://fixture.local/help"),
+            actions: vec![String::from("focus"), String::from("click")],
+            ..SemanticNode::new(0, Role::Link, "HelpLink", Rect::new(12, 140, 80, 20))
+        },
+    );
+
+    assert_eq!(tree.find_by_role(Role::Heading), vec![heading_id]);
+    assert_eq!(tree.find_by_name("Username"), Some(input_id));
+    assert_eq!(tree.focusable_ids(), vec![input_id, button_id, link_id]);
+    assert!(!tree.set_focus(label_id));
+
+    // Focus traversal cycles cleanly across focusable nodes.
+    assert_eq!(tree.focus_next(), Some(input_id));
+    assert_eq!(tree.focused_node(), Some(input_id));
+    assert_eq!(tree.focus_next(), Some(button_id));
+    assert_eq!(tree.focus_next(), Some(link_id));
+    assert_eq!(tree.focus_next(), Some(input_id));
+
+    desktop.set_window_tree(wid, tree).expect("set tree");
+
+    // Render with TextInput focused -> focus ring appears on TextInput, not Button.
+    {
+        let (surf, _) = desktop.render();
+        assert_eq!(
+            surf.get_pixel(client.x + input_rect.x, client.y + input_rect.y),
+            Some(Color::FOCUS_RING)
+        );
+        assert_ne!(
+            surf.get_pixel(client.x + button_rect.x, client.y + button_rect.y),
+            Some(Color::FOCUS_RING)
+        );
+    }
+
+    // Dispatch set_value on TextInput.
+    let ev_set = desktop
+        .dispatch_action(wid, input_id, "set_value", "alice")
+        .expect("set_value");
+    assert_eq!(
+        ev_set,
+        ActionEvent {
+            window_id: wid,
+            node_id: input_id,
+            action: String::from("set_value"),
+            arg: String::from("alice"),
+        }
+    );
+    let summary = desktop.window(wid).expect("win").tree.encode_summary();
+    assert!(summary.contains("name=\"Username\""));
+    assert!(summary.contains("value=\"alice\""));
+    assert!(summary.contains("focused=true"));
+
+    // Dispatch click on Button -> moves focus to Button and updates visual focus ring.
+    let ev_click = desktop
+        .dispatch_action(wid, button_id, "click", "")
+        .expect("click button");
+    assert_eq!(ev_click.node_id, button_id);
+    assert_eq!(
+        desktop.window(wid).expect("win").tree.focused_node(),
+        Some(button_id)
+    );
+    {
+        let (surf, _) = desktop.render();
+        assert_eq!(
+            surf.get_pixel(client.x + button_rect.x, client.y + button_rect.y),
+            Some(Color::FOCUS_RING)
+        );
+        assert_ne!(
+            surf.get_pixel(client.x + input_rect.x, client.y + input_rect.y),
+            Some(Color::FOCUS_RING)
+        );
+    }
+
+    // Negative action checks.
+    assert_eq!(
+        desktop.dispatch_action(wid, button_id, "set_value", "nope"),
+        Err(UiError::UnsupportedAction)
+    );
+    assert_eq!(
+        desktop.dispatch_action(wid, label_id, "click", ""),
+        Err(UiError::UnsupportedAction)
+    );
+    assert_eq!(
+        desktop.dispatch_action(wid, 9999, "click", ""),
+        Err(UiError::NodeNotFound)
+    );
+    assert_eq!(
+        desktop.dispatch_action(9999, button_id, "click", ""),
+        Err(UiError::WindowNotFound)
+    );
+}
+
+#[test]
+fn w2_unicode_rendering_spanish_greek_cjk_zero_replacement() {
+    // 1. All 95 printable ASCII codepoints are distinct, non-replaced, and non-space glyphs have ink.
+    let mut ascii_bitmaps = BTreeSet::new();
+    for code in 0x20u8..=0x7Eu8 {
+        let ch = char::from(code);
+        let lookup = lookup_glyph(ch);
+        assert!(!lookup.replaced, "ASCII {ch:?} must not be replaced");
+        assert!(
+            ascii_bitmaps.insert(lookup.rows),
+            "ASCII {ch:?} (0x{code:02X}) duplicated another bitmap"
+        );
+        if ch != ' ' {
+            assert!(
+                lookup.rows.iter().any(|&row| row != 0),
+                "ASCII {ch:?} must have non-zero ink"
+            );
+        }
+    }
+    assert_eq!(ascii_bitmaps.len(), 95);
+
+    // 2. W2 trilingual scripts: Spanish/Latin-1, Greek, and CJK.
+    let samples = [
+        "¡Hola España! áéíóúüñ ÁÉÍÓÚÜÑ",
+        "Ελληνικά Αβγδ Ωμέγα",
+        "日本語 中文 漢字 世界",
+    ];
+    for sample in samples {
+        let (mw, mh) = measure_text(sample);
+        assert_eq!(mw, (sample.chars().count() as u32) * GLYPH_WIDTH);
+        assert_eq!(mh, GLYPH_HEIGHT);
+
+        let mut surf = Surface::new(mw + 8, mh + 8, Color::DESKTOP_BG);
+        let stats = draw_text(&mut surf, 4, 4, Color::TEXT_PRIMARY, sample, None);
+        assert_eq!(
+            stats.replaced_count, 0,
+            "unexpected replacement in {sample:?}"
+        );
+        assert_eq!(stats.codepoints, sample.chars().count() as u32);
+        assert_eq!((stats.width, stats.height), (mw, mh));
+
+        let cap = surf
+            .capture_region(Rect::new(4, 4, mw, mh), Color::DESKTOP_BG)
+            .expect("capture rendered text");
+        assert!(cap.non_bg_pixels > 0, "blank render for {sample:?}");
+        assert!(
+            cap.distinct_colors >= 2,
+            "expected foreground + background colors for {sample:?}"
+        );
+
+        for ch in sample.chars() {
+            let g = lookup_glyph(ch);
+            assert!(!g.replaced, "codepoint {ch:?} unexpectedly replaced");
+            if ch != ' ' {
+                assert!(
+                    g.rows.iter().any(|&r| r != 0),
+                    "codepoint {ch:?} rendered blank"
+                );
+            }
+        }
+    }
+
+    // 3. Deterministic CJK / Hiragana / Katakana / punctuation synthesis produces zero replacements.
+    for extra in [
+        '龍', '電', 'あ', 'の', 'ア', 'ン', '。', '「', '」', '€', '—', '•',
+    ] {
+        let g = lookup_glyph(extra);
+        assert!(!g.replaced, "extra W2 glyph {extra:?} replaced");
+        assert!(g.rows.iter().any(|&r| r != 0));
+    }
+
+    // 4. Genuine replacement character and control characters report replaced = true.
+    assert!(lookup_glyph('\u{FFFD}').replaced);
+    assert!(lookup_glyph('\0').replaced);
+    let mut err_surf = Surface::new(32, 24, Color::BLACK);
+    let err_stats = draw_text(&mut err_surf, 0, 0, Color::WHITE, "A\u{FFFD}B", None);
+    assert_eq!(err_stats.codepoints, 3);
+    assert_eq!(err_stats.replaced_count, 1);
+}
+
+#[test]
+fn bounded_authorized_capture_and_cross_window_isolation() {
+    let mut desktop = Desktop::new(640, 480);
+
+    let win_a_bounds = Rect::new(40, 40, 260, 180);
+    let win_a = desktop
+        .open_window(10, String::from("AuthorizedApp"), win_a_bounds)
+        .expect("open win_a");
+    let client_a = desktop.window(win_a).expect("win_a").client_rect();
+    let mut tree_a = SemanticTree::for_window("AuthorizedApp", client_a);
+    tree_a.add_node(
+        0,
+        SemanticNode {
+            text: String::from("Public Status: OK"),
+            ..SemanticNode::new(0, Role::Paragraph, "Status", Rect::new(10, 10, 200, 24))
+        },
+    );
+    desktop.set_window_tree(win_a, tree_a).expect("set tree_a");
+
+    // Open overlapping Window B filled with a distinct secret marker color on top of Window A.
+    let secret_color = Color::rgb(0xE1, 0x1D, 0x48);
+    let win_b_bounds = Rect::new(80, 60, 240, 160);
+    let win_b = desktop
+        .open_window(20, String::from("SecretVault"), win_b_bounds)
+        .expect("open win_b");
+    let client_b = desktop.window(win_b).expect("win_b").client_rect();
+    let secret_surf = Surface::new(client_b.w, client_b.h, secret_color);
+    desktop
+        .set_window_surface(win_b, secret_surf)
+        .expect("set secret surface");
+
+    // Valid authorized sub-region inside Window A succeeds deterministically and NEVER leaks Window B!
+    let authorized = Rect::new(40, 40, 220, 120);
+    let requested = Rect::new(44, 44, 180, 90);
+    let cap1 = desktop
+        .capture_authorized_region(win_a, authorized, requested)
+        .expect("valid authorized capture");
+    let cap2 = desktop
+        .capture_authorized_region(win_a, authorized, requested)
+        .expect("repeat capture");
+
+    assert_eq!(cap1.rect, requested);
+    assert_eq!(
+        cap1.rgb_bytes.len(),
+        (requested.w * requested.h * 3) as usize
+    );
+    assert!(cap1.non_bg_pixels > 0);
+    assert!(cap1.distinct_colors >= 2);
+    assert_eq!(cap1.fnv1a_hash, cap2.fnv1a_hash);
+    assert_eq!(cap1.rgb_bytes, cap2.rgb_bytes);
+
+    // Ensure zero pixels from overlapping Window B leaked into Window A's capture!
+    let (rgb_triples, _) = cap1.rgb_bytes.as_chunks::<3>();
+    assert!(
+        !rgb_triples.contains(&[secret_color.r, secret_color.g, secret_color.b]),
+        "cross-window pixel leak detected"
+    );
+
+    // Strictly reject out-of-authorized-selection and out-of-window captures.
+    assert_eq!(
+        desktop.capture_authorized_region(win_a, authorized, Rect::new(44, 44, 230, 90)),
+        Err(UiError::Unauthorized)
+    );
+    assert_eq!(
+        desktop.capture_authorized_region(
+            win_a,
+            Rect::new(0, 0, 300, 300),
+            Rect::new(44, 44, 40, 40)
+        ),
+        Err(UiError::Unauthorized)
+    );
+    assert_eq!(
+        desktop.capture_authorized_region(win_a, win_b_bounds, Rect::new(100, 100, 40, 40)),
+        Err(UiError::Unauthorized)
+    );
+    assert_eq!(
+        desktop.capture_authorized_region(win_a, authorized, Rect::new(50, 50, 0, 20)),
+        Err(UiError::OutOfBounds)
+    );
+
+    // Window extending past desktop edge: inside window/authorized but outside desktop -> OutOfBounds.
+    let edge_bounds = Rect::new(580, 40, 120, 100);
+    let edge_win = desktop
+        .open_window(30, String::from("Edge"), edge_bounds)
+        .expect("open edge window");
+    assert_eq!(
+        desktop.capture_authorized_region(edge_win, edge_bounds, Rect::new(620, 50, 40, 40)),
+        Err(UiError::OutOfBounds)
+    );
+
+    // Hidden or missing window -> WindowNotFound.
+    desktop
+        .set_window_visible(win_a, false)
+        .expect("hide win_a");
+    assert_eq!(
+        desktop.capture_authorized_region(win_a, authorized, requested),
+        Err(UiError::WindowNotFound)
+    );
+    assert_eq!(
+        desktop.capture_authorized_region(9999, authorized, requested),
+        Err(UiError::WindowNotFound)
+    );
+
+    // Surface::capture_region bounds checks.
+    let small = Surface::new(16, 16, Color::BLACK);
+    assert!(
+        small
+            .capture_region(Rect::new(0, 0, 0, 4), Color::BLACK)
+            .is_none()
+    );
+    assert!(
+        small
+            .capture_region(Rect::new(-1, 0, 4, 4), Color::BLACK)
+            .is_none()
+    );
+    assert!(
+        small
+            .capture_region(Rect::new(12, 12, 8, 8), Color::BLACK)
+            .is_none()
+    );
+}
+
+#[test]
+fn linear_framebuffer_bgrx32_and_rgbx32_blitting_and_alpha() {
+    let mut surf = Surface::new(8, 6, Color::rgb(0x10, 0x20, 0x30));
+    let c1 = Color::rgb(0x12, 0x34, 0x56);
+    let c2 = Color::rgb(0xAA, 0xBB, 0xCC);
+    surf.set_pixel(2, 1, c1);
+    surf.set_pixel(3, 1, c2);
+
+    // Alpha blending over opaque destination.
+    let overlay = Color::rgba(0xFF, 0x00, 0x00, 0x80);
+    let blended = overlay.blend_over(Color::rgb(0x00, 0x00, 0xFF));
+    assert_eq!(blended.a, 255);
+    assert!((126..=130).contains(&blended.r));
+    assert!((125..=129).contains(&blended.b));
+
+    // Padded pitch (10 pixels per row = 40 bytes) for BGRX32.
+    let pitch = 40usize;
+    let mut fb_bgrx = vec![0xEEu8; pitch * 6];
+    let dirty = [Rect::new(2, 1, 2, 1), Rect::new(-4, -4, 2, 2)];
+    surf.copy_to_linear_fb(&mut fb_bgrx, pitch, PixelFormat::BGRX32, &dirty);
+
+    // Pixel (2, 1) -> [B, G, R, 0] = [0x56, 0x34, 0x12, 0x00].
+    let off_2_1 = pitch + 2 * 4;
+    assert_eq!(&fb_bgrx[off_2_1..off_2_1 + 4], &[0x56, 0x34, 0x12, 0x00]);
+    // Pixel (3, 1) -> [B, G, R, 0] = [0xCC, 0xBB, 0xAA, 0x00].
+    let off_3_1 = pitch + 3 * 4;
+    assert_eq!(&fb_bgrx[off_3_1..off_3_1 + 4], &[0xCC, 0xBB, 0xAA, 0x00]);
+    // Untouched pixel outside dirty rect retains sentinel byte.
+    assert_eq!(&fb_bgrx[0..4], &[0xEE, 0xEE, 0xEE, 0xEE]);
+
+    // RGBX32 layout -> [R, G, B, 0].
+    let mut fb_rgbx = vec![0x00u8; pitch * 6];
+    surf.copy_to_linear_fb(
+        &mut fb_rgbx,
+        pitch,
+        PixelFormat::RGBX32,
+        &[Rect::new(2, 1, 2, 1)],
+    );
+    assert_eq!(&fb_rgbx[off_2_1..off_2_1 + 4], &[0x12, 0x34, 0x56, 0x00]);
+    assert_eq!(&fb_rgbx[off_3_1..off_3_1 + 4], &[0xAA, 0xBB, 0xCC, 0x00]);
+
+    // Clipped surface blit preserves pixels outside clip rect.
+    let patch = Surface::new(4, 4, Color::WHITE);
+    surf.blit(0, 0, &patch, Some(Rect::new(1, 1, 2, 2)));
+    assert_eq!(surf.get_pixel(0, 0), Some(Color::rgb(0x10, 0x20, 0x30)));
+    assert_eq!(surf.get_pixel(1, 1), Some(Color::WHITE));
+    assert_eq!(surf.get_pixel(2, 2), Some(Color::WHITE));
+    assert_eq!(surf.get_pixel(3, 3), Some(Color::rgb(0x10, 0x20, 0x30)));
+}
+
+#[test]
+fn evdev_decoding_qwerty_and_pointer_clamp() {
+    assert_eq!(decode_evdev(EV_SYN, 0, 0), None);
+    assert_eq!(
+        decode_evdev(EV_KEY, BTN_LEFT, 1),
+        Some(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, BTN_LEFT, 0),
+        Some(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        })
+    );
+    assert_eq!(decode_evdev(EV_KEY, BTN_LEFT, 2), None);
+    assert_eq!(
+        decode_evdev(EV_KEY, BTN_RIGHT, 1),
+        Some(InputEvent::PointerButton {
+            button: MouseButton::Right,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, KEY_A, 1),
+        Some(InputEvent::Key {
+            code: KEY_A,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, KEY_A, 2),
+        Some(InputEvent::Key {
+            code: KEY_A,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, KEY_A, 0),
+        Some(InputEvent::Key {
+            code: KEY_A,
+            pressed: false,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_REL, REL_X, (-12i32) as u32),
+        Some(InputEvent::PointerMoveRel { dx: -12, dy: 0 })
+    );
+    assert_eq!(
+        decode_evdev(EV_REL, REL_Y, 9),
+        Some(InputEvent::PointerMoveRel { dx: 0, dy: 9 })
+    );
+
+    assert_eq!(evdev_key_to_kind(KEY_A, false), Some(KeyKind::Char('a')));
+    assert_eq!(evdev_key_to_kind(KEY_A, true), Some(KeyKind::Char('A')));
+    assert_eq!(evdev_key_to_kind(KEY_1, false), Some(KeyKind::Char('1')));
+    assert_eq!(evdev_key_to_kind(KEY_1, true), Some(KeyKind::Char('!')));
+    assert_eq!(evdev_key_to_kind(KEY_SLASH, true), Some(KeyKind::Char('?')));
+    assert_eq!(
+        evdev_key_to_kind(KEY_SPACE, false),
+        Some(KeyKind::Char(' '))
+    );
+    assert_eq!(evdev_key_to_kind(KEY_ENTER, false), Some(KeyKind::Enter));
+    assert_eq!(
+        evdev_key_to_kind(KEY_BACKSPACE, false),
+        Some(KeyKind::Backspace)
+    );
+    assert_eq!(evdev_key_to_kind(KEY_TAB, false), Some(KeyKind::Tab));
+    assert_eq!(evdev_key_to_kind(KEY_ESC, false), Some(KeyKind::Escape));
+    assert_eq!(evdev_key_to_kind(KEY_UP, false), Some(KeyKind::Up));
+    assert_eq!(evdev_key_to_kind(KEY_LEFTSHIFT, true), None);
+
+    // Pointer move abs + rel clamping and arrow cursor rendering without polluting captures.
+    let mut desktop = Desktop::new(640, 480);
+    assert!(!desktop.pointer().visible);
+    let _ = desktop.handle_input(InputEvent::PointerMoveAbs {
+        x_norm: ABS_MAX,
+        y_norm: ABS_MAX,
+    });
+    assert_eq!((desktop.pointer().x, desktop.pointer().y), (639, 479));
+    assert!(desktop.pointer().visible);
+
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel { dx: 50, dy: 50 });
+    assert_eq!((desktop.pointer().x, desktop.pointer().y), (639, 479));
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: -1000,
+        dy: -1000,
+    });
+    assert_eq!((desktop.pointer().x, desktop.pointer().y), (0, 0));
+
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel { dx: 100, dy: 80 });
+    let (surf, dirty) = desktop.render();
+    assert!(!dirty.is_empty());
+    // Cursor tip at (100, 80) is black outline; interior at (101, 82) is white fill.
+    assert_eq!(surf.get_pixel(100, 80), Some(Color::BLACK));
+    assert_eq!(surf.get_pixel(101, 82), Some(Color::WHITE));
+}
+
+#[test]
+fn interactive_drag_close_taskbar_pills_and_keyboard_routing() {
+    let mut desktop = Desktop::new(640, 480);
+
+    // Window 1: Form with TextInput and Button.
+    let w1_bounds = Rect::new(40, 40, 260, 180);
+    let w1 = desktop
+        .open_window(10, String::from("Form"), w1_bounds)
+        .expect("open w1");
+    let client1 = desktop.window(w1).unwrap().client_rect();
+    let mut tree1 = SemanticTree::for_window("Form", client1);
+    let input_id = tree1.add_node(
+        0,
+        SemanticNode {
+            actions: vec![
+                String::from("focus"),
+                String::from("set_value"),
+                String::from("submit"),
+            ],
+            ..SemanticNode::new(0, Role::TextInput, "Query", Rect::new(10, 10, 180, 28))
+        },
+    );
+    let btn_id = tree1.add_node(
+        0,
+        SemanticNode {
+            text: String::from("Go"),
+            actions: vec![String::from("focus"), String::from("click")],
+            ..SemanticNode::new(0, Role::Button, "Go", Rect::new(10, 48, 80, 28))
+        },
+    );
+    desktop.set_window_tree(w1, tree1).expect("set tree1");
+
+    // Window 2: Raw terminal window (no TextInput, receives raw `"key"` actions).
+    let w2_bounds = Rect::new(320, 60, 260, 180);
+    let w2 = desktop
+        .open_window(20, String::from("Terminal"), w2_bounds)
+        .expect("open w2");
+    assert_eq!(desktop.active_window_id(), Some(w2));
+
+    // Type 'a' + Shift+'a' + Enter into active raw terminal window -> raw `"key"` events.
+    let ev_a = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    assert_eq!(
+        ev_a,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w2,
+            node_id: 0,
+            action: String::from("key"),
+            arg: String::from("a"),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: true,
+    });
+    let ev_upper = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    assert_eq!(
+        ev_upper,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w2,
+            node_id: 0,
+            action: String::from("key"),
+            arg: String::from("A"),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: false,
+    });
+    let ev_enter = desktop.handle_input(InputEvent::Key {
+        code: KEY_ENTER,
+        pressed: true,
+    });
+    assert_eq!(
+        ev_enter,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w2,
+            node_id: 0,
+            action: String::from("key"),
+            arg: String::from("Enter"),
+        })]
+    );
+
+    // Click taskbar pill for w1 -> activates w1.
+    let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 pill");
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: pill1.x + 10,
+        dy: pill1.y + 6,
+    });
+    let act_outcomes = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(act_outcomes, vec![DesktopOutcome::WindowActivated(w1)]);
+    assert_eq!(desktop.active_window_id(), Some(w1));
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+
+    // Click inside TextInput of w1, type 'a', Backspace, type 'a', Enter -> set_value / submit.
+    let input_abs_x = client1.x + 20;
+    let input_abs_y = client1.y + 20;
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: input_abs_x - cur.x,
+        dy: input_abs_y - cur.y,
+    });
+    let click_in = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(
+        click_in,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("click"),
+            arg: String::new(),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+
+    let typed = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    assert_eq!(
+        typed,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("set_value"),
+            arg: String::from("a"),
+        })]
+    );
+    let bs = desktop.handle_input(InputEvent::Key {
+        code: KEY_BACKSPACE,
+        pressed: true,
+    });
+    assert_eq!(
+        bs,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("set_value"),
+            arg: String::new(),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    let submitted = desktop.handle_input(InputEvent::Key {
+        code: KEY_ENTER,
+        pressed: true,
+    });
+    assert_eq!(
+        submitted,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("submit"),
+            arg: String::from("a"),
+        })]
+    );
+
+    // Tab advances focus to Button, Enter clicks Button.
+    let tabbed = desktop.handle_input(InputEvent::Key {
+        code: KEY_TAB,
+        pressed: true,
+    });
+    assert_eq!(
+        tabbed,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: btn_id,
+            action: String::from("focus"),
+            arg: String::new(),
+        })]
+    );
+    let enter_btn = desktop.handle_input(InputEvent::Key {
+        code: KEY_ENTER,
+        pressed: true,
+    });
+    assert_eq!(
+        enter_btn,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: btn_id,
+            action: String::from("click"),
+            arg: String::new(),
+        })]
+    );
+
+    // Drag w1 by its title bar by (+50, +30) -> window moves cleanly and clamps to screen.
+    let title1 = WindowChrome::title_bar_rect(w1_bounds);
+    let grab_x = title1.x + 20;
+    let grab_y = title1.y + 10;
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: grab_x - cur.x,
+        dy: grab_y - cur.y,
+    });
+    let grab = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(grab, vec![DesktopOutcome::WindowActivated(w1)]);
+
+    let dragged = desktop.handle_input(InputEvent::PointerMoveRel { dx: 50, dy: 30 });
+    assert_eq!(
+        dragged,
+        vec![DesktopOutcome::WindowMoved {
+            id: w1,
+            x: 90,
+            y: 70,
+        }]
+    );
+    assert_eq!(
+        desktop.window(w1).unwrap().bounds,
+        Rect::new(90, 70, 260, 180)
+    );
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+
+    // Authorized capture remains deterministic even with cursor visible directly over the window!
+    let moved_bounds = desktop.window(w1).unwrap().bounds;
+    let cap_a = desktop
+        .capture_authorized_region(w1, moved_bounds, Rect::new(94, 98, 120, 60))
+        .expect("capture under cursor");
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel { dx: 200, dy: 200 });
+    let cap_b = desktop
+        .capture_authorized_region(w1, moved_bounds, Rect::new(94, 98, 120, 60))
+        .expect("capture away from cursor");
+    assert_eq!(cap_a.fnv1a_hash, cap_b.fnv1a_hash);
+
+    // Click `[X]` close button on w1 -> closes window and emits Action("close") + WindowClosed!
+    let close1 = WindowChrome::close_button_rect(moved_bounds);
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: (close1.x + 4) - cur.x,
+        dy: (close1.y + 4) - cur.y,
+    });
+    let closed = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(
+        closed,
+        vec![
+            DesktopOutcome::Action(ActionEvent {
+                window_id: w1,
+                node_id: 0,
+                action: String::from("close"),
+                arg: String::new(),
+            }),
+            DesktopOutcome::WindowClosed(w1),
+        ]
+    );
+    assert!(desktop.window(w1).is_none());
+    assert_eq!(desktop.active_window_id(), Some(w2));
+}

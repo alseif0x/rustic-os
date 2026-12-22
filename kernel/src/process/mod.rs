@@ -4,3 +4,4 @@ pub mod abi;
 pub mod elf;
 pub mod heap;
 pub mod lifecycle;
+pub mod threads;

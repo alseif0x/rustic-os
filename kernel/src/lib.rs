@@ -3,10 +3,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod acpi;
 pub mod block;
 pub mod boot;
 mod handles;
+pub mod hw;
 pub mod ipc;
 pub mod memory;
+pub mod pci;
 pub mod process;
 pub mod time;

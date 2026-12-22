@@ -9,8 +9,8 @@ import subprocess
 import tarfile
 import tempfile
 
-import environment
 import application
+import environment
 from .scenarios import MODES
 
 ROOT = environment.ROOT
@@ -22,25 +22,20 @@ MEMORY_PROFILES = (256, 512, 2048)
 DEFAULT_MEMORY_MIB = 256
 # The bitmap budget is 16 GiB (64 KiB of metadata per GiB).
 MAX_MEMORY_MIB = 16384
-# Fixtures whose harness owns its own QEMU invocation and pins the reference
-# size. A profile other than the reference cannot be honored for these, so the
-# builder refuses it instead of recording a memory_mib the boot never used.
-V7_READ_MODE = "terminal-v7"
-IMAGE_MODES = MODES + (V7_READ_MODE,)
-PINNED_MEMORY_MODES = ("terminal-test", "recovery-test", V7_READ_MODE)
+IMAGE_MODES = MODES
 
 
 def memory_supported(mode, memory):
     """MiB profiles from the reference up to the bitmap budget, in 256 MiB steps."""
-    declared = memory in MEMORY_PROFILES or (
+    if mode not in IMAGE_MODES:
+        return False
+    return memory in MEMORY_PROFILES or (
         DEFAULT_MEMORY_MIB < memory <= MAX_MEMORY_MIB and memory % DEFAULT_MEMORY_MIB == 0
     )
-    return declared and (memory == DEFAULT_MEMORY_MIB or mode not in PINNED_MEMORY_MODES)
 
 
-def source_id(*, tasks_acceptance=False, memory=DEFAULT_MEMORY_MIB):
+def source_id(*, memory=DEFAULT_MEMORY_MIB):
     digest = hashlib.sha256()
-    digest.update(b"tasks-acceptance=1\0" if tasks_acceptance else b"tasks-acceptance=0\0")
     digest.update(f"memory-mib={memory}\0".encode())
     paths = sorted((ROOT / "kernel").rglob("*.rs"))
     paths += sorted((ROOT / "kernel").rglob("*.S"))
@@ -48,7 +43,17 @@ def source_id(*, tasks_acceptance=False, memory=DEFAULT_MEMORY_MIB):
     paths += sorted((ROOT / "crates").rglob("Cargo.toml"))
     paths += sorted(path for path in (ROOT / "apps").rglob("*") if path.is_file())
     paths += [ROOT / "tools/application.py"]
-    paths += [ROOT / name for name in ("kernel/linker.ld", "Cargo.toml", "Cargo.lock", "kernel/Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml")]
+    paths += [
+        ROOT / name
+        for name in (
+            "kernel/linker.ld",
+            "Cargo.toml",
+            "Cargo.lock",
+            "kernel/Cargo.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+        )
+    ]
     for path in paths:
         digest.update(str(path.relative_to(ROOT)).encode())
         digest.update(b"\0")
@@ -61,31 +66,65 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
         raise ValueError("unsupported fixture")
     if not memory_supported(mode, memory):
         raise ValueError(
-            f"{mode} pins the {DEFAULT_MEMORY_MIB} MiB reference size; "
-            f"the {memory} MiB profile is not available for it"
+            f"{mode} does not accept the {memory} MiB profile"
         )
     environment.verify()
     environment.fetch_bootloader()
-    tasks_acceptance = mode == "terminal-test"
-    build_id = source_id(tasks_acceptance=tasks_acceptance, memory=memory)
+    build_id = source_id(memory=memory)
     env = os.environ.copy()
     env["RUSTIC_BUILD_ID"] = build_id
-    env["RUSTIC_APPLICATION_DIRECTORY"] = str(application.build(ROOT, env, tasks_acceptance=tasks_acceptance))
+    env["RUSTIC_APPLICATION_DIRECTORY"] = str(application.build(ROOT, env))
     subprocess.run(
-        ["cargo", "build", "-p", "rustic-kernel", "--bin", "rustic-os", "--features",
-         "sdk-test", "--target", "x86_64-unknown-none", "--release", "--locked"],
-        cwd=ROOT, env=env, check=True,
+        [
+            "cargo",
+            "build",
+            "-p",
+            "rustic-kernel",
+            "--bin",
+            "rustic-os",
+            "--features",
+            "boot-image",
+            "--target",
+            "x86_64-unknown-none",
+            "--release",
+            "--locked",
+        ],
+        cwd=ROOT,
+        env=env,
+        check=True,
     )
     kernel = ROOT / "target/x86_64-unknown-none/release/rustic-os"
+    native_dir = Path(env["RUSTIC_APPLICATION_DIRECTORY"])
     provenance = {
-        "tasks_acceptance": tasks_acceptance,
-        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-        "source_status": subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True),
-        "application_elf_sha256": environment.digest(Path(env["RUSTIC_APPLICATION_DIRECTORY"]) / "sdk-probe.elf"),
-        "application_manifest_sha256": environment.digest(Path(env["RUSTIC_APPLICATION_DIRECTORY"]) / "app.manifest"),
-        "block_application_elf_sha256": environment.digest(Path(env["RUSTIC_APPLICATION_DIRECTORY"]) / "block-probe.elf"),
-        "block_application_manifest_sha256": environment.digest(Path(env["RUSTIC_APPLICATION_DIRECTORY"]) / "block-probe.manifest"),
-        "native_applications": {name: {suffix: environment.digest(Path(env["RUSTIC_APPLICATION_DIRECTORY"]) / (name + suffix)) for suffix in (".elf", ".manifest")} for name in ("file-server", "supervisor", "shell", "utility", "tasks")},
+        "source_commit": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
+        "source_status": subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=ROOT, text=True
+        ),
+        "application_elf_sha256": environment.digest(native_dir / "sdk-probe.elf"),
+        "application_manifest_sha256": environment.digest(native_dir / "app.manifest"),
+        "native_applications": {
+            name: {
+                suffix: environment.digest(native_dir / (name + suffix))
+                for suffix in (".elf", ".manifest")
+            }
+            for name in (
+                "supervisor",
+                "shell",
+                "virtio-blk-drv",
+                "virtio-vsock-drv",
+                "virtio-rng-drv",
+                "virtio-net-drv",
+                "vfs-srv",
+                "rbus-broker",
+                "mcp-adapter",
+                "net-srv",
+                "nvme-drv",
+                "compositor",
+                "virtio-input-drv",
+            )
+        },
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),
         "memory_mib": memory,
     }
@@ -126,26 +165,63 @@ def package(kernel, mode, build_id, provenance):
             "timeout: 0\nserial: yes\n/RusticOS\n    protocol: limine\n"
             f"    path: boot():/kernel.elf\n    cmdline: mode={mode}\n"
         )
-        for name in ("limine-rust-MIT.txt", "bitflags-MIT.txt", "rust-MIT.txt",
-                     "sha2-MIT.txt", "digest-MIT.txt", "block-buffer-MIT.txt",
-                     "crypto-common-MIT.txt", "hybrid-array-MIT.txt", "typenum-MIT.txt",
-                     "cpufeatures-MIT.txt", "cfg-if-MIT.txt"):
+        for name in (
+            "limine-rust-MIT.txt",
+            "bitflags-MIT.txt",
+            "rust-MIT.txt",
+            "sha2-MIT.txt",
+            "digest-MIT.txt",
+            "block-buffer-MIT.txt",
+            "crypto-common-MIT.txt",
+            "hybrid-array-MIT.txt",
+            "typenum-MIT.txt",
+            "cpufeatures-MIT.txt",
+            "cfg-if-MIT.txt",
+        ):
             shutil.copyfile(ROOT / "licenses" / name, stage / name)
         shutil.copyfile(ROOT / "LICENSE", stage / "RUSTIC.txt")
         # Create a new temporary regular file; never format an existing user path.
         volume = stage / "volume.img"
-        subprocess.run(["mformat", "-i", str(volume), "-C", "-F", "-T", "131072",
-                        "-N", "0x52555354", "-v", "RUSTICOS", "::"], check=True)
-        subprocess.run(["mmd", "-i", str(volume), "::/EFI", "::/EFI/BOOT", "::/licenses"], check=True)
+        subprocess.run(
+            [
+                "mformat",
+                "-i",
+                str(volume),
+                "-C",
+                "-F",
+                "-T",
+                "131072",
+                "-N",
+                "0x52555354",
+                "-v",
+                "RUSTICOS",
+                "::",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            ["mmd", "-i", str(volume), "::/EFI", "::/EFI/BOOT", "::/licenses"],
+            check=True,
+        )
         for name in ("kernel.elf", "limine.conf"):
-            subprocess.run(["mcopy", "-i", str(volume), str(stage / name), "::/" + name], check=True)
-        subprocess.run(["mcopy", "-i", str(volume), str(stage / "BOOTX64.EFI"), "::/EFI/BOOT/BOOTX64.EFI"], check=True)
+            subprocess.run(
+                ["mcopy", "-i", str(volume), str(stage / name), "::/" + name],
+                check=True,
+            )
+        subprocess.run(
+            ["mcopy", "-i", str(volume), str(stage / "BOOTX64.EFI"), "::/EFI/BOOT/BOOTX64.EFI"],
+            check=True,
+        )
         for license_file in stage.glob("*.txt"):
-            subprocess.run(["mcopy", "-i", str(volume), str(license_file), "::/licenses/" + license_file.name], check=True)
+            subprocess.run(
+                ["mcopy", "-i", str(volume), str(license_file), "::/licenses/" + license_file.name],
+                check=True,
+            )
         shutil.copyfile(volume, image)
     shutil.copyfile(kernel, directory / "kernel.elf")
     metadata = {
-        "mode": mode, "build_id": build_id,
+        "mode": mode,
+        "build_id": build_id,
         **provenance,
         "kernel_sha256": environment.digest(kernel),
         "image_sha256": environment.digest(image),

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Contract tests: success text alone must never create a passing boot."""
-import sys
 from pathlib import Path
+import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -10,11 +10,12 @@ from boot_support.image import (
     MAX_MEMORY_MIB,
     MEMORY_PROFILES,
     OUTPUT,
-    V7_READ_MODE,
     image_directory,
     memory_supported,
 )
-from boot_support.runner import classify, guest_memory
+from boot_support.runner import SMP_CPUS, classify, guest_memory
+from boot_support.scenarios import MODES, reached, smp_verified
+from boot_support import rbus_runner, shell_runner
 
 
 class OutcomeTests(unittest.TestCase):
@@ -40,7 +41,6 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(MEMORY_PROFILES, (256, 512, 2048))
         for value in MEMORY_PROFILES:
             self.assertEqual(guest_memory({"memory_mib": value}), value)
-        # An image built before the profile flag keeps the reference machine.
         self.assertEqual(guest_memory({}), 256)
 
     def test_a_non_reference_profile_never_overwrites_the_reference_image(self):
@@ -49,37 +49,138 @@ class OutcomeTests(unittest.TestCase):
             self.assertEqual(image_directory("ok", value), OUTPUT / f"ok-{value}")
             self.assertNotEqual(image_directory("ok", value), image_directory("ok"))
 
-    def test_a_pinned_harness_refuses_a_profile_it_cannot_boot(self):
-        # These harnesses own QEMU and hardcode the reference size, so the image
-        # builder refuses any other profile for them instead of recording it.
-        for mode in ("terminal-test", "recovery-test", "terminal-v7"):
-            self.assertTrue(memory_supported(mode, 256))
-            for value in (512, 2048, 4096):
-                self.assertFalse(memory_supported(mode, value))
-        for mode in ("ok", "block-user"):
+    def test_memory_profile_bounds_and_declared_modes(self):
+        self.assertEqual(IMAGE_MODES, MODES)
+        self.assertIn("shell", MODES)
+        self.assertIn("rbus", MODES)
+        for mode in ("ok", "block-persist", "shell", "rbus"):
             for value in MEMORY_PROFILES:
                 self.assertTrue(memory_supported(mode, value))
-        # The manual action and the profile suite reach up to the bitmap budget.
         self.assertTrue(memory_supported("ok", 4096))
         self.assertTrue(memory_supported("ok", 8192))
         self.assertTrue(memory_supported("ok", MAX_MEMORY_MIB))
         self.assertFalse(memory_supported("ok", MAX_MEMORY_MIB + 256))
-        self.assertFalse(memory_supported("ok", 1024 + 128))  # not a 256 MiB step
+        self.assertFalse(memory_supported("ok", 1024 + 128))
+        self.assertFalse(memory_supported("terminal-v7", 256))
 
-    def test_v7_read_is_an_image_profile_owned_by_its_qemu_harness(self):
-        from boot_support.scenarios import MODES
+    def test_shell_evidence_requires_interactive_output_and_clean_reclaim(self):
+        good = "\n".join(
+            [
+                "RusticOS v2 shell",
+                "rustic> help",
+                "Commands:",
+                "  uptime       Show kernel ticks since boot",
+                "rustic> echo hello-v2",
+                "hello-v2",
+                "rustic> ps",
+                "PID  STATE    PREEMPT  PROGRAM",
+                "1    running  0        supervisor",
+                "2    blocked  0        shell",
+                "3    blocked  0        virtio-blk-drv",
+                "4    blocked  0        vfs-srv",
+                "rustic> uptime",
+                "uptime: 42 ticks",
+                "rustic> mkdir /work",
+                "rustic> echo alpha > /work/notes.txt",
+                "rustic> echo beta >> /work/notes.txt",
+                "rustic> cat /work/notes.txt | grep beta",
+                "beta",
+                "rustic> snap create v1",
+                "snapshot 'v1' created (id=1 generation=4)",
+                "rustic> echo mutated > /work/notes.txt",
+                "rustic> snap rollback v1",
+                "rolled back to snapshot 'v1'",
+                "rustic> cat /work/notes.txt",
+                "alpha",
+                "beta",
+                "rustic> edit /work/edited.txt",
+                "\x1b[2J\x1b[H\x1b[7mRusticEdit | /work/edited.txt | 1L | ^S Save ^Q Quit\x1b[0m",
+                "\x1b[7mRusticEdit | /work/edited.txt | 1L | ^S Save ^Q Quit | [saved 30 bytes]\x1b[0m",
+                "\x1b[0m\x1b[2J\x1b[Hrustic> cat /work/edited.txt",
+                "Saved from RusticOS TUI editor",
+                "rustic> history",
+                "   1  help",
+                "   2  echo hello-v2",
+                "  11  snap rollback v1",
+                "rustic> exit",
+                "shutting down...",
+                "RUSTIC SHELL stopped=1 reclaimed=1 free_before=60000 free_after=60000",
+                "RUSTIC SUCCESS component=boot build=abc",
+            ]
+        )
+        self.assertTrue(reached("shell", good))
+        for before, after in [
+            ("RusticOS v2 shell", "Other shell"),
+            ("\nhello-v2\n", "\nwrong\n"),
+            ("reclaimed=1", "reclaimed=0"),
+            ("free_after=60000", "free_after=59999"),
+            ("supervisor", "init"),
+            ("virtio-blk-drv", "blk"),
+            ("vfs-srv", "fs"),
+            ("snapshot 'v1' created", "snapshot skipped"),
+            ("rolled back to snapshot 'v1'", "rollback skipped"),
+            ("\nalpha\nbeta\n", "\nmutated\n"),
+            ("RusticEdit | /work/edited.txt", "OtherEditor"),
+            ("[saved 30 bytes]", "[unsaved]"),
+            ("Saved from RusticOS TUI editor", "wrong editor content"),
+            ("11  snap rollback v1", "11  noop"),
+        ]:
+            self.assertFalse(reached("shell", good.replace(before, after)), before)
+        self.assertFalse(reached("shell", good + "\nRUSTIC PANIC"))
 
-        self.assertIn(V7_READ_MODE, IMAGE_MODES)
-        self.assertNotIn(V7_READ_MODE, MODES)
-        self.assertTrue(memory_supported(V7_READ_MODE, 256))
-        self.assertFalse(memory_supported(V7_READ_MODE, 512))
+    def test_shell_runner_interactions_and_staging(self):
+        import tempfile
+
+        commands = [payload for _, payload in shell_runner.SHELL_INTERACTIONS]
+        self.assertIn(b"cat /work/notes.txt | grep beta\n", commands)
+        self.assertIn(b"snap rollback v1\n", commands)
+        self.assertIn(b"edit /work/edited.txt\n", commands)
+        self.assertIn(shell_runner.EDITED_TEXT.encode("ascii") + b"\x13", commands)
+        self.assertIn(b"\x11", commands)
+        self.assertIn(b"history\n", commands)
+        self.assertEqual(commands[-1], b"exit\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            edit_elf = root / "edit.elf"
+            probe_elf = root / "disk-probe.elf"
+            edit_elf.write_bytes(b"\x7fELFedit")
+            probe_elf.write_bytes(b"\x7fELFprobe")
+            staging = root / "stage"
+            shell_runner.stage_shell_seed_tree(staging, edit_elf, probe_elf)
+            self.assertEqual((staging / "bin/edit.elf").read_bytes(), b"\x7fELFedit")
+            self.assertEqual((staging / "bin/disk-probe.elf").read_bytes(), b"\x7fELFprobe")
+            self.assertEqual((staging / "seed/readme.txt").read_bytes(), shell_runner.SEED_README_BYTES)
+
+    def test_qemu_runners_request_two_vcpus(self):
+        self.assertEqual(SMP_CPUS, 2)
+        self.assertEqual(shell_runner.SMP_CPUS, 2)
+        self.assertEqual(rbus_runner.SMP_CPUS, 2)
+
+    def test_smp_evidence_requires_two_online_cpus_acpi_pcie_tsc_and_ipis(self):
+        good = (
+            "RUSTIC SMP verified=1 cpus=2 online=2 bsp_apic=0 lapic=1 ioapic=1 "
+            "madt_cpus=2 mcfg=1 pci_devices=4 tsc_khz=1000000 ipi_acks=1 tlb_shootdowns=2"
+        )
+        self.assertTrue(smp_verified(good))
+        self.assertFalse(smp_verified("RUSTIC SUCCESS component=boot build=abc"))
+        self.assertFalse(smp_verified(good + "\n" + good))
+        for before, after in [
+            ("verified=1", "verified=0"),
+            ("cpus=2", "cpus=1"),
+            ("online=2", "online=1"),
+            ("bsp_apic=0", "bsp_apic=-1"),
+            ("lapic=1", "lapic=0"),
+            ("ioapic=1", "ioapic=0"),
+            ("madt_cpus=2", "madt_cpus=1"),
+            ("mcfg=1", "mcfg=0"),
+            ("pci_devices=4", "pci_devices=1"),
+            ("tsc_khz=1000000", "tsc_khz=0"),
+            ("ipi_acks=1", "ipi_acks=0"),
+            ("tlb_shootdowns=2", "tlb_shootdowns=0"),
+        ]:
+            self.assertFalse(smp_verified(good.replace(before, after, 1)), before)
 
 
-class ModeFloorTests(unittest.TestCase):
-    def test_a_mode_with_a_documented_floor_raises_a_shorter_request(self):
-        """The suite's budget is a lower bound, never a ceiling for real work."""
-        from boot_support import runner
-        self.assertEqual(runner.MODE_FLOOR.get("block-user"), 90)
-        self.assertEqual(max(45, runner.MODE_FLOOR.get("block-user", 0)), 90)
-        self.assertEqual(max(120, runner.MODE_FLOOR.get("block-user", 0)), 120)
-        self.assertEqual(max(5, runner.MODE_FLOOR.get("ok", 0)), 5)
+if __name__ == "__main__":
+    unittest.main()

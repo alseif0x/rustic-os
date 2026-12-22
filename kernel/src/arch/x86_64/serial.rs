@@ -32,12 +32,10 @@ impl Serial {
         Some(Self)
     }
 
-    #[cfg(feature = "sdk-test")]
     pub(crate) fn ready(&self) -> bool {
         // SAFETY: Token owns this R0 UART; polling never consumes input.
         unsafe { io::read_u8(COM1 + 5) & 1 != 0 }
     }
-    #[cfg(feature = "sdk-test")]
     pub(crate) fn read(&mut self) -> Option<u8> {
         if !self.ready() {
             return None;
@@ -45,7 +43,6 @@ impl Serial {
         // SAFETY: UART has a byte and this token exclusively owns its receive register.
         Some(unsafe { io::read_u8(COM1) })
     }
-    #[cfg(feature = "sdk-test")]
     pub(crate) fn bytes(&mut self, bytes: &[u8]) -> fmt::Result {
         for b in bytes {
             self.byte(*b)?;

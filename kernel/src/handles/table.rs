@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::Error;
+use alloc::vec::Vec;
 #[derive(Clone, Copy)]
 struct Entry<T: Copy> {
     id: u64,
@@ -8,7 +9,7 @@ struct Entry<T: Copy> {
     rights: u8,
 }
 pub(crate) struct Table<T: Copy, const CAPACITY: usize, const PER_OWNER: usize> {
-    entries: [Option<Entry<T>>; CAPACITY],
+    entries: Vec<Option<Entry<T>>>,
     next: u64,
     domain: u64,
     allowed: u8,
@@ -18,7 +19,7 @@ pub(crate) struct Table<T: Copy, const CAPACITY: usize, const PER_OWNER: usize> 
 impl<T: Copy, const CAPACITY: usize, const PER_OWNER: usize> Table<T, CAPACITY, PER_OWNER> {
     pub(crate) const fn new(domain: u8, allowed: u8, transfer_right: u8) -> Self {
         Self {
-            entries: [None; CAPACITY],
+            entries: Vec::new(),
             next: 1,
             domain: (domain as u64) << 56,
             allowed,
@@ -46,11 +47,10 @@ impl<T: Copy, const CAPACITY: usize, const PER_OWNER: usize> Table<T, CAPACITY, 
         if !self.room(owner) {
             return Err(Error::Quota);
         }
-        let slot = self
-            .entries
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Quota)?;
+        let existing = self.entries.iter().position(Option::is_none);
+        if existing.is_none() && self.entries.len() >= CAPACITY {
+            return Err(Error::Quota);
+        }
         let next = self
             .next
             .checked_add(1)
@@ -58,12 +58,16 @@ impl<T: Copy, const CAPACITY: usize, const PER_OWNER: usize> Table<T, CAPACITY, 
             .ok_or(Error::Quota)?;
         let id = self.domain | self.next;
         self.next = next;
-        self.entries[slot] = Some(Entry {
+        let entry = Some(Entry {
             id,
             owner,
             object,
             rights,
         });
+        match existing {
+            Some(slot) => self.entries[slot] = entry,
+            None => self.entries.push(entry),
+        }
         Ok(id)
     }
     pub(crate) fn resolve(&self, owner: u64, id: u64, right: u8) -> Result<T, Error> {
@@ -156,5 +160,27 @@ mod tests {
         assert_eq!(table.count(), 64);
         assert_eq!(table.max_owner_count(), 24);
         assert_eq!(table.grant(4, 0, 1), Err(crate::handles::Error::Quota));
+    }
+
+    #[test]
+    fn reuses_freed_slots_before_growing_and_respects_large_capacity() {
+        let mut table = Table::<u16, 1024, 128>::new(2, 3, 2);
+        let first = table.grant(1, 7, 3).unwrap();
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(table.remove(1, first), Ok(7));
+        let second = table.grant(1, 9, 3).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(table.resolve(1, second, 1), Ok(9));
+        table.remove(1, second).unwrap();
+        for owner in 1..=8u64 {
+            for item in 0..128u16 {
+                table.grant(owner, item, 1).unwrap();
+            }
+            assert_eq!(table.grant(owner, 0, 1), Err(crate::handles::Error::Quota));
+        }
+        assert_eq!(table.count(), 1024);
+        assert_eq!(table.entries.len(), 1024);
+        assert_eq!(table.grant(9, 0, 1), Err(crate::handles::Error::Quota));
     }
 }

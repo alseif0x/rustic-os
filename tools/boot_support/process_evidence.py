@@ -5,9 +5,8 @@ FAULTS = {
     "kernel-read": (14, 5, None), "kernel-write": (14, 7, None),
     "code-write": (14, 7, 0x400000), "stack-execute": (14, 21, 0x7ffff000),
     "stack-guard": (14, 4, 0x7ffef000), "privileged-cli": (13, 0, 0),
-    "invalid-opcode": (6, 0, 0), "unsupported-fp": (7, 0, 0),
-    "kernel-gate": (13, 0x40a, 0), "invalid-return": (13, 0, 0),
-    "disabled-syscall": (6, 0, 0), "port-io": (13, 0, 0), "privileged-halt": (13, 0, 0),
+    "invalid-opcode": (6, 0, 0), "kernel-gate": (13, 0x40a, 0),
+    "invalid-return": (13, 0, 0), "port-io": (13, 0, 0), "privileged-halt": (13, 0, 0),
 }
 
 
@@ -21,13 +20,13 @@ def verified(serial, records):
         if len(memory) != 1:
             return False
         budget = {key: int(value) for key, value in memory[0].items()}
-        if (budget["slots"] != 16 or budget["entry_stack_bytes"] != 20480 or budget["oom_cases"] != 3
-                or not 0 < budget["metadata_bytes"] <= 16 * 2048
-                or not 0 < budget["peak_frames"] <= 16 * (256 + 16)
+        if (budget["slots"] != 256 or budget["entry_stack_bytes"] != 20480 or budget["oom_cases"] != 3
+                or not 0 < budget["metadata_bytes"] <= 256 * 2048
+                or not 0 < budget["peak_frames"] <= 256 * (256 + 16)
                 or budget["peak_frames"] % 8 != 0):
             return False
-        expected = {"verified": 1, "ring": 3, "elf": 1, "isolated_faults": len(FAULTS),
-                    "repeats": 16, "reclaimed": 1, "abi": 65536}
+        expected = {"verified": 1, "ring": 3, "elf": 1, "syscall": 1, "fpu": 1,
+                    "isolated_faults": len(FAULTS), "repeats": 16, "reclaimed": 1, "abi": 65536}
         if (not all(summary.get(key) == value for key, value in expected.items())
                 or summary["preemptions"] < 2
                 or not summary["free_before"] == summary["free_after"] > 0):

@@ -1,42 +1,76 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
     Error, loader,
-    record::Process,
+    record::{Pending, Process, Thread, ThreadState},
     syscall::{self, Action},
 };
-use crate::arch::{interrupts::Frame, memory::Memory};
+use crate::arch::{
+    interrupts::{FpuState, Frame, Mask, UserEvent},
+    memory::Memory,
+    msr, pcie,
+};
+use alloc::{vec, vec::Vec};
+use rustic_abi::thread::MAIN_TID;
 use rustic_kernel::{
+    acpi::McfgEntry,
+    hw::{FramebufferDesc, HwTable},
     ipc::Broker,
+    memory::vmo::VmoTable,
+    pci::PciDevice,
     process::{
         elf,
         heap::Region,
-        lifecycle::{CAPACITY, Exit, Pid, State, Table},
+        lifecycle::{CAPACITY, Error as LifecycleError, Exit, Pid, State, Table},
+        threads::StackPool,
     },
 };
 
 pub(super) struct Manager {
-    #[cfg(feature = "sdk-test")]
     pub(super) session: super::native::Session,
-    #[cfg(feature = "sdk-test")]
-    pub(super) image_stage: super::native::staging::State,
     pub(super) table: Table,
-    pub(super) processes: [Option<Process>; CAPACITY],
+    pub(super) processes: Vec<Option<Process>>,
     pub(super) broker: Broker,
     pub(super) block: super::block::Service,
+    pub(super) vmos: VmoTable,
+    pub(super) hw: HwTable,
+    pub(super) mcfg: Vec<McfgEntry>,
 }
+
 impl Manager {
     pub(super) fn new() -> Self {
         Self {
-            #[cfg(feature = "sdk-test")]
             session: Default::default(),
-            #[cfg(feature = "sdk-test")]
-            image_stage: Default::default(),
             table: Table::new(),
-            processes: [const { None }; CAPACITY],
+            processes: Vec::new(),
             broker: Broker::new(),
             block: super::block::Service::new(),
+            vmos: VmoTable::new(),
+            hw: HwTable::new(),
+            mcfg: Vec::new(),
         }
     }
+
+    pub(super) fn attach_pci(&mut self, devices: Vec<PciDevice>, mcfg: Vec<McfgEntry>) {
+        self.hw.register_devices(devices);
+        self.mcfg = mcfg;
+    }
+
+    pub(super) fn attach_framebuffer(&mut self, fb: Option<FramebufferDesc>) {
+        self.hw.register_framebuffer(fb);
+    }
+
+    pub(super) fn grant_device_cap(&mut self, pid: Pid) -> Result<(), Error> {
+        if matches!(self.table.state(pid)?, State::Exited(_)) {
+            return Err(Error::Process(LifecycleError::AlreadyExited));
+        }
+        let slot = self.table.slot(pid)?;
+        let process = self.processes[slot]
+            .as_mut()
+            .expect("live slot owns process");
+        process.allow_device = true;
+        Ok(())
+    }
+
     pub(super) fn create(
         &mut self,
         memory: &mut Memory,
@@ -52,39 +86,137 @@ impl Manager {
                 return Err(error);
             }
         };
+        if self.processes.len() <= slot {
+            self.processes.resize_with(slot + 1, || None);
+        }
+        let main_thread = Thread {
+            tid: MAIN_TID,
+            frame: Frame::default(),
+            fpu: FpuState::initial(),
+            fs_base: 0,
+            pending: None,
+            state: ThreadState::Active,
+            stack_slot: None,
+        };
         self.processes[slot] = Some(Process {
-            #[cfg(feature = "sdk-test")]
             parent: 0,
-            #[cfg(feature = "sdk-test")]
             program: 0,
+            allow_device: false,
             space: loaded.space,
             heap: Region::new(),
             frame: Frame::user(loaded.entry, elf::STACK_TOP, args),
+            pending: None,
+            threads: vec![main_thread],
+            active_thread: 0,
+            thread_cursor: 0,
+            thread_stacks: StackPool::new(),
+            next_tid: MAIN_TID + 1,
             preemptions: 0,
             reports: 0,
             last_report: 0,
-            pending: None,
             calls: 0,
         });
         Ok(pid)
     }
+
     pub(super) fn state(&self, pid: Pid) -> Result<State, Error> {
         Ok(self.table.state(pid)?)
     }
+
     pub(super) fn process(&self, pid: Pid) -> Result<&Process, Error> {
         Ok(self.processes[self.table.slot(pid)?]
             .as_ref()
             .expect("live slot owns process"))
     }
+
+    /// Wake any blocked thread (across both `Ready` and `Blocked` processes)
+    /// whose kernel wait has become ready, waking the process if it was blocked.
+    fn refresh_thread_waiters(&mut self) {
+        for slot in 0..CAPACITY {
+            let Some(pid) = self.table.pid_at(slot) else {
+                continue;
+            };
+            let state = self.table.state(pid).unwrap();
+            if !matches!(state, State::Ready | State::Blocked) {
+                continue;
+            }
+            let process = self.processes[slot].as_mut().unwrap();
+            let mut woke_any = false;
+            for index in 0..process.threads.len() {
+                if process.threads[index].state != ThreadState::Active {
+                    continue;
+                }
+                let Some(pending) = process.thread_pending(index) else {
+                    continue;
+                };
+                let result = match pending {
+                    Pending::Console => {
+                        if self.session.console != pid.0 {
+                            rustic_abi::runtime::Error::Denied.code()
+                        } else if super::native::console::readiness() {
+                            0
+                        } else {
+                            continue;
+                        }
+                    }
+                    Pending::Any {
+                        handles,
+                        count,
+                        deadline,
+                    } => {
+                        let Some(value) = super::native::wait::readiness(
+                            &self.broker,
+                            pid.0,
+                            &handles[..count],
+                            deadline,
+                        ) else {
+                            continue;
+                        };
+                        value
+                    }
+                    Pending::Ipc(handle) => match self.broker.peek(pid.0, handle) {
+                        Ok(_) => 0,
+                        Err(rustic_abi::ipc::Error::WouldBlock) => continue,
+                        Err(error) => error.code(),
+                    },
+                    Pending::Block { handle, id } => {
+                        match self.block.broker.wait(pid.0, handle, id) {
+                            Ok(()) => 0,
+                            Err(rustic_abi::block::Error::WouldBlock) => continue,
+                            Err(error) => error.code(),
+                        }
+                    }
+                };
+                if index == process.active_thread {
+                    process.pending = None;
+                    process.frame.result(result);
+                } else {
+                    process.threads[index].pending = None;
+                    process.threads[index].frame.result(result);
+                }
+                woke_any = true;
+            }
+            if woke_any && state == State::Blocked {
+                self.table.wake(pid).unwrap();
+            }
+        }
+    }
+
     /// Execute one event outside IRQ context, then apply lifecycle policy.
     pub(super) fn step(&mut self, memory: &mut Memory) -> Result<Option<Pid>, Error> {
         self.block.tick(memory);
+        self.refresh_thread_waiters();
         self.refresh_waiters();
         let Some((slot, pid)) = self.table.schedule()? else {
             return Ok(None);
         };
         let process = self.processes[slot].as_mut().expect("scheduled process");
-        let event = memory.run_user(&process.space, &mut process.frame);
+        let next_thread = process
+            .pick_next_ready_thread()
+            .expect("scheduled ready process owns a ready thread");
+        process.switch_thread(next_thread);
+        process.thread_cursor = next_thread;
+        let event = run_with_fpu(memory, process);
         let action = match event.vector {
             32..=47 => {
                 if event.vector == 32 {
@@ -92,11 +224,9 @@ impl Manager {
                 }
                 Action::Resume
             }
-            #[cfg(feature = "sdk-test")]
             128 if process.frame.call().0 == rustic_abi::runtime::CONTROL => {
                 self.control(pid, memory)
             }
-            #[cfg(feature = "sdk-test")]
             128 if (15..=19).contains(&process.frame.call().0) => super::native::dispatch(
                 process.frame.call().0,
                 process,
@@ -105,17 +235,22 @@ impl Manager {
                 self.session.console,
                 memory,
             ),
-            128 => syscall::dispatch(process, &mut self.broker, &mut self.block, pid.0, memory),
+            128 => syscall::dispatch(
+                process,
+                &mut self.broker,
+                &mut self.block,
+                &mut self.vmos,
+                &mut self.hw,
+                &self.mcfg,
+                pid.0,
+                memory,
+            ),
             vector => {
                 let exit = Exit::Fault {
                     vector,
                     error: event.error,
                     address: if vector == 14 { event.address } else { 0 },
                 };
-                #[cfg(feature = "sdk-test")]
-                if pid.0 == self.session.supervisor {
-                    self.clear_image_stage(memory);
-                }
                 self.finish(pid, exit)?;
                 return Ok(Some(pid));
             }
@@ -123,25 +258,16 @@ impl Manager {
         let process = self.processes[slot].as_mut().expect("scheduled process");
         match action {
             Action::Exit(code) => {
-                #[cfg(feature = "sdk-test")]
-                if pid.0 == self.session.supervisor {
-                    self.clear_image_stage(memory);
-                }
                 self.finish(pid, Exit::Code(code))?;
                 return Ok(Some(pid));
             }
             Action::Return(value) => process.frame.result(value),
             Action::Block(handle) => {
                 process.pending = Some(handle);
-                self.table.block(pid)?;
             }
             Action::Resume => {}
         }
         if !process.frame.valid_user() {
-            #[cfg(feature = "sdk-test")]
-            if pid.0 == self.session.supervisor {
-                self.clear_image_stage(memory);
-            }
             self.finish(
                 pid,
                 Exit::Fault {
@@ -151,39 +277,101 @@ impl Manager {
                 },
             )?;
         } else if self.table.state(pid)? == State::Running {
-            self.table.suspend(pid)?;
+            if process.has_ready_thread() {
+                self.table.suspend(pid)?;
+            } else {
+                let waiter = process
+                    .first_pending_thread()
+                    .expect("blocked process owns at least one pending wait");
+                process.switch_thread(waiter);
+                self.table.block(pid)?;
+            }
         }
+        self.refresh_thread_waiters();
         self.refresh_waiters();
         Ok(Some(pid))
     }
+
     fn finish(&mut self, pid: Pid, exit: Exit) -> Result<(), Error> {
         self.table.finish(pid, exit)?;
-        #[cfg(feature = "sdk-test")]
         if self.session.console == pid.0 {
             self.session.console = 0;
         }
         self.processes[self.table.slot(pid)?]
             .as_mut()
             .unwrap()
-            .pending = None;
+            .clear_all_pending();
         self.broker.close_owner(pid.0);
         self.block.broker.close_owner(pid.0);
+        self.refresh_thread_waiters();
         self.refresh_waiters();
         Ok(())
     }
+
     pub(super) fn kill(&mut self, pid: Pid) -> Result<(), Error> {
         self.finish(pid, Exit::Killed)
     }
+
     pub(super) fn wait(&mut self, memory: &mut Memory, pid: Pid) -> Result<Option<Exit>, Error> {
         if !matches!(self.table.state(pid)?, State::Exited(_)) {
             return Ok(None);
         }
         let slot = self.table.slot(pid)?;
         let process = self.processes[slot].as_mut().expect("exited process");
+        // Tear down hardware capabilities BEFORE `destroy_user`: disable Bus Master
+        // first so devices cease DMA before frames are released, unmap MMIO BAR PTEs
+        // without releasing physical device addresses, and free contiguous DMA frames.
+        let (claimed_bdfs, mmio_ranges, dma_buffers) = self.hw.close_owner(pid.0);
+        for bdf in claimed_bdfs {
+            pcie::set_command_bits(memory, &self.mcfg, bdf, 0, 0x0004);
+        }
+        for (va_base, pages) in mmio_ranges {
+            memory
+                .unmap_user_mmio(&mut process.space, va_base, pages)
+                .map_err(Error::Memory)?;
+        }
+        for (va_base, phys_base, pages) in dma_buffers {
+            memory
+                .free_user_dma(&mut process.space, va_base, phys_base, pages)
+                .map_err(Error::Memory)?;
+        }
+        // Unmap all shared VMO pages BEFORE `destroy_user` so shared physical
+        // frames still mapped by a peer are never prematurely freed.
+        let (ranges, freed_frames) = self.vmos.close_owner(pid.0);
+        for (base, pages) in ranges {
+            memory
+                .unmap_vmo_pages(&mut process.space, base, pages)
+                .map_err(Error::Memory)?;
+        }
+        for frames in freed_frames {
+            memory.release_vmo_frames(&frames);
+        }
         memory
             .destroy_user(&mut process.space)
             .map_err(Error::Memory)?;
         self.processes[slot] = None;
         Ok(Some(self.table.reap(pid)?))
+    }
+}
+
+/// Run one user execution slice with interrupts masked around `IA32_FS_BASE`
+/// and FPU/SSE restore and save.
+fn run_with_fpu(memory: &Memory, process: &mut Process) -> UserEvent {
+    let _mask = Mask::acquire();
+    let thread = &mut process.threads[process.active_thread];
+    let fs_base = thread.fs_base;
+    debug_assert!(rustic_kernel::process::threads::canonical_user(fs_base));
+    // SAFETY: Single CPU with IF=0 held by `_mask` across MSR/FPU restore, user
+    // execution, and save. `fs_base` was validated as canonical user or zero on
+    // `THREAD_SPAWN`/`THREAD_SET_FS`. Hardware FXSR was enabled in
+    // `interrupts::initialize()`, and Ring-0 kernel code is compiled soft-float/
+    // no-SIMD so nothing between restore/run/save clobbers x87/SSE registers.
+    unsafe {
+        msr::write(msr::IA32_FS_BASE, fs_base);
+        thread.fpu.restore();
+        let event = memory.run_user(&process.space, &mut process.frame);
+        thread.fpu.save();
+        msr::write(msr::IA32_FS_BASE, 0);
+        event
     }
 }

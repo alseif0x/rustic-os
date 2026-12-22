@@ -18,6 +18,6 @@ impl From<crate::handles::Error> for Error {
     }
 }
 
-pub const CHANNELS: usize = 24;
-pub const ENDPOINT_HANDLES: usize = 64;
-pub const HANDLES_PER_OWNER: usize = 24;
+pub const CHANNELS: usize = 512;
+pub const ENDPOINT_HANDLES: usize = 1024;
+pub const HANDLES_PER_OWNER: usize = 128;

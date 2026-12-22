@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure `#![no_std]` + `alloc` MCP JSON-RPC 2.0 edge translator.
+//!
+//! MCP lives strictly at the external edge (`ADR-0006`): this module translates JSON-RPC 2.0
+//! lines into typed `RBus` [`CallRequest`]s and encodes [`ServiceDesc`] / [`CallResponse`]
+//! values back into MCP JSON-RPC responses without ever granting ambient authority.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::codec::MAX_VALUE_DEPTH;
+use crate::error::RBusError;
+use crate::json::{JsonValue, parse_json, serialize_json};
+use crate::schema::ServiceDesc;
+use crate::wire::{CallRequest, CallResponse, Value};
+
+/// MCP protocol version advertised during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Standard JSON-RPC 2.0 parse error code.
+pub const JSONRPC_PARSE_ERROR: i64 = -32700;
+/// Standard JSON-RPC 2.0 invalid request error code.
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
+/// Standard JSON-RPC 2.0 method not found error code.
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+/// Standard JSON-RPC 2.0 invalid params error code.
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
+/// Standard JSON-RPC 2.0 internal error code.
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+
+/// JSON-RPC 2.0 request/response correlation identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum McpId {
+    Int(i64),
+    Str(String),
+    Null,
+}
+
+impl McpId {
+    /// Converts this identifier into a [`JsonValue`].
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Int(n) => JsonValue::Int(*n),
+            Self::Str(s) => JsonValue::Str(s.clone()),
+            Self::Null => JsonValue::Null,
+        }
+    }
+}
+
+/// Decoded MCP JSON-RPC 2.0 request or notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpRequest {
+    Initialize {
+        id: McpId,
+        client_name: Option<String>,
+    },
+    NotificationsInitialized,
+    Ping {
+        id: McpId,
+    },
+    ToolsList {
+        id: McpId,
+    },
+    ToolsCall {
+        id: McpId,
+        name: String,
+        arguments: JsonValue,
+    },
+    ResourcesList {
+        id: McpId,
+    },
+    ResourcesRead {
+        id: McpId,
+        uri: String,
+    },
+}
+
+/// Structured error returned when parsing or validating an incoming MCP JSON-RPC line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpParseError {
+    pub id: McpId,
+    pub code: i64,
+    pub message: String,
+}
+
+impl McpParseError {
+    /// Encodes this parse error directly into a JSON-RPC 2.0 error response string.
+    pub fn to_jsonrpc_error(&self) -> String {
+        encode_jsonrpc_error(&self.id, self.code, &self.message)
+    }
+}
+
+impl fmt::Display for McpParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "json-rpc error {}: {}", self.code, self.message)
+    }
+}
+
+impl core::error::Error for McpParseError {}
+
+/// Parses one JSON-RPC 2.0 line into a strongly typed [`McpRequest`].
+pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
+    let root = parse_json(line).map_err(|err| McpParseError {
+        id: McpId::Null,
+        code: JSONRPC_PARSE_ERROR,
+        message: format!("parse error: {err}"),
+    })?;
+
+    if root.as_object().is_none() {
+        return Err(McpParseError {
+            id: McpId::Null,
+            code: JSONRPC_INVALID_REQUEST,
+            message: String::from("request must be a JSON object"),
+        });
+    }
+
+    let (id, has_id) = match root.get("id") {
+        None => (McpId::Null, false),
+        Some(JsonValue::Int(n)) => (McpId::Int(*n), true),
+        Some(JsonValue::Str(s)) => (McpId::Str(s.clone()), true),
+        Some(JsonValue::Null) => (McpId::Null, true),
+        Some(_) => {
+            return Err(McpParseError {
+                id: McpId::Null,
+                code: JSONRPC_INVALID_REQUEST,
+                message: String::from("id must be integer, string, or null"),
+            });
+        }
+    };
+
+    if root.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+        return Err(McpParseError {
+            id,
+            code: JSONRPC_INVALID_REQUEST,
+            message: String::from("missing or unsupported jsonrpc version"),
+        });
+    }
+
+    let Some(method) = root.get("method").and_then(JsonValue::as_str) else {
+        return Err(McpParseError {
+            id,
+            code: JSONRPC_INVALID_REQUEST,
+            message: String::from("missing or invalid method"),
+        });
+    };
+
+    if method == "notifications/initialized" {
+        return Ok(McpRequest::NotificationsInitialized);
+    }
+
+    if !has_id {
+        return Err(McpParseError {
+            id: McpId::Null,
+            code: JSONRPC_INVALID_REQUEST,
+            message: String::from("request requires an id field"),
+        });
+    }
+
+    let params = root.get("params");
+
+    match method {
+        "initialize" => {
+            if params.is_some_and(|p| p.as_object().is_none()) {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("initialize params must be an object"),
+                });
+            }
+            let client_name = params
+                .and_then(|p| p.get("clientInfo"))
+                .and_then(|info| info.get("name"))
+                .and_then(JsonValue::as_str)
+                .map(String::from);
+            Ok(McpRequest::Initialize { id, client_name })
+        }
+        "ping" => Ok(McpRequest::Ping { id }),
+        "tools/list" => Ok(McpRequest::ToolsList { id }),
+        "tools/call" => {
+            let Some(p) = params.filter(|v| v.as_object().is_some()) else {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("tools/call requires params object"),
+                });
+            };
+            let Some(name) = p.get("name").and_then(JsonValue::as_str) else {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("tools/call requires string name"),
+                });
+            };
+            if name.is_empty() {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("tools/call name must not be empty"),
+                });
+            }
+            let arguments = match p.get("arguments") {
+                None => JsonValue::Object(Vec::new()),
+                Some(arg @ JsonValue::Object(_)) => arg.clone(),
+                Some(_) => {
+                    return Err(McpParseError {
+                        id,
+                        code: JSONRPC_INVALID_PARAMS,
+                        message: String::from("tools/call arguments must be a JSON object"),
+                    });
+                }
+            };
+            Ok(McpRequest::ToolsCall {
+                id,
+                name: String::from(name),
+                arguments,
+            })
+        }
+        "resources/list" => Ok(McpRequest::ResourcesList { id }),
+        "resources/read" => {
+            let Some(p) = params.filter(|v| v.as_object().is_some()) else {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("resources/read requires params object"),
+                });
+            };
+            let Some(uri) = p.get("uri").and_then(JsonValue::as_str) else {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("resources/read requires string uri"),
+                });
+            };
+            if uri.is_empty() {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("resources/read uri must not be empty"),
+                });
+            }
+            Ok(McpRequest::ResourcesRead {
+                id,
+                uri: String::from(uri),
+            })
+        }
+        _ => Err(McpParseError {
+            id,
+            code: JSONRPC_METHOD_NOT_FOUND,
+            message: format!("method not found: {method}"),
+        }),
+    }
+}
+
+/// Encodes an MCP `initialize` JSON-RPC 2.0 success response.
+pub fn encode_initialize_result(id: &McpId, server_name: &str, server_version: &str) -> String {
+    let result = JsonValue::Object(vec![
+        (
+            String::from("protocolVersion"),
+            JsonValue::Str(String::from(MCP_PROTOCOL_VERSION)),
+        ),
+        (
+            String::from("capabilities"),
+            JsonValue::Object(vec![
+                (String::from("tools"), JsonValue::Object(Vec::new())),
+                (String::from("resources"), JsonValue::Object(Vec::new())),
+            ]),
+        ),
+        (
+            String::from("serverInfo"),
+            JsonValue::Object(vec![
+                (
+                    String::from("name"),
+                    JsonValue::Str(String::from(server_name)),
+                ),
+                (
+                    String::from("version"),
+                    JsonValue::Str(String::from(server_version)),
+                ),
+            ]),
+        ),
+    ]);
+    encode_jsonrpc_result(id, result)
+}
+
+/// Encodes an MCP `ping` JSON-RPC 2.0 success response.
+pub fn encode_ping_result(id: &McpId) -> String {
+    encode_jsonrpc_result(id, JsonValue::Object(Vec::new()))
+}
+
+/// Encodes an MCP `tools/list` response from `RBus` [`ServiceDesc`] metadata.
+///
+/// Each `(service, action)` pair is exposed as `<service>.<action>` with a JSON Schema
+/// `inputSchema` derived from its [`crate::schema::ParamDesc`] list.
+pub fn encode_tools_list_result(id: &McpId, services: &[ServiceDesc]) -> String {
+    let mut tools = Vec::new();
+    for service in services {
+        for action in &service.actions {
+            let tool_name = format!("{}.{}", service.name, action.name);
+            let mut properties = Vec::with_capacity(action.params.len());
+            let mut required = Vec::new();
+
+            for param in &action.params {
+                let prop_schema = JsonValue::Object(vec![
+                    (
+                        String::from("type"),
+                        JsonValue::Str(String::from(param.kind.json_schema_type())),
+                    ),
+                    (
+                        String::from("description"),
+                        JsonValue::Str(param.description.clone()),
+                    ),
+                ]);
+                properties.push((param.name.clone(), prop_schema));
+                if param.required {
+                    required.push(JsonValue::Str(param.name.clone()));
+                }
+            }
+
+            let input_schema = JsonValue::Object(vec![
+                (String::from("type"), JsonValue::Str(String::from("object"))),
+                (String::from("properties"), JsonValue::Object(properties)),
+                (String::from("required"), JsonValue::Array(required)),
+            ]);
+
+            let tool = JsonValue::Object(vec![
+                (String::from("name"), JsonValue::Str(tool_name)),
+                (
+                    String::from("description"),
+                    JsonValue::Str(action.description.clone()),
+                ),
+                (String::from("inputSchema"), input_schema),
+            ]);
+            tools.push(tool);
+        }
+    }
+
+    let result = JsonValue::Object(vec![(String::from("tools"), JsonValue::Array(tools))]);
+    encode_jsonrpc_result(id, result)
+}
+
+/// Encodes an `RBus` [`CallResponse`] into an MCP `tools/call` JSON-RPC 2.0 response.
+///
+/// Structured response details (including `audit_seq`, optional `new_version`, and payload)
+/// are serialized as JSON inside the text content block, with `"isError": true` set for
+/// every non-`Ok` status (`Denied`, `Revoked`, `Conflict`, `Expired`, `ConfirmationRequired`, etc.).
+pub fn encode_tool_call_result(id: &McpId, response: &CallResponse) -> String {
+    let is_error = response.status.is_err();
+    let mut body = Vec::new();
+    match response.status {
+        Ok(()) => {
+            body.push((String::from("ok"), JsonValue::Bool(true)));
+        }
+        Err(err) => {
+            body.push((String::from("ok"), JsonValue::Bool(false)));
+            body.push((
+                String::from("error"),
+                JsonValue::Str(String::from(err.as_str())),
+            ));
+            body.push((String::from("code"), JsonValue::Int(i64::from(err.code()))));
+            body.push((String::from("message"), JsonValue::Str(format!("{err}"))));
+        }
+    }
+    body.push((String::from("audit_seq"), u64_to_json(response.audit_seq)));
+    if let Some(version) = response.new_version {
+        body.push((String::from("new_version"), u64_to_json(version)));
+    }
+    body.push((String::from("payload"), value_to_json(&response.payload)));
+
+    let content_text = serialize_json(&JsonValue::Object(body));
+    let content_item = JsonValue::Object(vec![
+        (String::from("type"), JsonValue::Str(String::from("text"))),
+        (String::from("text"), JsonValue::Str(content_text)),
+    ]);
+
+    let result = JsonValue::Object(vec![
+        (
+            String::from("content"),
+            JsonValue::Array(vec![content_item]),
+        ),
+        (String::from("isError"), JsonValue::Bool(is_error)),
+    ]);
+    encode_jsonrpc_result(id, result)
+}
+
+/// Encodes a JSON-RPC 2.0 error response frame.
+pub fn encode_jsonrpc_error(id: &McpId, code: i64, message: &str) -> String {
+    let envelope = JsonValue::Object(vec![
+        (String::from("jsonrpc"), JsonValue::Str(String::from("2.0"))),
+        (String::from("id"), id.to_json()),
+        (
+            String::from("error"),
+            JsonValue::Object(vec![
+                (String::from("code"), JsonValue::Int(code)),
+                (
+                    String::from("message"),
+                    JsonValue::Str(String::from(message)),
+                ),
+            ]),
+        ),
+    ]);
+    serialize_json(&envelope)
+}
+
+/// Translates an MCP `tools/call` invocation (`<service>.<action>` + JSON object arguments)
+/// into a typed `RBus` [`CallRequest`].
+///
+/// Extracts envelope fields `resource` (falling back to `path`), `expected_version`,
+/// `idempotency_key`, and `confirmed`, while forwarding all service arguments cleanly.
+pub fn mcp_tool_call_to_rbus(name: &str, arguments: &JsonValue) -> Result<CallRequest, RBusError> {
+    let (service, action) = name.split_once('.').ok_or(RBusError::Invalid)?;
+    if service.is_empty()
+        || action.is_empty()
+        || action.contains('.')
+        || !is_clean_ident(service)
+        || !is_clean_ident(action)
+    {
+        return Err(RBusError::Invalid);
+    }
+
+    let entries = arguments.as_object().ok_or(RBusError::Invalid)?;
+
+    let mut explicit_resource: Option<String> = None;
+    let mut fallback_path: Option<String> = None;
+    let mut expected_version: Option<u64> = None;
+    let mut idempotency_key: Option<u64> = None;
+    let mut confirmed = false;
+    let mut args = Vec::new();
+
+    for (key, val) in entries {
+        match key.as_str() {
+            "resource" => {
+                let res = val.as_str().ok_or(RBusError::Invalid)?;
+                explicit_resource = Some(String::from(res));
+            }
+            "expected_version" => match val {
+                JsonValue::Null => expected_version = None,
+                _ => {
+                    expected_version = Some(val.as_u64().ok_or(RBusError::Invalid)?);
+                }
+            },
+            "idempotency_key" => match val {
+                JsonValue::Null => idempotency_key = None,
+                _ => {
+                    idempotency_key = Some(val.as_u64().ok_or(RBusError::Invalid)?);
+                }
+            },
+            "confirmed" => match val {
+                JsonValue::Null => confirmed = false,
+                JsonValue::Bool(b) => confirmed = *b,
+                _ => return Err(RBusError::Invalid),
+            },
+            "path" => {
+                let path = val.as_str().ok_or(RBusError::Invalid)?;
+                fallback_path = Some(String::from(path));
+                args.push((key.clone(), Value::Str(String::from(path))));
+            }
+            _ => {
+                args.push((key.clone(), json_to_value(val)?));
+            }
+        }
+    }
+
+    let resource = explicit_resource.or(fallback_path).unwrap_or_default();
+
+    Ok(CallRequest {
+        service: String::from(service),
+        action: String::from(action),
+        resource,
+        args,
+        expected_version,
+        idempotency_key,
+        confirmed,
+    })
+}
+
+/// Converts an `RBus` [`Value`] into a [`JsonValue`] for edge MCP responses.
+pub fn value_to_json(value: &Value) -> JsonValue {
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Bool(b) => JsonValue::Bool(*b),
+        Value::U64(n) => u64_to_json(*n),
+        Value::Str(s) => JsonValue::Str(s.clone()),
+        Value::Bytes(bytes) => JsonValue::Str(encode_hex(bytes)),
+        Value::List(items) => JsonValue::Array(items.iter().map(value_to_json).collect()),
+        Value::Map(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), value_to_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Converts a [`JsonValue`] into an `RBus` [`Value`] with strict nesting bounds.
+pub fn json_to_value(value: &JsonValue) -> Result<Value, RBusError> {
+    json_to_value_inner(value, 0)
+}
+
+fn json_to_value_inner(value: &JsonValue, depth: usize) -> Result<Value, RBusError> {
+    match value {
+        JsonValue::Null => Ok(Value::Null),
+        JsonValue::Bool(b) => Ok(Value::Bool(*b)),
+        JsonValue::Int(n) => u64::try_from(*n)
+            .map(Value::U64)
+            .map_err(|_| RBusError::Invalid),
+        JsonValue::Str(s) => Ok(Value::Str(s.clone())),
+        JsonValue::Array(items) => {
+            let next_depth = depth.checked_add(1).ok_or(RBusError::TooLarge)?;
+            if next_depth > MAX_VALUE_DEPTH {
+                return Err(RBusError::TooLarge);
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_value_inner(item, next_depth)?);
+            }
+            Ok(Value::List(out))
+        }
+        JsonValue::Object(entries) => {
+            let next_depth = depth.checked_add(1).ok_or(RBusError::TooLarge)?;
+            if next_depth > MAX_VALUE_DEPTH {
+                return Err(RBusError::TooLarge);
+            }
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.push((k.clone(), json_to_value_inner(v, next_depth)?));
+            }
+            Ok(Value::Map(out))
+        }
+    }
+}
+
+fn encode_jsonrpc_result(id: &McpId, result: JsonValue) -> String {
+    let envelope = JsonValue::Object(vec![
+        (String::from("jsonrpc"), JsonValue::Str(String::from("2.0"))),
+        (String::from("id"), id.to_json()),
+        (String::from("result"), result),
+    ]);
+    serialize_json(&envelope)
+}
+
+fn u64_to_json(n: u64) -> JsonValue {
+    match i64::try_from(n) {
+        Ok(signed) => JsonValue::Int(signed),
+        Err(_) => JsonValue::Str(format!("{n}")),
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn is_clean_ident(s: &str) -> bool {
+    s.chars()
+        .all(|ch| (ch as u32) > 0x1F && ch != '\x7F' && !ch.is_whitespace())
+}

@@ -1,0 +1,1832 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Sandboxed, step-budgeted JavaScript subset lexer, AST parser, and DOM interpreter.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::dom::{Dom, NodeId};
+
+/// Hard execution step limit per script/event invocation to prevent infinite-loop hangs.
+pub const MAX_STEPS: usize = 20_000;
+/// Hard call-stack depth limit to prevent unbounded recursion.
+pub const MAX_CALL_DEPTH: usize = 32;
+/// Hard AST parser nesting limit to protect against pathological syntax.
+const MAX_PARSE_DEPTH: usize = 64;
+
+/// Error produced during JavaScript lexing, parsing, or execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsError {
+    Syntax(String),
+    Runtime(String),
+    BudgetExceeded,
+}
+
+impl fmt::Display for JsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(msg) => write!(f, "JS syntax error: {msg}"),
+            Self::Runtime(msg) => write!(f, "JS runtime error: {msg}"),
+            Self::BudgetExceeded => write!(f, "JS execution budget exceeded"),
+        }
+    }
+}
+
+impl core::error::Error for JsError {}
+
+/// Runtime value in the sandboxed JavaScript subset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsValue {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(i64),
+    Str(String),
+    Document,
+    Element(NodeId),
+    Function(usize),
+}
+
+impl JsValue {
+    fn is_truthy(&self) -> bool {
+        match self {
+            Self::Undefined | Self::Null => false,
+            Self::Bool(b) => *b,
+            Self::Number(n) => *n != 0,
+            Self::Str(s) => !s.is_empty(),
+            Self::Document | Self::Element(_) | Self::Function(_) => true,
+        }
+    }
+
+    fn to_js_string(&self) -> String {
+        match self {
+            Self::Undefined => String::from("undefined"),
+            Self::Null => String::from("null"),
+            Self::Bool(true) => String::from("true"),
+            Self::Bool(false) => String::from("false"),
+            Self::Number(n) => n.to_string(),
+            Self::Str(s) => s.clone(),
+            Self::Document => String::from("[object Document]"),
+            Self::Element(_) => String::from("[object Element]"),
+            Self::Function(_) => String::from("[function]"),
+        }
+    }
+
+    fn to_i64(&self) -> i64 {
+        match self {
+            Self::Undefined | Self::Null => 0,
+            Self::Bool(b) => i64::from(*b),
+            Self::Number(n) => *n,
+            Self::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
+            Self::Document | Self::Element(_) | Self::Function(_) => 0,
+        }
+    }
+
+    fn strict_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn loose_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Undefined) | (Self::Undefined, Self::Null) => true,
+            (Self::Number(_), Self::Str(_))
+            | (Self::Str(_), Self::Number(_))
+            | (Self::Number(_), Self::Bool(_))
+            | (Self::Bool(_), Self::Number(_))
+            | (Self::Bool(_), Self::Str(_))
+            | (Self::Str(_), Self::Bool(_)) => self.to_i64() == other.to_i64(),
+            _ => self == other,
+        }
+    }
+}
+
+type EnvId = usize;
+
+#[derive(Clone, Debug)]
+struct EnvFrame {
+    parent: Option<EnvId>,
+    vars: BTreeMap<String, JsValue>,
+}
+
+#[derive(Clone, Debug)]
+struct JsFunction {
+    params: Vec<String>,
+    body: Vec<Stmt>,
+    env: EnvId,
+}
+
+/// Persistent sandboxed JavaScript runtime attached to a single page/tab.
+#[derive(Clone, Debug)]
+pub struct JsRuntime {
+    envs: Vec<EnvFrame>,
+    functions: Vec<JsFunction>,
+    click_listeners: BTreeMap<NodeId, Vec<usize>>,
+    steps: usize,
+    call_depth: usize,
+}
+
+impl JsRuntime {
+    /// Creates a new runtime with an empty global environment containing `document`.
+    pub fn new() -> Self {
+        let mut globals = BTreeMap::new();
+        globals.insert(String::from("document"), JsValue::Document);
+        Self {
+            envs: vec![EnvFrame {
+                parent: None,
+                vars: globals,
+            }],
+            functions: Vec::new(),
+            click_listeners: BTreeMap::new(),
+            steps: 0,
+            call_depth: 0,
+        }
+    }
+
+    /// Parses and executes `src` in the global scope with a fresh [`MAX_STEPS`] budget.
+    pub fn exec_script(&mut self, dom: &mut Dom, src: &str) -> Result<(), JsError> {
+        self.steps = 0;
+        self.call_depth = 0;
+        let tokens = tokenize(src)?;
+        let stmts = Parser::new(&tokens).parse_program()?;
+        self.hoist_functions(&stmts, 0);
+        match self.exec_block_in_env(&stmts, 0, dom)? {
+            Flow::Normal | Flow::Return(_) | Flow::Break | Flow::Continue => Ok(()),
+        }
+    }
+
+    /// Dispatches a click event to `node_id`, running inline `onclick="..."` (if present)
+    /// and all listeners registered via `addEventListener("click", ...)`.
+    /// Returns `Ok(true)` if at least one handler executed.
+    pub fn dispatch_click(&mut self, dom: &mut Dom, node_id: NodeId) -> Result<bool, JsError> {
+        self.steps = 0;
+        self.call_depth = 0;
+        let mut ran = false;
+
+        if let Some(inline_src) = dom.attr(node_id, "onclick").map(ToString::to_string) {
+            let trimmed = inline_src.trim();
+            if !trimmed.is_empty() {
+                ran = true;
+                let tokens = tokenize(trimmed)?;
+                let stmts = Parser::new(&tokens).parse_program()?;
+                let env = self.push_env(0);
+                self.declare_var(env, "this", JsValue::Element(node_id));
+                self.hoist_functions(&stmts, env);
+                let _ = self.exec_block_in_env(&stmts, env, dom)?;
+            }
+        }
+
+        let listener_ids = self
+            .click_listeners
+            .get(&node_id)
+            .cloned()
+            .unwrap_or_default();
+        for fn_id in listener_ids {
+            ran = true;
+            let _ = self.call_function(fn_id, &[JsValue::Element(node_id)], dom)?;
+        }
+
+        Ok(ran)
+    }
+
+    /// Returns `true` if `node_id` has an inline `onclick` attribute or registered click listener.
+    pub fn has_click_handler(&self, dom: &Dom, node_id: NodeId) -> bool {
+        let has_inline = dom
+            .attr(node_id, "onclick")
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_listener = self
+            .click_listeners
+            .get(&node_id)
+            .is_some_and(|v| !v.is_empty());
+        has_inline || has_listener
+    }
+
+    fn tick(&mut self) -> Result<(), JsError> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err(JsError::BudgetExceeded);
+        }
+        Ok(())
+    }
+
+    fn push_env(&mut self, parent: EnvId) -> EnvId {
+        let id = self.envs.len();
+        self.envs.push(EnvFrame {
+            parent: Some(parent),
+            vars: BTreeMap::new(),
+        });
+        id
+    }
+
+    fn declare_var(&mut self, env: EnvId, name: &str, val: JsValue) {
+        if let Some(frame) = self.envs.get_mut(env) {
+            frame.vars.insert(name.to_string(), val);
+        }
+    }
+
+    fn get_var(&self, env: EnvId, name: &str) -> JsValue {
+        let mut cur = Some(env);
+        while let Some(id) = cur {
+            if let Some(frame) = self.envs.get(id) {
+                if let Some(val) = frame.vars.get(name) {
+                    return val.clone();
+                }
+                cur = frame.parent;
+            } else {
+                break;
+            }
+        }
+        JsValue::Undefined
+    }
+
+    fn set_var(&mut self, env: EnvId, name: &str, val: JsValue) {
+        let mut cur = Some(env);
+        while let Some(id) = cur {
+            if let Some(frame) = self.envs.get_mut(id) {
+                if frame.vars.contains_key(name) {
+                    frame.vars.insert(name.to_string(), val);
+                    return;
+                }
+                cur = frame.parent;
+            } else {
+                break;
+            }
+        }
+        self.declare_var(0, name, val);
+    }
+
+    fn hoist_functions(&mut self, stmts: &[Stmt], env: EnvId) {
+        for stmt in stmts {
+            if let Stmt::FunctionDecl { name, params, body } = stmt {
+                let fn_id = self.functions.len();
+                self.functions.push(JsFunction {
+                    params: params.clone(),
+                    body: body.clone(),
+                    env,
+                });
+                self.declare_var(env, name, JsValue::Function(fn_id));
+            }
+        }
+    }
+
+    fn exec_block_in_env(
+        &mut self,
+        stmts: &[Stmt],
+        env: EnvId,
+        dom: &mut Dom,
+    ) -> Result<Flow, JsError> {
+        for stmt in stmts {
+            let flow = self.exec_stmt(stmt, env, dom)?;
+            if !matches!(flow, Flow::Normal) {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt, env: EnvId, dom: &mut Dom) -> Result<Flow, JsError> {
+        self.tick()?;
+        match stmt {
+            Stmt::Empty => Ok(Flow::Normal),
+            Stmt::VarDecls(decls) => {
+                for (name, init) in decls {
+                    let val = match init {
+                        Some(expr) => self.eval_expr(expr, env, dom)?,
+                        None => JsValue::Undefined,
+                    };
+                    self.declare_var(env, name, val);
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                let fn_id = self.functions.len();
+                self.functions.push(JsFunction {
+                    params: params.clone(),
+                    body: body.clone(),
+                    env,
+                });
+                self.declare_var(env, name, JsValue::Function(fn_id));
+                Ok(Flow::Normal)
+            }
+            Stmt::Block(stmts) => {
+                let child_env = self.push_env(env);
+                self.hoist_functions(stmts, child_env);
+                self.exec_block_in_env(stmts, child_env, dom)
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cond_val = self.eval_expr(cond, env, dom)?;
+                if cond_val.is_truthy() {
+                    self.exec_stmt(then_branch, env, dom)
+                } else if let Some(else_stmt) = else_branch {
+                    self.exec_stmt(else_stmt, env, dom)
+                } else {
+                    Ok(Flow::Normal)
+                }
+            }
+            Stmt::While { cond, body } => {
+                loop {
+                    self.tick()?;
+                    if !self.eval_expr(cond, env, dom)?.is_truthy() {
+                        break;
+                    }
+                    match self.exec_stmt(body, env, dom)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => break,
+                        ret @ Flow::Return(_) => return Ok(ret),
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                let loop_env = self.push_env(env);
+                if let Some(init_stmt) = init {
+                    self.exec_stmt(init_stmt, loop_env, dom)?;
+                }
+                loop {
+                    self.tick()?;
+                    if let Some(cond_expr) = cond
+                        && !self.eval_expr(cond_expr, loop_env, dom)?.is_truthy()
+                    {
+                        break;
+                    }
+                    match self.exec_stmt(body, loop_env, dom)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => break,
+                        ret @ Flow::Return(_) => return Ok(ret),
+                    }
+                    if let Some(update_expr) = update {
+                        let _ = self.eval_expr(update_expr, loop_env, dom)?;
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Return(expr) => {
+                let val = match expr {
+                    Some(e) => self.eval_expr(e, env, dom)?,
+                    None => JsValue::Undefined,
+                };
+                Ok(Flow::Return(val))
+            }
+            Stmt::Break => Ok(Flow::Break),
+            Stmt::Continue => Ok(Flow::Continue),
+            Stmt::Expr(expr) => {
+                let _ = self.eval_expr(expr, env, dom)?;
+                Ok(Flow::Normal)
+            }
+        }
+    }
+
+    fn eval_expr(&mut self, expr: &Expr, env: EnvId, dom: &mut Dom) -> Result<JsValue, JsError> {
+        self.tick()?;
+        match expr {
+            Expr::Literal(val) => Ok(val.clone()),
+            Expr::Ident(name) => Ok(self.get_var(env, name)),
+            Expr::Function { params, body } => {
+                let fn_id = self.functions.len();
+                self.functions.push(JsFunction {
+                    params: params.clone(),
+                    body: body.clone(),
+                    env,
+                });
+                Ok(JsValue::Function(fn_id))
+            }
+            Expr::Unary { op, operand } => {
+                let v = self.eval_expr(operand, env, dom)?;
+                match op {
+                    UnaryOp::Not => Ok(JsValue::Bool(!v.is_truthy())),
+                    UnaryOp::Neg => Ok(JsValue::Number(v.to_i64().wrapping_neg())),
+                    UnaryOp::Pos => Ok(JsValue::Number(v.to_i64())),
+                }
+            }
+            Expr::Update {
+                target,
+                delta,
+                prefix,
+            } => self.eval_update(target, *delta, *prefix, env, dom),
+            Expr::Binary { op, left, right } => self.eval_binary(*op, left, right, env, dom),
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if self.eval_expr(cond, env, dom)?.is_truthy() {
+                    self.eval_expr(then_expr, env, dom)
+                } else {
+                    self.eval_expr(else_expr, env, dom)
+                }
+            }
+            Expr::Assign { target, op, value } => self.eval_assign(target, *op, value, env, dom),
+            Expr::Member { object, property } => {
+                let obj = self.eval_expr(object, env, dom)?;
+                Ok(read_property(&obj, property, dom))
+            }
+            Expr::Call { callee, args } => self.eval_call(callee, args, env, dom),
+        }
+    }
+
+    fn eval_update(
+        &mut self,
+        target: &AssignTarget,
+        delta: i64,
+        prefix: bool,
+        env: EnvId,
+        dom: &mut Dom,
+    ) -> Result<JsValue, JsError> {
+        match target {
+            AssignTarget::Ident(name) => {
+                let old = self.get_var(env, name).to_i64();
+                let new_val = old.wrapping_add(delta);
+                self.set_var(env, name, JsValue::Number(new_val));
+                Ok(JsValue::Number(if prefix { new_val } else { old }))
+            }
+            AssignTarget::Member { object, property } => {
+                let obj = self.eval_expr(object, env, dom)?;
+                let old = read_property(&obj, property, dom).to_i64();
+                let new_val = old.wrapping_add(delta);
+                write_property(&obj, property, &JsValue::Number(new_val), dom)?;
+                Ok(JsValue::Number(if prefix { new_val } else { old }))
+            }
+        }
+    }
+
+    fn eval_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        env: EnvId,
+        dom: &mut Dom,
+    ) -> Result<JsValue, JsError> {
+        match op {
+            BinaryOp::And => {
+                let lv = self.eval_expr(left, env, dom)?;
+                if !lv.is_truthy() {
+                    return Ok(lv);
+                }
+                return self.eval_expr(right, env, dom);
+            }
+            BinaryOp::Or => {
+                let lv = self.eval_expr(left, env, dom)?;
+                if lv.is_truthy() {
+                    return Ok(lv);
+                }
+                return self.eval_expr(right, env, dom);
+            }
+            _ => {}
+        }
+
+        let lv = self.eval_expr(left, env, dom)?;
+        let rv = self.eval_expr(right, env, dom)?;
+
+        match op {
+            BinaryOp::Add => Ok(js_add(&lv, &rv)),
+            BinaryOp::Sub => Ok(JsValue::Number(lv.to_i64().wrapping_sub(rv.to_i64()))),
+            BinaryOp::Mul => Ok(JsValue::Number(lv.to_i64().wrapping_mul(rv.to_i64()))),
+            BinaryOp::Div => {
+                let denom = rv.to_i64();
+                if denom == 0 {
+                    return Err(JsError::Runtime(String::from("division by zero")));
+                }
+                Ok(JsValue::Number(lv.to_i64().wrapping_div(denom)))
+            }
+            BinaryOp::Rem => {
+                let denom = rv.to_i64();
+                if denom == 0 {
+                    return Err(JsError::Runtime(String::from("remainder by zero")));
+                }
+                Ok(JsValue::Number(lv.to_i64().wrapping_rem(denom)))
+            }
+            BinaryOp::Eq => Ok(JsValue::Bool(lv.loose_eq(&rv))),
+            BinaryOp::StrictEq => Ok(JsValue::Bool(lv.strict_eq(&rv))),
+            BinaryOp::Neq => Ok(JsValue::Bool(!lv.loose_eq(&rv))),
+            BinaryOp::StrictNeq => Ok(JsValue::Bool(!lv.strict_eq(&rv))),
+            BinaryOp::Lt => Ok(JsValue::Bool(js_cmp(&lv, &rv).is_lt())),
+            BinaryOp::Le => Ok(JsValue::Bool(js_cmp(&lv, &rv).is_le())),
+            BinaryOp::Gt => Ok(JsValue::Bool(js_cmp(&lv, &rv).is_gt())),
+            BinaryOp::Ge => Ok(JsValue::Bool(js_cmp(&lv, &rv).is_ge())),
+            BinaryOp::And | BinaryOp::Or => unreachable!(),
+        }
+    }
+
+    fn eval_assign(
+        &mut self,
+        target: &AssignTarget,
+        op: AssignOp,
+        value_expr: &Expr,
+        env: EnvId,
+        dom: &mut Dom,
+    ) -> Result<JsValue, JsError> {
+        let rhs = self.eval_expr(value_expr, env, dom)?;
+        match target {
+            AssignTarget::Ident(name) => {
+                let final_val = match op {
+                    AssignOp::Assign => rhs,
+                    AssignOp::AddAssign => js_add(&self.get_var(env, name), &rhs),
+                    AssignOp::SubAssign => {
+                        JsValue::Number(self.get_var(env, name).to_i64().wrapping_sub(rhs.to_i64()))
+                    }
+                    AssignOp::MulAssign => {
+                        JsValue::Number(self.get_var(env, name).to_i64().wrapping_mul(rhs.to_i64()))
+                    }
+                    AssignOp::DivAssign => {
+                        let denom = rhs.to_i64();
+                        if denom == 0 {
+                            return Err(JsError::Runtime(String::from("division by zero")));
+                        }
+                        JsValue::Number(self.get_var(env, name).to_i64().wrapping_div(denom))
+                    }
+                };
+                self.set_var(env, name, final_val.clone());
+                Ok(final_val)
+            }
+            AssignTarget::Member { object, property } => {
+                let obj = self.eval_expr(object, env, dom)?;
+                let final_val = match op {
+                    AssignOp::Assign => rhs,
+                    AssignOp::AddAssign => js_add(&read_property(&obj, property, dom), &rhs),
+                    AssignOp::SubAssign => JsValue::Number(
+                        read_property(&obj, property, dom)
+                            .to_i64()
+                            .wrapping_sub(rhs.to_i64()),
+                    ),
+                    AssignOp::MulAssign => JsValue::Number(
+                        read_property(&obj, property, dom)
+                            .to_i64()
+                            .wrapping_mul(rhs.to_i64()),
+                    ),
+                    AssignOp::DivAssign => {
+                        let denom = rhs.to_i64();
+                        if denom == 0 {
+                            return Err(JsError::Runtime(String::from("division by zero")));
+                        }
+                        JsValue::Number(
+                            read_property(&obj, property, dom)
+                                .to_i64()
+                                .wrapping_div(denom),
+                        )
+                    }
+                };
+                write_property(&obj, property, &final_val, dom)?;
+                Ok(final_val)
+            }
+        }
+    }
+
+    fn eval_call(
+        &mut self,
+        callee: &Expr,
+        arg_exprs: &[Expr],
+        env: EnvId,
+        dom: &mut Dom,
+    ) -> Result<JsValue, JsError> {
+        // Method call on an object (document / element / string).
+        if let Expr::Member { object, property } = callee {
+            let receiver = self.eval_expr(object, env, dom)?;
+            let mut args = Vec::with_capacity(arg_exprs.len());
+            for arg_expr in arg_exprs {
+                args.push(self.eval_expr(arg_expr, env, dom)?);
+            }
+            return self.call_method(&receiver, property, &args, dom);
+        }
+
+        // Built-in global helpers when not shadowed in lexical scope.
+        if let Expr::Ident(name) = callee
+            && matches!(self.get_var(env, name), JsValue::Undefined)
+            && matches!(name.as_str(), "Number" | "parseInt" | "String")
+        {
+            let mut args = Vec::with_capacity(arg_exprs.len());
+            for arg_expr in arg_exprs {
+                args.push(self.eval_expr(arg_expr, env, dom)?);
+            }
+            return Ok(call_builtin(name, &args));
+        }
+
+        let func_val = self.eval_expr(callee, env, dom)?;
+        let mut args = Vec::with_capacity(arg_exprs.len());
+        for arg_expr in arg_exprs {
+            args.push(self.eval_expr(arg_expr, env, dom)?);
+        }
+        match func_val {
+            JsValue::Function(fn_id) => self.call_function(fn_id, &args, dom),
+            _ => Err(JsError::Runtime(String::from("callee is not a function"))),
+        }
+    }
+
+    fn call_method(
+        &mut self,
+        receiver: &JsValue,
+        method: &str,
+        args: &[JsValue],
+        dom: &mut Dom,
+    ) -> Result<JsValue, JsError> {
+        match (receiver, method) {
+            (JsValue::Document, "getElementById") => {
+                let id_str = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(dom
+                    .get_element_by_id(&id_str)
+                    .map(JsValue::Element)
+                    .unwrap_or(JsValue::Null))
+            }
+            (JsValue::Element(node_id), "getAttribute") => {
+                let attr_name = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(dom
+                    .attr(*node_id, &attr_name)
+                    .map(|v| JsValue::Str(v.to_string()))
+                    .unwrap_or(JsValue::Null))
+            }
+            (JsValue::Element(node_id), "setAttribute") => {
+                let attr_name = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let attr_val = args.get(1).map(JsValue::to_js_string).unwrap_or_default();
+                dom.set_attr(*node_id, &attr_name, &attr_val);
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Element(node_id), "addEventListener") => {
+                let event = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                if event == "click"
+                    && let Some(JsValue::Function(fn_id)) = args.get(1)
+                {
+                    self.click_listeners
+                        .entry(*node_id)
+                        .or_default()
+                        .push(*fn_id);
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Str(s), "trim") => Ok(JsValue::Str(s.trim().to_string())),
+            _ => Err(JsError::Runtime(format!("unsupported method '{method}'"))),
+        }
+    }
+
+    fn call_function(
+        &mut self,
+        fn_id: usize,
+        args: &[JsValue],
+        dom: &mut Dom,
+    ) -> Result<JsValue, JsError> {
+        self.tick()?;
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(JsError::BudgetExceeded);
+        }
+        let func = self
+            .functions
+            .get(fn_id)
+            .cloned()
+            .ok_or_else(|| JsError::Runtime(String::from("invalid function handle")))?;
+
+        self.call_depth += 1;
+        let call_env = self.push_env(func.env);
+        for (idx, param) in func.params.iter().enumerate() {
+            let val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
+            self.declare_var(call_env, param, val);
+        }
+        self.hoist_functions(&func.body, call_env);
+        let result = self.exec_block_in_env(&func.body, call_env, dom);
+        self.call_depth -= 1;
+
+        match result? {
+            Flow::Return(val) => Ok(val),
+            Flow::Normal | Flow::Break | Flow::Continue => Ok(JsValue::Undefined),
+        }
+    }
+}
+
+impl Default for JsRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn call_builtin(name: &str, args: &[JsValue]) -> JsValue {
+    match name {
+        "Number" => JsValue::Number(args.first().map_or(0, JsValue::to_i64)),
+        "String" => JsValue::Str(args.first().map_or_else(String::new, JsValue::to_js_string)),
+        "parseInt" => {
+            let s = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let radix = args
+                .get(1)
+                .map(JsValue::to_i64)
+                .filter(|&r| (2..=36).contains(&r))
+                .map_or(10u32, |r| r as u32);
+            JsValue::Number(parse_int_js(&s, radix))
+        }
+        _ => JsValue::Undefined,
+    }
+}
+
+fn parse_int_js(s: &str, radix: u32) -> i64 {
+    let trimmed = s.trim_start();
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let (radix, rest) = if radix == 10
+        && let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X"))
+    {
+        (16, hex)
+    } else {
+        (radix, rest)
+    };
+
+    let mut acc: i64 = 0;
+    let mut found = false;
+    for ch in rest.chars() {
+        let Some(digit) = ch.to_digit(radix) else {
+            break;
+        };
+        found = true;
+        acc = acc
+            .saturating_mul(i64::from(radix))
+            .saturating_add(i64::from(digit));
+    }
+    if !found {
+        return 0;
+    }
+    if neg { acc.wrapping_neg() } else { acc }
+}
+
+fn js_add(lhs: &JsValue, rhs: &JsValue) -> JsValue {
+    if matches!(lhs, JsValue::Str(_)) || matches!(rhs, JsValue::Str(_)) {
+        let mut out = lhs.to_js_string();
+        out.push_str(&rhs.to_js_string());
+        JsValue::Str(out)
+    } else {
+        JsValue::Number(lhs.to_i64().wrapping_add(rhs.to_i64()))
+    }
+}
+
+fn js_cmp(lhs: &JsValue, rhs: &JsValue) -> core::cmp::Ordering {
+    match (lhs, rhs) {
+        (JsValue::Str(a), JsValue::Str(b)) => a.cmp(b),
+        _ => lhs.to_i64().cmp(&rhs.to_i64()),
+    }
+}
+
+fn read_property(obj: &JsValue, property: &str, dom: &Dom) -> JsValue {
+    match obj {
+        JsValue::Element(node_id) => match property {
+            "textContent" | "innerText" => JsValue::Str(dom.text_content(*node_id)),
+            "value" => JsValue::Str(dom.attr(*node_id, "value").unwrap_or("").to_string()),
+            "id" => JsValue::Str(dom.attr(*node_id, "id").unwrap_or("").to_string()),
+            "tagName" => JsValue::Str(dom.tag_name(*node_id).unwrap_or("").to_ascii_uppercase()),
+            _ => JsValue::Undefined,
+        },
+        JsValue::Str(s) if property == "length" => JsValue::Number(s.chars().count() as i64),
+        _ => JsValue::Undefined,
+    }
+}
+
+fn write_property(
+    obj: &JsValue,
+    property: &str,
+    val: &JsValue,
+    dom: &mut Dom,
+) -> Result<(), JsError> {
+    match obj {
+        JsValue::Element(node_id) => {
+            let text = val.to_js_string();
+            match property {
+                "textContent" | "innerText" => {
+                    dom.set_text_content(*node_id, &text);
+                    Ok(())
+                }
+                "value" => {
+                    dom.set_attr(*node_id, "value", &text);
+                    if dom.tag_name(*node_id) == Some("textarea") {
+                        dom.set_text_content(*node_id, &text);
+                    }
+                    Ok(())
+                }
+                "id" => {
+                    dom.set_attr(*node_id, "id", &text);
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Err(JsError::Runtime(format!(
+            "cannot assign property '{property}' on non-element"
+        ))),
+    }
+}
+
+enum Flow {
+    Normal,
+    Return(JsValue),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Token {
+    Let,
+    Const,
+    Var,
+    If,
+    Else,
+    While,
+    For,
+    Function,
+    Return,
+    Break,
+    Continue,
+    True,
+    False,
+    Null,
+    Undefined,
+    Ident(String),
+    Number(i64),
+    Str(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Assign,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PlusPlus,
+    MinusMinus,
+    Arrow,
+    Eq,
+    StrictEq,
+    Neq,
+    StrictNeq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Bang,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Semicolon,
+    Comma,
+    Dot,
+    Question,
+    Colon,
+}
+
+fn tokenize(src: &str) -> Result<Vec<Token>, JsError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut tokens = Vec::new();
+
+    while pos < len {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+
+        // Single-line comment
+        if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
+            pos += 2;
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        // Multi-line comment
+        if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
+            pos += 2;
+            while pos + 1 < len && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                pos += 1;
+            }
+            if pos + 1 < len {
+                pos += 2;
+            } else {
+                return Err(JsError::Syntax(String::from("unterminated block comment")));
+            }
+            continue;
+        }
+
+        // String literal
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let (s, next_pos) = lex_string(src, pos)?;
+            tokens.push(Token::Str(s));
+            pos = next_pos;
+            continue;
+        }
+
+        // Numeric literal
+        if b.is_ascii_digit() {
+            let (num, next_pos) = lex_number(src, pos)?;
+            tokens.push(Token::Number(num));
+            pos = next_pos;
+            continue;
+        }
+
+        // Identifier / keyword
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = pos;
+            while pos < len
+                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'$')
+            {
+                pos += 1;
+            }
+            let ident = &src[start..pos];
+            tokens.push(match ident {
+                "let" => Token::Let,
+                "const" => Token::Const,
+                "var" => Token::Var,
+                "if" => Token::If,
+                "else" => Token::Else,
+                "while" => Token::While,
+                "for" => Token::For,
+                "function" => Token::Function,
+                "return" => Token::Return,
+                "break" => Token::Break,
+                "continue" => Token::Continue,
+                "true" => Token::True,
+                "false" => Token::False,
+                "null" => Token::Null,
+                "undefined" => Token::Undefined,
+                _ => Token::Ident(ident.to_string()),
+            });
+            continue;
+        }
+
+        // 3-character operators
+        if pos + 2 < len {
+            match &bytes[pos..pos + 3] {
+                b"===" => {
+                    tokens.push(Token::StrictEq);
+                    pos += 3;
+                    continue;
+                }
+                b"!==" => {
+                    tokens.push(Token::StrictNeq);
+                    pos += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // 2-character operators
+        if pos + 1 < len {
+            let two = match &bytes[pos..pos + 2] {
+                b"==" => Some(Token::Eq),
+                b"!=" => Some(Token::Neq),
+                b"<=" => Some(Token::Le),
+                b">=" => Some(Token::Ge),
+                b"&&" => Some(Token::And),
+                b"||" => Some(Token::Or),
+                b"+=" => Some(Token::PlusAssign),
+                b"-=" => Some(Token::MinusAssign),
+                b"*=" => Some(Token::StarAssign),
+                b"/=" => Some(Token::SlashAssign),
+                b"++" => Some(Token::PlusPlus),
+                b"--" => Some(Token::MinusMinus),
+                b"=>" => Some(Token::Arrow),
+                _ => None,
+            };
+            if let Some(tok) = two {
+                tokens.push(tok);
+                pos += 2;
+                continue;
+            }
+        }
+
+        // Single-character operators and punctuation
+        let single = match b {
+            b'+' => Token::Plus,
+            b'-' => Token::Minus,
+            b'*' => Token::Star,
+            b'/' => Token::Slash,
+            b'%' => Token::Percent,
+            b'=' => Token::Assign,
+            b'<' => Token::Lt,
+            b'>' => Token::Gt,
+            b'!' => Token::Bang,
+            b'(' => Token::LParen,
+            b')' => Token::RParen,
+            b'{' => Token::LBrace,
+            b'}' => Token::RBrace,
+            b';' => Token::Semicolon,
+            b',' => Token::Comma,
+            b'.' => Token::Dot,
+            b'?' => Token::Question,
+            b':' => Token::Colon,
+            _ => {
+                return Err(JsError::Syntax(format!(
+                    "unexpected character '{}'",
+                    b as char
+                )));
+            }
+        };
+        tokens.push(single);
+        pos += 1;
+    }
+
+    Ok(tokens)
+}
+
+fn lex_string(src: &str, start: usize) -> Result<(String, usize), JsError> {
+    let quote = src.as_bytes()[start];
+    let mut out = String::new();
+    let mut chars = src[start + 1..].char_indices();
+
+    while let Some((rel, ch)) = chars.next() {
+        if ch as u32 == u32::from(quote) {
+            return Ok((out, start + 1 + rel + ch.len_utf8()));
+        }
+        if ch == '\\' {
+            let Some((_, esc)) = chars.next() else {
+                return Err(JsError::Syntax(String::from("unterminated string escape")));
+            };
+            match esc {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                '`' => out.push('`'),
+                '0' => out.push('\0'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some((_, h)) = chars.next() {
+                            hex.push(h);
+                        } else {
+                            return Err(JsError::Syntax(String::from("incomplete unicode escape")));
+                        }
+                    }
+                    let cp = u32::from_str_radix(&hex, 16)
+                        .map_err(|_| JsError::Syntax(String::from("invalid unicode escape")))?;
+                    let decoded = char::from_u32(cp)
+                        .ok_or_else(|| JsError::Syntax(String::from("invalid unicode scalar")))?;
+                    out.push(decoded);
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    Err(JsError::Syntax(String::from("unterminated string literal")))
+}
+
+fn lex_number(src: &str, start: usize) -> Result<(i64, usize), JsError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut pos = start;
+
+    if bytes[pos] == b'0' && pos + 1 < len && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X') {
+        pos += 2;
+        let hex_start = pos;
+        while pos < len && bytes[pos].is_ascii_hexdigit() {
+            pos += 1;
+        }
+        if pos == hex_start {
+            return Err(JsError::Syntax(String::from("invalid hex literal")));
+        }
+        let val = i64::from_str_radix(&src[hex_start..pos], 16)
+            .map_err(|_| JsError::Syntax(String::from("numeric literal overflow")))?;
+        return Ok((val, pos));
+    }
+
+    while pos < len && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    let int_slice = &src[start..pos];
+    // Gracefully skip fractional digits if present.
+    if pos + 1 < len && bytes[pos] == b'.' && bytes[pos + 1].is_ascii_digit() {
+        pos += 1;
+        while pos < len && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    let val = int_slice
+        .parse::<i64>()
+        .map_err(|_| JsError::Syntax(String::from("numeric literal overflow")))?;
+    Ok((val, pos))
+}
+
+#[derive(Clone, Debug)]
+enum Stmt {
+    Empty,
+    VarDecls(Vec<(String, Option<Expr>)>),
+    FunctionDecl {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    Block(Vec<Stmt>),
+    If {
+        cond: Expr,
+        then_branch: Box<Stmt>,
+        else_branch: Option<Box<Stmt>>,
+    },
+    While {
+        cond: Expr,
+        body: Box<Stmt>,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        update: Option<Expr>,
+        body: Box<Stmt>,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Expr(Expr),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnaryOp {
+    Not,
+    Neg,
+    Pos,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    StrictEq,
+    Neq,
+    StrictNeq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+}
+
+#[derive(Clone, Debug)]
+enum AssignTarget {
+    Ident(String),
+    Member { object: Box<Expr>, property: String },
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    Literal(JsValue),
+    Ident(String),
+    Function {
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Update {
+        target: AssignTarget,
+        delta: i64,
+        prefix: bool,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    Assign {
+        target: AssignTarget,
+        op: AssignOp,
+        value: Box<Expr>,
+    },
+    Member {
+        object: Box<Expr>,
+        property: String,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Vec<Stmt>, JsError> {
+        let mut stmts = Vec::new();
+        while !self.at_end() {
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn enter(&mut self) -> Result<(), JsError> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(JsError::Syntax(String::from("nesting depth exceeded")));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_offset(&self, offset: usize) -> Option<&Token> {
+        self.tokens.get(self.pos + offset)
+    }
+
+    fn advance(&mut self) -> Option<&Token> {
+        let tok = self.tokens.get(self.pos);
+        if tok.is_some() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn eat(&mut self, expected: &Token) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: &Token, msg: &str) -> Result<(), JsError> {
+        if self.eat(expected) {
+            Ok(())
+        } else {
+            Err(JsError::Syntax(msg.to_string()))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, JsError> {
+        match self.advance() {
+            Some(Token::Ident(name)) => Ok(name.clone()),
+            _ => Err(JsError::Syntax(String::from("expected identifier"))),
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, JsError> {
+        self.enter()?;
+        let res = self.parse_stmt_inner();
+        self.leave();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, JsError> {
+        match self.peek() {
+            Some(Token::Semicolon) => {
+                self.advance();
+                Ok(Stmt::Empty)
+            }
+            Some(Token::Let | Token::Const | Token::Var) => {
+                self.advance();
+                let decl = self.parse_var_decl()?;
+                self.eat(&Token::Semicolon);
+                Ok(decl)
+            }
+            Some(Token::Function) => self.parse_function_decl(),
+            Some(Token::LBrace) => Ok(Stmt::Block(self.parse_block()?)),
+            Some(Token::If) => self.parse_if_stmt(),
+            Some(Token::While) => self.parse_while_stmt(),
+            Some(Token::For) => self.parse_for_stmt(),
+            Some(Token::Return) => {
+                self.advance();
+                let val = if self.at_end()
+                    || matches!(self.peek(), Some(Token::Semicolon | Token::RBrace))
+                {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
+                self.eat(&Token::Semicolon);
+                Ok(Stmt::Return(val))
+            }
+            Some(Token::Break) => {
+                self.advance();
+                self.eat(&Token::Semicolon);
+                Ok(Stmt::Break)
+            }
+            Some(Token::Continue) => {
+                self.advance();
+                self.eat(&Token::Semicolon);
+                Ok(Stmt::Continue)
+            }
+            _ => {
+                let expr = self.parse_expr()?;
+                self.eat(&Token::Semicolon);
+                Ok(Stmt::Expr(expr))
+            }
+        }
+    }
+
+    fn parse_var_decl(&mut self) -> Result<Stmt, JsError> {
+        let mut decls = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let init = if self.eat(&Token::Assign) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            decls.push((name, init));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Stmt::VarDecls(decls))
+    }
+
+    fn parse_function_decl(&mut self) -> Result<Stmt, JsError> {
+        self.expect(&Token::Function, "expected 'function'")?;
+        let name = self.expect_ident()?;
+        let params = self.parse_param_list()?;
+        let body = self.parse_block()?;
+        Ok(Stmt::FunctionDecl { name, params, body })
+    }
+
+    fn parse_param_list(&mut self) -> Result<Vec<String>, JsError> {
+        self.expect(&Token::LParen, "expected '('")?;
+        let mut params = Vec::new();
+        if !self.eat(&Token::RParen) {
+            loop {
+                params.push(self.expect_ident()?);
+                if self.eat(&Token::RParen) {
+                    break;
+                }
+                self.expect(&Token::Comma, "expected ',' or ')' in parameter list")?;
+            }
+        }
+        Ok(params)
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, JsError> {
+        self.expect(&Token::LBrace, "expected '{'")?;
+        let mut stmts = Vec::new();
+        while !self.at_end() && !self.eat(&Token::RBrace) {
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_if_stmt(&mut self) -> Result<Stmt, JsError> {
+        self.expect(&Token::If, "expected 'if'")?;
+        self.expect(&Token::LParen, "expected '(' after 'if'")?;
+        let cond = self.parse_expr()?;
+        self.expect(&Token::RParen, "expected ')' after if condition")?;
+        let then_branch = Box::new(self.parse_stmt()?);
+        let else_branch = if self.eat(&Token::Else) {
+            Some(Box::new(self.parse_stmt()?))
+        } else {
+            None
+        };
+        Ok(Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        })
+    }
+
+    fn parse_while_stmt(&mut self) -> Result<Stmt, JsError> {
+        self.expect(&Token::While, "expected 'while'")?;
+        self.expect(&Token::LParen, "expected '(' after 'while'")?;
+        let cond = self.parse_expr()?;
+        self.expect(&Token::RParen, "expected ')' after while condition")?;
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::While { cond, body })
+    }
+
+    fn parse_for_stmt(&mut self) -> Result<Stmt, JsError> {
+        self.expect(&Token::For, "expected 'for'")?;
+        self.expect(&Token::LParen, "expected '(' after 'for'")?;
+
+        let init = if self.eat(&Token::Semicolon) {
+            None
+        } else if matches!(self.peek(), Some(Token::Let | Token::Const | Token::Var)) {
+            self.advance();
+            let decl = self.parse_var_decl()?;
+            self.expect(&Token::Semicolon, "expected ';' after for initializer")?;
+            Some(Box::new(decl))
+        } else {
+            let expr = self.parse_expr()?;
+            self.expect(&Token::Semicolon, "expected ';' after for initializer")?;
+            Some(Box::new(Stmt::Expr(expr)))
+        };
+
+        let cond = if self.eat(&Token::Semicolon) {
+            None
+        } else {
+            let expr = self.parse_expr()?;
+            self.expect(&Token::Semicolon, "expected ';' after for condition")?;
+            Some(expr)
+        };
+
+        let update = if self.eat(&Token::RParen) {
+            None
+        } else {
+            let expr = self.parse_expr()?;
+            self.expect(&Token::RParen, "expected ')' after for update")?;
+            Some(expr)
+        };
+
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        })
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, JsError> {
+        self.enter()?;
+        let res = self.parse_assignment();
+        self.leave();
+        res
+    }
+
+    fn parse_assignment(&mut self) -> Result<Expr, JsError> {
+        if let Some(arrow) = self.try_parse_arrow()? {
+            return Ok(arrow);
+        }
+
+        let left = self.parse_ternary()?;
+        let assign_op = match self.peek() {
+            Some(Token::Assign) => Some(AssignOp::Assign),
+            Some(Token::PlusAssign) => Some(AssignOp::AddAssign),
+            Some(Token::MinusAssign) => Some(AssignOp::SubAssign),
+            Some(Token::StarAssign) => Some(AssignOp::MulAssign),
+            Some(Token::SlashAssign) => Some(AssignOp::DivAssign),
+            _ => None,
+        };
+
+        if let Some(op) = assign_op {
+            self.advance();
+            let target = expr_to_assign_target(left)?;
+            let value = Box::new(self.parse_assignment()?);
+            return Ok(Expr::Assign { target, op, value });
+        }
+
+        Ok(left)
+    }
+
+    fn try_parse_arrow(&mut self) -> Result<Option<Expr>, JsError> {
+        // Single-parameter arrow: `x => ...`
+        if matches!(self.peek(), Some(Token::Ident(_)))
+            && self.peek_offset(1) == Some(&Token::Arrow)
+        {
+            let param = self.expect_ident()?;
+            self.advance(); // consume '=>'
+            let body = self.parse_arrow_body()?;
+            return Ok(Some(Expr::Function {
+                params: vec![param],
+                body,
+            }));
+        }
+
+        // Parenthesized arrow: `() => ...` or `(a, b) => ...`
+        if self.peek() == Some(&Token::LParen) && self.looks_like_arrow_params() {
+            let params = self.parse_param_list()?;
+            self.expect(&Token::Arrow, "expected '=>'")?;
+            let body = self.parse_arrow_body()?;
+            return Ok(Some(Expr::Function { params, body }));
+        }
+
+        Ok(None)
+    }
+
+    fn looks_like_arrow_params(&self) -> bool {
+        let mut idx = self.pos + 1; // after '('
+        if self.tokens.get(idx) == Some(&Token::RParen) {
+            return self.tokens.get(idx + 1) == Some(&Token::Arrow);
+        }
+        loop {
+            if !matches!(self.tokens.get(idx), Some(Token::Ident(_))) {
+                return false;
+            }
+            idx += 1;
+            match self.tokens.get(idx) {
+                Some(Token::Comma) => idx += 1,
+                Some(Token::RParen) => return self.tokens.get(idx + 1) == Some(&Token::Arrow),
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_arrow_body(&mut self) -> Result<Vec<Stmt>, JsError> {
+        if self.peek() == Some(&Token::LBrace) {
+            self.parse_block()
+        } else {
+            let expr = self.parse_assignment()?;
+            Ok(vec![Stmt::Return(Some(expr))])
+        }
+    }
+
+    fn parse_ternary(&mut self) -> Result<Expr, JsError> {
+        let cond = self.parse_or()?;
+        if self.eat(&Token::Question) {
+            let then_expr = self.parse_assignment()?;
+            self.expect(&Token::Colon, "expected ':' in ternary expression")?;
+            let else_expr = self.parse_assignment()?;
+            return Ok(Expr::Ternary {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            });
+        }
+        Ok(cond)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, JsError> {
+        let mut expr = self.parse_and()?;
+        while self.eat(&Token::Or) {
+            let right = self.parse_and()?;
+            expr = Expr::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, JsError> {
+        let mut expr = self.parse_equality()?;
+        while self.eat(&Token::And) {
+            let right = self.parse_equality()?;
+            expr = Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_equality(&mut self) -> Result<Expr, JsError> {
+        let mut expr = self.parse_relational()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Eq) => BinaryOp::Eq,
+                Some(Token::StrictEq) => BinaryOp::StrictEq,
+                Some(Token::Neq) => BinaryOp::Neq,
+                Some(Token::StrictNeq) => BinaryOp::StrictNeq,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_relational()?;
+            expr = Expr::Binary {
+                op,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_relational(&mut self) -> Result<Expr, JsError> {
+        let mut expr = self.parse_additive()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Lt) => BinaryOp::Lt,
+                Some(Token::Le) => BinaryOp::Le,
+                Some(Token::Gt) => BinaryOp::Gt,
+                Some(Token::Ge) => BinaryOp::Ge,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_additive()?;
+            expr = Expr::Binary {
+                op,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr, JsError> {
+        let mut expr = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Plus) => BinaryOp::Add,
+                Some(Token::Minus) => BinaryOp::Sub,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_multiplicative()?;
+            expr = Expr::Binary {
+                op,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr, JsError> {
+        let mut expr = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Star) => BinaryOp::Mul,
+                Some(Token::Slash) => BinaryOp::Div,
+                Some(Token::Percent) => BinaryOp::Rem,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_unary()?;
+            expr = Expr::Binary {
+                op,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, JsError> {
+        match self.peek() {
+            Some(Token::Bang) => {
+                self.advance();
+                Ok(Expr::Unary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(self.parse_unary()?),
+                })
+            }
+            Some(Token::Minus) => {
+                self.advance();
+                Ok(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    operand: Box::new(self.parse_unary()?),
+                })
+            }
+            Some(Token::Plus) => {
+                self.advance();
+                Ok(Expr::Unary {
+                    op: UnaryOp::Pos,
+                    operand: Box::new(self.parse_unary()?),
+                })
+            }
+            Some(Token::PlusPlus) => {
+                self.advance();
+                let operand = self.parse_postfix()?;
+                Ok(Expr::Update {
+                    target: expr_to_assign_target(operand)?,
+                    delta: 1,
+                    prefix: true,
+                })
+            }
+            Some(Token::MinusMinus) => {
+                self.advance();
+                let operand = self.parse_postfix()?;
+                Ok(Expr::Update {
+                    target: expr_to_assign_target(operand)?,
+                    delta: -1,
+                    prefix: true,
+                })
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, JsError> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Some(Token::Dot) => {
+                    self.advance();
+                    let property = self.expect_ident()?;
+                    expr = Expr::Member {
+                        object: Box::new(expr),
+                        property,
+                    };
+                }
+                Some(Token::LParen) => {
+                    self.advance();
+                    let mut args = Vec::new();
+                    if !self.eat(&Token::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if self.eat(&Token::RParen) {
+                                break;
+                            }
+                            self.expect(&Token::Comma, "expected ',' or ')' in call arguments")?;
+                        }
+                    }
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                    };
+                }
+                Some(Token::PlusPlus) => {
+                    self.advance();
+                    expr = Expr::Update {
+                        target: expr_to_assign_target(expr)?,
+                        delta: 1,
+                        prefix: false,
+                    };
+                }
+                Some(Token::MinusMinus) => {
+                    self.advance();
+                    expr = Expr::Update {
+                        target: expr_to_assign_target(expr)?,
+                        delta: -1,
+                        prefix: false,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, JsError> {
+        match self.advance().cloned() {
+            Some(Token::Number(n)) => Ok(Expr::Literal(JsValue::Number(n))),
+            Some(Token::Str(s)) => Ok(Expr::Literal(JsValue::Str(s))),
+            Some(Token::True) => Ok(Expr::Literal(JsValue::Bool(true))),
+            Some(Token::False) => Ok(Expr::Literal(JsValue::Bool(false))),
+            Some(Token::Null) => Ok(Expr::Literal(JsValue::Null)),
+            Some(Token::Undefined) => Ok(Expr::Literal(JsValue::Undefined)),
+            Some(Token::Ident(name)) => Ok(Expr::Ident(name)),
+            Some(Token::Function) => {
+                // Optional name for function expression.
+                if matches!(self.peek(), Some(Token::Ident(_))) {
+                    self.advance();
+                }
+                let params = self.parse_param_list()?;
+                let body = self.parse_block()?;
+                Ok(Expr::Function { params, body })
+            }
+            Some(Token::LParen) => {
+                let inner = self.parse_expr()?;
+                self.expect(&Token::RParen, "expected ')'")?;
+                Ok(inner)
+            }
+            _ => Err(JsError::Syntax(String::from(
+                "unexpected token in expression",
+            ))),
+        }
+    }
+}
+
+fn expr_to_assign_target(expr: Expr) -> Result<AssignTarget, JsError> {
+    match expr {
+        Expr::Ident(name) => Ok(AssignTarget::Ident(name)),
+        Expr::Member { object, property } => Ok(AssignTarget::Member { object, property }),
+        _ => Err(JsError::Syntax(String::from("invalid assignment target"))),
+    }
+}

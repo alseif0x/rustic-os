@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run only the R0 VM and distinguish guest results from harness failures."""
+"""Run the reference VM and distinguish guest results from harness failures."""
 import json
 from pathlib import Path
 import shutil
@@ -8,20 +8,24 @@ import tempfile
 import time
 
 import environment
-from .image import build, memory_supported, OUTPUT
 from . import harness_report
-
-# A mode with more real work than the caller's budget allows. `block-user` mounts
-# a v6 workspace volume and reads a 16 KiB artifact through the block device, so
-# its floor is 90 s; the caller's timeout stays a lower bound for every mode.
-MODE_FLOOR = {"block-user": 90}
+from .image import OUTPUT, build, memory_supported
 from .scenarios import EXPECTED, reached
+
+MODE_FLOOR = {"desktop": 90, "net": 60}
+SMP_CPUS = 2
 
 
 def classify(returncode, timed_out, serial, build_id):
     if timed_out:
         return "timeout"
-    if returncode == 33 and f"RUSTIC SUCCESS component=boot build={build_id}" in serial.splitlines() and "RUSTIC PANIC" not in serial and "RUSTIC FATAL" not in serial and "RUSTIC EXCEPTION" not in serial:
+    if (
+        returncode == 33
+        and f"RUSTIC SUCCESS component=boot build={build_id}" in serial.splitlines()
+        and "RUSTIC PANIC" not in serial
+        and "RUSTIC FATAL" not in serial
+        and "RUSTIC EXCEPTION" not in serial
+    ):
         return "success"
     if returncode == 35 and "RUSTIC PANIC" in serial:
         return "panic"
@@ -39,21 +43,44 @@ def guest_memory(metadata):
 
 
 def run(image, timeout, memory=None):
-    from .block_evidence import MODES
-    from . import block_runner
+    from . import (
+        block_runner,
+        desktop_runner,
+        net_runner,
+        nvme_runner,
+        rbus_runner,
+        shell_runner,
+        vfs_runner,
+    )
+    from .block_evidence import MODES as BLOCK_MODES
+
     metadata = json.loads((Path(image).resolve().parent / "image.json").read_text())
-    # The pinned harnesses below own their own QEMU invocation and never read the
-    # profile, so refuse a request that would not be honored.
-    if memory is not None and (not memory_supported(metadata["mode"], memory)
-                               or memory != guest_memory(metadata)):
+    if memory is not None and (
+        not memory_supported(metadata["mode"], memory) or memory != guest_memory(metadata)
+    ):
         raise RuntimeError(f"{metadata['mode']} cannot run the {memory} MiB profile")
-    if metadata["mode"] == "recovery-test":
-        from terminal_support.recovery_acceptance import verify
-        return verify(image, timeout)
-    if metadata["mode"] == "terminal-test":
-        from terminal_support.acceptance import verify
-        return verify(image, timeout)
-    if metadata["mode"] in MODES:
+    timeout = max(timeout, MODE_FLOOR.get(metadata["mode"], 0))
+    if metadata["mode"] == "desktop":
+        return desktop_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
+    if metadata["mode"] == "net":
+        return net_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
+    if metadata["mode"] == "nvme":
+        return nvme_runner.run(image, timeout, run_once)
+    if metadata["mode"] == "rbus":
+        return rbus_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
+    if metadata["mode"] == "shell":
+        return shell_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
+    if metadata["mode"] == "vfs":
+        return vfs_runner.run(image, timeout, run_once)
+    if metadata["mode"] in BLOCK_MODES:
         return block_runner.run(image, timeout, run_once)
     return run_once(image, timeout, memory=memory)
 
@@ -78,15 +105,34 @@ def run_once(image, timeout, storage=(), output=None, on_start=None, memory=None
         variables = Path(temporary) / "OVMF_VARS.fd"
         shutil.copyfile("/usr/share/OVMF/OVMF_VARS_4M.fd", variables)
         command = [
-            "qemu-system-x86_64", "-machine", config["machine"],
-            "-accel", config["accelerator"], "-cpu", config["cpu"], "-smp", "1",
-            "-m", f"{memory}M",
-            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
-            "-drive", f"if=pflash,format=raw,file={variables}",
-            "-drive", f"if=virtio,format=raw,readonly=on,file={image}",
-            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            "-display", "none", "-serial", f"file:{serial_path}", "-monitor", "none",
-            "-nic", "none", "-no-reboot",
+            "qemu-system-x86_64",
+            "-machine",
+            config["machine"],
+            "-accel",
+            config["accelerator"],
+            "-cpu",
+            config["cpu"],
+            "-smp",
+            str(SMP_CPUS),
+            "-m",
+            f"{memory}M",
+            "-drive",
+            "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "-drive",
+            f"if=pflash,format=raw,file={variables}",
+            "-drive",
+            f"if=virtio,format=raw,readonly=on,file={image}",
+            "-device",
+            "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-display",
+            "none",
+            "-serial",
+            f"file:{serial_path}",
+            "-monitor",
+            "none",
+            "-nic",
+            "none",
+            "-no-reboot",
         ]
         command += list(storage)
         with (directory / "qemu.log").open("w") as log:
@@ -106,10 +152,14 @@ def run_once(image, timeout, storage=(), output=None, on_start=None, memory=None
     serial = serial_path.read_text(errors="replace") if serial_path.exists() else ""
     outcome = classify(returncode, timed_out, serial, metadata["build_id"])
     result = {
-        "outcome": outcome, "returncode": returncode, "timed_out": timed_out,
+        "outcome": outcome,
+        "returncode": returncode,
+        "timed_out": timed_out,
         "elapsed_seconds": round(time.monotonic() - started, 3),
-        "timeout_seconds": timeout, "command": command,
-        "build_id": metadata["build_id"], "image_sha256": metadata["image_sha256"],
+        "timeout_seconds": timeout,
+        "command": command,
+        "build_id": metadata["build_id"],
+        "image_sha256": metadata["image_sha256"],
         "memory_mib": memory,
     }
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -141,7 +191,9 @@ def suite(timeout):
             serial_path=serial_path,
         )
         if result["outcome"] != expected or not reached_fixture:
-            raise RuntimeError(f"{mode}: expected {expected}, got {result}; inspect {mode_directory}")
+            raise RuntimeError(
+                f"{mode}: expected {expected}, got {result}; inspect {mode_directory}"
+            )
         results.append({"mode": mode, **result})
     (OUTPUT / "suite.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"All {len(EXPECTED)} boot scenarios verified.", flush=True)

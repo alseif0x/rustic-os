@@ -29,7 +29,7 @@
     cmp ax, 0x2b
     jne .Lfail\@
     mov ax, ss
-    cmp ax, 0x33
+    cmp ax, 0x23
     jne .Lfail\@
     cmp qword ptr [rbx], 0x11223344
     jne .Lfail\@
@@ -152,8 +152,78 @@
 .Lud\@:
     ud2
 .Lfp\@:
+    stmxcsr dword ptr [rbx + 160]
+    cmp dword ptr [rbx + 160], 0x1f80
+    jne .Lfail\@
+    fnstcw word ptr [rbx + 164]
+    cmp word ptr [rbx + 164], 0x037f
+    jne .Lfail\@
+    mov [rbx + 32], r14
+    mov [rbx + 40], r15
+    mov [rbx + 48], r15
+    mov [rbx + 56], r14
+    mov [rbx + 64], r15
+    movdqa xmm0, [rbx + 32]
+    movdqa xmm1, [rbx + 48]
+    fild qword ptr [rbx + 64]
     fld1
-    jmp .Lfail\@
+    faddp
+    mov r12d, 4
+.Lfp_yield\@:
+    mov eax, 3
+    syscall
+    cmp [rbx + 16], rax
+    jne .Lfail\@
+    dec r12d
+    jnz .Lfp_yield\@
+    mov eax, 15
+    xor edi, edi
+    xor esi, esi
+    xor edx, edx
+    syscall
+    mov [rbx + 80], rax
+    xor r12d, r12d
+.Lfp_spin\@:
+    inc r12
+    mov edx, 500000
+.Lfp_burn\@:
+    dec edx
+    jnz .Lfp_burn\@
+    mov eax, 15
+    xor edi, edi
+    xor esi, esi
+    xor edx, edx
+    syscall
+    sub rax, [rbx + 80]
+    cmp rax, 3
+    jb .Lfp_spin\@
+    fistp qword ptr [rbx + 96]
+    mov rax, r15
+    inc rax
+    cmp [rbx + 96], rax
+    jne .Lfail\@
+    movdqa [rbx + 112], xmm0
+    movdqa [rbx + 128], xmm1
+    cmp [rbx + 112], r14
+    jne .Lfail\@
+    cmp [rbx + 120], r15
+    jne .Lfail\@
+    cmp [rbx + 128], r15
+    jne .Lfail\@
+    cmp [rbx + 136], r14
+    jne .Lfail\@
+    paddq xmm0, xmm1
+    movdqa [rbx + 144], xmm0
+    mov rax, r14
+    add rax, r15
+    cmp [rbx + 144], rax
+    jne .Lfail\@
+    cmp [rbx + 152], rax
+    jne .Lfail\@
+    mov rdi, r15
+    mov eax, 1
+    syscall
+    ud2
 .Lgate\@:
     int 129
     jmp .Lfail\@
@@ -163,8 +233,41 @@
     int 128
     jmp .Lfail\@
 .Lsyscall\@:
+    mov ebp, 0x55aa1234
+    mov r12d, 0x12345678
+    std
+    xor eax, eax
     syscall
-    jmp .Lfail\@
+    cmp rax, 0x10000
+    jne .Lfail\@
+    pushfq
+    pop rax
+    cld
+    test eax, 0x400
+    jz .Lfail\@
+    test eax, 0x3000
+    jnz .Lfail\@
+    cmp rbp, 0x55aa1234
+    jne .Lfail\@
+    cmp r12, 0x12345678
+    jne .Lfail\@
+    mov eax, 3
+    syscall
+    cmp [rbx + 16], rax
+    jne .Lfail\@
+    mov eax, 0xffff
+    syscall
+    cmp rax, -1
+    jne .Lfail\@
+    mov eax, 2
+    mov rdi, r15
+    syscall
+    test rax, rax
+    jnz .Lfail\@
+    mov rdi, r15
+    mov eax, 1
+    syscall
+    ud2
 .Lport\@:
     mov dx, 0x80
     out dx, al

@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Strict verification of M3.2 `mode=rbus` dual Human + External MCP Agent evidence."""
+import re
+
+FATAL_MARKERS = ("RUSTIC PANIC", "RUSTIC FATAL", "RUSTIC EXCEPTION")
+REQUIRED_SERVICES = (
+    "supervisor",
+    "shell",
+    "virtio-blk-drv",
+    "vfs-srv",
+    "virtio-vsock-drv",
+    "rbus-broker",
+    "mcp-adapter",
+)
+REQUIRED_RBUS_SERVICES = ("vfs", "snap", "audit")
+REQUIRED_MCP_TOOLS = (
+    "vfs.read",
+    "vfs.write",
+    "snap.create",
+    "snap.rollback",
+    "audit.tail",
+)
+REQUIRED_AUDIT_OUTCOMES = (
+    "outcome=allowed",
+    "outcome=denied",
+    "outcome=conflict",
+    "outcome=revoked",
+)
+_GRANT_ISSUED_RE = re.compile(r"grant [1-9][0-9]* issued")
+
+
+def verify_mcp_evidence(mcp_checks):
+    """Validate structured external MCP JSON-RPC 2.0 client assertions."""
+    if not isinstance(mcp_checks, dict):
+        return False
+    tools = mcp_checks.get("tools_listed")
+    if not isinstance(tools, list) or any(tool not in tools for tool in REQUIRED_MCP_TOOLS):
+        return False
+    return (
+        mcp_checks.get("initialize_ok") is True
+        and mcp_checks.get("protocol_version") == "2024-11-05"
+        and mcp_checks.get("server_name") == "rusticos-mcp"
+        and mcp_checks.get("read_alpha_ok") is True
+        and mcp_checks.get("read_alpha_version") == 1
+        and mcp_checks.get("write_alpha_ok") is True
+        and mcp_checks.get("write_alpha_new_version") == 2
+        and mcp_checks.get("idempotent_retry_ok") is True
+        and mcp_checks.get("idempotent_retry_new_version") == 2
+        and mcp_checks.get("beta_denied") is True
+        and mcp_checks.get("traversal_denied") is True
+        and mcp_checks.get("stale_conflict") is True
+        and mcp_checks.get("post_revoke_revoked") is True
+    )
+
+
+def verified(serial, records):
+    """Require complete `mode=rbus` dual-operator transcript and zero-leak frame reclaim."""
+    if any(marker in serial for marker in FATAL_MARKERS):
+        return False
+    if "RusticOS v2 shell" not in serial:
+        return False
+    if any(service not in serial for service in REQUIRED_SERVICES):
+        return False
+
+    list_idx = serial.find("rbus list")
+    grant_match = _GRANT_ISSUED_RE.search(serial, max(list_idx, 0))
+    if list_idx == -1 or grant_match is None:
+        return False
+    list_section_lines = [
+        line.strip() for line in serial[list_idx : grant_match.start()].splitlines()
+    ]
+    if any(svc not in list_section_lines for svc in REQUIRED_RBUS_SERVICES):
+        return False
+
+    write_idx = serial.find("new_version=3", grant_match.end())
+    if write_idx == -1:
+        return False
+
+    revoke_idx = serial.find("revoke mcp", write_idx)
+    if revoke_idx == -1:
+        return False
+    mid_cat = serial[write_idx:revoke_idx]
+    if "human override" not in mid_cat:
+        return False
+
+    audit_idx = serial.find("audit 20", revoke_idx)
+    if audit_idx == -1:
+        return False
+    if "revoked" not in serial[revoke_idx:audit_idx]:
+        return False
+
+    diff_idx = serial.find("snap diff agent-base", audit_idx)
+    if diff_idx == -1:
+        return False
+    audit_section = serial[audit_idx:diff_idx]
+    if any(outcome not in audit_section for outcome in REQUIRED_AUDIT_OUTCOMES):
+        return False
+    if "/work/alpha/doc.txt" not in audit_section or "/work/beta/secret.txt" not in audit_section:
+        return False
+
+    rollback_idx = serial.find("rolled back to snapshot 'agent-base'", diff_idx)
+    if rollback_idx == -1:
+        return False
+    if "/work/alpha/doc.txt" not in serial[diff_idx:rollback_idx]:
+        return False
+
+    shutdown_idx = serial.find("shutting down...", rollback_idx)
+    if shutdown_idx == -1:
+        return False
+    post_rollback_lines = [
+        line.strip() for line in serial[rollback_idx:shutdown_idx].splitlines()
+    ]
+    if "initial alpha content" not in post_rollback_lines:
+        return False
+    if any("human override" in line for line in post_rollback_lines):
+        return False
+
+    try:
+        shell_records = records(serial, "RUSTIC SHELL ")
+        if len(shell_records) != 1:
+            return False
+        values = {key: int(value) for key, value in shell_records[0].items()}
+        return (
+            values.get("stopped") == 1
+            and values.get("reclaimed") == 1
+            and values["free_before"] == values["free_after"] > 0
+        )
+    except (KeyError, ValueError):
+        return False

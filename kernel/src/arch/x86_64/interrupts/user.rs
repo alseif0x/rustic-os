@@ -30,18 +30,13 @@ pub(crate) unsafe fn run(frame: &mut Frame) -> Event {
         entered: false,
         address: 0,
     };
-    let old_cr0: u64;
     // SAFETY: One CPU, IF=0, no nested run. Exchange lives on a common kernel
     // stack until return; its unique raw pointer is accessed only in the handler
     // while this Rust activation is suspended. No reference survives the call.
     unsafe {
         assert!(ACTIVE.is_null());
         ACTIVE = &raw mut exchange;
-        core::arch::asm!("mov {}, cr0", out(reg) old_cr0, options(nomem, nostack));
-        // No FP/SIMD context ABI in R0: TS traps x87/MMX/SSE before use.
-        core::arch::asm!("mov cr0, {}", in(reg) old_cr0 | 8, options(nostack));
         rustic_user_roundtrip();
-        core::arch::asm!("mov cr0, {}", in(reg) old_cr0, options(nostack));
         ACTIVE = core::ptr::null_mut();
     }
     *frame = exchange.user;

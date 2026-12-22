@@ -6,10 +6,7 @@ pub const CONSOLE_WRITE: u64 = 16;
 pub const CONSOLE_READ: u64 = 17;
 pub const CONSOLE_WAIT: u64 = 18;
 pub const WAIT_SET: u64 = 19;
-/// Most endpoint tokens one [`WAIT_SET`] call accepts. It covers the
-/// supervisor's widest wait: its shell control end, every declared child
-/// control end, the staged child, the administrative channel and the owner
-/// file client.
+/// Most endpoint tokens one [`WAIT_SET`] call accepts.
 pub const MAX_WAIT_HANDLES: usize = 16;
 pub const CONTROL: u64 = 20;
 pub const INFO: u64 = 0;
@@ -27,22 +24,23 @@ pub const IPC_INFO: u64 = 10;
 pub const DEVICE: u64 = 11;
 pub const CLOSE_ENDPOINT: u64 = 12;
 pub const MOVE_ENDPOINT: u64 = 13;
-// Explicit owner-only native fault diagnostics, outside ordinary block grants.
-pub const HOLD_COMPLETION: u64 = 14;
-pub const OBSERVATION_STATUS: u64 = 15;
-pub const STAGE_BEGIN: u64 = 16;
-pub const STAGE_COPY: u64 = 17;
-pub const STAGE_COMMIT: u64 = 18;
-pub const STAGE_ABORT: u64 = 19;
-pub const DYNAMIC_IMAGE: u64 = 5;
-/// Smallest ELF byte length STAGE_BEGIN accepts.
-pub const MIN_STAGED_IMAGE_BYTES: usize = 64;
-pub const MAX_STAGED_IMAGE_BYTES: usize = 512 * 1024;
-pub const STAGE_CHUNK_BYTES: usize = 4096;
-pub const FILES: u64 = 1;
-pub const SHELL: u64 = 2;
-pub const UTILITY: u64 = 3;
-pub const TASKS: u64 = 4;
+/// Spawn a dormant process from a validated ELF64 image held in a supervisor-owned VMO.
+pub const SPAWN_ELF_VMO: u64 = 14;
+/// Clean v2 embedded catalog identifiers.
+pub const SUPERVISOR: u64 = 0;
+pub const SHELL: u64 = 1;
+pub const VIRTIO_BLK_DRV: u64 = 2;
+pub const VFS_SRV: u64 = 3;
+pub const VIRTIO_VSOCK_DRV: u64 = 4;
+pub const RBUS_BROKER: u64 = 5;
+pub const MCP_ADAPTER: u64 = 6;
+pub const VIRTIO_RNG_DRV: u64 = 7;
+pub const VIRTIO_NET_DRV: u64 = 8;
+pub const NET_SRV: u64 = 9;
+pub const NVME_DRV: u64 = 10;
+pub const COMPOSITOR: u64 = 11;
+pub const VIRTIO_INPUT_DRV: u64 = 12;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Error {
@@ -57,10 +55,12 @@ pub enum Error {
     Closed = 8,
     Protocol = 9,
 }
+
 impl Error {
     pub const fn code(self) -> u64 {
         u64::MAX - 64 - self as u64
     }
+
     pub fn decode(value: u64) -> Result<u64, Self> {
         for e in [
             Self::Denied,
@@ -85,15 +85,20 @@ impl Error {
         }
     }
 }
+
 /// Strict shape validation is shared with host contract tests.
 pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     let end = match w[0] {
-        INFO | IPC_INFO | SHUTDOWN | DEVICE | OBSERVATION_STATUS => 1,
-        HOLD_COMPLETION => 4,
-        SPAWN | CONSOLE_GRANT | PROCESS | KILL | REAP | STAGE_COMMIT | STAGE_ABORT => 2,
+        INFO | IPC_INFO | SHUTDOWN | DEVICE => 1,
+        SPAWN | CONSOLE_GRANT | PROCESS | KILL | REAP => 2,
         CONNECT | CLOSE_ENDPOINT => 3,
-        STAGE_BEGIN => 4,
-        START | BLOCK_GRANT | MOVE_ENDPOINT | STAGE_COPY => 5,
+        SPAWN_ELF_VMO => {
+            if w[1] == 0 || w[2] == 0 || w[3] != 0 {
+                return Err(Error::Invalid);
+            }
+            4
+        }
+        START | BLOCK_GRANT | MOVE_ENDPOINT => 5,
         _ => return Err(Error::Invalid),
     };
     if w[end..].iter().any(|v| *v != 0) {
@@ -101,6 +106,7 @@ pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     }
     Ok(())
 }
+
 pub fn encode(words: [u64; 8]) -> [u8; 64] {
     let mut bytes = [0; 64];
     for (word, b) in words.iter().zip(bytes.as_chunks_mut::<8>().0) {
@@ -108,6 +114,7 @@ pub fn encode(words: [u64; 8]) -> [u8; 64] {
     }
     bytes
 }
+
 pub fn decode(bytes: &[u8]) -> Result<[u64; 8], Error> {
     if bytes.len() != 64 {
         return Err(Error::Size);

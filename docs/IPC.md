@@ -136,8 +136,6 @@ The closing issue links the commit/CI, hashes and isolated repetition.
 Available review: implementing agent, without an independent audit. This does
 not establish SMP, DMA to buffers, shared memory, a name service, message-attached
 transfers or product authority. Internal launcher grants and cancellations are
-not an open application API; #13 must give them an authority context before
-exposure. Reliable IPC does not establish files, shell or an agent. The native SDK now wraps this contract.
-The [native terminal](TERMINAL.md) now uses the SDK and separate services on this IPC. [Runtime extension 1](NATIVE-RUNTIME.md) adds copied wait sets, owner control and eight-channel capacity. Broad service-v1 transaction/authority conformance remains separate.
+not an open application API. Reliable IPC does not establish files, shell or an agent. The [native SDK](SDK.md) wraps this contract for M0 (`sdk-probe`, `supervisor`, `shell`). In Architecture v2 M1–M3, this fixed 64-byte copied IPC evolves into VMO-backed zero-copy shared-memory IPC rings with handle transfer ([ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md)) carrying `RBus` ([ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md)).
 
 #44 reuses the owner/rights table in `kernel/src/handles/` with disjoint type domains. IPC tokens retain domain 0; block tokens use domain 1. Each call resolves the complete opaque token in its own object table and validates the current owner, preventing cross-type interpretation. IPC limits and wire version remain unchanged. Readiness for both typed waits is coordinated in `process/runtime/waiters.rs`.

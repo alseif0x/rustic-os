@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native SDK without a global allocator; explicit bounded memory lives in
-//! [`memory`]. Runtime entry points exist only on the guest target.
+//! Native SDK providing bounded explicit memory and a guest `#[global_allocator]`
+//! in [`memory`]. Runtime entry points exist only on the guest target.
 #![no_std]
+
+extern crate alloc;
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod arch;
 pub mod block;
 pub mod error;
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub mod files;
+pub mod hw;
 pub mod ipc;
 pub mod memory;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod process;
+#[forbid(unsafe_code)]
+pub mod rbus;
+pub mod ring;
 pub mod rpc;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod runtime;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod startup;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod thread;
+#[forbid(unsafe_code)]
+pub mod vfs;
+pub mod vmo;
 pub use error::Error;
 pub use rustic_abi as abi;

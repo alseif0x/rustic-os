@@ -2,7 +2,9 @@
 
 # Requirements and reference platform — experimental v0.1
 
-Status: working baseline adopted for #2 on 2026-09-09. The owner authorized proceeding with the first-delivery proposal (“go ahead”). The previously agreed scope is preserved; technical choices are made within that delegation. Acceptance of the document does not establish implementation or prior individual approval of every parameter.
+> **Architecture v2 program note (2026-12-22):** Delivery sequencing, technical architecture, and milestones for RusticOS are superseded by **[ARCHITECTURE-V2.md](ARCHITECTURE-V2.md)** (Milestones **M0–M5** and [ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md)–[ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md)). This document is retained as the historical requirements and acceptance baseline (`R01`–`R12`, web contract `W1`–`W5`); pre-redesign implementation artifacts (`v7-single-format`) are archived at Git tag `archive/pre-redesign-v7` (`b92e91e`).
+
+Original status: working baseline adopted for #2 on 2026-09-09. The owner authorized proceeding with the first-delivery proposal (“go ahead”). The previously agreed scope is preserved; technical choices are made within that delegation. Acceptance of the document does not establish implementation or prior individual approval of every parameter.
 
 ## Product and limits
 
@@ -95,7 +97,7 @@ Each provider connection declares its destination and transmitted data. Use synt
 
 ## Open decisions and issue ownership
 
-#3 adopts architecture/boot. #4 pins tools and the versioned machine. #5 adopts minimum shared authority and mode/confirmation separation in ADR-0002. #6 specifies the initial [service contracts](SERVICE-CONTRACTS.md); their host schema checks do not satisfy M1 guest acceptance. #7 selects the engine/fonts and web gaps. #20 sets measured budgets. #33 defines timing. #39 pins MCP SDK/client/transport. #42 selects the executor channel. Decisions about components not yet implemented do not block the initial definition.
+#3 adopts architecture/boot. #4 pins tools and the versioned machine. #5 adopts minimum shared authority and mode/confirmation separation in ADR-0002. #6 specified the historical service contracts (`SERVICE-CONTRACTS.md`, archived in `archive/pre-redesign-v7` and superseded by [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md)); their host schema checks did not satisfy M1 guest acceptance. #7 selects the engine/fonts and web gaps. #20 sets measured budgets. #33 defines timing. #39 pins MCP SDK/client/transport. #42 selects the executor channel. Decisions about components not yet implemented do not block the initial definition.
 
 Changing target hardware, required scope or component location requires recording the reason and impact in #1 and updating this document. Evidence-based test-parameter adjustments must not be presented as a new universal capability.
 
@@ -105,7 +107,7 @@ Hardware-readiness checkpoint on 2026-09-13: [#54](https://github.com/alseif0x/r
 
 These workstreams extend evidence without replacing R0, permitting physical-device DMA in R0, or adding a blanket physical-machine release requirement. Broader input/storage drivers follow the selected machine's actual needs. [#56](https://github.com/alseif0x/rustic-os/issues/56) investigates one driver isolation/reuse boundary; ADR-0001 remains modular monolithic until a concrete decision and implementation justify a change. Follow [#1](https://github.com/alseif0x/rustic-os/issues/1)'s current execution order and keep one main implementation increment plus at most one bounded research/hardware probe active.
 
-Architecture review on 2026-09-10: #44 makes the existing requirement for user-mode file-service access to the kernel block driver an explicit prerequisite of #12. #5/#6 precede that interface; #20 records the service topology and capacity gaps before integrated H1 acceptance. This clarifies implementation order without changing mandatory v0.1 outcomes. The [systems roadmap](architecture/systems-roadmap.md) records the rationale and separately labels optional research experiments.
+Architecture review on 2026-09-10: #44 makes the existing requirement for user-mode file-service access to the kernel block driver an explicit prerequisite of #12. #5/#6 precede that interface; #20 records the service topology and capacity gaps before integrated H1 acceptance. This clarifies implementation order without changing mandatory v0.1 outcomes. The historical systems roadmap (`architecture/systems-roadmap.md`, archived in `archive/pre-redesign-v7`) recorded that earlier rationale before the Architecture v2 reset.
 
 Authority refinement on 2026-09-10: the owner asked to reconsider both the old permission labels and the approach itself. H1 will prove scoped file work, helper restriction, revocation and manual progress with a deterministic client. A general delegation framework and template UI are not prerequisites. Full owner delegation and the original manual/agent/recovery outcomes are preserved; authority enforcement is not claimed from the decision document.
 

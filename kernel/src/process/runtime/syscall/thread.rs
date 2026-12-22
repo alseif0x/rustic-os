@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: Apache-2.0
+//! User thread syscalls (`30..=35`): spawn, exit, join, id, yield, set_fs.
+use super::{
+    super::record::{Process, Thread, ThreadState},
+    Action,
+};
+use crate::arch::{
+    interrupts::{FpuState, Frame},
+    memory::Memory,
+};
+use rustic_abi::thread::{self as abi, Error};
+use rustic_kernel::process::threads::{canonical_user, valid_entry};
+
+pub(super) fn dispatch(number: u64, process: &mut Process, memory: &mut Memory) -> Action {
+    let [first, second, third] = process.frame.arguments();
+    match number {
+        abi::SPAWN => spawn(process, memory, first, second, third),
+        abi::EXIT => exit(process, memory, first),
+        abi::JOIN => join(process, memory, first, second, third),
+        abi::ID => {
+            if [first, second, third] != [0; 3] {
+                Action::Return(Error::Invalid.code())
+            } else {
+                Action::Return(process.threads[process.active_thread].tid)
+            }
+        }
+        abi::YIELD => {
+            if [first, second, third] != [0; 3] {
+                Action::Return(Error::Invalid.code())
+            } else {
+                Action::Return(0)
+            }
+        }
+        abi::SET_FS => set_fs(process, first, second, third),
+        _ => Action::Return(Error::Invalid.code()),
+    }
+}
+
+fn spawn(
+    process: &mut Process,
+    memory: &mut Memory,
+    entry_rip: u64,
+    arg0: u64,
+    fs_base: u64,
+) -> Action {
+    if !valid_entry(entry_rip) || !canonical_user(fs_base) {
+        return Action::Return(Error::Address.code());
+    }
+    if process.threads.len() >= abi::MAX_THREADS_PER_PROCESS || process.next_tid > u64::MAX - 4096 {
+        return Action::Return(Error::Full.code());
+    }
+    let Some(next_tid) = process.next_tid.checked_add(1) else {
+        return Action::Return(Error::Full.code());
+    };
+    let Ok(slot) = process.thread_stacks.allocate() else {
+        return Action::Return(Error::Full.code());
+    };
+    if memory
+        .map_user_pages(
+            &mut process.space,
+            slot.stack_base(),
+            slot.stack_pages(),
+            true,
+        )
+        .is_err()
+    {
+        process
+            .thread_stacks
+            .release(slot)
+            .expect("release stack slot after failed mapping");
+        return Action::Return(Error::Full.code());
+    }
+    let tid = process.next_tid;
+    process.next_tid = next_tid;
+    let frame = Frame::user(entry_rip, slot.initial_rsp(), [arg0, 0, 0]);
+    process.threads.push(Thread {
+        tid,
+        frame,
+        fpu: FpuState::initial(),
+        fs_base,
+        pending: None,
+        state: ThreadState::Active,
+        stack_slot: Some(slot),
+    });
+    Action::Return(tid)
+}
+
+fn exit(process: &mut Process, memory: &mut Memory, code: u64) -> Action {
+    let my_idx = process.active_thread;
+    if my_idx == 0 {
+        return Action::Exit(code);
+    }
+    let my_tid = process.threads[my_idx].tid;
+    if let Some(joiner_idx) = process
+        .threads
+        .iter()
+        .position(|thread| thread.state == ThreadState::Joining(my_tid))
+    {
+        process.threads[joiner_idx].state = ThreadState::Active;
+        process.threads[joiner_idx].frame.result(code);
+        process.switch_thread(joiner_idx);
+        reclaim_worker(process, memory, my_idx);
+        return Action::Resume;
+    }
+    process.threads[my_idx].state = ThreadState::Exited(code);
+    Action::Resume
+}
+
+fn join(
+    process: &mut Process,
+    memory: &mut Memory,
+    target_tid: u64,
+    second: u64,
+    third: u64,
+) -> Action {
+    if second != 0 || third != 0 {
+        return Action::Return(Error::Invalid.code());
+    }
+    let caller_idx = process.active_thread;
+    let caller_tid = process.threads[caller_idx].tid;
+    if target_tid == caller_tid || target_tid == abi::MAIN_TID {
+        return Action::Return(Error::Invalid.code());
+    }
+    let Some(target_idx) = process
+        .threads
+        .iter()
+        .position(|thread| thread.tid == target_tid)
+    else {
+        return Action::Return(Error::NotFound.code());
+    };
+    if process
+        .threads
+        .iter()
+        .any(|thread| thread.state == ThreadState::Joining(target_tid))
+    {
+        return Action::Return(Error::Busy.code());
+    }
+    match process.threads[target_idx].state {
+        ThreadState::Exited(code) => {
+            reclaim_worker(process, memory, target_idx);
+            Action::Return(code)
+        }
+        ThreadState::Active | ThreadState::Joining(_) => {
+            // Prevent join cycles so a process can never enter a deadlock with no
+            // runnable thread and no kernel wait.
+            let mut cursor = target_idx;
+            while let ThreadState::Joining(next_tid) = process.threads[cursor].state {
+                if next_tid == caller_tid {
+                    return Action::Return(Error::Invalid.code());
+                }
+                let Some(next_idx) = process
+                    .threads
+                    .iter()
+                    .position(|thread| thread.tid == next_tid)
+                else {
+                    break;
+                };
+                cursor = next_idx;
+            }
+            process.threads[caller_idx].state = ThreadState::Joining(target_tid);
+            Action::Resume
+        }
+    }
+}
+
+fn set_fs(process: &mut Process, fs_base: u64, second: u64, third: u64) -> Action {
+    if second != 0 || third != 0 {
+        return Action::Return(Error::Invalid.code());
+    }
+    if !canonical_user(fs_base) {
+        return Action::Return(Error::Address.code());
+    }
+    process.threads[process.active_thread].fs_base = fs_base;
+    Action::Return(0)
+}
+
+fn reclaim_worker(process: &mut Process, memory: &mut Memory, index: usize) {
+    let removed = process.remove_thread(index);
+    let slot = removed.stack_slot.expect("worker thread owns stack slot");
+    memory
+        .unmap_user_pages(&mut process.space, slot.stack_base(), slot.stack_pages())
+        .expect("unmap reclaimed worker thread stack");
+    process
+        .thread_stacks
+        .release(slot)
+        .expect("release reclaimed worker stack slot");
+}

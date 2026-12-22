@@ -378,3 +378,30 @@ fn extending_a_region_truncated_to_nothing_makes_it_usable_again() {
     assert_eq!(unsafe { allocator.extend(12) }, Err(AllocError::Region));
     assert_eq!(allocator.capacity(), 8192);
 }
+
+#[test]
+fn raw_alloc_and_free_coalesce_and_reject_invalid_pointers() {
+    let mut arena = Arena::new();
+    let mut other = Arena::new();
+    let mut allocator = Allocator::new(&mut arena.0).unwrap();
+    let mut foreign = Allocator::new(&mut other.0).unwrap();
+    let initial = shape(allocator.stats());
+
+    let first = allocator.alloc_raw(128, 16).unwrap();
+    let second = allocator.alloc_raw(256, 64).unwrap();
+    assert!(first.addr().get().is_multiple_of(16));
+    assert!(second.addr().get().is_multiple_of(64));
+
+    let outsider = foreign.alloc_raw(64, 8).unwrap();
+    assert_eq!(allocator.free_raw(outsider, 64), Err(AllocError::Unowned));
+    assert_eq!(allocator.free_raw(first, 0), Err(AllocError::Request));
+
+    allocator.free_raw(first, 128).unwrap();
+    assert_eq!(allocator.free_raw(first, 128), Err(AllocError::DoubleFree));
+    let reused = allocator.alloc_raw(128, 16).unwrap();
+    assert_eq!(reused, first);
+
+    allocator.free_raw(second, 256).unwrap();
+    allocator.free_raw(reused, 128).unwrap();
+    assert_eq!(shape(allocator.stats()), initial);
+}

@@ -27,21 +27,23 @@ fn automatic_placement_takes_the_lowest_run_that_fits() {
 #[test]
 fn fragmentation_refuses_a_run_that_does_not_fit_contiguously() {
     let mut region = Region::new();
-    // Own every third page: free runs are never longer than two pages.
-    let owned = (0..WINDOW_PAGES).step_by(3).count() as u64;
-    for index in (0..WINDOW_PAGES).step_by(3) {
+    // Own every `stride`-th page so no free run reaches `stride` pages while
+    // total owned pages stay strictly below `PROCESS_PAGES`.
+    let stride = WINDOW_PAGES / PROCESS_PAGES + 1;
+    let owned = (0..WINDOW_PAGES).step_by(stride as usize).count() as u64;
+    for index in (0..WINDOW_PAGES).step_by(stride as usize) {
         assert_eq!(region.reserve(Some(page(index)), 1), Ok(page(index)));
     }
     assert_eq!(region.used(), owned);
     assert!(owned < PROCESS_PAGES, "budget must remain available");
-    // Budget and free pages remain, yet no run of three pages exists.
-    assert_eq!(region.reserve(None, 3), Err(Error::Address));
-    assert_eq!(region.reserve(Some(page(1)), 3), Err(Error::Address));
-    assert_eq!(region.reserve(None, 2), Ok(page(1)));
-    assert_eq!(region.release(page(3), 1), Ok(()));
-    // The released page joins its free neighbours into a run of three.
-    assert_eq!(region.reserve(None, 3), Ok(page(3)));
-    assert_eq!(region.used(), owned + 4);
+    // Budget and free pages remain, yet no run of `stride` pages exists.
+    assert_eq!(region.reserve(None, stride), Err(Error::Address));
+    assert_eq!(region.reserve(Some(page(1)), stride), Err(Error::Address));
+    assert_eq!(region.reserve(None, stride - 1), Ok(page(1)));
+    assert_eq!(region.release(page(stride), 1), Ok(()));
+    // The released page joins its free neighbours into a run of `stride`.
+    assert_eq!(region.reserve(None, stride), Ok(page(stride)));
+    assert_eq!(region.used(), owned + 2 * stride - 2);
 }
 
 #[test]
@@ -124,6 +126,8 @@ fn the_per_process_limit_bounds_every_request_and_accounting_returns_to_zero() {
 fn the_window_stays_between_the_image_and_the_stack_guard() {
     use rustic_kernel::process::elf::{STACK_GUARD, STACK_TOP};
     assert_eq!(WINDOW_BASE, 0x1000_0000);
+    assert_eq!(WINDOW_PAGES, 16_384);
+    assert_eq!(PROCESS_PAGES, 4_096);
     assert_eq!(WINDOW_END, WINDOW_BASE + WINDOW_PAGES * PAGE_SIZE);
     // The policy constants are checked at compile time as well as here.
     const { assert!(PROCESS_PAGES < WINDOW_PAGES) };

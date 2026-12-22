@@ -9,7 +9,7 @@ pub(crate) struct UserSpace {
 }
 
 /// Page `index` of a run starting at `base`, rejecting overflow and policy.
-fn page_of(base: u64, index: u64) -> Result<VirtualPage, Error> {
+pub(super) fn page_of(base: u64, index: u64) -> Result<VirtualPage, Error> {
     let address = index
         .checked_mul(PAGE_SIZE)
         .and_then(|offset| base.checked_add(offset))

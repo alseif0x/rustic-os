@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-use rustic_abi::runtime::*;
+use rustic_abi::{runtime::*, supervisor};
+
 #[test]
 fn control_shapes_reject_unknown_operations_and_reserved_words() {
     for (op, end) in [
@@ -17,10 +18,6 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         (REAP, 2),
         (SHUTDOWN, 1),
         (DEVICE, 1),
-        (STAGE_BEGIN, 4),
-        (STAGE_COPY, 5),
-        (STAGE_COMMIT, 2),
-        (STAGE_ABORT, 2),
     ] {
         let mut w = [0; 8];
         w[0] = op;
@@ -32,23 +29,42 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         }
         assert_eq!(decode(&encode(w)), Ok(w));
     }
-    assert_eq!(
-        validate_control([20, 0, 0, 0, 0, 0, 0, 0]),
-        Err(Error::Invalid)
-    );
-    assert_eq!(
-        validate_control([
-            STAGE_BEGIN,
-            512,
-            0x20_0000,
-            rustic_abi::application::KNOWN,
-            0,
-            0,
-            0,
-            0
-        ]),
-        Ok(())
-    );
+    assert_eq!(SUPERVISOR, 0);
+    assert_eq!(SHELL, 1);
+    assert_eq!(VIRTIO_BLK_DRV, 2);
+    assert_eq!(VFS_SRV, 3);
+    assert_eq!(VIRTIO_VSOCK_DRV, 4);
+    assert_eq!(RBUS_BROKER, 5);
+    assert_eq!(MCP_ADAPTER, 6);
+    assert_eq!(VIRTIO_RNG_DRV, 7);
+    assert_eq!(VIRTIO_NET_DRV, 8);
+    assert_eq!(NET_SRV, 9);
+    assert_eq!(NVME_DRV, 10);
+    assert_eq!(SPAWN_ELF_VMO, 14);
+
+    // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.
+    let valid_elf_vmo = [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 0];
+    assert_eq!(validate_control(valid_elf_vmo), Ok(()));
+    assert_eq!(decode(&encode(valid_elf_vmo)), Ok(valid_elf_vmo));
+    for invalid in [
+        [SPAWN_ELF_VMO, 0, 4096, 0, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 0, 0, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0, 0, 0, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 1, 0, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 1, 0, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 1, 0, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 1, 0],
+        [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(validate_control(invalid), Err(Error::Invalid));
+    }
+
+    for unknown in [15, 16, 20, u64::MAX] {
+        assert_eq!(
+            validate_control([unknown, 0, 0, 0, 0, 0, 0, 0]),
+            Err(Error::Invalid)
+        );
+    }
     assert_eq!(decode(&[0; 63]), Err(Error::Size));
     for e in [
         Error::Denied,
@@ -58,4 +74,235 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     ] {
         assert_eq!(Error::decode(e.code()), Err(e));
     }
+}
+
+#[test]
+fn supervisor_request_shapes_reject_unknown_opcodes_and_trailing_words() {
+    assert!(supervisor::validate_request([
+        supervisor::INFO,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::PROCESS,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::EXIT,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([0; 8]));
+    assert!(!supervisor::validate_request([
+        supervisor::INFO,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::PROCESS,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::EXIT,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([99, 0, 0, 0, 0, 0, 0, 0]));
+
+    // M2.3 supervisor opcodes: EXEC_VMO, KILL_CHILD, POLL_CHILD, WAIT_CHILD.
+    let fg_flags = supervisor::EXEC_FLAG_FOREGROUND
+        | supervisor::EXEC_FLAG_CONSOLE
+        | supervisor::EXEC_FLAG_VFS;
+    assert!(supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        fg_flags,
+        0x0200_0002,
+        16,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        supervisor::EXEC_FLAG_VFS,
+        0,
+        0,
+        0,
+        0
+    ]));
+    for invalid_exec in [
+        // Zero elf_vmo or elf_len
+        [supervisor::EXEC_VMO, 0, 8192, fg_flags, 0, 0, 0, 0],
+        [supervisor::EXEC_VMO, 0x0200_0001, 0, fg_flags, 0, 0, 0, 0],
+        // Unknown flag bit
+        [supervisor::EXEC_VMO, 0x0200_0001, 8192, 16, 0, 0, 0, 0],
+        // CONSOLE without FOREGROUND
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            supervisor::EXEC_FLAG_CONSOLE,
+            0,
+            0,
+            0,
+            0,
+        ],
+        // Mismatched arg_vmo / arg_len
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0x0200_0002,
+            0,
+            0,
+            0,
+        ],
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0,
+            12,
+            0,
+            0,
+        ],
+        // Non-zero trailing padding
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0,
+            0,
+            1,
+            0,
+        ],
+        [
+            supervisor::EXEC_VMO,
+            0x0200_0001,
+            8192,
+            fg_flags,
+            0,
+            0,
+            0,
+            1,
+        ],
+    ] {
+        assert!(!supervisor::validate_request(invalid_exec));
+    }
+
+    for op in [
+        supervisor::KILL_CHILD,
+        supervisor::POLL_CHILD,
+        supervisor::WAIT_CHILD,
+    ] {
+        assert!(supervisor::validate_request([op, 5, 0, 0, 0, 0, 0, 0]));
+        assert!(!supervisor::validate_request([op, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!supervisor::validate_request([op, 5, 1, 0, 0, 0, 0, 0]));
+    }
+
+    // M4.2 RBus child launch opcodes and mutual exclusion of VFS/RBUS arg 0 flags.
+    assert_eq!(supervisor::EXEC_FLAG_RBUS, 8);
+    assert_eq!(supervisor::SPAWN_RBUS, 9);
+    assert_eq!(supervisor::START_WAIT, 10);
+    assert!(supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        supervisor::EXEC_FLAG_RBUS
+            | supervisor::EXEC_FLAG_FOREGROUND
+            | supervisor::EXEC_FLAG_CONSOLE,
+        0x0200_0002,
+        32,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::EXEC_VMO,
+        0x0200_0001,
+        8192,
+        supervisor::EXEC_FLAG_VFS | supervisor::EXEC_FLAG_RBUS,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::SPAWN_RBUS,
+        0x0200_0001,
+        8192,
+        0,
+        0x0200_0002,
+        32,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::SPAWN_RBUS,
+        0x0200_0001,
+        8192,
+        1,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::START_WAIT,
+        7,
+        supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::START_WAIT,
+        7,
+        supervisor::EXEC_FLAG_CONSOLE,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert_eq!(supervisor::PROGRAM_DISK_APP, u64::MAX);
 }

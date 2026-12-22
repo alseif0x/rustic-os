@@ -1,0 +1,954 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Live `-smp 2` UEFI QEMU `mode=net` verifier: DNS, TLS 1.3, egress, guest-agent, and pkg."""
+import json
+from pathlib import Path
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+import environment
+from . import net_evidence, rbus_runner, shell_runner, vfs_runner
+
+ROOT = environment.ROOT
+SMP_CPUS = 2
+SHELL_PROMPT = shell_runner.SHELL_PROMPT
+DISK_SIZE_MIB = vfs_runner.DISK_SIZE_MIB
+DISK_SIZE_BYTES = vfs_runner.DISK_SIZE_BYTES
+
+# Offset added to wall-clock time for `/etc/ssl/epoch.txt`: 30 days in the future sits
+# strictly inside `-days 3650` valid certs and strictly past `-days 1` expired certs on
+# both OpenSSL 3.0 (Ubuntu 24.04 CI) and OpenSSL 3.5+.
+TEST_EPOCH_OFFSET_SECS = 30 * 86400
+# Deterministic 32-byte Ed25519 test signing seed (test fixture only; never production).
+PKG_SIGNING_SEED_HEX = "11223344556677889900aabbccddeeff102030405060708090a0b0c0d0e0f001"
+
+HELLO_BODY = "hello from rustic tls13 fixture\n"
+AGENT_INITIAL_TASK = b"initial task pending\n"
+AGENT_PLANNED_CONTENT = "planned by guest agent over tls13\n"
+PKG_DEMO_VERSION_CONTENT = b"v2.0\n"
+
+GUEST_AGENT_REL_PATH = "bin/guest-agent.elf"
+AGENT_TASK_REL_PATH = "work/agent/task.txt"
+AGENT_TASK_GUEST_PATH = "/work/agent/task.txt"
+PKG_DEMO_GUEST_PATH = "/opt/demo/version.txt"
+
+_PKG_INSTALL_SNAP_RE = re.compile(r"installed demo 2\.0 snapshot=([^\s]+) files=1")
+
+
+def virtio_net_and_rng_args():
+    """Modern VirtIO 1.0 Ethernet (`0x9`) + Entropy (`0xa`) PCI devices on QEMU SLiRP user net."""
+    return [
+        "-netdev",
+        "user,id=net0,net=10.0.2.0/24,host=10.0.2.2,dns=10.0.2.3",
+        "-device",
+        "virtio-net-pci,netdev=net0,addr=0x9,disable-legacy=on,disable-modern=off,vectors=0",
+        "-device",
+        "virtio-rng-pci,addr=0xa,disable-legacy=on,disable-modern=off,vectors=0",
+    ]
+
+
+def _run_openssl(cwd, args):
+    proc = subprocess.run(
+        ["openssl", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"openssl {' '.join(args)} failed: {proc.stderr.strip()}")
+
+
+def generate_test_pki(pki_dir):
+    """Generate real Ed25519 X.509 v3 Root CA + valid/expired/wrong-name/untrusted leaves."""
+    d = Path(pki_dir)
+    d.mkdir(parents=True, exist_ok=True)
+
+    (d / "ca.ext").write_text(
+        "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+    )
+    (d / "valid.ext").write_text(
+        "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "subjectAltName=DNS:fixture.rustic.test,DNS:model.rustic.test\n"
+    )
+    (d / "expired.ext").write_text(
+        "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "subjectAltName=DNS:expired.rustic.test\n"
+    )
+    (d / "wrongname.ext").write_text(
+        "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "subjectAltName=DNS:other.rustic.test\n"
+    )
+    (d / "untrusted.ext").write_text(
+        "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "subjectAltName=DNS:untrusted.rustic.test\n"
+    )
+
+    # 1. Trusted Root CA (Ed25519, valid 3650 days — universal OpenSSL 3.0+ `-days` flag)
+    _run_openssl(d, ["genpkey", "-algorithm", "ED25519", "-out", "ca.key"])
+    _run_openssl(
+        d, ["req", "-new", "-key", "ca.key", "-subj", "/CN=RusticOS Test Root CA", "-out", "ca.csr"]
+    )
+    _run_openssl(
+        d,
+        [
+            "x509",
+            "-req",
+            "-in",
+            "ca.csr",
+            "-signkey",
+            "ca.key",
+            "-set_serial",
+            "0x1000",
+            "-days",
+            "3650",
+            "-extfile",
+            "ca.ext",
+            "-extensions",
+            "v3_ca",
+            "-out",
+            "ca.pem",
+        ],
+    )
+    _run_openssl(d, ["x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der"])
+
+    # 2. Shared Ed25519 leaf key + valid (3650d), expired (1d), and wrong-name (3650d) leaves
+    _run_openssl(d, ["genpkey", "-algorithm", "ED25519", "-out", "leaf.key"])
+    _run_openssl(
+        d,
+        [
+            "req",
+            "-new",
+            "-key",
+            "leaf.key",
+            "-subj",
+            "/CN=fixture.rustic.test",
+            "-out",
+            "leaf.csr",
+        ],
+    )
+    for out_name, ext_file, serial, days in (
+        ("valid.pem", "valid.ext", "0x1001", "3650"),
+        ("expired.pem", "expired.ext", "0x1002", "1"),
+        ("wrongname.pem", "wrongname.ext", "0x1003", "3650"),
+    ):
+        _run_openssl(
+            d,
+            [
+                "x509",
+                "-req",
+                "-in",
+                "leaf.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-set_serial",
+                serial,
+                "-days",
+                days,
+                "-extfile",
+                ext_file,
+                "-extensions",
+                "v3_leaf",
+                "-out",
+                out_name,
+            ],
+        )
+
+    # 3. Untrusted Rogue CA + leaf cert signed by Rogue CA
+    _run_openssl(d, ["genpkey", "-algorithm", "ED25519", "-out", "rogue_ca.key"])
+    _run_openssl(
+        d,
+        [
+            "req",
+            "-new",
+            "-key",
+            "rogue_ca.key",
+            "-subj",
+            "/CN=Untrusted Rogue CA",
+            "-out",
+            "rogue_ca.csr",
+        ],
+    )
+    _run_openssl(
+        d,
+        [
+            "x509",
+            "-req",
+            "-in",
+            "rogue_ca.csr",
+            "-signkey",
+            "rogue_ca.key",
+            "-set_serial",
+            "0x2000",
+            "-days",
+            "3650",
+            "-extfile",
+            "ca.ext",
+            "-extensions",
+            "v3_ca",
+            "-out",
+            "rogue_ca.pem",
+        ],
+    )
+    _run_openssl(d, ["genpkey", "-algorithm", "ED25519", "-out", "rogue_leaf.key"])
+    _run_openssl(
+        d,
+        [
+            "req",
+            "-new",
+            "-key",
+            "rogue_leaf.key",
+            "-subj",
+            "/CN=untrusted.rustic.test",
+            "-out",
+            "rogue_leaf.csr",
+        ],
+    )
+    _run_openssl(
+        d,
+        [
+            "x509",
+            "-req",
+            "-in",
+            "rogue_leaf.csr",
+            "-CA",
+            "rogue_ca.pem",
+            "-CAkey",
+            "rogue_ca.key",
+            "-set_serial",
+            "0x2001",
+            "-days",
+            "3650",
+            "-extfile",
+            "untrusted.ext",
+            "-extensions",
+            "v3_leaf",
+            "-out",
+            "untrusted.pem",
+        ],
+    )
+
+    epoch_secs = int(time.time()) + TEST_EPOCH_OFFSET_SECS
+    return {
+        "ca_der": d / "ca.der",
+        "valid_pem": d / "valid.pem",
+        "expired_pem": d / "expired.pem",
+        "wrongname_pem": d / "wrongname.pem",
+        "untrusted_pem": d / "untrusted.pem",
+        "leaf_key": d / "leaf.key",
+        "rogue_leaf_key": d / "rogue_leaf.key",
+        "epoch_secs": epoch_secs,
+    }
+
+
+def parse_dns_question(packet):
+    """Parse one RFC 1035 DNS query packet and return `(tx_id, name, qtype, qclass, question)`."""
+    if len(packet) < 12:
+        raise ValueError("truncated DNS header")
+    tx_id, _flags, qdcount, _an, _ns, _ar = struct.unpack("!HHHHHH", packet[:12])
+    if qdcount < 1:
+        raise ValueError("DNS query has zero questions")
+    pos = 12
+    labels = []
+    while True:
+        if pos >= len(packet):
+            raise ValueError("truncated DNS QNAME")
+        length = packet[pos]
+        pos += 1
+        if length == 0:
+            break
+        if length & 0xC0 or pos + length > len(packet):
+            raise ValueError("invalid DNS label")
+        labels.append(packet[pos : pos + length].decode("ascii", errors="strict"))
+        pos += length
+    if pos + 4 > len(packet):
+        raise ValueError("truncated DNS QTYPE/QCLASS")
+    qtype, qclass = struct.unpack("!HH", packet[pos : pos + 4])
+    question = packet[12 : pos + 4]
+    return tx_id, ".".join(labels).lower(), qtype, qclass, question
+
+
+def build_dns_response(query, a_records):
+    """Build an RFC 1035 authoritative DNS response (`A` record or `NXDOMAIN`)."""
+    tx_id, name, qtype, qclass, question = parse_dns_question(query)
+    ip_str = a_records.get(name) if qtype == 1 and qclass == 1 else None
+    if ip_str is not None:
+        header = struct.pack("!HHHHHH", tx_id, 0x8580, 1, 1, 0, 0)
+        answer = struct.pack("!HHHLH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton(ip_str)
+        return header + question + answer, name, ip_str
+    header = struct.pack("!HHHHHH", tx_id, 0x8583, 1, 0, 0, 0)
+    return header + question, name, None
+
+
+class LocalDnsServer:
+    """Authoritative local UDP DNS server bound to `127.0.0.1:<ephemeral_port>`."""
+
+    def __init__(self, a_records):
+        self.a_records = {k.lower(): v for k, v in a_records.items()}
+        self.queries = []
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.settimeout(0.1)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(2048)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                reply, name, resolved = build_dns_response(data, self.a_records)
+                self.queries.append((name, resolved))
+                self._sock.sendto(reply, addr)
+            except Exception:
+                pass
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+def _read_http_request(tls_sock):
+    raw = bytearray()
+    header_end = -1
+    while header_end == -1:
+        chunk = tls_sock.recv(4096)
+        if not chunk:
+            return None
+        raw.extend(chunk)
+        header_end = raw.find(b"\r\n\r\n")
+        if len(raw) > 65536:
+            return None
+
+    head_text = raw[:header_end].decode("utf-8", errors="replace")
+    lines = head_text.split("\r\n")
+    parts = lines[0].split(" ")
+    if len(parts) < 2:
+        return None
+    method, path = parts[0], parts[1]
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    content_length = int(headers.get("content-length", "0"))
+    body = bytearray(raw[header_end + 4 :])
+    while len(body) < content_length:
+        chunk = tls_sock.recv(4096)
+        if not chunk:
+            break
+        body.extend(chunk)
+    return method, path, headers, bytes(body[:content_length])
+
+
+class LocalHttpsServer:
+    """Local OpenSSL 3.x TLS 1.3 HTTPS server bound to `127.0.0.1:<ephemeral_port>`."""
+
+    def __init__(self, cert_pem, key_pem, handler):
+        self._handler = handler
+        self.requests = []
+        self.handshake_errors = 0
+        self._stop = threading.Event()
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self._ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        self._ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.1)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(5.0)
+                try:
+                    tls = self._ctx.wrap_socket(conn, server_side=True)
+                except Exception:
+                    self.handshake_errors += 1
+                    conn.close()
+                    continue
+                with tls:
+                    req = _read_http_request(tls)
+                    if req is None:
+                        continue
+                    method, path, headers, body = req
+                    self.requests.append((method, path, body.decode("utf-8", errors="replace")))
+                    status_line, extra_headers, resp_body = self._handler(
+                        method, path, headers, body
+                    )
+                    head_lines = [
+                        f"HTTP/1.1 {status_line}",
+                        f"Content-Length: {len(resp_body)}",
+                        "Connection: close",
+                        *extra_headers,
+                    ]
+                    wire = ("\r\n".join(head_lines) + "\r\n\r\n").encode("ascii") + resp_body
+                    tls.sendall(wire)
+            except Exception:
+                pass
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+def _valid_fixture_handler(method, path, _headers, body):
+    if method == "GET" and path == "/hello":
+        return "200 OK", ["Content-Type: text/plain"], HELLO_BODY.encode("utf-8")
+    if method == "GET" and path == "/redirect-evil":
+        return (
+            "302 Found",
+            ["Location: https://evil.rustic.test/steal"],
+            b"",
+        )
+    if method == "POST" and path == "/v1/plan":
+        try:
+            req_json = json.loads(body.decode("utf-8"))
+        except Exception:
+            req_json = {}
+        target = req_json.get("file", AGENT_TASK_GUEST_PATH)
+        plan = json.dumps(
+            {
+                "action": "vfs.write",
+                "path": target,
+                "content": AGENT_PLANNED_CONTENT,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return "200 OK", ["Content-Type: application/json"], plan
+    return "404 Not Found", ["Content-Type: text/plain"], b"not found\n"
+
+
+def _rejected_cert_handler(_method, _path, _headers, _body):
+    return "200 OK", ["Content-Type: text/plain"], b"should-never-be-accepted\n"
+
+
+def tamper_rpkg_signature(rpkg_bytes):
+    """Flip 1 bit in the Ed25519 signature field of a canonical `RUSTPKG1` archive."""
+    if len(rpkg_bytes) < 12 + 2 + 2 + 32 + 4 + 32 + 64 or rpkg_bytes[:8] != b"RUSTPKG1":
+        raise ValueError("invalid RUSTPKG1 archive")
+    pos = 12
+    name_len = struct.unpack_from("<H", rpkg_bytes, pos)[0]
+    pos += 2 + name_len
+    ver_len = struct.unpack_from("<H", rpkg_bytes, pos)[0]
+    pos += 2 + ver_len
+    # Skip signer_pubkey (32) + file_count (4) + payload_sha256 (32) to reach signature[0].
+    sig_offset = pos + 32 + 4 + 32
+    if sig_offset + 64 > len(rpkg_bytes):
+        raise ValueError("truncated RUSTPKG1 signature")
+    mutated = bytearray(rpkg_bytes)
+    mutated[sig_offset] ^= 0x01
+    return bytes(mutated)
+
+
+def prepare_net_disk(
+    disk_path, mkfs_bin, guest_agent_elf, ca_der_path, epoch_secs, staging_dir, work_dir
+):
+    """Build signed & tampered packages, seed trust + guest-agent + workspace, and format disk."""
+    staging = Path(staging_dir)
+    work = Path(work_dir)
+    for rel in (
+        GUEST_AGENT_REL_PATH,
+        AGENT_TASK_REL_PATH,
+        "etc/ssl/ca.der",
+        "etc/ssl/epoch.txt",
+        "etc/pkg/trusted.pub",
+        "packages/demo.rpkg",
+    ):
+        (staging / rel).parent.mkdir(parents=True, exist_ok=True)
+
+    shutil.copyfile(guest_agent_elf, staging / GUEST_AGENT_REL_PATH)
+    (staging / AGENT_TASK_REL_PATH).write_bytes(AGENT_INITIAL_TASK)
+    shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
+    (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n")
+
+    # Generate 32-byte raw Ed25519 trusted public key and signed demo.rpkg via rustic-mkfs.
+    subprocess.run(
+        [
+            str(mkfs_bin),
+            "pubkey",
+            "--seed-hex",
+            PKG_SIGNING_SEED_HEX,
+            "--out",
+            str(staging / "etc/pkg/trusted.pub"),
+        ],
+        check=True,
+    )
+    payload_src = work / "version.txt"
+    payload_src.write_bytes(PKG_DEMO_VERSION_CONTENT)
+    demo_rpkg = staging / "packages/demo.rpkg"
+    subprocess.run(
+        [
+            str(mkfs_bin),
+            "pkg-sign",
+            str(demo_rpkg),
+            "--seed-hex",
+            PKG_SIGNING_SEED_HEX,
+            "--name",
+            "demo",
+            "--version",
+            "2.0",
+            "--file",
+            f"{PKG_DEMO_GUEST_PATH}={payload_src}",
+        ],
+        check=True,
+    )
+    (staging / "packages/tampered.rpkg").write_bytes(tamper_rpkg_signature(demo_rpkg.read_bytes()))
+
+    subprocess.run(
+        [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
+        check=True,
+    )
+    subprocess.run(
+        [str(mkfs_bin), "populate", str(disk_path), "--src", str(staging)],
+        check=True,
+    )
+
+
+def verify_net_host_oracle(disk_path, mkfs_bin):
+    """Independently verify disk integrity, persisted agent update, and package rollback."""
+    fsck = subprocess.run(
+        [str(mkfs_bin), "fsck", str(disk_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if fsck.returncode != 0:
+        raise RuntimeError(
+            f"host rustic-mkfs fsck failed (rc={fsck.returncode}): {fsck.stderr.strip()}"
+        )
+
+    task = subprocess.run(
+        [str(mkfs_bin), "cat", str(disk_path), AGENT_TASK_GUEST_PATH],
+        capture_output=True,
+        check=False,
+    )
+    if task.returncode != 0:
+        raise RuntimeError(
+            f"host rustic-mkfs cat {AGENT_TASK_GUEST_PATH} failed: "
+            f"{task.stderr.decode(errors='replace').strip()}"
+        )
+    expected_task = AGENT_PLANNED_CONTENT.encode("utf-8")
+    if task.stdout != expected_task:
+        raise RuntimeError(
+            f"host oracle {AGENT_TASK_GUEST_PATH} mismatch: got {task.stdout!r}, "
+            f"expected {expected_task!r}"
+        )
+
+    rolled = subprocess.run(
+        [str(mkfs_bin), "cat", str(disk_path), PKG_DEMO_GUEST_PATH],
+        capture_output=True,
+        check=False,
+    )
+    if rolled.returncode == 0:
+        raise RuntimeError(
+            f"host oracle expected {PKG_DEMO_GUEST_PATH} to be removed after rollback, "
+            f"got {rolled.stdout!r}"
+        )
+
+    return {
+        "fsck_ok": True,
+        "agent_task_persisted": True,
+        "pkg_rolled_back_clean": True,
+        "agent_task_bytes": len(task.stdout),
+    }
+
+
+def execute_net_mission(shell, ports, epoch_secs, deadline):
+    """Drive the full live M4.2 `mode=net` shell verification sequence."""
+    checks = {}
+
+    ps_out = shell.run_command("ps", deadline)
+    for svc in net_evidence.REQUIRED_SERVICES:
+        if svc not in ps_out:
+            raise RuntimeError(f"missing {svc!r} in `ps` output:\n{ps_out}")
+
+    # 1. Load Ed25519 trust anchor + epoch from RusticFS.
+    trust_out = shell.run_command("net load-trust", deadline)
+    if f"trust loaded epoch={epoch_secs}" not in trust_out:
+        raise RuntimeError(f"net load-trust failed:\n{trust_out}")
+    checks["trust_loaded"] = True
+
+    # 2. Prove strict default-deny egress before any allow rule.
+    deny_out = shell.run_command(
+        f"net get fixture.rustic.test {ports['valid']} /hello 10.0.2.2", deadline
+    )
+    if "egress_denied" not in deny_out:
+        raise RuntimeError(f"default-deny egress did not reject:\n{deny_out}")
+    checks["default_deny_egress"] = True
+
+    # 3. Allow UDP DNS to host SLiRP gateway (10.0.2.2) and verify A-record + NXDOMAIN.
+    allow_dns = shell.run_command(f"net allow 10.0.2.2 udp {ports['dns']}", deadline)
+    if "egress allowed" not in allow_dns:
+        raise RuntimeError(f"net allow udp failed:\n{allow_dns}")
+
+    dns_ok = shell.run_command(f"net dns fixture.rustic.test {ports['dns']}", deadline)
+    if "fixture.rustic.test -> 10.0.2.2" not in dns_ok:
+        raise RuntimeError(f"UDP DNS resolution failed:\n{dns_ok}")
+    checks["dns_resolved"] = True
+
+    dns_nx = shell.run_command(f"net dns nxdomain.rustic.test {ports['dns']}", deadline)
+    if "dns_nxdomain" not in dns_nx:
+        raise RuntimeError(f"UDP DNS NXDOMAIN not reported:\n{dns_nx}")
+    checks["dns_nxdomain"] = True
+
+    # 4. Allow HTTPS fixture, perform real TLS 1.3 GET 200, and verify blocked 302 redirect.
+    allow_https = shell.run_command(
+        f"net allow fixture.rustic.test https {ports['valid']}", deadline
+    )
+    if "egress allowed" not in allow_https:
+        raise RuntimeError(f"net allow fixture https failed:\n{allow_https}")
+
+    get_ok = shell.run_command(
+        f"net get fixture.rustic.test {ports['valid']} /hello", deadline
+    )
+    if "status=200" not in get_ok or HELLO_BODY.strip() not in get_ok:
+        raise RuntimeError(f"TLS 1.3 HTTPS GET /hello failed:\n{get_ok}")
+    checks["https_get_ok"] = True
+
+    redir_out = shell.run_command(
+        f"net get fixture.rustic.test {ports['valid']} /redirect-evil", deadline
+    )
+    if "redirect_blocked" not in redir_out:
+        raise RuntimeError(f"cross-origin redirect was not blocked:\n{redir_out}")
+    checks["redirect_blocked"] = True
+
+    # 5. Real TLS 1.3 certificate rejections: expired, hostname mismatch, untrusted CA.
+    for host, port_key, expected_err in (
+        ("expired.rustic.test", "expired", "cert_expired"),
+        ("wrongname.rustic.test", "wrongname", "hostname_mismatch"),
+        ("untrusted.rustic.test", "untrusted", "untrusted_ca"),
+    ):
+        allow_bad = shell.run_command(f"net allow {host} https {ports[port_key]}", deadline)
+        if "egress allowed" not in allow_bad:
+            raise RuntimeError(f"net allow {host} failed:\n{allow_bad}")
+        bad_out = shell.run_command(
+            f"net get {host} {ports[port_key]} /hello 10.0.2.2", deadline
+        )
+        if expected_err not in bad_out:
+            raise RuntimeError(f"TLS rejection {expected_err!r} missing for {host}:\n{bad_out}")
+        checks[expected_err] = True
+
+    # 6. Live Ring-3 optional guest-native agent over scoped RBus grants + TLS 1.3 model plan.
+    allow_model = shell.run_command(
+        f"net allow model.rustic.test https {ports['valid']}", deadline
+    )
+    if "egress allowed" not in allow_model:
+        raise RuntimeError(f"net allow model.rustic.test failed:\n{allow_model}")
+
+    agent_cmd = (
+        f"agent /{GUEST_AGENT_REL_PATH} provider_host=model.rustic.test "
+        f"port={ports['valid']} workspace=/work/agent file={AGENT_TASK_GUEST_PATH} "
+        f"max_steps=4 ip=10.0.2.2"
+    )
+    agent_out = shell.run_command(agent_cmd, deadline)
+    if "GUEST_AGENT ok action=vfs.write" not in agent_out or "exited (code=0)" not in agent_out:
+        raise RuntimeError(f"guest-agent execution failed:\n{agent_out}")
+    checks["guest_agent_ok"] = True
+
+    task_cat = shell.run_command(f"cat {AGENT_TASK_GUEST_PATH}", deadline)
+    if AGENT_PLANNED_CONTENT.strip() not in task_cat:
+        raise RuntimeError(f"guest-agent workspace update missing:\n{task_cat}")
+    checks["agent_file_updated"] = True
+
+    # 7. Signed atomic package install, tampered signature rejection, list, and AI-free rollback.
+    tamper_out = shell.run_command("pkg install /packages/tampered.rpkg", deadline)
+    if "invalid_signature" not in tamper_out:
+        raise RuntimeError(f"tampered package was not rejected with invalid_signature:\n{tamper_out}")
+    checks["pkg_tampered_rejected"] = True
+
+    install_out = shell.run_command("pkg install /packages/demo.rpkg", deadline)
+    match = _PKG_INSTALL_SNAP_RE.search(install_out)
+    if match is None:
+        raise RuntimeError(f"valid signed package install failed:\n{install_out}")
+    snap_name = match.group(1)
+    checks["pkg_installed"] = True
+    checks["pkg_snapshot"] = snap_name
+
+    ver_cat = shell.run_command(f"cat {PKG_DEMO_GUEST_PATH}", deadline)
+    if "v2.0" not in ver_cat:
+        raise RuntimeError(f"installed package file missing v2.0:\n{ver_cat}")
+
+    list_out = shell.run_command("pkg list", deadline)
+    if "demo" not in list_out or snap_name not in list_out:
+        raise RuntimeError(f"pkg list missing installed receipt:\n{list_out}")
+    checks["pkg_listed"] = True
+
+    rb_out = shell.run_command(f"pkg rollback {snap_name}", deadline)
+    if f"rolled back package snapshot '{snap_name}'" not in rb_out:
+        raise RuntimeError(f"pkg rollback failed:\n{rb_out}")
+    checks["pkg_rolled_back"] = True
+
+    post_rb_cat = shell.run_command(f"cat {PKG_DEMO_GUEST_PATH}", deadline)
+    if "v2.0" in post_rb_cat:
+        raise RuntimeError(f"package file still present after rollback:\n{post_rb_cat}")
+    checks["pkg_file_removed"] = True
+
+    clear_out = shell.run_command("net clear", deadline)
+    if "egress cleared" not in clear_out:
+        raise RuntimeError(f"net clear failed:\n{clear_out}")
+    checks["egress_cleared"] = True
+
+    shell.finish_and_exit(deadline)
+    return checks
+
+
+def run(
+    image,
+    timeout,
+    *,
+    classify,
+    guest_memory,
+    memory=None,
+    mkfs_bin=None,
+    guest_agent_elf=None,
+):
+    from .scenarios import records
+
+    image = Path(image).resolve()
+    directory = image.parent
+    metadata_path = directory / "image.json"
+    if not metadata_path.is_file():
+        raise RuntimeError(f"no image metadata beside {image}")
+    metadata = json.loads(metadata_path.read_text())
+    if environment.digest(image) != metadata["image_sha256"]:
+        raise RuntimeError("image changed since construction")
+
+    mkfs_path = Path(mkfs_bin) if mkfs_bin is not None else vfs_runner.ensure_mkfs(ROOT)
+    agent_path = (
+        Path(guest_agent_elf)
+        if guest_agent_elf is not None
+        else shell_runner.locate_standalone_elf("guest-agent", ROOT)
+    )
+
+    config = environment.CONFIG
+    memory = memory or guest_memory(metadata)
+    serial_path = directory / "serial.log"
+    serial_path.write_text("")
+    started = time.monotonic()
+    deadline = started + timeout
+    timed_out = False
+    serial = ""
+    net_checks = None
+    mission_error = None
+    oracle = None
+    oracle_error = None
+    allocated_bytes = 0
+    returncode = -1
+    server_summary = {}
+
+    with tempfile.TemporaryDirectory(prefix="rustic-net-") as temporary:
+        temp_root = Path(temporary)
+        variables = temp_root / "OVMF_VARS.fd"
+        shutil.copyfile("/usr/share/OVMF/OVMF_VARS_4M.fd", variables)
+
+        pki = generate_test_pki(temp_root / "pki")
+        dns_srv = LocalDnsServer(
+            {
+                "fixture.rustic.test": "10.0.2.2",
+                "model.rustic.test": "10.0.2.2",
+            }
+        )
+        valid_srv = LocalHttpsServer(pki["valid_pem"], pki["leaf_key"], _valid_fixture_handler)
+        expired_srv = LocalHttpsServer(
+            pki["expired_pem"], pki["leaf_key"], _rejected_cert_handler
+        )
+        wrongname_srv = LocalHttpsServer(
+            pki["wrongname_pem"], pki["leaf_key"], _rejected_cert_handler
+        )
+        untrusted_srv = LocalHttpsServer(
+            pki["untrusted_pem"], pki["rogue_leaf_key"], _rejected_cert_handler
+        )
+        servers = (dns_srv, valid_srv, expired_srv, wrongname_srv, untrusted_srv)
+
+        try:
+            ports = {
+                "dns": dns_srv.port,
+                "valid": valid_srv.port,
+                "expired": expired_srv.port,
+                "wrongname": wrongname_srv.port,
+                "untrusted": untrusted_srv.port,
+            }
+
+            disk = temp_root / "rusticfs-net.raw"
+            staging = temp_root / "seed"
+            pkg_work = temp_root / "pkg-work"
+            pkg_work.mkdir(parents=True, exist_ok=True)
+            prepare_net_disk(
+                disk, mkfs_path, agent_path, pki["ca_der"], pki["epoch_secs"], staging, pkg_work
+            )
+
+            command = (
+                [
+                    "qemu-system-x86_64",
+                    "-machine",
+                    config["machine"],
+                    "-accel",
+                    config["accelerator"],
+                    "-cpu",
+                    config["cpu"],
+                    "-smp",
+                    str(SMP_CPUS),
+                    "-m",
+                    f"{memory}M",
+                    "-drive",
+                    "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                    "-drive",
+                    f"if=pflash,format=raw,file={variables}",
+                    "-drive",
+                    f"if=virtio,format=raw,readonly=on,file={image}",
+                    "-device",
+                    "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-display",
+                    "none",
+                    "-serial",
+                    "stdio",
+                    "-monitor",
+                    "none",
+                    "-no-reboot",
+                ]
+                + vfs_runner.virtio_storage_args(disk)
+                + virtio_net_and_rng_args()
+            )
+
+            with (directory / "qemu.log").open("w") as log:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=log,
+                )
+                shell = rbus_runner.SerialShellDriver(process.stdin, process.stdout.fileno())
+                try:
+                    shell.wait_for(SHELL_PROMPT, deadline)
+                    net_checks = execute_net_mission(shell, ports, pki["epoch_secs"], deadline)
+                    returncode = process.wait(timeout=max(0.5, deadline - time.monotonic()))
+                except TimeoutError as err:
+                    timed_out = True
+                    mission_error = str(err)
+                    process.kill()
+                    returncode = process.wait()
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    mission_error = "QEMU did not exit before timeout"
+                    process.kill()
+                    returncode = process.wait()
+                except Exception as err:
+                    mission_error = str(err)
+                    process.kill()
+                    returncode = process.wait()
+                finally:
+                    for stream in (process.stdin, process.stdout):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+
+            server_summary = {
+                "dns_queries": list(dns_srv.queries),
+                "valid_https_requests": [(m, p) for m, p, _ in valid_srv.requests],
+                "expired_requests_served": len(expired_srv.requests),
+                "wrongname_requests_served": len(wrongname_srv.requests),
+                "untrusted_requests_served": len(untrusted_srv.requests),
+            }
+        finally:
+            for srv in servers:
+                srv.close()
+
+        allocated_bytes = disk.stat().st_blocks * 512
+        serial = shell.transcript()
+        outcome = classify(returncode, timed_out, serial, metadata["build_id"])
+        bad_certs_never_served_http = (
+            server_summary.get("expired_requests_served", 1) == 0
+            and server_summary.get("wrongname_requests_served", 1) == 0
+            and server_summary.get("untrusted_requests_served", 1) == 0
+        )
+        if (
+            outcome == "success"
+            and returncode == 33
+            and mission_error is None
+            and bad_certs_never_served_http
+            and net_evidence.verify_net_evidence(net_checks)
+            and net_evidence.verified(serial, records)
+        ):
+            try:
+                oracle = verify_net_host_oracle(disk, mkfs_path)
+            except Exception as err:
+                oracle_error = str(err)
+                outcome = "unexpected"
+        elif outcome == "success":
+            outcome = "unexpected"
+
+    serial_path.write_text(serial)
+    host_verified = bool(
+        oracle is not None
+        and mission_error is None
+        and oracle_error is None
+        and net_evidence.verify_net_evidence(net_checks)
+        and net_evidence.verified(serial, records)
+    )
+    evidence = {
+        "logical_bytes": DISK_SIZE_BYTES,
+        "allocated_bytes": allocated_bytes,
+        "host_fsck_ok": bool(oracle and oracle["fsck_ok"]),
+        "agent_task_persisted": bool(oracle and oracle["agent_task_persisted"]),
+        "pkg_rolled_back_clean": bool(oracle and oracle["pkg_rolled_back_clean"]),
+        "net_checks": net_checks,
+        "servers": server_summary,
+        "host_verified": host_verified,
+        "mission_error": mission_error,
+        "oracle_error": oracle_error,
+    }
+    (directory / "net.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    result = {
+        "outcome": outcome,
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "timeout_seconds": timeout,
+        "command": command,
+        "build_id": metadata["build_id"],
+        "image_sha256": metadata["image_sha256"],
+        "memory_mib": memory,
+        "net": evidence,
+    }
+    (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"{metadata['mode']}: {outcome} ({result['elapsed_seconds']}s)", flush=True)
+    return result

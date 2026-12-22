@@ -2,14 +2,16 @@
 
 # ADR-0003: bounded service schemas and verifiable file operations
 
-Status: accepted design baseline, 2026-09-10; native services are not implemented by this decision.
-Issue: [#6](https://github.com/alseif0x/rustic-os/issues/6). Requirements: R02–R06, M1; boundaries: ADR-0001 and ADR-0002.
+> **Status (2026-12-22 — Superseded):** Superseded by [ADR-0005](ADR-0005-vfs-and-rusticfs-cow.md) (Ring-3 VFS + `RusticFS` CoW + `FAT32`/`tmpfs`) and [ADR-0006](ADR-0006-rbus-semantic-ui-and-web.md) (`RBus` unified typed binary bus, MCP over `virtio-vsock`/TLS, semantic-first compositor, and two-stage isolated browser) under [RusticOS Architecture v2](../ARCHITECTURE-V2.md). The pre-redesign `contracts/` schemas, `SERVICE-CONTRACTS.md`, and `service-contract-cases.md` remain preserved in Git tag `archive/pre-redesign-v7` (`b92e91e`).
+
+Original status: accepted design baseline, 2026-09-10; native services were not implemented by this decision.
+Issue: [#6](https://github.com/alseif0x/rustic-os/issues/6). Requirements: R02–R06, M1; boundaries: [ADR-0001](ADR-0001-kernel-and-boot.md) and [ADR-0002](ADR-0002-authority-and-delegation.md).
 
 ## Context and decision
 
 RusticOS has an independent kernel, isolated processes, a native SDK, bounded IPC and an internal block driver. It needs service contracts that both applications and agents can use without interpreting the screen. MCP cannot define the kernel's authority or disk consistency. The immediate workload is a precreated file in a scoped workspace, not a universal workflow engine.
 
-Adopt the eight logical operations and behavioral rules in [SERVICE-CONTRACTS](../SERVICE-CONTRACTS.md). Use modular JSON Schema 2020-12 files plus a small catalog as the canonical logical shape source; generate neutral tool descriptors from it. Keep resource authority and stateful semantics in their owning services. Keep a bounded native representation/encoding separate from this host/tool representation and require conformance when that binding is implemented.
+Adopt the eight logical operations and behavioral rules formerly documented in `SERVICE-CONTRACTS.md` (preserved in `archive/pre-redesign-v7`). Use modular JSON Schema 2020-12 files plus a small catalog as the canonical logical shape source; generate neutral tool descriptors from it. Keep resource authority and stateful semantics in their owning services. Keep a bounded native representation/encoding separate from this host/tool representation and require conformance when that binding is implemented.
 
 Choose explicit bounded binary file data, expected versions, retained operation receipts, key lookup after a lost first reply, count-bounded retention with durable retry epochs, and an unknown outcome distinct from failure. Whole-file replace v1 is at most 1 KiB and publishes all or none; future streaming/multi-effect methods must define their own partial effects. Avoid freezing every product area's future API in H1.
 
@@ -32,7 +34,7 @@ For #44, a bounded copied-buffer call is the first candidate against chunked IPC
 
 ## Validation and review conditions
 
-Nine schema files, eight exported descriptors, 62 positive/negative messages, nine exchanges and 14 host tests establish shape, bounded data and message-local consistency. They do not establish a stateful server, actual cancellation, grants, file persistence or MCP interoperability. [Stateful conformance scenarios](service-contract-cases.md) assign those tests to #43/#44/#12/#13/#22. The earlier finite operation model is independent evidence about assumed state ordering.
+Nine schema files, eight exported descriptors, 62 positive/negative messages, nine exchanges and 14 host tests established shape, bounded data and message-local consistency. They did not establish a stateful server, actual cancellation, grants, file persistence or MCP interoperability. Stateful conformance scenarios (`service-contract-cases.md`, archived in `archive/pre-redesign-v7`) assigned those tests to #43/#44/#12/#13/#22. The earlier finite operation model was independent evidence about assumed state ordering.
 
 Revisit the 1 KiB mission limit when a measured native transfer exists; revisit schema generation when a second real binding reveals duplication; revisit receipt storage if the selected filesystem cannot recover data/version/receipt together. In that case revise the contract or keep replace unavailable until recovery is implemented—never downgrade a successful result silently. Revisit retained-record capacity after #20 measurements. Do not expand into arbitrary delegation, automatic workflow rollback, universal application semantics or mandatory permission tiers without a concrete workload and explicit evidence.
 

@@ -7,7 +7,8 @@ pub const DIAGNOSTIC: u64 = 2;
 pub const BLOCK: u64 = 4;
 pub const CONSOLE: u64 = 8;
 pub const CONTROL: u64 = 16;
-pub const KNOWN: u64 = IPC | DIAGNOSTIC | BLOCK | CONSOLE | CONTROL;
+pub const DEVICE: u64 = 1 << 5;
+pub const KNOWN: u64 = IPC | DIAGNOSTIC | BLOCK | CONSOLE | CONTROL | DEVICE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

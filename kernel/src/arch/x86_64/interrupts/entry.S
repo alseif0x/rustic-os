@@ -60,14 +60,31 @@ ISR 46, 0
 ISR 47, 0
 ISR 128, 0
 ISR 129, 0
+ISR 253, 0
+ISR 254, 0
+ISR 255, 0
 .global rustic_user_roundtrip
 rustic_user_roundtrip:
     int 129
     ret
+.global rustic_syscall_entry
+rustic_syscall_entry:
+    swapgs
+    mov qword ptr gs:[8], rsp
+    mov rsp, qword ptr gs:[0]
+    push 0x23
+    push qword ptr gs:[8]
+    push r11
+    push 0x2b
+    push rcx
+    push 0
+    push 128
+    swapgs
+    jmp rustic_isr_common
 .global rustic_isr_default
 rustic_isr_default:
     push 0
-    push 255
+    push 256
     jmp rustic_isr_common
 rustic_isr_common:
     push rax

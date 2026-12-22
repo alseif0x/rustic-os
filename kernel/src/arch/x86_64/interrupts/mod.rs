@@ -2,17 +2,19 @@
 //! One CPU, ring 0: own descriptor tables, PIC/PIT, interrupt-safe clock and waits.
 mod clock;
 pub(crate) use clock::ticks;
-mod dispatch;
+pub(super) mod dispatch;
 mod frame;
 mod mask;
 mod pic;
 mod pit;
-mod segments;
-mod table;
+pub(super) use pit::{DIVISOR as PIT_DIVISOR, INPUT_HZ as PIT_INPUT_HZ};
+pub(super) mod segments;
+pub(super) mod table;
 mod tests;
 mod user;
-mod user_cpu;
+pub(super) mod user_cpu;
 
+pub(crate) use super::fpu::FpuState;
 pub(crate) use frame::Frame;
 pub(crate) use user::Event as UserEvent;
 pub(crate) use user::run as run_user;
@@ -46,10 +48,13 @@ pub(crate) fn initialize() -> Option<Controller> {
         return None;
     }
     let guard = Mask::acquire();
-    user_cpu::initialize();
     // SAFETY: Unique R0 bootstrap CPU, IF=0; static storage lives forever.
+    // GDT and per-CPU GS base are installed before enabling SYSCALL or IDT.
     unsafe {
         segments::initialize();
+        super::percpu::initialize(segments::user_stack_top());
+        user_cpu::initialize();
+        super::fpu::enable_hardware();
         table::initialize();
     }
     pic::initialize();
@@ -63,7 +68,6 @@ pub(crate) fn initialize() -> Option<Controller> {
 }
 
 impl Controller {
-    #[cfg(feature = "sdk-test")]
     pub(crate) fn idle(&mut self) {
         let guard = Mask::acquire();
         guard.sleep();
@@ -93,4 +97,15 @@ impl Controller {
 
 pub(crate) fn user_guard() -> u64 {
     segments::user_guard()
+}
+
+/// Sleep until the PIT tick counter advances at least once, returning the new tick count.
+pub(crate) fn wait_next_tick() -> u64 {
+    let start = clock::ticks();
+    let guard = Mask::acquire();
+    assert!(guard.was_enabled(), "wait_next_tick requires IF=1");
+    while clock::ticks() == start {
+        guard.sleep();
+    }
+    clock::ticks()
 }

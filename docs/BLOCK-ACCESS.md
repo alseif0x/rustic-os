@@ -2,6 +2,8 @@
 
 # Native block access, version 1
 
+> **Architecture v2 note (2026-12-22):** This document records the verified M0 user-mode block ABI (`crates/abi/src/block/`, `crates/sdk/src/block/`). In M0, the legacy `apps/block-probe` fixture and `block-user` / `block-user-faults` VM modes were retired (preserved in `archive/pre-redesign-v7`, `b92e91e`); **M1** replaces copied 512-byte kernel-brokered syscalls with a Ring-3 modern VirtIO 1.0 `virtio-blk` driver communicating over VMO rings ([ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md)).
+
 Implemented for #44, 2026-09-10. A separately linked native Rust program runs these calls in ring 3, including disk persistence across two VM boots. This is the storage prerequisite for #12; it does not implement a filesystem or a file service.
 
 ## Selected boundary
@@ -82,4 +84,4 @@ Direct `image.json` records both applications' ELF/manifest hashes. Isolated job
 
 #12 remains responsible for filesystem format, workspace objects, file-client encoding and crash consistency; #13 supplies product supervision/current-session grants. #44 uses explicit trusted launch fixtures under ADR-0002. The driver still targets one trusted fixed legacy VirtIO device, one CPU and copied sectors. There is no general device discovery, interrupt-driven storage, shared DMA, arbitrary block open, filesystem transaction, power-loss guarantee or complete user session.
 
-The scheduler owner must continue calling `Manager::step` while I/O is outstanding, including when no process is currently ready. `None` means no user process ran that turn; it does not mean asynchronous work is finished. The [native session runtime](NATIVE-RUNTIME.md) now supplies an interrupt-driven idle loop and the terminal supervisor; broader product supervision remains #13. Two deliberately retained completions can occupy all request slots; per-owner quotas bound memory, not availability against every privileged server. Only designated storage servers should receive block grants, and #20/#13 must assess control reservation for the eventual service topology.
+The scheduler owner must continue calling `Manager::step` while I/O is outstanding, including when no process is currently ready. `None` means no user process ran that turn; it does not mean asynchronous work is finished. The M0 runtime drives an interrupt-driven idle loop for the lean v2 supervisor and shell; broader capability supervision and Ring-3 VFS storage follow in M1–M3 ([ARCHITECTURE-V2.md](ARCHITECTURE-V2.md)). Two deliberately retained completions can occupy all request slots; per-owner quotas bound memory, not availability against every privileged server. Only designated storage servers should receive block grants.

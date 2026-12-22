@@ -1,23 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::super::application::{self, Error};
 use super::{Exit, Manager, Memory, State};
-use rustic_abi::application as abi;
+use alloc::vec::Vec;
+use rustic_abi::{application as abi, thread as thread_abi};
 use sha2::{Digest, Sha256};
-pub(super) static ELF: &[u8] = include_bytes!(concat!(
+
+static ELF: &[u8] = include_bytes!(concat!(
     env!("RUSTIC_APPLICATION_DIRECTORY"),
     "/sdk-probe.elf"
 ));
-pub(super) static MANIFEST: &[u8] = include_bytes!(concat!(
+static MANIFEST: &[u8] = include_bytes!(concat!(
     env!("RUSTIC_APPLICATION_DIRECTORY"),
     "/app.manifest"
 ));
-
-pub(super) fn launch_fixture(
-    manager: &mut Manager,
-    memory: &mut Memory,
-) -> rustic_kernel::process::lifecycle::Pid {
-    application::launch(manager, memory, MANIFEST, "sdk-probe.elf", ELF, abi::KNOWN).unwrap()
-}
 
 pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     let before = memory.free_frames();
@@ -56,9 +51,9 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         application::launch(manager, memory, MANIFEST, "sdk-probe.elf", ELF, 0),
         Err(Error::Denied)
     ));
-    let pids_before: [Option<rustic_kernel::process::lifecycle::Pid>;
-        rustic_kernel::process::lifecycle::CAPACITY] =
-        core::array::from_fn(|slot| manager.table.pid_at(slot));
+    let pids_before: Vec<_> = (0..rustic_kernel::process::lifecycle::CAPACITY)
+        .map(|slot| manager.table.pid_at(slot))
+        .collect();
     let mut mismatched = [0; abi::SIZE];
     mismatched.copy_from_slice(MANIFEST);
     mismatched[96] ^= 1;
@@ -74,9 +69,9 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         Err(Error::ArtifactDigest)
     ));
     assert_eq!(memory.free_frames(), before);
-    let pids_after: [Option<rustic_kernel::process::lifecycle::Pid>;
-        rustic_kernel::process::lifecycle::CAPACITY] =
-        core::array::from_fn(|slot| manager.table.pid_at(slot));
+    let pids_after: Vec<_> = (0..rustic_kernel::process::lifecycle::CAPACITY)
+        .map(|slot| manager.table.pid_at(slot))
+        .collect();
     assert_eq!(pids_after, pids_before);
     let mut empty_elf_manifest = [0; abi::SIZE];
     empty_elf_manifest.copy_from_slice(MANIFEST);
@@ -93,7 +88,6 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         Err(Error::Process(super::super::Error::Elf(_)))
     ));
     assert_eq!(memory.free_frames(), before);
-    super::staged::verify(manager, memory);
     let a =
         application::launch(manager, memory, MANIFEST, "sdk-probe.elf", ELF, abi::KNOWN).unwrap();
     let b =
@@ -103,9 +97,9 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     let (ha, hb) = manager.connect(a, b).unwrap();
     manager.bootstrap(a, [ha, 0, b.0]);
     manager.bootstrap(b, [hb, 1, a.0]);
-    // The exchange is followed by an independent bounded-memory phase in each
-    // application, so the event budget covers more than the four exchanges.
-    for _ in 0..1024 {
+    // Covers IPC exchange, 64 KiB VMO+SharedRing streaming, 2-worker TLS threads,
+    // and the bounded-memory + global-allocator phase in each application.
+    for _ in 0..8192 {
         if [a, b]
             .iter()
             .all(|pid| matches!(manager.state(*pid).unwrap(), State::Exited(_)))
@@ -114,9 +108,26 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         }
         assert!(manager.step(memory).unwrap().is_some());
     }
-    let mut summary = None;
     for pid in [a, b] {
         assert_eq!(manager.state(pid).unwrap(), State::Exited(Exit::Code(0)));
+    }
+    let spawned_workers = {
+        let process_a = manager.process(a).unwrap();
+        assert_eq!(
+            process_a.threads.len(),
+            1,
+            "all worker thread TCBs must be joined before exit"
+        );
+        assert_eq!(
+            process_a.thread_stacks.active_count(),
+            0,
+            "all worker stack slots must be reclaimed on join"
+        );
+        process_a.next_tid - (thread_abi::MAIN_TID + 1)
+    };
+    assert_eq!(spawned_workers, 2);
+    let mut summary = None;
+    for pid in [a, b] {
         let process = manager.process(pid).unwrap();
         // The exchange marker first, the bounded memory summary last.
         assert_eq!(process.reports, 2);
@@ -126,11 +137,12 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     }
     let heap = summary.expect("memory summary from both applications");
     assert_eq!(manager.broker.counts(), (0, 0));
-    // Both applications mapped and released user pages; nothing may remain.
+    assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
+    // Both applications mapped and released VMO, thread-stack, and heap pages; nothing may remain.
     assert_eq!(memory.free_frames(), before);
     let mut serial = crate::arch::Serial::take().unwrap();
     use core::fmt::Write;
-    writeln!(serial, "RUSTIC SDK verified=1 ring=3 applications=2 exchanges=4 admission_rejected=12 parameters_rejected=4 reports=4 reclaimed=1 elf_bytes={} peak_frames={peak_frames} heap_limit={} heap_peak_pages={} heap_peak_bytes={} heap_full=1 heap_reuse=1 heap_zeroed=1 heap_guarded=1 heap_final_pages=0 staged_images=1 stage_generation_bound=1 stage_duplicate_preserved=1 stage_stale_preserved=1 stage_unauthorized=1 stage_refusal_cleanup=1 stage_abort=1 stage_full=1 stage_digest=1 stage_loader=1 dormant=1 stage_limit={} free_before={before} free_after={}", ELF.len(), heap.limit, heap.peak_pages, heap.peak_bytes, rustic_abi::runtime::MAX_STAGED_IMAGE_BYTES, memory.free_frames()).unwrap();
+    writeln!(serial, "RUSTIC SDK verified=1 ring=3 applications=2 exchanges=4 admission_rejected=12 parameters_rejected=4 reports=4 reclaimed=1 vmo=1 ring_bytes=65536 threads={spawned_workers} elf_bytes={} peak_frames={peak_frames} heap_limit={} heap_peak_pages={} heap_peak_bytes={} heap_full=1 heap_reuse=1 heap_zeroed=1 heap_guarded=1 heap_final_pages=0 free_before={before} free_after={}", ELF.len(), heap.limit, heap.peak_pages, heap.peak_bytes, memory.free_frames()).unwrap();
     serial.flush();
 }
 
@@ -146,17 +158,16 @@ struct Summary {
 /// `apps/sdk-probe/src/heap.rs` and is not an ABI.
 fn memory_summary(report: u64) -> Summary {
     assert_eq!(report >> 56, 0x48, "memory summary tag");
-    assert_eq!(report >> 32 & 0xff, 0, "user pages still mapped at exit");
-    assert_eq!(report & 0xff0, 0, "reserved summary bits");
+    assert_eq!(report >> 24 & 0xff, 0, "user pages still mapped at exit");
     assert_eq!(
-        report & 0xf,
-        0xf,
-        "over-limit growth refused, block reused, fresh pages zeroed, foreign unmap refused"
+        report & 0x1f,
+        0x1f,
+        "over-limit growth refused, block reused, fresh pages zeroed, foreign unmap refused, global alloc verified"
     );
     let summary = Summary {
-        limit: report >> 48 & 0xff,
-        peak_pages: report >> 40 & 0xff,
-        peak_bytes: report >> 12 & 0xf_ffff,
+        limit: report >> 40 & 0xffff,
+        peak_pages: report >> 32 & 0xff,
+        peak_bytes: report >> 5 & 0x7_ffff,
     };
     assert!(summary.peak_pages > 1, "the heap never grew");
     assert!(summary.limit >= summary.peak_pages, "peak above the limit");

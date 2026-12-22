@@ -7,14 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
 [lints]
 workspace = true
+
 [features]
 native = []
-tasks-acceptance = ["native", "rustic-tasks-contract/tasks-acceptance"]
+
 [dependencies]
 rustic-sdk = { path = "../../crates/sdk" }
-rustic-tasks-contract = { path = "../../crates/tasks-contract" }
+
 [[bin]]
 name = "supervisor"
 path = "src/main.rs"

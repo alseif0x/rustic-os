@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0
+//! PCIe ECAM (via ACPI `MCFG`) and legacy `0xCF8`/`0xCFC` bus enumeration.
+//!
+//! Maps ECAM bus windows lazily (1 MiB / 256 pages per actually-discovered bus)
+//! into the uncached kernel MMIO window and falls back cleanly to legacy PCI
+//! configuration ports if `MCFG` is absent. BAR sizing only runs on non-bridge
+//! Type-0 endpoints under `IF=0` while temporarily masking I/O and memory decode.
+
+use super::{interrupts::Mask, io, memory::Memory};
+use alloc::vec::Vec;
+use rustic_kernel::{
+    acpi::McfgEntry,
+    memory::PAGE_SIZE,
+    pci::{
+        Bar, Bdf, PciDevice, VIRTIO_VENDOR_ID, decode_bar32, decode_bar64, ecam_bus_address,
+        ecam_offset, walk_capabilities,
+    },
+};
+
+const ECAM_BUS_PAGES: u64 = 256;
+const CONFIG_ADDRESS_PORT: u16 = 0x0cf8;
+const CONFIG_DATA_PORT: u16 = 0x0cfc;
+const PCI_CLASS_BRIDGE: u8 = 0x06;
+const PCI_SUBCLASS_HOST_BRIDGE: u8 = 0x00;
+
+enum BusAccess {
+    Ecam { bus_va: u64 },
+    Legacy { bus: u8 },
+}
+
+fn legacy_address(bus: u8, device: u8, function: u8, offset: u16) -> u32 {
+    0x8000_0000
+        | (u32::from(bus) << 16)
+        | (u32::from(device & 0x1f) << 11)
+        | (u32::from(function & 0x07) << 8)
+        | u32::from(offset & 0xfc)
+}
+
+impl BusAccess {
+    fn read_u32(&self, device: u8, function: u8, offset: u16) -> u32 {
+        if !offset.is_multiple_of(4) {
+            return u32::MAX;
+        }
+        match *self {
+            Self::Ecam { bus_va } => {
+                let Some(rel) = ecam_offset(device, function, offset) else {
+                    return u32::MAX;
+                };
+                let ptr = (bus_va + rel) as *const u32;
+                // SAFETY: `bus_va` is a 1 MiB uncached kernel MMIO mapping of this
+                // bus's ECAM space and `rel` is 4-byte aligned within `[0, 1 MiB)`.
+                // Volatile scalar load avoids creating Rust references to MMIO.
+                unsafe { ptr.read_volatile() }
+            }
+            Self::Legacy { bus } => {
+                if offset >= 256 || device >= 32 || function >= 8 {
+                    return u32::MAX;
+                }
+                let _mask = Mask::acquire();
+                let addr = legacy_address(bus, device, function, offset);
+                // SAFETY: Ring 0 with IF=0 (`Mask` held); single-CPU boot enumeration
+                // owns PCI configuration ports `0xCF8`/`0xCFC` exclusively.
+                unsafe {
+                    io::write_u32(CONFIG_ADDRESS_PORT, addr);
+                    io::read_u32(CONFIG_DATA_PORT)
+                }
+            }
+        }
+    }
+
+    fn write_u32(&self, device: u8, function: u8, offset: u16, value: u32) {
+        if !offset.is_multiple_of(4) {
+            return;
+        }
+        match *self {
+            Self::Ecam { bus_va } => {
+                let Some(rel) = ecam_offset(device, function, offset) else {
+                    return;
+                };
+                let ptr = (bus_va + rel) as *mut u32;
+                // SAFETY: `bus_va` is a 1 MiB uncached writable ECAM mapping and `rel`
+                // is 4-byte aligned within `[0, 1 MiB)`. Caller owns BAR probing under IF=0.
+                unsafe { ptr.write_volatile(value) }
+            }
+            Self::Legacy { bus } => {
+                if offset >= 256 || device >= 32 || function >= 8 {
+                    return;
+                }
+                let _mask = Mask::acquire();
+                let addr = legacy_address(bus, device, function, offset);
+                // SAFETY: Ring 0 with IF=0 (`Mask` held); exclusive PCI config port owner.
+                unsafe {
+                    io::write_u32(CONFIG_ADDRESS_PORT, addr);
+                    io::write_u32(CONFIG_DATA_PORT, value);
+                }
+            }
+        }
+    }
+
+    fn read_u16(&self, device: u8, function: u8, offset: u16) -> u16 {
+        if !offset.is_multiple_of(2) {
+            return u16::MAX;
+        }
+        match *self {
+            Self::Ecam { bus_va } => {
+                let Some(rel) = ecam_offset(device, function, offset) else {
+                    return u16::MAX;
+                };
+                let ptr = (bus_va + rel) as *const u16;
+                // SAFETY: `bus_va` is a 1 MiB uncached ECAM mapping and `rel` is 2-byte
+                // aligned within `[0, 1 MiB)`. Volatile scalar load creates no references.
+                unsafe { ptr.read_volatile() }
+            }
+            Self::Legacy { .. } => {
+                let dword = self.read_u32(device, function, offset & !3);
+                ((dword >> ((offset & 2) * 8)) & 0xffff) as u16
+            }
+        }
+    }
+
+    fn write_u16(&self, device: u8, function: u8, offset: u16, value: u16) {
+        if !offset.is_multiple_of(2) {
+            return;
+        }
+        match *self {
+            Self::Ecam { bus_va } => {
+                let Some(rel) = ecam_offset(device, function, offset) else {
+                    return;
+                };
+                let ptr = (bus_va + rel) as *mut u16;
+                // SAFETY: `bus_va` is a 1 MiB uncached writable ECAM mapping and `rel`
+                // is 2-byte aligned within `[0, 1 MiB)`. 16-bit write avoids touching
+                // adjacent write-1-to-clear PCI status bits.
+                unsafe { ptr.write_volatile(value) }
+            }
+            Self::Legacy { bus } => {
+                if offset >= 256 || device >= 32 || function >= 8 {
+                    return;
+                }
+                let _mask = Mask::acquire();
+                let addr = legacy_address(bus, device, function, offset & !3);
+                let port = CONFIG_DATA_PORT + (offset & 2);
+                // SAFETY: Ring 0 with IF=0 (`Mask` held); 16-bit write to `0xCFC + (offset & 2)`
+                // preserves adjacent write-1-to-clear status bits.
+                unsafe {
+                    io::write_u32(CONFIG_ADDRESS_PORT, addr);
+                    io::write_u16(port, value);
+                }
+            }
+        }
+    }
+}
+
+/// Enumerates PCIe/PCI devices using ACPI `MCFG` ECAM segments when available,
+/// falling back to legacy `0xCF8`/`0xCFC` configuration access if `mcfg` is empty.
+pub(crate) fn enumerate(memory: &mut Memory, mcfg: &[McfgEntry]) -> Vec<PciDevice> {
+    let mut devices = Vec::new();
+    if mcfg.is_empty() {
+        scan_legacy(0, 255, &mut devices);
+        return devices;
+    }
+    for &entry in mcfg {
+        scan_ecam_segment(memory, entry, &mut devices);
+    }
+    devices
+}
+
+/// Performs an atomic 16-bit read-modify-write on a PCIe function's Command
+/// register (offset `0x04`): `cmd = (cmd | set_bits) & !clear_bits`.
+///
+/// Uses a transient single-page ECAM mapping (`Memory::with_mmio_page`) when
+/// covered by a segment-0 `MCFG` entry (reclaiming all page-table frames so net
+/// frame usage is zero), and falls back to legacy `0xCF8`/`0xCFC` 16-bit I/O
+/// if `mcfg` is absent or scratch mapping cannot allocate page tables. Writing
+/// only the 16-bit Command word leaves adjacent W1C Status bits untouched.
+pub(crate) fn set_command_bits(
+    memory: &mut Memory,
+    mcfg: &[McfgEntry],
+    bdf: Bdf,
+    set_bits: u16,
+    clear_bits: u16,
+) {
+    if bdf.device >= 32 || bdf.function >= 8 {
+        return;
+    }
+    let ecam_func_phys = mcfg
+        .iter()
+        .find(|entry| {
+            entry.segment_group == 0 && (entry.start_bus..=entry.end_bus).contains(&bdf.bus)
+        })
+        .and_then(|entry| {
+            let bus_phys = ecam_bus_address(entry.base_address, bdf.bus)?;
+            let func_off = ecam_offset(bdf.device, bdf.function, 0)?;
+            bus_phys.checked_add(func_off)
+        })
+        .filter(|phys| phys.is_multiple_of(PAGE_SIZE));
+
+    if let Some(func_phys) = ecam_func_phys
+        && memory
+            .with_mmio_page(func_phys, |func_va| {
+                let _mask = Mask::acquire();
+                let ptr = (func_va + 0x04) as *mut u16;
+                // SAFETY: `func_va` is a 4 KiB uncached writable ECAM mapping of this
+                // function's configuration space and offset `0x04` is the 2-byte aligned
+                // PCI Command register. Volatile 16-bit read-modify-write under IF=0
+                // creates no Rust references and never touches adjacent W1C Status bits.
+                unsafe {
+                    let current = ptr.read_volatile();
+                    let updated = (current | set_bits) & !clear_bits;
+                    ptr.write_volatile(updated);
+                }
+            })
+            .is_ok()
+    {
+        return;
+    }
+
+    let _mask = Mask::acquire();
+    let access = BusAccess::Legacy { bus: bdf.bus };
+    let current = access.read_u16(bdf.device, bdf.function, 0x04);
+    let updated = (current | set_bits) & !clear_bits;
+    access.write_u16(bdf.device, bdf.function, 0x04, updated);
+}
+
+fn scan_ecam_segment(memory: &mut Memory, entry: McfgEntry, devices: &mut Vec<PciDevice>) {
+    let mut queue = BusQueue::new(entry.start_bus, entry.end_bus);
+    while let Some(bus) = queue.pop() {
+        let access = match ecam_bus_address(entry.base_address, bus)
+            .filter(|phys| phys.is_multiple_of(PAGE_SIZE))
+            .and_then(|phys| memory.map_mmio(phys, ECAM_BUS_PAGES).ok())
+        {
+            Some(bus_va) => BusAccess::Ecam { bus_va },
+            None if entry.segment_group == 0 => BusAccess::Legacy { bus },
+            None => continue,
+        };
+        scan_bus(&access, bus, &mut queue, devices);
+    }
+}
+
+fn scan_legacy(start_bus: u8, end_bus: u8, devices: &mut Vec<PciDevice>) {
+    let mut queue = BusQueue::new(start_bus, end_bus);
+    while let Some(bus) = queue.pop() {
+        let access = BusAccess::Legacy { bus };
+        scan_bus(&access, bus, &mut queue, devices);
+    }
+}
+
+struct BusQueue {
+    start_bus: u8,
+    end_bus: u8,
+    seen: [bool; 256],
+    order: [u8; 256],
+    head: usize,
+    tail: usize,
+}
+
+impl BusQueue {
+    fn new(start_bus: u8, end_bus: u8) -> Self {
+        let mut queue = Self {
+            start_bus,
+            end_bus,
+            seen: [false; 256],
+            order: [0; 256],
+            head: 0,
+            tail: 0,
+        };
+        queue.push(start_bus);
+        queue
+    }
+
+    fn push(&mut self, bus: u8) {
+        if !(self.start_bus..=self.end_bus).contains(&bus) {
+            return;
+        }
+        let slot = usize::from(bus);
+        if !self.seen[slot] && self.tail < self.order.len() {
+            self.seen[slot] = true;
+            self.order[self.tail] = bus;
+            self.tail += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.head < self.tail {
+            let bus = self.order[self.head];
+            self.head += 1;
+            Some(bus)
+        } else {
+            None
+        }
+    }
+}
+
+fn scan_bus(access: &BusAccess, bus: u8, queue: &mut BusQueue, devices: &mut Vec<PciDevice>) {
+    for device in 0..32u8 {
+        let id0 = access.read_u32(device, 0, 0x00);
+        let vendor0 = (id0 & 0xffff) as u16;
+        if vendor0 == 0xffff || vendor0 == 0x0000 {
+            continue;
+        }
+        let header0 = ((access.read_u32(device, 0, 0x0c) >> 16) & 0xff) as u8;
+        let max_functions = if header0 & 0x80 != 0 { 8 } else { 1 };
+        for function in 0..max_functions {
+            if let Some((pci_dev, secondary_bus)) = probe_function(access, bus, device, function) {
+                if let Some(next_bus) = secondary_bus {
+                    queue.push(next_bus);
+                }
+                if bus == 0
+                    && device == 0
+                    && function > 0
+                    && pci_dev.class == PCI_CLASS_BRIDGE
+                    && pci_dev.subclass == PCI_SUBCLASS_HOST_BRIDGE
+                {
+                    queue.push(function);
+                }
+                devices.push(pci_dev);
+            }
+        }
+    }
+}
+
+fn probe_function(
+    access: &BusAccess,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Option<(PciDevice, Option<u8>)> {
+    let id = access.read_u32(device, function, 0x00);
+    let vendor_id = (id & 0xffff) as u16;
+    if vendor_id == 0xffff || vendor_id == 0x0000 {
+        return None;
+    }
+    let device_id = (id >> 16) as u16;
+    let status = (access.read_u32(device, function, 0x04) >> 16) as u16;
+    let class_rev = access.read_u32(device, function, 0x08);
+    let revision = (class_rev & 0xff) as u8;
+    let prog_if = ((class_rev >> 8) & 0xff) as u8;
+    let subclass = ((class_rev >> 16) & 0xff) as u8;
+    let class = ((class_rev >> 24) & 0xff) as u8;
+    let header_type = ((access.read_u32(device, function, 0x0c) >> 16) & 0xff) as u8;
+    let layout = header_type & 0x7f;
+    let cap_ptr = (access.read_u32(device, function, 0x34) & 0xff) as u8;
+    let intr = access.read_u32(device, function, 0x3c);
+    let interrupt_line = (intr & 0xff) as u8;
+    let interrupt_pin = ((intr >> 8) & 0xff) as u8;
+
+    let bars = if layout == 0 && class != PCI_CLASS_BRIDGE {
+        probe_bars(access, device, function)
+    } else {
+        [None; 6]
+    };
+
+    let (mut virtio_caps, msix, msi) = if layout == 0 || layout == 1 {
+        walk_capabilities(
+            |offset| access.read_u32(device, function, offset),
+            status,
+            cap_ptr,
+        )
+    } else {
+        (Vec::new(), None, None)
+    };
+    if vendor_id != VIRTIO_VENDOR_ID {
+        virtio_caps.clear();
+    }
+
+    let secondary_bus = if layout == 1 {
+        let buses = access.read_u32(device, function, 0x18);
+        let secondary = ((buses >> 8) & 0xff) as u8;
+        (secondary != 0 && secondary != bus).then_some(secondary)
+    } else {
+        None
+    };
+
+    Some((
+        PciDevice {
+            bdf: Bdf {
+                bus,
+                device,
+                function,
+            },
+            vendor_id,
+            device_id,
+            class,
+            subclass,
+            prog_if,
+            revision,
+            header_type,
+            interrupt_line,
+            interrupt_pin,
+            bars,
+            virtio_caps,
+            msix,
+            msi,
+        },
+        secondary_bus,
+    ))
+}
+
+fn probe_bars(access: &BusAccess, device: u8, function: u8) -> [Option<Bar>; 6] {
+    let mut bars = [None; 6];
+    let _mask = Mask::acquire();
+    let orig_cmd = access.read_u16(device, function, 0x04);
+    access.write_u16(device, function, 0x04, orig_cmd & !0x0003);
+
+    let mut index = 0usize;
+    while index < 6 {
+        let offset = 0x10 + (index as u16) * 4;
+        let orig_low = access.read_u32(device, function, offset);
+        access.write_u32(device, function, offset, u32::MAX);
+        let mask_low = access.read_u32(device, function, offset);
+        access.write_u32(device, function, offset, orig_low);
+
+        let is_mem64 = orig_low & 1 == 0 && ((orig_low >> 1) & 0b11) == 0b10;
+        if is_mem64 && index + 1 < 6 {
+            let high_offset = offset + 4;
+            let orig_high = access.read_u32(device, function, high_offset);
+            access.write_u32(device, function, high_offset, u32::MAX);
+            let mask_high = access.read_u32(device, function, high_offset);
+            access.write_u32(device, function, high_offset, orig_high);
+            bars[index] = decode_bar64(index as u8, orig_low, orig_high, mask_low, mask_high);
+            index += 2;
+        } else {
+            bars[index] = decode_bar32(index as u8, orig_low, mask_low);
+            index += 1;
+        }
+    }
+
+    access.write_u16(device, function, 0x04, orig_cmd);
+    bars
+}
