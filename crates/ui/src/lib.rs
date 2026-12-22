@@ -10,15 +10,21 @@ extern crate alloc;
 pub mod color;
 pub mod compositor;
 pub mod font;
+pub mod input;
 pub mod semantic;
 pub mod surface;
 
 pub use color::{Color, PixelFormat};
 pub use compositor::{
-    ActionEvent, Desktop, MAX_WINDOWS, UiError, Window, WindowChrome, WindowSummary,
+    ActionEvent, Desktop, DesktopOutcome, MAX_WINDOWS, UiError, Window, WindowChrome, WindowSummary,
 };
 pub use font::{
     GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, lookup_glyph, measure_text,
+};
+pub use input::{
+    ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, EV_ABS, EV_KEY,
+    EV_REL, EV_SYN, InputEvent, KeyKind, Modifiers, MouseButton, PointerState, REL_X, REL_Y,
+    decode_evdev, draw_cursor, evdev_key_to_kind,
 };
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};

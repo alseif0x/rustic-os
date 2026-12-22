@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! M5.2 shell commands for the semantic-first compositor (`ui`) and isolated
-//! process-per-tab browser launcher (`browse`), pure and host unit-tested over
-//! [`ShellRBus`], [`ShellVfs`], and [`SupervisorClient`].
+//! M5.2/M5.3 shell commands for the semantic-first compositor (`ui`), isolated
+//! process-per-tab browser launcher (`browse`), and interactive graphical terminal
+//! launcher (`term`), pure and host unit-tested over [`ShellRBus`], [`ShellVfs`],
+//! and [`SupervisorClient`].
 
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
@@ -61,12 +62,12 @@ fn ui_request(action: &str, args: Vec<(String, Value)>) -> CallRequest {
     }
 }
 
-/// Executes `ui <info|windows|open|activate|close|demo|tree|action|capture> ...` over `RBus`.
+/// Executes `ui <info|cursor|windows|open|activate|close|demo|tree|action|capture> ...` over `RBus`.
 pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> Result<(), String> {
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: ui <info|windows|open|activate|close|demo|tree|action|capture> ...",
+            "usage: ui <info|cursor|windows|open|activate|close|demo|tree|action|capture> ...",
         ));
     };
     let rest = &args[1..];
@@ -110,6 +111,46 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let line = format!("ui fb={w}x{h}@{bpp} gop={gop} windows={windows} blits={blits}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "cursor" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: ui cursor"));
+            }
+            let resp = rbus
+                .call(&ui_request("cursor", Vec::new()))
+                .map_err(|e| format!("ui cursor: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("ui cursor: {}", ui_error_detail(&resp, err)));
+            }
+            let x = resp.payload.get("x").and_then(Value::as_u64).unwrap_or(0);
+            let y = resp.payload.get("y").and_then(Value::as_u64).unwrap_or(0);
+            let down = u8::from(
+                resp.payload
+                    .get("left_down")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let visible = u8::from(
+                resp.payload
+                    .get("visible")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let devices = resp
+                .payload
+                .get("input_devices")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let events = resp
+                .payload
+                .get("events_received")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!(
+                "cursor x={x} y={y} down={down} visible={visible} devices={devices} events={events}\n"
+            );
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
@@ -384,7 +425,7 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             Ok(())
         }
         _ => Err(format!(
-            "ui: unknown subcommand '{sub}' (use info|windows|open|activate|close|demo|tree|action|capture)"
+            "ui: unknown subcommand '{sub}' (use info|cursor|windows|open|activate|close|demo|tree|action|capture)"
         )),
     }
 }
@@ -636,6 +677,128 @@ pub fn cmd_browse(
     }
 }
 
+fn format_kv_arg(tok: &str) -> String {
+    if !tok.chars().any(char::is_whitespace) {
+        return String::from(tok);
+    }
+    if let Some((key, value)) = tok.split_once('=') {
+        format!("{key}=\"{value}\"")
+    } else {
+        format!("\"{tok}\"")
+    }
+}
+
+/// Launches the standalone Ring-3 native graphical terminal (`/bin/desktop-term.elf`) via
+/// `SPAWN_RBUS`, granting ONLY `service:ui` (`READ | WRITE | CREATE | DELETE`) and read-only
+/// `workspace:/` (`READ`) — ZERO write/delete/admin/pkg/net authority.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_term(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !vfs.available() {
+        return Err(String::from("term: filesystem unavailable"));
+    }
+    require_rbus(rbus)?;
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: term <elf_path> [bg=1] [key=value ...]",
+        ));
+    }
+
+    let elf_path = resolve_path(cwd, &args[0]).map_err(|e| format!("term: {}: {e}", args[0]))?;
+    let mut background = false;
+    let mut term_args: Vec<String> = Vec::new();
+    for tok in &args[1..] {
+        match tok.as_str() {
+            "bg=1" | "bg=true" => background = true,
+            "bg=0" | "bg=false" => background = false,
+            other => term_args.push(format_kv_arg(other)),
+        }
+    }
+
+    let arg_str = term_args.join(" ");
+    let arg_bytes = (!arg_str.is_empty()).then_some(arg_str.as_bytes());
+    let bundle = vfs
+        .prepare_exec_vmos(&elf_path, arg_bytes)
+        .map_err(|e| format!("term: {elf_path}: {e}"))?;
+
+    // 1. Spawn dormant unprivileged RBus child to obtain its kernel-authenticated live PID.
+    let child_pid = sup
+        .spawn_rbus(bundle)
+        .map_err(|_| format!("term: supervisor refused to spawn {elf_path}"))?;
+    let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
+
+    // 2. Grant strictly minimal `service:ui` + read-only `workspace:/` scopes.
+    let ui_grant = GrantIssuePayload {
+        subject,
+        scope: ResourceScope::service("ui").expect("valid ui service scope"),
+        actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+        autonomy: AutonomyMode::Delegated,
+        confirmation: ConfirmationPolicy::None,
+        expires_tick: None,
+        snapshot_name: None,
+    };
+    let vfs_ro_grant = GrantIssuePayload {
+        subject,
+        scope: ResourceScope::workspace("/").expect("valid root workspace scope"),
+        actions: ActionMask::READ,
+        autonomy: AutonomyMode::Delegated,
+        confirmation: ConfirmationPolicy::None,
+        expires_tick: None,
+        snapshot_name: None,
+    };
+    if let Err(err) = rbus
+        .grant_issue(&ui_grant)
+        .and_then(|_| rbus.grant_issue(&vfs_ro_grant))
+    {
+        let _ = rbus.revoke_subject(subject);
+        let _ = sup.kill_child(child_pid);
+        return Err(format!("term: failed to issue scoped grants: {err}"));
+    }
+
+    // 3. Start either in background (`flags = 0`, tracked in `state.jobs`) or foreground.
+    if background {
+        if sup.start_wait(child_pid, 0).is_err() {
+            let _ = rbus.revoke_subject(subject);
+            let _ = sup.kill_child(child_pid);
+            return Err(format!("term: failed to start pid={child_pid}"));
+        }
+        let label = if arg_str.is_empty() {
+            elf_path
+        } else {
+            format!("{elf_path} {arg_str}")
+        };
+        jobs.record(child_pid, label);
+        let line = format!("started desktop-term pid={child_pid}\n");
+        out.extend_from_slice(line.as_bytes());
+        Ok(())
+    } else {
+        let flags = supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE;
+        let outcome = match sup.start_wait(child_pid, flags) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let _ = rbus.revoke_subject(subject);
+                let _ = sup.kill_child(child_pid);
+                return Err(format!("term: failed to start pid={child_pid}"));
+            }
+        };
+        let _ = rbus.revoke_subject(subject);
+        let line = format!(
+            "desktop-term pid={} exited ({})\n",
+            outcome.pid,
+            format_exit(outcome.exit_kind, outcome.exit_code)
+        );
+        out.extend_from_slice(line.as_bytes());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,6 +1004,19 @@ mod tests {
                     ]),
                     audit_seq: 1,
                 }),
+                ("ui", "cursor") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("x"), Value::U64(640)),
+                        (String::from("y"), Value::U64(400)),
+                        (String::from("left_down"), Value::Bool(false)),
+                        (String::from("visible"), Value::Bool(true)),
+                        (String::from("input_devices"), Value::U64(2)),
+                        (String::from("events_received"), Value::U64(14)),
+                    ]),
+                    audit_seq: 1,
+                }),
                 ("ui", "windows") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
@@ -979,6 +1155,13 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "ui fb=1024x768@32 gop=1 windows=2 blits=5\n"
+        );
+
+        let mut out = Vec::new();
+        cmd_ui(&[s("cursor")], &mut rbus, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "cursor x=640 y=400 down=0 visible=1 devices=2 events=14\n"
         );
 
         let mut out = Vec::new();
@@ -1161,6 +1344,85 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "browser-tab pid=31 exited (code=0)\n"
         );
+        assert_eq!(
+            sup.started[1],
+            (
+                31,
+                supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE
+            )
+        );
+        assert_eq!(rbus.revoked, vec![SubjectId::new(DEFAULT_BOOT_GEN, 31)]);
+    }
+
+    #[test]
+    fn term_grants_only_ui_and_readonly_vfs_and_supports_fg_and_bg_modes() {
+        let mut sup = MockSup::new();
+        let mut vfs = MockVfs::new();
+        let mut rbus = MockUiRBus::new();
+        let mut jobs = JobTable::new();
+
+        // Background mode filters `bg=1`, records job, grants ONLY service:ui + read-only `/`.
+        let mut out = Vec::new();
+        cmd_term(
+            "/",
+            &[
+                s("/bin/desktop-term.elf"),
+                s("bg=1"),
+                s("title=My Term"),
+                s("win_x=40"),
+            ],
+            &mut jobs,
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "started desktop-term pid=30\n"
+        );
+        assert_eq!(
+            vfs.last_arg.as_deref(),
+            Some(b"title=\"My Term\" win_x=40".as_slice())
+        );
+        assert_eq!(sup.started, vec![(30, 0)]);
+        assert_eq!(jobs.entries().len(), 1);
+        assert_eq!(jobs.entries()[0].pid, 30);
+        assert!(rbus.revoked.is_empty());
+
+        assert_eq!(rbus.issued.len(), 2);
+        assert_eq!(
+            rbus.issued[0].scope,
+            ResourceScope::Service(String::from("ui"))
+        );
+        assert_eq!(
+            rbus.issued[0].actions,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE
+        );
+        assert_eq!(
+            rbus.issued[1].scope,
+            ResourceScope::Workspace(String::from("/"))
+        );
+        assert_eq!(rbus.issued[1].actions, ActionMask::READ);
+
+        // Foreground mode runs with FOREGROUND|CONSOLE and immediately revokes subject grants.
+        let mut out = Vec::new();
+        cmd_term(
+            "/",
+            &[s("/bin/desktop-term.elf")],
+            &mut jobs,
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "desktop-term pid=31 exited (code=0)\n"
+        );
+        assert_eq!(vfs.last_arg, None);
         assert_eq!(
             sup.started[1],
             (

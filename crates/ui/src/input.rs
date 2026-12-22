@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Linux evdev input constants, US QWERTY keycode translation, pointer cursor state,
+//! and software arrow cursor rendering for `rustic-ui`.
+
+use crate::color::Color;
+use crate::surface::Surface;
+
+/// Standard Linux evdev event types (`EV_*`).
+pub const EV_SYN: u16 = 0;
+pub const EV_KEY: u16 = 1;
+pub const EV_REL: u16 = 2;
+pub const EV_ABS: u16 = 3;
+
+/// Standard Linux evdev relative pointer axes (`REL_*`).
+pub const REL_X: u16 = 0;
+pub const REL_Y: u16 = 1;
+
+/// Standard Linux evdev absolute tablet axes (`ABS_*`) and QEMU `virtio-tablet` upper bound.
+pub const ABS_X: u16 = 0;
+pub const ABS_Y: u16 = 1;
+pub const ABS_MAX: u16 = 32_767;
+
+/// Standard Linux evdev mouse buttons (`BTN_*`).
+pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+
+/// Standard Linux evdev keyboard keycodes (`KEY_*`, US QWERTY).
+pub const KEY_ESC: u16 = 1;
+pub const KEY_1: u16 = 2;
+pub const KEY_2: u16 = 3;
+pub const KEY_3: u16 = 4;
+pub const KEY_4: u16 = 5;
+pub const KEY_5: u16 = 6;
+pub const KEY_6: u16 = 7;
+pub const KEY_7: u16 = 8;
+pub const KEY_8: u16 = 9;
+pub const KEY_9: u16 = 10;
+pub const KEY_0: u16 = 11;
+pub const KEY_MINUS: u16 = 12;
+pub const KEY_EQUAL: u16 = 13;
+pub const KEY_BACKSPACE: u16 = 14;
+pub const KEY_TAB: u16 = 15;
+pub const KEY_Q: u16 = 16;
+pub const KEY_W: u16 = 17;
+pub const KEY_E: u16 = 18;
+pub const KEY_R: u16 = 19;
+pub const KEY_T: u16 = 20;
+pub const KEY_Y: u16 = 21;
+pub const KEY_U: u16 = 22;
+pub const KEY_I: u16 = 23;
+pub const KEY_O: u16 = 24;
+pub const KEY_P: u16 = 25;
+pub const KEY_LEFTBRACE: u16 = 26;
+pub const KEY_RIGHTBRACE: u16 = 27;
+pub const KEY_ENTER: u16 = 28;
+pub const KEY_LEFTCTRL: u16 = 29;
+pub const KEY_A: u16 = 30;
+pub const KEY_S: u16 = 31;
+pub const KEY_D: u16 = 32;
+pub const KEY_F: u16 = 33;
+pub const KEY_G: u16 = 34;
+pub const KEY_H: u16 = 35;
+pub const KEY_J: u16 = 36;
+pub const KEY_K: u16 = 37;
+pub const KEY_L: u16 = 38;
+pub const KEY_SEMICOLON: u16 = 39;
+pub const KEY_APOSTROPHE: u16 = 40;
+pub const KEY_GRAVE: u16 = 41;
+pub const KEY_LEFTSHIFT: u16 = 42;
+pub const KEY_BACKSLASH: u16 = 43;
+pub const KEY_Z: u16 = 44;
+pub const KEY_X: u16 = 45;
+pub const KEY_C: u16 = 46;
+pub const KEY_V: u16 = 47;
+pub const KEY_B: u16 = 48;
+pub const KEY_N: u16 = 49;
+pub const KEY_M: u16 = 50;
+pub const KEY_COMMA: u16 = 51;
+pub const KEY_DOT: u16 = 52;
+pub const KEY_SLASH: u16 = 53;
+pub const KEY_RIGHTSHIFT: u16 = 54;
+pub const KEY_LEFTALT: u16 = 56;
+pub const KEY_SPACE: u16 = 57;
+pub const KEY_KPENTER: u16 = 96;
+pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_RIGHTALT: u16 = 100;
+pub const KEY_UP: u16 = 103;
+pub const KEY_LEFT: u16 = 105;
+pub const KEY_RIGHT: u16 = 106;
+pub const KEY_DOWN: u16 = 108;
+
+/// Software pointer arrow sprite width in pixels.
+pub const CURSOR_W: u32 = 12;
+/// Software pointer arrow sprite height in pixels.
+pub const CURSOR_H: u32 = 16;
+
+/// Mouse button identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Active keyboard modifier state tracked by [`crate::Desktop`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// Decoded logical key action produced by [`evdev_key_to_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyKind {
+    Char(char),
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Normalized pointer or keyboard event consumed by [`crate::Desktop::handle_input`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputEvent {
+    PointerMoveAbs { x_norm: u16, y_norm: u16 },
+    PointerMoveRel { dx: i32, dy: i32 },
+    PointerButton { button: MouseButton, pressed: bool },
+    Key { code: u16, pressed: bool },
+}
+
+/// Live software pointer state tracked by [`crate::Desktop`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PointerState {
+    pub x: i32,
+    pub y: i32,
+    pub left_down: bool,
+    pub visible: bool,
+}
+
+/// Decodes a single stateless Linux evdev `(ev_type, code, value)` triple into an [`InputEvent`].
+///
+/// - For `EV_KEY`: pointer buttons (`BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE`) treat `value == 1` as
+///   pressed and `value == 0` as released; keyboard keys treat `value == 1 | 2` (press/repeat)
+///   as pressed and `value == 0` as released.
+/// - For `EV_REL`: `REL_X`/`REL_Y` decode directly to signed relative deltas.
+/// - `EV_SYN` and single-axis `EV_ABS` return `None` because `ABS_X` and `ABS_Y` arrive as
+///   separate evdev events batched across `EV_SYN` by the compositor.
+pub const fn decode_evdev(ev_type: u16, code: u16, value: u32) -> Option<InputEvent> {
+    match ev_type {
+        EV_KEY => match code {
+            BTN_LEFT => match value {
+                0 => Some(InputEvent::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                }),
+                1 => Some(InputEvent::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                }),
+                _ => None,
+            },
+            BTN_RIGHT => match value {
+                0 => Some(InputEvent::PointerButton {
+                    button: MouseButton::Right,
+                    pressed: false,
+                }),
+                1 => Some(InputEvent::PointerButton {
+                    button: MouseButton::Right,
+                    pressed: true,
+                }),
+                _ => None,
+            },
+            BTN_MIDDLE => match value {
+                0 => Some(InputEvent::PointerButton {
+                    button: MouseButton::Middle,
+                    pressed: false,
+                }),
+                1 => Some(InputEvent::PointerButton {
+                    button: MouseButton::Middle,
+                    pressed: true,
+                }),
+                _ => None,
+            },
+            _ => match value {
+                0 => Some(InputEvent::Key {
+                    code,
+                    pressed: false,
+                }),
+                1 | 2 => Some(InputEvent::Key {
+                    code,
+                    pressed: true,
+                }),
+                _ => None,
+            },
+        },
+        EV_REL => match code {
+            REL_X => Some(InputEvent::PointerMoveRel {
+                dx: value as i32,
+                dy: 0,
+            }),
+            REL_Y => Some(InputEvent::PointerMoveRel {
+                dx: 0,
+                dy: value as i32,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Translates a Linux evdev keycode and Shift state into a US QWERTY [`KeyKind`].
+pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
+    match code {
+        KEY_ESC => Some(KeyKind::Escape),
+        KEY_BACKSPACE => Some(KeyKind::Backspace),
+        KEY_TAB => Some(KeyKind::Tab),
+        KEY_ENTER | KEY_KPENTER => Some(KeyKind::Enter),
+        KEY_UP => Some(KeyKind::Up),
+        KEY_DOWN => Some(KeyKind::Down),
+        KEY_LEFT => Some(KeyKind::Left),
+        KEY_RIGHT => Some(KeyKind::Right),
+        KEY_SPACE => Some(KeyKind::Char(' ')),
+        KEY_1 => Some(KeyKind::Char(if shift { '!' } else { '1' })),
+        KEY_2 => Some(KeyKind::Char(if shift { '@' } else { '2' })),
+        KEY_3 => Some(KeyKind::Char(if shift { '#' } else { '3' })),
+        KEY_4 => Some(KeyKind::Char(if shift { '$' } else { '4' })),
+        KEY_5 => Some(KeyKind::Char(if shift { '%' } else { '5' })),
+        KEY_6 => Some(KeyKind::Char(if shift { '^' } else { '6' })),
+        KEY_7 => Some(KeyKind::Char(if shift { '&' } else { '7' })),
+        KEY_8 => Some(KeyKind::Char(if shift { '*' } else { '8' })),
+        KEY_9 => Some(KeyKind::Char(if shift { '(' } else { '9' })),
+        KEY_0 => Some(KeyKind::Char(if shift { ')' } else { '0' })),
+        KEY_MINUS => Some(KeyKind::Char(if shift { '_' } else { '-' })),
+        KEY_EQUAL => Some(KeyKind::Char(if shift { '+' } else { '=' })),
+        KEY_LEFTBRACE => Some(KeyKind::Char(if shift { '{' } else { '[' })),
+        KEY_RIGHTBRACE => Some(KeyKind::Char(if shift { '}' } else { ']' })),
+        KEY_SEMICOLON => Some(KeyKind::Char(if shift { ':' } else { ';' })),
+        KEY_APOSTROPHE => Some(KeyKind::Char(if shift { '"' } else { '\'' })),
+        KEY_GRAVE => Some(KeyKind::Char(if shift { '~' } else { '`' })),
+        KEY_BACKSLASH => Some(KeyKind::Char(if shift { '|' } else { '\\' })),
+        KEY_COMMA => Some(KeyKind::Char(if shift { '<' } else { ',' })),
+        KEY_DOT => Some(KeyKind::Char(if shift { '>' } else { '.' })),
+        KEY_SLASH => Some(KeyKind::Char(if shift { '?' } else { '/' })),
+        KEY_Q => Some(KeyKind::Char(if shift { 'Q' } else { 'q' })),
+        KEY_W => Some(KeyKind::Char(if shift { 'W' } else { 'w' })),
+        KEY_E => Some(KeyKind::Char(if shift { 'E' } else { 'e' })),
+        KEY_R => Some(KeyKind::Char(if shift { 'R' } else { 'r' })),
+        KEY_T => Some(KeyKind::Char(if shift { 'T' } else { 't' })),
+        KEY_Y => Some(KeyKind::Char(if shift { 'Y' } else { 'y' })),
+        KEY_U => Some(KeyKind::Char(if shift { 'U' } else { 'u' })),
+        KEY_I => Some(KeyKind::Char(if shift { 'I' } else { 'i' })),
+        KEY_O => Some(KeyKind::Char(if shift { 'O' } else { 'o' })),
+        KEY_P => Some(KeyKind::Char(if shift { 'P' } else { 'p' })),
+        KEY_A => Some(KeyKind::Char(if shift { 'A' } else { 'a' })),
+        KEY_S => Some(KeyKind::Char(if shift { 'S' } else { 's' })),
+        KEY_D => Some(KeyKind::Char(if shift { 'D' } else { 'd' })),
+        KEY_F => Some(KeyKind::Char(if shift { 'F' } else { 'f' })),
+        KEY_G => Some(KeyKind::Char(if shift { 'G' } else { 'g' })),
+        KEY_H => Some(KeyKind::Char(if shift { 'H' } else { 'h' })),
+        KEY_J => Some(KeyKind::Char(if shift { 'J' } else { 'j' })),
+        KEY_K => Some(KeyKind::Char(if shift { 'K' } else { 'k' })),
+        KEY_L => Some(KeyKind::Char(if shift { 'L' } else { 'l' })),
+        KEY_Z => Some(KeyKind::Char(if shift { 'Z' } else { 'z' })),
+        KEY_X => Some(KeyKind::Char(if shift { 'X' } else { 'x' })),
+        KEY_C => Some(KeyKind::Char(if shift { 'C' } else { 'c' })),
+        KEY_V => Some(KeyKind::Char(if shift { 'V' } else { 'v' })),
+        KEY_B => Some(KeyKind::Char(if shift { 'B' } else { 'b' })),
+        KEY_N => Some(KeyKind::Char(if shift { 'N' } else { 'n' })),
+        KEY_M => Some(KeyKind::Char(if shift { 'M' } else { 'm' })),
+        _ => None,
+    }
+}
+
+/// 12×16 arrow pointer sprite (`0` = transparent, `1` = black outline, `2` = white fill).
+const CURSOR_BITMAP: [[u8; 12]; 16] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0],
+    [1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1],
+    [1, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0, 0],
+    [1, 2, 1, 0, 1, 2, 2, 1, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0],
+    [0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0],
+];
+
+/// Draws a sharp 12×16 arrow pointer (black outline + white fill) with hotspot at `(x, y)`.
+pub fn draw_cursor(surface: &mut Surface, x: i32, y: i32) {
+    for (row_idx, row) in CURSOR_BITMAP.iter().enumerate() {
+        let py = y.saturating_add(row_idx as i32);
+        for (col_idx, &pixel) in row.iter().enumerate() {
+            let color = match pixel {
+                1 => Color::BLACK,
+                2 => Color::WHITE,
+                _ => continue,
+            };
+            surface.set_pixel(x.saturating_add(col_idx as i32), py, color);
+        }
+    }
+}

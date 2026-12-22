@@ -6,8 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use rustic_ui::{
-    ActionEvent, Color, Desktop, PixelFormat, Rect, SemanticTree, Surface, UiError, WindowId,
-    draw_text,
+    ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, Desktop, DesktopOutcome, EV_ABS, EV_SYN, InputEvent,
+    PixelFormat, Rect, SemanticTree, Surface, UiError, WindowId, decode_evdev, draw_text,
 };
 
 use crate::wire::{
@@ -19,6 +19,8 @@ use crate::wire::{
 
 /// Maximum queued semantic action events retained per open window.
 pub const MAX_EVENTS_PER_WINDOW: usize = 32;
+/// Maximum recently closed windows whose pending close event is retained for graceful app exit.
+pub const MAX_CLOSED_EVENT_WINDOWS: usize = 16;
 /// Maximum composited desktop width (bounds software backbuffer to <= 4 MiB in Ring-3 heap).
 pub const MAX_DESKTOP_WIDTH: u32 = 1280;
 /// Maximum composited desktop height (bounds software backbuffer to <= 4 MiB in Ring-3 heap).
@@ -79,7 +81,14 @@ pub struct CompositorService<S: BlitSink> {
     desktop: Desktop,
     sink: S,
     blits: u64,
+    input_devices: u64,
+    events_received: u64,
     events: BTreeMap<WindowId, VecDeque<ActionEvent>>,
+    window_owners: BTreeMap<WindowId, u64>,
+    closed_events: BTreeMap<WindowId, (u64, VecDeque<ActionEvent>)>,
+    abs_x: u16,
+    abs_y: u16,
+    abs_pending: bool,
     row_u32: Vec<u32>,
     row_bytes: Vec<u8>,
 }
@@ -91,12 +100,124 @@ impl<S: BlitSink> CompositorService<S> {
             desktop: Desktop::new(width, height),
             sink,
             blits: 0,
+            input_devices: 0,
+            events_received: 0,
             events: BTreeMap::new(),
+            window_owners: BTreeMap::new(),
+            closed_events: BTreeMap::new(),
+            abs_x: 0,
+            abs_y: 0,
+            abs_pending: false,
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
         };
         service.render_and_blit();
         service
+    }
+
+    /// Sets the number of VirtIO input devices reported by `virtio-input-drv`.
+    pub fn set_input_devices(&mut self, count: u64) {
+        self.input_devices = count;
+    }
+
+    /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`], enqueues emitted
+    /// semantic/close events, and blits dirty regions to the output sink.
+    pub fn handle_input_event(&mut self, event: InputEvent) {
+        let outcomes = self.desktop.handle_input(event);
+        for outcome in outcomes {
+            match outcome {
+                DesktopOutcome::Action(ev) => {
+                    if self.desktop.window(ev.window_id).is_some() {
+                        let q = self.events.entry(ev.window_id).or_default();
+                        if q.len() >= MAX_EVENTS_PER_WINDOW {
+                            let _ = q.pop_front();
+                        }
+                        q.push_back(ev);
+                    } else {
+                        let owner_pid = self
+                            .window_owners
+                            .remove(&ev.window_id)
+                            .or_else(|| self.closed_events.get(&ev.window_id).map(|(pid, _)| *pid))
+                            .unwrap_or(0);
+                        self.record_closed_event(ev.window_id, owner_pid, ev);
+                    }
+                }
+                DesktopOutcome::WindowClosed(win_id) => {
+                    self.events.remove(&win_id);
+                    if !self.closed_events.contains_key(&win_id) {
+                        let owner_pid = self.window_owners.remove(&win_id).unwrap_or(0);
+                        self.record_closed_event(
+                            win_id,
+                            owner_pid,
+                            ActionEvent {
+                                window_id: win_id,
+                                node_id: 0,
+                                action: String::from("close"),
+                                arg: String::new(),
+                            },
+                        );
+                    } else {
+                        self.window_owners.remove(&win_id);
+                    }
+                }
+                DesktopOutcome::WindowMoved { .. } | DesktopOutcome::WindowActivated(_) => {}
+            }
+        }
+        self.render_and_blit();
+    }
+
+    /// Processes one raw Linux evdev `(ev_type, code, value)` packet from `virtio-input-drv`,
+    /// batching `ABS_X` + `ABS_Y` across `EV_SYN` into single diagonal pointer moves.
+    pub fn handle_raw_evdev(&mut self, ev_type: u16, code: u16, value: u32) {
+        self.events_received = self.events_received.saturating_add(1);
+        if ev_type == EV_ABS {
+            if code == ABS_X {
+                self.abs_x = value.min(u32::from(ABS_MAX)) as u16;
+                self.abs_pending = true;
+            } else if code == ABS_Y {
+                self.abs_y = value.min(u32::from(ABS_MAX)) as u16;
+                self.abs_pending = true;
+            }
+            return;
+        }
+        if ev_type == EV_SYN {
+            if self.abs_pending {
+                self.abs_pending = false;
+                self.handle_input_event(InputEvent::PointerMoveAbs {
+                    x_norm: self.abs_x,
+                    y_norm: self.abs_y,
+                });
+            }
+            return;
+        }
+        if self.abs_pending {
+            self.abs_pending = false;
+            self.handle_input_event(InputEvent::PointerMoveAbs {
+                x_norm: self.abs_x,
+                y_norm: self.abs_y,
+            });
+        }
+        if let Some(ev) = decode_evdev(ev_type, code, value) {
+            self.handle_input_event(ev);
+        }
+    }
+
+    fn record_closed_event(&mut self, win_id: WindowId, owner_pid: u64, ev: ActionEvent) {
+        if !self.closed_events.contains_key(&win_id)
+            && self.closed_events.len() >= MAX_CLOSED_EVENT_WINDOWS
+        {
+            let oldest_id = self.closed_events.keys().next().copied();
+            if let Some(oldest_id) = oldest_id {
+                self.closed_events.remove(&oldest_id);
+            }
+        }
+        let entry = self
+            .closed_events
+            .entry(win_id)
+            .or_insert_with(|| (owner_pid, VecDeque::new()));
+        if entry.1.len() < MAX_EVENTS_PER_WINDOW {
+            entry.1.push_back(ev);
+        }
     }
 
     /// Borrows the underlying [`Desktop`] (primarily for host unit tests).
@@ -233,6 +354,8 @@ impl<S: BlitSink> CompositorService<S> {
                 match self.desktop.close_window(window_id) {
                     Ok(()) => {
                         self.events.remove(&window_id);
+                        self.closed_events.remove(&window_id);
+                        self.window_owners.remove(&window_id);
                         self.render_and_blit();
                         Reply::ok()
                     }
@@ -330,6 +453,17 @@ impl<S: BlitSink> CompositorService<S> {
                     Err(_) => Reply::error(UI_STATUS_INVALID),
                 }
             }
+            Request::Cursor => {
+                let p = self.desktop.pointer();
+                Reply::cursor(
+                    p.x,
+                    p.y,
+                    p.left_down,
+                    p.visible,
+                    self.input_devices,
+                    self.events_received,
+                )
+            }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }
@@ -366,6 +500,8 @@ impl<S: BlitSink> CompositorService<S> {
 
         match self.desktop.open_window(owner_pid, title, bounds) {
             Ok(id) => {
+                self.window_owners.insert(id, owner_pid);
+                self.closed_events.remove(&id);
                 self.render_and_blit();
                 Reply::window_opened(id)
             }
@@ -519,36 +655,77 @@ impl<S: BlitSink> CompositorService<S> {
         out_cap: u64,
         vmo: Option<&mut [u8]>,
     ) -> Reply {
-        let Some(win) = self.desktop.window(window_id) else {
-            return Reply::error(UI_STATUS_NOT_FOUND);
-        };
-        if !is_admin && win.owner_pid != caller_pid {
-            return Reply::error(UI_STATUS_UNAUTHORIZED);
-        }
-        let Some(buf) = vmo else {
-            return Reply::error(UI_STATUS_NO_VMO);
-        };
-        let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
-            Ok(r) => r,
-            Err(status) => return Reply::error(status),
-        };
+        if let Some(win) = self.desktop.window(window_id) {
+            if !is_admin && win.owner_pid != caller_pid {
+                return Reply::error(UI_STATUS_UNAUTHORIZED);
+            }
+            let Some(buf) = vmo else {
+                return Reply::error(UI_STATUS_NO_VMO);
+            };
+            let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                Ok(r) => r,
+                Err(status) => return Reply::error(status),
+            };
 
-        let Some(front) = self.events.get(&window_id).and_then(VecDeque::front) else {
-            return Reply::poll_empty();
-        };
-        let encoded = match encode_action_payload(&front.action, &front.arg) {
-            Ok(bytes) => bytes,
-            Err(status) => return Reply::error(status),
-        };
-        if encoded.len() > cap {
-            return Reply::error(UI_STATUS_BOUNDS);
+            let Some(front) = self.events.get(&window_id).and_then(VecDeque::front) else {
+                return Reply::poll_empty();
+            };
+            let encoded = match encode_action_payload(&front.action, &front.arg) {
+                Ok(bytes) => bytes,
+                Err(status) => return Reply::error(status),
+            };
+            if encoded.len() > cap {
+                return Reply::error(UI_STATUS_BOUNDS);
+            }
+            let node_id = front.node_id;
+            buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
+            if let Some(queue) = self.events.get_mut(&window_id) {
+                let _ = queue.pop_front();
+            }
+            return Reply::poll_event(node_id, encoded.len() as u64);
         }
-        let node_id = front.node_id;
-        buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
-        if let Some(queue) = self.events.get_mut(&window_id) {
-            let _ = queue.pop_front();
+
+        if let Some(owner_pid) = self.closed_events.get(&window_id).map(|(pid, _)| *pid) {
+            if !is_admin && owner_pid != caller_pid {
+                return Reply::error(UI_STATUS_UNAUTHORIZED);
+            }
+            let Some(buf) = vmo else {
+                return Reply::error(UI_STATUS_NO_VMO);
+            };
+            let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                Ok(r) => r,
+                Err(status) => return Reply::error(status),
+            };
+            let Some(front) = self
+                .closed_events
+                .get(&window_id)
+                .and_then(|(_, q)| q.front())
+            else {
+                self.closed_events.remove(&window_id);
+                return Reply::error(UI_STATUS_NOT_FOUND);
+            };
+            let encoded = match encode_action_payload(&front.action, &front.arg) {
+                Ok(bytes) => bytes,
+                Err(status) => return Reply::error(status),
+            };
+            if encoded.len() > cap {
+                return Reply::error(UI_STATUS_BOUNDS);
+            }
+            let node_id = front.node_id;
+            buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
+            let remove_entry = if let Some((_, queue)) = self.closed_events.get_mut(&window_id) {
+                let _ = queue.pop_front();
+                queue.is_empty()
+            } else {
+                true
+            };
+            if remove_entry {
+                self.closed_events.remove(&window_id);
+            }
+            return Reply::poll_event(node_id, encoded.len() as u64);
         }
-        Reply::poll_event(node_id, encoded.len() as u64)
+
+        Reply::error(UI_STATUS_NOT_FOUND)
     }
 }
 
@@ -556,7 +733,7 @@ impl<S: BlitSink> CompositorService<S> {
 mod guest {
     use super::*;
     use rustic_sdk::{
-        abi::ipc as ipc_abi,
+        abi::{ipc as ipc_abi, runtime as rt_abi},
         hw::Framebuffer,
         ipc::{Endpoint, Message},
         runtime as sdk_runtime,
@@ -564,6 +741,87 @@ mod guest {
     };
 
     const IDLE_WAIT_TICKS: u64 = 50;
+    const INPUT_WAIT_TICKS: u64 = 4;
+    const INPUT_OP_INFO: u64 = 2;
+    const INPUT_OP_POLL: u64 = 3;
+    const INPUT_OP_EXIT: u64 = 4;
+    const INPUT_STATUS_OK: u64 = 0;
+    const INPUT_RPC_TIMEOUT_TICKS: u64 = 100;
+
+    struct InputClient {
+        endpoint: Endpoint,
+        next_corr: u64,
+    }
+
+    impl InputClient {
+        fn new(endpoint: Endpoint) -> Self {
+            Self {
+                endpoint,
+                next_corr: 1,
+            }
+        }
+
+        fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], ()> {
+            let corr = self.next_corr;
+            self.next_corr = corr.wrapping_add(1).max(1);
+            let encoded = rt_abi::encode(words);
+            let msg = Message::new(corr, &encoded).map_err(|_| ())?;
+            let deadline = sdk_runtime::clock().saturating_add(INPUT_RPC_TIMEOUT_TICKS);
+
+            loop {
+                match self.endpoint.send(&msg) {
+                    Ok(()) => break,
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        if sdk_runtime::clock() >= deadline {
+                            return Err(());
+                        }
+                        sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+
+            loop {
+                match self.endpoint.receive() {
+                    Ok(reply) => {
+                        if reply.correlation() != corr {
+                            return Err(());
+                        }
+                        return rt_abi::decode(reply.payload()).map_err(|_| ());
+                    }
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        if sdk_runtime::clock() >= deadline {
+                            return Err(());
+                        }
+                        sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+
+        fn info(&mut self) -> Option<u64> {
+            let reply = self.rpc([INPUT_OP_INFO, 0, 0, 0, 0, 0, 0, 0]).ok()?;
+            (reply[0] == INPUT_STATUS_OK).then_some(reply[1])
+        }
+
+        fn poll(&mut self) -> Result<(usize, [u64; 6]), ()> {
+            let reply = self.rpc([INPUT_OP_POLL, 0, 0, 0, 0, 0, 0, 0])?;
+            if reply[0] != INPUT_STATUS_OK {
+                return Err(());
+            }
+            let count = (reply[1] as usize).min(6);
+            Ok((
+                count,
+                [reply[2], reply[3], reply[4], reply[5], reply[6], reply[7]],
+            ))
+        }
+
+        fn shutdown(mut self) {
+            let _ = self.rpc([INPUT_OP_EXIT, 0, 0, 0, 0, 0, 0, 0]);
+            let _ = self.endpoint.close();
+        }
+    }
 
     enum GuestSink {
         Gop(Framebuffer),
@@ -711,9 +969,12 @@ mod guest {
     /// Bootstrap arguments:
     /// - `client_ep`: IPC endpoint connected to `rbus-broker`
     /// - `expected_pid`: kernel PID of `rbus-broker` (`0` disables sender pinning)
-    /// - `_arg2`: reserved (`0`)
-    pub fn run(client_ep: u64, expected_pid: u64, _arg2: u64) -> u64 {
+    /// - `input_ep`: optional private IPC endpoint connected to `virtio-input-drv` (`0` if absent)
+    pub fn run(client_ep: u64, expected_pid: u64, input_ep: u64) -> u64 {
         if client_ep == 0 {
+            if input_ep != 0 {
+                let _ = Endpoint::from_bootstrap(input_ep).close();
+            }
             return 1;
         }
         let client = Endpoint::from_bootstrap(client_ep);
@@ -730,13 +991,57 @@ mod guest {
         };
 
         let mut service = CompositorService::new(width, height, sink);
+        let mut input_client = if input_ep != 0 {
+            let mut drv = InputClient::new(Endpoint::from_bootstrap(input_ep));
+            if let Some(dev_count) = drv.info() {
+                service.set_input_devices(dev_count);
+                Some(drv)
+            } else {
+                let _ = drv.endpoint.close();
+                None
+            }
+        } else {
+            None
+        };
         let mut vmo_state: Option<AttachedVmo> = None;
 
         loop {
+            let mut input_dead = false;
+            if let Some(ref mut input) = input_client {
+                for _ in 0..8 {
+                    match input.poll() {
+                        Ok((0, _)) => break,
+                        Ok((count, packed)) => {
+                            for &raw in &packed[..count] {
+                                let ev_type = (raw & 0xffff) as u16;
+                                let code = ((raw >> 16) & 0xffff) as u16;
+                                let value = (raw >> 32) as u32;
+                                service.handle_raw_evdev(ev_type, code, value);
+                            }
+                            if count < 6 {
+                                break;
+                            }
+                        }
+                        Err(()) => {
+                            input_dead = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if input_dead && let Some(dead) = input_client.take() {
+                let _ = dead.endpoint.close();
+            }
+
             let msg = match client.receive() {
                 Ok(message) => message,
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    if sdk_runtime::wait_set(&[client.token()], IDLE_WAIT_TICKS).is_ok() {
+                    let wait_ticks = if input_client.is_some() {
+                        INPUT_WAIT_TICKS
+                    } else {
+                        IDLE_WAIT_TICKS
+                    };
+                    if sdk_runtime::wait_set(&[client.token()], wait_ticks).is_ok() {
                         continue;
                     }
                     break;
@@ -770,6 +1075,9 @@ mod guest {
                     }
                 }
                 Request::Exit => {
+                    if let Some(input) = input_client.take() {
+                        input.shutdown();
+                    }
                     let _ = send_reply(&client, correlation, Reply::ok());
                     break;
                 }
@@ -783,6 +1091,9 @@ mod guest {
             }
         }
 
+        if let Some(input) = input_client.take() {
+            input.shutdown();
+        }
         if let Some(attached) = vmo_state.take() {
             attached.detach();
         }
@@ -1106,5 +1417,104 @@ mod tests {
         );
         assert_eq!(closed.status, UI_STATUS_OK);
         assert!(svc.desktop().list_windows().is_empty());
+    }
+
+    #[test]
+    fn evdev_abs_batching_cursor_op_and_close_button_post_close_poll() {
+        use rustic_ui::{BTN_LEFT, EV_KEY, WindowChrome};
+
+        let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+        svc.set_input_devices(2);
+        let mut vmo = vec![0u8; 131_072];
+
+        // Open a window owned by PID 10.
+        let title = b"Term";
+        vmo[..title.len()].copy_from_slice(title);
+        let open = svc.dispatch(
+            Request::OpenWindow {
+                owner_pid: 10,
+                title_offset: 0,
+                title_len: title.len() as u64,
+                bounds: Rect::new(40, 40, 260, 180),
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(open.status, UI_STATUS_OK);
+        let win_id = open.w1 as u32;
+
+        // Compute normalized EV_ABS coordinates targeting the `[X]` close button center.
+        let close_rect = WindowChrome::close_button_rect(Rect::new(40, 40, 260, 180));
+        let target_x = close_rect.x + (close_rect.w as i32) / 2;
+        let target_y = close_rect.y + (close_rect.h as i32) / 2;
+        let x_norm = (target_x as u64 * u64::from(ABS_MAX)).div_ceil(639) as u32;
+        let y_norm = (target_y as u64 * u64::from(ABS_MAX)).div_ceil(479) as u32;
+
+        // Send ABS_X + ABS_Y + EV_SYN: cursor jumps directly to target with 1 render pass.
+        svc.handle_raw_evdev(EV_ABS, ABS_X, x_norm);
+        assert!(!svc.desktop().pointer().visible);
+        svc.handle_raw_evdev(EV_ABS, ABS_Y, y_norm);
+        assert!(!svc.desktop().pointer().visible);
+        svc.handle_raw_evdev(EV_SYN, 0, 0);
+
+        let cur = svc.dispatch(Request::Cursor, Some(&mut vmo));
+        assert_eq!(cur.status, UI_STATUS_OK);
+        assert!(close_rect.contains_point(cur.w1 as i32, cur.w2 as i32));
+        assert_eq!(cur.w3, 0b10); // visible=true, left_down=false
+        assert_eq!(cur.w4, 2);
+        assert_eq!(cur.w5, 3);
+
+        // Press left button -> closes window immediately and stages one "close" event for PID 10.
+        svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 1);
+        svc.handle_raw_evdev(EV_SYN, 0, 0);
+        assert!(svc.desktop().window(win_id).is_none());
+
+        let cur_down = svc.dispatch(Request::Cursor, Some(&mut vmo));
+        assert_eq!(cur_down.w3, 0b11); // visible=true, left_down=true
+        assert_eq!(cur_down.w5, 5);
+
+        // Cross-owner PID 20 is still denied polling the staged close event!
+        let denied = svc.dispatch(
+            Request::PollEvent {
+                window_id: win_id,
+                caller_pid: 20,
+                is_admin: false,
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(denied.status, UI_STATUS_UNAUTHORIZED);
+
+        // Owner PID 10 polls the staged close event ONCE, then subsequent poll returns NOT_FOUND.
+        let closed_ev = svc.dispatch(
+            Request::PollEvent {
+                window_id: win_id,
+                caller_pid: 10,
+                is_admin: false,
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(
+            (closed_ev.status, closed_ev.w1, closed_ev.w2),
+            (UI_STATUS_OK, 1, 0)
+        );
+        assert_eq!(
+            decode_action_payload(&vmo[65_536..65_536 + closed_ev.w3 as usize]),
+            Ok((String::from("close"), String::new()))
+        );
+
+        let after = svc.dispatch(
+            Request::PollEvent {
+                window_id: win_id,
+                caller_pid: 10,
+                is_admin: false,
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(after.status, UI_STATUS_NOT_FOUND);
     }
 }

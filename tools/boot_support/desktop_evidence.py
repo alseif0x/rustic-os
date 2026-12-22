@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Strict verification of M5.2 `mode=desktop` semantic compositor (D1) and browser (W1-W5)."""
+"""Strict verification of M5.3 `mode=desktop` semantic compositor (D1), VirtIO input (I1), and browser (W1-W5)."""
 import re
 
 FATAL_MARKERS = ("RUSTIC PANIC", "RUSTIC FATAL", "RUSTIC EXCEPTION")
@@ -13,6 +13,7 @@ REQUIRED_SERVICES = (
     "virtio-net-drv",
     "net-srv",
     "compositor",
+    "virtio-input-drv",
 )
 
 W2_SPANISH_MARKERS = ("¡Hola, España!", "áéíóúüñ", "ÁÉÍÓÚÜÑ", "¿Cómo estás?")
@@ -27,6 +28,10 @@ _CAPTURE_OK_RE = re.compile(
     r"capture ok \d+x\d+ hash=0x[0-9a-f]+ non_bg=(?P<non_bg>\d+) colors=(?P<colors>\d+)"
 )
 _TRUST_LOADED_RE = re.compile(r"trust loaded epoch=[1-9][0-9]{8,} ca_bytes=[1-9][0-9]*")
+_I1_CURSOR_RE = re.compile(
+    r"cursor x=\d+ y=\d+ down=[01] visible=1 devices=2 events=[1-9]\d*"
+)
+_TERM_STARTED_RE = re.compile(r"started desktop-term pid=(?P<pid>[1-9][0-9]*)")
 _TAB_STARTED_RE = re.compile(r"started browser-tab pid=(?P<pid>[1-9][0-9]*)")
 _W1_ROLE_RES = tuple(
     re.compile(rf"node=\d+ role={role} .* bounds=\d+,\d+,(?P<w>[1-9]\d*),(?P<h>[1-9]\d*)")
@@ -49,6 +54,12 @@ def verify_desktop_evidence(checks, servers):
         "d1_windows_and_demo",
         "d1_capture_authorized",
         "d1_capture_denied",
+        "i1_input_devices",
+        "i1_pointer_move",
+        "i1_window_drag",
+        "i1_window_close_click",
+        "i1_term_keyboard_help",
+        "i1_term_clean_exit",
         "trust_loaded",
         "w1_rendered_and_isolated",
         "w1_capture_ok",
@@ -148,6 +159,15 @@ def verified(serial, records):
     if not d1_captures:
         return False
 
+    # I1: live VirtIO input devices, hardware cursor move, DragMe drag/close, desktop-term help + clean exit.
+    if _I1_CURSOR_RE.search(d1_section) is None:
+        return False
+    if _TERM_STARTED_RE.search(d1_section) is None:
+        return False
+    for marker in ("title=DragMe", "RusticOS Terminal", "help, echo, ls, cat"):
+        if marker not in d1_section:
+            return False
+
     # Browser section after trust load: W1 -> W2 -> W3 -> W4 -> W5.
     post_trust = serial[trust_match.end() :]
     if "\ufffd" in post_trust:
@@ -205,6 +225,7 @@ def verified(serial, records):
             d_vals.get("verified") == 1
             and d_vals.get("gop") == 1
             and d_vals.get("d1") == 1
+            and d_vals.get("i1") == 1
             and d_vals.get("w1") == 1
             and d_vals.get("w2") == 1
             and d_vals.get("w3") == 1

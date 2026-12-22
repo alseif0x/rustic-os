@@ -483,6 +483,15 @@ fn execute_stage(
             m5_cmds::cmd_browse(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "term" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "term: pipelines and redirections are not supported",
+                ));
+            }
+            m5_cmds::cmd_term(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
@@ -511,8 +520,9 @@ fn write_help(out: &mut Vec<u8>) {
         "  net <load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
         "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
-        "  ui <info|windows|open|activate|close|demo|tree|action|capture>  Semantic GUI compositor\n",
+        "  ui <info|cursor|windows|open|activate|close|demo|tree|action|capture>  Semantic GUI compositor\n",
         "  browse <elf> [bg=1] <args>   Launch isolated Ring-3 browser tab over RBus\n",
+        "  term <elf> [bg=1] [args]     Launch interactive graphical terminal over RBus\n",
         "  exit                         Shut down cleanly\n",
     );
     out.extend_from_slice(text.as_bytes());
@@ -696,6 +706,7 @@ fn program_name(program: u64) -> &'static str {
         runtime::NET_SRV => "net-srv",
         runtime::NVME_DRV => "nvme-drv",
         runtime::COMPOSITOR => "compositor",
+        runtime::VIRTIO_INPUT_DRV => "virtio-input-drv",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }
@@ -1074,7 +1085,7 @@ mod tests {
 
     impl SupervisorClient for FakeSup {
         fn info(&mut self) -> Result<[u64; 8], ClientError> {
-            Ok([supervisor::OK, 123, 4096, 13, 13, 3, 2, 0])
+            Ok([supervisor::OK, 123, 4096, 14, 14, 3, 2, 0])
         }
 
         fn process(&mut self, slot: u64) -> Result<[u64; 8], ClientError> {
@@ -1208,6 +1219,16 @@ mod tests {
                     0,
                     1,
                     runtime::COMPOSITOR,
+                ]),
+                13 => Ok([
+                    supervisor::OK,
+                    14,
+                    supervisor::STATE_BLOCKED,
+                    0,
+                    0,
+                    0,
+                    1,
+                    runtime::VIRTIO_INPUT_DRV,
                 ]),
                 _ => Ok([supervisor::OK, 0, 0, 0, 0, 0, 0, 0]),
             }
@@ -1486,6 +1507,7 @@ mod tests {
             "net-srv",
             "nvme-drv",
             "compositor",
+            "virtio-input-drv",
             "disk-app",
         ] {
             assert!(out.contains(name), "missing {name} in:\n{out}");

@@ -39,6 +39,7 @@ pub const VIRTIO_NET_DRV: u64 = 8;
 pub const NET_SRV: u64 = 9;
 pub const NVME_DRV: u64 = 10;
 pub const COMPOSITOR: u64 = 11;
+pub const VIRTIO_INPUT_DRV: u64 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

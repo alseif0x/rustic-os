@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build and test the RusticOS UEFI image from the repository root."""
 import argparse
+from boot_support import gui_launcher
 from boot_support.image import DEFAULT_MEMORY_MIB, MAX_MEMORY_MIB, build, memory_supported
 from boot_support.runner import run, suite
 from boot_support.scenarios import MODES
@@ -8,8 +9,20 @@ from boot_support.scenarios import MODES
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["image", "run", "test"])
+    parser.add_argument("action", choices=["image", "run", "test", "gui"])
     parser.add_argument("--mode", choices=MODES, default="ok")
+    parser.add_argument(
+        "--display",
+        choices=["auto", "gtk", "sdl", "vnc"],
+        default="auto",
+        help="display backend for `gui` action (auto prefers gtk -> sdl -> vnc)",
+    )
+    parser.add_argument(
+        "--vnc-port",
+        type=int,
+        default=5900,
+        help="TCP port for VNC display when using `gui` with vnc backend (default: 5900)",
+    )
     parser.add_argument(
         "--memory",
         type=int,
@@ -21,10 +34,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 1 <= args.timeout <= 120:
         parser.error("timeout must be between 1 and 120 seconds")
-    fixed = args.action == "test" or not memory_supported(args.mode, args.memory)
+    if args.action == "gui" and not 5900 <= args.vnc_port <= 65535:
+        parser.error("--vnc-port must be between 5900 and 65535")
+    effective_mode = "desktop" if args.action == "gui" else args.mode
+    fixed = args.action == "test" or not memory_supported(effective_mode, args.memory)
     if args.memory != DEFAULT_MEMORY_MIB and fixed:
         parser.error(
-            f"--memory {args.memory} is not available for `{args.action} --mode {args.mode}`; "
+            f"--memory {args.memory} is not available for `{args.action} --mode {effective_mode}`; "
             "use tools/memory_profiles_test.py or `run --mode ok|block-*|shell`"
         )
     if args.action == "image":
@@ -35,6 +51,14 @@ if __name__ == "__main__":
         raise SystemExit(
             {"success": 0, "panic": 1, "fatal": 1, "exception": 1, "timeout": 124}.get(
                 result["outcome"], 2
+            )
+        )
+    elif args.action == "gui":
+        raise SystemExit(
+            gui_launcher.run(
+                display=args.display,
+                vnc_port=args.vnc_port,
+                memory=args.memory,
             )
         )
     else:

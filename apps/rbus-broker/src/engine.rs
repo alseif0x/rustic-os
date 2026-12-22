@@ -517,6 +517,14 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     param("h", ParamType::U64, true, "Requested capture height"),
                 ],
             },
+            ActionDesc {
+                name: String::from("cursor"),
+                description: String::from(
+                    "Query live pointer coordinates, button/visibility state, and VirtIO input counters",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
         ],
     });
 
@@ -1008,6 +1016,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "action") => self.exec_ui_action(req),
             ("ui", "poll_event") => self.exec_ui_poll_event(caller, req),
             ("ui", "capture") => self.exec_ui_capture(req),
+            ("ui", "cursor") => self.exec_ui_cursor(),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
@@ -1656,6 +1665,29 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("gop"), Value::Bool(info.gop)),
             (String::from("windows"), Value::U64(info.windows)),
             (String::from("blits"), Value::U64(info.blits)),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    fn exec_ui_cursor(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let cursor = ui.cursor().map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("x"), Value::U64(cursor.x.max(0) as u64)),
+            (String::from("y"), Value::U64(cursor.y.max(0) as u64)),
+            (String::from("left_down"), Value::Bool(cursor.left_down)),
+            (String::from("visible"), Value::Bool(cursor.visible)),
+            (
+                String::from("input_devices"),
+                Value::U64(cursor.input_devices),
+            ),
+            (
+                String::from("events_received"),
+                Value::U64(cursor.events_received),
+            ),
         ]);
         Ok((None, payload, String::from("service:ui")))
     }
@@ -2927,6 +2959,7 @@ mod tests {
                 "action",
                 "poll_event",
                 "capture",
+                "cursor",
             ]
         );
     }
@@ -3722,7 +3755,9 @@ mod tests {
 
     #[test]
     fn ui_service_enforces_authority_owner_isolation_and_capture_denials() {
-        use crate::ui_client::{UiCapture, UiEvent, UiInfo, UiSceneResult, UiWindowSummary};
+        use crate::ui_client::{
+            CursorInfo, UiCapture, UiEvent, UiInfo, UiSceneResult, UiWindowSummary,
+        };
 
         struct MockUi {
             windows: Vec<UiWindowSummary>,
@@ -3937,6 +3972,17 @@ mod tests {
                     distinct_colors: 4,
                 })
             }
+
+            fn cursor(&mut self) -> Result<CursorInfo, UiCallError> {
+                Ok(CursorInfo {
+                    x: 320,
+                    y: 240,
+                    left_down: true,
+                    visible: true,
+                    input_devices: 2,
+                    events_received: 17,
+                })
+            }
         }
 
         const OTHER_TAB: CallerContext = CallerContext {
@@ -4002,6 +4048,48 @@ mod tests {
         assert_eq!(
             info_ok.payload.get("width").and_then(Value::as_u64),
             Some(1024)
+        );
+
+        let cursor_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("cursor"),
+            resource: String::from("service:ui"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let cursor_ok = engine.handle_call(AGENT, &cursor_req, 13);
+        assert_eq!(cursor_ok.status, Ok(()));
+        assert_eq!(
+            cursor_ok.payload.get("x").and_then(Value::as_u64),
+            Some(320)
+        );
+        assert_eq!(
+            cursor_ok.payload.get("y").and_then(Value::as_u64),
+            Some(240)
+        );
+        assert_eq!(
+            cursor_ok.payload.get("left_down").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            cursor_ok.payload.get("visible").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            cursor_ok
+                .payload
+                .get("input_devices")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            cursor_ok
+                .payload
+                .get("events_received")
+                .and_then(Value::as_u64),
+            Some(17)
         );
 
         // AGENT opens window 1 -> owner_pid bound to AGENT.subject.pid.

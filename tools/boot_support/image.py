@@ -122,6 +122,7 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
                 "net-srv",
                 "nvme-drv",
                 "compositor",
+                "virtio-input-drv",
             )
         },
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),

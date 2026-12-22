@@ -159,6 +159,7 @@ impl Manager {
                         | NET_SRV
                         | NVME_DRV
                         | COMPOSITOR
+                        | VIRTIO_INPUT_DRV
                 ) {
                     return Err(Error::Invalid);
                 }

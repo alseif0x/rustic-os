@@ -104,6 +104,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-desktop-term"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+ "rustic-ui",
+]
+
+[[package]]
 name = "rustic-disk-probe"
 version = "0.1.0"
 dependencies = [
@@ -254,6 +262,13 @@ dependencies = [
 
 [[package]]
 name = "rustic-virtio-blk-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-virtio-input-drv"
 version = "0.1.0"
 dependencies = [
  "rustic-sdk",

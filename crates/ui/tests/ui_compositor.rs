@@ -5,10 +5,15 @@
 
 use std::collections::BTreeSet;
 
+use rustic_ui::input::{
+    KEY_1, KEY_A, KEY_BACKSPACE, KEY_ENTER, KEY_ESC, KEY_LEFTSHIFT, KEY_SLASH, KEY_SPACE, KEY_TAB,
+    KEY_UP, REL_X, REL_Y,
+};
 use rustic_ui::{
-    ActionEvent, Color, DamageTracker, Desktop, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_DAMAGE_RECTS,
-    MAX_WINDOWS, PixelFormat, Rect, Role, SemanticNode, SemanticTree, Surface, UiError,
-    WindowChrome, draw_text, lookup_glyph, measure_text,
+    ABS_MAX, ActionEvent, BTN_LEFT, BTN_RIGHT, Color, DamageTracker, Desktop, DesktopOutcome,
+    EV_KEY, EV_REL, EV_SYN, GLYPH_HEIGHT, GLYPH_WIDTH, InputEvent, KeyKind, MAX_DAMAGE_RECTS,
+    MAX_WINDOWS, MouseButton, PixelFormat, Rect, Role, SemanticNode, SemanticTree, Surface,
+    UiError, WindowChrome, decode_evdev, draw_text, evdev_key_to_kind, lookup_glyph, measure_text,
 };
 
 #[test]
@@ -72,16 +77,27 @@ fn multi_window_z_order_activation_close_and_damage() {
     {
         let (surf, dirty) = desktop.render();
         assert!(!dirty.is_empty());
-        // Check title-bar fill (far right inside title bar avoids title text pixels).
+        // Check title-bar fill (left of close button avoids both title text and `[X]` pixels).
         let w1_title = WindowChrome::title_bar_rect(Rect::new(20, 20, 200, 140));
         let w3_title = WindowChrome::title_bar_rect(Rect::new(120, 200, 240, 160));
         assert_eq!(
-            surf.get_pixel(w1_title.right() - 4, w1_title.y + 4),
+            surf.get_pixel(w1_title.right() - 24, w1_title.y + 4),
             Some(Color::TITLE_ACTIVE)
         );
         assert_eq!(
-            surf.get_pixel(w3_title.right() - 4, w3_title.y + 4),
+            surf.get_pixel(w3_title.right() - 24, w3_title.y + 4),
             Some(Color::TITLE_INACTIVE)
+        );
+        // Check `[X]` close button fill colors for active vs inactive windows.
+        let w1_close = WindowChrome::close_button_rect(Rect::new(20, 20, 200, 140));
+        let w3_close = WindowChrome::close_button_rect(Rect::new(120, 200, 240, 160));
+        assert_eq!(
+            surf.get_pixel(w1_close.x + 1, w1_close.y + 1),
+            Some(WindowChrome::CLOSE_BUTTON_ACTIVE)
+        );
+        assert_eq!(
+            surf.get_pixel(w3_close.x + 1, w3_close.y + 1),
+            Some(WindowChrome::CLOSE_BUTTON_INACTIVE)
         );
     }
 
@@ -535,4 +551,378 @@ fn linear_framebuffer_bgrx32_and_rgbx32_blitting_and_alpha() {
     assert_eq!(surf.get_pixel(1, 1), Some(Color::WHITE));
     assert_eq!(surf.get_pixel(2, 2), Some(Color::WHITE));
     assert_eq!(surf.get_pixel(3, 3), Some(Color::rgb(0x10, 0x20, 0x30)));
+}
+
+#[test]
+fn evdev_decoding_qwerty_and_pointer_clamp() {
+    assert_eq!(decode_evdev(EV_SYN, 0, 0), None);
+    assert_eq!(
+        decode_evdev(EV_KEY, BTN_LEFT, 1),
+        Some(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, BTN_LEFT, 0),
+        Some(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        })
+    );
+    assert_eq!(decode_evdev(EV_KEY, BTN_LEFT, 2), None);
+    assert_eq!(
+        decode_evdev(EV_KEY, BTN_RIGHT, 1),
+        Some(InputEvent::PointerButton {
+            button: MouseButton::Right,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, KEY_A, 1),
+        Some(InputEvent::Key {
+            code: KEY_A,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, KEY_A, 2),
+        Some(InputEvent::Key {
+            code: KEY_A,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_KEY, KEY_A, 0),
+        Some(InputEvent::Key {
+            code: KEY_A,
+            pressed: false,
+        })
+    );
+    assert_eq!(
+        decode_evdev(EV_REL, REL_X, (-12i32) as u32),
+        Some(InputEvent::PointerMoveRel { dx: -12, dy: 0 })
+    );
+    assert_eq!(
+        decode_evdev(EV_REL, REL_Y, 9),
+        Some(InputEvent::PointerMoveRel { dx: 0, dy: 9 })
+    );
+
+    assert_eq!(evdev_key_to_kind(KEY_A, false), Some(KeyKind::Char('a')));
+    assert_eq!(evdev_key_to_kind(KEY_A, true), Some(KeyKind::Char('A')));
+    assert_eq!(evdev_key_to_kind(KEY_1, false), Some(KeyKind::Char('1')));
+    assert_eq!(evdev_key_to_kind(KEY_1, true), Some(KeyKind::Char('!')));
+    assert_eq!(evdev_key_to_kind(KEY_SLASH, true), Some(KeyKind::Char('?')));
+    assert_eq!(
+        evdev_key_to_kind(KEY_SPACE, false),
+        Some(KeyKind::Char(' '))
+    );
+    assert_eq!(evdev_key_to_kind(KEY_ENTER, false), Some(KeyKind::Enter));
+    assert_eq!(
+        evdev_key_to_kind(KEY_BACKSPACE, false),
+        Some(KeyKind::Backspace)
+    );
+    assert_eq!(evdev_key_to_kind(KEY_TAB, false), Some(KeyKind::Tab));
+    assert_eq!(evdev_key_to_kind(KEY_ESC, false), Some(KeyKind::Escape));
+    assert_eq!(evdev_key_to_kind(KEY_UP, false), Some(KeyKind::Up));
+    assert_eq!(evdev_key_to_kind(KEY_LEFTSHIFT, true), None);
+
+    // Pointer move abs + rel clamping and arrow cursor rendering without polluting captures.
+    let mut desktop = Desktop::new(640, 480);
+    assert!(!desktop.pointer().visible);
+    let _ = desktop.handle_input(InputEvent::PointerMoveAbs {
+        x_norm: ABS_MAX,
+        y_norm: ABS_MAX,
+    });
+    assert_eq!((desktop.pointer().x, desktop.pointer().y), (639, 479));
+    assert!(desktop.pointer().visible);
+
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel { dx: 50, dy: 50 });
+    assert_eq!((desktop.pointer().x, desktop.pointer().y), (639, 479));
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: -1000,
+        dy: -1000,
+    });
+    assert_eq!((desktop.pointer().x, desktop.pointer().y), (0, 0));
+
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel { dx: 100, dy: 80 });
+    let (surf, dirty) = desktop.render();
+    assert!(!dirty.is_empty());
+    // Cursor tip at (100, 80) is black outline; interior at (101, 82) is white fill.
+    assert_eq!(surf.get_pixel(100, 80), Some(Color::BLACK));
+    assert_eq!(surf.get_pixel(101, 82), Some(Color::WHITE));
+}
+
+#[test]
+fn interactive_drag_close_taskbar_pills_and_keyboard_routing() {
+    let mut desktop = Desktop::new(640, 480);
+
+    // Window 1: Form with TextInput and Button.
+    let w1_bounds = Rect::new(40, 40, 260, 180);
+    let w1 = desktop
+        .open_window(10, String::from("Form"), w1_bounds)
+        .expect("open w1");
+    let client1 = desktop.window(w1).unwrap().client_rect();
+    let mut tree1 = SemanticTree::for_window("Form", client1);
+    let input_id = tree1.add_node(
+        0,
+        SemanticNode {
+            actions: vec![
+                String::from("focus"),
+                String::from("set_value"),
+                String::from("submit"),
+            ],
+            ..SemanticNode::new(0, Role::TextInput, "Query", Rect::new(10, 10, 180, 28))
+        },
+    );
+    let btn_id = tree1.add_node(
+        0,
+        SemanticNode {
+            text: String::from("Go"),
+            actions: vec![String::from("focus"), String::from("click")],
+            ..SemanticNode::new(0, Role::Button, "Go", Rect::new(10, 48, 80, 28))
+        },
+    );
+    desktop.set_window_tree(w1, tree1).expect("set tree1");
+
+    // Window 2: Raw terminal window (no TextInput, receives raw `"key"` actions).
+    let w2_bounds = Rect::new(320, 60, 260, 180);
+    let w2 = desktop
+        .open_window(20, String::from("Terminal"), w2_bounds)
+        .expect("open w2");
+    assert_eq!(desktop.active_window_id(), Some(w2));
+
+    // Type 'a' + Shift+'a' + Enter into active raw terminal window -> raw `"key"` events.
+    let ev_a = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    assert_eq!(
+        ev_a,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w2,
+            node_id: 0,
+            action: String::from("key"),
+            arg: String::from("a"),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: true,
+    });
+    let ev_upper = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    assert_eq!(
+        ev_upper,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w2,
+            node_id: 0,
+            action: String::from("key"),
+            arg: String::from("A"),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: false,
+    });
+    let ev_enter = desktop.handle_input(InputEvent::Key {
+        code: KEY_ENTER,
+        pressed: true,
+    });
+    assert_eq!(
+        ev_enter,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w2,
+            node_id: 0,
+            action: String::from("key"),
+            arg: String::from("Enter"),
+        })]
+    );
+
+    // Click taskbar pill for w1 -> activates w1.
+    let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 pill");
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: pill1.x + 10,
+        dy: pill1.y + 6,
+    });
+    let act_outcomes = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(act_outcomes, vec![DesktopOutcome::WindowActivated(w1)]);
+    assert_eq!(desktop.active_window_id(), Some(w1));
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+
+    // Click inside TextInput of w1, type 'a', Backspace, type 'a', Enter -> set_value / submit.
+    let input_abs_x = client1.x + 20;
+    let input_abs_y = client1.y + 20;
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: input_abs_x - cur.x,
+        dy: input_abs_y - cur.y,
+    });
+    let click_in = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(
+        click_in,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("click"),
+            arg: String::new(),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+
+    let typed = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    assert_eq!(
+        typed,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("set_value"),
+            arg: String::from("a"),
+        })]
+    );
+    let bs = desktop.handle_input(InputEvent::Key {
+        code: KEY_BACKSPACE,
+        pressed: true,
+    });
+    assert_eq!(
+        bs,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("set_value"),
+            arg: String::new(),
+        })]
+    );
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_A,
+        pressed: true,
+    });
+    let submitted = desktop.handle_input(InputEvent::Key {
+        code: KEY_ENTER,
+        pressed: true,
+    });
+    assert_eq!(
+        submitted,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: input_id,
+            action: String::from("submit"),
+            arg: String::from("a"),
+        })]
+    );
+
+    // Tab advances focus to Button, Enter clicks Button.
+    let tabbed = desktop.handle_input(InputEvent::Key {
+        code: KEY_TAB,
+        pressed: true,
+    });
+    assert_eq!(
+        tabbed,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: btn_id,
+            action: String::from("focus"),
+            arg: String::new(),
+        })]
+    );
+    let enter_btn = desktop.handle_input(InputEvent::Key {
+        code: KEY_ENTER,
+        pressed: true,
+    });
+    assert_eq!(
+        enter_btn,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: btn_id,
+            action: String::from("click"),
+            arg: String::new(),
+        })]
+    );
+
+    // Drag w1 by its title bar by (+50, +30) -> window moves cleanly and clamps to screen.
+    let title1 = WindowChrome::title_bar_rect(w1_bounds);
+    let grab_x = title1.x + 20;
+    let grab_y = title1.y + 10;
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: grab_x - cur.x,
+        dy: grab_y - cur.y,
+    });
+    let grab = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(grab, vec![DesktopOutcome::WindowActivated(w1)]);
+
+    let dragged = desktop.handle_input(InputEvent::PointerMoveRel { dx: 50, dy: 30 });
+    assert_eq!(
+        dragged,
+        vec![DesktopOutcome::WindowMoved {
+            id: w1,
+            x: 90,
+            y: 70,
+        }]
+    );
+    assert_eq!(
+        desktop.window(w1).unwrap().bounds,
+        Rect::new(90, 70, 260, 180)
+    );
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+
+    // Authorized capture remains deterministic even with cursor visible directly over the window!
+    let moved_bounds = desktop.window(w1).unwrap().bounds;
+    let cap_a = desktop
+        .capture_authorized_region(w1, moved_bounds, Rect::new(94, 98, 120, 60))
+        .expect("capture under cursor");
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel { dx: 200, dy: 200 });
+    let cap_b = desktop
+        .capture_authorized_region(w1, moved_bounds, Rect::new(94, 98, 120, 60))
+        .expect("capture away from cursor");
+    assert_eq!(cap_a.fnv1a_hash, cap_b.fnv1a_hash);
+
+    // Click `[X]` close button on w1 -> closes window and emits Action("close") + WindowClosed!
+    let close1 = WindowChrome::close_button_rect(moved_bounds);
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: (close1.x + 4) - cur.x,
+        dy: (close1.y + 4) - cur.y,
+    });
+    let closed = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(
+        closed,
+        vec![
+            DesktopOutcome::Action(ActionEvent {
+                window_id: w1,
+                node_id: 0,
+                action: String::from("close"),
+                arg: String::new(),
+            }),
+            DesktopOutcome::WindowClosed(w1),
+        ]
+    );
+    assert!(desktop.window(w1).is_none());
+    assert_eq!(desktop.active_window_id(), Some(w2));
 }

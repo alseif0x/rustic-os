@@ -122,6 +122,17 @@ pub struct UiCapture {
     pub distinct_colors: u32,
 }
 
+/// Live pointer cursor and VirtIO input telemetry returned by [`UiBackend::cursor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorInfo {
+    pub x: i32,
+    pub y: i32,
+    pub left_down: bool,
+    pub visible: bool,
+    pub input_devices: u64,
+    pub events_received: u64,
+}
+
 /// Abstract UI compositor backend consumed by [`crate::engine::BrokerEngine`].
 ///
 /// Backed by `CompositorClient` over Ring-3 IPC to `apps/compositor` on guest targets,
@@ -180,6 +191,7 @@ pub trait UiBackend {
         w: u32,
         h: u32,
     ) -> Result<UiCapture, UiCallError>;
+    fn cursor(&mut self) -> Result<CursorInfo, UiCallError>;
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -195,6 +207,7 @@ pub const UI_OP_DISPATCH_ACTION: u64 = 9;
 pub const UI_OP_POLL_EVENT: u64 = 10;
 pub const UI_OP_CAPTURE: u64 = 11;
 pub const UI_OP_EXIT: u64 = 12;
+pub const UI_OP_CURSOR: u64 = 13;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -1020,6 +1033,26 @@ mod guest {
                 hash: reply[1],
                 non_bg_pixels,
                 distinct_colors,
+            })
+        }
+
+        fn cursor(&mut self) -> Result<CursorInfo, UiCallError> {
+            let reply = self.rpc([UI_OP_CURSOR, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            let x = i32::try_from(reply[1])
+                .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let y = i32::try_from(reply[2])
+                .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let flags = reply[3];
+            Ok(CursorInfo {
+                x,
+                y,
+                left_down: (flags & (1 << 0)) != 0,
+                visible: (flags & (1 << 1)) != 0,
+                input_devices: reply[4],
+                events_received: reply[5],
             })
         }
     }

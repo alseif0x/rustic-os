@@ -2,15 +2,23 @@
 //! Multi-window semantic-first compositor, window chrome rendering, action dispatch,
 //! and strictly bounded authorized visual capture (`ADR-0006`, `R09`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::color::Color;
-use crate::font::{GLYPH_HEIGHT, draw_text};
+use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, draw_text};
+use crate::input::{
+    ABS_MAX, CURSOR_H, CURSOR_W, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT,
+    KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KeyKind, Modifiers, MouseButton, PointerState,
+    draw_cursor, evdev_key_to_kind,
+};
 use crate::semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
+
+const TASKBAR_PILL_START_X: i32 = 84;
+const TASKBAR_PILL_WIDTH: u32 = 120;
+const TASKBAR_PILL_GAP: i32 = 4;
 
 /// Maximum simultaneous windows managed by a [`Desktop`].
 pub const MAX_WINDOWS: usize = 16;
@@ -54,6 +62,10 @@ impl WindowChrome {
     pub const STATUS_BAR_HEIGHT: u32 = 24;
     /// Width in pixels of each window's outer border.
     pub const BORDER_WIDTH: u32 = 2;
+    /// Active close button fill color (`#D9534F`).
+    pub const CLOSE_BUTTON_ACTIVE: Color = Color::rgb(0xD9, 0x53, 0x4F);
+    /// Inactive close button fill color (muted gray).
+    pub const CLOSE_BUTTON_INACTIVE: Color = Color::rgb(0x52, 0x5F, 0x6E);
 
     /// Computes the title bar rectangle inside `window_bounds`.
     pub const fn title_bar_rect(window_bounds: Rect) -> Rect {
@@ -71,6 +83,34 @@ impl WindowChrome {
             inner_w,
             bar_h,
         )
+    }
+
+    /// Computes the `[X]` close button rectangle inside the window's title bar.
+    pub const fn close_button_rect(window_bounds: Rect) -> Rect {
+        let title_bar = Self::title_bar_rect(window_bounds);
+        if title_bar.w < 4 || title_bar.h < 4 {
+            return Rect::new(title_bar.x, title_bar.y, 0, 0);
+        }
+        let btn_w = if title_bar.w >= 22 {
+            18
+        } else {
+            title_bar.w.saturating_sub(2)
+        };
+        let btn_h = if title_bar.h >= 21 {
+            18
+        } else {
+            title_bar.h.saturating_sub(2)
+        };
+        let raw_x = title_bar.right().saturating_sub(btn_w as i32 + 2);
+        let x = if raw_x < title_bar.x {
+            title_bar.x
+        } else {
+            raw_x
+        };
+        let y = title_bar
+            .y
+            .saturating_add_unsigned(title_bar.h.saturating_sub(btn_h) / 2);
+        Rect::new(x, y, btn_w, btn_h)
     }
 
     /// Computes the client content rectangle below the title bar and inside the border.
@@ -95,6 +135,15 @@ pub struct ActionEvent {
     pub node_id: NodeId,
     pub action: String,
     pub arg: String,
+}
+
+/// Structured outcome emitted by [`Desktop::handle_input`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopOutcome {
+    Action(ActionEvent),
+    WindowClosed(WindowId),
+    WindowMoved { id: WindowId, x: i32, y: i32 },
+    WindowActivated(WindowId),
 }
 
 /// Lightweight metadata snapshot returned by [`Desktop::list_windows`].
@@ -137,6 +186,10 @@ pub struct Desktop {
     next_window_id: WindowId,
     damage: DamageTracker,
     last_damage: Vec<Rect>,
+    pointer: PointerState,
+    modifiers: Modifiers,
+    drag: Option<(WindowId, i32, i32)>,
+    cursor_prev_rect: Option<Rect>,
 }
 
 impl Desktop {
@@ -151,7 +204,21 @@ impl Desktop {
             next_window_id: 1,
             damage,
             last_damage: Vec::new(),
+            pointer: PointerState::default(),
+            modifiers: Modifiers::default(),
+            drag: None,
+            cursor_prev_rect: None,
         }
+    }
+
+    /// Returns the current software pointer state.
+    pub const fn pointer(&self) -> PointerState {
+        self.pointer
+    }
+
+    /// Returns the current keyboard modifier state.
+    pub const fn modifiers(&self) -> Modifiers {
+        self.modifiers
     }
 
     /// Returns desktop width in pixels.
@@ -280,6 +347,9 @@ impl Desktop {
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
         let removed = self.windows.remove(pos);
+        if self.drag.is_some_and(|(drag_id, _, _)| drag_id == id) {
+            self.drag = None;
+        }
         self.mark_clamped_dirty(removed.bounds);
 
         let next_bounds = if removed.active {
@@ -300,6 +370,342 @@ impl Desktop {
 
         self.mark_clamped_dirty(self.status_bar_rect());
         Ok(())
+    }
+
+    /// Moves window `id` to `(x, y)`, clamping so its title bar stays reachable on screen.
+    pub fn move_window(&mut self, id: WindowId, x: i32, y: i32) -> Result<(), UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let max_x = self.surface.width().saturating_sub(40) as i32;
+        let max_y = self.surface.height().saturating_sub(48) as i32;
+        let clamped_x = x.clamp(0, max_x);
+        let clamped_y = y.clamp(0, max_y);
+        let old_bounds = self.windows[pos].bounds;
+        if old_bounds.x == clamped_x && old_bounds.y == clamped_y {
+            return Ok(());
+        }
+        self.windows[pos].bounds.x = clamped_x;
+        self.windows[pos].bounds.y = clamped_y;
+        let new_bounds = self.windows[pos].bounds;
+        self.mark_clamped_dirty(old_bounds);
+        self.mark_clamped_dirty(new_bounds);
+        Ok(())
+    }
+
+    /// Returns the taskbar pill rectangle for open window `id`, if visible in the bottom bar.
+    pub fn taskbar_pill_rect(&self, id: WindowId) -> Option<Rect> {
+        self.taskbar_pills()
+            .into_iter()
+            .find(|&(win_id, _)| win_id == id)
+            .map(|(_, rect)| rect)
+    }
+
+    /// Processes a normalized pointer or keyboard [`InputEvent`], updating focus, window drag,
+    /// close/taskbar chrome, semantic controls, and dirty damage, and returns all emitted outcomes.
+    pub fn handle_input(&mut self, event: InputEvent) -> Vec<DesktopOutcome> {
+        let mut outcomes = Vec::new();
+        match event {
+            InputEvent::PointerMoveAbs { x_norm, y_norm } => {
+                let max_x = self.surface.width().saturating_sub(1);
+                let max_y = self.surface.height().saturating_sub(1);
+                let norm_x = u64::from(x_norm.min(ABS_MAX));
+                let norm_y = u64::from(y_norm.min(ABS_MAX));
+                let px = ((norm_x * u64::from(max_x)) / u64::from(ABS_MAX)) as i32;
+                let py = ((norm_y * u64::from(max_y)) / u64::from(ABS_MAX)) as i32;
+                self.update_pointer_pos(px, py, &mut outcomes);
+            }
+            InputEvent::PointerMoveRel { dx, dy } => {
+                let max_x = self.surface.width().saturating_sub(1) as i32;
+                let max_y = self.surface.height().saturating_sub(1) as i32;
+                let px = self.pointer.x.saturating_add(dx).clamp(0, max_x);
+                let py = self.pointer.y.saturating_add(dy).clamp(0, max_y);
+                self.update_pointer_pos(px, py, &mut outcomes);
+            }
+            InputEvent::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+            } => {
+                self.pointer.left_down = true;
+                self.pointer.visible = true;
+                self.mark_cursor_dirty();
+                let (px, py) = (self.pointer.x, self.pointer.y);
+
+                // 1. Check taskbar window pills along the bottom status bar.
+                if self.status_bar_rect().contains_point(px, py) {
+                    for (win_id, pill_rect) in self.taskbar_pills() {
+                        if pill_rect.contains_point(px, py) {
+                            if self.activate_window(win_id).is_ok() {
+                                outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                            }
+                            return outcomes;
+                        }
+                    }
+                    return outcomes;
+                }
+
+                // 2. Hit-test visible windows top-to-bottom.
+                let hit = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.visible && w.bounds.contains_point(px, py))
+                    .map(|w| (w.id, w.bounds));
+
+                if let Some((win_id, win_bounds)) = hit {
+                    if WindowChrome::close_button_rect(win_bounds).contains_point(px, py) {
+                        if self.close_window(win_id).is_ok() {
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: win_id,
+                                node_id: 0,
+                                action: String::from("close"),
+                                arg: String::new(),
+                            }));
+                            outcomes.push(DesktopOutcome::WindowClosed(win_id));
+                        }
+                    } else if WindowChrome::title_bar_rect(win_bounds).contains_point(px, py) {
+                        if self.activate_window(win_id).is_ok() {
+                            self.drag = Some((
+                                win_id,
+                                px.saturating_sub(win_bounds.x),
+                                py.saturating_sub(win_bounds.y),
+                            ));
+                            outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                        }
+                    } else {
+                        let was_active = self.active_window_id() == Some(win_id);
+                        if self.activate_window(win_id).is_ok() && !was_active {
+                            outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                        }
+                        let client = WindowChrome::client_rect(win_bounds);
+                        if client.contains_point(px, py) {
+                            let cx = px.saturating_sub(client.x);
+                            let cy = py.saturating_sub(client.y);
+                            let hit_node = self
+                                .window(win_id)
+                                .and_then(|w| hit_test_node(&w.tree, cx, cy));
+                            if let Some(node_id) = hit_node {
+                                let mut focus_updated = false;
+                                if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id)
+                                    && win.tree.set_focus(node_id)
+                                {
+                                    focus_updated = true;
+                                }
+                                if focus_updated {
+                                    self.mark_clamped_dirty(win_bounds);
+                                }
+                                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                    window_id: win_id,
+                                    node_id,
+                                    action: String::from("click"),
+                                    arg: String::new(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            InputEvent::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+            } => {
+                self.pointer.left_down = false;
+                self.drag = None;
+            }
+            InputEvent::PointerButton { pressed, .. } => {
+                if pressed {
+                    self.pointer.visible = true;
+                    self.mark_cursor_dirty();
+                }
+            }
+            InputEvent::Key { code, pressed } => {
+                match code {
+                    KEY_LEFTSHIFT | KEY_RIGHTSHIFT => {
+                        self.modifiers.shift = pressed;
+                        return outcomes;
+                    }
+                    KEY_LEFTCTRL | KEY_RIGHTCTRL => {
+                        self.modifiers.ctrl = pressed;
+                        return outcomes;
+                    }
+                    KEY_LEFTALT | KEY_RIGHTALT => {
+                        self.modifiers.alt = pressed;
+                        return outcomes;
+                    }
+                    _ => {}
+                }
+                if !pressed {
+                    return outcomes;
+                }
+                let Some(win_id) = self.active_window_id() else {
+                    return outcomes;
+                };
+                let Some(kind) = evdev_key_to_kind(code, self.modifiers.shift) else {
+                    return outcomes;
+                };
+                match kind {
+                    KeyKind::Tab => {
+                        if let Ok(Some(focused_id)) = self.focus_next(win_id) {
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: win_id,
+                                node_id: focused_id,
+                                action: String::from("focus"),
+                                arg: String::new(),
+                            }));
+                        } else {
+                            let node_id = self
+                                .window(win_id)
+                                .and_then(|w| w.tree.focused_node())
+                                .unwrap_or(0);
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: win_id,
+                                node_id,
+                                action: String::from("key"),
+                                arg: String::from("Tab"),
+                            }));
+                        }
+                    }
+                    KeyKind::Backspace => {
+                        let mut dirty_bounds = None;
+                        let event =
+                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
+                                let focused = win.tree.focused_node();
+                                if let Some(node_id) = focused
+                                    && let Some(node) = win.tree.get_mut(node_id)
+                                    && node.role == Role::TextInput
+                                {
+                                    node.value.pop();
+                                    let new_val = node.value.clone();
+                                    dirty_bounds = Some(win.bounds);
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("set_value"),
+                                        arg: new_val,
+                                    })
+                                } else {
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: focused.unwrap_or(0),
+                                        action: String::from("key"),
+                                        arg: String::from("Backspace"),
+                                    })
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(bounds) = dirty_bounds {
+                            self.mark_clamped_dirty(bounds);
+                        }
+                        if let Some(ev) = event {
+                            outcomes.push(DesktopOutcome::Action(ev));
+                        }
+                    }
+                    KeyKind::Enter => {
+                        if let Some(win) = self.windows.iter().find(|w| w.id == win_id) {
+                            let focused = win.tree.focused_node();
+                            let ev = if let Some(node_id) = focused
+                                && let Some(node) = win.tree.get(node_id)
+                            {
+                                match node.role {
+                                    Role::Button => ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("click"),
+                                        arg: String::new(),
+                                    },
+                                    Role::TextInput => ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("submit"),
+                                        arg: node.value.clone(),
+                                    },
+                                    _ => ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("key"),
+                                        arg: String::from("Enter"),
+                                    },
+                                }
+                            } else {
+                                ActionEvent {
+                                    window_id: win_id,
+                                    node_id: 0,
+                                    action: String::from("key"),
+                                    arg: String::from("Enter"),
+                                }
+                            };
+                            outcomes.push(DesktopOutcome::Action(ev));
+                        }
+                    }
+                    KeyKind::Char(ch) => {
+                        let mut dirty_bounds = None;
+                        let event =
+                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
+                                let focused = win.tree.focused_node();
+                                if let Some(node_id) = focused
+                                    && let Some(node) = win.tree.get_mut(node_id)
+                                    && node.role == Role::TextInput
+                                {
+                                    node.value.push(ch);
+                                    let new_val = node.value.clone();
+                                    dirty_bounds = Some(win.bounds);
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("set_value"),
+                                        arg: new_val,
+                                    })
+                                } else {
+                                    let mut s = String::new();
+                                    s.push(ch);
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: focused.unwrap_or(0),
+                                        action: String::from("key"),
+                                        arg: s,
+                                    })
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(bounds) = dirty_bounds {
+                            self.mark_clamped_dirty(bounds);
+                        }
+                        if let Some(ev) = event {
+                            outcomes.push(DesktopOutcome::Action(ev));
+                        }
+                    }
+                    KeyKind::Escape
+                    | KeyKind::Up
+                    | KeyKind::Down
+                    | KeyKind::Left
+                    | KeyKind::Right => {
+                        let label = match kind {
+                            KeyKind::Escape => "Escape",
+                            KeyKind::Up => "Up",
+                            KeyKind::Down => "Down",
+                            KeyKind::Left => "Left",
+                            KeyKind::Right => "Right",
+                            _ => "",
+                        };
+                        let node_id = self
+                            .window(win_id)
+                            .and_then(|w| w.tree.focused_node())
+                            .unwrap_or(0);
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: win_id,
+                            node_id,
+                            action: String::from("key"),
+                            arg: String::from(label),
+                        }));
+                    }
+                }
+            }
+        }
+        outcomes
     }
 
     /// Toggles a window's visibility, updating active window promotion and damage.
@@ -490,6 +896,17 @@ impl Desktop {
             }
         }
         self.render_status_bar();
+        if self.pointer.visible {
+            draw_cursor(&mut self.surface, self.pointer.x, self.pointer.y);
+            self.cursor_prev_rect = Some(Rect::new(
+                self.pointer.x,
+                self.pointer.y,
+                CURSOR_W,
+                CURSOR_H,
+            ));
+        } else {
+            self.cursor_prev_rect = None;
+        }
 
         (&self.surface, &self.last_damage)
     }
@@ -551,6 +968,66 @@ impl Desktop {
         }
     }
 
+    fn mark_cursor_dirty(&mut self) {
+        if let Some(prev) = self.cursor_prev_rect {
+            self.mark_clamped_dirty(prev);
+        }
+        if self.pointer.visible {
+            self.mark_clamped_dirty(Rect::new(
+                self.pointer.x,
+                self.pointer.y,
+                CURSOR_W,
+                CURSOR_H,
+            ));
+        }
+    }
+
+    fn update_pointer_pos(&mut self, px: i32, py: i32, outcomes: &mut Vec<DesktopOutcome>) {
+        if let Some(prev) = self.cursor_prev_rect {
+            self.mark_clamped_dirty(prev);
+        }
+        self.pointer.x = px;
+        self.pointer.y = py;
+        self.pointer.visible = true;
+        self.mark_clamped_dirty(Rect::new(px, py, CURSOR_W, CURSOR_H));
+
+        if let Some((win_id, off_x, off_y)) = self.drag {
+            let target_x = px.saturating_sub(off_x);
+            let target_y = py.saturating_sub(off_y);
+            if self.move_window(win_id, target_x, target_y).is_ok()
+                && let Some(win) = self.window(win_id)
+            {
+                outcomes.push(DesktopOutcome::WindowMoved {
+                    id: win_id,
+                    x: win.bounds.x,
+                    y: win.bounds.y,
+                });
+            }
+        }
+    }
+
+    fn taskbar_pills(&self) -> Vec<(WindowId, Rect)> {
+        let bar = self.status_bar_rect();
+        if bar.is_empty() || bar.h < 4 {
+            return Vec::new();
+        }
+        let mut ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
+        ids.sort_unstable();
+        let pill_h = bar.h.saturating_sub(4);
+        let pill_y = bar.y.saturating_add(2);
+        let mut x = bar.x.saturating_add(TASKBAR_PILL_START_X);
+        let mut pills = Vec::with_capacity(ids.len());
+        for id in ids {
+            let right = x.saturating_add_unsigned(TASKBAR_PILL_WIDTH);
+            if right > bar.right() {
+                break;
+            }
+            pills.push((id, Rect::new(x, pill_y, TASKBAR_PILL_WIDTH, pill_h)));
+            x = right.saturating_add(TASKBAR_PILL_GAP);
+        }
+        pills
+    }
+
     fn render_status_bar(&mut self) {
         let bar = self.status_bar_rect();
         if bar.is_empty() {
@@ -560,14 +1037,6 @@ impl Desktop {
         self.surface
             .fill_rect(Rect::new(bar.x, bar.y, bar.w, 1), Color::BORDER_INACTIVE);
 
-        let visible_count = self.windows.iter().filter(|w| w.visible).count();
-        let active_title = self
-            .windows
-            .iter()
-            .rev()
-            .find(|w| w.visible && w.active)
-            .map_or("none", |w| w.title.as_str());
-        let label = format!("RusticOS | Windows: {visible_count} | Active: {active_title}");
         let text_y = bar
             .y
             .saturating_add_unsigned(bar.h.saturating_sub(GLYPH_HEIGHT) / 2);
@@ -575,11 +1044,83 @@ impl Desktop {
             &mut self.surface,
             bar.x.saturating_add(8),
             text_y,
-            Color::TEXT_MUTED,
-            &label,
+            Color::TEXT_PRIMARY,
+            "RusticOS",
             Some(bar),
         );
+
+        if self.windows.is_empty() {
+            let _ = draw_text(
+                &mut self.surface,
+                bar.x.saturating_add(TASKBAR_PILL_START_X),
+                text_y,
+                Color::TEXT_MUTED,
+                "| Ready",
+                Some(bar),
+            );
+            return;
+        }
+
+        let pills = self.taskbar_pills();
+        for (win_id, pill_rect) in pills {
+            let Some(win) = self.windows.iter().find(|w| w.id == win_id) else {
+                continue;
+            };
+            let (fill, border, fg) = if win.active {
+                (
+                    Color::TITLE_ACTIVE,
+                    Color::BORDER_ACTIVE,
+                    Color::TEXT_PRIMARY,
+                )
+            } else {
+                (
+                    Color::TITLE_INACTIVE,
+                    Color::BORDER_INACTIVE,
+                    Color::TEXT_MUTED,
+                )
+            };
+            self.surface.fill_rect(pill_rect, fill);
+            self.surface.draw_rect_outline(pill_rect, 1, border);
+            let clip = Rect::new(
+                pill_rect.x.saturating_add(4),
+                pill_rect.y,
+                pill_rect.w.saturating_sub(8),
+                pill_rect.h,
+            );
+            if !clip.is_empty() {
+                let pill_text_y = pill_rect
+                    .y
+                    .saturating_add_unsigned(pill_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+                let _ = draw_text(
+                    &mut self.surface,
+                    pill_rect.x.saturating_add(6),
+                    pill_text_y,
+                    fg,
+                    &win.title,
+                    Some(clip),
+                );
+            }
+        }
     }
+}
+
+fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {
+    let mut best_interactive: Option<NodeId> = None;
+    let mut best_fallback: Option<NodeId> = None;
+    for id in tree.ordered_ids() {
+        let Some(node) = tree.get(id) else {
+            continue;
+        };
+        if !node.bounds.contains_point(cx, cy) {
+            continue;
+        }
+        if matches!(node.role, Role::Button | Role::TextInput | Role::Link) || node.is_focusable() {
+            best_interactive = Some(id);
+        } else {
+            best_fallback = Some(id);
+        }
+    }
+    best_interactive.or(best_fallback)
 }
 
 fn validate_window_bounds(bounds: Rect) -> Result<(), UiError> {
@@ -620,17 +1161,41 @@ fn render_window_into(target: &mut Surface, win: &Window, offset_x: i32, offset_
     let title_rect = WindowChrome::title_bar_rect(win_rect);
     if !title_rect.is_empty() {
         target.fill_rect(title_rect, title_color);
+        let close_rect = WindowChrome::close_button_rect(win_rect);
+        let title_clip_w = if !close_rect.is_empty() && close_rect.x > title_rect.x {
+            (close_rect.x - title_rect.x) as u32
+        } else {
+            title_rect.w
+        };
+        let title_clip = Rect::new(title_rect.x, title_rect.y, title_clip_w, title_rect.h);
         let text_y = title_rect
             .y
             .saturating_add_unsigned(title_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-        let _ = draw_text(
-            target,
-            title_rect.x.saturating_add(6),
-            text_y,
-            Color::TEXT_PRIMARY,
-            &win.title,
-            Some(title_rect),
-        );
+        if !title_clip.is_empty() {
+            let _ = draw_text(
+                target,
+                title_rect.x.saturating_add(6),
+                text_y,
+                Color::TEXT_PRIMARY,
+                &win.title,
+                Some(title_clip),
+            );
+        }
+        if !close_rect.is_empty() {
+            let close_bg = if win.active {
+                WindowChrome::CLOSE_BUTTON_ACTIVE
+            } else {
+                WindowChrome::CLOSE_BUTTON_INACTIVE
+            };
+            target.fill_rect(close_rect, close_bg);
+            let gx = close_rect
+                .x
+                .saturating_add_unsigned(close_rect.w.saturating_sub(GLYPH_WIDTH) / 2);
+            let gy = close_rect
+                .y
+                .saturating_add_unsigned(close_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let _ = draw_text(target, gx, gy, Color::WHITE, "X", Some(close_rect));
+        }
     }
 
     let client_rect = WindowChrome::client_rect(win_rect);

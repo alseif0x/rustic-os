@@ -20,6 +20,7 @@ members = [
     "apps/virtio-vsock-drv",
     "apps/virtio-rng-drv",
     "apps/virtio-net-drv",
+    "apps/virtio-input-drv",
     "apps/nvme-drv",
     "apps/vfs-srv",
     "apps/rbus-broker",
@@ -30,6 +31,7 @@ members = [
     "apps/edit",
     "apps/guest-agent",
     "apps/browser-tab",
+    "apps/desktop-term",
     "tools/xtask",
     "tools/mkfs",
 ]

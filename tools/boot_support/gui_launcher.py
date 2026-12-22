@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Interactive graphical RusticOS desktop launcher (`python3 tools/boot.py gui`)."""
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import environment
+from . import desktop_runner, image, net_runner, rbus_runner, shell_runner, vfs_runner
+
+ROOT = environment.ROOT
+SMP_CPUS = 2
+SHELL_PROMPT = shell_runner.SHELL_PROMPT
+DISK_SIZE_MIB = vfs_runner.DISK_SIZE_MIB
+BOOTSTRAP_TIMEOUT_SECS = 45.0
+
+WELCOME_REL_PATH = "work/welcome.txt"
+WELCOME_TEXT = (
+    "Welcome to RusticOS Interactive Desktop!\n"
+    "Try 'ls /work', 'cat /work/welcome.txt', or click the Notes window.\n"
+)
+
+
+def detect_display_backends(help_text):
+    """Parse `qemu-system-x86_64 -display help` output into a set of backend names."""
+    backends = set()
+    for raw in help_text.splitlines():
+        line = raw.strip()
+        if not line or ":" in line:
+            continue
+        token = line.split()[0].lower()
+        if token.replace("-", "").isalnum():
+            backends.add(token)
+    return backends
+
+
+def query_display_backends(qemu_bin="qemu-system-x86_64"):
+    """Query QEMU for compiled-in display backends."""
+    proc = subprocess.run(
+        [qemu_bin, "-display", "help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    return detect_display_backends(proc.stdout + "\n" + proc.stderr)
+
+
+def select_display(requested, available, *, has_gui_env=None):
+    """Choose a concrete QEMU display backend (`gtk`, `sdl`, or `vnc`)."""
+    if has_gui_env is None:
+        has_gui_env = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if requested == "auto":
+        if has_gui_env:
+            for candidate in ("gtk", "sdl"):
+                if candidate in available:
+                    return candidate
+        return "vnc"
+    if requested in ("gtk", "sdl"):
+        if available and requested not in available:
+            raise RuntimeError(
+                f"QEMU display backend {requested!r} is unavailable "
+                f"(available: {sorted(available)}); use `--display vnc` or install "
+                "`sudo apt install qemu-system-gui`"
+            )
+        return requested
+    if requested == "vnc":
+        return "vnc"
+    raise ValueError(f"unsupported display backend: {requested!r}")
+
+
+def display_args_for(backend, vnc_port):
+    """Build QEMU display CLI flags for `gtk`, `sdl`, or `vnc`."""
+    if backend == "vnc":
+        if vnc_port < 5900:
+            raise ValueError("vnc_port must be >= 5900")
+        return ["-display", "none", "-vnc", f"127.0.0.1:{vnc_port - 5900}"]
+    if backend in ("gtk", "sdl"):
+        return ["-display", backend]
+    raise ValueError(f"unsupported display backend: {backend!r}")
+
+
+def prepare_gui_disk(
+    disk_path,
+    mkfs_bin,
+    desktop_term_elf,
+    browser_tab_elf,
+    edit_elf,
+    ca_der_path,
+    epoch_secs,
+    staging_dir,
+):
+    """Format a 64 MiB RusticFS image seeded for interactive desktop use."""
+    staging = Path(staging_dir)
+    rel_paths = (
+        desktop_runner.DESKTOP_TERM_REL_PATH,
+        desktop_runner.BROWSER_TAB_REL_PATH,
+        shell_runner.EDIT_REL_PATH,
+        WELCOME_REL_PATH,
+        "etc/ssl/ca.der",
+        "etc/ssl/epoch.txt",
+    )
+    for rel in rel_paths:
+        (staging / rel).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(desktop_term_elf, staging / desktop_runner.DESKTOP_TERM_REL_PATH)
+    shutil.copyfile(browser_tab_elf, staging / desktop_runner.BROWSER_TAB_REL_PATH)
+    shutil.copyfile(edit_elf, staging / shell_runner.EDIT_REL_PATH)
+    (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
+    shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
+    (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n", encoding="utf-8")
+
+    subprocess.run(
+        [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
+        check=True,
+    )
+    subprocess.run(
+        [str(mkfs_bin), "populate", str(disk_path), "--src", str(staging)],
+        check=True,
+    )
+
+
+def _send_paced_bytes(stream, data):
+    """Write user serial bytes in small chunks paced below COM1's 16-byte FIFO."""
+    chunk_size = shell_runner.TX_CHUNK_BYTES
+    delay = shell_runner.TX_CHUNK_DELAY_SECONDS
+    for offset in range(0, len(data), chunk_size):
+        stream.write(data[offset : offset + chunk_size])
+        stream.flush()
+        if offset + chunk_size < len(data):
+            time.sleep(delay)
+
+
+def _bootstrap_desktop(shell, valid_port, deadline):
+    """Configure TLS trust/egress, open a demo Notes window, and start `/bin/desktop-term.elf`."""
+    shell.wait_for(SHELL_PROMPT, deadline)
+    shell.run_command("net load-trust", deadline)
+    shell.run_command(f"net allow fixture.rustic.test https {valid_port}", deadline)
+
+    open_notes = shell.run_command("ui open Notes 720 48 420 260", deadline)
+    m_notes = desktop_runner._OPEN_WIN_RE.search(open_notes)
+    if m_notes is not None:
+        shell.run_command(f"ui demo {m_notes.group('id')}", deadline)
+
+    shell.run_command(
+        f"term {desktop_runner.DESKTOP_TERM_GUEST_PATH} bg=1 "
+        "win_x=40 win_y=36 win_w=640 win_h=420",
+        deadline,
+    )
+
+
+def _relay_serial_interactive(process):
+    """Forward QEMU serial stdout and optional host stdin interactively until exit or Ctrl-C."""
+    stdout_fd = process.stdout.fileno()
+    stdin_fd = None
+    try:
+        if sys.stdin is not None and not sys.stdin.closed and sys.stdin.isatty():
+            stdin_fd = sys.stdin.fileno()
+    except (OSError, ValueError):
+        stdin_fd = None
+
+    while process.poll() is None:
+        watch = [stdout_fd]
+        if stdin_fd is not None:
+            watch.append(stdin_fd)
+        try:
+            readable, _, _ = select.select(watch, [], [], 0.1)
+        except InterruptedError:
+            continue
+
+        if stdout_fd in readable:
+            chunk = os.read(stdout_fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+
+        if stdin_fd is not None and stdin_fd in readable:
+            user_bytes = os.read(stdin_fd, 256)
+            if not user_bytes:
+                stdin_fd = None
+                continue
+            try:
+                _send_paced_bytes(process.stdin, user_bytes)
+            except BrokenPipeError:
+                break
+
+
+def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
+    """Build `mode=desktop`, seed RusticFS + TLS fixture, and launch an interactive GUI VM."""
+    uefi_image = Path(image.build("desktop", memory)).resolve()
+    mkfs_path = vfs_runner.ensure_mkfs(ROOT)
+    desktop_term_elf = shell_runner.locate_standalone_elf("desktop-term", ROOT)
+    browser_tab_elf = shell_runner.locate_standalone_elf("browser-tab", ROOT)
+    edit_elf = shell_runner.locate_standalone_elf("edit", ROOT)
+
+    available = query_display_backends()
+    backend = select_display(display, available)
+    config = environment.CONFIG
+
+    with tempfile.TemporaryDirectory(prefix="rustic-gui-") as temporary:
+        temp_root = Path(temporary)
+        variables = temp_root / "OVMF_VARS.fd"
+        shutil.copyfile("/usr/share/OVMF/OVMF_VARS_4M.fd", variables)
+
+        pki = net_runner.generate_test_pki(temp_root / "pki")
+        fixture_app = desktop_runner.DesktopFixtureApp()
+        valid_srv = net_runner.LocalHttpsServer(
+            pki["valid_pem"], pki["leaf_key"], fixture_app.handle
+        )
+
+        try:
+            disk = temp_root / "rusticfs-gui.raw"
+            staging = temp_root / "seed"
+            prepare_gui_disk(
+                disk,
+                mkfs_path,
+                desktop_term_elf,
+                browser_tab_elf,
+                edit_elf,
+                pki["ca_der"],
+                pki["epoch_secs"],
+                staging,
+            )
+
+            command = (
+                [
+                    "qemu-system-x86_64",
+                    "-machine",
+                    config["machine"],
+                    "-accel",
+                    config["accelerator"],
+                    "-cpu",
+                    config["cpu"],
+                    "-smp",
+                    str(SMP_CPUS),
+                    "-m",
+                    f"{memory}M",
+                    "-drive",
+                    "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                    "-drive",
+                    f"if=pflash,format=raw,file={variables}",
+                    "-drive",
+                    f"if=virtio,format=raw,readonly=on,file={uefi_image}",
+                    "-device",
+                    "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-vga",
+                    "std",
+                ]
+                + display_args_for(backend, vnc_port)
+                + [
+                    "-serial",
+                    "stdio",
+                    "-monitor",
+                    "none",
+                    "-no-reboot",
+                ]
+                + vfs_runner.virtio_storage_args(disk)
+                + net_runner.virtio_net_and_rng_args()
+                + desktop_runner.virtio_input_args()
+            )
+
+            if backend == "vnc":
+                print(
+                    f"RusticOS Graphical Desktop running on vnc://127.0.0.1:{vnc_port} — "
+                    f"connect with: remmina -c vnc://127.0.0.1:{vnc_port} "
+                    "(or install 'sudo apt install qemu-system-gui' for a direct GTK window)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"RusticOS Graphical Desktop starting with QEMU `{backend}` display...",
+                    flush=True,
+                )
+            print(
+                f"Live TLS 1.3 fixture: https://fixture.rustic.test:{valid_srv.port}/w1 "
+                "(/w1, /w2, /w3, /w4)",
+                flush=True,
+            )
+            print("Bootstrapping desktop (Notes window + RusticOS Terminal)...", flush=True)
+
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            shell = rbus_runner.SerialShellDriver(process.stdin, process.stdout.fileno())
+            try:
+                _bootstrap_desktop(shell, valid_srv.port, time.monotonic() + BOOTSTRAP_TIMEOUT_SECS)
+                print(
+                    "RusticOS Interactive Desktop ready! Interact in the GUI window or type "
+                    "serial shell commands below (Ctrl-C to shut down cleanly).",
+                    flush=True,
+                )
+                print(
+                    f"Tip: browse /bin/browser-tab.elf bg=1 mode=interactive "
+                    f"url=https://fixture.rustic.test:{valid_srv.port}/w1 ip=10.0.2.2",
+                    flush=True,
+                )
+                sys.stdout.write(SHELL_PROMPT)
+                sys.stdout.flush()
+                _relay_serial_interactive(process)
+            except KeyboardInterrupt:
+                print("\nShutting down RusticOS desktop cleanly...", flush=True)
+                try:
+                    if process.poll() is None and process.stdin is not None:
+                        _send_paced_bytes(process.stdin, b"exit\n")
+                        process.wait(timeout=5.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            finally:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            valid_srv.close()
+
+    return 0

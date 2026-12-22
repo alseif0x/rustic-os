@@ -34,6 +34,12 @@ const DRIVER_STATUS_OK: u64 = 0;
 const VSOCK_OP_EXIT: u64 = 5;
 const RNG_OP_EXIT: u64 = 4;
 const NET_OP_EXIT: u64 = 5;
+const INPUT_OP_EXIT: u64 = 4;
+
+struct InputDriverProbe {
+    pid: u64,
+    sup_ep: u64,
+}
 
 struct VfsStack {
     blk_pid: u64,
@@ -71,6 +77,7 @@ struct RuntimeControl<'a> {
     vfs: &'a mut Option<VfsStack>,
     rbus: &'a mut Option<RBusStack>,
     net_pids: Option<(u64, u64, u64)>,
+    input_drv_pid: Option<u64>,
     services: ServiceEndpoints,
     jobs: &'a mut Vec<u64>,
     pending_rbus: &'a mut Vec<PendingRBusChild>,
@@ -92,6 +99,7 @@ impl RuntimeControl<'_> {
             net_srv_pid: self.net_pids.map(|p| p.2),
             compositor_pid: (self.services.compositor_pid != 0)
                 .then_some(self.services.compositor_pid),
+            input_drv_pid: self.input_drv_pid,
         };
         is_protected_pid(pid, &protected)
     }
@@ -471,17 +479,22 @@ pub fn run() -> u64 {
     let mut rbus = vfs.as_mut().and_then(|stack| start_rbus_broker(me, stack));
     let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
     let net = rbus.as_mut().and_then(|broker| start_net_stack(me, broker));
-    let compositor_pid = rbus.as_mut().and_then(start_compositor);
+    let comp_stack = rbus.as_mut().and_then(|broker| {
+        let input_drv = start_input_driver(me);
+        start_compositor(me, broker, input_drv)
+    });
+    let compositor_pid = comp_stack.map(|(comp, _)| comp);
+    let input_drv_pid = comp_stack.and_then(|(_, inp)| inp);
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
-        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
         shutdown_vfs_stack(vfs);
         return 2;
     };
     let shell_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
-        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
         shutdown_vfs_stack(vfs);
         return 3;
     };
@@ -526,7 +539,7 @@ pub fn run() -> u64 {
         let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
         let _ = channel.close();
         kill_and_reap(shell_pid);
-        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
+        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
         shutdown_vfs_stack(vfs);
         return 4;
     }
@@ -540,6 +553,7 @@ pub fn run() -> u64 {
         &mut vfs,
         &mut rbus,
         net_pids,
+        input_drv_pid,
         services,
         &mut jobs,
         &mut pending_rbus,
@@ -552,6 +566,7 @@ pub fn run() -> u64 {
         mcp,
         net,
         compositor_pid,
+        input_drv_pid,
         vfs,
         jobs,
         pending_rbus,
@@ -1054,15 +1069,96 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
     })
 }
 
-fn start_compositor(rbus: &mut RBusStack) -> Option<u64> {
-    let comp_pid = runtime::control([abi::SPAWN, abi::COMPOSITOR, 0, 0, 0, 0, 0, 0]).ok()?[0];
+fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
+    let input_pid =
+        runtime::control([abi::SPAWN, abi::VIRTIO_INPUT_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(input_pid);
+        return None;
+    };
+    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+
+    // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
+    // the private endpoint exclusively to `compositor`.
+    if runtime::control([abi::START, input_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        kill_and_reap(input_pid);
+        return None;
+    }
+
+    let probe_ep = Endpoint::from_bootstrap(sup_ep);
+    if !probe_driver_info(&probe_ep, input_pid) {
+        let _ = probe_ep.close();
+        reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    Some(InputDriverProbe {
+        pid: input_pid,
+        sup_ep,
+    })
+}
+
+fn teardown_input_probe(probe: InputDriverProbe) {
+    let ep = Endpoint::from_bootstrap(probe.sup_ep);
+    send_driver_exit(&ep, INPUT_OP_EXIT);
+    let _ = ep.close();
+    reap_with_grace(probe.pid, SHUTDOWN_GRACE_TICKS);
+}
+
+fn start_compositor(
+    me: u64,
+    rbus: &mut RBusStack,
+    input_drv: Option<InputDriverProbe>,
+) -> Option<(u64, Option<u64>)> {
+    let Ok(spawned) = runtime::control([abi::SPAWN, abi::COMPOSITOR, 0, 0, 0, 0, 0, 0]) else {
+        if let Some(probe) = input_drv {
+            teardown_input_probe(probe);
+        }
+        return None;
+    };
+    let comp_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, comp_pid, 0, 0, 0, 0, 0]) else {
+        if let Some(probe) = input_drv {
+            teardown_input_probe(probe);
+        }
         kill_and_reap(comp_pid);
         return None;
     };
     let (rbus_ui_ep, comp_ep) = (pair[0], pair[1]);
 
-    if runtime::control([abi::START, comp_pid, comp_ep, rbus.rbus_pid, 0, 0, 0, 0]).is_err() {
+    let (comp_input_ep, input_drv_pid) = match input_drv {
+        Some(probe) => match runtime::control([
+            abi::MOVE_ENDPOINT,
+            me,
+            probe.sup_ep,
+            comp_pid,
+            u64::from(ipc::READ | ipc::WRITE),
+            0,
+            0,
+            0,
+        ]) {
+            Ok(moved) => (moved[0], Some(probe.pid)),
+            Err(_) => {
+                teardown_input_probe(probe);
+                (0, None)
+            }
+        },
+        None => (0, None),
+    };
+
+    if runtime::control([
+        abi::START,
+        comp_pid,
+        comp_ep,
+        rbus.rbus_pid,
+        comp_input_ep,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
         let _ = runtime::control([
             abi::CLOSE_ENDPOINT,
             rbus.rbus_pid,
@@ -1074,6 +1170,9 @@ fn start_compositor(rbus: &mut RBusStack) -> Option<u64> {
             0,
         ]);
         kill_and_reap(comp_pid);
+        if let Some(inp_pid) = input_drv_pid {
+            reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
+        }
         return None;
     }
 
@@ -1105,10 +1204,13 @@ fn start_compositor(rbus: &mut RBusStack) -> Option<u64> {
             0,
         ]);
         kill_and_reap(comp_pid);
+        if let Some(inp_pid) = input_drv_pid {
+            reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
+        }
         return None;
     }
 
-    Some(comp_pid)
+    Some((comp_pid, input_drv_pid))
 }
 
 fn shutdown_rbus_mcp_and_net(
@@ -1116,18 +1218,23 @@ fn shutdown_rbus_mcp_and_net(
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
+    input_drv_pid: Option<u64>,
 ) {
     // Drop supervisor's primary admin `RBusClient` first so `rbus-broker` closes every
     // client endpoint (signaling `mcp-adapter` to send `OP_EXIT` to `virtio-vsock-drv`),
     // sends `OP_EXIT` to `net-srv` (cascading to `virtio-net-drv` & `virtio-rng-drv`),
-    // sends `UI_OP_EXIT` to `compositor` (releasing its GOP framebuffer cleanly),
-    // drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
+    // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` to `virtio-input-drv`
+    // and releasing its GOP framebuffer cleanly), drops its `VfsClient` while `vfs-srv`
+    // is still live, and exits 0 cleanly.
     if let Some(RBusStack { rbus_pid, client }) = rbus {
         drop(client);
         reap_with_grace(rbus_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
     if let Some(comp_pid) = compositor_pid {
         reap_with_grace(comp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(inp_pid) = input_drv_pid {
+        reap_with_grace(inp_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
     if let Some(McpStack { vsock_pid, mcp_pid }) = mcp {
         reap_with_grace(mcp_pid, VFS_SHUTDOWN_GRACE_TICKS);
@@ -1169,6 +1276,7 @@ fn serve(
     vfs: &mut Option<VfsStack>,
     rbus: &mut Option<RBusStack>,
     net_pids: Option<(u64, u64, u64)>,
+    input_drv_pid: Option<u64>,
     services: ServiceEndpoints,
     jobs: &mut Vec<u64>,
     pending_rbus: &mut Vec<PendingRBusChild>,
@@ -1205,6 +1313,7 @@ fn serve(
                             vfs,
                             rbus,
                             net_pids,
+                            input_drv_pid,
                             services,
                             jobs,
                             pending_rbus,
@@ -1256,6 +1365,7 @@ fn shutdown(
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
+    input_drv_pid: Option<u64>,
     vfs: Option<VfsStack>,
     mut jobs: Vec<u64>,
     mut pending_rbus: Vec<PendingRBusChild>,
@@ -1285,7 +1395,7 @@ fn shutdown(
         kill_and_reap(pid);
     }
 
-    shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid);
+    shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
     shutdown_vfs_stack(vfs);
     reap_remaining(me);
     let _ = runtime::control([abi::SHUTDOWN, 0, 0, 0, 0, 0, 0, 0]);

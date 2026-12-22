@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host unit tests for M5.2 `mode=desktop` evidence verification and fixture runner helpers."""
+"""Host unit tests for M5.3 `mode=desktop` evidence verification, QMP input, and GUI launcher."""
+import json
 from pathlib import Path
 import socket
 import ssl
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from boot_support import desktop_evidence, desktop_runner, net_runner
+from boot_support import desktop_evidence, desktop_runner, gui_launcher, net_runner
 from boot_support.image import IMAGE_MODES
 from boot_support.scenarios import EXPECTED, MODES, reached, records
 
@@ -26,9 +29,10 @@ def _sample_desktop_serial():
             "6 virtio-net-drv",
             "7 net-srv",
             "8 compositor",
-            "9 shell",
+            "9 virtio-input-drv",
+            "10 shell",
             "rustic> ui info",
-            "ui fb=1024x768@32 gop=1 windows=0 blits=1",
+            "ui fb=1280x800@32 gop=1 windows=0 blits=1",
             "rustic> ui open Notes 20 20 300 200",
             "opened window id=1",
             "rustic> ui open Control 80 60 300 200",
@@ -36,8 +40,8 @@ def _sample_desktop_serial():
             "rustic> ui demo 1",
             "demo scene ok replaced=0 blits=2",
             "rustic> ui windows",
-            "win=1 pid=9 active=0 bounds=20,20,300,200 title=Notes",
-            "win=2 pid=9 active=1 bounds=80,60,300,200 title=Control",
+            "win=1 pid=10 active=0 bounds=20,20,300,200 title=Notes",
+            "win=2 pid=10 active=1 bounds=80,60,300,200 title=Control",
             "rustic> ui activate 1",
             "activated window id=1",
             "rustic> ui tree 1",
@@ -53,6 +57,23 @@ def _sample_desktop_serial():
             "closed window id=2",
             "rustic> ui close 1",
             "closed window id=1",
+            "rustic> ui cursor",
+            "cursor x=640 y=400 down=0 visible=1 devices=2 events=4",
+            "rustic> ui open DragMe 100 100 300 180",
+            "opened window id=3",
+            "rustic> ui windows",
+            "win=3 pid=10 active=1 bounds=200,170,300,180 title=DragMe",
+            "rustic> term /bin/desktop-term.elf bg=1",
+            "started desktop-term pid=19",
+            "rustic> ui windows",
+            "win=4 pid=19 active=1 bounds=40,36,640,420 title=RusticOS Terminal",
+            "rustic> ui tree 4",
+            "node=0 role=document name=RusticOS Terminal text= value= focused=0 bounds=0,0,636,392",
+            "node=1 role=heading name=banner text=RusticOS Terminal value= focused=0 bounds=8,6,620,16",
+            "node=3 role=paragraph name=line_1 text=Commands: help, echo, ls, cat, ui, windows, cursor, clear, exit value= focused=0 bounds=8,50,504,16",
+            "node=100 role=paragraph name=prompt text=rustic-gui>  value= focused=1 bounds=8,66,96,16",
+            "rustic> wait 19",
+            "pid=19 exited (code=0)",
             "rustic> net load-trust",
             "trust loaded epoch=1780272000 ca_bytes=410",
             "rustic> browse /bin/browser-tab.elf bg=1 mode=interactive probe_vfs_denied=1 url=https://fixture.rustic.test:8443/w1 ip=10.0.2.2",
@@ -110,8 +131,8 @@ def _sample_desktop_serial():
             "rustic> browse /bin/browser-tab.elf mode=once expect_tls_err=untrusted_ca url=https://untrusted.rustic.test:8446/w1 ip=10.0.2.2",
             "BROWSER_TAB ok tls_rejected=untrusted_ca vfs_denied=0 url=https://untrusted.rustic.test:8446/w1",
             "browser-tab pid=27 exited (code=0)",
-            "rustic> echo RUSTIC DESKTOP verified=1 gop=1 d1=1 w1=1 w2=1 w3=1 w4=1 w5=1 bad_certs_served=0",
-            "RUSTIC DESKTOP verified=1 gop=1 d1=1 w1=1 w2=1 w3=1 w4=1 w5=1 bad_certs_served=0",
+            "rustic> echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 w1=1 w2=1 w3=1 w4=1 w5=1 bad_certs_served=0",
+            "RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 w1=1 w2=1 w3=1 w4=1 w5=1 bad_certs_served=0",
             "rustic> exit",
             "shutting down...",
             "RUSTIC SHELL stopped=1 reclaimed=1 free_before=46000 free_after=46000",
@@ -125,6 +146,12 @@ def _sample_desktop_checks():
         "d1_windows_and_demo": True,
         "d1_capture_authorized": True,
         "d1_capture_denied": True,
+        "i1_input_devices": True,
+        "i1_pointer_move": True,
+        "i1_window_drag": True,
+        "i1_window_close_click": True,
+        "i1_term_keyboard_help": True,
+        "i1_term_clean_exit": True,
         "trust_loaded": True,
         "w1_rendered_and_isolated": True,
         "w1_capture_ok": True,
@@ -176,12 +203,18 @@ class DesktopHarnessTests(unittest.TestCase):
             )
         )
 
-        # Negative serial mutations: missing GOP, missing D1 denial, missing W1/W2/W3/W4/W5,
-        # bad cert server hit, frame leak, panic, U+FFFD replacement char.
+        # Negative serial mutations: missing GOP, missing D1 denial, missing I1 input/terminal,
+        # missing W1/W2/W3/W4/W5, bad cert server hit, frame leak, panic, U+FFFD replacement char.
         for before, after in (
             ("gop=1 windows=0", "gop=0 windows=0"),
-            ("1024x768@32", "320x240@32"),
+            ("1280x800@32", "320x240@32"),
             ("error: capture_unauthorized", "capture ok 400x300"),
+            ("virtio-input-drv", "missing-input-drv"),
+            ("devices=2 events=4", "devices=0 events=0"),
+            ("started desktop-term pid=19", "desktop-term failed"),
+            ("help, echo, ls, cat", "unknown command"),
+            ("i1=1 ", "i1=0 "),
+            ("i1=1 ", ""),
             ("role=image ", "role=unknown "),
             ("colors=8", "colors=1"),
             ("áéíóúüñ", "aeiouun"),
@@ -200,6 +233,21 @@ class DesktopHarnessTests(unittest.TestCase):
             self.assertFalse(
                 desktop_evidence.verified(good.replace(before, after), records),
                 f"accepted mutation {before!r} -> {after!r}",
+            )
+
+        for i1_key in (
+            "i1_input_devices",
+            "i1_pointer_move",
+            "i1_window_drag",
+            "i1_window_close_click",
+            "i1_term_keyboard_help",
+            "i1_term_clean_exit",
+        ):
+            missing_i1 = _sample_desktop_checks()
+            missing_i1[i1_key] = False
+            self.assertFalse(
+                desktop_evidence.verify_desktop_evidence(missing_i1, _sample_server_summary()),
+                f"accepted false {i1_key}",
             )
 
         self.assertFalse(desktop_evidence.verified(good + "\nRUSTIC PANIC boom", records))
@@ -252,6 +300,120 @@ class DesktopHarnessTests(unittest.TestCase):
         self.assertEqual(nodes[0]["id"], 5)
         self.assertEqual(nodes[0]["name"], "echo")
         self.assertEqual(nodes[0]["text"], "user=alice note=hola España")
+
+        cur = desktop_runner.parse_cursor(
+            "cursor x=640 y=400 down=1 visible=1 devices=2 events=17\n"
+        )
+        self.assertEqual(
+            cur,
+            {
+                "x": 640,
+                "y": 400,
+                "down": True,
+                "visible": True,
+                "devices": 2,
+                "events": 17,
+            },
+        )
+
+    def test_qmp_client_tablet_coords_drag_click_and_keyboard_injection(self):
+        self.assertEqual(desktop_runner.pixel_to_tablet_abs(0, 0, 1280, 800), (0, 0))
+        self.assertEqual(desktop_runner.pixel_to_tablet_abs(1279, 799, 1280, 800), (32767, 32767))
+        ax, ay = desktop_runner.pixel_to_tablet_abs(640, 400, 1280, 800)
+        self.assertAlmostEqual(ax, 16396, delta=2)
+        self.assertAlmostEqual(ay, 16404, delta=2)
+
+        received = []
+
+        with tempfile.TemporaryDirectory(prefix="rustic-qmp-test-") as tmp:
+            sock_path = Path(tmp) / "qmp.sock"
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(str(sock_path))
+            srv_sock.listen(1)
+
+            def serve():
+                conn, _ = srv_sock.accept()
+                try:
+                    conn.sendall(b'{"QMP":{"version":{"qemu":{"major":9}},"capabilities":[]}}\r\n')
+                    buf = b""
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            msg = json.loads(line.decode("utf-8"))
+                            received.append(msg)
+                            # Interleave an async QMP event before reply to test skipping.
+                            conn.sendall(b'{"event":"VSERPORT_CHANGE","data":{}}\r\n')
+                            conn.sendall(b'{"return":{}}\r\n')
+                finally:
+                    conn.close()
+                    srv_sock.close()
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            client = desktop_runner.QmpClient.connect(sock_path, time.monotonic() + 3.0)
+            try:
+                client.move_abs(640, 400, 1280, 800)
+                client.click(100, 100, 1280, 800, step_delay=0)
+                client.drag(160, 114, 260, 184, 1280, 800, step_delay=0)
+                client.type_text("Hi", key_delay=0, after_delay=0)
+                client.send_key("ret", key_delay=0, after_delay=0)
+            finally:
+                client.close()
+            t.join(timeout=3.0)
+
+        self.assertEqual(received[0]["execute"], "qmp_capabilities")
+        input_cmds = [m for m in received if m.get("execute") == "input-send-event"]
+        self.assertTrue(len(input_cmds) >= 10)
+        # Verify uppercase 'H' wrapped with shift press/release and Enter uses 'ret'.
+        key_seq = [
+            (ev["data"]["key"]["data"], ev["data"]["down"])
+            for cmd in input_cmds
+            for ev in cmd["arguments"]["events"]
+            if ev["type"] == "key"
+        ]
+        self.assertEqual(
+            key_seq,
+            [
+                ("shift", True),
+                ("h", True),
+                ("h", False),
+                ("shift", False),
+                ("i", True),
+                ("i", False),
+                ("ret", True),
+                ("ret", False),
+            ],
+        )
+
+    def test_gui_launcher_display_detection_and_selection(self):
+        sample_help = (
+            "Available display backend types:\n"
+            "none\n"
+            "gtk\n"
+            "sdl\n"
+            "curses\n"
+            "egl-headless\n"
+        )
+        backends = gui_launcher.detect_display_backends(sample_help)
+        self.assertEqual(backends, {"none", "gtk", "sdl", "curses", "egl-headless"})
+
+        self.assertEqual(gui_launcher.select_display("auto", backends, has_gui_env=True), "gtk")
+        self.assertEqual(gui_launcher.select_display("auto", {"sdl"}, has_gui_env=True), "sdl")
+        self.assertEqual(gui_launcher.select_display("auto", {"none"}, has_gui_env=True), "vnc")
+        self.assertEqual(gui_launcher.select_display("auto", backends, has_gui_env=False), "vnc")
+        self.assertEqual(gui_launcher.select_display("vnc", backends, has_gui_env=True), "vnc")
+        with self.assertRaises(RuntimeError):
+            gui_launcher.select_display("gtk", {"none"}, has_gui_env=True)
+
+        self.assertEqual(
+            gui_launcher.display_args_for("vnc", 5902),
+            ["-display", "none", "-vnc", "127.0.0.1:2"],
+        )
+        self.assertEqual(gui_launcher.display_args_for("gtk", 5900), ["-display", "gtk"])
 
     def test_fixture_app_serves_ppm_html_post_and_get_over_tls13(self):
         app = desktop_runner.DesktopFixtureApp()

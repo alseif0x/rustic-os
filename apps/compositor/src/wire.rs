@@ -21,6 +21,7 @@ pub const UI_OP_DISPATCH_ACTION: u64 = 9;
 pub const UI_OP_POLL_EVENT: u64 = 10;
 pub const UI_OP_CAPTURE: u64 = 11;
 pub const UI_OP_EXIT: u64 = 12;
+pub const UI_OP_CURSOR: u64 = 13;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -181,6 +182,7 @@ pub enum Request {
         auth_rect: Rect,
         req_rect: Rect,
     },
+    Cursor,
     Exit,
 }
 
@@ -307,6 +309,7 @@ impl Request {
                 0,
                 0,
             ],
+            Self::Cursor => [UI_OP_CURSOR, 0, 0, 0, 0, 0, 0, 0],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -426,6 +429,7 @@ impl Request {
                     6,
                 )
             }
+            UI_OP_CURSOR => (Self::Cursor, 1),
             UI_OP_EXIT => (Self::Exit, 1),
             _ => return Err(WireError::Invalid),
         };
@@ -582,6 +586,32 @@ impl Reply {
             w3: distinct_colors,
             w4: req_w,
             w5: req_h,
+            w6: 0,
+        }
+    }
+
+    pub const fn cursor(
+        x: i32,
+        y: i32,
+        left_down: bool,
+        visible: bool,
+        input_devices: u64,
+        events_received: u64,
+    ) -> Self {
+        let mut flags = 0u64;
+        if left_down {
+            flags |= 1 << 0;
+        }
+        if visible {
+            flags |= 1 << 1;
+        }
+        Self {
+            status: UI_STATUS_OK,
+            w1: if x > 0 { x as u64 } else { 0 },
+            w2: if y > 0 { y as u64 } else { 0 },
+            w3: flags,
+            w4: input_devices,
+            w5: events_received,
             w6: 0,
         }
     }
@@ -1027,6 +1057,7 @@ mod tests {
                 auth_rect: Rect::new(20, 20, 300, 200),
                 req_rect: Rect::new(24, 48, 120, 80),
             },
+            Request::Cursor,
             Request::Exit,
         ];
         for req in cases {
@@ -1044,6 +1075,7 @@ mod tests {
             Reply::action_ok(1),
             Reply::poll_event(4, 16),
             Reply::capture_ok(0x1234_5678_9abc_def0, 420, 5, 100, 50),
+            Reply::cursor(120, 80, true, true, 2, 15),
         ];
         for rep in replies {
             assert_eq!(Reply::decode(&rep.encode()), Ok(rep));

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live `-smp 2` UEFI QEMU `mode=desktop` verifier: GOP compositor (D1) & browser (W1-W5)."""
+"""Live `-smp 2` UEFI QEMU `mode=desktop` verifier: GOP compositor (D1), VirtIO input (I1) & browser (W1-W5)."""
 import json
 from pathlib import Path
 import re
+import select
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -21,10 +23,16 @@ DISK_SIZE_BYTES = vfs_runner.DISK_SIZE_BYTES
 
 BROWSER_TAB_REL_PATH = "bin/browser-tab.elf"
 BROWSER_TAB_GUEST_PATH = "/bin/browser-tab.elf"
+DESKTOP_TERM_REL_PATH = "bin/desktop-term.elf"
+DESKTOP_TERM_GUEST_PATH = "/bin/desktop-term.elf"
 
 _OPEN_WIN_RE = re.compile(r"opened window id=(?P<id>[1-9][0-9]*)")
 _UI_INFO_RE = re.compile(
     r"ui fb=(?P<w>\d+)x(?P<h>\d+)@(?P<bpp>\d+) gop=(?P<gop>[01]) windows=(?P<win>\d+) blits=(?P<blits>\d+)"
+)
+_UI_CURSOR_RE = re.compile(
+    r"cursor x=(?P<x>\d+) y=(?P<y>\d+) down=(?P<down>[01]) "
+    r"visible=(?P<visible>[01]) devices=(?P<devices>\d+) events=(?P<events>\d+)"
 )
 _UI_WIN_RE = re.compile(
     r"^win=(?P<id>\d+) pid=(?P<pid>\d+) active=(?P<active>[01]) "
@@ -40,6 +48,293 @@ _CAPTURE_OK_RE = re.compile(
     r"non_bg=(?P<non_bg>\d+) colors=(?P<colors>\d+)"
 )
 _TAB_START_RE = re.compile(r"started browser-tab pid=(?P<pid>[1-9][0-9]*)")
+_TERM_START_RE = re.compile(r"started desktop-term pid=(?P<pid>[1-9][0-9]*)")
+
+_CHAR_TO_QCODE = {
+    **{chr(c): (chr(c), False) for c in range(ord("a"), ord("z") + 1)},
+    **{chr(c): (chr(c).lower(), True) for c in range(ord("A"), ord("Z") + 1)},
+    **{str(d): (str(d), False) for d in range(10)},
+    " ": ("spc", False),
+    "\n": ("ret", False),
+    "\t": ("tab", False),
+    "-": ("minus", False),
+    "_": ("minus", True),
+    "=": ("equal", False),
+    "+": ("equal", True),
+    "/": ("slash", False),
+    "?": ("slash", True),
+    ".": ("dot", False),
+    ">": ("dot", True),
+    ",": ("comma", False),
+    "<": ("comma", True),
+    ";": ("semicolon", False),
+    ":": ("semicolon", True),
+    "'": ("apostrophe", False),
+    '"': ("apostrophe", True),
+    "[": ("bracket_left", False),
+    "{": ("bracket_left", True),
+    "]": ("bracket_right", False),
+    "}": ("bracket_right", True),
+    "\\": ("backslash", False),
+    "|": ("backslash", True),
+    "`": ("grave_accent", False),
+    "~": ("grave_accent", True),
+    "!": ("1", True),
+    "@": ("2", True),
+    "#": ("3", True),
+    "$": ("4", True),
+    "%": ("5", True),
+    "^": ("6", True),
+    "&": ("7", True),
+    "*": ("8", True),
+    "(": ("9", True),
+    ")": ("0", True),
+}
+
+
+def virtio_input_args():
+    """Modern VirtIO 1.0 PCI keyboard (`0xb`) + tablet (`0xc`) input devices."""
+    return [
+        "-device",
+        "virtio-keyboard-pci,addr=0xb,disable-legacy=on,disable-modern=off,vectors=0",
+        "-device",
+        "virtio-tablet-pci,addr=0xc,disable-legacy=on,disable-modern=off,vectors=0",
+    ]
+
+
+def pixel_to_tablet_abs(px, py, fb_w, fb_h):
+    """Convert screen pixel `(px, py)` on `fb_w x fb_h` to virtio-tablet-pci `0..=32767`."""
+    abs_x = max(0, min(32767, int(round(px * 32767 / max(1, fb_w - 1)))))
+    abs_y = max(0, min(32767, int(round(py * 32767 / max(1, fb_h - 1)))))
+    return abs_x, abs_y
+
+
+class QmpClient:
+    """Minimal stdlib QEMU Machine Protocol (QMP) client for live hardware input injection."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self._buf = bytearray()
+
+    @classmethod
+    def connect(cls, sock_path, deadline, *, pump=None):
+        sock_path = str(sock_path)
+        last_err = None
+        while True:
+            if pump is not None:
+                pump()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out connecting to QMP socket {sock_path}: {last_err}")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(1.0)
+                sock.connect(sock_path)
+                sock.setblocking(False)
+                client = cls(sock)
+                break
+            except OSError as err:
+                last_err = err
+                sock.close()
+                time.sleep(0.05)
+
+        try:
+            greeting = client._recv_json(deadline, pump=pump)
+            if "QMP" not in greeting:
+                raise RuntimeError(f"unexpected QMP greeting: {greeting!r}")
+            client.execute("qmp_capabilities", deadline=deadline, pump=pump)
+            return client
+        except Exception:
+            client.close()
+            raise
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _pause(self, seconds, deadline=None, *, pump=None):
+        if seconds <= 0:
+            if pump is not None:
+                pump()
+            return
+        until = time.monotonic() + seconds
+        while True:
+            if pump is not None:
+                pump()
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise TimeoutError("timed out during QMP input pacing")
+            rem = until - now
+            if rem <= 0:
+                return
+            time.sleep(min(0.01, rem))
+
+    def _send_json(self, payload, deadline=None, *, pump=None):
+        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        view = memoryview(raw)
+        sent = 0
+        while sent < len(raw):
+            if pump is not None:
+                pump()
+            wait_for = 0.05
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out sending QMP request")
+                wait_for = min(wait_for, remaining)
+            _, writable, _ = select.select([], [self.sock], [], wait_for)
+            if not writable:
+                continue
+            n = self.sock.send(view[sent:])
+            if n == 0:
+                raise RuntimeError("QMP socket closed while sending")
+            sent += n
+
+    def _recv_json(self, deadline=None, *, pump=None):
+        while True:
+            if pump is not None:
+                pump()
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[:nl]).decode("utf-8", errors="replace").strip()
+                del self._buf[: nl + 1]
+                if not line:
+                    continue
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError as err:
+                    raise RuntimeError(f"invalid QMP JSON line: {err}: {line!r}") from err
+            wait_for = 0.05
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for QMP response")
+                wait_for = min(wait_for, remaining)
+            readable, _, _ = select.select([self.sock], [], [], wait_for)
+            if readable:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("QMP socket closed while awaiting response")
+                self._buf.extend(chunk)
+
+    def execute(self, command, arguments=None, *, deadline=None, pump=None):
+        req = {"execute": command}
+        if arguments is not None:
+            req["arguments"] = arguments
+        self._send_json(req, deadline=deadline, pump=pump)
+        while True:
+            msg = self._recv_json(deadline=deadline, pump=pump)
+            if "return" in msg:
+                return msg["return"]
+            if "error" in msg:
+                raise RuntimeError(f"QMP {command!r} failed: {msg['error']!r}")
+            # Skip asynchronous QMP event notifications and keep waiting for the reply.
+
+    def input_events(self, events, *, deadline=None, pump=None):
+        return self.execute(
+            "input-send-event", {"events": events}, deadline=deadline, pump=pump
+        )
+
+    def move_abs(self, px, py, fb_w, fb_h, *, deadline=None, pump=None):
+        abs_x, abs_y = pixel_to_tablet_abs(px, py, fb_w, fb_h)
+        return self.input_events(
+            [
+                {"type": "abs", "data": {"axis": "x", "value": abs_x}},
+                {"type": "abs", "data": {"axis": "y", "value": abs_y}},
+            ],
+            deadline=deadline,
+            pump=pump,
+        )
+
+    def button_left(self, down, *, deadline=None, pump=None):
+        return self.input_events(
+            [{"type": "btn", "data": {"down": bool(down), "button": "left"}}],
+            deadline=deadline,
+            pump=pump,
+        )
+
+    def click(self, px, py, fb_w, fb_h, *, deadline=None, pump=None, step_delay=0.05):
+        self.move_abs(px, py, fb_w, fb_h, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+        self.button_left(True, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+        self.button_left(False, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+
+    def drag(
+        self,
+        x0,
+        y0,
+        x1,
+        y1,
+        fb_w,
+        fb_h,
+        *,
+        deadline=None,
+        pump=None,
+        step_delay=0.05,
+    ):
+        self.move_abs(x0, y0, fb_w, fb_h, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+        self.button_left(True, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+        self.move_abs((x0 + x1) // 2, (y0 + y1) // 2, fb_w, fb_h, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+        self.move_abs(x1, y1, fb_w, fb_h, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+        self.button_left(False, deadline=deadline, pump=pump)
+        self._pause(step_delay, deadline=deadline, pump=pump)
+
+    def send_key(
+        self,
+        qcode,
+        *,
+        shift=False,
+        deadline=None,
+        pump=None,
+        key_delay=0.025,
+        after_delay=0.05,
+    ):
+        def _key_event(code, down):
+            return {
+                "type": "key",
+                "data": {"down": bool(down), "key": {"type": "qcode", "data": code}},
+            }
+
+        if shift:
+            self.input_events([_key_event("shift", True)], deadline=deadline, pump=pump)
+            self._pause(key_delay, deadline=deadline, pump=pump)
+        self.input_events([_key_event(qcode, True)], deadline=deadline, pump=pump)
+        self._pause(key_delay, deadline=deadline, pump=pump)
+        self.input_events([_key_event(qcode, False)], deadline=deadline, pump=pump)
+        if shift:
+            self._pause(key_delay, deadline=deadline, pump=pump)
+            self.input_events([_key_event("shift", False)], deadline=deadline, pump=pump)
+        self._pause(after_delay, deadline=deadline, pump=pump)
+
+    def type_text(
+        self,
+        text,
+        *,
+        deadline=None,
+        pump=None,
+        key_delay=0.025,
+        after_delay=0.05,
+    ):
+        for ch in text:
+            mapping = _CHAR_TO_QCODE.get(ch)
+            if mapping is None:
+                raise ValueError(f"unsupported QMP keyboard character: {ch!r}")
+            qcode, shift = mapping
+            self.send_key(
+                qcode,
+                shift=shift,
+                deadline=deadline,
+                pump=pump,
+                key_delay=key_delay,
+                after_delay=after_delay,
+            )
 
 
 def build_logo_ppm_p3():
@@ -164,12 +459,25 @@ class DesktopFixtureApp:
         return "404 Not Found", ["Content-Type: text/plain"], b"not found\n"
 
 
-def prepare_desktop_disk(disk_path, mkfs_bin, browser_tab_elf, ca_der_path, epoch_secs, staging_dir):
-    """Format a 64 MiB RusticFS image containing `/bin/browser-tab.elf` and test TLS trust."""
+def prepare_desktop_disk(
+    disk_path,
+    mkfs_bin,
+    browser_tab_elf,
+    ca_der_path,
+    epoch_secs,
+    staging_dir,
+    desktop_term_elf=None,
+):
+    """Format a 64 MiB RusticFS image containing `/bin/browser-tab.elf`, `/bin/desktop-term.elf`, and test TLS trust."""
     staging = Path(staging_dir)
-    for rel in (BROWSER_TAB_REL_PATH, "etc/ssl/ca.der", "etc/ssl/epoch.txt"):
+    rel_paths = [BROWSER_TAB_REL_PATH, "etc/ssl/ca.der", "etc/ssl/epoch.txt"]
+    if desktop_term_elf is not None:
+        rel_paths.append(DESKTOP_TERM_REL_PATH)
+    for rel in rel_paths:
         (staging / rel).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(browser_tab_elf, staging / BROWSER_TAB_REL_PATH)
+    if desktop_term_elf is not None:
+        shutil.copyfile(desktop_term_elf, staging / DESKTOP_TERM_REL_PATH)
     shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
     (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n")
 
@@ -196,6 +504,21 @@ def verify_desktop_host_oracle(disk_path, mkfs_bin):
             f"host rustic-mkfs fsck failed (rc={fsck.returncode}): {fsck.stderr.strip()}"
         )
     return {"fsck_ok": True}
+
+
+def parse_cursor(output):
+    """Parse `ui cursor` output line into a structured dict (or None)."""
+    m = _UI_CURSOR_RE.search(output)
+    if m is None:
+        return None
+    return {
+        "x": int(m.group("x")),
+        "y": int(m.group("y")),
+        "down": m.group("down") == "1",
+        "visible": m.group("visible") == "1",
+        "devices": int(m.group("devices")),
+        "events": int(m.group("events")),
+    }
 
 
 def parse_windows(output):
@@ -242,6 +565,28 @@ def parse_tree_nodes(output):
     return result
 
 
+def _wait_for_cursor(shell, predicate, desc, deadline):
+    last_out = ""
+    while time.monotonic() < deadline:
+        last_out = shell.run_command("ui cursor", deadline)
+        cursor = parse_cursor(last_out)
+        if cursor is not None and predicate(cursor):
+            return cursor
+        time.sleep(0.05)
+    raise RuntimeError(f"timed out waiting for ui cursor ({desc}); last output:\n{last_out}")
+
+
+def _wait_for_windows(shell, predicate, desc, deadline):
+    last_out = ""
+    while time.monotonic() < deadline:
+        last_out = shell.run_command("ui windows", deadline)
+        wins = parse_windows(last_out)
+        if predicate(wins):
+            return wins, last_out
+        time.sleep(0.05)
+    raise RuntimeError(f"timed out waiting for ui windows ({desc}); last output:\n{last_out}")
+
+
 def _wait_for_tab_window(shell, tab_pid, deadline):
     last_out = ""
     while time.monotonic() < deadline:
@@ -285,8 +630,8 @@ def _close_and_wait_tab(shell, win_id, tab_pid, deadline):
         raise RuntimeError(f"browser-tab pid={tab_pid} did not exit cleanly:\n{wait_out}")
 
 
-def execute_desktop_mission(shell, ports, epoch_secs, fixture_app, bad_servers, deadline):
-    """Drive full live M5.2 `mode=desktop` D1 compositor + W1-W5 browser verification."""
+def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_servers, deadline):
+    """Drive full live M5.3 `mode=desktop` D1 compositor + I1 VirtIO input + W1-W5 browser checks."""
     checks = {"tab_pids": []}
 
     ps_out = shell.run_command("ps", deadline)
@@ -366,6 +711,104 @@ def execute_desktop_mission(shell, ports, epoch_secs, fixture_app, bad_servers, 
     close1_out = shell.run_command(f"ui close {w1_id}", deadline)
     if f"closed window id={w2_id}" not in close2_out or f"closed window id={w1_id}" not in close1_out:
         raise RuntimeError(f"D1 ui close failed:\n{close2_out}\n{close1_out}")
+
+    # --- I1: Live Ring-3 VirtIO 1.0 hardware mouse/keyboard input + graphical terminal ---
+    fb_w = int(info_m.group("w"))
+    fb_h = int(info_m.group("h"))
+    pump = shell.drain_nonblocking
+
+    _wait_for_cursor(
+        shell,
+        lambda c: c["devices"] == 2,
+        "I1 ui cursor devices=2",
+        deadline,
+    )
+    checks["i1_input_devices"] = True
+
+    qmp.move_abs(640, 400, fb_w, fb_h, deadline=deadline, pump=pump)
+    _wait_for_cursor(
+        shell,
+        lambda c: abs(c["x"] - 640) <= 2
+        and abs(c["y"] - 400) <= 2
+        and c["visible"]
+        and c["events"] > 0,
+        "I1 hardware tablet pointer move to (640, 400)",
+        deadline,
+    )
+    checks["i1_pointer_move"] = True
+
+    open_drag = shell.run_command("ui open DragMe 100 100 300 180", deadline)
+    m_drag = _OPEN_WIN_RE.search(open_drag)
+    if m_drag is None:
+        raise RuntimeError(f"I1 ui open DragMe failed:\n{open_drag}")
+    drag_win_id = int(m_drag.group("id"))
+    _wait_for_windows(
+        shell,
+        lambda wins: any(w["id"] == drag_win_id and w["title"] == "DragMe" for w in wins),
+        "I1 DragMe window open",
+        deadline,
+    )
+
+    qmp.drag(160, 114, 260, 184, fb_w, fb_h, deadline=deadline, pump=pump)
+    moved_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(
+            w["id"] == drag_win_id
+            and abs(w["x"] - 200) <= 4
+            and abs(w["y"] - 170) <= 4
+            for w in wins
+        ),
+        "I1 DragMe title-bar drag to (200, 170)",
+        deadline,
+    )
+    drag_win = next(w for w in moved_wins if w["id"] == drag_win_id)
+    checks["i1_window_drag"] = True
+
+    close_x = drag_win["x"] + drag_win["w"] - 13
+    close_y = drag_win["y"] + 14
+    qmp.click(close_x, close_y, fb_w, fb_h, deadline=deadline, pump=pump)
+    _wait_for_windows(
+        shell,
+        lambda wins: all(w["id"] != drag_win_id for w in wins),
+        "I1 DragMe [X] close click",
+        deadline,
+    )
+    checks["i1_window_close_click"] = True
+
+    term_out = shell.run_command(f"term {DESKTOP_TERM_GUEST_PATH} bg=1", deadline)
+    m_term = _TERM_START_RE.search(term_out)
+    if m_term is None:
+        raise RuntimeError(f"I1 failed to start desktop-term:\n{term_out}")
+    term_pid = int(m_term.group("pid"))
+    term_win = _wait_for_tab_window(shell, term_pid, deadline)
+    _wait_for_tree(
+        shell,
+        term_win["id"],
+        lambda nodes: any(n["name"] == "prompt" for n in nodes),
+        "I1 desktop-term initial prompt render",
+        deadline,
+    )
+
+    qmp.type_text("help", deadline=deadline, pump=pump)
+    qmp.send_key("ret", deadline=deadline, pump=pump)
+    _wait_for_tree(
+        shell,
+        term_win["id"],
+        lambda nodes: any("help, echo, ls, cat" in n["text"] for n in nodes),
+        "I1 desktop-term hardware keyboard help execution",
+        deadline,
+    )
+    checks["i1_term_keyboard_help"] = True
+
+    term_close_x = term_win["x"] + term_win["w"] - 13
+    term_close_y = term_win["y"] + 14
+    qmp.click(term_close_x, term_close_y, fb_w, fb_h, deadline=deadline, pump=pump)
+    term_wait_out = shell.run_command(f"wait {term_pid}", deadline)
+    if f"pid={term_pid} exited (code=0)" not in term_wait_out:
+        raise RuntimeError(
+            f"I1 desktop-term pid={term_pid} did not exit cleanly:\n{term_wait_out}"
+        )
+    checks["i1_term_clean_exit"] = True
 
     # --- Net trust & egress allow rules for valid + bad-cert fixtures ---
     trust_out = shell.run_command("net load-trust", deadline)
@@ -577,7 +1020,7 @@ def execute_desktop_mission(shell, ports, epoch_secs, fixture_app, bad_servers, 
 
     shell.run_command("net clear", deadline)
     shell.run_command(
-        f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
+        f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
         f"bad_certs_served={bad_served}",
         deadline,
     )
@@ -594,6 +1037,7 @@ def run(
     memory=None,
     mkfs_bin=None,
     browser_tab_elf=None,
+    desktop_term_elf=None,
 ):
     from .scenarios import records
 
@@ -611,6 +1055,11 @@ def run(
         Path(browser_tab_elf)
         if browser_tab_elf is not None
         else shell_runner.locate_standalone_elf("browser-tab", ROOT)
+    )
+    term_path = (
+        Path(desktop_term_elf)
+        if desktop_term_elf is not None
+        else shell_runner.locate_standalone_elf("desktop-term", ROOT)
     )
 
     config = environment.CONFIG
@@ -661,8 +1110,15 @@ def run(
 
             disk = temp_root / "rusticfs-desktop.raw"
             staging = temp_root / "seed"
+            qmp_sock = temp_root / "qmp.sock"
             prepare_desktop_disk(
-                disk, mkfs_path, tab_path, pki["ca_der"], pki["epoch_secs"], staging
+                disk,
+                mkfs_path,
+                tab_path,
+                pki["ca_der"],
+                pki["epoch_secs"],
+                staging,
+                desktop_term_elf=term_path,
             )
 
             command = (
@@ -694,10 +1150,13 @@ def run(
                     "stdio",
                     "-monitor",
                     "none",
+                    "-qmp",
+                    f"unix:{qmp_sock},server=on,wait=off",
                     "-no-reboot",
                 ]
                 + vfs_runner.virtio_storage_args(disk)
                 + net_runner.virtio_net_and_rng_args()
+                + virtio_input_args()
             )
 
             with (directory / "qemu.log").open("w") as log:
@@ -708,10 +1167,18 @@ def run(
                     stderr=log,
                 )
                 shell = rbus_runner.SerialShellDriver(process.stdin, process.stdout.fileno())
+                qmp = None
                 try:
                     shell.wait_for(SHELL_PROMPT, deadline)
+                    qmp = QmpClient.connect(qmp_sock, deadline, pump=shell.drain_nonblocking)
                     desktop_checks = execute_desktop_mission(
-                        shell, ports, pki["epoch_secs"], fixture_app, bad_servers, deadline
+                        shell,
+                        qmp,
+                        ports,
+                        pki["epoch_secs"],
+                        fixture_app,
+                        bad_servers,
+                        deadline,
                     )
                     returncode = process.wait(timeout=max(0.5, deadline - time.monotonic()))
                 except TimeoutError as err:
@@ -729,6 +1196,8 @@ def run(
                     process.kill()
                     returncode = process.wait()
                 finally:
+                    if qmp is not None:
+                        qmp.close()
                     for stream in (process.stdin, process.stdout):
                         if stream is not None:
                             try:
