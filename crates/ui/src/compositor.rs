@@ -2,12 +2,13 @@
 //! Multi-window semantic-first compositor, window chrome rendering, action dispatch,
 //! and strictly bounded authorized visual capture (`ADR-0006`, `R09`).
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::color::Color;
-use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, draw_text};
+use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, draw_text, measure_text};
 use crate::input::{
     ABS_MAX, CURSOR_H, CURSOR_W, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT,
     KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KeyKind, Modifiers, MouseButton, PointerState,
@@ -16,8 +17,50 @@ use crate::input::{
 use crate::semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
 
-const TASKBAR_PILL_START_X: i32 = 84;
-const TASKBAR_PILL_WIDTH: u32 = 120;
+/// Minimum outer window width in pixels enforced during resizing.
+pub const MIN_WINDOW_WIDTH: u32 = 160;
+/// Minimum outer window height in pixels enforced during resizing.
+pub const MIN_WINDOW_HEIGHT: u32 = 100;
+
+/// Clickable desktop taskbar launcher button definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LauncherButton {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub x: i32,
+    pub w: u32,
+}
+
+/// Locked desktop taskbar launcher buttons rendered on the left side of the status bar.
+pub const LAUNCHER_BUTTONS: [LauncherButton; 4] = [
+    LauncherButton {
+        id: "terminal",
+        label: "Terminal",
+        x: 4,
+        w: 80,
+    },
+    LauncherButton {
+        id: "browser",
+        label: "Browser",
+        x: 88,
+        w: 74,
+    },
+    LauncherButton {
+        id: "files",
+        label: "Files",
+        x: 166,
+        w: 60,
+    },
+    LauncherButton {
+        id: "notes",
+        label: "Notes",
+        x: 230,
+        w: 60,
+    },
+];
+
+const TASKBAR_PILL_START_X: i32 = 298;
+const TASKBAR_PILL_WIDTH: u32 = 116;
 const TASKBAR_PILL_GAP: i32 = 4;
 
 /// Maximum simultaneous windows managed by a [`Desktop`].
@@ -113,6 +156,26 @@ impl WindowChrome {
         Rect::new(x, y, btn_w, btn_h)
     }
 
+    /// Computes the bottom-right interactive resize handle rectangle (`14x14`) inside `window_bounds`.
+    pub const fn resize_handle_rect(window_bounds: Rect) -> Rect {
+        let handle_w = if window_bounds.w < 14 {
+            window_bounds.w
+        } else {
+            14
+        };
+        let handle_h = if window_bounds.h < 14 {
+            window_bounds.h
+        } else {
+            14
+        };
+        Rect::new(
+            window_bounds.right().saturating_sub(handle_w as i32),
+            window_bounds.bottom().saturating_sub(handle_h as i32),
+            handle_w,
+            handle_h,
+        )
+    }
+
     /// Computes the client content rectangle below the title bar and inside the border.
     pub const fn client_rect(window_bounds: Rect) -> Rect {
         let bw = Self::BORDER_WIDTH;
@@ -143,7 +206,25 @@ pub enum DesktopOutcome {
     Action(ActionEvent),
     WindowClosed(WindowId),
     WindowMoved { id: WindowId, x: i32, y: i32 },
+    WindowResized { id: WindowId, w: u32, h: u32 },
     WindowActivated(WindowId),
+    LaunchRequested(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    Move {
+        id: WindowId,
+        off_x: i32,
+        off_y: i32,
+    },
+    Resize {
+        id: WindowId,
+        start_px: i32,
+        start_py: i32,
+        start_w: u32,
+        start_h: u32,
+    },
 }
 
 /// Lightweight metadata snapshot returned by [`Desktop::list_windows`].
@@ -188,7 +269,7 @@ pub struct Desktop {
     last_damage: Vec<Rect>,
     pointer: PointerState,
     modifiers: Modifiers,
-    drag: Option<(WindowId, i32, i32)>,
+    drag: Option<DragMode>,
     cursor_prev_rect: Option<Rect>,
 }
 
@@ -347,7 +428,11 @@ impl Desktop {
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
         let removed = self.windows.remove(pos);
-        if self.drag.is_some_and(|(drag_id, _, _)| drag_id == id) {
+        if matches!(
+            self.drag,
+            Some(DragMode::Move { id: drag_id, .. } | DragMode::Resize { id: drag_id, .. })
+                if drag_id == id
+        ) {
             self.drag = None;
         }
         self.mark_clamped_dirty(removed.bounds);
@@ -395,6 +480,61 @@ impl Desktop {
         Ok(())
     }
 
+    /// Resizes window `id` to `(w, h)`, clamping to minimum chrome bounds and keeping it
+    /// inside the desktop area above the status bar, updating root node bounds and damage.
+    pub fn resize_window(&mut self, id: WindowId, w: u32, h: u32) -> Result<Rect, UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let old_bounds = self.windows[pos].bounds;
+        let desktop_w = self.width();
+        let usable_h = self
+            .height()
+            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT);
+        let origin_x = old_bounds.x.max(0) as u32;
+        let origin_y = old_bounds.y.max(0) as u32;
+
+        let min_w = MIN_WINDOW_WIDTH.min(desktop_w);
+        let max_w = desktop_w.saturating_sub(origin_x).clamp(min_w, desktop_w);
+        let min_h = MIN_WINDOW_HEIGHT.min(usable_h);
+        let max_h = usable_h.saturating_sub(origin_y).clamp(min_h, usable_h);
+
+        let clamped_w = w.clamp(min_w, max_w);
+        let clamped_h = h.clamp(min_h, max_h);
+
+        let win = &mut self.windows[pos];
+        win.bounds.w = clamped_w;
+        win.bounds.h = clamped_h;
+        let new_bounds = win.bounds;
+        let new_client = WindowChrome::client_rect(new_bounds);
+        let root_id = win.tree.root;
+        if let Some(root_node) = win.tree.get_mut(root_id) {
+            root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
+        }
+
+        self.mark_clamped_dirty(old_bounds);
+        self.mark_clamped_dirty(new_bounds);
+        Ok(new_bounds)
+    }
+
+    /// Returns the taskbar launcher button rectangle for `id`, if visible in the status bar.
+    pub fn launcher_button_rect(&self, id: &str) -> Option<Rect> {
+        let bar = self.status_bar_rect();
+        if bar.is_empty() || bar.h < 4 {
+            return None;
+        }
+        let btn = LAUNCHER_BUTTONS.iter().find(|b| b.id == id)?;
+        let rect = Rect::new(
+            bar.x.saturating_add(btn.x),
+            bar.y.saturating_add(2),
+            btn.w,
+            bar.h.saturating_sub(4),
+        );
+        (rect.right() <= bar.right()).then_some(rect)
+    }
+
     /// Returns the taskbar pill rectangle for open window `id`, if visible in the bottom bar.
     pub fn taskbar_pill_rect(&self, id: WindowId) -> Option<Rect> {
         self.taskbar_pills()
@@ -433,8 +573,16 @@ impl Desktop {
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
-                // 1. Check taskbar window pills along the bottom status bar.
+                // 1. Check taskbar launcher buttons and open window pills along the status bar.
                 if self.status_bar_rect().contains_point(px, py) {
+                    for btn in LAUNCHER_BUTTONS {
+                        if let Some(btn_rect) = self.launcher_button_rect(btn.id)
+                            && btn_rect.contains_point(px, py)
+                        {
+                            outcomes.push(DesktopOutcome::LaunchRequested(String::from(btn.id)));
+                            return outcomes;
+                        }
+                    }
                     for (win_id, pill_rect) in self.taskbar_pills() {
                         if pill_rect.contains_point(px, py) {
                             if self.activate_window(win_id).is_ok() {
@@ -465,13 +613,24 @@ impl Desktop {
                             }));
                             outcomes.push(DesktopOutcome::WindowClosed(win_id));
                         }
+                    } else if WindowChrome::resize_handle_rect(win_bounds).contains_point(px, py) {
+                        if self.activate_window(win_id).is_ok() {
+                            self.drag = Some(DragMode::Resize {
+                                id: win_id,
+                                start_px: px,
+                                start_py: py,
+                                start_w: win_bounds.w,
+                                start_h: win_bounds.h,
+                            });
+                            outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                        }
                     } else if WindowChrome::title_bar_rect(win_bounds).contains_point(px, py) {
                         if self.activate_window(win_id).is_ok() {
-                            self.drag = Some((
-                                win_id,
-                                px.saturating_sub(win_bounds.x),
-                                py.saturating_sub(win_bounds.y),
-                            ));
+                            self.drag = Some(DragMode::Move {
+                                id: win_id,
+                                off_x: px.saturating_sub(win_bounds.x),
+                                off_y: py.saturating_sub(win_bounds.y),
+                            });
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
                     } else {
@@ -512,7 +671,17 @@ impl Desktop {
                 pressed: false,
             } => {
                 self.pointer.left_down = false;
-                self.drag = None;
+                if let Some(DragMode::Resize { id, .. }) = self.drag.take()
+                    && let Some(win) = self.window(id)
+                {
+                    let client = win.client_rect();
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: id,
+                        node_id: 0,
+                        action: String::from("resize"),
+                        arg: format!("{}x{}", client.w, client.h),
+                    }));
+                }
             }
             InputEvent::PointerButton { pressed, .. } => {
                 if pressed {
@@ -991,18 +1160,44 @@ impl Desktop {
         self.pointer.visible = true;
         self.mark_clamped_dirty(Rect::new(px, py, CURSOR_W, CURSOR_H));
 
-        if let Some((win_id, off_x, off_y)) = self.drag {
-            let target_x = px.saturating_sub(off_x);
-            let target_y = py.saturating_sub(off_y);
-            if self.move_window(win_id, target_x, target_y).is_ok()
-                && let Some(win) = self.window(win_id)
-            {
-                outcomes.push(DesktopOutcome::WindowMoved {
-                    id: win_id,
-                    x: win.bounds.x,
-                    y: win.bounds.y,
-                });
+        match self.drag {
+            Some(DragMode::Move { id, off_x, off_y }) => {
+                let target_x = px.saturating_sub(off_x);
+                let target_y = py.saturating_sub(off_y);
+                if self.move_window(id, target_x, target_y).is_ok()
+                    && let Some(win) = self.window(id)
+                {
+                    outcomes.push(DesktopOutcome::WindowMoved {
+                        id,
+                        x: win.bounds.x,
+                        y: win.bounds.y,
+                    });
+                }
             }
+            Some(DragMode::Resize {
+                id,
+                start_px,
+                start_py,
+                start_w,
+                start_h,
+            }) => {
+                let delta_x = px.saturating_sub(start_px);
+                let delta_y = py.saturating_sub(start_py);
+                let new_w = (start_w as i32)
+                    .saturating_add(delta_x)
+                    .max(MIN_WINDOW_WIDTH as i32) as u32;
+                let new_h = (start_h as i32)
+                    .saturating_add(delta_y)
+                    .max(MIN_WINDOW_HEIGHT as i32) as u32;
+                if let Ok(actual) = self.resize_window(id, new_w, new_h) {
+                    outcomes.push(DesktopOutcome::WindowResized {
+                        id,
+                        w: actual.w,
+                        h: actual.h,
+                    });
+                }
+            }
+            None => {}
         }
     }
 
@@ -1037,35 +1232,59 @@ impl Desktop {
         self.surface
             .fill_rect(Rect::new(bar.x, bar.y, bar.w, 1), Color::BORDER_INACTIVE);
 
-        let text_y = bar
-            .y
-            .saturating_add_unsigned(bar.h.saturating_sub(GLYPH_HEIGHT) / 2);
-        let _ = draw_text(
-            &mut self.surface,
-            bar.x.saturating_add(8),
-            text_y,
-            Color::TEXT_PRIMARY,
-            "RusticOS",
-            Some(bar),
-        );
-
-        if self.windows.is_empty() {
+        // Render clickable launcher buttons on the left of the status bar.
+        for btn in LAUNCHER_BUTTONS {
+            let Some(btn_rect) = self.launcher_button_rect(btn.id) else {
+                continue;
+            };
+            self.surface.fill_rect(btn_rect, Color::BUTTON_BG);
+            self.surface
+                .draw_rect_outline(btn_rect, 1, Color::BORDER_ACTIVE);
+            // Soften outer corner pixels for a distinct rounded-pill look.
+            self.surface
+                .set_pixel(btn_rect.x, btn_rect.y, Color::STATUS_BG);
+            self.surface
+                .set_pixel(btn_rect.right() - 1, btn_rect.y, Color::STATUS_BG);
+            self.surface
+                .set_pixel(btn_rect.x, btn_rect.bottom() - 1, Color::STATUS_BG);
+            self.surface.set_pixel(
+                btn_rect.right() - 1,
+                btn_rect.bottom() - 1,
+                Color::STATUS_BG,
+            );
+            let (label_w, _) = measure_text(btn.label);
+            let tx = btn_rect
+                .x
+                .saturating_add_unsigned(btn_rect.w.saturating_sub(label_w) / 2);
+            let ty = btn_rect
+                .y
+                .saturating_add_unsigned(btn_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
             let _ = draw_text(
                 &mut self.surface,
-                bar.x.saturating_add(TASKBAR_PILL_START_X),
-                text_y,
-                Color::TEXT_MUTED,
-                "| Ready",
-                Some(bar),
+                tx,
+                ty,
+                Color::WHITE,
+                btn.label,
+                Some(btn_rect),
             );
-            return;
         }
 
+        // Subtle divider separating launcher buttons from open window switcher pills.
+        let sep_x = bar.x.saturating_add(TASKBAR_PILL_START_X - 4);
+        if sep_x < bar.right() && bar.h >= 8 {
+            self.surface.fill_rect(
+                Rect::new(sep_x, bar.y.saturating_add(4), 1, bar.h.saturating_sub(8)),
+                Color::BORDER_INACTIVE,
+            );
+        }
+
+        let mut last_pill_right = bar.x.saturating_add(TASKBAR_PILL_START_X);
         let pills = self.taskbar_pills();
         for (win_id, pill_rect) in pills {
             let Some(win) = self.windows.iter().find(|w| w.id == win_id) else {
                 continue;
             };
+            last_pill_right = pill_rect.right();
             let (fill, border, fg) = if win.active {
                 (
                     Color::TITLE_ACTIVE,
@@ -1100,6 +1319,27 @@ impl Desktop {
                     Some(clip),
                 );
             }
+        }
+
+        let status_label = if self.windows.is_empty() {
+            "RusticOS | Ready"
+        } else {
+            "RusticOS"
+        };
+        let (status_w, _) = measure_text(status_label);
+        let status_x = bar.right().saturating_sub(status_w as i32 + 8);
+        if status_x >= last_pill_right.saturating_add(8) {
+            let text_y = bar
+                .y
+                .saturating_add_unsigned(bar.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let _ = draw_text(
+                &mut self.surface,
+                status_x,
+                text_y,
+                Color::TEXT_MUTED,
+                status_label,
+                Some(bar),
+            );
         }
     }
 }
@@ -1225,15 +1465,34 @@ fn render_window_into(target: &mut Surface, win: &Window, offset_x: i32, offset_
                 target.draw_rect_outline(vis, 2, Color::FOCUS_RING);
             }
         }
-        return;
+    } else {
+        // Native semantic-first widget rendering directly from the window's SemanticTree.
+        for id in win.tree.ordered_ids() {
+            let Some(node) = win.tree.get(id) else {
+                continue;
+            };
+            render_semantic_node(target, node, client_rect);
+        }
     }
 
-    // Native semantic-first widget rendering directly from the window's SemanticTree.
-    for id in win.tree.ordered_ids() {
-        let Some(node) = win.tree.get(id) else {
-            continue;
-        };
-        render_semantic_node(target, node, client_rect);
+    draw_resize_grip(target, win_rect, border_color);
+}
+
+fn draw_resize_grip(target: &mut Surface, win_rect: Rect, color: Color) {
+    let grip = WindowChrome::resize_handle_rect(win_rect);
+    if grip.w < 12 || grip.h < 12 {
+        return;
+    }
+    let rx = win_rect.right().saturating_sub(3);
+    let ry = win_rect.bottom().saturating_sub(3);
+    for span in [9i32, 6, 3] {
+        for i in 0..span {
+            let px = rx.saturating_sub(span - 1).saturating_add(i);
+            let py = ry.saturating_sub(i);
+            if grip.contains_point(px, py) {
+                target.set_pixel(px, py, color);
+            }
+        }
     }
 }
 

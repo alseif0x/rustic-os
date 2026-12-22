@@ -492,6 +492,15 @@ fn execute_stage(
             m5_cmds::cmd_term(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "files" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "files: pipelines and redirections are not supported",
+                ));
+            }
+            m5_cmds::cmd_files(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
@@ -520,9 +529,10 @@ fn write_help(out: &mut Vec<u8>) {
         "  net <load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
         "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
-        "  ui <info|cursor|windows|open|activate|close|demo|tree|action|capture>  Semantic GUI compositor\n",
+        "  ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture>  Semantic GUI compositor\n",
         "  browse <elf> [bg=1] <args>   Launch isolated Ring-3 browser tab over RBus\n",
         "  term <elf> [bg=1] [args]     Launch interactive graphical terminal over RBus\n",
+        "  files <elf> [bg=1] [args]    Launch graphical file & CoW snapshot manager over RBus\n",
         "  exit                         Shut down cleanly\n",
     );
     out.extend_from_slice(text.as_bytes());

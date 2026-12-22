@@ -32,6 +32,7 @@ members = [
     "apps/guest-agent",
     "apps/browser-tab",
     "apps/desktop-term",
+    "apps/files",
     "tools/xtask",
     "tools/mkfs",
 ]

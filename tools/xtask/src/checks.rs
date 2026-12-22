@@ -111,6 +111,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-browser-tab",
             "-p",
             "rustic-desktop-term",
+            "-p",
+            "rustic-files",
             "--features",
             "native",
             "--target",

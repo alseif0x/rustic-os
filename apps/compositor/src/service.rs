@@ -2,12 +2,14 @@
 //! Pure `#![no_std]` compositor service state machine and Ring-3 IPC event loop.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, Desktop, DesktopOutcome, EV_ABS, EV_SYN, InputEvent,
-    PixelFormat, Rect, SemanticTree, Surface, UiError, WindowId, decode_evdev, draw_text,
+    PixelFormat, Rect, SemanticTree, Surface, UiError, WindowChrome, WindowId, decode_evdev,
+    draw_text,
 };
 
 use crate::wire::{
@@ -21,6 +23,8 @@ use crate::wire::{
 pub const MAX_EVENTS_PER_WINDOW: usize = 32;
 /// Maximum recently closed windows whose pending close event is retained for graceful app exit.
 pub const MAX_CLOSED_EVENT_WINDOWS: usize = 16;
+/// Maximum queued taskbar launcher app requests retained until polled by `supervisor`.
+pub const MAX_LAUNCH_QUEUE: usize = 16;
 /// Maximum composited desktop width (bounds software backbuffer to <= 4 MiB in Ring-3 heap).
 pub const MAX_DESKTOP_WIDTH: u32 = 1280;
 /// Maximum composited desktop height (bounds software backbuffer to <= 4 MiB in Ring-3 heap).
@@ -86,6 +90,7 @@ pub struct CompositorService<S: BlitSink> {
     events: BTreeMap<WindowId, VecDeque<ActionEvent>>,
     window_owners: BTreeMap<WindowId, u64>,
     closed_events: BTreeMap<WindowId, (u64, VecDeque<ActionEvent>)>,
+    launch_queue: VecDeque<String>,
     abs_x: u16,
     abs_y: u16,
     abs_pending: bool,
@@ -105,6 +110,7 @@ impl<S: BlitSink> CompositorService<S> {
             events: BTreeMap::new(),
             window_owners: BTreeMap::new(),
             closed_events: BTreeMap::new(),
+            launch_queue: VecDeque::new(),
             abs_x: 0,
             abs_y: 0,
             abs_pending: false,
@@ -160,7 +166,15 @@ impl<S: BlitSink> CompositorService<S> {
                         self.window_owners.remove(&win_id);
                     }
                 }
-                DesktopOutcome::WindowMoved { .. } | DesktopOutcome::WindowActivated(_) => {}
+                DesktopOutcome::LaunchRequested(app) => {
+                    if self.launch_queue.len() >= MAX_LAUNCH_QUEUE {
+                        let _ = self.launch_queue.pop_front();
+                    }
+                    self.launch_queue.push_back(app);
+                }
+                DesktopOutcome::WindowMoved { .. }
+                | DesktopOutcome::WindowResized { .. }
+                | DesktopOutcome::WindowActivated(_) => {}
             }
         }
         self.render_and_blit();
@@ -464,6 +478,11 @@ impl<S: BlitSink> CompositorService<S> {
                     self.events_received,
                 )
             }
+            Request::ResizeWindow { window_id, w, h } => self.handle_resize_window(window_id, w, h),
+            Request::PollLaunch {
+                out_offset,
+                out_cap,
+            } => self.handle_poll_launch(out_offset, out_cap, vmo),
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }
@@ -726,6 +745,54 @@ impl<S: BlitSink> CompositorService<S> {
         }
 
         Reply::error(UI_STATUS_NOT_FOUND)
+    }
+
+    fn handle_resize_window(&mut self, window_id: WindowId, w: u32, h: u32) -> Reply {
+        match self.desktop.resize_window(window_id, w, h) {
+            Ok(bounds) => {
+                let client = WindowChrome::client_rect(bounds);
+                let q = self.events.entry(window_id).or_default();
+                if q.len() >= MAX_EVENTS_PER_WINDOW {
+                    let _ = q.pop_front();
+                }
+                q.push_back(ActionEvent {
+                    window_id,
+                    node_id: 0,
+                    action: String::from("resize"),
+                    arg: format!("{}x{}", client.w, client.h),
+                });
+                self.render_and_blit();
+                Reply::resized(bounds.w, bounds.h)
+            }
+            Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
+            Err(_) => Reply::error(UI_STATUS_INVALID),
+        }
+    }
+
+    fn handle_poll_launch(
+        &mut self,
+        out_offset: u64,
+        out_cap: u64,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        let Some(buf) = vmo else {
+            return Reply::error(UI_STATUS_NO_VMO);
+        };
+        let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+            Ok(r) => r,
+            Err(status) => return Reply::error(status),
+        };
+        let Some(front) = self.launch_queue.front() else {
+            return Reply::poll_launch_empty();
+        };
+        let bytes = front.as_bytes();
+        if bytes.len() > cap {
+            return Reply::error(UI_STATUS_BOUNDS);
+        }
+        buf[out_start..out_start + bytes.len()].copy_from_slice(bytes);
+        let written = bytes.len() as u64;
+        let _ = self.launch_queue.pop_front();
+        Reply::poll_launch(written)
     }
 }
 
@@ -1421,7 +1488,7 @@ mod tests {
 
     #[test]
     fn evdev_abs_batching_cursor_op_and_close_button_post_close_poll() {
-        use rustic_ui::{BTN_LEFT, EV_KEY, WindowChrome};
+        use rustic_ui::{BTN_LEFT, EV_KEY};
 
         let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
         svc.set_input_devices(2);
@@ -1516,5 +1583,143 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(after.status, UI_STATUS_NOT_FOUND);
+    }
+
+    #[test]
+    fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
+        use rustic_ui::{BTN_LEFT, EV_KEY};
+
+        let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+        let mut vmo = vec![0u8; 131_072];
+
+        // Open a window owned by PID 12.
+        let title = b"Files";
+        vmo[..title.len()].copy_from_slice(title);
+        let open = svc.dispatch(
+            Request::OpenWindow {
+                owner_pid: 12,
+                title_offset: 0,
+                title_len: title.len() as u64,
+                bounds: Rect::new(40, 40, 260, 180),
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(open.status, UI_STATUS_OK);
+        let win_id = open.w1 as u32;
+        let blits_before = svc.blits();
+
+        // UI_OP_RESIZE_WINDOW updates bounds, re-blits, and queues a "resize" client-size event.
+        let resized = svc.dispatch(
+            Request::ResizeWindow {
+                window_id: win_id,
+                w: 340,
+                h: 220,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(
+            (resized.status, resized.w1, resized.w2),
+            (UI_STATUS_OK, 340, 220)
+        );
+        assert!(svc.blits() > blits_before);
+        let win = svc.desktop().window(win_id).unwrap();
+        assert_eq!(win.bounds, Rect::new(40, 40, 340, 220));
+        let expected_client = win.client_rect();
+
+        let ev = svc.dispatch(
+            Request::PollEvent {
+                window_id: win_id,
+                caller_pid: 12,
+                is_admin: false,
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!((ev.status, ev.w1, ev.w2), (UI_STATUS_OK, 1, 0));
+        assert_eq!(
+            decode_action_payload(&vmo[65_536..65_536 + ev.w3 as usize]),
+            Ok((
+                String::from("resize"),
+                format!("{}x{}", expected_client.w, expected_client.h)
+            ))
+        );
+
+        // Resizing a missing window returns NOT_FOUND.
+        let missing = svc.dispatch(
+            Request::ResizeWindow {
+                window_id: 99,
+                w: 300,
+                h: 200,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(missing.status, UI_STATUS_NOT_FOUND);
+
+        // UI_OP_POLL_LAUNCH returns empty when no taskbar launcher button was clicked.
+        let empty = svc.dispatch(
+            Request::PollLaunch {
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!((empty.status, empty.w1, empty.w2), (UI_STATUS_OK, 0, 0));
+
+        // Click "files" (x=196, y=468) then "browser" (x=125, y=468) on 640x480 taskbar.
+        for (px, py) in [(196u64, 468u64), (125u64, 468u64)] {
+            let x_norm = (px * u64::from(ABS_MAX)).div_ceil(639) as u32;
+            let y_norm = (py * u64::from(ABS_MAX)).div_ceil(479) as u32;
+            svc.handle_raw_evdev(EV_ABS, ABS_X, x_norm);
+            svc.handle_raw_evdev(EV_ABS, ABS_Y, y_norm);
+            svc.handle_raw_evdev(EV_SYN, 0, 0);
+            svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 1);
+            svc.handle_raw_evdev(EV_SYN, 0, 0);
+            svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 0);
+            svc.handle_raw_evdev(EV_SYN, 0, 0);
+        }
+
+        // Undersized out_cap returns BOUNDS without dropping the queued launch!
+        let too_small = svc.dispatch(
+            Request::PollLaunch {
+                out_offset: 65_536,
+                out_cap: 2,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(too_small.status, UI_STATUS_BOUNDS);
+
+        // FIFO drain yields "files", then "browser", then empty.
+        let first = svc.dispatch(
+            Request::PollLaunch {
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!((first.status, first.w1, first.w2), (UI_STATUS_OK, 5, 1));
+        assert_eq!(&vmo[65_536..65_536 + first.w1 as usize], b"files");
+
+        let second = svc.dispatch(
+            Request::PollLaunch {
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!((second.status, second.w1, second.w2), (UI_STATUS_OK, 7, 1));
+        assert_eq!(&vmo[65_536..65_536 + second.w1 as usize], b"browser");
+
+        let drained = svc.dispatch(
+            Request::PollLaunch {
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(
+            (drained.status, drained.w1, drained.w2),
+            (UI_STATUS_OK, 0, 0)
+        );
     }
 }

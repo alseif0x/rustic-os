@@ -16,7 +16,8 @@ pub mod surface;
 
 pub use color::{Color, PixelFormat};
 pub use compositor::{
-    ActionEvent, Desktop, DesktopOutcome, MAX_WINDOWS, UiError, Window, WindowChrome, WindowSummary,
+    ActionEvent, Desktop, DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_WINDOWS,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, UiError, Window, WindowChrome, WindowSummary,
 };
 pub use font::{
     GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, lookup_glyph, measure_text,

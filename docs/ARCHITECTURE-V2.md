@@ -2,7 +2,7 @@
 
 # RusticOS Architecture v2
 
-Status: **Architecture v2 Master Plan complete (M0–M5 implemented and verified, 2026-12-22)** on branch `redesign/v2` (PR #122). Stage 2 Servo integration remains a documented post-M5 milestone gated by [SERVO-READINESS.md](SERVO-READINESS.md).
+Status: **Architecture v2 Master Plan (`M0`–`M5.3`) merged on `main` (`7078d07`, PR #122); `M6` Daily-Driver Desktop UX implemented and verified on `feat/m6-desktop-ux` (2026-12-22)**. Stage 2 Servo integration remains a documented post-M6 milestone gated by [SERVO-READINESS.md](SERVO-READINESS.md).
 
 ## Why Architecture v2
 
@@ -93,7 +93,7 @@ Arrows indicate provided substrate support. The kernel never depends on the user
   - **Stage 1 (M5):** Process-per-tab native Rust browser combining an HTML5 parser, CSS layout, sandboxed JavaScript execution, and Ring-3 TLS 1.3 to pass web contract cases **W1–W5** (`docs/requirements-v0.1.md`) cleanly on RusticOS without requiring a full Linux/C++ compatibility layer first.
   - **Stage 2 (post-Stage 1):** Servo integration once `x86_64-unknown-rustic` `std`, multi-threading, and GPU/compositor substrates satisfy Servo's runtime requirements.
 
-## Milestone Roadmap (M0–M5)
+## Milestone Roadmap (M0–M6)
 
 | Milestone | Scope | Primary Exit Criteria | Status |
 | --- | --- | --- | --- |
@@ -103,6 +103,7 @@ Arrows indicate provided substrate support. The kernel never depends on the user
 | **M3** | **`RBus` + Authority/Snapshots + MCP over `virtio-vsock` + First Dual Human/Agent OS** | Typed binary `RBus` over shared-memory IPC (`list`/`describe`/`call`/`state`/`events`/audit); `ADR-0002` scoped grants + TTL + O(1) revocation bound to `RusticFS` O(1) workspace snapshots; external MCP adapter over `virtio-vsock`/TLS; verified dual human + external AI agent workspace mission with denial, conflict safety, live revocation, and manual recovery. | **Complete** |
 | **M4** | **Networking/TLS + Guest Agent + Signed Atomic Packages + Bare-Metal Reference Drivers** | Ring-3 `virtio-net` + pure IPv4/UDP/DNS/TCP/HTTP + pure RFC 8446 TLS 1.3 (`crates/crypto`, `crates/net`) + `virtio-rng` entropy + default-deny `EgressPolicy`; optional disk-resident guest-native agent (`/bin/guest-agent.elf`) over `RBus`/HTTPS; Ed25519-signed atomic packages (`crates/pkg`) with CoW snapshot rollback; bare-metal Ring-3 PCIe NVMe 1.4 (`nvme-drv`) & UEFI GOP hardware capabilities. | **Complete** |
 | **M5** | **Interactive Semantic Desktop Compositor + Isolated Native Browser** | Ring-3 UEFI GOP compositor (`apps/compositor` + `crates/ui`) + Ring-3 VirtIO 1.0 input driver (`apps/virtio-input-drv` for `virtio-keyboard`/`virtio-tablet`) + cursor, window drag/`[X]` close, taskbar, and graphical terminal (`/bin/desktop-term.elf`, launchable interactively via `python3 tools/boot.py gui`); original multi-script Unicode bitmap rasterizer (ASCII, Spanish/Latin-1, Greek, CJK); semantic UI tree/actions exposed on `RBus` (`ui.*`) + bounded authorized capture; Stage 1 process-per-tab isolated native Rust browser (`crates/web` + `/bin/browser-tab.elf`) passing **W1–W5** (`HTML/CSS`, `Unicode`, `JS`, `Forms`, `HTTPS`) live in `-smp 2` UEFI QEMU (`mode=desktop`); documented Stage 2 Servo readiness gate ([SERVO-READINESS.md](SERVO-READINESS.md)). | **Complete** |
+| **M6** | **Daily-Driver Desktop UX (Resize, Taskbar Launcher, Browser Toolbar, Graphical Files & CoW Snapshots)** | Hardware mouse window resizing (bottom-right `14×14` resize grip, `ui.resize`, live `"resize"` re-layout across Terminal/Files/Browser); real clickable taskbar launcher (`[Terminal]`, `[Browser]`, `[Files]`, `[Notes]` -> `ui.poll_launch` -> `supervisor` spawning isolated Ring-3 apps with least-privilege `ADR-0002` grants and automatic reaping); native browser navigation toolbar (`[<]` Back, `[R]` Reload, editable URL bar, `[Go]`, bounded history); standalone disk-resident graphical File Manager + CoW Snapshot app (`apps/files`, `/bin/files.elf`) with split-pane browse/preview and 1-click `+ Snap` / `Rollback` verified live in `-smp 2` UEFI QEMU (`mode=desktop` `m6=1`) and `python3 tools/boot.py gui`. | **Complete** |
 
 ## Four Anti-Bloat Engineering Rules
 

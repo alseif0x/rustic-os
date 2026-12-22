@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live `-smp 2` UEFI QEMU `mode=desktop` verifier: GOP compositor (D1), VirtIO input (I1) & browser (W1-W5)."""
+"""Live `-smp 2` UEFI QEMU `mode=desktop` verifier: GOP compositor (D1), VirtIO input (I1), M6 desktop UX & browser (W1-W5)."""
 import json
 from pathlib import Path
 import re
@@ -25,6 +25,14 @@ BROWSER_TAB_REL_PATH = "bin/browser-tab.elf"
 BROWSER_TAB_GUEST_PATH = "/bin/browser-tab.elf"
 DESKTOP_TERM_REL_PATH = "bin/desktop-term.elf"
 DESKTOP_TERM_GUEST_PATH = "/bin/desktop-term.elf"
+FILES_REL_PATH = "bin/files.elf"
+FILES_GUEST_PATH = "/bin/files.elf"
+WELCOME_REL_PATH = "work/welcome.txt"
+WELCOME_TEXT = (
+    "Welcome to RusticOS Interactive Desktop!\n"
+    "RusticFS CoW snapshots ready.\n"
+)
+BROWSER_HOME_REL_PATH = "etc/browser/home.txt"
 
 _OPEN_WIN_RE = re.compile(r"opened window id=(?P<id>[1-9][0-9]*)")
 _UI_INFO_RE = re.compile(
@@ -467,19 +475,37 @@ def prepare_desktop_disk(
     epoch_secs,
     staging_dir,
     desktop_term_elf=None,
+    files_elf=None,
+    valid_port=None,
 ):
-    """Format a 64 MiB RusticFS image containing `/bin/browser-tab.elf`, `/bin/desktop-term.elf`, and test TLS trust."""
+    """Format a 64 MiB RusticFS image containing desktop apps, seed files, and test TLS trust."""
     staging = Path(staging_dir)
-    rel_paths = [BROWSER_TAB_REL_PATH, "etc/ssl/ca.der", "etc/ssl/epoch.txt"]
+    rel_paths = [
+        BROWSER_TAB_REL_PATH,
+        WELCOME_REL_PATH,
+        "etc/ssl/ca.der",
+        "etc/ssl/epoch.txt",
+    ]
     if desktop_term_elf is not None:
         rel_paths.append(DESKTOP_TERM_REL_PATH)
+    if files_elf is not None:
+        rel_paths.append(FILES_REL_PATH)
+    if valid_port is not None:
+        rel_paths.append(BROWSER_HOME_REL_PATH)
     for rel in rel_paths:
         (staging / rel).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(browser_tab_elf, staging / BROWSER_TAB_REL_PATH)
     if desktop_term_elf is not None:
         shutil.copyfile(desktop_term_elf, staging / DESKTOP_TERM_REL_PATH)
+    if files_elf is not None:
+        shutil.copyfile(files_elf, staging / FILES_REL_PATH)
+    (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
+    if valid_port is not None:
+        (staging / BROWSER_HOME_REL_PATH).write_text(
+            f"https://fixture.rustic.test:{valid_port}/w1\n", encoding="utf-8"
+        )
     shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
-    (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n")
+    (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n", encoding="utf-8")
 
     subprocess.run(
         [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
@@ -764,6 +790,21 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     drag_win = next(w for w in moved_wins if w["id"] == drag_win_id)
     checks["i1_window_drag"] = True
 
+    # M6: Drag DragMe bottom-right 14x14 resize grip by (+60, +40) before closing via [X].
+    grip_x = drag_win["x"] + drag_win["w"] - 7
+    grip_y = drag_win["y"] + drag_win["h"] - 7
+    qmp.drag(grip_x, grip_y, grip_x + 60, grip_y + 40, fb_w, fb_h, deadline=deadline, pump=pump)
+    resized_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(
+            w["id"] == drag_win_id and w["w"] >= 340 and w["h"] >= 200 for w in wins
+        ),
+        "M6 DragMe hardware mouse resize grip drag",
+        deadline,
+    )
+    drag_win = next(w for w in resized_wins if w["id"] == drag_win_id)
+    checks["m6_mouse_resize"] = True
+
     close_x = drag_win["x"] + drag_win["w"] - 13
     close_y = drag_win["y"] + 14
     qmp.click(close_x, close_y, fb_w, fb_h, deadline=deadline, pump=pump)
@@ -809,6 +850,110 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
             f"I1 desktop-term pid={term_pid} did not exit cleanly:\n{term_wait_out}"
         )
     checks["i1_term_clean_exit"] = True
+
+    # --- M6: Real taskbar [Files] launcher click + graphical Files/CoW snapshot & rollback ---
+    qmp.click(196, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    files_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "RusticOS Files" for w in wins),
+        "M6 taskbar [Files] launcher spawns RusticOS Files",
+        deadline,
+    )
+    files_win = next(w for w in files_wins if w["title"] == "RusticOS Files")
+    checks["m6_taskbar_launch_files"] = True
+
+    files_nodes, _ = _wait_for_tree(
+        shell,
+        files_win["id"],
+        lambda nodes: any(n["role"] == "button" and n["name"] == "work" for n in nodes)
+        and any(n["id"] == 12 and n["role"] == "button" for n in nodes),
+        "M6 RusticOS Files initial root listing",
+        deadline,
+    )
+    work_btn = next(n for n in files_nodes if n["role"] == "button" and n["name"] == "work")
+    work_click = shell.run_command(f"ui action {files_win['id']} {work_btn['id']} click", deadline)
+    if "action ok" not in work_click:
+        raise RuntimeError(f"M6 clicking work dir failed:\n{work_click}")
+
+    work_nodes, _ = _wait_for_tree(
+        shell,
+        files_win["id"],
+        lambda nodes: any(n["role"] == "button" and n["name"] == "welcome.txt" for n in nodes),
+        "M6 RusticOS Files /work listing",
+        deadline,
+    )
+    welcome_btn = next(
+        n for n in work_nodes if n["role"] == "button" and n["name"] == "welcome.txt"
+    )
+    welcome_click = shell.run_command(
+        f"ui action {files_win['id']} {welcome_btn['id']} click", deadline
+    )
+    if "action ok" not in welcome_click:
+        raise RuntimeError(f"M6 clicking welcome.txt failed:\n{welcome_click}")
+
+    _wait_for_tree(
+        shell,
+        files_win["id"],
+        lambda nodes: any(
+            n["name"].startswith("preview_") and "Welcome to RusticOS" in n["text"] for n in nodes
+        ),
+        "M6 RusticOS Files welcome.txt preview",
+        deadline,
+    )
+    checks["m6_files_browse_preview"] = True
+
+    snap_click = shell.run_command(f"ui action {files_win['id']} 12 click", deadline)
+    if "action ok" not in snap_click:
+        raise RuntimeError(f"M6 clicking + Snap failed:\n{snap_click}")
+
+    snap_nodes, _ = _wait_for_tree(
+        shell,
+        files_win["id"],
+        lambda nodes: any(
+            n["role"] == "button" and n["name"] == "rollback:gui-snap-1" for n in nodes
+        ),
+        "M6 gui-snap-1 created in RusticOS Files",
+        deadline,
+    )
+    rb_btn = next(
+        n for n in snap_nodes if n["role"] == "button" and n["name"] == "rollback:gui-snap-1"
+    )
+    checks["m6_files_snap_create"] = True
+
+    shell.run_command("echo mutated-m6 > /work/welcome.txt", deadline)
+    rb_click = shell.run_command(f"ui action {files_win['id']} {rb_btn['id']} click", deadline)
+    if "action ok" not in rb_click:
+        raise RuntimeError(f"M6 clicking rollback:gui-snap-1 failed:\n{rb_click}")
+
+    _wait_for_tree(
+        shell,
+        files_win["id"],
+        lambda nodes: any(
+            n["name"] == "status" and "Rolled back to gui-snap-1" in n["text"] for n in nodes
+        )
+        and any(
+            n["name"].startswith("preview_") and "Welcome to RusticOS" in n["text"] for n in nodes
+        ),
+        "M6 RusticOS Files CoW rollback preview restore",
+        deadline,
+    )
+    cat_restored = shell.run_command("cat /work/welcome.txt", deadline)
+    if "Welcome to RusticOS" not in cat_restored or "mutated-m6" in cat_restored:
+        raise RuntimeError(
+            f"M6 CoW rollback did not restore /work/welcome.txt:\n{cat_restored}"
+        )
+    checks["m6_files_cow_rollback"] = True
+
+    files_close_x = files_win["x"] + files_win["w"] - 13
+    files_close_y = files_win["y"] + 14
+    qmp.click(files_close_x, files_close_y, fb_w, fb_h, deadline=deadline, pump=pump)
+    _wait_for_windows(
+        shell,
+        lambda wins: all(w["id"] != files_win["id"] for w in wins),
+        "M6 RusticOS Files [X] close click",
+        deadline,
+    )
+    checks["m6_files_clean_close"] = True
 
     # --- Net trust & egress allow rules for valid + bad-cert fixtures ---
     trust_out = shell.run_command("net load-trust", deadline)
@@ -860,6 +1005,51 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if w1_cap is None or int(w1_cap.group("non_bg")) == 0 or int(w1_cap.group("colors")) < 3:
         raise RuntimeError(f"W1 authorized capture failed:\n{w1_cap_out}")
     checks["w1_capture_ok"] = True
+
+    # --- M6: Browser navigation toolbar (URL bar + [Go] -> W2, [<] Back -> W1) ---
+    for expected_id, expected_name in (
+        (9001, "back"),
+        (9002, "reload"),
+        (9003, "url"),
+        (9004, "go"),
+    ):
+        if not any(n["id"] == expected_id and n["name"] == expected_name for n in w1_nodes):
+            raise RuntimeError(
+                f"M6 W1 browser tab missing toolbar node {expected_id} ({expected_name}): "
+                f"{w1_nodes!r}"
+            )
+
+    url_set_out = shell.run_command(
+        f"ui action {w1_win['id']} 9003 set_value {valid_base}/w2", deadline
+    )
+    if "action ok" not in url_set_out:
+        raise RuntimeError(f"M6 browser URL set_value failed:\n{url_set_out}")
+    go_out = shell.run_command(f"ui action {w1_win['id']} 9004 click", deadline)
+    if "action ok" not in go_out:
+        raise RuntimeError(f"M6 browser [Go] click failed:\n{go_out}")
+    _wait_for_tree(
+        shell,
+        w1_win["id"],
+        lambda nodes: any(n["id"] == 0 and n["name"] == "W2 Unicode" for n in nodes)
+        and any(n["id"] == 9003 and n["value"] == f"{valid_base}/w2" for n in nodes),
+        "M6 browser [Go] navigation to W2 Unicode",
+        deadline,
+    )
+
+    back_out = shell.run_command(f"ui action {w1_win['id']} 9001 click", deadline)
+    if "action ok" not in back_out:
+        raise RuntimeError(f"M6 browser [<] Back click failed:\n{back_out}")
+    _wait_for_tree(
+        shell,
+        w1_win["id"],
+        lambda nodes: any(n["id"] == 0 and n["name"] == "W1 Fixture" for n in nodes)
+        and any("RusticOS W1" in n["text"] for n in nodes)
+        and any(n["id"] == 9003 and n["value"] == f"{valid_base}/w1" for n in nodes),
+        "M6 browser [<] Back return to W1 Fixture",
+        deadline,
+    )
+    checks["m6_browser_toolbar_nav"] = True
+
     _close_and_wait_tab(shell, w1_win["id"], w1_pid, deadline)
 
     # --- W2: Trilingual UTF-8 (Spanish, Greek, CJK) with zero U+FFFD replacement chars ---
@@ -1020,7 +1210,7 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
 
     shell.run_command("net clear", deadline)
     shell.run_command(
-        f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
+        f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 m6=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
         f"bad_certs_served={bad_served}",
         deadline,
     )
@@ -1038,6 +1228,7 @@ def run(
     mkfs_bin=None,
     browser_tab_elf=None,
     desktop_term_elf=None,
+    files_elf=None,
 ):
     from .scenarios import records
 
@@ -1060,6 +1251,11 @@ def run(
         Path(desktop_term_elf)
         if desktop_term_elf is not None
         else shell_runner.locate_standalone_elf("desktop-term", ROOT)
+    )
+    files_path = (
+        Path(files_elf)
+        if files_elf is not None
+        else shell_runner.locate_standalone_elf("files", ROOT)
     )
 
     config = environment.CONFIG
@@ -1119,6 +1315,8 @@ def run(
                 pki["epoch_secs"],
                 staging,
                 desktop_term_elf=term_path,
+                files_elf=files_path,
+                valid_port=valid_srv.port,
             )
 
             command = (

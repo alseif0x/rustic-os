@@ -27,7 +27,7 @@ NATIVE_APPS = (
     ("compositor", "compositor.manifest"),
     ("virtio-input-drv", "virtio-input-drv.manifest"),
 )
-STANDALONE_APPS = ("disk-probe", "edit", "guest-agent", "browser-tab", "desktop-term")
+STANDALONE_APPS = ("disk-probe", "edit", "guest-agent", "browser-tab", "desktop-term", "files")
 MAX_ELF_BYTES = 16 * 1024 * 1024
 
 

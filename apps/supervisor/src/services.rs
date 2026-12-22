@@ -6,7 +6,7 @@
 //! `START_WAIT` requests; manages background jobs; and tears down in clean
 //! reverse dependency order without leaking frames, VMOs, or hardware claims.
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 use crate::control::{
     self, ChildStatus, ControlError, ExecOutcome, ExecRequest, KernelControl, ProtectedPids,
@@ -17,10 +17,13 @@ use rustic_sdk::{
     abi::{ipc, runtime as abi, supervisor},
     ipc::{Endpoint, Message},
     process,
-    rbus::{CallRequest, RBusClient, Value},
+    rbus::{
+        ActionMask, AutonomyMode, CallRequest, ConfirmationPolicy, DEFAULT_BOOT_GEN,
+        GrantIssuePayload, RBusClient, ResourceScope, SubjectId, Value,
+    },
     runtime,
     vfs::{VfsClient, VfsRights},
-    vmo::{RIGHT_MAP, RIGHT_READ, Vmo},
+    vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, Vmo},
 };
 
 const SHUTDOWN_GRACE_TICKS: u64 = 200;
@@ -70,6 +73,17 @@ struct PendingRBusChild {
     arg_len: u64,
 }
 
+struct TrackedJob {
+    pid: u64,
+    auto_reap: bool,
+}
+
+struct LauncherSpec<'a> {
+    elf_path: &'a str,
+    args: &'a str,
+    grants: &'a [(ResourceScope, ActionMask)],
+}
+
 struct RuntimeControl<'a> {
     me: u64,
     shell_pid: u64,
@@ -79,7 +93,7 @@ struct RuntimeControl<'a> {
     net_pids: Option<(u64, u64, u64)>,
     input_drv_pid: Option<u64>,
     services: ServiceEndpoints,
-    jobs: &'a mut Vec<u64>,
+    jobs: &'a mut Vec<TrackedJob>,
     pending_rbus: &'a mut Vec<PendingRBusChild>,
     shell_dead: bool,
 }
@@ -188,8 +202,11 @@ impl KernelControl for RuntimeControl<'_> {
         if want_rbus && self.rbus.is_none() {
             return Err(ControlError::Failed);
         }
-        if !foreground && self.jobs.len() + self.pending_rbus.len() >= MAX_JOBS {
-            return Err(ControlError::Busy);
+        if !foreground {
+            reap_launcher_jobs(self.jobs, self.rbus);
+            if self.jobs.len() + self.pending_rbus.len() >= MAX_JOBS {
+                return Err(ControlError::Busy);
+            }
         }
 
         let spawned = runtime::control([
@@ -288,7 +305,10 @@ impl KernelControl for RuntimeControl<'_> {
                 exit_code,
             })
         } else {
-            self.jobs.push(child_pid);
+            self.jobs.push(TrackedJob {
+                pid: child_pid,
+                auto_reap: false,
+            });
             Ok(ExecOutcome {
                 child_pid,
                 exit_kind: 0,
@@ -304,6 +324,7 @@ impl KernelControl for RuntimeControl<'_> {
         if self.rbus.is_none() {
             return Err(ControlError::Failed);
         }
+        reap_launcher_jobs(self.jobs, self.rbus);
         if self.jobs.len() + self.pending_rbus.len() >= MAX_JOBS {
             return Err(ControlError::Busy);
         }
@@ -398,7 +419,10 @@ impl KernelControl for RuntimeControl<'_> {
                 exit_code,
             })
         } else {
-            self.jobs.push(child_pid);
+            self.jobs.push(TrackedJob {
+                pid: child_pid,
+                auto_reap: false,
+            });
             Ok(ExecOutcome {
                 child_pid,
                 exit_kind: 0,
@@ -416,7 +440,7 @@ impl KernelControl for RuntimeControl<'_> {
             self.pending_rbus.swap_remove(pos);
             return Ok(());
         }
-        let Some(pos) = self.jobs.iter().position(|&job| job == pid) else {
+        let Some(pos) = self.jobs.iter().position(|job| job.pid == pid) else {
             return Err(ControlError::Failed);
         };
         kill_and_reap(pid);
@@ -428,7 +452,7 @@ impl KernelControl for RuntimeControl<'_> {
         if self.is_protected(pid) {
             return Err(ControlError::Denied);
         }
-        let Some(pos) = self.jobs.iter().position(|&job| job == pid) else {
+        let Some(pos) = self.jobs.iter().position(|job| job.pid == pid) else {
             return Err(ControlError::Failed);
         };
         match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
@@ -451,7 +475,7 @@ impl KernelControl for RuntimeControl<'_> {
         if self.is_protected(pid) {
             return Err(ControlError::Denied);
         }
-        let Some(pos) = self.jobs.iter().position(|&job| job == pid) else {
+        let Some(pos) = self.jobs.iter().position(|job| job.pid == pid) else {
             return Err(ControlError::Failed);
         };
         let result = self.wait_for_child(pid);
@@ -1278,7 +1302,7 @@ fn serve(
     net_pids: Option<(u64, u64, u64)>,
     input_drv_pid: Option<u64>,
     services: ServiceEndpoints,
-    jobs: &mut Vec<u64>,
+    jobs: &mut Vec<TrackedJob>,
     pending_rbus: &mut Vec<PendingRBusChild>,
 ) {
     loop {
@@ -1344,8 +1368,18 @@ fn serve(
                 if try_reap(shell_pid) {
                     break;
                 }
+                reap_launcher_jobs(jobs, rbus);
+                let gui_input_live = services.compositor_pid != 0 && input_drv_pid.is_some();
+                if gui_input_live
+                    && let Some(vfs_stack) = vfs.as_mut()
+                    && let Some(rbus_stack) = rbus.as_mut()
+                    && poll_and_launch_gui_app(me, vfs_stack, rbus_stack, jobs, pending_rbus)
+                {
+                    continue;
+                }
+                let wait_ticks = if gui_input_live { 10 } else { 20 };
                 if matches!(
-                    runtime::wait_set(&[channel.token()], 20),
+                    runtime::wait_set(&[channel.token()], wait_ticks),
                     Err(abi::Error::Closed)
                 ) {
                     break;
@@ -1354,6 +1388,397 @@ fn serve(
             Err(_) => break,
         }
     }
+}
+
+fn reap_launcher_jobs(jobs: &mut Vec<TrackedJob>, rbus: &mut Option<RBusStack>) {
+    let mut idx = 0usize;
+    while idx < jobs.len() {
+        if jobs[idx].auto_reap && try_reap(jobs[idx].pid) {
+            let pid = jobs.swap_remove(idx).pid;
+            if let Some(broker) = rbus.as_mut() {
+                let _ = broker
+                    .client
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, pid));
+            }
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn build_arg_vmo(args: &str) -> Option<(Option<Vmo>, usize)> {
+    let bytes = args.as_bytes();
+    if bytes.is_empty() {
+        return Some((None, 0));
+    }
+    let pages = (bytes.len() as u64).div_ceil(PAGE_SIZE);
+    let arg_vmo = Vmo::create(pages).ok()?;
+    let mut mapping = arg_vmo.map(true).ok()?;
+    let Some(dst) = mapping.as_mut_slice() else {
+        let _ = mapping.unmap();
+        return None;
+    };
+    if dst.len() < bytes.len() {
+        let _ = mapping.unmap();
+        return None;
+    }
+    dst[..bytes.len()].copy_from_slice(bytes);
+    mapping.unmap().ok()?;
+    Some((Some(arg_vmo), bytes.len()))
+}
+
+fn spawn_launcher_elf(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    spec: LauncherSpec<'_>,
+) {
+    if jobs.len() + pending_rbus.len() >= MAX_JOBS {
+        return;
+    }
+    let Ok((elf_vmo, elf_len)) = vfs.client.read_into_vmo(spec.elf_path) else {
+        return;
+    };
+    let Some((arg_vmo, arg_len)) = build_arg_vmo(spec.args) else {
+        drop(elf_vmo);
+        return;
+    };
+    let Ok(spawned) = runtime::control([
+        abi::SPAWN_ELF_VMO,
+        elf_vmo.handle(),
+        elf_len as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]) else {
+        drop(arg_vmo);
+        drop(elf_vmo);
+        return;
+    };
+    let child_pid = spawned[0];
+    drop(elf_vmo);
+
+    let Ok(child_arg_vmo) = share_arg_vmo(me, child_pid, arg_vmo) else {
+        kill_and_reap(child_pid);
+        return;
+    };
+    let Ok(child_rbus_ep) = connect_unprivileged_rbus(rbus, child_pid) else {
+        kill_and_reap(child_pid);
+        return;
+    };
+
+    let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
+    for (scope, actions) in spec.grants {
+        let payload = GrantIssuePayload {
+            subject,
+            scope: scope.clone(),
+            actions: *actions,
+            autonomy: AutonomyMode::Delegated,
+            confirmation: ConfirmationPolicy::None,
+            expires_tick: None,
+            snapshot_name: None,
+        };
+        if rbus.client.grant_issue(&payload).is_err() {
+            let _ = rbus.client.revoke_subject(subject);
+            kill_and_reap(child_pid);
+            return;
+        }
+    }
+
+    if runtime::control([
+        abi::START,
+        child_pid,
+        child_rbus_ep,
+        child_arg_vmo,
+        arg_len as u64,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        let _ = rbus.client.revoke_subject(subject);
+        kill_and_reap(child_pid);
+        return;
+    }
+
+    jobs.push(TrackedJob {
+        pid: child_pid,
+        auto_reap: true,
+    });
+}
+
+fn launch_browser_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) {
+    let Ok(raw) = vfs.client.read_to_vec("/etc/browser/home.txt") else {
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(&raw) else {
+        return;
+    };
+    let Some(url) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return;
+    };
+    let args = format!(
+        "mode=interactive max_events=0 timeout_ticks=0 win_x=650 win_y=40 win_w=584 win_h=680 ip=10.0.2.2 url={url}"
+    );
+    let grants = [
+        (
+            ResourceScope::Service(String::from("net")),
+            ActionMask::READ | ActionMask::WRITE,
+        ),
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+        ),
+    ];
+    spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/browser-tab.elf",
+            args: &args,
+            grants: &grants,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn notes_node(
+    id: u64,
+    role: &str,
+    name: &str,
+    text: &str,
+    value: &str,
+    focused: bool,
+    bounds: (u64, u64, u64, u64),
+    actions: &[&str],
+    children: &[u64],
+) -> Value {
+    Value::Map(vec![
+        (String::from("id"), Value::U64(id)),
+        (String::from("role"), Value::Str(String::from(role))),
+        (String::from("name"), Value::Str(String::from(name))),
+        (String::from("text"), Value::Str(String::from(text))),
+        (String::from("value"), Value::Str(String::from(value))),
+        (String::from("href"), Value::Str(String::new())),
+        (String::from("focused"), Value::Bool(focused)),
+        (String::from("x"), Value::U64(bounds.0)),
+        (String::from("y"), Value::U64(bounds.1)),
+        (String::from("w"), Value::U64(bounds.2)),
+        (String::from("h"), Value::U64(bounds.3)),
+        (
+            String::from("actions"),
+            Value::List(
+                actions
+                    .iter()
+                    .map(|&a| Value::Str(String::from(a)))
+                    .collect(),
+            ),
+        ),
+        (
+            String::from("children"),
+            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
+        ),
+    ])
+}
+
+fn launch_notes_window(rbus: &mut RBusStack) {
+    let open_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("open"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("title"), Value::Str(String::from("Notes"))),
+            (String::from("x"), Value::U64(28)),
+            (String::from("y"), Value::U64(474)),
+            (String::from("w"), Value::U64(420)),
+            (String::from("h"), Value::U64(260)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let Ok(open_resp) = rbus.client.call(&open_req) else {
+        return;
+    };
+    if open_resp.status.is_err() {
+        return;
+    }
+    let Some(window_id) = open_resp.payload.get("window_id").and_then(Value::as_u64) else {
+        return;
+    };
+
+    let nodes = vec![
+        notes_node(
+            0,
+            "window",
+            "Notes",
+            "",
+            "",
+            false,
+            (0, 0, 416, 232),
+            &[],
+            &[1, 2, 3, 4],
+        ),
+        notes_node(
+            1,
+            "heading",
+            "NotesHeading",
+            "RusticOS Notes",
+            "",
+            false,
+            (14, 12, 388, 22),
+            &[],
+            &[],
+        ),
+        notes_node(
+            2,
+            "label",
+            "NotesPrompt",
+            "Native semantic scratchpad (click to type):",
+            "",
+            false,
+            (14, 42, 388, 20),
+            &[],
+            &[],
+        ),
+        notes_node(
+            3,
+            "text_input",
+            "NoteInput",
+            "",
+            "Hello RusticOS Desktop!",
+            true,
+            (14, 72, 388, 32),
+            &["focus", "set_value", "submit"],
+            &[],
+        ),
+        notes_node(
+            4,
+            "button",
+            "SaveNote",
+            "Save Note",
+            "",
+            false,
+            (14, 118, 120, 30),
+            &["focus", "click"],
+            &[],
+        ),
+    ];
+    let scene_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("set_scene"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(window_id)),
+            (String::from("nodes"), Value::List(nodes)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = rbus.client.call(&scene_req);
+}
+
+fn poll_and_launch_gui_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) -> bool {
+    let poll_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("poll_launch"),
+        resource: String::from("service:ui"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let Ok(resp) = rbus.client.call(&poll_req) else {
+        return false;
+    };
+    if resp.status.is_err() || resp.payload.get("has_launch").and_then(Value::as_bool) != Some(true)
+    {
+        return false;
+    }
+    let Some(app) = resp.payload.get("app").and_then(Value::as_str) else {
+        return false;
+    };
+
+    match app {
+        "notes" => launch_notes_window(rbus),
+        "terminal" => {
+            let grants = [
+                (
+                    ResourceScope::Service(String::from("ui")),
+                    ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+                ),
+                (
+                    ResourceScope::Workspace(String::from("/")),
+                    ActionMask::READ,
+                ),
+            ];
+            spawn_launcher_elf(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                LauncherSpec {
+                    elf_path: "/bin/desktop-term.elf",
+                    args: "win_x=48 win_y=44 win_w=620 win_h=420",
+                    grants: &grants,
+                },
+            );
+        }
+        "files" => {
+            let grants = [
+                (
+                    ResourceScope::Service(String::from("ui")),
+                    ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+                ),
+                (
+                    ResourceScope::Workspace(String::from("/")),
+                    ActionMask::READ
+                        | ActionMask::WRITE
+                        | ActionMask::CREATE
+                        | ActionMask::DELETE
+                        | ActionMask::SNAPSHOT
+                        | ActionMask::ROLLBACK,
+                ),
+            ];
+            spawn_launcher_elf(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                LauncherSpec {
+                    elf_path: "/bin/files.elf",
+                    args: "win_x=120 win_y=64 win_w=620 win_h=440",
+                    grants: &grants,
+                },
+            );
+        }
+        "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
+        _ => {}
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1367,7 +1792,7 @@ fn shutdown(
     compositor_pid: Option<u64>,
     input_drv_pid: Option<u64>,
     vfs: Option<VfsStack>,
-    mut jobs: Vec<u64>,
+    mut jobs: Vec<TrackedJob>,
     mut pending_rbus: Vec<PendingRBusChild>,
 ) {
     let deadline = runtime::clock().saturating_add(SHUTDOWN_GRACE_TICKS);
@@ -1391,8 +1816,8 @@ fn shutdown(
     for child in pending_rbus.drain(..) {
         kill_and_reap(child.pid);
     }
-    for pid in jobs.drain(..) {
-        kill_and_reap(pid);
+    for job in jobs.drain(..) {
+        kill_and_reap(job.pid);
     }
 
     shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid);
