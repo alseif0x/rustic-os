@@ -525,6 +525,31 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 required_action: ActionMask::READ,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("resize"),
+                description: String::from(
+                    "Resize an open window and queue a resize event for its owner",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("window_id", ParamType::U64, true, "Target window ID"),
+                    param("w", ParamType::U64, true, "Requested window width in pixels"),
+                    param(
+                        "h",
+                        ParamType::U64,
+                        true,
+                        "Requested window height in pixels",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("poll_launch"),
+                description: String::from(
+                    "Pop the oldest queued taskbar launcher app request (admin only)",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: Vec::new(),
+            },
         ],
     });
 
@@ -1017,21 +1042,32 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "poll_event") => self.exec_ui_poll_event(caller, req),
             ("ui", "capture") => self.exec_ui_capture(req),
             ("ui", "cursor") => self.exec_ui_cursor(),
+            ("ui", "resize") => self.exec_ui_resize(req),
+            ("ui", "poll_launch") => self.exec_ui_poll_launch(caller),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
         match outcome {
             Ok((new_version, payload, canonical_resource)) => {
-                let audit_seq = self.record_audit(
-                    tick,
-                    caller.subject,
-                    grant_id,
-                    &req.service,
-                    &req.action,
-                    &canonical_resource,
-                    AuditOutcome::Allowed,
-                    "ok",
-                );
+                // Skip audit persistence on empty idle `ui.poll_launch` polls so periodic
+                // supervisor taskbar polling never floods `/var/audit.log` or evicts entries.
+                let skip_idle_audit = req.service == "ui"
+                    && req.action == "poll_launch"
+                    && payload.get("has_launch").and_then(Value::as_bool) == Some(false);
+                let audit_seq = if skip_idle_audit {
+                    0
+                } else {
+                    self.record_audit(
+                        tick,
+                        caller.subject,
+                        grant_id,
+                        &req.service,
+                        &req.action,
+                        &canonical_resource,
+                        AuditOutcome::Allowed,
+                        "ok",
+                    )
+                };
                 let resp = CallResponse {
                     status: Ok(()),
                     new_version,
@@ -1688,6 +1724,47 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("events_received"),
                 Value::U64(cursor.events_received),
             ),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    fn exec_ui_resize(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let w = require_u32_arg(req, "w")?;
+        let h = require_u32_arg(req, "h")?;
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let (actual_w, actual_h) = ui
+            .resize_window(window_id, w, h)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("w"), Value::U64(u64::from(actual_w))),
+            (String::from("h"), Value::U64(u64::from(actual_h))),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    fn exec_ui_poll_launch(&mut self, caller: CallerContext) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let app = ui.poll_launch().map_err(ExecFailure::from_ui)?;
+        let (has_launch, app_name) = match app {
+            Some(name) => (true, name),
+            None => (false, String::new()),
+        };
+        let payload = Value::Map(vec![
+            (String::from("has_launch"), Value::Bool(has_launch)),
+            (String::from("app"), Value::Str(app_name)),
         ]);
         Ok((None, payload, String::from("service:ui")))
     }
@@ -2960,6 +3037,8 @@ mod tests {
                 "poll_event",
                 "capture",
                 "cursor",
+                "resize",
+                "poll_launch",
             ]
         );
     }
@@ -3753,238 +3832,261 @@ mod tests {
         );
     }
 
+    struct MockUi {
+        windows: Vec<crate::ui_client::UiWindowSummary>,
+        trees: BTreeMap<u32, Vec<UiNode>>,
+        events: BTreeMap<u32, Vec<(u32, String, String)>>,
+        launches: Vec<String>,
+        next_id: u32,
+        blits: u64,
+    }
+
+    impl MockUi {
+        fn new() -> Self {
+            Self {
+                windows: Vec::new(),
+                trees: BTreeMap::new(),
+                events: BTreeMap::new(),
+                launches: Vec::new(),
+                next_id: 1,
+                blits: 1,
+            }
+        }
+    }
+
+    impl UiBackend for MockUi {
+        fn info(&mut self) -> Result<crate::ui_client::UiInfo, UiCallError> {
+            Ok(crate::ui_client::UiInfo {
+                width: 1024,
+                height: 768,
+                bpp: 32,
+                gop: true,
+                windows: self.windows.len() as u64,
+                blits: self.blits,
+            })
+        }
+
+        fn list_windows(&mut self) -> Result<Vec<crate::ui_client::UiWindowSummary>, UiCallError> {
+            Ok(self.windows.clone())
+        }
+
+        fn open_window(
+            &mut self,
+            owner_pid: u64,
+            title: &str,
+            x: i32,
+            y: i32,
+            w: u32,
+            h: u32,
+        ) -> Result<u32, UiCallError> {
+            let id = self.next_id;
+            self.next_id += 1;
+            for win in &mut self.windows {
+                win.active = false;
+            }
+            self.windows.push(crate::ui_client::UiWindowSummary {
+                id,
+                owner_pid,
+                title: String::from(title),
+                x,
+                y,
+                w,
+                h,
+                active: true,
+                visible: true,
+            });
+            self.blits += 1;
+            Ok(id)
+        }
+
+        fn activate_window(&mut self, window_id: u32) -> Result<(), UiCallError> {
+            if !self.windows.iter().any(|w| w.id == window_id) {
+                return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+            }
+            for win in &mut self.windows {
+                win.active = win.id == window_id;
+            }
+            Ok(())
+        }
+
+        fn close_window(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+        ) -> Result<(), UiCallError> {
+            let pos = self
+                .windows
+                .iter()
+                .position(|w| w.id == window_id)
+                .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+            if !is_admin && self.windows[pos].owner_pid != caller_pid {
+                return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+            }
+            self.windows.remove(pos);
+            self.trees.remove(&window_id);
+            self.events.remove(&window_id);
+            Ok(())
+        }
+
+        fn set_scene(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+            nodes: &[UiNode],
+            _cmds: &[UiSceneCmd],
+        ) -> Result<crate::ui_client::UiSceneResult, UiCallError> {
+            let win = self
+                .windows
+                .iter()
+                .find(|w| w.id == window_id)
+                .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+            if !is_admin && win.owner_pid != caller_pid {
+                return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+            }
+            self.trees.insert(window_id, nodes.to_vec());
+            self.blits += 1;
+            Ok(crate::ui_client::UiSceneResult {
+                replaced_chars: 0,
+                blits: self.blits,
+            })
+        }
+
+        fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError> {
+            if !self.windows.iter().any(|w| w.id == window_id) {
+                return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+            }
+            Ok(self.trees.get(&window_id).cloned().unwrap_or_default())
+        }
+
+        fn dispatch_action(
+            &mut self,
+            window_id: u32,
+            node_id: u32,
+            action: &str,
+            arg: &str,
+        ) -> Result<u64, UiCallError> {
+            if !self.windows.iter().any(|w| w.id == window_id) {
+                return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+            }
+            let q = self.events.entry(window_id).or_default();
+            q.push((node_id, String::from(action), String::from(arg)));
+            Ok(q.len() as u64)
+        }
+
+        fn poll_event(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+        ) -> Result<crate::ui_client::UiEvent, UiCallError> {
+            let win = self
+                .windows
+                .iter()
+                .find(|w| w.id == window_id)
+                .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+            if !is_admin && win.owner_pid != caller_pid {
+                return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+            }
+            if let Some(q) = self.events.get_mut(&window_id)
+                && !q.is_empty()
+            {
+                let (node_id, action, arg) = q.remove(0);
+                return Ok(crate::ui_client::UiEvent {
+                    has_event: true,
+                    node_id,
+                    action,
+                    arg,
+                });
+            }
+            Ok(crate::ui_client::UiEvent {
+                has_event: false,
+                node_id: 0,
+                action: String::new(),
+                arg: String::new(),
+            })
+        }
+
+        fn capture(
+            &mut self,
+            window_id: u32,
+            auth_x: i32,
+            auth_y: i32,
+            auth_w: u32,
+            auth_h: u32,
+            x: i32,
+            y: i32,
+            w: u32,
+            h: u32,
+        ) -> Result<crate::ui_client::UiCapture, UiCallError> {
+            let win = self
+                .windows
+                .iter()
+                .find(|win| win.id == window_id)
+                .ok_or(UiCallError::new(RBusError::NotFound, "window_not_found"))?;
+            if w == 0 || h == 0 {
+                return Err(UiCallError::new(RBusError::Denied, "capture_out_of_bounds"));
+            }
+            let inside_win = auth_x >= win.x
+                && auth_y >= win.y
+                && auth_x + auth_w as i32 <= win.x + win.w as i32
+                && auth_y + auth_h as i32 <= win.y + win.h as i32;
+            let inside_auth = x >= auth_x
+                && y >= auth_y
+                && x + w as i32 <= auth_x + auth_w as i32
+                && y + h as i32 <= auth_y + auth_h as i32;
+            if !inside_win || !inside_auth {
+                return Err(UiCallError::new(RBusError::Denied, "capture_unauthorized"));
+            }
+            Ok(crate::ui_client::UiCapture {
+                width: w,
+                height: h,
+                hash: 0xABCD_1234,
+                non_bg_pixels: 256,
+                distinct_colors: 4,
+            })
+        }
+
+        fn cursor(&mut self) -> Result<crate::ui_client::CursorInfo, UiCallError> {
+            Ok(crate::ui_client::CursorInfo {
+                x: 320,
+                y: 240,
+                left_down: true,
+                visible: true,
+                input_devices: 2,
+                events_received: 17,
+            })
+        }
+
+        fn resize_window(
+            &mut self,
+            window_id: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<(u32, u32), UiCallError> {
+            let win = self
+                .windows
+                .iter_mut()
+                .find(|win| win.id == window_id)
+                .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+            win.w = w.clamp(160, 1024);
+            win.h = h.clamp(100, 744);
+            self.blits += 1;
+            Ok((win.w, win.h))
+        }
+
+        fn poll_launch(&mut self) -> Result<Option<String>, UiCallError> {
+            if self.launches.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(self.launches.remove(0)))
+            }
+        }
+    }
+
     #[test]
     fn ui_service_enforces_authority_owner_isolation_and_capture_denials() {
-        use crate::ui_client::{
-            CursorInfo, UiCapture, UiEvent, UiInfo, UiSceneResult, UiWindowSummary,
-        };
-
-        struct MockUi {
-            windows: Vec<UiWindowSummary>,
-            trees: BTreeMap<u32, Vec<UiNode>>,
-            events: BTreeMap<u32, Vec<(u32, String, String)>>,
-            next_id: u32,
-            blits: u64,
-        }
-
-        impl MockUi {
-            fn new() -> Self {
-                Self {
-                    windows: Vec::new(),
-                    trees: BTreeMap::new(),
-                    events: BTreeMap::new(),
-                    next_id: 1,
-                    blits: 1,
-                }
-            }
-        }
-
-        impl UiBackend for MockUi {
-            fn info(&mut self) -> Result<UiInfo, UiCallError> {
-                Ok(UiInfo {
-                    width: 1024,
-                    height: 768,
-                    bpp: 32,
-                    gop: true,
-                    windows: self.windows.len() as u64,
-                    blits: self.blits,
-                })
-            }
-
-            fn list_windows(&mut self) -> Result<Vec<UiWindowSummary>, UiCallError> {
-                Ok(self.windows.clone())
-            }
-
-            fn open_window(
-                &mut self,
-                owner_pid: u64,
-                title: &str,
-                x: i32,
-                y: i32,
-                w: u32,
-                h: u32,
-            ) -> Result<u32, UiCallError> {
-                let id = self.next_id;
-                self.next_id += 1;
-                for win in &mut self.windows {
-                    win.active = false;
-                }
-                self.windows.push(UiWindowSummary {
-                    id,
-                    owner_pid,
-                    title: String::from(title),
-                    x,
-                    y,
-                    w,
-                    h,
-                    active: true,
-                    visible: true,
-                });
-                self.blits += 1;
-                Ok(id)
-            }
-
-            fn activate_window(&mut self, window_id: u32) -> Result<(), UiCallError> {
-                if !self.windows.iter().any(|w| w.id == window_id) {
-                    return Err(UiCallError::new(RBusError::NotFound, "not_found"));
-                }
-                for win in &mut self.windows {
-                    win.active = win.id == window_id;
-                }
-                Ok(())
-            }
-
-            fn close_window(
-                &mut self,
-                window_id: u32,
-                caller_pid: u64,
-                is_admin: bool,
-            ) -> Result<(), UiCallError> {
-                let pos = self
-                    .windows
-                    .iter()
-                    .position(|w| w.id == window_id)
-                    .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
-                if !is_admin && self.windows[pos].owner_pid != caller_pid {
-                    return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
-                }
-                self.windows.remove(pos);
-                self.trees.remove(&window_id);
-                self.events.remove(&window_id);
-                Ok(())
-            }
-
-            fn set_scene(
-                &mut self,
-                window_id: u32,
-                caller_pid: u64,
-                is_admin: bool,
-                nodes: &[UiNode],
-                _cmds: &[UiSceneCmd],
-            ) -> Result<UiSceneResult, UiCallError> {
-                let win = self
-                    .windows
-                    .iter()
-                    .find(|w| w.id == window_id)
-                    .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
-                if !is_admin && win.owner_pid != caller_pid {
-                    return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
-                }
-                self.trees.insert(window_id, nodes.to_vec());
-                self.blits += 1;
-                Ok(UiSceneResult {
-                    replaced_chars: 0,
-                    blits: self.blits,
-                })
-            }
-
-            fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError> {
-                if !self.windows.iter().any(|w| w.id == window_id) {
-                    return Err(UiCallError::new(RBusError::NotFound, "not_found"));
-                }
-                Ok(self.trees.get(&window_id).cloned().unwrap_or_default())
-            }
-
-            fn dispatch_action(
-                &mut self,
-                window_id: u32,
-                node_id: u32,
-                action: &str,
-                arg: &str,
-            ) -> Result<u64, UiCallError> {
-                if !self.windows.iter().any(|w| w.id == window_id) {
-                    return Err(UiCallError::new(RBusError::NotFound, "not_found"));
-                }
-                let q = self.events.entry(window_id).or_default();
-                q.push((node_id, String::from(action), String::from(arg)));
-                Ok(q.len() as u64)
-            }
-
-            fn poll_event(
-                &mut self,
-                window_id: u32,
-                caller_pid: u64,
-                is_admin: bool,
-            ) -> Result<UiEvent, UiCallError> {
-                let win = self
-                    .windows
-                    .iter()
-                    .find(|w| w.id == window_id)
-                    .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
-                if !is_admin && win.owner_pid != caller_pid {
-                    return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
-                }
-                if let Some(q) = self.events.get_mut(&window_id)
-                    && !q.is_empty()
-                {
-                    let (node_id, action, arg) = q.remove(0);
-                    return Ok(UiEvent {
-                        has_event: true,
-                        node_id,
-                        action,
-                        arg,
-                    });
-                }
-                Ok(UiEvent {
-                    has_event: false,
-                    node_id: 0,
-                    action: String::new(),
-                    arg: String::new(),
-                })
-            }
-
-            fn capture(
-                &mut self,
-                window_id: u32,
-                auth_x: i32,
-                auth_y: i32,
-                auth_w: u32,
-                auth_h: u32,
-                x: i32,
-                y: i32,
-                w: u32,
-                h: u32,
-            ) -> Result<UiCapture, UiCallError> {
-                let win = self
-                    .windows
-                    .iter()
-                    .find(|win| win.id == window_id)
-                    .ok_or(UiCallError::new(RBusError::NotFound, "window_not_found"))?;
-                if w == 0 || h == 0 {
-                    return Err(UiCallError::new(RBusError::Denied, "capture_out_of_bounds"));
-                }
-                let inside_win = auth_x >= win.x
-                    && auth_y >= win.y
-                    && auth_x + auth_w as i32 <= win.x + win.w as i32
-                    && auth_y + auth_h as i32 <= win.y + win.h as i32;
-                let inside_auth = x >= auth_x
-                    && y >= auth_y
-                    && x + w as i32 <= auth_x + auth_w as i32
-                    && y + h as i32 <= auth_y + auth_h as i32;
-                if !inside_win || !inside_auth {
-                    return Err(UiCallError::new(RBusError::Denied, "capture_unauthorized"));
-                }
-                Ok(UiCapture {
-                    width: w,
-                    height: h,
-                    hash: 0xABCD_1234,
-                    non_bg_pixels: 256,
-                    distinct_colors: 4,
-                })
-            }
-
-            fn cursor(&mut self) -> Result<CursorInfo, UiCallError> {
-                Ok(CursorInfo {
-                    x: 320,
-                    y: 240,
-                    left_down: true,
-                    visible: true,
-                    input_devices: 2,
-                    events_received: 17,
-                })
-            }
-        }
-
         const OTHER_TAB: CallerContext = CallerContext {
             subject: SubjectId::new(BOOT_GEN, 19),
             is_admin: false,
@@ -4303,5 +4405,146 @@ mod tests {
 
         // Owner closes window cleanly.
         assert_eq!(engine.handle_call(AGENT, &close_req, 24).status, Ok(()));
+    }
+
+    #[test]
+    fn ui_resize_and_admin_only_poll_launch() {
+        let mut engine = seeded_engine();
+        let mut mock_ui = MockUi::new();
+        mock_ui.launches.push(String::from("files"));
+        mock_ui.launches.push(String::from("browser"));
+        engine.attach_ui(Box::new(mock_ui));
+
+        // Grant AGENT R|W|C|D on service:ui (no ADMIN).
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::service("ui").unwrap(),
+                    actions: ActionMask::READ
+                        | ActionMask::WRITE
+                        | ActionMask::CREATE
+                        | ActionMask::DELETE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(5000),
+                    snapshot_name: None,
+                },
+                10,
+            )
+            .unwrap();
+
+        // Open a window and resize it via ui.resize (ActionMask::WRITE).
+        let open_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("open"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("title"), Value::Str(String::from("ResizeMe"))),
+                (String::from("x"), Value::U64(40)),
+                (String::from("y"), Value::U64(40)),
+                (String::from("w"), Value::U64(300)),
+                (String::from("h"), Value::U64(200)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let open_resp = engine.handle_call(AGENT, &open_req, 11);
+        assert_eq!(open_resp.status, Ok(()));
+        let wid = open_resp
+            .payload
+            .get("window_id")
+            .and_then(Value::as_u64)
+            .unwrap();
+
+        let resize_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("resize"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(wid)),
+                (String::from("w"), Value::U64(480)),
+                (String::from("h"), Value::U64(320)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resize_resp = engine.handle_call(AGENT, &resize_req, 12);
+        assert_eq!(resize_resp.status, Ok(()));
+        assert_eq!(
+            resize_resp.payload.get("w").and_then(Value::as_u64),
+            Some(480)
+        );
+        assert_eq!(
+            resize_resp.payload.get("h").and_then(Value::as_u64),
+            Some(320)
+        );
+
+        // Non-admin caller without ADMIN is denied ui.poll_launch!
+        let poll_launch_req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("poll_launch"),
+            resource: String::from("service:ui"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &poll_launch_req, 13).status,
+            Err(RBusError::Denied)
+        );
+
+        // Even if a non-admin subject holds an ADMIN bit grant, poll_launch stays admin-only.
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::service("ui").unwrap(),
+                    actions: ActionMask::ADMIN,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(5000),
+                    snapshot_name: None,
+                },
+                14,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.handle_call(AGENT, &poll_launch_req, 15).status,
+            Err(RBusError::Denied)
+        );
+
+        // Admin caller drains launch queue in FIFO order, then sees has_launch=false.
+        let p1 = engine.handle_call(ADMIN, &poll_launch_req, 16);
+        assert_eq!(p1.status, Ok(()));
+        assert_eq!(
+            p1.payload.get("has_launch").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(p1.payload.get("app").and_then(Value::as_str), Some("files"));
+
+        let p2 = engine.handle_call(ADMIN, &poll_launch_req, 17);
+        assert_eq!(p2.status, Ok(()));
+        assert_eq!(
+            p2.payload.get("has_launch").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            p2.payload.get("app").and_then(Value::as_str),
+            Some("browser")
+        );
+
+        let p3 = engine.handle_call(ADMIN, &poll_launch_req, 18);
+        assert_eq!(p3.status, Ok(()));
+        assert_eq!(
+            p3.payload.get("has_launch").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(p3.payload.get("app").and_then(Value::as_str), Some(""));
     }
 }

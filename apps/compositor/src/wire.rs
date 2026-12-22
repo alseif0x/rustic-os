@@ -22,6 +22,8 @@ pub const UI_OP_POLL_EVENT: u64 = 10;
 pub const UI_OP_CAPTURE: u64 = 11;
 pub const UI_OP_EXIT: u64 = 12;
 pub const UI_OP_CURSOR: u64 = 13;
+pub const UI_OP_RESIZE_WINDOW: u64 = 14;
+pub const UI_OP_POLL_LAUNCH: u64 = 15;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -183,6 +185,15 @@ pub enum Request {
         req_rect: Rect,
     },
     Cursor,
+    ResizeWindow {
+        window_id: WindowId,
+        w: u32,
+        h: u32,
+    },
+    PollLaunch {
+        out_offset: u64,
+        out_cap: u64,
+    },
     Exit,
 }
 
@@ -310,6 +321,20 @@ impl Request {
                 0,
             ],
             Self::Cursor => [UI_OP_CURSOR, 0, 0, 0, 0, 0, 0, 0],
+            Self::ResizeWindow { window_id, w, h } => [
+                UI_OP_RESIZE_WINDOW,
+                u64::from(window_id),
+                pack_u32_pair(w, h),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            Self::PollLaunch {
+                out_offset,
+                out_cap,
+            } => [UI_OP_POLL_LAUNCH, out_offset, out_cap, 0, 0, 0, 0, 0],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -430,6 +455,18 @@ impl Request {
                 )
             }
             UI_OP_CURSOR => (Self::Cursor, 1),
+            UI_OP_RESIZE_WINDOW => {
+                let window_id = decode_window_id(words[1])?;
+                let (w, h) = unpack_u32_pair(words[2]);
+                (Self::ResizeWindow { window_id, w, h }, 3)
+            }
+            UI_OP_POLL_LAUNCH if words[2] != 0 => (
+                Self::PollLaunch {
+                    out_offset: words[1],
+                    out_cap: words[2],
+                },
+                3,
+            ),
             UI_OP_EXIT => (Self::Exit, 1),
             _ => return Err(WireError::Invalid),
         };
@@ -612,6 +649,34 @@ impl Reply {
             w3: flags,
             w4: input_devices,
             w5: events_received,
+            w6: 0,
+        }
+    }
+
+    pub const fn resized(width: u32, height: u32) -> Self {
+        Self {
+            status: UI_STATUS_OK,
+            w1: width as u64,
+            w2: height as u64,
+            w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn poll_launch_empty() -> Self {
+        Self::ok()
+    }
+
+    pub const fn poll_launch(bytes_written: u64) -> Self {
+        Self {
+            status: UI_STATUS_OK,
+            w1: bytes_written,
+            w2: 1,
+            w3: 0,
+            w4: 0,
+            w5: 0,
             w6: 0,
         }
     }
@@ -1058,6 +1123,15 @@ mod tests {
                 req_rect: Rect::new(24, 48, 120, 80),
             },
             Request::Cursor,
+            Request::ResizeWindow {
+                window_id: 2,
+                w: 480,
+                h: 320,
+            },
+            Request::PollLaunch {
+                out_offset: 65_536,
+                out_cap: 65_536,
+            },
             Request::Exit,
         ];
         for req in cases {
@@ -1076,6 +1150,9 @@ mod tests {
             Reply::poll_event(4, 16),
             Reply::capture_ok(0x1234_5678_9abc_def0, 420, 5, 100, 50),
             Reply::cursor(120, 80, true, true, 2, 15),
+            Reply::resized(480, 320),
+            Reply::poll_launch_empty(),
+            Reply::poll_launch(5),
         ];
         for rep in replies {
             assert_eq!(Reply::decode(&rep.encode()), Ok(rep));

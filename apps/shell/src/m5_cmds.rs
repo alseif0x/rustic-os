@@ -62,12 +62,12 @@ fn ui_request(action: &str, args: Vec<(String, Value)>) -> CallRequest {
     }
 }
 
-/// Executes `ui <info|cursor|windows|open|activate|close|demo|tree|action|capture> ...` over `RBus`.
+/// Executes `ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture> ...` over `RBus`.
 pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> Result<(), String> {
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: ui <info|cursor|windows|open|activate|close|demo|tree|action|capture> ...",
+            "usage: ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture> ...",
         ));
     };
     let rest = &args[1..];
@@ -237,6 +237,31 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
                 return Err(format!("ui activate: {}", ui_error_detail(&resp, err)));
             }
             let line = format!("activated window id={id}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "resize" => {
+            if rest.len() != 3 {
+                return Err(String::from("usage: ui resize <win_id> <w> <h>"));
+            }
+            let id = parse_u64_arg(&rest[0], "ui resize")?;
+            let w = parse_u64_arg(&rest[1], "ui resize")?;
+            let h = parse_u64_arg(&rest[2], "ui resize")?;
+            let req = ui_request(
+                "resize",
+                vec![
+                    (String::from("window_id"), Value::U64(id)),
+                    (String::from("w"), Value::U64(w)),
+                    (String::from("h"), Value::U64(h)),
+                ],
+            );
+            let resp = rbus.call(&req).map_err(|e| format!("ui resize: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("ui resize: {}", ui_error_detail(&resp, err)));
+            }
+            let new_w = resp.payload.get("w").and_then(Value::as_u64).unwrap_or(w);
+            let new_h = resp.payload.get("h").and_then(Value::as_u64).unwrap_or(h);
+            let line = format!("resized window id={id} {new_w}x{new_h}\n");
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
@@ -425,7 +450,7 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             Ok(())
         }
         _ => Err(format!(
-            "ui: unknown subcommand '{sub}' (use info|cursor|windows|open|activate|close|demo|tree|action|capture)"
+            "ui: unknown subcommand '{sub}' (use info|cursor|windows|open|activate|resize|close|demo|tree|action|capture)"
         )),
     }
 }
@@ -799,6 +824,122 @@ pub fn cmd_term(
     }
 }
 
+/// Launches the standalone Ring-3 graphical file & CoW snapshot manager (`/bin/files.elf`) via
+/// `SPAWN_RBUS`, granting `service:ui` (`READ | WRITE | CREATE | DELETE`) and `workspace:/`
+/// (`READ | WRITE | CREATE | DELETE | SNAPSHOT | ROLLBACK`).
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_files(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !vfs.available() {
+        return Err(String::from("files: filesystem unavailable"));
+    }
+    require_rbus(rbus)?;
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: files <elf_path> [bg=1] [key=value ...]",
+        ));
+    }
+
+    let elf_path = resolve_path(cwd, &args[0]).map_err(|e| format!("files: {}: {e}", args[0]))?;
+    let mut background = false;
+    let mut files_args: Vec<String> = Vec::new();
+    for tok in &args[1..] {
+        match tok.as_str() {
+            "bg=1" | "bg=true" => background = true,
+            "bg=0" | "bg=false" => background = false,
+            other => files_args.push(format_kv_arg(other)),
+        }
+    }
+
+    let arg_str = files_args.join(" ");
+    let arg_bytes = (!arg_str.is_empty()).then_some(arg_str.as_bytes());
+    let bundle = vfs
+        .prepare_exec_vmos(&elf_path, arg_bytes)
+        .map_err(|e| format!("files: {elf_path}: {e}"))?;
+
+    // 1. Spawn dormant unprivileged RBus child to obtain its kernel-authenticated live PID.
+    let child_pid = sup
+        .spawn_rbus(bundle)
+        .map_err(|_| format!("files: supervisor refused to spawn {elf_path}"))?;
+    let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
+
+    // 2. Grant scoped `service:ui` + `workspace:/` file/CoW-snapshot capabilities.
+    let ui_grant = GrantIssuePayload {
+        subject,
+        scope: ResourceScope::service("ui").expect("valid ui service scope"),
+        actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+        autonomy: AutonomyMode::Delegated,
+        confirmation: ConfirmationPolicy::None,
+        expires_tick: None,
+        snapshot_name: None,
+    };
+    let vfs_cow_grant = GrantIssuePayload {
+        subject,
+        scope: ResourceScope::workspace("/").expect("valid root workspace scope"),
+        actions: ActionMask::READ
+            | ActionMask::WRITE
+            | ActionMask::CREATE
+            | ActionMask::DELETE
+            | ActionMask::SNAPSHOT
+            | ActionMask::ROLLBACK,
+        autonomy: AutonomyMode::Delegated,
+        confirmation: ConfirmationPolicy::None,
+        expires_tick: None,
+        snapshot_name: None,
+    };
+    if let Err(err) = rbus
+        .grant_issue(&ui_grant)
+        .and_then(|_| rbus.grant_issue(&vfs_cow_grant))
+    {
+        let _ = rbus.revoke_subject(subject);
+        let _ = sup.kill_child(child_pid);
+        return Err(format!("files: failed to issue scoped grants: {err}"));
+    }
+
+    // 3. Start either in background (`flags = 0`, tracked in `state.jobs`) or foreground.
+    if background {
+        if sup.start_wait(child_pid, 0).is_err() {
+            let _ = rbus.revoke_subject(subject);
+            let _ = sup.kill_child(child_pid);
+            return Err(format!("files: failed to start pid={child_pid}"));
+        }
+        let label = if arg_str.is_empty() {
+            elf_path
+        } else {
+            format!("{elf_path} {arg_str}")
+        };
+        jobs.record(child_pid, label);
+        let line = format!("started files pid={child_pid}\n");
+        out.extend_from_slice(line.as_bytes());
+        Ok(())
+    } else {
+        let flags = supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE;
+        let outcome = match sup.start_wait(child_pid, flags) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let _ = rbus.revoke_subject(subject);
+                let _ = sup.kill_child(child_pid);
+                return Err(format!("files: failed to start pid={child_pid}"));
+            }
+        };
+        let _ = rbus.revoke_subject(subject);
+        let line = format!(
+            "files pid={} exited ({})\n",
+            outcome.pid,
+            format_exit(outcome.exit_kind, outcome.exit_code)
+        );
+        out.extend_from_slice(line.as_bytes());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1189,19 @@ mod tests {
                     payload: Value::Map(vec![(String::from("activated"), Value::Bool(true))]),
                     audit_seq: 4,
                 }),
+                ("ui", "resize") => {
+                    let w = req.arg("w").and_then(Value::as_u64).unwrap_or(0);
+                    let h = req.arg("h").and_then(Value::as_u64).unwrap_or(0);
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("w"), Value::U64(w)),
+                            (String::from("h"), Value::U64(h)),
+                        ]),
+                        audit_seq: 4,
+                    })
+                }
                 ("ui", "close") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
@@ -1190,6 +1344,26 @@ mod tests {
         let mut out = Vec::new();
         cmd_ui(&[s("activate"), s("1")], &mut rbus, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "activated window id=1\n");
+
+        let mut out = Vec::new();
+        cmd_ui(
+            &[s("resize"), s("1"), s("420"), s("280")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "resized window id=1 420x280\n"
+        );
+        let resize_call = rbus.calls.last().unwrap();
+        assert_eq!(resize_call.action, "resize");
+        assert_eq!(
+            resize_call.arg("window_id").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(resize_call.arg("w").and_then(Value::as_u64), Some(420));
+        assert_eq!(resize_call.arg("h").and_then(Value::as_u64), Some(280));
 
         let mut out = Vec::new();
         cmd_ui(&[s("tree"), s("1")], &mut rbus, &mut out).unwrap();
@@ -1421,6 +1595,90 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "desktop-term pid=31 exited (code=0)\n"
+        );
+        assert_eq!(vfs.last_arg, None);
+        assert_eq!(
+            sup.started[1],
+            (
+                31,
+                supervisor::EXEC_FLAG_FOREGROUND | supervisor::EXEC_FLAG_CONSOLE
+            )
+        );
+        assert_eq!(rbus.revoked, vec![SubjectId::new(DEFAULT_BOOT_GEN, 31)]);
+    }
+
+    #[test]
+    fn files_grants_ui_and_workspace_cow_and_supports_fg_and_bg_modes() {
+        let mut sup = MockSup::new();
+        let mut vfs = MockVfs::new();
+        let mut rbus = MockUiRBus::new();
+        let mut jobs = JobTable::new();
+
+        // Background mode filters `bg=1`, records job, grants service:ui + workspace:/ CoW actions.
+        let mut out = Vec::new();
+        cmd_files(
+            "/",
+            &[
+                s("/bin/files.elf"),
+                s("bg=1"),
+                s("path=/work"),
+                s("title=My Files"),
+            ],
+            &mut jobs,
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "started files pid=30\n");
+        assert_eq!(
+            vfs.last_arg.as_deref(),
+            Some(b"path=/work title=\"My Files\"".as_slice())
+        );
+        assert_eq!(sup.started, vec![(30, 0)]);
+        assert_eq!(jobs.entries().len(), 1);
+        assert_eq!(jobs.entries()[0].pid, 30);
+        assert!(rbus.revoked.is_empty());
+
+        assert_eq!(rbus.issued.len(), 2);
+        assert_eq!(
+            rbus.issued[0].scope,
+            ResourceScope::Service(String::from("ui"))
+        );
+        assert_eq!(
+            rbus.issued[0].actions,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE
+        );
+        assert_eq!(
+            rbus.issued[1].scope,
+            ResourceScope::Workspace(String::from("/"))
+        );
+        assert_eq!(
+            rbus.issued[1].actions,
+            ActionMask::READ
+                | ActionMask::WRITE
+                | ActionMask::CREATE
+                | ActionMask::DELETE
+                | ActionMask::SNAPSHOT
+                | ActionMask::ROLLBACK
+        );
+
+        // Foreground mode runs with FOREGROUND|CONSOLE and immediately revokes subject grants.
+        let mut out = Vec::new();
+        cmd_files(
+            "/",
+            &[s("/bin/files.elf")],
+            &mut jobs,
+            &mut sup,
+            &mut vfs,
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "files pid=31 exited (code=0)\n"
         );
         assert_eq!(vfs.last_arg, None);
         assert_eq!(

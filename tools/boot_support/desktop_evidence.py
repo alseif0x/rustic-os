@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Strict verification of M5.3 `mode=desktop` semantic compositor (D1), VirtIO input (I1), and browser (W1-W5)."""
+"""Strict verification of M6 `mode=desktop` compositor (D1), VirtIO input (I1), desktop UX (M6), and browser (W1-W5)."""
 import re
 
 FATAL_MARKERS = ("RUSTIC PANIC", "RUSTIC FATAL", "RUSTIC EXCEPTION")
@@ -33,6 +33,12 @@ _I1_CURSOR_RE = re.compile(
 )
 _TERM_STARTED_RE = re.compile(r"started desktop-term pid=(?P<pid>[1-9][0-9]*)")
 _TAB_STARTED_RE = re.compile(r"started browser-tab pid=(?P<pid>[1-9][0-9]*)")
+_M6_DRAGME_WIN_RE = re.compile(
+    r"win=\d+ pid=\d+ active=[01] bounds=\d+,\d+,(?P<w>\d+),(?P<h>\d+) title=DragMe\b"
+)
+_M6_TOOLBAR_BACK_RE = re.compile(r"node=9001 role=button name=back\b")
+_M6_TOOLBAR_URL_RE = re.compile(r"node=9003 role=text_input name=url\b")
+_M6_TOOLBAR_GO_RE = re.compile(r"node=9004 role=button name=go\b")
 _W1_ROLE_RES = tuple(
     re.compile(rf"node=\d+ role={role} .* bounds=\d+,\d+,(?P<w>[1-9]\d*),(?P<h>[1-9]\d*)")
     for role in ("heading", "link", "list_item", "image", "container")
@@ -60,6 +66,13 @@ def verify_desktop_evidence(checks, servers):
         "i1_window_close_click",
         "i1_term_keyboard_help",
         "i1_term_clean_exit",
+        "m6_mouse_resize",
+        "m6_taskbar_launch_files",
+        "m6_files_browse_preview",
+        "m6_files_snap_create",
+        "m6_files_cow_rollback",
+        "m6_files_clean_close",
+        "m6_browser_toolbar_nav",
         "trust_loaded",
         "w1_rendered_and_isolated",
         "w1_capture_ok",
@@ -168,9 +181,34 @@ def verified(serial, records):
         if marker not in d1_section:
             return False
 
-    # Browser section after trust load: W1 -> W2 -> W3 -> W4 -> W5.
+    # M6 (pre-trust): hardware mouse resize on DragMe, taskbar [Files] launch, preview & CoW rollback.
+    if not any(
+        int(m.group("w")) >= 340 and int(m.group("h")) >= 200
+        for m in _M6_DRAGME_WIN_RE.finditer(d1_section)
+    ):
+        return False
+    for marker in (
+        "title=RusticOS Files",
+        "rollback:gui-snap-1",
+        "Rolled back to gui-snap-1",
+        "Welcome to RusticOS",
+    ):
+        if marker not in d1_section:
+            return False
+
+    # Browser section after trust load: W1 (+ M6 toolbar) -> W2 -> W3 -> W4 -> W5.
     post_trust = serial[trust_match.end() :]
     if "\ufffd" in post_trust:
+        return False
+
+    if (
+        _M6_TOOLBAR_BACK_RE.search(post_trust) is None
+        or _M6_TOOLBAR_URL_RE.search(post_trust) is None
+        or _M6_TOOLBAR_GO_RE.search(post_trust) is None
+    ):
+        return False
+    w2_nav_pos = post_trust.find("name=W2 Unicode")
+    if w2_nav_pos == -1 or post_trust.find("name=W1 Fixture", w2_nav_pos) == -1:
         return False
 
     tab_starts = list(_TAB_STARTED_RE.finditer(post_trust))
@@ -226,6 +264,7 @@ def verified(serial, records):
             and d_vals.get("gop") == 1
             and d_vals.get("d1") == 1
             and d_vals.get("i1") == 1
+            and d_vals.get("m6") == 1
             and d_vals.get("w1") == 1
             and d_vals.get("w2") == 1
             and d_vals.get("w3") == 1

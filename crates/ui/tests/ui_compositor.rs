@@ -11,9 +11,10 @@ use rustic_ui::input::{
 };
 use rustic_ui::{
     ABS_MAX, ActionEvent, BTN_LEFT, BTN_RIGHT, Color, DamageTracker, Desktop, DesktopOutcome,
-    EV_KEY, EV_REL, EV_SYN, GLYPH_HEIGHT, GLYPH_WIDTH, InputEvent, KeyKind, MAX_DAMAGE_RECTS,
-    MAX_WINDOWS, MouseButton, PixelFormat, Rect, Role, SemanticNode, SemanticTree, Surface,
-    UiError, WindowChrome, decode_evdev, draw_text, evdev_key_to_kind, lookup_glyph, measure_text,
+    EV_KEY, EV_REL, EV_SYN, GLYPH_HEIGHT, GLYPH_WIDTH, InputEvent, KeyKind, LAUNCHER_BUTTONS,
+    MAX_DAMAGE_RECTS, MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MouseButton, PixelFormat,
+    Rect, Role, SemanticNode, SemanticTree, Surface, UiError, WindowChrome, decode_evdev,
+    draw_text, evdev_key_to_kind, lookup_glyph, measure_text,
 };
 
 #[test]
@@ -924,5 +925,148 @@ fn interactive_drag_close_taskbar_pills_and_keyboard_routing() {
         ]
     );
     assert!(desktop.window(w1).is_none());
+    assert_eq!(desktop.active_window_id(), Some(w2));
+}
+
+#[test]
+fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
+    let mut desktop = Desktop::new(1280, 800);
+    let w1_bounds = Rect::new(100, 80, 240, 160);
+    let w1 = desktop
+        .open_window(10, String::from("Resizable"), w1_bounds)
+        .expect("open w1");
+    let w2 = desktop
+        .open_window(20, String::from("Second"), Rect::new(420, 100, 220, 160))
+        .expect("open w2");
+    assert_eq!(desktop.active_window_id(), Some(w2));
+
+    // Render and confirm diagonal resize grip pixels and launcher buttons are painted.
+    {
+        let w2_bounds = desktop.window(w2).unwrap().bounds;
+        let term_btn = desktop.launcher_button_rect("terminal").unwrap();
+        let (surf, dirty) = desktop.render();
+        assert!(!dirty.is_empty());
+        let grip = WindowChrome::resize_handle_rect(w1_bounds);
+        assert_eq!(grip, Rect::new(326, 226, 14, 14));
+        assert_eq!(
+            surf.get_pixel(w1_bounds.right() - 3, w1_bounds.bottom() - 5),
+            Some(Color::BORDER_INACTIVE)
+        );
+        // Active window grip uses active border accent.
+        assert_eq!(
+            surf.get_pixel(w2_bounds.right() - 3, w2_bounds.bottom() - 5),
+            Some(Color::BORDER_ACTIVE)
+        );
+        // Launcher button interior is filled with Color::BUTTON_BG.
+        assert_eq!(
+            surf.get_pixel(term_btn.x + 2, term_btn.y + 2),
+            Some(Color::BUTTON_BG)
+        );
+    }
+
+    // Drag w1's bottom-right resize handle by (+60, +40) and release -> emits "resize" with client dims.
+    let grip1 = WindowChrome::resize_handle_rect(w1_bounds);
+    let handle_cx = grip1.x + (grip1.w as i32) / 2;
+    let handle_cy = grip1.y + (grip1.h as i32) / 2;
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: handle_cx - cur.x,
+        dy: handle_cy - cur.y,
+    });
+    let press = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(press, vec![DesktopOutcome::WindowActivated(w1)]);
+    assert_eq!(desktop.active_window_id(), Some(w1));
+
+    let resized = desktop.handle_input(InputEvent::PointerMoveRel { dx: 60, dy: 40 });
+    assert_eq!(
+        resized,
+        vec![DesktopOutcome::WindowResized {
+            id: w1,
+            w: 300,
+            h: 200,
+        }]
+    );
+    let win1 = desktop.window(w1).unwrap();
+    assert_eq!(win1.bounds, Rect::new(100, 80, 300, 200));
+    let expected_client = win1.client_rect();
+    assert_eq!(
+        win1.tree.get(win1.tree.root).unwrap().bounds,
+        Rect::new(0, 0, expected_client.w, expected_client.h)
+    );
+
+    let release = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+    assert_eq!(
+        release,
+        vec![DesktopOutcome::Action(ActionEvent {
+            window_id: w1,
+            node_id: 0,
+            action: String::from("resize"),
+            arg: format!("{}x{}", expected_client.w, expected_client.h),
+        })]
+    );
+
+    // Clamping: resize below minimum clamps to MIN_WINDOW_WIDTH x MIN_WINDOW_HEIGHT,
+    // and oversized height never overlaps the status bar!
+    let tiny = desktop.resize_window(w1, 40, 20).expect("clamp min");
+    assert_eq!((tiny.w, tiny.h), (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT));
+    let huge = desktop.resize_window(w1, 4000, 4000).expect("clamp max");
+    assert_eq!(huge.right(), 1280);
+    assert_eq!(
+        huge.bottom(),
+        (800 - WindowChrome::STATUS_BAR_HEIGHT) as i32
+    );
+
+    // Click each of the 4 locked taskbar launcher buttons at exact documented centers.
+    let expected_clicks = [
+        ("terminal", 44, 788),
+        ("browser", 125, 788),
+        ("files", 196, 788),
+        ("notes", 260, 788),
+    ];
+    assert_eq!(LAUNCHER_BUTTONS.len(), expected_clicks.len());
+    for (expected_id, cx, cy) in expected_clicks {
+        let cur = desktop.pointer();
+        let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+            dx: cx - cur.x,
+            dy: cy - cur.y,
+        });
+        let clicked = desktop.handle_input(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        assert_eq!(
+            clicked,
+            vec![DesktopOutcome::LaunchRequested(String::from(expected_id))]
+        );
+        let _ = desktop.handle_input(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        });
+    }
+
+    // Open window switcher pills start at x >= 298 and still activate windows cleanly.
+    let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 pill");
+    let pill2 = desktop.taskbar_pill_rect(w2).expect("w2 pill");
+    assert_eq!(pill1.x, 298);
+    assert_eq!(pill1.w, 116);
+    assert_eq!(pill2.x, 298 + 116 + 4);
+    assert_eq!(desktop.active_window_id(), Some(w1));
+
+    let cur = desktop.pointer();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: (pill2.x + 20) - cur.x,
+        dy: (pill2.y + 8) - cur.y,
+    });
+    let activated = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(activated, vec![DesktopOutcome::WindowActivated(w2)]);
     assert_eq!(desktop.active_window_id(), Some(w2));
 }

@@ -38,7 +38,7 @@ pub const PROMPT_PREFIX: &str = "rustic-gui> ";
 pub const LINE_HEIGHT: u32 = 16;
 pub const CHAR_WIDTH: u32 = 8;
 /// Maximum visible output lines rendered simultaneously.
-pub const MAX_VISIBLE_LINES: usize = 20;
+pub const MAX_VISIBLE_LINES: usize = 40;
 /// Maximum scrollback output lines retained in memory.
 pub const MAX_HISTORY_LINES: usize = 64;
 /// Maximum command-history entries retained for Up/Down navigation.
@@ -243,11 +243,17 @@ impl TermState {
         &self.input_buf
     }
 
-    /// Returns all currently visible output lines (tail of scrollback, at most 20).
+    /// Returns all currently visible output lines (tail of scrollback, clamped to `4..=40`).
     pub fn visible_lines(&self) -> &[String] {
         let cap = self.max_visible_lines();
         let start = self.output_lines.len().saturating_sub(cap);
         &self.output_lines[start..]
+    }
+
+    /// Updates client dimensions after a compositor `"resize"` event.
+    pub fn resize(&mut self, client_w: u32, client_h: u32) {
+        self.client_w = client_w.max(64);
+        self.client_h = client_h.max(64);
     }
 
     /// Returns the total number of commands executed during this session.
@@ -256,11 +262,8 @@ impl TermState {
     }
 
     fn max_visible_lines(&self) -> usize {
-        let avail_h = self
-            .client_h
-            .saturating_sub(OUTPUT_TOP_Y.saturating_add(LINE_HEIGHT).saturating_add(4));
-        let fits = (avail_h / LINE_HEIGHT) as usize;
-        fits.clamp(1, MAX_VISIBLE_LINES)
+        let fits = (self.client_h.saturating_sub(52) / LINE_HEIGHT) as usize;
+        fits.clamp(4, MAX_VISIBLE_LINES)
     }
 
     fn max_cols(&self) -> usize {
@@ -796,6 +799,16 @@ fn normalize_guest_path(raw: &str) -> String {
     }
 }
 
+fn parse_size_arg(arg: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = arg.trim().split_once('x')?;
+    let w = w_str.parse::<u32>().ok()?;
+    let h = h_str.parse::<u32>().ok()?;
+    if w < 32 || h < 32 {
+        return None;
+    }
+    Some((w, h))
+}
+
 fn ui_request(action: &str, args: Vec<(String, Value)>) -> CallRequest {
     CallRequest {
         service: String::from("ui"),
@@ -1033,6 +1046,22 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
             "close" => {
                 close_term_window(window_id, bus);
                 break;
+            }
+            "resize" => {
+                if let Some((new_w, new_h)) = parse_size_arg(arg) {
+                    state.resize(new_w, new_h);
+                    match push_term_scene(window_id, &state, bus) {
+                        Ok(ScenePushOutcome::Ok) => {}
+                        Ok(ScenePushOutcome::WindowClosed) => {
+                            close_term_window(window_id, bus);
+                            break;
+                        }
+                        Err(err) => {
+                            close_term_window(window_id, bus);
+                            return Err(err);
+                        }
+                    }
+                }
             }
             "key" => match state.handle_key(arg, bus) {
                 KeyOutcome::Unchanged => {}
@@ -1396,5 +1425,31 @@ mod tests {
         let report2 = execute(&TermConfig::default(), &mut closed_bus).unwrap();
         assert_eq!(report2.events_handled, 0);
         assert_eq!(closed_bus.closed_windows, vec![7]);
+    }
+
+    #[test]
+    fn handles_live_resize_event_and_recomputes_visible_lines() {
+        // Verify visible-line clamping bounds directly.
+        let mut state = TermState::new(String::from(DEFAULT_TITLE), 640, 400);
+        for idx in 0..50 {
+            state.push_line(&format!("row-{idx}"));
+        }
+        state.resize(800, 900);
+        assert_eq!(state.visible_lines().len(), 40);
+        state.resize(400, 100);
+        assert_eq!(state.visible_lines().len(), 4);
+        state.resize(700, 600);
+        assert_eq!(state.visible_lines().len(), 34);
+
+        // End-to-end resize event over MockTermBus updates root scene geometry and redraws.
+        let mut bus = MockTermBus::new();
+        bus.events.push_back(("resize", String::from("780x540")));
+        bus.push_close();
+        let report = execute(&TermConfig::default(), &mut bus).unwrap();
+        assert_eq!(report.events_handled, 2);
+        assert_eq!(bus.scenes.len(), 2);
+        let (nodes, _) = bus.scenes.last().unwrap();
+        assert_eq!(nodes[0].get("w").and_then(Value::as_u64), Some(780));
+        assert_eq!(nodes[0].get("h").and_then(Value::as_u64), Some(540));
     }
 }

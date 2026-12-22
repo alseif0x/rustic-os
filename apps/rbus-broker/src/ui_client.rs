@@ -192,6 +192,8 @@ pub trait UiBackend {
         h: u32,
     ) -> Result<UiCapture, UiCallError>;
     fn cursor(&mut self) -> Result<CursorInfo, UiCallError>;
+    fn resize_window(&mut self, window_id: u32, w: u32, h: u32) -> Result<(u32, u32), UiCallError>;
+    fn poll_launch(&mut self) -> Result<Option<String>, UiCallError>;
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -208,6 +210,8 @@ pub const UI_OP_POLL_EVENT: u64 = 10;
 pub const UI_OP_CAPTURE: u64 = 11;
 pub const UI_OP_EXIT: u64 = 12;
 pub const UI_OP_CURSOR: u64 = 13;
+pub const UI_OP_RESIZE_WINDOW: u64 = 14;
+pub const UI_OP_POLL_LAUNCH: u64 = 15;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -1054,6 +1058,63 @@ mod guest {
                 input_devices: reply[4],
                 events_received: reply[5],
             })
+        }
+
+        fn resize_window(
+            &mut self,
+            window_id: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<(u32, u32), UiCallError> {
+            let reply = self.rpc(
+                [
+                    UI_OP_RESIZE_WINDOW,
+                    u64::from(window_id),
+                    pack_u32_pair(w, h),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            let actual_w = u32::try_from(reply[1])
+                .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let actual_h = u32::try_from(reply[2])
+                .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+            Ok((actual_w, actual_h))
+        }
+
+        fn poll_launch(&mut self) -> Result<Option<String>, UiCallError> {
+            let reply = self.rpc(
+                [
+                    UI_OP_POLL_LAUNCH,
+                    OUT_OFF as u64,
+                    OUT_CAP as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            if reply[2] == 0 {
+                return Ok(None);
+            }
+            let byte_len = usize::try_from(reply[1])
+                .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+            let raw = self.read_out(byte_len)?;
+            let app = core::str::from_utf8(&raw)
+                .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+            Ok(Some(String::from(app)))
         }
     }
 

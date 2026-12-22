@@ -94,23 +94,36 @@ def prepare_gui_disk(
     ca_der_path,
     epoch_secs,
     staging_dir,
+    *,
+    files_elf=None,
+    valid_port=None,
 ):
     """Format a 64 MiB RusticFS image seeded for interactive desktop use."""
     staging = Path(staging_dir)
-    rel_paths = (
+    rel_paths = [
         desktop_runner.DESKTOP_TERM_REL_PATH,
         desktop_runner.BROWSER_TAB_REL_PATH,
         shell_runner.EDIT_REL_PATH,
         WELCOME_REL_PATH,
         "etc/ssl/ca.der",
         "etc/ssl/epoch.txt",
-    )
+    ]
+    if files_elf is not None:
+        rel_paths.append(desktop_runner.FILES_REL_PATH)
+    if valid_port is not None:
+        rel_paths.append(desktop_runner.BROWSER_HOME_REL_PATH)
     for rel in rel_paths:
         (staging / rel).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(desktop_term_elf, staging / desktop_runner.DESKTOP_TERM_REL_PATH)
+    if files_elf is not None:
+        shutil.copyfile(files_elf, staging / desktop_runner.FILES_REL_PATH)
     shutil.copyfile(browser_tab_elf, staging / desktop_runner.BROWSER_TAB_REL_PATH)
     shutil.copyfile(edit_elf, staging / shell_runner.EDIT_REL_PATH)
     (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
+    if valid_port is not None:
+        (staging / desktop_runner.BROWSER_HOME_REL_PATH).write_text(
+            f"https://fixture.rustic.test:{valid_port}/home\n", encoding="utf-8"
+        )
     shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
     (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n", encoding="utf-8")
 
@@ -171,24 +184,24 @@ def _gui_web_handler(fixture_app):
 
 
 def _bootstrap_desktop(shell, valid_port, deadline):
-    """Configure TLS trust/egress, open Terminal, Notes, and live HTTPS Browser windows."""
+    """Configure TLS trust/egress and open Terminal, Files, and live HTTPS Browser side-by-side."""
     shell.wait_for(SHELL_PROMPT, deadline)
     shell.run_command("net load-trust", deadline)
     shell.run_command(f"net allow fixture.rustic.test https {valid_port}", deadline)
 
-    open_notes = shell.run_command("ui open Notes 28 474 420 260", deadline)
-    m_notes = desktop_runner._OPEN_WIN_RE.search(open_notes)
-    if m_notes is not None:
-        shell.run_command(f"ui demo {m_notes.group('id')}", deadline)
-
     shell.run_command(
         f"term {desktop_runner.DESKTOP_TERM_GUEST_PATH} bg=1 "
-        "win_x=28 win_y=32 win_w=620 win_h=420",
+        "win_x=24 win_y=28 win_w=590 win_h=350",
+        deadline,
+    )
+    shell.run_command(
+        f"files {desktop_runner.FILES_GUEST_PATH} bg=1 "
+        "win_x=24 win_y=392 win_w=590 win_h=360",
         deadline,
     )
     shell.run_command(
         f"browse {desktop_runner.BROWSER_TAB_GUEST_PATH} bg=1 mode=interactive "
-        "max_events=0 timeout_ticks=0 win_x=668 win_y=32 win_w=584 win_h=680 "
+        "max_events=0 timeout_ticks=0 win_x=632 win_y=28 win_w=624 win_h=724 "
         f"url=https://fixture.rustic.test:{valid_port}/home ip=10.0.2.2",
         deadline,
     )
@@ -236,6 +249,7 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
     uefi_image = Path(image.build("desktop", memory)).resolve()
     mkfs_path = vfs_runner.ensure_mkfs(ROOT)
     desktop_term_elf = shell_runner.locate_standalone_elf("desktop-term", ROOT)
+    files_elf = shell_runner.locate_standalone_elf("files", ROOT)
     browser_tab_elf = shell_runner.locate_standalone_elf("browser-tab", ROOT)
     edit_elf = shell_runner.locate_standalone_elf("edit", ROOT)
 
@@ -266,6 +280,8 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
                 pki["ca_der"],
                 pki["epoch_secs"],
                 staging,
+                files_elf=files_elf,
+                valid_port=valid_srv.port,
             )
 
             command = (
@@ -322,7 +338,10 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
                 "(/w1, /w2, /w3, /w4)",
                 flush=True,
             )
-            print("Bootstrapping desktop (Notes window + RusticOS Terminal)...", flush=True)
+            print(
+                "Bootstrapping desktop (RusticOS Terminal + RusticOS Files + RusticOS Browser)...",
+                flush=True,
+            )
 
             process = subprocess.Popen(
                 command,

@@ -4,10 +4,11 @@
 
 Updated 2026-12-22. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 (**ALL MILESTONES M0–M5 COMPLETE & VERIFIED**)
+## Active Checkpoint — Architecture v2 (`M0`–`M5.3` Merged on `main`; **`M6` Daily-Driver Desktop UX Complete**)
 
-- **Active branch:** `redesign/v2` (Draft PR #122)
-- **Active milestone:** **Architecture v2 Master Plan (`M0 -> M1 -> M2 -> M3 -> M4 -> M5`) COMPLETE** — M0, M1 (M1.1–M1.3b), M2 (M2.1–M2.3), M3 (M3.1–M3.2), M4 (M4.1–M4.2), and **M5 (M5.1–M5.2)** implemented and verified locally in `-smp 2` UEFI QEMU (`25/25` scenarios) with zero new third-party dependencies; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md) and [SERVO-READINESS.md](SERVO-READINESS.md).
+- **Merged baseline:** `main` at `7078d07` (PR #122 merged 2026-12-22, 2/2 green on GitHub Actions CI) containing the full Architecture v2 Master Plan (`M0`–`M5.3`).
+- **Active branch:** `feat/m6-desktop-ux`
+- **Active milestone:** **M6 — Daily-Driver Desktop UX** implemented and verified locally in `-smp 2` UEFI QEMU (`25/25` scenarios including upgraded `mode=desktop` `m6=1`) with **34 original Apache-2.0 workspace packages** and zero new third-party dependencies; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md) and [SERVO-READINESS.md](SERVO-READINESS.md).
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -120,8 +121,15 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - Built isolated Ring-3 VirtIO 1.0 modern PCI input driver **`apps/virtio-input-drv`** (`VIRTIO_INPUT_DRV = 12`, `#![no_std]` + `#![forbid(unsafe_code)]`, claiming up to 4 `0x1AF4:0x1052` `virtio-keyboard-pci` / `virtio-tablet-pci` / `virtio-mouse-pci` devices with zero kernel input drivers) and wired `supervisor` -> `compositor` exclusive endpoint handoff.
   - Added pure evdev/QWERTY input layer (`crates/ui/src/input.rs`), 12×16 arrow mouse cursor overlay (isolated from `capture_authorized_region`), title-bar `[X]` close button, window dragging (`Desktop::move_window`), interactive bottom taskbar window pills, keyboard routing (`TextInput`, `Button`, raw `"key"`), `ui.cursor` on `rbus-broker`, standalone disk-resident graphical terminal **`apps/desktop-term`** (`/bin/desktop-term.elf`), shell `ui cursor`/`term`, and direct interactive GUI launcher **`python3 tools/boot.py gui`** (`gtk` -> `sdl` -> `vnc` auto-detection).
   - `cargo xtask check` (all 33 Apache-2.0 workspace packages, zero new third-party crates) + `python3 -m unittest discover -s tools/tests` (85/85 passed) + live `-smp 2` UEFI QEMU `mode=desktop` verified in 14.70s (`I1` + `D1` + `W1–W5`): real QMP PCIe hardware tablet move `(639, 399)`, `DragMe` window title-bar drag `(100,100) -> (200,171)`, `[X]` hardware mouse click close, real QMP PCIe keyboard typing `help` + Enter into `/bin/desktop-term.elf` rendered onto `1280×800@32` UEFI GOP, clean `[X]` exit, and zero leaked frames (`free_before=49566 free_after=49566`).
-- **Honest post-M5 scope boundary:** Stage 1 native process-per-tab browser passes the full W1–W5 web contract inside RusticOS, while full desktop web compatibility via Stage 2 Servo integration (`std` threads/networking, C/POSIX shims, `virtio-gpu` WebRender) remains a separate future program gated by [SERVO-READINESS.md](SERVO-READINESS.md).
+  - Remote GitHub Actions CI on M5.3 (`3ff3521`, PR #122): passed 2/2 (`check` 1m35s, `boot` 4m42s on Ubuntu 24.04 `-smp 2`, all 25 scenarios) and merged into `main` (`7078d07`).
+- **Observed local M6 checks — Daily-Driver Desktop UX (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4, OpenSSL 3.5.5):**
+  - Added mouse-driven window resizing (`WindowChrome::resize_handle_rect` bottom-right `14×14` grip, `Desktop::resize_window`, `UI_OP_RESIZE_WINDOW = 14`, `ui.resize`, and `"resize"` `<cw>x<ch>` re-layout in `apps/browser-tab`, `apps/desktop-term`, and `apps/files`).
+  - Added real clickable taskbar launcher buttons (`[Terminal]`, `[Browser]`, `[Files]`, `[Notes]` in `crates/ui` -> `UI_OP_POLL_LAUNCH = 15` in `apps/compositor` -> admin-only `ui.poll_launch` in `apps/rbus-broker` -> `apps/supervisor` spawning isolated Ring-3 apps with least-privilege `ADR-0002` grants and automatic reaping/revocation).
+  - Added native browser navigation toolbar (`[<]` Back, `[R]` Reload, editable URL `TextInput`, `[Go]`, bounded `history_back`) in `apps/browser-tab` and built standalone disk-resident Ring-3 graphical File Manager + CoW Snapshot app **`apps/files`** (`/bin/files.elf`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero `CAP_DEVICE`, split-pane `vfs.list` / `vfs.read` + 1-click `snap.create` / `snap.rollback`).
+  - Updated `python3 tools/boot.py gui` to launch Terminal, Files, and live TLS 1.3 Browser side-by-side with `/etc/browser/home.txt` wired for taskbar `[Browser]` launches.
+  - Live `-smp 2` UEFI QEMU `mode=desktop` (`m6=1`) passed in 22.91s (`d1=1 i1=1 m6=1 w1=1 w2=1 w3=1 w4=1 w5=1`): hardware mouse drag resize (`300×180 -> 360×221`), taskbar `[Files]` click spawning `/bin/files.elf`, live `/work` browse + `welcome.txt` preview + `+ Snap` (`gui-snap-1`) + mutation + 1-click CoW rollback + `[X]` auto-reap, browser URL bar `[Go]` (`/w2`) + `[<]` Back (`/w1`), host `rustic-mkfs fsck` green, and zero leaked frames (`free_before=49539 free_after=49539`).
+- **Honest post-M6 scope boundary:** Stage 1 native process-per-tab browser passes the full W1–W5 web contract inside RusticOS, while full desktop web compatibility via Stage 2 Servo integration (`std` threads/networking, C/POSIX shims, `virtio-gpu` WebRender) remains a separate future program gated by [SERVO-READINESS.md](SERVO-READINESS.md).
 
-## Next Phase (Post-Master-Plan)
+## Next Phase
 
-- Merge PR #122 after owner review once final M5.2 CI is verified green, then track Stage 2 items (full `x86_64-unknown-rustic` `std`, physical-hardware validation profiles, and [SERVO-READINESS.md](SERVO-READINESS.md) milestones G1–G6) as independent follow-up issues.
+- Merge M6 (`feat/m6-desktop-ux`) once CI is verified green, then pursue the next owner-selected milestone (e.g. visual desktop polish / native GUI Editor & AI Agent Panel, real internet networking + SNI/CA store, or Stage 2 `x86_64-unknown-rustic` `std` / [SERVO-READINESS.md](SERVO-READINESS.md) milestones G1–G6).
