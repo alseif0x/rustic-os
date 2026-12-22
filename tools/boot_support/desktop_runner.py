@@ -38,6 +38,8 @@ SYSMON_REL_PATH = "bin/sysmon.elf"
 SYSMON_GUEST_PATH = "/bin/sysmon.elf"
 SETTINGS_REL_PATH = "bin/settings.elf"
 SETTINGS_GUEST_PATH = "/bin/settings.elf"
+HWDIAG_REL_PATH = "bin/hwdiag.elf"
+HWDIAG_GUEST_PATH = "/bin/hwdiag.elf"
 ASSISTANT_ENDPOINT_REL_PATH = "etc/assistant/endpoint.txt"
 WELCOME_REL_PATH = "work/welcome.txt"
 WELCOME_TEXT = (
@@ -583,6 +585,7 @@ def prepare_desktop_disk(
     assistant_elf=None,
     sysmon_elf=None,
     settings_elf=None,
+    hwdiag_elf=None,
     valid_port=None,
 ):
     """Format a 64 MiB RusticFS image containing desktop apps, seed files, and test TLS trust."""
@@ -605,6 +608,8 @@ def prepare_desktop_disk(
         rel_paths.append(SYSMON_REL_PATH)
     if settings_elf is not None:
         rel_paths.append(SETTINGS_REL_PATH)
+    if hwdiag_elf is not None:
+        rel_paths.append(HWDIAG_REL_PATH)
     if valid_port is not None:
         rel_paths.append(BROWSER_HOME_REL_PATH)
         rel_paths.append(ASSISTANT_ENDPOINT_REL_PATH)
@@ -623,6 +628,8 @@ def prepare_desktop_disk(
         shutil.copyfile(sysmon_elf, staging / SYSMON_REL_PATH)
     if settings_elf is not None:
         shutil.copyfile(settings_elf, staging / SETTINGS_REL_PATH)
+    if hwdiag_elf is not None:
+        shutil.copyfile(hwdiag_elf, staging / HWDIAG_REL_PATH)
     (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
     if valid_port is not None:
         (staging / BROWSER_HOME_REL_PATH).write_text(
@@ -1671,6 +1678,42 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     )
     checks["m15_apps_ok"] = True
 
+    # M16: Native Ring-3 Hardware Diagnostics app `/bin/hwdiag.elf`.
+    hd_start = shell.run_command("hwdiag /bin/hwdiag.elf bg=1", deadline)
+    if "started hwdiag pid=" not in hd_start:
+        raise RuntimeError(f"M16 hwdiag launch failed:\n{hd_start}")
+    hd_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "Hardware Diagnostics" for w in wins),
+        "M16 Hardware Diagnostics window",
+        deadline,
+    )
+    hd_win = next(w for w in hd_wins if w["title"] == "Hardware Diagnostics")
+    hd_nodes, _ = _wait_for_tree(
+        shell,
+        hd_win["id"],
+        lambda nodes: any(n["name"] == "RunSelfTest" for n in nodes),
+        "M16 Hardware Diagnostics controls",
+        deadline,
+    )
+    btn_st = next(n for n in hd_nodes if n["name"] == "RunSelfTest")
+    shell.run_command(f"ui action {hd_win['id']} {btn_st['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        hd_win["id"],
+        lambda nodes: any("Self-Test PASS (5/5 subsystems)" in n["text"] for n in nodes),
+        "M16 Hardware Diagnostics 5/5 self-test pass",
+        deadline,
+    )
+    shell.run_command(f"ui action {hd_win['id']} 0 close", deadline)
+    _wait_for_windows(
+        shell,
+        lambda wins: all(w["id"] != hd_win["id"] for w in wins),
+        "M16 Hardware Diagnostics clean close",
+        deadline,
+    )
+    checks["m16_hwdiag_ok"] = True
+
     shell.run_command("net clear", deadline)
     shell.run_command(
         f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 m6=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
@@ -1724,6 +1767,7 @@ def run(
     assistant_path = shell_runner.locate_standalone_elf("assistant", ROOT)
     sysmon_path = shell_runner.locate_standalone_elf("sysmon", ROOT)
     settings_path = shell_runner.locate_standalone_elf("settings", ROOT)
+    hwdiag_path = shell_runner.locate_standalone_elf("hwdiag", ROOT)
 
     config = environment.CONFIG
     memory = memory or guest_memory(metadata)
@@ -1787,6 +1831,7 @@ def run(
                 assistant_elf=assistant_path,
                 sysmon_elf=sysmon_path,
                 settings_elf=settings_path,
+                hwdiag_elf=hwdiag_path,
                 valid_port=valid_srv.port,
             )
 

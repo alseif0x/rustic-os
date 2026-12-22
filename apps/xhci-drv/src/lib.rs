@@ -11,6 +11,7 @@ extern crate alloc;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod driver;
 pub mod hid;
+pub mod msc;
 pub mod protocol;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

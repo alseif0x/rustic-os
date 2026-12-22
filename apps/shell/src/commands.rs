@@ -598,6 +598,15 @@ fn execute_stage(
             m5_cmds::cmd_settings(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "hwdiag" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "hwdiag: pipelines and redirections are not supported",
+                ));
+            }
+            m5_cmds::cmd_hwdiag(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
@@ -635,6 +644,7 @@ fn write_help(out: &mut Vec<u8>) {
         "  vault <status|unlock|lock>   Manage ChaCha20-Poly1305 encrypted /vault container\n",
         "  sysmon [elf] [bg=1]          Launch native Ring-3 System Monitor GUI app\n",
         "  settings [elf] [bg=1]        Launch native Ring-3 RusticOS Settings GUI app\n",
+        "  hwdiag [elf] [bg=1]          Launch native Ring-3 Hardware Diagnostics GUI app\n",
         "  date                         Show UTC date/time from hardware CMOS RTC\n",
         "  poweroff / reboot / exit     Clean ACPI S5 power-off, ACPI reset, or session exit\n",
     );

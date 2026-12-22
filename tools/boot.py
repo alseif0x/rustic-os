@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build and test the RusticOS UEFI image from the repository root."""
 import argparse
-from boot_support import gui_launcher
+from boot_support import gui_launcher, iso_builder
 from boot_support.image import DEFAULT_MEMORY_MIB, MAX_MEMORY_MIB, build, memory_supported
 from boot_support.runner import run, suite
 from boot_support.scenarios import MODES
@@ -9,8 +9,13 @@ from boot_support.scenarios import MODES
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["image", "run", "test", "gui"])
+    parser.add_argument("action", choices=["image", "run", "test", "gui", "iso"])
     parser.add_argument("--mode", choices=MODES, default="ok")
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="output path for standalone UEFI GPT live USB/disk image in `iso` action",
+    )
     parser.add_argument(
         "--display",
         choices=["auto", "gtk", "sdl", "vnc"],
@@ -56,7 +61,7 @@ if __name__ == "__main__":
         parser.error("timeout must be between 1 and 120 seconds")
     if args.action == "gui" and not 5900 <= args.vnc_port <= 65535:
         parser.error("--vnc-port must be between 5900 and 65535")
-    effective_mode = "desktop" if args.action == "gui" else args.mode
+    effective_mode = "desktop" if args.action in ("gui", "iso") and args.mode == "ok" else args.mode
     fixed = args.action == "test" or not memory_supported(effective_mode, args.memory)
     if args.memory != DEFAULT_MEMORY_MIB and fixed:
         parser.error(
@@ -85,5 +90,7 @@ if __name__ == "__main__":
                 llm_url=args.llm_url,
             )
         )
+    elif args.action == "iso":
+        print(iso_builder.build_live_image(mode=effective_mode, output_path=args.output))
     else:
         suite(args.timeout)

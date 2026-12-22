@@ -25,8 +25,8 @@ class HardwareEvidenceTests(unittest.TestCase):
         self.assertEqual(EXPECTED["hardware"], "success")
         good = (
             "RUSTIC HARDWARE verified=1 acpi_pm1a=1540 acpi_s5=1 acpi_reset=1 "
-            "ahci_sectors=65536 e1000e_dhcp=1 xhci_kbds=1 xhci_ptrs=1 "
-            "gpu_w=1280 gpu_h=800 gpu_flushes=1 snd_streams=2 snd_tones=1 reclaimed=1 "
+            "ahci_sectors=65536 e1000e_dhcp=1 rtl_dhcp=1 xhci_kbds=1 xhci_ptrs=1 "
+            "xhci_usb_sectors=4096 gpu_w=1280 gpu_h=800 gpu_flushes=1 snd_streams=2 snd_tones=1 reclaimed=1 "
             "free_before=55000 free_after=55000"
         )
         self.assertTrue(verified(good, records))
@@ -38,8 +38,10 @@ class HardwareEvidenceTests(unittest.TestCase):
             ("acpi_s5=1", "acpi_s5=0"),
             ("ahci_sectors=65536", "ahci_sectors=128"),
             ("e1000e_dhcp=1", "e1000e_dhcp=0"),
+            ("rtl_dhcp=1", "rtl_dhcp=0"),
             ("xhci_kbds=1", "xhci_kbds=0"),
             ("xhci_ptrs=1", "xhci_ptrs=0"),
+            ("xhci_usb_sectors=4096", "xhci_usb_sectors=0"),
             ("gpu_flushes=1", "gpu_flushes=0"),
             ("snd_streams=2", "snd_streams=0"),
             ("snd_tones=1", "snd_tones=0"),
@@ -60,9 +62,13 @@ class HardwareEvidenceTests(unittest.TestCase):
                     f.seek(sec * 512)
                     f.write(pattern(sec))
             inspect_sata_disk(disk, True)
-            args = hardware_device_args(disk)
+            usb = Path(tmp) / "usb.raw"
+            usb.write_bytes(b"\x00" * 512)
+            args = hardware_device_args(disk, usb)
             self.assertIn("e1000e,netdev=hw_net0,mac=52:54:00:11:22:33", args)
+            self.assertIn("rtl8139,netdev=hw_rtl0,mac=52:54:00:44:55:66", args)
             self.assertIn("qemu-xhci,id=xhci0", args)
+            self.assertIn("usb-storage,bus=xhci0.0,drive=usbstick", args)
             self.assertIn("virtio-gpu-pci,disable-legacy=on,disable-modern=off", args)
             self.assertIn(
                 "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off",

@@ -92,6 +92,7 @@ def verify_desktop_evidence(checks, servers):
         "m15_keymap_audio_ok",
         "m15_vault_ok",
         "m15_apps_ok",
+        "m16_hwdiag_ok",
     )
     if any(checks.get(key) is not True for key in required_true):
         return False

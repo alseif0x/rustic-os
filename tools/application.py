@@ -31,6 +31,7 @@ NATIVE_APPS = (
     ("xhci-drv", "xhci-drv.manifest"),
     ("virtio-gpu-drv", "virtio-gpu-drv.manifest"),
     ("virtio-snd-drv", "virtio-snd-drv.manifest"),
+    ("rtl8169-drv", "rtl8169-drv.manifest"),
 )
 STANDALONE_APPS = (
     "disk-probe",
@@ -43,6 +44,7 @@ STANDALONE_APPS = (
     "assistant",
     "sysmon",
     "settings",
+    "hwdiag",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

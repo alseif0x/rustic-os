@@ -8,6 +8,8 @@ import tempfile
 SATA_SIZE = 32 * 1024 ** 2
 SATA_SECTORS = (0, *range(8, 16))
 SATA_SENTINEL = b"RUSTIC_AHCI_OK\x00\x00" + bytes((i * 23 + 11) % 251 + 1 for i in range(496))
+USB_DISK_SIZE = 2 * 1024 ** 2
+USB_SENTINEL = b"RUSTIC_USB_BOT1\x00" + bytes((i * 37 + 17) % 251 + 1 for i in range(496))
 
 
 def pattern(sector):
@@ -15,9 +17,9 @@ def pattern(sector):
     return bytes((sector * 19 + i * 31) % 251 + 1 for i in range(512))
 
 
-def hardware_device_args(sata_path):
-    """QEMU Q35 real-hardware device topology: AHCI SATA, Intel e1000e, USB xHCI+HID, virtio-gpu 2D."""
-    return [
+def hardware_device_args(sata_path, usb_path=None):
+    """QEMU Q35 real-hardware device topology: AHCI SATA, Intel e1000e, Realtek RTL8139, USB xHCI+HID+MSC, virtio-gpu 2D, virtio-sound."""
+    args = [
         # ICH9 AHCI SATA port 0 (built-in Q35 AHCI controller at 00:1f.2)
         "-drive",
         f"if=none,id=satadata,format=raw,cache=writeback,file={sata_path}",
@@ -28,7 +30,12 @@ def hardware_device_args(sata_path):
         "user,id=hw_net0",
         "-device",
         "e1000e,netdev=hw_net0,mac=52:54:00:11:22:33",
-        # USB 3.0 xHCI controller with Boot Keyboard and Boot Mouse
+        # Realtek RTL8139 Ethernet NIC on independent QEMU SLIRP user-mode LAN
+        "-netdev",
+        "user,id=hw_rtl0",
+        "-device",
+        "rtl8139,netdev=hw_rtl0,mac=52:54:00:44:55:66",
+        # USB 3.0 xHCI controller with Boot Keyboard, Boot Mouse, and USB Mass Storage (BOT/SCSI)
         "-device",
         "qemu-xhci,id=xhci0",
         "-device",
@@ -44,6 +51,14 @@ def hardware_device_args(sata_path):
         "-device",
         "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off",
     ]
+    if usb_path is not None:
+        args += [
+            "-drive",
+            f"if=none,id=usbstick,format=raw,readonly=on,file={usb_path}",
+            "-device",
+            "usb-storage,bus=xhci0.0,drive=usbstick",
+        ]
+    return args
 
 
 def inspect_sata_disk(disk, written):
@@ -75,7 +90,12 @@ def run(image, timeout, run_once):
         with disk.open("xb") as output:
             output.truncate(SATA_SIZE)
         inspect_sata_disk(disk, False)
-        arguments = hardware_device_args(disk)
+        usb_disk = Path(temporary) / "usb.raw"
+        with usb_disk.open("xb") as output:
+            output.truncate(USB_DISK_SIZE)
+            output.seek(0)
+            output.write(USB_SENTINEL)
+        arguments = hardware_device_args(disk, usb_disk)
         result = run_once(image, timeout, arguments, directory)
         serial = (directory / "serial.log").read_text(errors="replace")
         if result["outcome"] == "success":

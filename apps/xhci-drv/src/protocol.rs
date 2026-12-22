@@ -75,7 +75,9 @@ pub const CC_SUCCESS: u8 = 1;
 pub const CC_SHORT_PACKET: u8 = 13;
 
 /// xHCI Endpoint Types (bits 5:3 of Endpoint Context DW1).
+pub const EP_TYPE_BULK_OUT: u32 = 2;
 pub const EP_TYPE_CONTROL: u32 = 4;
+pub const EP_TYPE_BULK_IN: u32 = 6;
 pub const EP_TYPE_INTERRUPT_IN: u32 = 7;
 
 /// Contiguous 16-page (64 KiB) DMA layout for xHCI controller + up to 4 HID devices:
@@ -215,11 +217,19 @@ impl Trb {
         Self::new(0, 0, ctrl)
     }
 
-    /// Normal Transfer TRB for Interrupt IN HID polling (`IOC = 1`, `ISP = 1`).
+    /// Normal Transfer TRB for Interrupt/Bulk IN (`IOC = 1`, `ISP = 1`).
     pub const fn normal_in(buf_phys: u64, len: u32, cycle: bool) -> Self {
         let ctrl = ((TRB_TYPE_NORMAL as u32) << 10)
             | (1 << 5) // IOC
             | (1 << 2) // ISP
+            | (cycle as u32);
+        Self::new(buf_phys, len & 0x1_ffff, ctrl)
+    }
+
+    /// Normal Transfer TRB for Bulk OUT (`IOC = 1`).
+    pub const fn normal_out(buf_phys: u64, len: u32, cycle: bool) -> Self {
+        let ctrl = ((TRB_TYPE_NORMAL as u32) << 10)
+            | (1 << 5) // IOC
             | (cycle as u32);
         Self::new(buf_phys, len & 0x1_ffff, ctrl)
     }
@@ -264,6 +274,11 @@ pub const fn default_ep0_mps(speed: u8) -> u16 {
 /// Computes xHCI Device Context Index (`DCI`) for an IN endpoint (`ep_num` in `1..=15`).
 pub const fn dci_in(ep_num: u8) -> u8 {
     ep_num.saturating_mul(2).saturating_add(1)
+}
+
+/// Computes xHCI Device Context Index (`DCI`) for an OUT endpoint (`ep_num` in `1..=15`).
+pub const fn dci_out(ep_num: u8) -> u8 {
+    ep_num.saturating_mul(2)
 }
 
 /// Returns the DMA byte base of device slot `index` (`0..MAX_HID_DEVICES`).
@@ -355,15 +370,26 @@ impl Reply {
     }
 
     pub const fn info(device_count: u64, keyboard_count: u64, pointer_count: u64) -> Self {
+        Self::info_with_msc(device_count, keyboard_count, pointer_count, 0, 0, 0)
+    }
+
+    pub const fn info_with_msc(
+        device_count: u64,
+        keyboard_count: u64,
+        pointer_count: u64,
+        msc_count: u64,
+        msc_sectors: u64,
+        msc_lba0_hash: u64,
+    ) -> Self {
         Self {
             words: [
                 STATUS_OK,
                 device_count,
                 keyboard_count,
                 pointer_count,
-                0,
-                0,
-                0,
+                msc_count,
+                msc_sectors,
+                msc_lba0_hash,
                 0,
             ],
         }
