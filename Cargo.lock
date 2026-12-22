@@ -177,6 +177,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-hwdiag"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-kernel"
 version = "0.1.0"
 dependencies = [
@@ -251,6 +258,13 @@ dependencies = [
  "rustic-net",
  "rustic-pkg",
  "rustic-rbus",
+ "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-rtl8169-drv"
+version = "0.1.0"
+dependencies = [
  "rustic-sdk",
 ]
 

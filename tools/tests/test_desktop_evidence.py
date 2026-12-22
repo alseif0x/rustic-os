@@ -251,6 +251,7 @@ def _sample_desktop_checks():
         "m15_keymap_audio_ok": True,
         "m15_vault_ok": True,
         "m15_apps_ok": True,
+        "m16_hwdiag_ok": True,
         "tab_pids": [20, 21, 22, 23, 24],
     }
 

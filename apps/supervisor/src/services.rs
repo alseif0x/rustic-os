@@ -1062,7 +1062,7 @@ fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack> {
 }
 
 fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64)> {
-    for driver_id in [abi::VIRTIO_NET_DRV, abi::E1000E_DRV] {
+    for driver_id in [abi::VIRTIO_NET_DRV, abi::E1000E_DRV, abi::RTL8169_DRV] {
         let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
             continue;
         };

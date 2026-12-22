@@ -166,6 +166,7 @@ impl Manager {
                         | XHCI_DRV
                         | VIRTIO_GPU_DRV
                         | VIRTIO_SND_DRV
+                        | RTL8169_DRV
                 ) {
                     return Err(Error::Invalid);
                 }

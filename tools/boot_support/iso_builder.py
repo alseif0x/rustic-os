@@ -1,0 +1,304 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Build and validate a real standalone UEFI GPT live USB/disk image (`rustic-os-live.img`).
+
+Disk layout (512-byte sectors, 1 MiB aligned partitions):
+- LBA 0:            Protective MBR (`0xEE` partition, `0x55AA` boot signature)
+- LBA 1:            Primary GPT Header (IEEE CRC32)
+- LBA 2..33:        Primary GPT Partition Entry Array (128 × 128B entries)
+- LBA 2048..:       Partition 1 — 64 MiB FAT32 EFI System Partition (`BOOTX64.EFI`, `kernel.elf`, `limine.conf`, `/licenses`)
+- LBA 133120..:     Partition 2 — 64 MiB populated `RusticFS` root volume (`/bin/*.elf`, `/work/welcome.txt`, `/etc/ssl/*`)
+- Final 33 LBAs:    Backup GPT Partition Entry Array + Backup GPT Header
+"""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+import zlib
+
+import environment
+from . import desktop_runner, image, net_runner, shell_runner, vfs_runner
+
+ROOT = environment.ROOT
+SECTOR_BYTES = 512
+GPT_ENTRY_COUNT = 128
+GPT_ENTRY_BYTES = 128
+GPT_ARRAY_SECTORS = (GPT_ENTRY_COUNT * GPT_ENTRY_BYTES) // SECTOR_BYTES  # 32
+
+# Partition geometry (1 MiB aligned = 2048 sectors)
+ESP_START_LBA = 2048
+ESP_SECTORS = 131072  # 64 MiB (matches image.py mformat -T 131072)
+ESP_END_LBA = ESP_START_LBA + ESP_SECTORS - 1
+
+ROOTFS_START_LBA = ESP_END_LBA + 1  # 133120 (65 MiB)
+ROOTFS_SIZE_MIB = 64
+ROOTFS_SECTORS = (ROOTFS_SIZE_MIB * 1024 * 1024) // SECTOR_BYTES  # 131072
+ROOTFS_END_LBA = ROOTFS_START_LBA + ROOTFS_SECTORS - 1
+
+# Tail: 32 sectors backup array + 1 sector backup header (+ alignment padding to 130 MiB)
+TOTAL_SECTORS = ROOTFS_END_LBA + 1 + GPT_ARRAY_SECTORS + 1 + 2015  # 266240 sectors = 130 MiB
+
+# Standard UEFI GPT partition type GUIDs (mixed-endian per UEFI spec §5.3.2)
+EFI_SYSTEM_TYPE_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+# Linux/RusticFS filesystem data partition GUID (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`)
+RUSTICFS_TYPE_GUID = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
+DISK_GUID = bytes.fromhex("5255535449434f53b007112233445566")
+ESP_PART_GUID = bytes.fromhex("52555354455350310000000000000001")
+ROOTFS_PART_GUID = bytes.fromhex("52555354524653320000000000000002")
+
+
+def _build_protective_mbr(total_sectors):
+    mbr = bytearray(SECTOR_BYTES)
+    last_lba = min(total_sectors - 1, 0xFFFF_FFFF)
+    # Partition entry 1 at offset 446: status=0x00, start CHS=0x000200, type=0xEE, end CHS=0xFFFFFF, lba=1, size=last_lba
+    mbr[446:462] = struct.pack(
+        "<B3sB3sII",
+        0x00,
+        b"\x00\x02\x00",
+        0xEE,
+        b"\xff\xff\xff",
+        1,
+        last_lba,
+    )
+    mbr[510:512] = b"\x55\xaa"
+    return bytes(mbr)
+
+
+def _encode_gpt_entry(type_guid, unique_guid, first_lba, last_lba, name):
+    name_utf16 = name.encode("utf-16le")[:72].ljust(72, b"\x00")
+    return struct.pack(
+        "<16s16sQQQ72s",
+        type_guid,
+        unique_guid,
+        first_lba,
+        last_lba,
+        0,
+        name_utf16,
+    )
+
+
+def _build_gpt_header(
+    *,
+    current_lba,
+    backup_lba,
+    first_usable_lba,
+    last_usable_lba,
+    disk_guid,
+    entries_lba,
+    entries_crc32,
+):
+    hdr = bytearray(SECTOR_BYTES)
+    raw = struct.pack(
+        "<8sIIIIQQQQ16sQIII",
+        b"EFI PART",
+        0x0001_0000,  # revision 1.0
+        92,  # header size
+        0,  # CRC32 placeholder
+        0,  # reserved
+        current_lba,
+        backup_lba,
+        first_usable_lba,
+        last_usable_lba,
+        disk_guid,
+        entries_lba,
+        GPT_ENTRY_COUNT,
+        GPT_ENTRY_BYTES,
+        entries_crc32 & 0xFFFF_FFFF,
+    )
+    crc = zlib.crc32(raw) & 0xFFFF_FFFF
+    hdr[:92] = raw[:16] + struct.pack("<I", crc) + raw[20:]
+    return bytes(hdr)
+
+
+def assemble_gpt_disk(esp_image_path, rootfs_image_path, output_path):
+    """Assemble a real UEFI GPT live disk image combining FAT32 ESP + RusticFS root."""
+    esp_bytes = Path(esp_image_path).read_bytes()
+    rootfs_bytes = Path(rootfs_image_path).read_bytes()
+    if len(esp_bytes) != ESP_SECTORS * SECTOR_BYTES:
+        raise ValueError(
+            f"ESP image must be exactly {ESP_SECTORS * SECTOR_BYTES} bytes, got {len(esp_bytes)}"
+        )
+    if len(rootfs_bytes) != ROOTFS_SECTORS * SECTOR_BYTES:
+        raise ValueError(
+            f"Rootfs image must be exactly {ROOTFS_SECTORS * SECTOR_BYTES} bytes, got {len(rootfs_bytes)}"
+        )
+
+    entries = bytearray(GPT_ENTRY_COUNT * GPT_ENTRY_BYTES)
+    entries[0:128] = _encode_gpt_entry(
+        EFI_SYSTEM_TYPE_GUID, ESP_PART_GUID, ESP_START_LBA, ESP_END_LBA, "RusticOS EFI"
+    )
+    entries[128:256] = _encode_gpt_entry(
+        RUSTICFS_TYPE_GUID, ROOTFS_PART_GUID, ROOTFS_START_LBA, ROOTFS_END_LBA, "RusticOS Root"
+    )
+    entries_crc = zlib.crc32(entries) & 0xFFFF_FFFF
+
+    backup_header_lba = TOTAL_SECTORS - 1
+    backup_entries_lba = backup_header_lba - GPT_ARRAY_SECTORS
+    first_usable_lba = 2 + GPT_ARRAY_SECTORS  # 34
+    last_usable_lba = backup_entries_lba - 1
+
+    mbr = _build_protective_mbr(TOTAL_SECTORS)
+    primary_hdr = _build_gpt_header(
+        current_lba=1,
+        backup_lba=backup_header_lba,
+        first_usable_lba=first_usable_lba,
+        last_usable_lba=last_usable_lba,
+        disk_guid=DISK_GUID,
+        entries_lba=2,
+        entries_crc32=entries_crc,
+    )
+    backup_hdr = _build_gpt_header(
+        current_lba=backup_header_lba,
+        backup_lba=1,
+        first_usable_lba=first_usable_lba,
+        last_usable_lba=last_usable_lba,
+        disk_guid=DISK_GUID,
+        entries_lba=backup_entries_lba,
+        entries_crc32=entries_crc,
+    )
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("wb") as f:
+        f.truncate(TOTAL_SECTORS * SECTOR_BYTES)
+        f.seek(0)
+        f.write(mbr)
+        f.seek(1 * SECTOR_BYTES)
+        f.write(primary_hdr)
+        f.seek(2 * SECTOR_BYTES)
+        f.write(entries)
+        f.seek(ESP_START_LBA * SECTOR_BYTES)
+        f.write(esp_bytes)
+        f.seek(ROOTFS_START_LBA * SECTOR_BYTES)
+        f.write(rootfs_bytes)
+        f.seek(backup_entries_lba * SECTOR_BYTES)
+        f.write(entries)
+        f.seek(backup_header_lba * SECTOR_BYTES)
+        f.write(backup_hdr)
+
+    return out
+
+
+def verify_gpt_image(image_path):
+    """Independently verify Protective MBR, Primary & Backup GPT CRC32s, and partition geometry."""
+    path = Path(image_path)
+    size = path.stat().st_size
+    if size != TOTAL_SECTORS * SECTOR_BYTES:
+        raise ValueError(f"unexpected live image size: {size}")
+
+    with path.open("rb") as f:
+        mbr = f.read(SECTOR_BYTES)
+        if mbr[510:512] != b"\x55\xaa" or mbr[450] != 0xEE:
+            raise ValueError("invalid protective MBR")
+
+        f.seek(1 * SECTOR_BYTES)
+        p_hdr = f.read(SECTOR_BYTES)
+        f.seek((TOTAL_SECTORS - 1) * SECTOR_BYTES)
+        b_hdr = f.read(SECTOR_BYTES)
+
+        f.seek(2 * SECTOR_BYTES)
+        p_entries = f.read(GPT_ARRAY_SECTORS * SECTOR_BYTES)
+        f.seek((TOTAL_SECTORS - 1 - GPT_ARRAY_SECTORS) * SECTOR_BYTES)
+        b_entries = f.read(GPT_ARRAY_SECTORS * SECTOR_BYTES)
+
+    if p_entries != b_entries:
+        raise ValueError("primary and backup GPT partition entry arrays differ")
+    entries_crc = zlib.crc32(p_entries) & 0xFFFF_FFFF
+
+    for label, hdr, expected_cur, expected_entries_lba in (
+        ("primary", p_hdr, 1, 2),
+        ("backup", b_hdr, TOTAL_SECTORS - 1, TOTAL_SECTORS - 1 - GPT_ARRAY_SECTORS),
+    ):
+        sig, rev, hdr_size, crc, _res, cur, _bak, _first, _last, _guid, ent_lba, ent_cnt, ent_sz, ent_crc = (
+            struct.unpack("<8sIIIIQQQQ16sQIII", hdr[:92])
+        )
+        if sig != b"EFI PART" or rev != 0x0001_0000 or hdr_size != 92:
+            raise ValueError(f"invalid {label} GPT header signature/version")
+        calc = zlib.crc32(hdr[:16] + b"\x00\x00\x00\x00" + hdr[20:92]) & 0xFFFF_FFFF
+        if calc != crc:
+            raise ValueError(f"{label} GPT header CRC32 mismatch")
+        if cur != expected_cur or ent_lba != expected_entries_lba:
+            raise ValueError(f"{label} GPT header LBA pointers mismatch")
+        if ent_cnt != GPT_ENTRY_COUNT or ent_sz != GPT_ENTRY_BYTES or ent_crc != entries_crc:
+            raise ValueError(f"{label} GPT partition array CRC32 mismatch")
+
+    p1_type, _, p1_first, p1_last, _, _ = struct.unpack("<16s16sQQQ72s", p_entries[0:128])
+    p2_type, _, p2_first, p2_last, _, _ = struct.unpack("<16s16sQQQ72s", p_entries[128:256])
+    if p1_type != EFI_SYSTEM_TYPE_GUID or (p1_first, p1_last) != (ESP_START_LBA, ESP_END_LBA):
+        raise ValueError("invalid GPT Partition 1 (ESP)")
+    if p2_type != RUSTICFS_TYPE_GUID or (p2_first, p2_last) != (ROOTFS_START_LBA, ROOTFS_END_LBA):
+        raise ValueError("invalid GPT Partition 2 (RusticFS)")
+
+    return {
+        "total_bytes": size,
+        "esp_lba_range": [ESP_START_LBA, ESP_END_LBA],
+        "rootfs_lba_range": [ROOTFS_START_LBA, ROOTFS_END_LBA],
+        "entries_crc32": f"0x{entries_crc:08x}",
+        "gpt_verified": True,
+    }
+
+
+def build_live_image(mode="desktop", output_path=None):
+    """Build a complete standalone flashable UEFI GPT live USB/disk image (`rustic-os-live.img`)."""
+    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB)).resolve()
+    mkfs_bin = vfs_runner.ensure_mkfs(ROOT)
+
+    standalone_bins = {
+        "bin/browser-tab.elf": shell_runner.locate_standalone_elf("browser-tab", ROOT),
+        "bin/desktop-term.elf": shell_runner.locate_standalone_elf("desktop-term", ROOT),
+        "bin/files.elf": shell_runner.locate_standalone_elf("files", ROOT),
+        "bin/approvals.elf": shell_runner.locate_standalone_elf("approvals", ROOT),
+        "bin/assistant.elf": shell_runner.locate_standalone_elf("assistant", ROOT),
+        "bin/sysmon.elf": shell_runner.locate_standalone_elf("sysmon", ROOT),
+        "bin/settings.elf": shell_runner.locate_standalone_elf("settings", ROOT),
+        "bin/hwdiag.elf": shell_runner.locate_standalone_elf("hwdiag", ROOT),
+        "bin/edit.elf": shell_runner.locate_standalone_elf("edit", ROOT),
+    }
+
+    if output_path is None:
+        output_path = ROOT / "artifacts/live/rustic-os-live.img"
+    output_path = Path(output_path).resolve()
+
+    with tempfile.TemporaryDirectory(prefix="rustic-live-iso-") as tmp:
+        tmp_root = Path(tmp)
+        staging = tmp_root / "rootfs"
+        for rel, src in standalone_bins.items():
+            dst = staging / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+        welcome = staging / desktop_runner.WELCOME_REL_PATH
+        welcome.parent.mkdir(parents=True, exist_ok=True)
+        welcome.write_text(desktop_runner.WELCOME_TEXT, encoding="utf-8")
+
+        # Seed host public Root CA bundle if available so bare-metal TLS works out of the box.
+        ca_out = staging / "etc/ssl/ca-bundle.pem"
+        ca_out.parent.mkdir(parents=True, exist_ok=True)
+        pki = net_runner.generate_test_pki(tmp_root / "pki")
+        shutil.copyfile(pki["ca_der"], staging / "etc/ssl/ca.der")
+        (staging / "etc/ssl/epoch.txt").write_text(f"{pki['epoch_secs']}\n", encoding="utf-8")
+
+        rootfs_img = tmp_root / "rootfs.rfs"
+        subprocess.run(
+            [str(mkfs_bin), "format", str(rootfs_img), "--size-mib", str(ROOTFS_SIZE_MIB)],
+            check=True,
+        )
+        subprocess.run(
+            [str(mkfs_bin), "populate", str(rootfs_img), "--src", str(staging)],
+            check=True,
+        )
+        subprocess.run([str(mkfs_bin), "fsck", str(rootfs_img)], check=True)
+
+        assemble_gpt_disk(esp_image, rootfs_img, output_path)
+
+    info = verify_gpt_image(output_path)
+    meta = {
+        "mode": mode,
+        "path": str(output_path),
+        "sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
+        "apps": sorted(standalone_bins.keys()),
+        **info,
+    }
+    output_path.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
+    return output_path

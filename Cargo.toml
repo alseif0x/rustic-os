@@ -28,6 +28,7 @@ members = [
     "apps/nvme-drv",
     "apps/ahci-drv",
     "apps/e1000e-drv",
+    "apps/rtl8169-drv",
     "apps/xhci-drv",
     "apps/vfs-srv",
     "apps/rbus-broker",
@@ -44,6 +45,7 @@ members = [
     "apps/assistant",
     "apps/sysmon",
     "apps/settings",
+    "apps/hwdiag",
     "tools/xtask",
     "tools/mkfs",
 ]

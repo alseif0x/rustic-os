@@ -58,6 +58,15 @@ static SND_MANIFEST: &[u8] = include_bytes!(concat!(
     "/virtio-snd-drv.manifest"
 ));
 
+static RTL8169_ELF: &[u8] = include_bytes!(concat!(
+    env!("RUSTIC_APPLICATION_DIRECTORY"),
+    "/rtl8169-drv.elf"
+));
+static RTL8169_MANIFEST: &[u8] = include_bytes!(concat!(
+    env!("RUSTIC_APPLICATION_DIRECTORY"),
+    "/rtl8169-drv.manifest"
+));
+
 const CLIENT_OWNER: u64 = u64::MAX - 3;
 const PAGE_BYTES: usize = 4096;
 const SECTOR_BYTES: usize = 512;
@@ -93,7 +102,9 @@ const SND_OP_PLAY_TONE: u64 = 3;
 const SND_OP_EXIT: u64 = 4;
 
 const AHCI_SENTINEL_MAGIC: &[u8; 16] = b"RUSTIC_AHCI_OK\0\0";
+const USB_SENTINEL_MAGIC: &[u8; 16] = b"RUSTIC_USB_BOT1\0";
 const EXPECTED_E1000E_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
+const EXPECTED_RTL_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x44, 0x55, 0x66];
 
 fn sector_pattern(sector: u64) -> [u8; SECTOR_BYTES] {
     core::array::from_fn(|i| ((sector.wrapping_mul(19) + (i as u64) * 31) % 251 + 1) as u8)
@@ -106,6 +117,20 @@ fn sentinel_sector() -> [u8; SECTOR_BYTES] {
         *byte = ((i * 23 + 11) % 251 + 1) as u8;
     }
     buf
+}
+
+fn expected_usb_sentinel_fnv1a() -> u64 {
+    let mut buf = [0u8; SECTOR_BYTES];
+    buf[..16].copy_from_slice(USB_SENTINEL_MAGIC);
+    for (i, byte) in buf[16..].iter_mut().enumerate() {
+        *byte = ((i * 37 + 17) % 251 + 1) as u8;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in buf {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn fill_sectors(start_sector: u64, count: usize) -> Vec<u8> {
@@ -468,27 +493,26 @@ fn verify_ahci(manager: &mut Manager, memory: &mut Memory) -> u64 {
     sectors
 }
 
-fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
-    let vmo_frames = memory
-        .alloc_vmo_frames(2)
-        .expect("allocate e1000e shared VMO");
+fn verify_nic(
+    manager: &mut Manager,
+    memory: &mut Memory,
+    manifest: &[u8],
+    name: &str,
+    elf: &[u8],
+    expected_mac: [u8; 6],
+    xid: u32,
+) -> bool {
+    let vmo_frames = memory.alloc_vmo_frames(2).expect("allocate NIC shared VMO");
     let client_vmo = manager
         .vmos
         .create(CLIENT_OWNER, vmo_frames.clone())
-        .expect("register e1000e shared VMO");
+        .expect("register NIC shared VMO");
 
-    let (pid, ep) = spawn_with_cap(
-        manager,
-        memory,
-        E1000E_MANIFEST,
-        "e1000e-drv.elf",
-        E1000E_ELF,
-        0,
-    );
+    let (pid, ep) = spawn_with_cap(manager, memory, manifest, name, elf, 0);
     let drv_vmo = manager
         .vmos
         .share(CLIENT_OWNER, client_vmo, pid.0, vmo_abi::RIGHT_ALL)
-        .expect("share VMO with e1000e-drv");
+        .expect("share VMO with NIC driver");
 
     let mut corr = 1u64;
     let info = rpc_call(
@@ -499,7 +523,7 @@ fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
         &mut corr,
         [NET_OP_INFO, 0, 0, 0, 0, 0, 0, 0],
     );
-    assert_eq!(info[0], 0, "e1000e OP_INFO failed");
+    assert_eq!(info[0], 0, "NIC OP_INFO failed");
     let mac_bytes = info[1].to_le_bytes();
     let mac = [
         mac_bytes[0],
@@ -509,8 +533,8 @@ fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
         mac_bytes[4],
         mac_bytes[5],
     ];
-    assert_eq!(mac, EXPECTED_E1000E_MAC, "unexpected e1000e MAC address");
-    assert_eq!(info[2], 1500, "unexpected e1000e MTU");
+    assert_eq!(mac, expected_mac, "unexpected NIC MAC address");
+    assert_eq!(info[2], 1500, "unexpected NIC MTU");
 
     let att = rpc_call(
         manager,
@@ -520,10 +544,8 @@ fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
         &mut corr,
         [NET_OP_ATTACH_VMO, drv_vmo, 8192, 0, 0, 0, 0, 0],
     );
-    assert_eq!(att[0], 0, "e1000e OP_ATTACH_VMO failed");
+    assert_eq!(att[0], 0, "NIC OP_ATTACH_VMO failed");
 
-    // Send real DHCPv4 DISCOVER over Intel e1000e and receive QEMU SLIRP DHCPv4 OFFER!
-    let xid = 0x5255_5354u32;
     let discover = build_dhcp_discover_frame(mac, xid);
     write_vmo(memory, &vmo_frames, 0, &discover);
     let sent = rpc_call(
@@ -534,7 +556,7 @@ fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
         &mut corr,
         [NET_OP_SEND_FRAME, 0, discover.len() as u64, 0, 0, 0, 0, 0],
     );
-    assert_eq!(sent[0], 0, "e1000e OP_SEND_FRAME failed");
+    assert_eq!(sent[0], 0, "NIC OP_SEND_FRAME failed");
     assert_eq!(sent[1], discover.len() as u64);
 
     let mut got_offer = false;
@@ -548,7 +570,7 @@ fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
             &mut corr,
             [NET_OP_RECV_FRAME, 4096, 1514, 25, 0, 0, 0, 0],
         );
-        assert_eq!(rx[0], 0, "e1000e OP_RECV_FRAME failed");
+        assert_eq!(rx[0], 0, "NIC OP_RECV_FRAME failed");
         let len = rx[1] as usize;
         if len >= 14 && len <= rx_buf.len() {
             read_vmo(memory, &vmo_frames, 4096, &mut rx_buf[..len]);
@@ -559,10 +581,7 @@ fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
             }
         }
     }
-    assert!(
-        got_offer,
-        "expected live DHCPv4 OFFER over Intel e1000e NIC"
-    );
+    assert!(got_offer, "expected live DHCPv4 OFFER over {name}");
 
     let ex = rpc_call(
         manager,
@@ -582,7 +601,31 @@ fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
     got_offer
 }
 
-fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64) {
+fn verify_e1000e(manager: &mut Manager, memory: &mut Memory) -> bool {
+    verify_nic(
+        manager,
+        memory,
+        E1000E_MANIFEST,
+        "e1000e-drv.elf",
+        E1000E_ELF,
+        EXPECTED_E1000E_MAC,
+        0x5255_5354,
+    )
+}
+
+fn verify_rtl8169(manager: &mut Manager, memory: &mut Memory) -> bool {
+    verify_nic(
+        manager,
+        memory,
+        RTL8169_MANIFEST,
+        "rtl8169-drv.elf",
+        RTL8169_ELF,
+        EXPECTED_RTL_MAC,
+        0x5254_4c39,
+    )
+}
+
+fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64) {
     let (pid, ep) = spawn_with_cap(manager, memory, XHCI_MANIFEST, "xhci-drv.elf", XHCI_ELF, 0);
     let mut corr = 1u64;
     let info = rpc_call(
@@ -597,9 +640,21 @@ fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64) {
     let devs = info[1];
     let kbds = info[2];
     let ptrs = info[3];
+    let msc_count = info[4];
+    let msc_sectors = info[5];
+    let msc_lba0_hash = info[6];
     assert!(
         devs >= 2 && kbds >= 1 && ptrs >= 1,
         "expected USB HID keyboard & mouse via xHCI: devs={devs} kbds={kbds} ptrs={ptrs}"
+    );
+    assert!(
+        msc_count >= 1 && msc_sectors >= 2048,
+        "expected USB Mass Storage BOT device via xHCI: msc_count={msc_count} msc_sectors={msc_sectors}"
+    );
+    assert_eq!(
+        msc_lba0_hash,
+        expected_usb_sentinel_fnv1a(),
+        "xHCI USB Mass Storage SCSI READ(10) LBA 0 digest mismatch"
     );
 
     let polled = rpc_call(
@@ -624,7 +679,7 @@ fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64) {
     assert_eq!(drive_to_exit(manager, memory, pid), Exit::Code(0));
     manager.broker.close(CLIENT_OWNER, ep).unwrap();
     assert_eq!(manager.wait(memory, pid).unwrap(), Some(Exit::Code(0)));
-    (kbds, ptrs)
+    (kbds, ptrs, msc_sectors)
 }
 
 fn verify_virtio_gpu(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64) {
@@ -797,7 +852,8 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
 
     let ahci_sectors = verify_ahci(&mut manager, memory);
     let e1000e_dhcp = verify_e1000e(&mut manager, memory);
-    let (xhci_kbds, xhci_ptrs) = verify_xhci(&mut manager, memory);
+    let rtl_dhcp = verify_rtl8169(&mut manager, memory);
+    let (xhci_kbds, xhci_ptrs, xhci_usb_sectors) = verify_xhci(&mut manager, memory);
     let (gpu_w, gpu_h, gpu_flushes) = verify_virtio_gpu(&mut manager, memory);
     let (snd_streams, snd_tones) = verify_virtio_snd(&mut manager, memory);
 
@@ -815,10 +871,11 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     let mut serial = Serial::take().expect("hardware diagnostic owner");
     writeln!(
         serial,
-        "RUSTIC HARDWARE verified=1 acpi_pm1a={acpi_pm1a} acpi_s5={} acpi_reset={} ahci_sectors={ahci_sectors} e1000e_dhcp={} xhci_kbds={xhci_kbds} xhci_ptrs={xhci_ptrs} gpu_w={gpu_w} gpu_h={gpu_h} gpu_flushes={gpu_flushes} snd_streams={snd_streams} snd_tones={snd_tones} reclaimed=1 free_before={before} free_after={}",
+        "RUSTIC HARDWARE verified=1 acpi_pm1a={acpi_pm1a} acpi_s5={} acpi_reset={} ahci_sectors={ahci_sectors} e1000e_dhcp={} rtl_dhcp={} xhci_kbds={xhci_kbds} xhci_ptrs={xhci_ptrs} xhci_usb_sectors={xhci_usb_sectors} gpu_w={gpu_w} gpu_h={gpu_h} gpu_flushes={gpu_flushes} snd_streams={snd_streams} snd_tones={snd_tones} reclaimed=1 free_before={before} free_after={}",
         u8::from(acpi_s5),
         u8::from(acpi_reset),
         u8::from(e1000e_dhcp),
+        u8::from(rtl_dhcp),
         memory.free_frames()
     )
     .unwrap();
