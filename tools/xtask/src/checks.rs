@@ -61,6 +61,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-supervisor",
             "-p",
             "rustic-shell",
+            "-p",
+            "rustic-virtio-blk-drv",
             "--features",
             "native",
             "--target",

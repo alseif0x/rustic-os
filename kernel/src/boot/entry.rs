@@ -45,6 +45,20 @@ pub(crate) fn run() -> ! {
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
     match mode {
         BootMode::Shell => crate::process::shell(&mut memory, &mut interrupts),
+        BootMode::BlockRing3 => {
+            let (_, mcfg_entries) = parse_acpi_tables(&mut memory);
+            crate::process::verify_block_ring3(&mut memory, mcfg_entries);
+            if let Some(mut serial) = Serial::take() {
+                writeln!(
+                    serial,
+                    "RUSTIC SUCCESS component=boot build={}",
+                    diagnostic::BUILD
+                )
+                .unwrap();
+                serial.flush();
+            }
+            arch::test_exit(0x10)
+        }
         BootMode::BlockPersist
         | BootMode::BlockReadOnly
         | BootMode::BlockError
@@ -116,7 +130,7 @@ fn read_acpi_table(memory: &mut Memory, physical: u64) -> Result<Vec<u8>, &'stat
     Ok(table)
 }
 
-fn verify_platform(memory: &mut Memory) {
+fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::McfgEntry>) {
     let raw_rsdp = adapter::rsdp_address().expect("missing Limine RSDP response");
     let rsdp_phys = if raw_rsdp >= memory.hhdm() {
         raw_rsdp - memory.hhdm()
@@ -172,13 +186,17 @@ fn verify_platform(memory: &mut Memory) {
         }
     }
 
+    (madt, mcfg.unwrap_or_default())
+}
+
+fn verify_platform(memory: &mut Memory) {
+    let (madt, mcfg_entries) = parse_acpi_tables(memory);
     let madt = madt.expect("missing ACPI MADT");
     let madt_cpus = madt
         .local_apics
         .iter()
         .filter(|entry| entry.usable())
         .count();
-    let mcfg_entries = mcfg.unwrap_or_default();
     let has_mcfg = !mcfg_entries.is_empty();
 
     let apic_info = arch::apic::initialize(memory, &madt).expect("APIC initialization");

@@ -9,6 +9,7 @@ extern crate alloc;
 mod arch;
 pub mod block;
 pub mod error;
+pub mod hw;
 pub mod ipc;
 pub mod memory;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

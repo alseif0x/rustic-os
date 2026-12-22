@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 pub mod application;
 pub mod block;
+pub mod hw;
 pub mod ipc;
 pub mod memory;
 pub mod process;

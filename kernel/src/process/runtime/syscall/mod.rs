@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 mod block;
+mod hw;
 mod ipc;
 mod memory;
 mod thread;
 mod vmo;
 use super::record::Process;
 use crate::arch::memory::Memory;
-use rustic_kernel::{ipc::Broker, memory::vmo::VmoTable, process::abi};
+use rustic_kernel::{
+    acpi::McfgEntry, hw::HwTable, ipc::Broker, memory::vmo::VmoTable, process::abi,
+};
 
 pub(super) enum Action {
     Resume,
@@ -14,11 +17,14 @@ pub(super) enum Action {
     Exit(u64),
     Block(super::record::Pending),
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch(
     process: &mut Process,
     broker: &mut Broker,
     block_service: &mut super::block::Service,
     vmos: &mut VmoTable,
+    hw: &mut HwTable,
+    mcfg: &[McfgEntry],
     owner: u64,
     memory: &mut Memory,
 ) -> Action {
@@ -49,6 +55,9 @@ pub(super) fn dispatch(
             ));
         }
         30..=35 => return thread::dispatch(number, process, memory),
+        36..=41 => {
+            return Action::Return(hw::dispatch(number, process, owner, hw, mcfg, memory));
+        }
         _ => abi::NOT_SUPPORTED,
     };
     Action::Return(result)

@@ -9,6 +9,7 @@ pub mod acpi;
 pub mod block;
 pub mod boot;
 mod handles;
+pub mod hw;
 pub mod ipc;
 pub mod memory;
 pub mod pci;

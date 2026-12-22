@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+mod block_ring3;
 mod execution;
 mod faults;
 mod ipc;
@@ -6,6 +7,7 @@ mod loading;
 mod sdk;
 use super::{Error, manager::Manager};
 use crate::arch::{Serial, memory::Memory};
+pub(crate) use block_ring3::verify as verify_block_ring3;
 use core::fmt::Write;
 use rustic_kernel::process::lifecycle::{CAPACITY, Exit, Pid, State};
 

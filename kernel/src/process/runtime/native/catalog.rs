@@ -2,7 +2,7 @@
 //! Opaque trusted executable catalog. Manifests request features, never mint authority.
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
-use rustic_abi::runtime::{Error, SHELL, SUPERVISOR};
+use rustic_abi::runtime::{Error, SHELL, SUPERVISOR, VIRTIO_BLK_DRV};
 use rustic_kernel::process::lifecycle::Pid;
 
 macro_rules! image {
@@ -32,9 +32,14 @@ pub(super) fn launch(
             "shell.elf",
             image!("shell", ".elf"),
         ),
+        VIRTIO_BLK_DRV => (
+            image!("virtio-blk-drv", ".manifest"),
+            "virtio-blk-drv.elf",
+            image!("virtio-blk-drv", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
-    application::launch(
+    let pid = application::launch(
         manager,
         memory,
         manifest,
@@ -42,5 +47,9 @@ pub(super) fn launch(
         elf,
         rustic_abi::application::KNOWN,
     )
-    .map_err(|_| Error::Full)
+    .map_err(|_| Error::Full)?;
+    if program == VIRTIO_BLK_DRV {
+        manager.grant_device_cap(pid).map_err(|_| Error::Invalid)?;
+    }
+    Ok(pid)
 }

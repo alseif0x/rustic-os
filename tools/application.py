@@ -10,11 +10,12 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 FIELDS = {"schema", "identity", "executable", "version", "process_abi", "ipc_version", "requests"}
-CAPABILITIES = {"ipc": 1, "diagnostic": 2, "block": 4, "console": 8, "control": 16}
+CAPABILITIES = {"ipc": 1, "diagnostic": 2, "block": 4, "console": 8, "control": 16, "device": 32}
 NATIVE_APPS = (
     ("sdk-probe", "app.manifest"),
     ("supervisor", "supervisor.manifest"),
     ("shell", "shell.manifest"),
+    ("virtio-blk-drv", "virtio-blk-drv.manifest"),
 )
 
 

@@ -4,10 +4,10 @@
 
 Updated 2026-12-22. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 Reset (M0)
+## Active Checkpoint — Architecture v2 (**M0 & M1 COMPLETE; Starting M2**)
 
 - **Active branch:** `redesign/v2` (Draft PR #122)
-- **Active milestone:** **M1 — Modern Multi-Core Capability Kernel & IPC** (M0, M1.1, M1.2, and **M1.3a** complete; starting **M1.3b**; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
+- **Active milestone:** **M2 — Ring-3 VFS, `RusticFS` CoW, `FAT32`/`tmpfs`, Disk ELF64, `std` Runtime, Real Shell & Editor** (M0 and **M1** [M1.1, M1.2, M1.3a, M1.3b] complete & verified; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md))
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -52,11 +52,16 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - Implemented pure `#![forbid(unsafe_code)]` ACPI parser (`RSDP`/`XSDT`/`RSDT`/`MADT`/`MCFG`), pure PCIe config/BAR/capability decoder (`VirtioPciCap`, `MsixCap`, `MsiCap`), uncached kernel/user MMIO mapping (`PWT|PCD|NX`, PML4 slot 480 window), PCIe `ECAM` enumerator with legacy fallback, Limine `RsdpRequest`/`MpRequest`, per-CPU `CpuLocal`/GDT/TSS/IST, `LAPIC`/`IOAPIC`/`TSC`, and real AP SMP bring-up with directed ping (`0xFD`) and broadcast TLB shootdown (`0xFE`) IPIs.
   - `cargo xtask check` + `python3 -m unittest discover -s tools/tests` (55/55 passed): passed.
   - Real `-smp 2` QEMU UEFI suite (all 19 scenarios): verified `RUSTIC SMP verified=1 cpus=2 online=2 bsp_apic=0 lapic=1 ioapic=1 madt_cpus=2 mcfg=1 pci_devices=6 tsc_khz>0 ipi_acks=1 tlb_shootdowns=2`, plus `shell` on `-smp 2` with zero leaked frames.
-  - Remote GitHub Actions CI on M1.2 (`80001e9`, PR #122): passed 2/2 (`check` 33s, `boot` 2m43s on Ubuntu 24.04).
-- **Honest scope boundary:** M1.3b (Ring-3 hardware-capability isolation `MmioCap`/`IrqCap`/`DmaCap` and isolated Ring-3 modern VirtIO 1.0 `virtio-blk` driver with crash-containment/restart) and M2–M5 remain pending.
+  - Remote GitHub Actions CI on M1.3a (`9ddbbe3`, PR #122): passed 2/2 (`check` 33s, `boot` 2m49s on Ubuntu 24.04 `-smp 2`).
+- **Observed local M1.3b checks — M1 COMPLETE (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4):**
+  - Implemented Ring-3 hardware-capability isolation (`crates/abi/src/hw.rs` syscalls `36..=41`, `application::DEVICE`, `runtime::VIRTIO_BLK_DRV`, pure `#![forbid(unsafe_code)]` `kernel/src/hw/mod.rs` `HwTable`, zero-frame-delta ECAM `pcie::set_command_bits`, `Memory::{alloc_user_dma, free_user_dma}`, `crates/sdk/src/hw.rs` `PciDevice`/`MmioBar`/`DmaBuffer`).
+  - Implemented isolated Ring-3 modern VirtIO 1.0 PCI MMIO `virtio-blk` driver (`apps/virtio-blk-drv`) serving multi-sector (up to 8 sectors / 4 KiB) reads/writes/flush over IPC + shared VMO with automatic Bus Master disable + MMIO/DMA/claim teardown on driver crash/exit.
+  - `cargo xtask check` + `python3 -m unittest discover -s tools/tests` (61/61 passed): passed.
+  - Real `-smp 2` UEFI QEMU suite (**all 20 scenarios verified in 2m 0s**): `block-ring3` verified modern VirtIO 1.0 (`disable-legacy=on,disable-modern=off`), 8-sector I/O, deliberate Ring-3 `#UD` crash containment with `hw.live_counts() == (0, 0, 0)`, driver restart reclaiming the exact same disk, 2-boot persistence verified by host disk oracle (`16` data sectors + sentinel), and zero leaked frames (`free_before=51417 free_after=51417`).
+- **Honest scope boundary:** M2 (Ring-3 VFS + `RusticFS` CoW + `FAT32`/`tmpfs` + disk ELF64 + `std` runtime + real shell/editor) and M3–M5 remain pending.
 
-## Next Increment — M1.3b (Closes M1!)
+## Next Increment — M2.1 (Pure Storage Engines & Tooling)
 
-1. Add kernel Ring-3 hardware-capability syscalls (`36..=41`, `crates/abi/src/hw.rs`): scoped PCIe device discovery, uncached user MMIO BAR mapping (`MmioCap`), contiguous DMA VMO allocation returning `(va, phys)` (`DmaCap`), and device bus-master/command control — gated by explicit `CAP_DEVICE` manifest/supervisor capability.
-2. Implement the first isolated Ring-3 modern **VirtIO 1.0 PCI MMIO `virtio-blk` driver** (`apps/virtio-blk-drv`): multi-sector reads/writes + flush over modern VirtIO 1.0 common/notify/device MMIO caps and shared-memory DMA VMOs, serving clients over zero-copy VMO IPC rings.
-3. Verify real QEMU UEFI persistence across boots AND driver crash-containment/restart (killing `virtio-blk-drv` leaves kernel & supervisor alive; restarted driver resumes disk I/O cleanly).
+1. Implement pure `#![forbid(unsafe_code)]` `crates/rusticfs`: 4 KiB blocks, CRC32C metadata+data checksums, dual-superblock atomic root commits, CoW extent/B-tree indexing (multi-GiB files, arbitrary directories/inodes), O(1) workspace snapshots/diff/rollback/delete with refcounted block reclamation, `fsck`, and deterministic power-loss cut sweeps.
+2. Implement pure `#![forbid(unsafe_code)]` `crates/fat32`, `crates/vfs` (`TmpFs`, `MountTable`, `ADR-0002` `CapabilityRoot` path confinement, VMO-backed wire protocol), and single-sourced host CLI `tools/mkfs` (`mkfs.rusticfs`, `fsck`, `inspect`, `populate`).
+3. Next in M2.2/M2.3: Ring-3 `apps/vfs-srv` over `apps/virtio-blk-drv`, kernel `SPAWN_ELF_VMO` disk-loaded ELF64 execution, `x86_64-unknown-rustic` runtime/target, real interactive shell (pipes, jobs, history, FS/snapshot commands), and disk-loaded terminal editor (`apps/edit`).

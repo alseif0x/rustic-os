@@ -36,6 +36,10 @@ fn unknown_or_ambiguous_modes_cannot_report_success() {
     assert_eq!(BootMode::parse(b"mode=panic"), Some(BootMode::Panic));
     assert_eq!(BootMode::parse(b"mode=hang"), Some(BootMode::Hang));
     assert_eq!(BootMode::parse(b"mode=shell"), Some(BootMode::Shell));
+    assert_eq!(
+        BootMode::parse(b"mode=block-ring3"),
+        Some(BootMode::BlockRing3)
+    );
     assert_eq!(BootMode::parse(b"mode=terminal"), None);
     assert_eq!(BootMode::parse(b"mode=terminal-v7"), None);
     assert_eq!(BootMode::parse(b"mode=block-user"), None);

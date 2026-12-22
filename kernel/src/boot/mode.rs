@@ -20,6 +20,7 @@ pub enum BootMode {
     BlockError,
     BlockTimeout,
     BlockMissing,
+    BlockRing3,
 }
 
 impl BootMode {
@@ -44,6 +45,7 @@ impl BootMode {
             b"mode=block-error" => Some(Self::BlockError),
             b"mode=block-timeout" => Some(Self::BlockTimeout),
             b"mode=block-missing" => Some(Self::BlockMissing),
+            b"mode=block-ring3" => Some(Self::BlockRing3),
             _ => None,
         }
     }

@@ -165,6 +165,63 @@ pub(crate) fn enumerate(memory: &mut Memory, mcfg: &[McfgEntry]) -> Vec<PciDevic
     devices
 }
 
+/// Performs an atomic 16-bit read-modify-write on a PCIe function's Command
+/// register (offset `0x04`): `cmd = (cmd | set_bits) & !clear_bits`.
+///
+/// Uses a transient single-page ECAM mapping (`Memory::with_mmio_page`) when
+/// covered by a segment-0 `MCFG` entry (reclaiming all page-table frames so net
+/// frame usage is zero), and falls back to legacy `0xCF8`/`0xCFC` 16-bit I/O
+/// if `mcfg` is absent or scratch mapping cannot allocate page tables. Writing
+/// only the 16-bit Command word leaves adjacent W1C Status bits untouched.
+pub(crate) fn set_command_bits(
+    memory: &mut Memory,
+    mcfg: &[McfgEntry],
+    bdf: Bdf,
+    set_bits: u16,
+    clear_bits: u16,
+) {
+    if bdf.device >= 32 || bdf.function >= 8 {
+        return;
+    }
+    let ecam_func_phys = mcfg
+        .iter()
+        .find(|entry| {
+            entry.segment_group == 0 && (entry.start_bus..=entry.end_bus).contains(&bdf.bus)
+        })
+        .and_then(|entry| {
+            let bus_phys = ecam_bus_address(entry.base_address, bdf.bus)?;
+            let func_off = ecam_offset(bdf.device, bdf.function, 0)?;
+            bus_phys.checked_add(func_off)
+        })
+        .filter(|phys| phys.is_multiple_of(PAGE_SIZE));
+
+    if let Some(func_phys) = ecam_func_phys
+        && memory
+            .with_mmio_page(func_phys, |func_va| {
+                let _mask = Mask::acquire();
+                let ptr = (func_va + 0x04) as *mut u16;
+                // SAFETY: `func_va` is a 4 KiB uncached writable ECAM mapping of this
+                // function's configuration space and offset `0x04` is the 2-byte aligned
+                // PCI Command register. Volatile 16-bit read-modify-write under IF=0
+                // creates no Rust references and never touches adjacent W1C Status bits.
+                unsafe {
+                    let current = ptr.read_volatile();
+                    let updated = (current | set_bits) & !clear_bits;
+                    ptr.write_volatile(updated);
+                }
+            })
+            .is_ok()
+    {
+        return;
+    }
+
+    let _mask = Mask::acquire();
+    let access = BusAccess::Legacy { bus: bdf.bus };
+    let current = access.read_u16(bdf.device, bdf.function, 0x04);
+    let updated = (current | set_bits) & !clear_bits;
+    access.write_u16(bdf.device, bdf.function, 0x04, updated);
+}
+
 fn scan_ecam_segment(memory: &mut Memory, entry: McfgEntry, devices: &mut Vec<PciDevice>) {
     let mut queue = BusQueue::new(entry.start_bus, entry.end_bus);
     while let Some(bus) = queue.pop() {

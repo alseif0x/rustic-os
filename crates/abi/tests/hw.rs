@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+use rustic_abi::{application, block, hw::*, ipc, memory, process, runtime, thread, vmo};
+
+#[test]
+fn hw_numbers_occupy_36_to_41_without_colliding() {
+    assert_eq!(
+        [
+            PCI_FIND,
+            PCI_INFO,
+            PCI_ENABLE,
+            MMIO_MAP,
+            DMA_ALLOC,
+            DEVICE_RELEASE,
+        ],
+        [36, 37, 38, 39, 40, 41]
+    );
+    let existing = [
+        process::QUERY,
+        process::EXIT,
+        process::REPORT,
+        process::GET_PID,
+        ipc::SEND,
+        ipc::RECEIVE,
+        ipc::WAIT,
+        ipc::CLOSE,
+        ipc::INFO,
+        block::INFO,
+        block::SUBMIT,
+        block::RESULT,
+        block::WAIT,
+        block::CANCEL,
+        block::CLOSE,
+        runtime::CLOCK,
+        runtime::CONSOLE_WRITE,
+        runtime::CONSOLE_READ,
+        runtime::CONSOLE_WAIT,
+        runtime::WAIT_SET,
+        runtime::CONTROL,
+        memory::MAP,
+        memory::UNMAP,
+        memory::QUERY,
+        vmo::CREATE,
+        vmo::MAP,
+        vmo::UNMAP,
+        vmo::SHARE,
+        vmo::CLOSE,
+        vmo::INFO,
+        thread::SPAWN,
+        thread::EXIT,
+        thread::JOIN,
+        thread::ID,
+        thread::YIELD,
+        thread::SET_FS,
+    ];
+    for number in existing {
+        assert!(
+            !(PCI_FIND..=DEVICE_RELEASE).contains(&number),
+            "reused syscall number {number}"
+        );
+    }
+    assert_eq!(VERSION, 1);
+    assert_eq!(application::DEVICE, 1 << 5);
+    assert_ne!(application::KNOWN & application::DEVICE, 0);
+    assert_eq!(runtime::VIRTIO_BLK_DRV, 2);
+}
+
+#[test]
+fn flags_dma_bounds_and_vendor_device_packing_validate_strictly() {
+    assert_eq!(ENABLE_MEM, 1);
+    assert_eq!(ENABLE_BUS_MASTER, 2);
+    assert_eq!(DISABLE_INTX, 4);
+    assert_eq!(ENABLE_ALL, 7);
+
+    for mask in 0..=ENABLE_ALL {
+        assert!(enable_flags_valid(mask));
+    }
+    for bit in 3..64 {
+        assert!(!enable_flags_valid(1 << bit), "accepted flag bit {bit}");
+        assert!(!enable_flags_valid(ENABLE_ALL | (1 << bit)));
+    }
+
+    assert!(!dma_pages_valid(0));
+    assert!(dma_pages_valid(1));
+    assert!(dma_pages_valid(MAX_DMA_PAGES));
+    assert!(!dma_pages_valid(MAX_DMA_PAGES + 1));
+    assert!(!dma_pages_valid(u64::MAX));
+
+    let packed = pack_vendor_device(0x1af4, 0x1042);
+    assert_eq!(packed, 0x1af4_1042);
+    assert_eq!(unpack_vendor_device(packed), Some((0x1af4, 0x1042)));
+    assert_eq!(unpack_vendor_device(1u64 << 32), None);
+    assert_eq!(unpack_vendor_device(u64::MAX), None);
+}
+
+#[test]
+fn pci_device_info_round_trips_and_rejects_malformed_wire_bytes() {
+    assert_eq!(PciBarInfo::ENCODED_LEN, 24);
+    assert_eq!(VirtioCapInfo::ENCODED_LEN, 16);
+    assert_eq!(PciDeviceInfo::ENCODED_LEN, 248);
+
+    let mut info = PciDeviceInfo {
+        bus: 0,
+        device: 7,
+        function: 0,
+        vendor_id: 0x1af4,
+        device_id: 0x1042,
+        bars: [PciBarInfo::default(); MAX_BARS],
+        virtio_caps: [VirtioCapInfo::default(); MAX_VIRTIO_CAPS],
+        virtio_cap_count: 3,
+    };
+    info.bars[0] = PciBarInfo {
+        kind: BAR_MEM32,
+        prefetchable: false,
+        address: 0xfe00_0000,
+        size: 0x1000,
+    };
+    info.bars[4] = PciBarInfo {
+        kind: BAR_MEM64,
+        prefetchable: true,
+        address: 0x8000_0000_0000,
+        size: 0x4000,
+    };
+    info.virtio_caps[0] = VirtioCapInfo {
+        cfg_type: VIRTIO_PCI_CAP_COMMON_CFG,
+        bar: 4,
+        offset: 0x0000,
+        length: 0x1000,
+        notify_off_multiplier: 0,
+    };
+    info.virtio_caps[1] = VirtioCapInfo {
+        cfg_type: VIRTIO_PCI_CAP_NOTIFY_CFG,
+        bar: 4,
+        offset: 0x3000,
+        length: 0x1000,
+        notify_off_multiplier: 4,
+    };
+    info.virtio_caps[2] = VirtioCapInfo {
+        cfg_type: VIRTIO_PCI_CAP_DEVICE_CFG,
+        bar: 4,
+        offset: 0x2000,
+        length: 0x1000,
+        notify_off_multiplier: 0,
+    };
+
+    assert!(info.bars[0].is_mmio());
+    assert!(info.bars[4].is_mmio());
+    assert!(!info.bars[1].is_present());
+    assert!(!info.bars[1].is_mmio());
+    assert_eq!(info.virtio_caps().len(), 3);
+    assert_eq!(
+        info.find_virtio_cap(VIRTIO_PCI_CAP_NOTIFY_CFG),
+        Some(info.virtio_caps[1])
+    );
+    assert_eq!(info.find_virtio_cap(VIRTIO_PCI_CAP_ISR_CFG), None);
+
+    let encoded = info.encode();
+    let decoded = PciDeviceInfo::decode(&encoded).unwrap();
+    assert_eq!(decoded, info);
+
+    // Truncated or oversized buffers fail with Error::Size.
+    assert_eq!(
+        PciDeviceInfo::decode(&encoded[..PciDeviceInfo::ENCODED_LEN - 1]),
+        Err(Error::Size)
+    );
+    let oversized = [0u8; PciDeviceInfo::ENCODED_LEN + 1];
+    assert_eq!(PciDeviceInfo::decode(&oversized), Err(Error::Size));
+
+    // Invalid BDF device/function and capability count fail with Error::Protocol.
+    let mut bad = encoded;
+    bad[1] = 32;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    let mut bad = encoded;
+    bad[2] = 8;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    let mut bad = encoded;
+    bad[3] = (MAX_VIRTIO_CAPS + 1) as u8;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    // Invalid BAR kind, prefetchable value, reserved bytes, or non-zero BAR_NONE fields fail.
+    let mut bad = encoded;
+    bad[8] = BAR_IO + 1;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    let mut bad = encoded;
+    bad[9] = 2;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    let mut bad = encoded;
+    bad[10] = 1;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    let mut bad = encoded;
+    bad[8 + PciBarInfo::ENCODED_LEN + 8] = 1; // BAR 1 is BAR_NONE with non-zero address
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    // Non-zero reserved bytes in active cap or non-zero trailing cap slot fail.
+    let caps_base = 8 + MAX_BARS * PciBarInfo::ENCODED_LEN;
+    let mut bad = encoded;
+    bad[caps_base + 2] = 1;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+
+    let mut bad = encoded;
+    bad[caps_base + 3 * VirtioCapInfo::ENCODED_LEN] = VIRTIO_PCI_CAP_ISR_CFG;
+    assert_eq!(PciDeviceInfo::decode(&bad), Err(Error::Protocol));
+}
+
+#[test]
+fn domain_three_handles_and_hw_windows_decode_as_success() {
+    let sample_handle = (3u64 << 56) | 1;
+    assert_eq!(Error::decode(sample_handle), Ok(sample_handle));
+    assert_eq!(Error::decode(0x4000_0000), Ok(0x4000_0000));
+    assert_eq!(Error::decode(0x5000_0000), Ok(0x5000_0000));
+    assert_eq!(Error::decode(Error::Busy.code()), Err(Error::Busy));
+    assert_eq!(Error::decode(Error::Denied.code()), Err(Error::Denied));
+}

@@ -27,6 +27,7 @@ pub const MOVE_ENDPOINT: u64 = 13;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
+pub const VIRTIO_BLK_DRV: u64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

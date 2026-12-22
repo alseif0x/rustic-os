@@ -10,9 +10,11 @@ use alloc::vec::Vec;
 use rustic_kernel::memory::{FrameError, PAGE_SIZE};
 
 /// Dedicated kernel MMIO virtual window at PML4 slot 480 (512 GiB), non-overlapping
-/// with HHDM and the kernel ELF image.
+/// with HHDM and the kernel ELF image. The final page is reserved for transient
+/// single-page accesses (`with_mmio_page`) that reclaim their page tables immediately.
 pub(super) const KERNEL_MMIO_BASE: u64 = 0xffff_f000_0000_0000;
 const KERNEL_MMIO_END: u64 = 0xffff_f080_0000_0000;
+const KERNEL_MMIO_SCRATCH: u64 = KERNEL_MMIO_END - PAGE_SIZE;
 const MAX_PHYSICAL_READ_BYTES: usize = 4 * 1024 * 1024;
 
 impl Memory {
@@ -31,7 +33,7 @@ impl Memory {
         let base = self.mmio_next;
         let end = base
             .checked_add(byte_len)
-            .filter(|&end| end <= KERNEL_MMIO_END)
+            .filter(|&end| end <= KERNEL_MMIO_SCRATCH)
             .ok_or(Error::InvalidAddress)?;
 
         let mut mapped = 0u64;
@@ -98,12 +100,31 @@ impl Memory {
         Ok(bytes)
     }
 
+    /// Temporarily maps one 4 KiB uncached physical MMIO page at the reserved
+    /// scratch address, runs `f(va)`, and immediately unmaps the page so any
+    /// newly allocated page-table frames are reclaimed with zero net frame delta.
+    pub(crate) fn with_mmio_page<R>(
+        &mut self,
+        physical: u64,
+        f: impl FnOnce(u64) -> R,
+    ) -> Result<R, Error> {
+        if !physical.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::InvalidAddress);
+        }
+        self.kernel
+            .map_mmio_page(&mut self.physical, KERNEL_MMIO_SCRATCH, physical, false)?;
+        let out = f(KERNEL_MMIO_SCRATCH);
+        self.kernel
+            .unmap_address_keep_frame(&mut self.physical, KERNEL_MMIO_SCRATCH)
+            .expect("unmap scratch kernel MMIO page");
+        Ok(out)
+    }
+
     /// Maps `[physical, physical + pages * 4096)` as uncached Ring-3 MMIO pages
     /// into an inactive `UserSpace` at `base`. Atomic on error.
     ///
     /// Caller must unmap these pages with [`Memory::unmap_user_mmio`] before
     /// destroying `space`, because MMIO physical frames are not owned by `Physical`.
-    #[allow(dead_code)]
     pub(crate) fn map_user_mmio(
         &mut self,
         space: &mut UserSpace,
@@ -143,7 +164,6 @@ impl Memory {
 
     /// Unmaps Ring-3 MMIO pages from an inactive `UserSpace` WITHOUT releasing
     /// the underlying physical device addresses.
-    #[allow(dead_code)]
     pub(crate) fn unmap_user_mmio(
         &mut self,
         space: &mut UserSpace,

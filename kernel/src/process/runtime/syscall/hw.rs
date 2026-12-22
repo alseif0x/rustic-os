@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Ring-3 hardware-capability syscalls (`36..=41`).
+//!
+//! Pure PCIe claim and MMIO/DMA window policy lives in `rustic_kernel::hw`;
+//! this layer enforces the process's `allow_device` capability gate, validates
+//! register arguments and user buffers, and coordinates atomic arch ECAM/MMIO/DMA
+//! operations with full rollback on error.
+
+use super::super::record::Process;
+use crate::arch::{
+    memory::{Error as MemoryError, Memory, UserSpace},
+    pcie,
+};
+use rustic_abi::hw as abi;
+use rustic_abi::runtime::Error;
+use rustic_kernel::{acpi::McfgEntry, hw::HwTable};
+
+const PCI_CMD_MEMORY_SPACE: u16 = 0x0002;
+const PCI_CMD_BUS_MASTER: u16 = 0x0004;
+const PCI_CMD_INTX_DISABLE: u16 = 0x0400;
+
+pub(super) fn dispatch(
+    number: u64,
+    process: &mut Process,
+    owner: u64,
+    hw: &mut HwTable,
+    mcfg: &[McfgEntry],
+    memory: &mut Memory,
+) -> u64 {
+    if !process.allow_device {
+        return Error::Denied.code();
+    }
+    let args = process.frame.arguments();
+    let space = &mut process.space;
+    let result = match number {
+        abi::PCI_FIND => pci_find(args, owner, hw),
+        abi::PCI_INFO => pci_info(args, owner, space, hw, memory),
+        abi::PCI_ENABLE => pci_enable(args, owner, hw, mcfg, memory),
+        abi::MMIO_MAP => mmio_map(args, owner, space, hw, memory),
+        abi::DMA_ALLOC => dma_alloc(args, owner, space, hw, memory),
+        abi::DEVICE_RELEASE => device_release(args, owner, space, hw, mcfg, memory),
+        _ => Err(Error::Invalid),
+    };
+    result.unwrap_or_else(Error::code)
+}
+
+fn pci_find(args: [u64; 3], owner: u64, hw: &mut HwTable) -> Result<u64, Error> {
+    let [packed_id, index_raw, reserved] = args;
+    if reserved != 0 {
+        return Err(Error::Invalid);
+    }
+    let (vendor_id, device_id) = abi::unpack_vendor_device(packed_id).ok_or(Error::Invalid)?;
+    let index = usize::try_from(index_raw).map_err(|_| Error::NotFound)?;
+    hw.find_and_claim(owner, vendor_id, device_id, index)
+        .map_err(Error::from)
+}
+
+fn pci_info(
+    args: [u64; 3],
+    owner: u64,
+    space: &UserSpace,
+    hw: &HwTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [handle, out_buf_va, out_len] = args;
+    if out_len < abi::PciDeviceInfo::ENCODED_LEN as u64 {
+        return Err(Error::Size);
+    }
+    let info = hw.device_info(owner, handle).map_err(Error::from)?;
+    let bytes = info.encode();
+    memory
+        .copy_to_user(space, out_buf_va, &bytes)
+        .map_err(|_| Error::Address)?;
+    Ok(bytes.len() as u64)
+}
+
+fn pci_enable(
+    args: [u64; 3],
+    owner: u64,
+    hw: &HwTable,
+    mcfg: &[McfgEntry],
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [handle, flags, reserved] = args;
+    if reserved != 0 || !abi::enable_flags_valid(flags) {
+        return Err(Error::Invalid);
+    }
+    let bdf = hw.resolve_bdf(owner, handle).map_err(Error::from)?;
+    let mut set_bits = 0u16;
+    if flags & abi::ENABLE_MEM != 0 {
+        set_bits |= PCI_CMD_MEMORY_SPACE;
+    }
+    if flags & abi::ENABLE_BUS_MASTER != 0 {
+        set_bits |= PCI_CMD_BUS_MASTER;
+    }
+    if flags & abi::DISABLE_INTX != 0 {
+        set_bits |= PCI_CMD_INTX_DISABLE;
+    }
+    if set_bits != 0 {
+        pcie::set_command_bits(memory, mcfg, bdf, set_bits, 0);
+    }
+    Ok(0)
+}
+
+fn mmio_map(
+    args: [u64; 3],
+    owner: u64,
+    space: &mut UserSpace,
+    hw: &mut HwTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [handle, bar_raw, reserved] = args;
+    if reserved != 0 {
+        return Err(Error::Invalid);
+    }
+    let bar_index = u8::try_from(bar_raw).map_err(|_| Error::Invalid)?;
+    let (va_base, phys_base, pages) = hw
+        .prepare_mmio_map(owner, handle, bar_index)
+        .map_err(Error::from)?;
+    match memory.map_user_mmio(space, va_base, phys_base, pages) {
+        Ok(()) => Ok(va_base),
+        Err(error) => {
+            hw.rollback_mmio_map(owner, va_base);
+            Err(match error {
+                MemoryError::InvalidAddress | MemoryError::AlreadyMapped => Error::Address,
+                _ => Error::Full,
+            })
+        }
+    }
+}
+
+fn dma_alloc(
+    args: [u64; 3],
+    owner: u64,
+    space: &mut UserSpace,
+    hw: &mut HwTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [pages, out_phys_va, reserved] = args;
+    if reserved != 0 {
+        return Err(Error::Invalid);
+    }
+    if !abi::dma_pages_valid(pages) {
+        return Err(Error::Size);
+    }
+    memory
+        .validate_buffer(space, out_phys_va, 8, true)
+        .map_err(|_| Error::Address)?;
+    let va_base = hw.reserve_dma(owner, pages).map_err(Error::from)?;
+    let phys_base = memory
+        .alloc_user_dma(space, va_base, pages)
+        .map_err(|error| match error {
+            MemoryError::InvalidAddress | MemoryError::AlreadyMapped => Error::Address,
+            _ => Error::Full,
+        })?;
+    let copied = memory.copy_to_user(space, out_phys_va, &phys_base.to_le_bytes());
+    if copied.is_err() {
+        memory
+            .free_user_dma(space, va_base, phys_base, pages)
+            .expect("rollback user DMA after failed physical address copy");
+        return Err(Error::Address);
+    }
+    if let Err(error) = hw.commit_dma(owner, va_base, phys_base, pages) {
+        memory
+            .free_user_dma(space, va_base, phys_base, pages)
+            .expect("rollback user DMA after failed table commit");
+        return Err(error.into());
+    }
+    Ok(va_base)
+}
+
+fn device_release(
+    args: [u64; 3],
+    owner: u64,
+    space: &mut UserSpace,
+    hw: &mut HwTable,
+    mcfg: &[McfgEntry],
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [handle, reserved1, reserved2] = args;
+    if reserved1 != 0 || reserved2 != 0 {
+        return Err(Error::Invalid);
+    }
+    let (bdf, mmio_ranges) = hw.release_device(owner, handle).map_err(Error::from)?;
+    pcie::set_command_bits(memory, mcfg, bdf, 0, PCI_CMD_BUS_MASTER);
+    for (va_base, pages) in mmio_ranges {
+        memory
+            .unmap_user_mmio(space, va_base, pages)
+            .expect("HwTable tracks exact mapped user MMIO pages");
+    }
+    Ok(0)
+}

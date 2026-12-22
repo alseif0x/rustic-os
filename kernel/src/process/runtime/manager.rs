@@ -7,17 +7,20 @@ use super::{
 use crate::arch::{
     interrupts::{FpuState, Frame, Mask, UserEvent},
     memory::Memory,
-    msr,
+    msr, pcie,
 };
 use alloc::{vec, vec::Vec};
 use rustic_abi::thread::MAIN_TID;
 use rustic_kernel::{
+    acpi::McfgEntry,
+    hw::HwTable,
     ipc::Broker,
     memory::vmo::VmoTable,
+    pci::PciDevice,
     process::{
         elf,
         heap::Region,
-        lifecycle::{CAPACITY, Exit, Pid, State, Table},
+        lifecycle::{CAPACITY, Error as LifecycleError, Exit, Pid, State, Table},
         threads::StackPool,
     },
 };
@@ -29,6 +32,8 @@ pub(super) struct Manager {
     pub(super) broker: Broker,
     pub(super) block: super::block::Service,
     pub(super) vmos: VmoTable,
+    pub(super) hw: HwTable,
+    pub(super) mcfg: Vec<McfgEntry>,
 }
 
 impl Manager {
@@ -40,7 +45,26 @@ impl Manager {
             broker: Broker::new(),
             block: super::block::Service::new(),
             vmos: VmoTable::new(),
+            hw: HwTable::new(),
+            mcfg: Vec::new(),
         }
+    }
+
+    pub(super) fn attach_pci(&mut self, devices: Vec<PciDevice>, mcfg: Vec<McfgEntry>) {
+        self.hw.register_devices(devices);
+        self.mcfg = mcfg;
+    }
+
+    pub(super) fn grant_device_cap(&mut self, pid: Pid) -> Result<(), Error> {
+        if matches!(self.table.state(pid)?, State::Exited(_)) {
+            return Err(Error::Process(LifecycleError::AlreadyExited));
+        }
+        let slot = self.table.slot(pid)?;
+        let process = self.processes[slot]
+            .as_mut()
+            .expect("live slot owns process");
+        process.allow_device = true;
+        Ok(())
     }
 
     pub(super) fn create(
@@ -73,6 +97,7 @@ impl Manager {
         self.processes[slot] = Some(Process {
             parent: 0,
             program: 0,
+            allow_device: false,
             space: loaded.space,
             heap: Region::new(),
             frame: Frame::user(loaded.entry, elf::STACK_TOP, args),
@@ -211,6 +236,8 @@ impl Manager {
                 &mut self.broker,
                 &mut self.block,
                 &mut self.vmos,
+                &mut self.hw,
+                &self.mcfg,
                 pid.0,
                 memory,
             ),
@@ -287,6 +314,23 @@ impl Manager {
         }
         let slot = self.table.slot(pid)?;
         let process = self.processes[slot].as_mut().expect("exited process");
+        // Tear down hardware capabilities BEFORE `destroy_user`: disable Bus Master
+        // first so devices cease DMA before frames are released, unmap MMIO BAR PTEs
+        // without releasing physical device addresses, and free contiguous DMA frames.
+        let (claimed_bdfs, mmio_ranges, dma_buffers) = self.hw.close_owner(pid.0);
+        for bdf in claimed_bdfs {
+            pcie::set_command_bits(memory, &self.mcfg, bdf, 0, 0x0004);
+        }
+        for (va_base, pages) in mmio_ranges {
+            memory
+                .unmap_user_mmio(&mut process.space, va_base, pages)
+                .map_err(Error::Memory)?;
+        }
+        for (va_base, phys_base, pages) in dma_buffers {
+            memory
+                .free_user_dma(&mut process.space, va_base, phys_base, pages)
+                .map_err(Error::Memory)?;
+        }
         // Unmap all shared VMO pages BEFORE `destroy_user` so shared physical
         // frames still mapped by a peer are never prematurely freed.
         let (ranges, freed_frames) = self.vmos.close_owner(pid.0);

@@ -8,6 +8,10 @@ import tempfile
 SIZE = 4 * 1024 ** 3
 SECTORS = (0, 8, 9, SIZE // 512 - 1)
 
+RING3_SIZE = 64 * 1024 ** 2
+RING3_SECTORS = (0, *range(8, 24))
+RING3_SENTINEL = b"RUSTIC_RING3_OK\x00" + bytes((i * 31 + 7) % 251 + 1 for i in range(496))
+
 
 def pattern(sector):
     return bytes((sector * 17 + i * 29) % 251 + 1 for i in range(512))
@@ -27,6 +31,21 @@ def inspect_disk(disk, written):
     return selected
 
 
+def inspect_ring3_disk(disk, written):
+    if written:
+        expected = RING3_SENTINEL + b"".join(pattern(sector) for sector in range(8, 24))
+    else:
+        expected = bytes(512 * len(RING3_SECTORS))
+    with disk.open("rb") as source:
+        selected = b""
+        for sector in RING3_SECTORS:
+            source.seek(sector * 512)
+            selected += source.read(512)
+    if disk.stat().st_size != RING3_SIZE or selected != expected:
+        raise RuntimeError("persistent ring3 disk content differs from independent host oracle")
+    return selected
+
+
 def run(image, timeout, run_once):
     from .block_evidence import verified
     from .scenarios import records
@@ -34,15 +53,30 @@ def run(image, timeout, run_once):
     image = Path(image).resolve()
     directory = image.parent
     mode = json.loads((directory / "image.json").read_text())["mode"]
+    is_ring3 = mode == "block-ring3"
+    size = RING3_SIZE if is_ring3 else SIZE
+    sectors = RING3_SECTORS if is_ring3 else SECTORS
+    inspector = inspect_ring3_disk if is_ring3 else inspect_disk
+    boots = 2 if mode in ("block-persist", "block-ring3") else 1
+    expect_written = mode in ("block-persist", "block-ring3")
+
     phases = []
     serials, logs = [], []
     with tempfile.TemporaryDirectory(prefix="rustic-block-") as temporary:
         disk = Path(temporary) / "disposable.raw"
         with disk.open("xb") as output:
-            output.truncate(SIZE)  # Sparse logical size; never open a caller-supplied disk.
-        selected = inspect_disk(disk, False)
+            output.truncate(size)  # Sparse logical size; never open a caller-supplied disk.
+        selected = inspector(disk, False)
         arguments = []
-        if mode != "block-missing":
+        if is_ring3:
+            arguments = [
+                "-drive",
+                f"if=none,id=rusticdata,format=raw,cache=writeback,file={disk}",
+                "-device",
+                "virtio-blk-pci,drive=rusticdata,addr=0x7,disable-legacy=on,disable-modern=off,"
+                "queue-size=16,num-queues=1,vectors=0",
+            ]
+        elif mode != "block-missing":
             readonly = ",readonly=on" if mode == "block-readonly" else ""
             arguments = [
                 "-drive",
@@ -51,7 +85,7 @@ def run(image, timeout, run_once):
                 "virtio-blk-pci,drive=rusticdata,addr=0x6,disable-modern=on,disable-legacy=off,"
                 "queue-size=8,num-queues=1,vectors=0,rerror=report,werror=report",
             ]
-        for number in range(2 if mode == "block-persist" else 1):
+        for number in range(boots):
             output = directory / f"phase-{number + 1}"
             output.mkdir(exist_ok=True)
             result = run_once(image, timeout, arguments, output)
@@ -60,18 +94,18 @@ def run(image, timeout, run_once):
             phases.append(result)
             if result["outcome"] != "success":
                 break
-            selected = inspect_disk(disk, mode == "block-persist")
+            selected = inspector(disk, expect_written)
         allocation = disk.stat().st_blocks * 512
     serial = "\n".join(serials)
     (directory / "serial.log").write_text(serial)
     (directory / "qemu.log").write_text("\n".join(logs))
     evidence = {
-        "logical_bytes": SIZE,
+        "logical_bytes": size,
         "allocated_bytes": allocation,
-        "selected_sectors": SECTORS,
+        "selected_sectors": sectors,
         "selected_sha256": hashlib.sha256(selected).hexdigest(),
         "separate_vm_boots": len(phases),
-        "host_verified": all(p["outcome"] == "success" for p in phases),
+        "host_verified": len(phases) == boots and all(p["outcome"] == "success" for p in phases),
     }
     (directory / "blocks.bin").write_bytes(selected)
     (directory / "block.json").write_text(json.dumps(evidence, indent=2) + "\n")

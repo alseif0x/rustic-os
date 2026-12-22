@@ -27,6 +27,16 @@ class ApplicationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode(document, b"short")
 
+    def test_virtio_blk_drv_manifest_requests_device_capability(self):
+        document = tomllib.loads((ROOT / "apps/virtio-blk-drv/app.toml").read_text())
+        digest = bytes(reversed(range(32)))
+        wire = encode(document, digest)
+        self.assertEqual(len(wire), 128)
+        self.assertEqual(wire[24:32], (1 | 2 | 32).to_bytes(8, "little"))
+        self.assertEqual(wire[32:64], b"virtio-blk-drv".ljust(32, b"\0"))
+        self.assertEqual(wire[64:96], b"virtio-blk-drv.elf".ljust(32, b"\0"))
+        self.assertEqual(wire[96:], digest)
+
     def test_manifest_rejects_bad_contract_and_paths(self):
         original = tomllib.loads((ROOT / "apps/sdk-probe/app.toml").read_text())
         for key, value in [("schema", 1), ("schema", True), ("process_abi", 1), ("ipc_version", 2),

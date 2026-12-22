@@ -58,6 +58,8 @@ pub(super) struct Thread {
 pub(super) struct Process {
     pub(super) parent: u64,
     pub(super) program: u64,
+    /// Explicit hardware-capability grant permitting PCI/MMIO/DMA syscalls (`36..=41`).
+    pub(super) allow_device: bool,
     pub(super) space: UserSpace,
     /// Heap window pages this process owns; dropped with the record on reap.
     pub(super) heap: Region,
