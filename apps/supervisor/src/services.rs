@@ -31,7 +31,9 @@ const VFS_SHUTDOWN_GRACE_TICKS: u64 = 400;
 const PROBE_TIMEOUT_TICKS: u64 = 200;
 const MAX_JOBS: usize = 12;
 
-/// 64-byte IPC wire opcodes used for startup probing of optional VirtIO drivers.
+/// 64-byte IPC wire opcodes used for startup probing of optional drivers.
+const BLK_OP_GEOMETRY: u64 = 1;
+const BLK_OP_EXIT: u64 = 6;
 const DRIVER_OP_INFO: u64 = 2;
 const DRIVER_STATUS_OK: u64 = 0;
 const VSOCK_OP_EXIT: u64 = 5;
@@ -46,6 +48,7 @@ struct InputDriverProbe {
 
 struct VfsStack {
     blk_pid: u64,
+    fat_blk_pid: Option<u64>,
     vfs_pid: u64,
     client: VfsClient,
 }
@@ -104,6 +107,7 @@ impl RuntimeControl<'_> {
             supervisor_pid: self.me,
             shell_pid: self.shell_pid,
             blk_pid: self.vfs.as_ref().map(|v| v.blk_pid),
+            fat_blk_pid: self.vfs.as_ref().and_then(|v| v.fat_blk_pid),
             vfs_pid: self.vfs.as_ref().map(|v| v.vfs_pid),
             rbus_pid: (self.services.rbus_pid != 0).then_some(self.services.rbus_pid),
             vsock_pid: (self.services.vsock_pid != 0).then_some(self.services.vsock_pid),
@@ -636,64 +640,191 @@ fn connect_shell_rbus(broker: &mut RBusStack, shell_pid: u64) -> u64 {
     }
 }
 
-fn start_vfs_stack(me: u64) -> Option<VfsStack> {
-    let blk_pid = runtime::control([abi::SPAWN, abi::VIRTIO_BLK_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
-    let Ok(vfs_spawned) = runtime::control([abi::SPAWN, abi::VFS_SRV, 0, 0, 0, 0, 0, 0]) else {
+fn probe_blk_geometry(endpoint: &Endpoint, driver_pid: u64) -> bool {
+    let req = abi::encode([BLK_OP_GEOMETRY, 0, 0, 0, 0, 0, 0, 0]);
+    let Ok(msg) = Message::new(1, &req) else {
+        return false;
+    };
+    let deadline = runtime::clock().saturating_add(PROBE_TIMEOUT_TICKS);
+
+    loop {
+        match endpoint.send(&msg) {
+            Ok(()) => break,
+            Err(Error::Ipc(ipc::Error::WouldBlock)) => {
+                if runtime::clock() >= deadline {
+                    return false;
+                }
+                if runtime::wait_set(&[endpoint.token()], 10).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+
+    loop {
+        match endpoint.receive() {
+            Ok(reply) => {
+                if reply.correlation() != 1 || reply.sender() != driver_pid {
+                    return false;
+                }
+                let Ok(words) = abi::decode(reply.payload()) else {
+                    return false;
+                };
+                return words[0] == DRIVER_STATUS_OK && words[1] > 0;
+            }
+            Err(Error::Ipc(ipc::Error::WouldBlock)) => {
+                if runtime::clock() >= deadline {
+                    return false;
+                }
+                if runtime::wait_set(&[endpoint.token()], 10).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn spawn_and_probe_block_driver(me: u64, driver_id: u64) -> Option<(u64, u64)> {
+    let blk_pid = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, blk_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(blk_pid);
+        return None;
+    };
+    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+    if runtime::control([abi::START, blk_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        kill_and_reap(blk_pid);
+        return None;
+    }
+    let probe_ep = Endpoint::from_bootstrap(sup_ep);
+    if !probe_blk_geometry(&probe_ep, blk_pid) {
+        let _ = probe_ep.close();
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+    Some((blk_pid, sup_ep))
+}
+
+fn try_start_primary_vfs(me: u64, driver_id: u64) -> Option<VfsStack> {
+    let (blk_pid, sup_blk_ep) = spawn_and_probe_block_driver(me, driver_id)?;
+    let Ok(vfs_spawned) = runtime::control([abi::SPAWN, abi::VFS_SRV, 0, 0, 0, 0, 0, 0]) else {
+        let ep = Endpoint::from_bootstrap(sup_blk_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
     let vfs_pid = vfs_spawned[0];
 
-    let Ok(blk_pair) = runtime::control([abi::CONNECT, vfs_pid, blk_pid, 0, 0, 0, 0, 0]) else {
+    let Ok(moved) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_blk_ep,
+        vfs_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        let ep = Endpoint::from_bootstrap(sup_blk_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
         kill_and_reap(vfs_pid);
-        kill_and_reap(blk_pid);
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
-    let (vfs_blk_ep, blk_srv_ep) = (blk_pair[0], blk_pair[1]);
+    let vfs_blk_ep = moved[0];
 
     let Ok(sup_pair) = runtime::control([abi::CONNECT, me, vfs_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(vfs_pid);
-        kill_and_reap(blk_pid);
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
     let (sup_vfs_ep, vfs_sup_ep) = (sup_pair[0], sup_pair[1]);
 
-    if runtime::control([abi::START, blk_pid, blk_srv_ep, 0, 0, 0, 0, 0]).is_err()
-        || runtime::control([
-            abi::START,
-            vfs_pid,
-            vfs_blk_ep,
-            blk_pid,
-            vfs_sup_ep,
-            0,
-            0,
-            0,
-        ])
-        .is_err()
+    if runtime::control([
+        abi::START,
+        vfs_pid,
+        vfs_blk_ep,
+        blk_pid,
+        vfs_sup_ep,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
     {
         let _ = Endpoint::from_bootstrap(sup_vfs_ep).close();
         kill_and_reap(vfs_pid);
-        kill_and_reap(blk_pid);
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     }
 
     let Ok(mut client) = VfsClient::connect(sup_vfs_ep) else {
         kill_and_reap(vfs_pid);
-        kill_and_reap(blk_pid);
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
     if client.statfs("/").is_err() {
         drop(client);
-        kill_and_reap(vfs_pid);
-        kill_and_reap(blk_pid);
+        reap_with_grace(vfs_pid, SHUTDOWN_GRACE_TICKS);
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     }
 
     Some(VfsStack {
         blk_pid,
+        fat_blk_pid: None,
         vfs_pid,
         client,
     })
+}
+
+fn try_mount_secondary_fat32(me: u64, stack: &mut VfsStack, driver_id: u64) {
+    let Some((fat_blk_pid, sup_fat_ep)) = spawn_and_probe_block_driver(me, driver_id) else {
+        return;
+    };
+    let Ok(moved) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_fat_ep,
+        stack.vfs_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        let ep = Endpoint::from_bootstrap(sup_fat_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
+        reap_with_grace(fat_blk_pid, SHUTDOWN_GRACE_TICKS);
+        return;
+    };
+    let vfs_fat_ep = moved[0];
+
+    if stack
+        .client
+        .mount_fat32(vfs_fat_ep, fat_blk_pid, "/mnt/fat")
+        .is_ok()
+    {
+        stack.fat_blk_pid = Some(fat_blk_pid);
+    } else {
+        reap_with_grace(fat_blk_pid, SHUTDOWN_GRACE_TICKS);
+    }
+}
+
+fn start_vfs_stack(me: u64) -> Option<VfsStack> {
+    let (mut stack, secondary_driver) =
+        if let Some(s) = try_start_primary_vfs(me, abi::VIRTIO_BLK_DRV) {
+            (s, abi::NVME_DRV)
+        } else {
+            let s = try_start_primary_vfs(me, abi::NVME_DRV)?;
+            (s, abi::VIRTIO_BLK_DRV)
+        };
+    try_mount_secondary_fat32(me, &mut stack, secondary_driver);
+    Some(stack)
 }
 
 fn start_rbus_broker(me: u64, vfs: &mut VfsStack) -> Option<RBusStack> {
@@ -1279,6 +1410,7 @@ fn shutdown_rbus_mcp_and_net(
 fn shutdown_vfs_stack(vfs: Option<VfsStack>) {
     let Some(VfsStack {
         blk_pid,
+        fat_blk_pid,
         vfs_pid,
         client,
     }) = vfs
@@ -1286,9 +1418,13 @@ fn shutdown_vfs_stack(vfs: Option<VfsStack>) {
         return;
     };
     // Dropping the primary bootstrap VFS client closes its endpoint, triggering `vfs-srv`
-    // to sync `/`, send `OP_EXIT` to `virtio-blk-drv`, and exit cleanly.
+    // to sync all mounts (`/` and optional `/mnt/fat`), send `OP_EXIT` to all attached
+    // block drivers, and exit cleanly.
     drop(client);
     reap_with_grace(vfs_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    if let Some(fat_pid) = fat_blk_pid {
+        reap_with_grace(fat_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
     reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
 }
 

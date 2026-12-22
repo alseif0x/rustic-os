@@ -94,6 +94,7 @@ pub enum VfsOp {
     SnapDiff = 19,
     AddClient = 20,
     SyncPath = 21,
+    MountFat32 = 22,
 }
 
 impl VfsOp {
@@ -121,6 +122,7 @@ impl VfsOp {
             19 => Some(Self::SnapDiff),
             20 => Some(Self::AddClient),
             21 => Some(Self::SyncPath),
+            22 => Some(Self::MountFat32),
             _ => None,
         }
     }
@@ -272,6 +274,12 @@ pub enum RequestPayload {
         path_offset: u64,
         path_len: u64,
     },
+    MountFat32 {
+        blk_endpoint_token: u64,
+        blk_pid: u64,
+        path_offset: u64,
+        path_len: u64,
+    },
 }
 
 impl RequestPayload {
@@ -299,6 +307,7 @@ impl RequestPayload {
             Self::SnapDiff { .. } => VfsOp::SnapDiff,
             Self::AddClient { .. } => VfsOp::AddClient,
             Self::SyncPath { .. } => VfsOp::SyncPath,
+            Self::MountFat32 { .. } => VfsOp::MountFat32,
         }
     }
 }
@@ -453,6 +462,12 @@ impl VfsRequest {
                 path_offset,
                 path_len,
             } => (0, path_offset, path_len, 0, 0, 0, 0),
+            RequestPayload::MountFat32 {
+                blk_endpoint_token,
+                blk_pid,
+                path_offset,
+                path_len,
+            } => (0, blk_endpoint_token, blk_pid, path_offset, path_len, 0, 0),
         };
         let header = (VFS_WIRE_VERSION as u64) | (op << 16) | ((flags as u64) << 32);
         [header, self.request_id, a0, a1, a2, a3, a4, a5]
@@ -723,6 +738,21 @@ impl VfsRequest {
                 2,
                 false,
             ),
+            VfsOp::MountFat32 => {
+                if words[2] == 0 || words[5] == 0 {
+                    return Err(WireError::InvalidValue);
+                }
+                (
+                    RequestPayload::MountFat32 {
+                        blk_endpoint_token: words[2],
+                        blk_pid: words[3],
+                        path_offset: words[4],
+                        path_len: words[5],
+                    },
+                    4,
+                    false,
+                )
+            }
         };
 
         if !allow_flags && flags != 0 {

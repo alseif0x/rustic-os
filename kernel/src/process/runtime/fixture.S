@@ -305,3 +305,154 @@
 .endm
 APPLICATION rustic_user_elf, 0x600000
 APPLICATION rustic_victim_elf, 0x700000
+
+// Position-independent ET_DYN ELF64 fixture with PT_DYNAMIC (R_X86_64_RELATIVE)
+// and Variant-II PT_TLS (.tdata + .tbss) verified live across main + worker threads.
+.balign 16
+.global rustic_pie_tls_elf
+rustic_pie_tls_elf:
+    // ELF64 Header (64 bytes): ET_DYN (3), EM_X86_64 (62), e_entry = 0, e_phnum = 4
+    .byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0
+    .zero 7
+    .short 3, 62
+    .long 1
+    .quad 0, 64, 0
+    .long 0
+    .short 64, 56, 4, 0, 0, 0
+    // Phdr 0: PT_LOAD RX (code + .rela.dyn at +0x800), vaddr 0x0000, file 0x1000
+    .long 1, 5
+    .quad 0x1000, 0x0000, 0, 0x1000, 0x1000, 0x1000
+    // Phdr 1: PT_LOAD RW (reloc_ptr + sentinel + PT_DYNAMIC + PT_TLS), vaddr 0x1000, file 0x2000
+    .long 1, 6
+    .quad 0x2000, 0x1000, 0, 0x0300, 0x1000, 0x1000
+    // Phdr 2: PT_DYNAMIC, vaddr 0x1100, file 0x2100, size 64
+    .long 2, 6
+    .quad 0x2100, 0x1100, 0, 64, 64, 8
+    // Phdr 3: PT_TLS, vaddr 0x1200, file 0x2200, filesz 16, memsz 32, align 16
+    .long 7, 4
+    .quad 0x2200, 0x1200, 0, 16, 32, 16
+    .zero 0x1000 - (. - rustic_pie_tls_elf)
+
+.Lpie_code:
+    // Compute PIE load base via RIP-relative LEA and verify == PIE_LOAD_BASE (0x02000000).
+    lea r12, [rip + .Lpie_code]
+    mov rax, 0x02000000
+    cmp r12, rax
+    jne .Lpie_fail
+    // Verify R_X86_64_RELATIVE patched [base + 0x1000] to (base + 0x1008) pointing to sentinel.
+    lea rbx, [r12 + 0x1000]
+    mov r8, qword ptr [rbx]
+    lea rcx, [rbx + 8]
+    cmp r8, rcx
+    jne .Lpie_fail
+    mov rax, 0x5049455f544c5321
+    cmp qword ptr [r8], rax
+    jne .Lpie_fail
+    // Verify main thread Variant-II PT_TLS: fs:[0] == tp != 0, .tdata initialized, .tbss zeroed.
+    mov r9, qword ptr fs:[0]
+    test r9, r9
+    jz .Lpie_fail
+    mov rax, 0x1122334455667788
+    cmp qword ptr fs:[-32], rax
+    jne .Lpie_fail
+    mov rax, 0xaabbccddeeff0011
+    cmp qword ptr fs:[-24], rax
+    jne .Lpie_fail
+    cmp qword ptr fs:[-16], 0
+    jne .Lpie_fail
+    cmp qword ptr fs:[-8], 0
+    jne .Lpie_fail
+    // Mutate main thread's .tbss slot before spawning worker.
+    mov rax, 0x4d41494e544c5301
+    mov qword ptr fs:[-16], rax
+    // Spawn worker thread with fs_base = 0 so kernel auto-initializes PT_TLS on worker stack.
+    mov eax, 30
+    lea rdi, [rip + .Lpie_worker]
+    mov rsi, r9
+    xor edx, edx
+    syscall
+    test rax, rax
+    jz .Lpie_fail
+    mov r13, rax
+    // Join worker thread and require exit code 0x77.
+    mov eax, 32
+    mov rdi, r13
+    xor esi, esi
+    xor edx, edx
+    syscall
+    cmp rax, 0x77
+    jne .Lpie_fail
+    // Re-verify main thread TLS was untouched by worker.
+    mov rax, 0x4d41494e544c5301
+    cmp qword ptr fs:[-16], rax
+    jne .Lpie_fail
+    // Clean exit(0).
+    mov eax, 1
+    xor edi, edi
+    syscall
+    ud2
+
+.Lpie_worker:
+    // Worker verifies its own distinct Variant-II PT_TLS block initialized fresh from template.
+    mov r10, qword ptr fs:[0]
+    test r10, r10
+    jz .Lpie_wfail
+    cmp r10, rdi
+    je .Lpie_wfail
+    mov rax, 0x1122334455667788
+    cmp qword ptr fs:[-32], rax
+    jne .Lpie_wfail
+    mov rax, 0xaabbccddeeff0011
+    cmp qword ptr fs:[-24], rax
+    jne .Lpie_wfail
+    cmp qword ptr fs:[-16], 0
+    jne .Lpie_wfail
+    cmp qword ptr fs:[-8], 0
+    jne .Lpie_wfail
+    mov rax, 0x574f524b544c5302
+    mov qword ptr fs:[-16], rax
+    mov eax, 31
+    mov edi, 0x77
+    syscall
+    ud2
+
+.Lpie_wfail:
+    mov eax, 31
+    mov edi, 0xbad2
+    syscall
+    ud2
+
+.Lpie_fail:
+    mov eax, 1
+    mov edi, 0xbad1
+    syscall
+    ud2
+
+    // Pad code segment to offset +0x800 for .rela.dyn table (file 0x1800, vaddr 0x0800).
+    .zero 0x1800 - (. - rustic_pie_tls_elf)
+    // Single Elf64_Rela: r_offset = 0x1000, r_info = R_X86_64_RELATIVE (8), r_addend = 0x1008
+    .quad 0x1000, 8, 0x1008
+
+    // Pad to file 0x2000 (RW PT_LOAD vaddr 0x1000).
+    .zero 0x2000 - (. - rustic_pie_tls_elf)
+    // +0x000: relocation target (initially 0; kernel patches to PIE_LOAD_BASE + 0x1008)
+    .quad 0
+    // +0x008: sentinel qword "PIE_TLS!"
+    .quad 0x5049455f544c5321
+
+    // Pad to file 0x2100 (PT_DYNAMIC vaddr 0x1100): DT_RELA, DT_RELASZ, DT_RELAENT, DT_NULL
+    .zero 0x2100 - (. - rustic_pie_tls_elf)
+    .quad 7, 0x0800
+    .quad 8, 24
+    .quad 9, 24
+    .quad 0, 0
+
+    // Pad to file 0x2200 (PT_TLS .tdata template vaddr 0x1200): 16 initialized bytes
+    .zero 0x2200 - (. - rustic_pie_tls_elf)
+    .quad 0x1122334455667788
+    .quad 0xaabbccddeeff0011
+
+    // Pad to file 0x2300 (end of RW file_size).
+    .zero 0x2300 - (. - rustic_pie_tls_elf)
+.global rustic_pie_tls_elf_end
+rustic_pie_tls_elf_end:

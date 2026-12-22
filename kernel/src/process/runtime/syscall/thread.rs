@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! User thread (`30..=35`) and futex (`46..=47`) syscalls.
 use super::{
-    super::record::{Pending, Process, Thread, ThreadState},
+    super::{
+        loader,
+        record::{Pending, Process, Thread, ThreadState},
+    },
     Action,
 };
 use crate::arch::{
@@ -76,14 +79,35 @@ fn spawn(
             .expect("release stack slot after failed mapping");
         return Action::Return(Error::Full.code());
     }
+    let (initial_rsp, resolved_fs) = if fs_base == 0 {
+        if let Some(ref tpl) = process.tls_template {
+            match loader::init_tls_on_stack(memory, &process.space, slot.initial_rsp(), tpl) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    memory
+                        .unmap_user_pages(&mut process.space, slot.stack_base(), slot.stack_pages())
+                        .expect("rollback worker stack after failed PT_TLS init");
+                    process
+                        .thread_stacks
+                        .release(slot)
+                        .expect("release stack slot after failed PT_TLS init");
+                    return Action::Return(Error::Full.code());
+                }
+            }
+        } else {
+            (slot.initial_rsp(), 0)
+        }
+    } else {
+        (slot.initial_rsp(), fs_base)
+    };
     let tid = process.next_tid;
     process.next_tid = next_tid;
-    let frame = Frame::user(entry_rip, slot.initial_rsp(), [arg0, 0, 0]);
+    let frame = Frame::user(entry_rip, initial_rsp, [arg0, 0, 0]);
     process.threads.push(Thread {
         tid,
         frame,
         fpu: FpuState::initial(),
-        fs_base,
+        fs_base: resolved_fs,
         pending: None,
         state: ThreadState::Active,
         stack_slot: Some(slot),

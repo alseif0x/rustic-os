@@ -24,6 +24,16 @@ if __name__ == "__main__":
         help="TCP port for VNC display when using `gui` with vnc backend (default: 5900)",
     )
     parser.add_argument(
+        "--disk",
+        default=None,
+        help="persistent RusticFS root disk path for `gui` (created on first run, user files & snapshots preserved across reboots)",
+    )
+    parser.add_argument(
+        "--fat-disk",
+        default=None,
+        help="optional host FAT32 disk image attached via PCIe NVMe and auto-mounted at `/mnt/fat` in `gui`",
+    )
+    parser.add_argument(
         "--memory",
         type=int,
         default=DEFAULT_MEMORY_MIB,
@@ -59,6 +69,8 @@ if __name__ == "__main__":
                 display=args.display,
                 vnc_port=args.vnc_port,
                 memory=args.memory,
+                disk=args.disk,
+                fat_disk=args.fat_disk,
             )
         )
     else:

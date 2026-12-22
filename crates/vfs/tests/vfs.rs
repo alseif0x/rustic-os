@@ -719,3 +719,39 @@ fn wire_protocol_frames_and_vmo_payloads_round_trip_and_reject_malformed() {
         Err(WireError::TrailingBytes)
     );
 }
+
+#[test]
+fn wire_mount_fat32_round_trips_and_rejects_invalid_values() {
+    let req = VfsRequest {
+        request_id: 22,
+        payload: RequestPayload::MountFat32 {
+            blk_endpoint_token: 7,
+            blk_pid: 4,
+            path_offset: 0,
+            path_len: 8,
+        },
+    };
+    let wire = req.encode();
+    assert_eq!(VfsRequest::decode(&wire), Ok(req));
+
+    // Zero endpoint token or zero path length must fail validation.
+    let mut zero_ep = req.encode_words();
+    zero_ep[2] = 0;
+    assert_eq!(
+        VfsRequest::decode_words(zero_ep),
+        Err(WireError::InvalidValue)
+    );
+    let mut zero_len = req.encode_words();
+    zero_len[5] = 0;
+    assert_eq!(
+        VfsRequest::decode_words(zero_len),
+        Err(WireError::InvalidValue)
+    );
+    // Non-zero trailing padding word must be rejected.
+    let mut padded = req.encode_words();
+    padded[6] = 1;
+    assert_eq!(
+        VfsRequest::decode_words(padded),
+        Err(WireError::NonZeroPadding)
+    );
+}

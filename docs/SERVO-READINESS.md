@@ -2,7 +2,7 @@
 
 # Stage 2 Servo Integration Readiness Gate
 
-Status: **Architectural readiness gate (M5 baseline).**
+Status: **Architectural readiness gate (M8 substrate updated).**
 Traceability: [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md), [Architecture v2](ARCHITECTURE-V2.md) (Pillar 6 / M5), and web contract cases `W1–W5` in [requirements-v0.1.md](requirements-v0.1.md).
 
 ## Current Delivery Boundary
@@ -18,13 +18,13 @@ The archived `Servo v0.5.0` preflight (`archive/pre-redesign-v7`, commit `b92e91
 
 Stage 1 binaries compile as `#![no_std]` + `alloc` against `rustic-sdk`. Servo and its crate graph (`stylo`, `script`, `net`, `webrender`, `ipc-channel`, `tokio`/`rayon`) require a complete `std` implementation for `x86_64-unknown-rustic` layered over RusticOS user services:
 
-| `std` Subsystem | Required Primitives | Current M5 Substrate | Gap to Close |
+| `std` Subsystem | Required Primitives | Current M8 Substrate | Remaining Gap to Close |
 | --- | --- | --- | --- |
-| **Threads, Sync & TLS** | `std::thread::spawn`/`join`, `Mutex`, `RwLock`, `Condvar`, futex-style park/unpark, ELF `PT_TLS` / `#[thread_local]` | Kernel thread spawn/join/yield + `IA32_FS_BASE` syscall (`rustic_sdk::thread`) | Userspace futex/wait-queue primitive, ELF `PT_TLS` initialization per thread, panic unwinding or verified `panic=abort` compatibility across Servo worker pools |
-| **Networking (`std::net`)** | `TcpStream`, `TcpListener`, `UdpSocket`, `ToSocketAddrs`, non-blocking poll (`mio`-equivalent) | Isolated Ring-3 `net-srv` (`smoltcp` + DNS + TLS 1.3) over `RBus` | Capability-scoped socket handle / `RBus`-backed `std::net` PAL preserving default-deny egress without granting raw NIC access to tabs |
-| **Filesystem (`std::fs`)** | `File`, `OpenOptions`, `ReadDir`, `Metadata`, temp dirs (scoped cache/profile dirs only) | Ring-3 `vfs-srv` (`RusticFS` CoW + `FAT32` + `tmpfs`) | `std::fs` PAL wired to explicitly granted per-profile VFS capabilities (zero ambient root filesystem access) |
-| **Time (`std::time`)** | Monotonic `Instant` (sub-millisecond precision), `SystemTime` (wall-clock UTC epoch), sleep/timers | Kernel tick counter (`CLOCK`) + calibrated TSC; `/etc/ssl/epoch.txt` trust anchor | High-resolution userspace monotonic clock (TSC-derived) + RTC/NTP wall-clock service |
-| **IPC & Process** | Multi-process `ipc-channel` / shared memory for Servo constellation ↔ content processes | Kernel VMOs + IPC endpoints + `SPAWN_ELF_VMO` | `std`-level handle transfer / shared-VMO transport adapter for Servo's multi-process constellation |
+| **Threads, Sync & TLS** | `std::thread::spawn`/`join`, `Mutex`, `RwLock`, `Condvar`, futex-style park/unpark, ELF `PT_TLS` / `#[thread_local]` | M7 true SMP scheduler + kernel `FUTEX_WAIT`/`FUTEX_WAKE` + M8.1 Variant-II `PT_TLS` per thread + M8.2 `rustic_std::{thread, sync}` (`Mutex`, `Condvar`, `RwLock`, `Barrier`, `OnceLock`, closure `spawn`, timed `sleep`) & `"has-thread-local": true` | Wire `rustic-std` PAL into upstream `std::sys::pal::rustic` (`-Z build-std`) and verify panic unwinding or `panic=abort` across Servo worker pools |
+| **Networking (`std::net`)** | `TcpStream`, `TcpListener`, `UdpSocket`, `ToSocketAddrs`, non-blocking poll (`mio`-equivalent) | Isolated Ring-3 `net-srv` (IPv4/UDP/DNS/TCP/TLS 1.3) over `RBus` + M8.2 `rustic_std::net` capability-scoped types (`Ipv4Addr`, `SocketAddrV4`, `ScopedNetClient`) | Add non-blocking socket-stream handle / `mio` poller adapter over `net-srv` while preserving default-deny egress |
+| **Filesystem (`std::fs`)** | `File`, `OpenOptions`, `ReadDir`, `Metadata`, temp dirs (scoped cache/profile dirs only) | Ring-3 `vfs-srv` (`RusticFS` CoW + live `FAT32` + `tmpfs`) + M8.2 capability-scoped `rustic_std::{fs, io}` (`File`, `OpenOptions`, `Read`, `Write`, `Seek`, `Cursor`) | Wire into upstream `std::fs` PAL for explicitly granted per-profile VFS roots |
+| **Time (`std::time`)** | Monotonic `Instant` (sub-millisecond precision), `SystemTime` (wall-clock UTC epoch), sleep/timers | M7 calibrated sub-ms TSC (`MONOTONIC_NS`) + hardware CMOS/RTC UTC (`WALL_NS`) + M8.2 `rustic_std::time::{Duration, Instant, SystemTime, UNIX_EPOCH}` | Optional NTP/chrony clock-sync daemon in Ring 3 |
+| **IPC & Process** | Multi-process `ipc-channel` / shared memory for Servo constellation ↔ content processes | Kernel VMOs + IPC endpoints + `SPAWN_ELF_VMO` + M8.1 `ET_DYN` PIE relocation + refcounted `SharedTextCache` read-only `.text` deduplication | Raise `MAX_ELF_BYTES` / demand-paged file-backed VMOs for `>= 64 MiB` Servo binaries + `ipc-channel` transport adapter |
 
 ## 2. Narrow C / C++ / POSIX Userspace Shim Requirements
 

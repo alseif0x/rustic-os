@@ -14,7 +14,13 @@ from boot_support.image import (
     memory_supported,
 )
 from boot_support.runner import SMP_CPUS, classify, guest_memory
-from boot_support.scenarios import MODES, reached, smp_sched_verified, smp_verified
+from boot_support.scenarios import (
+    MODES,
+    pie_tls_verified,
+    reached,
+    smp_sched_verified,
+    smp_verified,
+)
 from boot_support import rbus_runner, shell_runner
 
 
@@ -78,6 +84,7 @@ class OutcomeTests(unittest.TestCase):
                 "2    blocked  0        shell",
                 "3    blocked  0        virtio-blk-drv",
                 "4    blocked  0        vfs-srv",
+                "5    blocked  0        nvme-drv",
                 "rustic> uptime",
                 "uptime: 42 ticks",
                 "rustic> mkdir /work",
@@ -98,6 +105,13 @@ class OutcomeTests(unittest.TestCase):
                 "\x1b[7mRusticEdit | /work/edited.txt | 1L | ^S Save ^Q Quit | [saved 30 bytes]\x1b[0m",
                 "\x1b[0m\x1b[2J\x1b[Hrustic> cat /work/edited.txt",
                 "Saved from RusticOS TUI editor",
+                "rustic> ls /mnt/fat",
+                "hello-fat32.txt",
+                "rustic> cat /mnt/fat/hello-fat32.txt",
+                "RusticOS M8.3 FAT32 over PCIe NVMe!",
+                "rustic> echo written-from-rustic-m8 > /mnt/fat/guest.txt",
+                "rustic> cat /mnt/fat/guest.txt",
+                "written-from-rustic-m8",
                 "rustic> history",
                 "   1  help",
                 "   2  echo hello-v2",
@@ -116,7 +130,10 @@ class OutcomeTests(unittest.TestCase):
             ("free_after=60000", "free_after=59999"),
             ("supervisor", "init"),
             ("virtio-blk-drv", "blk"),
+            ("nvme-drv", "otherdrv"),
             ("vfs-srv", "fs"),
+            ("RusticOS M8.3 FAT32 over PCIe NVMe!", "wrong-fat"),
+            ("written-from-rustic-m8", "wrong-write"),
             ("snapshot 'v1' created", "snapshot skipped"),
             ("rolled back to snapshot 'v1'", "rollback skipped"),
             ("\nalpha\nbeta\n", "\nmutated\n"),
@@ -200,6 +217,25 @@ class OutcomeTests(unittest.TestCase):
             ("free_after=50000", "free_after=49999"),
         ]:
             self.assertFalse(smp_sched_verified(good.replace(before, after, 1)), before)
+
+    def test_pie_tls_evidence_requires_pie_relocs_tls_and_shared_text(self):
+        good = (
+            "RUSTIC PIE_TLS verified=1 pie=1 relocs=1 tls_main=1 tls_worker=1 "
+            "shared_text_frames=1 reclaimed=1 free_before=50000 free_after=50000"
+        )
+        self.assertTrue(pie_tls_verified(good))
+        self.assertFalse(pie_tls_verified(good + "\n" + good))
+        for before, after in [
+            ("verified=1", "verified=0"),
+            ("pie=1", "pie=0"),
+            ("relocs=1", "relocs=0"),
+            ("tls_main=1", "tls_main=0"),
+            ("tls_worker=1", "tls_worker=0"),
+            ("shared_text_frames=1", "shared_text_frames=0"),
+            ("reclaimed=1", "reclaimed=0"),
+            ("free_after=50000", "free_after=49999"),
+        ]:
+            self.assertFalse(pie_tls_verified(good.replace(before, after, 1)), before)
 
 
 if __name__ == "__main__":

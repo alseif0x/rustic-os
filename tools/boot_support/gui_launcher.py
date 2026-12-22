@@ -10,7 +10,7 @@ import tempfile
 import time
 
 import environment
-from . import desktop_runner, image, net_runner, rbus_runner, shell_runner, vfs_runner
+from . import desktop_runner, image, net_runner, nvme_runner, rbus_runner, shell_runner, vfs_runner
 
 ROOT = environment.ROOT
 SMP_CPUS = 2
@@ -97,17 +97,25 @@ def prepare_gui_disk(
     *,
     files_elf=None,
     valid_port=None,
+    update_existing=False,
 ):
-    """Format a 64 MiB RusticFS image seeded for interactive desktop use."""
+    """Format a 64 MiB RusticFS image (or refresh system files in place when `update_existing=True`).
+
+    When `update_existing=True`, validates the existing image with `rustic-mkfs fsck`
+    and updates only system binaries/TLS trust (`/bin/*`, `/etc/ssl/*`, `/etc/browser/home.txt`),
+    leaving user data in `/work/*` and all CoW snapshots completely intact.
+    """
+    disk_path = Path(disk_path)
     staging = Path(staging_dir)
     rel_paths = [
         desktop_runner.DESKTOP_TERM_REL_PATH,
         desktop_runner.BROWSER_TAB_REL_PATH,
         shell_runner.EDIT_REL_PATH,
-        WELCOME_REL_PATH,
         "etc/ssl/ca.der",
         "etc/ssl/epoch.txt",
     ]
+    if not update_existing:
+        rel_paths.append(WELCOME_REL_PATH)
     if files_elf is not None:
         rel_paths.append(desktop_runner.FILES_REL_PATH)
     if valid_port is not None:
@@ -119,7 +127,8 @@ def prepare_gui_disk(
         shutil.copyfile(files_elf, staging / desktop_runner.FILES_REL_PATH)
     shutil.copyfile(browser_tab_elf, staging / desktop_runner.BROWSER_TAB_REL_PATH)
     shutil.copyfile(edit_elf, staging / shell_runner.EDIT_REL_PATH)
-    (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
+    if not update_existing:
+        (staging / WELCOME_REL_PATH).write_text(WELCOME_TEXT, encoding="utf-8")
     if valid_port is not None:
         (staging / desktop_runner.BROWSER_HOME_REL_PATH).write_text(
             f"https://fixture.rustic.test:{valid_port}/home\n", encoding="utf-8"
@@ -127,10 +136,14 @@ def prepare_gui_disk(
     shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
     (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n", encoding="utf-8")
 
-    subprocess.run(
-        [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
-        check=True,
-    )
+    if update_existing:
+        subprocess.run([str(mkfs_bin), "fsck", str(disk_path)], check=True)
+    else:
+        disk_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
+            check=True,
+        )
     subprocess.run(
         [str(mkfs_bin), "populate", str(disk_path), "--src", str(staging)],
         check=True,
@@ -244,7 +257,13 @@ def _relay_serial_interactive(process):
                 break
 
 
-def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
+def run(
+    display="auto",
+    vnc_port=5900,
+    memory=image.DEFAULT_MEMORY_MIB,
+    disk=None,
+    fat_disk=None,
+):
     """Build `mode=desktop`, seed RusticFS + TLS fixture, and launch an interactive GUI VM."""
     uefi_image = Path(image.build("desktop", memory)).resolve()
     mkfs_path = vfs_runner.ensure_mkfs(ROOT)
@@ -256,6 +275,9 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
     available = query_display_backends()
     backend = select_display(display, available)
     config = environment.CONFIG
+    fat_disk_path = Path(fat_disk).resolve() if fat_disk is not None else None
+    if fat_disk_path is not None and not fat_disk_path.is_file():
+        raise RuntimeError(f"--fat-disk image not found: {fat_disk_path}")
 
     with tempfile.TemporaryDirectory(prefix="rustic-gui-") as temporary:
         temp_root = Path(temporary)
@@ -269,10 +291,15 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
         )
 
         try:
-            disk = temp_root / "rusticfs-gui.raw"
+            if disk is not None:
+                disk_path = Path(disk).resolve()
+                update_existing = disk_path.exists()
+            else:
+                disk_path = temp_root / "rusticfs-gui.raw"
+                update_existing = False
             staging = temp_root / "seed"
             prepare_gui_disk(
-                disk,
+                disk_path,
                 mkfs_path,
                 desktop_term_elf,
                 browser_tab_elf,
@@ -282,8 +309,12 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
                 staging,
                 files_elf=files_elf,
                 valid_port=valid_srv.port,
+                update_existing=update_existing,
             )
 
+            extra_storage = (
+                nvme_runner.nvme_storage_args(fat_disk_path) if fat_disk_path is not None else []
+            )
             command = (
                 [
                     "qemu-system-x86_64",
@@ -316,7 +347,8 @@ def run(display="auto", vnc_port=5900, memory=image.DEFAULT_MEMORY_MIB):
                     "none",
                     "-no-reboot",
                 ]
-                + vfs_runner.virtio_storage_args(disk)
+                + vfs_runner.virtio_storage_args(disk_path)
+                + extra_storage
                 + net_runner.virtio_net_and_rng_args()
                 + desktop_runner.virtio_input_args()
             )

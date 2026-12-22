@@ -533,6 +533,85 @@ class DesktopHarnessTests(unittest.TestCase):
             finally:
                 srv.close()
 
+    def test_persistent_gui_disk_preserves_user_files_and_snapshots_on_refresh(self):
+        import subprocess
+        from boot_support import vfs_runner
+
+        mkfs_bin = vfs_runner.ensure_mkfs(gui_launcher.ROOT)
+        with tempfile.TemporaryDirectory(prefix="rustic-persist-gui-") as tmp:
+            root = Path(tmp)
+            disk = root / "persistent.raw"
+            term = root / "term.elf"
+            browser = root / "browser.elf"
+            edit = root / "edit.elf"
+            ca1 = root / "ca1.der"
+            ca2 = root / "ca2.der"
+            term.write_bytes(b"\x7fELFterm-v1")
+            browser.write_bytes(b"\x7fELFbrowser-v1")
+            edit.write_bytes(b"\x7fELFedit-v1")
+            ca1.write_bytes(b"ca-v1")
+            ca2.write_bytes(b"ca-v2")
+
+            # First boot: create & format persistent disk with initial seed.
+            gui_launcher.prepare_gui_disk(
+                disk,
+                mkfs_bin,
+                term,
+                browser,
+                edit,
+                ca1,
+                1780000001,
+                root / "stage1",
+                valid_port=8443,
+                update_existing=False,
+            )
+            # Simulate user edits in `/work/` and a CoW snapshot.
+            user_stage = root / "user_edit"
+            (user_stage / "work").mkdir(parents=True)
+            (user_stage / "work/welcome.txt").write_text("my-custom-welcome\n", encoding="utf-8")
+            (user_stage / "work/project.txt").write_text("persist-across-reboot\n", encoding="utf-8")
+            subprocess.run([str(mkfs_bin), "populate", str(disk), "--src", str(user_stage)], check=True)
+            subprocess.run([str(mkfs_bin), "snap-create", str(disk), "user-snap"], check=True)
+
+            # Second boot: refresh system binaries & CA cert while preserving user data & snapshot!
+            term.write_bytes(b"\x7fELFterm-v2")
+            gui_launcher.prepare_gui_disk(
+                disk,
+                mkfs_bin,
+                term,
+                browser,
+                edit,
+                ca2,
+                1780000002,
+                root / "stage2",
+                valid_port=9443,
+                update_existing=True,
+            )
+
+            def cat_guest(path):
+                out = subprocess.run(
+                    [str(mkfs_bin), "cat", str(disk), path],
+                    check=True,
+                    capture_output=True,
+                )
+                return out.stdout
+
+            self.assertEqual(cat_guest("/work/welcome.txt"), b"my-custom-welcome\n")
+            self.assertEqual(cat_guest("/work/project.txt"), b"persist-across-reboot\n")
+            self.assertEqual(cat_guest("/bin/desktop-term.elf"), b"\x7fELFterm-v2")
+            self.assertEqual(cat_guest("/etc/ssl/ca.der"), b"ca-v2")
+            self.assertEqual(
+                cat_guest("/etc/browser/home.txt"),
+                b"https://fixture.rustic.test:9443/home\n",
+            )
+            inspect = subprocess.run(
+                [str(mkfs_bin), "inspect", str(disk)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("name=user-snap", inspect.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

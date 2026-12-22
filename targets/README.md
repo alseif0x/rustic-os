@@ -8,10 +8,15 @@ userspace binaries: [x86_64-unknown-rustic.json](x86_64-unknown-rustic.json).
 ## Design Choices
 
 - **Architecture & ELF ABI:** 64-bit little-endian x86_64 ELF (`llvm-target`:
-  `x86_64-unknown-none-elf`), statically linked with `rust-lld`
-  (`linker-flavor: "gnu-lld"`, `relocation-model: "static"`,
-  `position-independent-executables: false`) to match the RusticOS static ELF64
-  loader (`PT_LOAD` segments mapped below the Ring-3 stack guard).
+  `x86_64-unknown-none-elf`), linked with `rust-lld` (`linker-flavor: "gnu-lld"`).
+  As of **M8.1**, the RusticOS kernel ELF loader supports both `ET_EXEC` static
+  executables and `ET_DYN` position-independent executables (`R_X86_64_RELATIVE`
+  relocations under strict `W^X`), initializes Variant-II `PT_TLS` segments for
+  both main and worker threads (`IA32_FS_BASE`), and deduplicates read-only
+  `.text`/`.rodata` pages across identical processes (`SharedTextCache`).
+- **Native Thread-Local Storage (`"has-thread-local": true`):** Enabled in M8.2
+  now that the kernel automatically initializes `PT_TLS` templates on thread
+  creation (`FS_BASE = tcb`, `tcb[0] = tcb`, template at `tcb - tls_memsz`).
 - **Hardware Floating Point & SSE2 (`+sse,+sse2`):** Unlike Ring-0 kernel code
   (which compiles soft-float with no SIMD so interrupts never touch x87/XMM
   state), M1.1 added per-thread `FXSAVE64`/`FXRSTOR64` context switching in the
@@ -41,19 +46,25 @@ Today, all RusticOS guest services and disk-resident applications (such as
 
 ## Path to a Full Rust `std` Port
 
-`targets/x86_64-unknown-rustic.json` is the stepping stone for a future
-`std::sys::pal::rustic` port built with `cargo -Z build-std=core,alloc,std
---target targets/x86_64-unknown-rustic.json`:
+`crates/rustic-std` provides the **M8.2 `std`-compatible PAL runtime layer**
+(usable today on stable Rust without nightly `-Z build-std`) and maps directly
+onto the future upstream `std::sys::pal::rustic` backend for
+`targets/x86_64-unknown-rustic.json`:
 
 1. **Allocator (`std::alloc`):** Backed by `rustic_sdk::memory` (`MEM_MAP` /
    `MEM_UNMAP` / `MEM_QUERY`).
-2. **Threads & TLS (`std::thread`, `thread_local!`):** Backed by M1.1
-   `THREAD_SPAWN` / `THREAD_EXIT` / `THREAD_YIELD` / `THREAD_SET_FS`
-   (`IA32_FS_BASE`), plus future `PT_TLS` loader support before flipping
-   `"has-thread-local": true`.
-3. **Filesystem & I/O (`std::fs`, `std::io`):** Backed by
+2. **Threads, Sync & TLS (`rustic_std::{thread, sync}`, `#[thread_local]`):**
+   Backed by M7/M8 SMP threads (`THREAD_SPAWN`/`THREAD_EXIT`/`THREAD_YIELD`/
+   `THREAD_SET_FS`), kernel `PT_TLS`, and kernel futexes (`FUTEX_WAIT`/
+   `FUTEX_WAKE` powering `Mutex`, `Condvar`, `RwLock`, `Barrier`, `OnceLock`,
+   and timed `sleep`).
+3. **Filesystem & I/O (`rustic_std::{fs, io}`):** Backed by capability-scoped
    `rustic_sdk::vfs::VfsClient` over Ring-3 IPC + shared VMO to `vfs-srv`, and
    `CONSOLE_READ` / `CONSOLE_WRITE` / `CONSOLE_WAIT` for stdio.
-4. **Process Spawning (`std::process`):** Backed by `supervisor` IPC
+4. **Networking (`rustic_std::net`):** Backed by capability-scoped `net-srv` /
+   `RBus` handles (zero ambient network authority).
+5. **Process Spawning (`std::process`):** Backed by `supervisor` IPC
    (`EXEC_VMO`, `POLL_CHILD`, `WAIT_CHILD`, `KILL_CHILD`).
-5. **Time (`std::time`):** Backed by `CLOCK` monotonic ticks.
+6. **Time (`rustic_std::time`):** Backed by M7 calibrated sub-ms monotonic TSC
+   (`MONOTONIC_NS` -> `Instant`) and hardware CMOS/RTC UTC wall-clock
+   (`WALL_NS` -> `SystemTime`).

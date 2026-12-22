@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::loader::TlsTemplate;
 use crate::arch::{
     interrupts::{FpuState, Frame},
     memory::UserSpace,
@@ -67,6 +68,16 @@ pub(super) struct Process {
     /// Explicit hardware-capability grant permitting PCI/MMIO/DMA syscalls (`36..=41`).
     pub(super) allow_device: bool,
     pub(super) space: UserSpace,
+    /// SHA-256 digest of this process's shared read-only `.text`/`.rodata` cache entry.
+    pub(super) text_digest: Option<[u8; 32]>,
+    /// Shared read-only `(base_va, pages)` ranges to unmap before `destroy_user`.
+    pub(super) shared_ro_ranges: Vec<(u64, u64)>,
+    /// Count of read-only frames reused from `SharedTextCache` on spawn.
+    pub(super) shared_text_reused: usize,
+    /// Number of `R_X86_64_RELATIVE` PIE relocations applied on load.
+    pub(super) relocations_applied: usize,
+    /// Optional `PT_TLS` template cloned onto newly spawned worker thread stacks.
+    pub(super) tls_template: Option<TlsTemplate>,
     /// Heap window pages this process owns; dropped with the record on reap.
     pub(super) heap: Region,
     /// Live register frame of `threads[active_thread]`.

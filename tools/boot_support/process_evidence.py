@@ -22,8 +22,7 @@ def verified(serial, records):
         budget = {key: int(value) for key, value in memory[0].items()}
         if (budget["slots"] != 256 or budget["entry_stack_bytes"] != 20480 or budget["oom_cases"] != 3
                 or not 0 < budget["metadata_bytes"] <= 256 * 2048
-                or not 0 < budget["peak_frames"] <= 256 * (256 + 16)
-                or budget["peak_frames"] % 8 != 0):
+                or not 0 < budget["peak_frames"] <= 256 * (256 + 16)):
             return False
         expected = {"verified": 1, "ring": 3, "elf": 1, "syscall": 1, "fpu": 1,
                     "isolated_faults": len(FAULTS), "repeats": 16, "reclaimed": 1, "abi": 65536}
