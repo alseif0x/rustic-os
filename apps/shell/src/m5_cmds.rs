@@ -1308,6 +1308,35 @@ pub fn cmd_audio(
     }
 }
 
+/// Fault-injects / hot-restarts an isolated Ring-3 hardware driver via supervisor watchdog
+/// (`driver restart <audio|net>`).
+pub fn cmd_driver(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    if args.len() != 2 || args[0].as_str() != "restart" {
+        return Err(String::from("usage: driver restart <audio|net>"));
+    }
+    let target = args[1].as_str();
+    let resp = call_service(
+        rbus,
+        "sys",
+        "restart_driver",
+        "service:sys",
+        vec![(String::from("driver"), Value::Str(String::from(target)))],
+    )?;
+    let drv = resp
+        .payload
+        .get("driver")
+        .and_then(Value::as_str)
+        .unwrap_or(target);
+    let line = format!("driver restart {drv} queued\n");
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
 /// Manages the ChaCha20-Poly1305 encrypted `/vault` container (`vault <status|unlock <pass>|lock>`).
 pub fn cmd_vault(
     args: &[String],

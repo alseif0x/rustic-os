@@ -118,6 +118,8 @@ struct DesktopSessionState {
     last_status_text: String,
     last_telemetry_tick: u64,
     baseline_total_frames: u64,
+    driver_recoveries: u64,
+    last_recovery: String,
 }
 
 enum LaunchOutcome {
@@ -869,14 +871,14 @@ pub fn run() -> u64 {
     if usb_storage.is_none() && vfs.is_some() && rbus.is_some() {
         usb_storage = start_usb_storage_driver(me);
     }
-    let net = rbus
+    let mut net = rbus
         .as_mut()
         .and_then(|broker| start_net_stack(me, broker, &mut usb_storage));
     let audio_started = rbus
         .as_mut()
         .and_then(|broker| start_audio_driver(me, broker));
-    let audio_drv_pid = audio_started.map(|(pid, _)| pid);
-    let audio_drv_id = audio_started.map(|(_, id)| id);
+    let mut audio_drv_pid = audio_started.map(|(pid, _)| pid);
+    let mut audio_drv_id = audio_started.map(|(_, id)| id);
     let llm_drv_pid = rbus
         .as_mut()
         .and_then(|broker| start_llm_bridge(me, broker));
@@ -943,7 +945,7 @@ pub fn run() -> u64 {
         None => 0,
     };
 
-    let services = ServiceEndpoints {
+    let mut services = ServiceEndpoints {
         rbus_ep: shell_rbus_token,
         mcp_pid: mcp.as_ref().map_or(0, |m| m.mcp_pid),
         rbus_pid: rbus.as_ref().map_or(0, |r| r.rbus_pid),
@@ -951,9 +953,6 @@ pub fn run() -> u64 {
         net_srv_pid: net.as_ref().map_or(0, |n| n.net_srv_pid),
         compositor_pid: compositor_pid.unwrap_or(0),
     };
-    let net_pids = net
-        .as_ref()
-        .map(|n| (n.rng_pid, n.net_drv_pid, n.net_srv_pid));
 
     if runtime::control([abi::CONSOLE_GRANT, shell_pid, 0, 0, 0, 0, 0, 0]).is_err()
         || runtime::control([
@@ -1019,13 +1018,14 @@ pub fn run() -> u64 {
         &channel,
         &mut vfs,
         &mut rbus,
-        net_pids,
+        &mut net,
         input_drv_pid,
         gpu_drv_pid,
         &mut usb_storage,
-        audio_drv_pid,
+        &mut audio_drv_pid,
+        &mut audio_drv_id,
         llm_drv_pid,
-        services,
+        &mut services,
         &mut jobs,
         &mut pending_rbus,
         &mut desktop_session,
@@ -2472,19 +2472,109 @@ fn shutdown_vfs_stack(vfs: Option<VfsStack>, usb_storage: Option<UsbStorageHandl
 }
 
 #[allow(clippy::too_many_arguments)]
+fn poll_driver_watchdog(
+    me: u64,
+    vfs: Option<&mut VfsStack>,
+    rbus: Option<&mut RBusStack>,
+    net: &mut Option<NetStack>,
+    usb_storage: &mut Option<UsbStorageHandle>,
+    audio_drv_pid: &mut Option<u64>,
+    audio_drv_id: &mut Option<u64>,
+    services: &mut ServiceEndpoints,
+    jobs: &[TrackedJob],
+    desktop_session: &mut DesktopSessionState,
+    notify_desktop: bool,
+) {
+    let Some(rbus_stack) = rbus else {
+        return;
+    };
+
+    // 1. Audio driver watchdog (`virtio-snd-drv` / `hda-drv`).
+    if let Some(old_pid) = *audio_drv_pid
+        && try_reap(old_pid)
+    {
+        let prev_name = audio_drv_id.map_or("audio-drv", driver_short_name);
+        *audio_drv_pid = None;
+        if let Some((new_pid, new_id)) = start_audio_driver(me, rbus_stack) {
+            *audio_drv_pid = Some(new_pid);
+            *audio_drv_id = Some(new_id);
+            let new_name = driver_short_name(new_id);
+            desktop_session.driver_recoveries = desktop_session.driver_recoveries.saturating_add(1);
+            desktop_session.last_recovery = format!("{new_name} PID {old_pid}->{new_pid}");
+            publish_live_telemetry(rbus_stack, jobs, desktop_session, true);
+            if notify_desktop {
+                notify_desktop_toast(
+                    rbus_stack,
+                    "Driver Recovered",
+                    &format!("{new_name} PID {old_pid}->{new_pid} recovered"),
+                );
+            }
+        } else {
+            desktop_session.last_recovery = format!("{prev_name} offline");
+            publish_live_telemetry(rbus_stack, jobs, desktop_session, true);
+        }
+    }
+
+    // 2. Network stack watchdog (`virtio-net-drv` / `e1000e-drv` / `rtl8169-drv` + `net-srv`).
+    let net_faulted = if let Some(ns) = net.as_ref() {
+        let nic_dead = ns.net_drv_id != abi::XHCI_DRV && try_reap(ns.net_drv_pid);
+        let srv_dead = try_reap(ns.net_srv_pid);
+        let rng_dead = try_reap(ns.rng_pid);
+        if nic_dead || srv_dead || rng_dead {
+            Some((ns.net_drv_pid, ns.net_drv_id, ns.net_srv_pid, ns.rng_pid))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((old_nic_pid, old_drv_id, old_srv_pid, old_rng_pid)) = net_faulted {
+        *net = None;
+        services.net_srv_pid = 0;
+        kill_and_reap(old_srv_pid);
+        if old_drv_id != abi::XHCI_DRV {
+            kill_and_reap(old_nic_pid);
+        }
+        kill_and_reap(old_rng_pid);
+
+        if let Some(new_stack) = start_net_stack(me, rbus_stack, usb_storage) {
+            let new_drv_pid = new_stack.net_drv_pid;
+            let new_name = driver_short_name(new_stack.net_drv_id);
+            services.net_srv_pid = new_stack.net_srv_pid;
+            *net = Some(new_stack);
+            if let Some(vfs_stack) = vfs {
+                restore_persisted_system_settings(vfs_stack, rbus_stack);
+            }
+            desktop_session.driver_recoveries = desktop_session.driver_recoveries.saturating_add(1);
+            desktop_session.last_recovery = format!("{new_name} PID {old_nic_pid}->{new_drv_pid}");
+            publish_live_telemetry(rbus_stack, jobs, desktop_session, true);
+            if notify_desktop {
+                notify_desktop_toast(
+                    rbus_stack,
+                    "Driver Recovered",
+                    &format!("{new_name} PID {old_nic_pid}->{new_drv_pid} recovered"),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn serve(
     me: u64,
     shell_pid: u64,
     channel: &Endpoint,
     vfs: &mut Option<VfsStack>,
     rbus: &mut Option<RBusStack>,
-    net_pids: Option<(u64, u64, u64)>,
+    net: &mut Option<NetStack>,
     input_drv_pid: Option<u64>,
     gpu_drv_pid: Option<u64>,
     usb_storage: &mut Option<UsbStorageHandle>,
-    audio_drv_pid: Option<u64>,
+    audio_drv_pid: &mut Option<u64>,
+    audio_drv_id: &mut Option<u64>,
     llm_drv_pid: Option<u64>,
-    services: ServiceEndpoints,
+    services: &mut ServiceEndpoints,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &mut Vec<PendingRBusChild>,
     desktop_session: &mut DesktopSessionState,
@@ -2514,6 +2604,9 @@ fn serve(
                             shutdown: None,
                         }
                     } else {
+                        let net_pids = net
+                            .as_ref()
+                            .map(|n| (n.rng_pid, n.net_drv_pid, n.net_srv_pid));
                         let mut ctrl = RuntimeControl {
                             me,
                             shell_pid,
@@ -2524,9 +2617,9 @@ fn serve(
                             input_drv_pid,
                             gpu_drv_pid,
                             usb_drv_pid: usb_storage.as_ref().map(|u| u.pid),
-                            audio_drv_pid,
+                            audio_drv_pid: *audio_drv_pid,
                             llm_drv_pid,
-                            services,
+                            services: *services,
                             jobs,
                             pending_rbus,
                             shell_dead: false,
@@ -2557,6 +2650,19 @@ fn serve(
                     return ShutdownAction::Exit;
                 }
                 reap_launcher_jobs(jobs, rbus);
+                poll_driver_watchdog(
+                    me,
+                    vfs.as_mut(),
+                    rbus.as_mut(),
+                    net,
+                    usb_storage,
+                    audio_drv_pid,
+                    audio_drv_id,
+                    services,
+                    jobs,
+                    desktop_session,
+                    services.compositor_pid != 0,
+                );
                 let gui_input_live = services.compositor_pid != 0 && input_drv_pid.is_some();
                 if gui_input_live
                     && let Some(vfs_stack) = vfs.as_mut()
@@ -2575,8 +2681,7 @@ fn serve(
                         LaunchOutcome::None => {}
                     }
                 }
-                if services.compositor_pid != 0
-                    && let Some(vfs_stack) = vfs.as_mut()
+                if let Some(vfs_stack) = vfs.as_mut()
                     && let Some(rbus_stack) = rbus.as_mut()
                 {
                     if let Some(power_action) = poll_sys_control(
@@ -2585,14 +2690,21 @@ fn serve(
                         channel.token(),
                         vfs_stack,
                         rbus_stack,
+                        net,
+                        usb_storage,
+                        audio_drv_pid,
+                        audio_drv_id,
+                        services,
                         jobs,
                         pending_rbus,
                         desktop_session,
                     ) {
                         return power_action;
                     }
-                    update_taskbar_status(rbus_stack, desktop_session, false);
-                    publish_live_telemetry(rbus_stack, jobs, desktop_session, false);
+                    if services.compositor_pid != 0 {
+                        update_taskbar_status(rbus_stack, desktop_session, false);
+                        publish_live_telemetry(rbus_stack, jobs, desktop_session, false);
+                    }
                 }
                 if let Some(vfs_stack) = vfs.as_mut() {
                     poll_usb_hotplug(
@@ -3503,6 +3615,14 @@ fn publish_live_telemetry(
             (String::from("heap_pages"), Value::U64(heap_pages)),
             (String::from("ipc_channels"), Value::U64(ipc_channels)),
             (String::from("procs"), Value::Str(procs)),
+            (
+                String::from("driver_recoveries"),
+                Value::U64(desktop_session.driver_recoveries),
+            ),
+            (
+                String::from("last_recovery"),
+                Value::Str(desktop_session.last_recovery.clone()),
+            ),
         ],
         expected_version: None,
         idempotency_key: None,
@@ -4169,6 +4289,11 @@ fn poll_sys_control(
     shell_channel_token: u64,
     vfs: &mut VfsStack,
     rbus: &mut RBusStack,
+    net: &mut Option<NetStack>,
+    usb_storage: &mut Option<UsbStorageHandle>,
+    audio_drv_pid: &mut Option<u64>,
+    audio_drv_id: &mut Option<u64>,
+    services: &mut ServiceEndpoints,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
     desktop_session: &mut DesktopSessionState,
@@ -4242,6 +4367,33 @@ fn poll_sys_control(
             rbus,
             "Process Terminated",
             &format!("Ended {killed_name} (PID {kill_pid})"),
+        );
+    }
+    if let Some(restart_drv) = resp.payload.get("restart_driver").and_then(Value::as_str)
+        && !restart_drv.is_empty()
+    {
+        if restart_drv == "audio"
+            && let Some(pid) = *audio_drv_pid
+        {
+            let _ = runtime::control([abi::KILL, pid, 0, 0, 0, 0, 0, 0]);
+        } else if restart_drv == "net"
+            && let Some(ns) = net.as_ref()
+            && ns.net_drv_id != abi::XHCI_DRV
+        {
+            let _ = runtime::control([abi::KILL, ns.net_drv_pid, 0, 0, 0, 0, 0, 0]);
+        }
+        poll_driver_watchdog(
+            me,
+            Some(vfs),
+            Some(rbus),
+            net,
+            usb_storage,
+            audio_drv_pid,
+            audio_drv_id,
+            services,
+            jobs,
+            desktop_session,
+            services.compositor_pid != 0,
         );
     }
     if let Some(open_path) = resp.payload.get("open_path").and_then(Value::as_str)

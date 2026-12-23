@@ -45,6 +45,9 @@ pub(crate) struct SysState {
     pub telemetry_ipc_channels: u64,
     pub telemetry_procs: Vec<(u64, String, String, bool)>,
     pub pending_kill_pid: Option<u64>,
+    pub pending_restart_driver: Option<String>,
+    pub driver_recoveries: u64,
+    pub last_recovery: String,
 }
 
 impl Default for SysState {
@@ -73,6 +76,9 @@ impl SysState {
             telemetry_ipc_channels: 0,
             telemetry_procs: Vec::new(),
             pending_kill_pid: None,
+            pending_restart_driver: None,
+            driver_recoveries: 0,
+            last_recovery: String::new(),
         }
     }
 }
@@ -239,6 +245,18 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                         true,
                         "Newline-separated pid|name|role|killable entries",
                     ),
+                    p(
+                        "driver_recoveries",
+                        ParamType::U64,
+                        false,
+                        "Total Ring-3 driver watchdog auto-recoveries since boot",
+                    ),
+                    p(
+                        "last_recovery",
+                        ParamType::Str,
+                        false,
+                        "Summary of most recent driver watchdog recovery",
+                    ),
                 ],
             },
             ActionDesc {
@@ -252,6 +270,19 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                     ParamType::U64,
                     true,
                     "Target killable user-application process ID",
+                )],
+            },
+            ActionDesc {
+                name: String::from("restart_driver"),
+                description: String::from(
+                    "Admin: fault-inject / hot-restart an isolated Ring-3 hardware driver via supervisor watchdog",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![p(
+                    "driver",
+                    ParamType::Str,
+                    true,
+                    "Target driver subsystem ('audio' or 'net')",
                 )],
             },
         ],
@@ -390,6 +421,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let launch_app = self.sys.pending_launch_app.take();
         let eject_usb = core::mem::replace(&mut self.sys.pending_usb_eject, false);
         let kill_pid = self.sys.pending_kill_pid.take().unwrap_or(0);
+        let restart_driver = self.sys.pending_restart_driver.take();
         let payload = Value::Map(vec![
             (String::from("has_install"), Value::Bool(plan.is_some())),
             (String::from("plan"), Value::Str(plan.unwrap_or_default())),
@@ -411,6 +443,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             (String::from("eject_usb"), Value::Bool(eject_usb)),
             (String::from("kill_pid"), Value::U64(kill_pid)),
+            (
+                String::from("restart_driver"),
+                Value::Str(restart_driver.unwrap_or_default()),
+            ),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }
@@ -642,6 +678,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("hw_summary"),
                 Value::Str(self.sys.hw_summary.clone()),
             ),
+            (
+                String::from("driver_recoveries"),
+                Value::U64(self.sys.driver_recoveries),
+            ),
+            (
+                String::from("last_recovery"),
+                Value::Str(self.sys.last_recovery.clone()),
+            ),
             (String::from("procs"), Value::List(procs)),
         ]);
         Ok((None, payload, String::from("service:sys")))
@@ -702,7 +746,34 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.sys.telemetry_heap_pages = heap_pages;
         self.sys.telemetry_ipc_channels = ipc_channels;
         self.sys.telemetry_procs = parsed;
+        if let Some(rec) = req.arg("driver_recoveries").and_then(Value::as_u64) {
+            self.sys.driver_recoveries = rec;
+        }
+        if let Some(last) = req.arg("last_recovery").and_then(Value::as_str)
+            && last.len() <= 160
+        {
+            self.sys.last_recovery = String::from(last);
+        }
         let payload = Value::Map(vec![(String::from("ok"), Value::Bool(true))]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_restart_driver(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let driver = require_str_arg(req, "driver")?.trim();
+        if !matches!(driver, "audio" | "net") {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_driver_target",
+            ));
+        }
+        self.sys.pending_restart_driver = Some(String::from(driver));
+        let payload = Value::Map(vec![
+            (String::from("accepted"), Value::Bool(true)),
+            (String::from("driver"), Value::Str(String::from(driver))),
+        ]);
         Ok((None, payload, String::from("service:sys")))
     }
 

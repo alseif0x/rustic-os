@@ -309,18 +309,43 @@ pub fn default_schema_registry() -> SchemaRegistry {
     registry.register(ServiceDesc {
         name: String::from("audit"),
         version: String::from("0.1.0"),
-        description: String::from("Append-only structured RBus audit log"),
-        actions: vec![ActionDesc {
-            name: String::from("tail"),
-            description: String::from("Read recent structured audit log entries"),
-            required_action: ActionMask::AUDIT_READ,
-            params: vec![param(
-                "limit",
-                ParamType::U64,
-                false,
-                "Maximum number of recent entries to return",
-            )],
-        }],
+        description: String::from(
+            "Append-only structured RBus audit log and live capability inspection",
+        ),
+        actions: vec![
+            ActionDesc {
+                name: String::from("tail"),
+                description: String::from("Read recent structured audit log entries"),
+                required_action: ActionMask::AUDIT_READ,
+                params: vec![param(
+                    "limit",
+                    ParamType::U64,
+                    false,
+                    "Maximum number of recent entries to return",
+                )],
+            },
+            ActionDesc {
+                name: String::from("grants"),
+                description: String::from(
+                    "Admin: list active Ring-3 RBus capability grants for live auditing",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("revoke_pid"),
+                description: String::from(
+                    "Admin: immediately revoke all RBus capability grants for a target PID",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![param(
+                    "pid",
+                    ParamType::U64,
+                    true,
+                    "Target Ring-3 subject PID whose capabilities will be stripped",
+                )],
+            },
+        ],
     });
 
     registry.register(ServiceDesc {
@@ -1550,6 +1575,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("snap", "rollback") => self.exec_snap_rollback(&raw_path, req),
             ("snap", "delete") => self.exec_snap_delete(&raw_path, req),
             ("audit", "tail") => self.exec_audit_tail(req),
+            ("audit", "grants") => self.exec_audit_grants(caller),
+            ("audit", "revoke_pid") => self.exec_audit_revoke_pid(caller, req, tick),
             ("pkg", "install") => self.exec_pkg_install(req, tick),
             ("pkg", "rollback") => self.exec_pkg_rollback(req),
             ("pkg", "list") => self.exec_pkg_list(),
@@ -1618,6 +1645,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "telemetry") => self.exec_sys_telemetry(),
             ("sys", "set_telemetry") => self.exec_sys_set_telemetry(caller, req),
             ("sys", "kill_app") => self.exec_sys_kill_app(req),
+            ("sys", "restart_driver") => self.exec_sys_restart_driver(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "tone") => self.exec_audio_tone(req),
@@ -2052,6 +2080,84 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .collect();
         let payload = Value::Map(vec![(String::from("entries"), Value::List(items))]);
         Ok((None, payload, String::from("audit")))
+    }
+
+    fn exec_audit_grants(&self, caller: CallerContext) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let items = self
+            .authority
+            .list_grants()
+            .iter()
+            .map(|g| {
+                let scope_str = match &g.scope {
+                    ResourceScope::Workspace(p) => p.clone(),
+                    ResourceScope::Service(s) => format!("service:{s}"),
+                    ResourceScope::Process(p) => format!("pid:{p}"),
+                    ResourceScope::Global => String::from("global"),
+                };
+                Value::Map(vec![
+                    (String::from("id"), Value::U64(g.id.raw())),
+                    (String::from("pid"), Value::U64(g.subject.pid)),
+                    (String::from("boot_gen"), Value::U64(g.subject.boot_gen)),
+                    (String::from("scope"), Value::Str(scope_str)),
+                    (
+                        String::from("actions"),
+                        Value::U64(u64::from(g.actions.bits())),
+                    ),
+                    (String::from("revoked"), Value::Bool(g.revoked)),
+                    (
+                        String::from("expires_tick"),
+                        g.expires_tick.map_or(Value::Null, Value::U64),
+                    ),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![(String::from("grants"), Value::List(items))]);
+        Ok((None, payload, String::from("audit")))
+    }
+
+    fn exec_audit_revoke_pid(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let pid = req
+            .arg("pid")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
+        let subject = SubjectId::new(BOOT_GEN, pid);
+        let revoked_count = self.authority.revoke_subject(subject, tick);
+        let _ = self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "audit",
+            "revoke_pid",
+            &format!("pid:{pid}"),
+            AuditOutcome::Allowed,
+            &format!("revoked={revoked_count}"),
+        );
+        let payload = Value::Map(vec![
+            (String::from("pid"), Value::U64(pid)),
+            (
+                String::from("revoked_count"),
+                Value::U64(revoked_count as u64),
+            ),
+        ]);
+        Ok((None, payload, format!("pid:{pid}")))
     }
 
     fn exec_pkg_install(
@@ -4788,9 +4894,11 @@ mod tests {
         );
 
         let audit = reg.describe("audit").unwrap();
-        assert_eq!(audit.actions.len(), 1);
-        assert_eq!(audit.actions[0].name, "tail");
+        let audit_actions: Vec<&str> = audit.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(audit_actions, vec!["tail", "grants", "revoke_pid"]);
         assert_eq!(audit.actions[0].required_action, ActionMask::AUDIT_READ);
+        assert_eq!(audit.actions[1].required_action, ActionMask::ADMIN);
+        assert_eq!(audit.actions[2].required_action, ActionMask::ADMIN);
 
         let pkg = reg.describe("pkg").unwrap();
         let pkg_actions: Vec<&str> = pkg.actions.iter().map(|a| a.name.as_str()).collect();
@@ -7069,6 +7177,81 @@ mod tests {
         assert_eq!(
             play_resp.payload.get("tones").and_then(Value::as_u64),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn audit_grants_and_revoke_pid_enforce_admin_and_strip_subject() {
+        let mut engine = seeded_engine();
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::workspace("/work/alpha").unwrap(),
+                    actions: ActionMask::READ,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(500),
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
+
+        let grants_req = CallRequest {
+            service: String::from("audit"),
+            action: String::from("grants"),
+            resource: String::from("audit"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &grants_req, 2).status,
+            Err(RBusError::Denied)
+        );
+        let listed = engine.handle_call(ADMIN, &grants_req, 3);
+        assert_eq!(listed.status, Ok(()));
+        let grants = listed
+            .payload
+            .get("grants")
+            .and_then(Value::as_list)
+            .unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(
+            grants[0].get("pid").and_then(Value::as_u64),
+            Some(AGENT.subject.pid)
+        );
+
+        assert_eq!(
+            engine
+                .handle_call(AGENT, &vfs_read_req("/work/alpha/doc.txt"), 4)
+                .status,
+            Ok(())
+        );
+
+        let revoke_req = CallRequest {
+            service: String::from("audit"),
+            action: String::from("revoke_pid"),
+            resource: String::from("audit"),
+            args: vec![(String::from("pid"), Value::U64(AGENT.subject.pid))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let rev = engine.handle_call(ADMIN, &revoke_req, 5);
+        assert_eq!(rev.status, Ok(()));
+        assert_eq!(
+            rev.payload.get("revoked_count").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert!(
+            engine
+                .handle_call(AGENT, &vfs_read_req("/work/alpha/doc.txt"), 6)
+                .status
+                .is_err()
         );
     }
 }

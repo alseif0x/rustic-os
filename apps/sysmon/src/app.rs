@@ -19,6 +19,7 @@ pub const NODE_BTN_REFRESH: u64 = 7;
 pub const NODE_BTN_CLOSE: u64 = 8;
 pub const NODE_BTN_KILL: u64 = 9;
 pub const NODE_STATUS: u64 = 10;
+pub const NODE_BTN_RESTART_AUDIO: u64 = 11;
 pub const NODE_PROC_ROW_BASE: u64 = 20;
 pub const MAX_VISIBLE_PROCS: usize = 7;
 
@@ -145,6 +146,8 @@ pub struct TelemetrySnapshot {
     pub audio_summary: String,
     pub vault_summary: String,
     pub drivers_summary: String,
+    pub driver_recoveries: u64,
+    pub last_recovery: String,
     pub procs: Vec<ProcEntry>,
     pub selected_pid: u64,
     pub status_line: String,
@@ -272,6 +275,8 @@ pub fn collect_snapshot(
     let mut total_frames = 0u64;
     let mut heap_pages = 0u64;
     let mut ipc_channels = 0u64;
+    let mut driver_recoveries = 0u64;
+    let mut last_recovery = String::new();
     let mut drivers_summary = String::from("Drivers: Ring-3 isolated capabilities active");
     let mut procs = Vec::new();
 
@@ -303,6 +308,14 @@ pub fn collect_snapshot(
         {
             drivers_summary = extract_drivers_line(hw);
         }
+        driver_recoveries = r
+            .payload
+            .get("driver_recoveries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(last) = r.payload.get("last_recovery").and_then(Value::as_str) {
+            last_recovery = String::from(last);
+        }
         if let Some(Value::List(items)) = r.payload.get("procs") {
             for item in items {
                 let pid = item.get("pid").and_then(Value::as_u64).unwrap_or(0);
@@ -329,7 +342,20 @@ pub fn collect_snapshot(
             .map(|p| p.name.as_str())
             .collect();
         if !drv_names.is_empty() {
-            drivers_summary = format!("Drivers: {}", drv_names.join(", "));
+            drivers_summary = if driver_recoveries > 0 && !last_recovery.is_empty() {
+                format!(
+                    "Watchdog: {} rec ({}) | {} drvs",
+                    driver_recoveries,
+                    last_recovery,
+                    drv_names.len()
+                )
+            } else {
+                format!(
+                    "Watchdog: OK (0 rec) | Drivers ({}): {}",
+                    drv_names.len(),
+                    drv_names.join(", ")
+                )
+            };
         }
     }
 
@@ -358,6 +384,8 @@ pub fn collect_snapshot(
         audio_summary,
         vault_summary,
         drivers_summary,
+        driver_recoveries,
+        last_recovery,
         procs,
         selected_pid,
         status_line,
@@ -401,6 +429,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
         NODE_VAULT,
         NODE_BTN_REFRESH,
         NODE_BTN_KILL,
+        NODE_BTN_RESTART_AUDIO,
         NODE_BTN_CLOSE,
         NODE_STATUS,
     ];
@@ -493,7 +522,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             "Refresh",
             "",
             false,
-            (14, footer_y, 92, 28),
+            (14, footer_y, 76, 28),
             &["focus", "click"],
             &[],
         ),
@@ -501,10 +530,21 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             NODE_BTN_KILL,
             "button",
             "EndApp",
-            "End User App",
+            "End App",
             "",
             false,
-            (114, footer_y, 126, 28),
+            (96, footer_y, 78, 28),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_RESTART_AUDIO,
+            "button",
+            "RestartAudio",
+            "Restart Audio",
+            "",
+            false,
+            (180, footer_y, 118, 28),
             &["focus", "click"],
             &[],
         ),
@@ -515,7 +555,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             &snap.status_line,
             "",
             false,
-            (248, footer_y + 6, cw.saturating_sub(352), 20),
+            (304, footer_y + 6, cw.saturating_sub(388), 20),
             &[],
             &[],
         ),
@@ -526,7 +566,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             "Close",
             "",
             false,
-            (cw.saturating_sub(96), footer_y, 82, 28),
+            (cw.saturating_sub(78), footer_y, 64, 28),
             &["focus", "click"],
             &[],
         ),
@@ -642,25 +682,27 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
 
     // Footer buttons + status
     cmds.extend(vec![
-        cmd_rect("fill_rect", 14, footer_y, 92, 28, pal.accent),
-        cmd_text(32, footer_y + 6, pal.btn_text, "Refresh"),
-        cmd_rect("fill_rect", 114, footer_y, 126, 28, pal.danger),
-        cmd_text(129, footer_y + 6, pal.btn_text, "End User App"),
+        cmd_rect("fill_rect", 14, footer_y, 76, 28, pal.accent),
+        cmd_text(24, footer_y + 6, pal.btn_text, "Refresh"),
+        cmd_rect("fill_rect", 96, footer_y, 78, 28, pal.danger),
+        cmd_text(106, footer_y + 6, pal.btn_text, "End App"),
+        cmd_rect("fill_rect", 180, footer_y, 118, 28, pal.green),
+        cmd_text(187, footer_y + 6, pal.btn_text, "Restart Audio"),
         cmd_text(
-            248,
+            304,
             footer_y + 6,
             pal.muted,
-            &fit_line(&snap.status_line, cw.saturating_sub(352)),
+            &fit_line(&snap.status_line, cw.saturating_sub(388)),
         ),
         cmd_rect(
             "fill_rect",
-            cw.saturating_sub(96),
+            cw.saturating_sub(78),
             footer_y,
-            82,
+            64,
             28,
             pal.warn,
         ),
-        cmd_text(cw.saturating_sub(75), footer_y + 6, pal.btn_text, "Close"),
+        cmd_text(cw.saturating_sub(66), footer_y + 6, pal.btn_text, "Close"),
     ]);
 
     (nodes, cmds)
@@ -796,6 +838,26 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                     refreshes += 1;
                     snap = collect_snapshot(bus, refreshes, 0, status);
                 }
+            } else if node_id == NODE_BTN_RESTART_AUDIO && action == "click" {
+                let status = match bus.call(&rbus_req(
+                    "sys",
+                    "restart_driver",
+                    "service:sys",
+                    vec![(String::from("driver"), Value::Str(String::from("audio")))],
+                )) {
+                    Ok(r) if r.status.is_ok() => String::from("Audio driver restart queued"),
+                    Ok(r) => {
+                        let detail = r
+                            .payload
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+                        format!("Restart refused: {detail}")
+                    }
+                    Err(_) => String::from("Restart IPC error"),
+                };
+                refreshes += 1;
+                snap = collect_snapshot(bus, refreshes, snap.selected_pid, status);
             } else if action == "click"
                 && (NODE_PROC_ROW_BASE..NODE_PROC_ROW_BASE + MAX_VISIBLE_PROCS as u64)
                     .contains(&node_id)
@@ -926,6 +988,9 @@ mod tests {
         ticks: u64,
         events: Vec<(u64, &'static str, &'static str)>,
         killed_pids: Vec<u64>,
+        restarted_drivers: Vec<String>,
+        driver_recoveries: u64,
+        last_recovery: String,
         scenes: usize,
         closed: bool,
     }
@@ -983,6 +1048,14 @@ mod tests {
                             Value::Str(String::from("drivers=nvme-drv,virtio-gpu-drv,xhci-drv")),
                         ),
                         (
+                            String::from("driver_recoveries"),
+                            Value::U64(self.driver_recoveries),
+                        ),
+                        (
+                            String::from("last_recovery"),
+                            Value::Str(self.last_recovery.clone()),
+                        ),
+                        (
                             String::from("procs"),
                             Value::List(vec![
                                 Value::Map(vec![
@@ -990,6 +1063,15 @@ mod tests {
                                     (String::from("name"), Value::Str(String::from("wasm-run"))),
                                     (String::from("role"), Value::Str(String::from("User App"))),
                                     (String::from("killable"), Value::Bool(true)),
+                                ]),
+                                Value::Map(vec![
+                                    (String::from("pid"), Value::U64(10)),
+                                    (
+                                        String::from("name"),
+                                        Value::Str(String::from("virtio-snd-drv")),
+                                    ),
+                                    (String::from("role"), Value::Str(String::from("Driver"))),
+                                    (String::from("killable"), Value::Bool(false)),
                                 ]),
                                 Value::Map(vec![
                                     (String::from("pid"), Value::U64(1)),
@@ -1001,6 +1083,16 @@ mod tests {
                         ),
                     ]),
                 ),
+                ("sys", "restart_driver") => {
+                    let drv = req.arg("driver").and_then(Value::as_str).unwrap_or("audio");
+                    self.restarted_drivers.push(String::from(drv));
+                    self.driver_recoveries += 1;
+                    self.last_recovery = String::from("virtio-snd-drv PID 10->15");
+                    (
+                        Ok(()),
+                        Value::Map(vec![(String::from("accepted"), Value::Bool(true))]),
+                    )
+                }
                 ("sys", "kill_app") => {
                     let pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
                     if pid == 25 {
@@ -1070,19 +1162,24 @@ mod tests {
         let mut bus = MockBus {
             ticks: 1200,
             events: vec![
-                (NODE_PROC_ROW_BASE + 1, "click", ""), // select protected PID 1
+                (NODE_PROC_ROW_BASE + 2, "click", ""), // select protected PID 1
                 (NODE_BTN_KILL, "click", ""),          // refused
                 (NODE_PROC_ROW_BASE, "click", ""),     // select user app PID 25
                 (NODE_BTN_KILL, "click", ""),          // accepted!
+                (NODE_BTN_RESTART_AUDIO, "click", ""), // trigger watchdog audio driver restart
                 (NODE_BTN_REFRESH, "click", ""),
                 (NODE_BTN_CLOSE, "click", ""),
             ],
             killed_pids: Vec::new(),
+            restarted_drivers: Vec::new(),
+            driver_recoveries: 0,
+            last_recovery: String::new(),
             scenes: 0,
             closed: false,
         };
         let snap = collect_snapshot(&mut bus, 2, 0, String::from("Refresh #2"));
         assert!(snap.audio_summary.contains("VirtIO-Snd"));
+        assert!(snap.drivers_summary.contains("Watchdog: OK (0 rec)"));
         let (nodes, _) = build_scene(&snap, 580, 462);
         assert!(nodes.iter().any(|n| {
             n.get("text")
@@ -1096,6 +1193,12 @@ mod tests {
         );
         execute(&mut bus, &SysMonConfig::default()).unwrap();
         assert_eq!(bus.killed_pids, vec![25]);
+        assert_eq!(bus.restarted_drivers, vec![String::from("audio")]);
+        let post = collect_snapshot(&mut bus, 3, 0, String::from("Refresh #3"));
+        assert!(
+            post.drivers_summary
+                .contains("Watchdog: 1 rec (virtio-snd-drv PID 10->15)")
+        );
         assert!(bus.scenes >= 1);
         assert!(bus.closed);
     }
