@@ -272,12 +272,55 @@ def build_live_image(mode="desktop", output_path=None):
         welcome.parent.mkdir(parents=True, exist_ok=True)
         welcome.write_text(desktop_runner.WELCOME_TEXT, encoding="utf-8")
 
-        # Seed host public Root CA bundle if available so bare-metal TLS works out of the box.
+        # Populate dual-slot A/B kernel boot metadata + ESP slots (`/boot/slot-a`, `/boot/slot-b`,
+        # dual-entry `limine.conf`) on a working copy of the FAT32 ESP image.
+        esp_work = tmp_root / "esp-ab.img"
+        shutil.copyfile(esp_image, esp_work)
+        kernel_copy = tmp_root / "kernel.elf"
+        subprocess.run(
+            ["mcopy", "-i", str(esp_work), "::/kernel.elf", str(kernel_copy)],
+            check=True,
+        )
+        kernel_sha = hashlib.sha256(kernel_copy.read_bytes()).hexdigest()
+        ab_limine = tmp_root / "limine-ab.conf"
+        ab_limine.write_text(
+            "timeout: 2\n"
+            "default_entry: 1\n\n"
+            "/RusticOS Slot A\n"
+            "    protocol: limine\n"
+            "    path: boot():/boot/slot-a/kernel.elf\n\n"
+            "/RusticOS Slot B\n"
+            "    protocol: limine\n"
+            "    path: boot():/boot/slot-b/kernel.elf\n",
+            encoding="utf-8",
+        )
+        for sub in ("::/boot", "::/boot/slot-a", "::/boot/slot-b"):
+            subprocess.run(["mmd", "-D", "s", "-i", str(esp_work), sub], check=True)
+        subprocess.run(
+            ["mcopy", "-o", "-i", str(esp_work), str(kernel_copy), "::/boot/slot-a/kernel.elf"],
+            check=True,
+        )
+        subprocess.run(
+            ["mcopy", "-o", "-i", str(esp_work), str(kernel_copy), "::/boot/slot-b/kernel.elf"],
+            check=True,
+        )
+        subprocess.run(
+            ["mcopy", "-o", "-i", str(esp_work), str(ab_limine), "::/limine.conf"],
+            check=True,
+        )
+
+        # Seed host public Root CA bundle + initial A/B boot metadata into RusticFS root.
         ca_out = staging / "etc/ssl/ca-bundle.pem"
         ca_out.parent.mkdir(parents=True, exist_ok=True)
         pki = net_runner.generate_test_pki(tmp_root / "pki")
         shutil.copyfile(pki["ca_der"], staging / "etc/ssl/ca.der")
         (staging / "etc/ssl/epoch.txt").write_text(f"{pki['epoch_secs']}\n", encoding="utf-8")
+        sys_dir = staging / "etc/sys"
+        sys_dir.mkdir(parents=True, exist_ok=True)
+        (sys_dir / "boot-ab.txt").write_text(
+            f"active=A\nhealthy=A\nkernel_sha256={kernel_sha}\n",
+            encoding="utf-8",
+        )
 
         rootfs_img = tmp_root / "rootfs.rfs"
         subprocess.run(
@@ -290,7 +333,7 @@ def build_live_image(mode="desktop", output_path=None):
         )
         subprocess.run([str(mkfs_bin), "fsck", str(rootfs_img)], check=True)
 
-        assemble_gpt_disk(esp_image, rootfs_img, output_path)
+        assemble_gpt_disk(esp_work, rootfs_img, output_path)
 
     info = verify_gpt_image(output_path)
     meta = {

@@ -13,6 +13,7 @@ pub mod driver;
 pub mod hid;
 pub mod msc;
 pub mod protocol;
+pub mod usb_net;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use driver::run;

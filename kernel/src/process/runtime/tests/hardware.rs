@@ -67,6 +67,15 @@ static RTL8169_MANIFEST: &[u8] = include_bytes!(concat!(
     "/rtl8169-drv.manifest"
 ));
 
+static HDA_ELF: &[u8] = include_bytes!(concat!(
+    env!("RUSTIC_APPLICATION_DIRECTORY"),
+    "/hda-drv.elf"
+));
+static HDA_MANIFEST: &[u8] = include_bytes!(concat!(
+    env!("RUSTIC_APPLICATION_DIRECTORY"),
+    "/hda-drv.manifest"
+));
+
 const CLIENT_OWNER: u64 = u64::MAX - 3;
 const PAGE_BYTES: usize = 4096;
 const SECTOR_BYTES: usize = 512;
@@ -232,7 +241,12 @@ fn rpc_call(
             let _ = interrupts::wait_next_tick();
         }
     }
-    panic!("Ring-3 hardware driver RPC timed out");
+    panic!(
+        "Ring-3 hardware driver RPC timed out (pid={} op={} iommu={:?})",
+        pid.0,
+        words[0],
+        crate::arch::iommu::status()
+    );
 }
 
 fn drive_to_exit(manager: &mut Manager, memory: &mut Memory, pid: Pid) -> Exit {
@@ -625,7 +639,7 @@ fn verify_rtl8169(manager: &mut Manager, memory: &mut Memory) -> bool {
     )
 }
 
-fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64) {
+fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64, u64) {
     let (pid, ep) = spawn_with_cap(manager, memory, XHCI_MANIFEST, "xhci-drv.elf", XHCI_ELF, 0);
     let mut corr = 1u64;
     let info = rpc_call(
@@ -656,6 +670,17 @@ fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64) {
         expected_usb_sentinel_fnv1a(),
         "xHCI USB Mass Storage SCSI READ(10) LBA 0 digest mismatch"
     );
+    let usb_net_word = info[7];
+    let usb_nets = usb_net_word >> 48;
+    assert!(usb_nets >= 1, "expected >= 1 xHCI USB-Ethernet adapter");
+    // QEMU 8.2 `hw/usb/dev-network.c` rewrites the guest CDC-ECM MAC first octet
+    // to `0x40` (`40:54:00:77:88:99`) to avoid colliding with the host-side `52:54:...`
+    // address, while QEMU 10.x emits the configured `52:54:00:77:88:99` verbatim.
+    let usb_mac = usb_net_word & 0x0000_FFFF_FFFF_FFFF;
+    assert!(
+        usb_mac == 0x5254_0077_8899 || usb_mac == 0x4054_0077_8899,
+        "xHCI USB-Ethernet CDC-ECM MAC mismatch: {usb_mac:#014x}"
+    );
 
     let polled = rpc_call(
         manager,
@@ -679,7 +704,7 @@ fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64) {
     assert_eq!(drive_to_exit(manager, memory, pid), Exit::Code(0));
     manager.broker.close(CLIENT_OWNER, ep).unwrap();
     assert_eq!(manager.wait(memory, pid).unwrap(), Some(Exit::Code(0)));
-    (kbds, ptrs, msc_sectors)
+    (kbds, ptrs, msc_sectors, usb_nets)
 }
 
 fn verify_virtio_gpu(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64) {
@@ -837,11 +862,77 @@ fn verify_virtio_snd(manager: &mut Manager, memory: &mut Memory) -> (u64, u64) {
     (streams, tones)
 }
 
+fn verify_hda(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64) {
+    let (pid, ep) = spawn_with_cap(manager, memory, HDA_MANIFEST, "hda-drv.elf", HDA_ELF, 0);
+
+    let mut corr = 1u64;
+    let info = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_INFO, 0, 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(info[0], 0, "hda-drv SND_OP_INFO failed");
+    let streams = info[1];
+    let codecs = info[2];
+    let vendor_id = info[7];
+    assert!(streams >= 1, "expected >= 1 Intel HDA output stream");
+    assert!(codecs >= 1, "expected >= 1 Intel HDA codec");
+    assert!(
+        vendor_id != 0,
+        "expected non-zero HDA codec vendor ID via CORB/RIRB"
+    );
+
+    let vol = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_SET_VOLUME, 70, 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(vol[0], 0);
+    assert_eq!(vol[1], 70);
+
+    let tone = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_PLAY_TONE, 440, 25, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(tone[0], 0, "hda-drv SND_OP_PLAY_TONE failed");
+    let tones = tone[2];
+    assert_eq!(tones, 1);
+
+    let ex = rpc_call(
+        manager,
+        memory,
+        pid,
+        ep,
+        &mut corr,
+        [SND_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(ex[0], 0);
+    assert_eq!(drive_to_exit(manager, memory, pid), Exit::Code(0));
+    manager.broker.close(CLIENT_OWNER, ep).unwrap();
+    assert_eq!(manager.wait(memory, pid).unwrap(), Some(Exit::Code(0)));
+    (codecs, streams, tones)
+}
+
 pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     let (acpi_pm1a, acpi_s5, acpi_reset) = power::status();
     assert!(
         acpi_pm1a != 0 && acpi_s5,
         "ACPI FADT/DSDT S5 not detected: pm1a={acpi_pm1a:#x} s5={acpi_s5}"
+    );
+    let iommu_before = crate::arch::iommu::status();
+    assert!(
+        iommu_before.units >= 1 && iommu_before.enabled,
+        "Intel VT-d IOMMU not active in mode=hardware: {iommu_before:?}"
     );
 
     let pci_devices = pcie::enumerate(memory, &mcfg);
@@ -853,15 +944,25 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     let ahci_sectors = verify_ahci(&mut manager, memory);
     let e1000e_dhcp = verify_e1000e(&mut manager, memory);
     let rtl_dhcp = verify_rtl8169(&mut manager, memory);
-    let (xhci_kbds, xhci_ptrs, xhci_usb_sectors) = verify_xhci(&mut manager, memory);
+    let (xhci_kbds, xhci_ptrs, xhci_usb_sectors, xhci_usb_nets) = verify_xhci(&mut manager, memory);
     let (gpu_w, gpu_h, gpu_flushes) = verify_virtio_gpu(&mut manager, memory);
     let (snd_streams, snd_tones) = verify_virtio_snd(&mut manager, memory);
+    let (hda_codecs, hda_streams, hda_tones) = verify_hda(&mut manager, memory);
 
     manager.broker.close_owner(CLIENT_OWNER);
     assert_eq!(manager.broker.counts(), (0, 0));
     assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
     assert_eq!(manager.hw.live_counts(), (0, 0, 0));
     assert_eq!(manager.text_cache.live_counts(), (0, 0));
+    let iommu_after = crate::arch::iommu::status();
+    assert_eq!(
+        iommu_after.mapped_pages, 0,
+        "Intel VT-d IOMMU SLPT leaked mapped DMA pages"
+    );
+    assert!(
+        iommu_after.iotlb_flushes > iommu_before.iotlb_flushes,
+        "expected hardware VT-d IOTLB flushes during Ring-3 DMA"
+    );
     assert_eq!(
         memory.free_frames(),
         before,
@@ -871,9 +972,12 @@ pub(crate) fn verify(memory: &mut Memory, mcfg: Vec<McfgEntry>) {
     let mut serial = Serial::take().expect("hardware diagnostic owner");
     writeln!(
         serial,
-        "RUSTIC HARDWARE verified=1 acpi_pm1a={acpi_pm1a} acpi_s5={} acpi_reset={} ahci_sectors={ahci_sectors} e1000e_dhcp={} rtl_dhcp={} xhci_kbds={xhci_kbds} xhci_ptrs={xhci_ptrs} xhci_usb_sectors={xhci_usb_sectors} gpu_w={gpu_w} gpu_h={gpu_h} gpu_flushes={gpu_flushes} snd_streams={snd_streams} snd_tones={snd_tones} reclaimed=1 free_before={before} free_after={}",
+        "RUSTIC HARDWARE verified=1 acpi_pm1a={acpi_pm1a} acpi_s5={} acpi_reset={} iommu_units={} iommu_te={} iommu_flushes={} ahci_sectors={ahci_sectors} e1000e_dhcp={} rtl_dhcp={} xhci_kbds={xhci_kbds} xhci_ptrs={xhci_ptrs} xhci_usb_sectors={xhci_usb_sectors} xhci_usb_nets={xhci_usb_nets} gpu_w={gpu_w} gpu_h={gpu_h} gpu_flushes={gpu_flushes} snd_streams={snd_streams} snd_tones={snd_tones} hda_codecs={hda_codecs} hda_streams={hda_streams} hda_tones={hda_tones} reclaimed=1 free_before={before} free_after={}",
         u8::from(acpi_s5),
         u8::from(acpi_reset),
+        iommu_after.units,
+        u8::from(iommu_after.enabled),
+        iommu_after.iotlb_flushes,
         u8::from(e1000e_dhcp),
         u8::from(rtl_dhcp),
         memory.free_frames()

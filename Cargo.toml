@@ -26,6 +26,7 @@ members = [
     "apps/virtio-input-drv",
     "apps/virtio-gpu-drv",
     "apps/virtio-snd-drv",
+    "apps/hda-drv",
     "apps/nvme-drv",
     "apps/ahci-drv",
     "apps/e1000e-drv",

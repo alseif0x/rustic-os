@@ -33,6 +33,7 @@ use crate::{
         USBSTS_CNR, USBSTS_HCH, VirtioInputEvent, dci_in, dci_out, default_ep0_mps, dev_slot_base,
         encode_xhci_interval,
     },
+    usb_net::{decode_usb_mac_string, pack_usb_net_word, parse_usb_net_config},
 };
 
 const RESET_POLL_BUDGET: usize = 500_000;
@@ -120,6 +121,8 @@ pub struct XhciDriver {
     msc_count: u64,
     msc_sectors: u64,
     msc_lba0_hash: u64,
+    usb_net_count: u16,
+    usb_net_mac: [u8; 6],
 }
 
 impl XhciDriver {
@@ -340,6 +343,8 @@ impl XhciDriver {
             msc_count: 0,
             msc_sectors: 0,
             msc_lba0_hash: 0,
+            usb_net_count: 0,
+            usb_net_mac: [0; 6],
         };
 
         let mut first_port_err = DriverError::NotFound;
@@ -355,7 +360,7 @@ impl XhciDriver {
             }
         }
 
-        if driver.devices.is_empty() && driver.msc_count == 0 {
+        if driver.devices.is_empty() && driver.msc_count == 0 && driver.usb_net_count == 0 {
             driver.shutdown();
             return Err(first_port_err);
         }
@@ -474,17 +479,33 @@ impl XhciDriver {
 
         let mut ep0_ring = ProducerRing::new(ep0_ring_off);
 
-        // 3. GET_DESCRIPTOR(CONFIGURATION, index=0, len=64) to detect HID Boot Keyboard/Mouse.
-        for off in (0..64).step_by(8) {
+        // 3a. Read 18-byte Device Descriptor to learn `bNumConfigurations`.
+        for off in (0..24).step_by(8) {
             self.dma
                 .write64(CTRL_DATA_OFFSET + off, 0)
                 .map_err(|_| DriverError::Hardware(20))?;
         }
-        let get_cfg = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 64, 0x00];
-        self.control_transfer(slot_id, &mut ep0_ring, get_cfg, Some(64))
+        let get_dev = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00];
+        let num_configs = if self
+            .control_transfer(slot_id, &mut ep0_ring, get_dev, Some(18))
+            .is_ok()
+        {
+            self.dma.read8(CTRL_DATA_OFFSET + 17).unwrap_or(1).max(1)
+        } else {
+            1
+        };
+
+        // 3b. GET_DESCRIPTOR(CONFIGURATION, index=0, len=128) to detect HID, MSC, or USB-Ethernet.
+        for off in (0..128).step_by(8) {
+            self.dma
+                .write64(CTRL_DATA_OFFSET + off, 0)
+                .map_err(|_| DriverError::Hardware(20))?;
+        }
+        let get_cfg = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 128, 0x00];
+        self.control_transfer(slot_id, &mut ep0_ring, get_cfg, Some(128))
             .map_err(|_| DriverError::Hardware(20))?;
 
-        let mut cfg_bytes = [0u8; 64];
+        let mut cfg_bytes = [0u8; 128];
         for (i, b) in cfg_bytes.iter_mut().enumerate() {
             *b = self
                 .dma
@@ -497,6 +518,59 @@ impl XhciDriver {
                 if let Some(msc_cfg) = parse_msc_bot_config(&cfg_bytes) {
                     self.next_slot_idx += 1;
                     return self.probe_msc_bot(slot_id, out_ctx_off, &mut ep0_ring, msc_cfg);
+                }
+                let mut net_cfg = parse_usb_net_config(&cfg_bytes);
+                if num_configs > 1 && (net_cfg.is_none() || net_cfg.is_some_and(|c| !c.is_ecm)) {
+                    for off in (0..128).step_by(8) {
+                        let _ = self.dma.write64(CTRL_DATA_OFFSET + off, 0);
+                    }
+                    let get_cfg1 = [0x80, 0x06, 0x01, 0x02, 0x00, 0x00, 128, 0x00];
+                    if self
+                        .control_transfer(slot_id, &mut ep0_ring, get_cfg1, Some(128))
+                        .is_ok()
+                    {
+                        let mut cfg1 = [0u8; 128];
+                        for (i, b) in cfg1.iter_mut().enumerate() {
+                            *b = self.dma.read8(CTRL_DATA_OFFSET + i).unwrap_or(0);
+                        }
+                        if let Some(ecm) = parse_usb_net_config(&cfg1) {
+                            net_cfg = Some(ecm);
+                        }
+                    }
+                }
+                if let Some(usb_net) = net_cfg {
+                    self.next_slot_idx += 1;
+                    let mut mac = [0u8; 6];
+                    if usb_net.mac_string_index != 0 {
+                        for off in (0..64).step_by(8) {
+                            let _ = self.dma.write64(CTRL_DATA_OFFSET + off, 0);
+                        }
+                        let get_str = [
+                            0x80,
+                            0x06,
+                            usb_net.mac_string_index,
+                            0x03,
+                            0x09,
+                            0x04,
+                            64,
+                            0x00,
+                        ];
+                        if self
+                            .control_transfer(slot_id, &mut ep0_ring, get_str, Some(64))
+                            .is_ok()
+                        {
+                            let mut str_buf = [0u8; 64];
+                            for (i, b) in str_buf.iter_mut().enumerate() {
+                                *b = self.dma.read8(CTRL_DATA_OFFSET + i).unwrap_or(0);
+                            }
+                            if let Some(parsed_mac) = decode_usb_mac_string(&str_buf) {
+                                mac = parsed_mac;
+                            }
+                        }
+                    }
+                    self.usb_net_count = self.usb_net_count.saturating_add(1);
+                    self.usb_net_mac = mac;
+                    return Ok(());
                 }
                 return Err(DriverError::Protocol(3));
             }
@@ -987,10 +1061,11 @@ impl XhciDriver {
             .map_err(|_| DriverError::Hardware(28))?;
 
         let _ = self.wait_for_event(|ev| {
+            let cc = ev.completion_code();
             ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
                 && ev.slot_id() == slot_id
                 && ev.endpoint_id() == 1
-                && ev.param == status_phys
+                && (ev.param == status_phys || (cc != CC_SUCCESS && cc != CC_SHORT_PACKET))
         })?;
         Ok(())
     }
@@ -1252,13 +1327,14 @@ pub fn run(client_channel: u64, client_pid: u64, _reserved: u64) -> u64 {
         match request {
             Request::Info => {
                 driver.poll_all();
-                let reply = Reply::info_with_msc(
+                let reply = Reply::info_full(
                     driver.device_count(),
                     driver.keyboard_count(),
                     driver.pointer_count(),
                     driver.msc_count,
                     driver.msc_sectors,
                     driver.msc_lba0_hash,
+                    pack_usb_net_word(driver.usb_net_count, driver.usb_net_mac),
                 );
                 if send_reply(&endpoint, correlation, reply).is_err() {
                     break;

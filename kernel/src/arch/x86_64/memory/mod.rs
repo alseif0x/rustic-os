@@ -95,6 +95,24 @@ impl Memory {
         self.layout.hhdm
     }
 
+    /// Allocates one zeroed physical RAM frame (used by Intel VT-d IOMMU SLPT management).
+    pub(crate) fn alloc_zeroed_frame(&mut self) -> Result<u64, Error> {
+        let phys = self.physical.frames.allocate()?;
+        let ptr = (self.physical.hhdm + phys) as *mut u8;
+        // SAFETY: Newly allocated RAM frame owned by caller, mapped RW/NX in HHDM with no aliases.
+        unsafe {
+            ptr.write_bytes(0, PAGE_SIZE as usize);
+        }
+        Ok(phys)
+    }
+
+    /// Returns one previously allocated RAM frame back to the physical allocator.
+    pub(crate) fn free_frame(&mut self, phys: u64) {
+        self.physical
+            .release(phys)
+            .expect("owned kernel table frame");
+    }
+
     pub(crate) fn verify(&mut self) {
         tests::verify(self);
     }

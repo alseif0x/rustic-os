@@ -381,6 +381,26 @@ impl Reply {
         msc_sectors: u64,
         msc_lba0_hash: u64,
     ) -> Self {
+        Self::info_full(
+            device_count,
+            keyboard_count,
+            pointer_count,
+            msc_count,
+            msc_sectors,
+            msc_lba0_hash,
+            0,
+        )
+    }
+
+    pub const fn info_full(
+        device_count: u64,
+        keyboard_count: u64,
+        pointer_count: u64,
+        msc_count: u64,
+        msc_sectors: u64,
+        msc_lba0_hash: u64,
+        usb_net_word: u64,
+    ) -> Self {
         Self {
             words: [
                 STATUS_OK,
@@ -390,7 +410,7 @@ impl Reply {
                 msc_count,
                 msc_sectors,
                 msc_lba0_hash,
-                0,
+                usb_net_word,
             ],
         }
     }

@@ -7,11 +7,14 @@
 
 extern crate alloc;
 
+pub mod boot_ab;
 pub mod error;
 pub mod format;
 pub mod manager;
 pub mod repo;
 pub mod slots;
+
+pub use boot_ab::{BOOT_AB_MAGIC, BOOT_AB_META_PATH, BootSlotMeta, DEFAULT_MAX_BOOT_ATTEMPTS};
 
 pub use error::PkgError;
 pub use format::{

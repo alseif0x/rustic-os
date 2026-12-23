@@ -1427,77 +1427,80 @@ fn start_compositor(
 }
 
 fn start_audio_driver(me: u64, rbus: &mut RBusStack) -> Option<u64> {
-    let Ok(spawned) = runtime::control([abi::SPAWN, abi::VIRTIO_SND_DRV, 0, 0, 0, 0, 0, 0]) else {
-        return None;
-    };
-    let snd_pid = spawned[0];
-    let Ok(pair) = runtime::control([abi::CONNECT, me, snd_pid, 0, 0, 0, 0, 0]) else {
-        kill_and_reap(snd_pid);
-        return None;
-    };
-    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+    for driver_id in [abi::VIRTIO_SND_DRV, abi::HDA_DRV] {
+        let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
+            continue;
+        };
+        let snd_pid = spawned[0];
+        let Ok(pair) = runtime::control([abi::CONNECT, me, snd_pid, 0, 0, 0, 0, 0]) else {
+            kill_and_reap(snd_pid);
+            continue;
+        };
+        let (sup_ep, drv_ep) = (pair[0], pair[1]);
 
-    if runtime::control([abi::START, snd_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
-        let _ = Endpoint::from_bootstrap(sup_ep).close();
-        kill_and_reap(snd_pid);
-        return None;
-    }
-    let probe_ep = Endpoint::from_bootstrap(sup_ep);
-    if !probe_driver_info(&probe_ep, snd_pid) {
-        let _ = probe_ep.close();
-        reap_with_grace(snd_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    }
+        if runtime::control([abi::START, snd_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+            let _ = Endpoint::from_bootstrap(sup_ep).close();
+            kill_and_reap(snd_pid);
+            continue;
+        }
+        let probe_ep = Endpoint::from_bootstrap(sup_ep);
+        if !probe_driver_info(&probe_ep, snd_pid) {
+            let _ = probe_ep.close();
+            reap_with_grace(snd_pid, SHUTDOWN_GRACE_TICKS);
+            continue;
+        }
 
-    let Ok(moved) = runtime::control([
-        abi::MOVE_ENDPOINT,
-        me,
-        sup_ep,
-        rbus.rbus_pid,
-        u64::from(ipc::READ | ipc::WRITE),
-        0,
-        0,
-        0,
-    ]) else {
-        send_driver_exit(&probe_ep, SND_OP_EXIT);
-        let _ = probe_ep.close();
-        reap_with_grace(snd_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    };
-    let rbus_audio_ep = moved[0];
-
-    let attach_req = CallRequest {
-        service: String::from("broker"),
-        action: String::from("attach_audio"),
-        resource: String::from("service:audio"),
-        args: vec![
-            (String::from("endpoint"), Value::U64(rbus_audio_ep)),
-            (String::from("pid"), Value::U64(snd_pid)),
-        ],
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
-    let attached = rbus
-        .client
-        .call(&attach_req)
-        .is_ok_and(|resp| resp.status.is_ok());
-    if !attached {
-        let _ = runtime::control([
-            abi::CLOSE_ENDPOINT,
+        let Ok(moved) = runtime::control([
+            abi::MOVE_ENDPOINT,
+            me,
+            sup_ep,
             rbus.rbus_pid,
-            rbus_audio_ep,
+            u64::from(ipc::READ | ipc::WRITE),
             0,
             0,
             0,
-            0,
-            0,
-        ]);
-        kill_and_reap(snd_pid);
-        return None;
-    }
+        ]) else {
+            send_driver_exit(&probe_ep, SND_OP_EXIT);
+            let _ = probe_ep.close();
+            reap_with_grace(snd_pid, SHUTDOWN_GRACE_TICKS);
+            continue;
+        };
+        let rbus_audio_ep = moved[0];
 
-    Some(snd_pid)
+        let attach_req = CallRequest {
+            service: String::from("broker"),
+            action: String::from("attach_audio"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("endpoint"), Value::U64(rbus_audio_ep)),
+                (String::from("pid"), Value::U64(snd_pid)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let attached = rbus
+            .client
+            .call(&attach_req)
+            .is_ok_and(|resp| resp.status.is_ok());
+        if !attached {
+            let _ = runtime::control([
+                abi::CLOSE_ENDPOINT,
+                rbus.rbus_pid,
+                rbus_audio_ep,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            kill_and_reap(snd_pid);
+            continue;
+        }
+
+        return Some(snd_pid);
+    }
+    None
 }
 
 fn start_llm_bridge(me: u64, rbus: &mut RBusStack) -> Option<u64> {

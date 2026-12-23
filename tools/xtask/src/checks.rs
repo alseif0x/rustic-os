@@ -120,6 +120,8 @@ pub(super) fn run() -> Result<(), String> {
             "-p",
             "rustic-virtio-snd-drv",
             "-p",
+            "rustic-hda-drv",
+            "-p",
             "rustic-disk-probe",
             "-p",
             "rustic-edit",

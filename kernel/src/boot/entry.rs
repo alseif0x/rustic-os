@@ -238,6 +238,7 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
     let mut madt = None;
     let mut mcfg = None;
     let mut fadt = None;
+    let mut dmar = None;
     for addr in sdt_addresses {
         if addr == 0 {
             continue;
@@ -260,6 +261,12 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
             && let Ok(parsed) = acpi::parse_fadt(&table)
         {
             fadt = Some(parsed);
+        } else if header.signature == *b"DMAR"
+            && dmar.is_none()
+            && let Ok(table) = read_acpi_table(memory, addr)
+            && let Ok(parsed) = acpi::parse_dmar(&table)
+        {
+            dmar = Some(parsed);
         }
     }
 
@@ -274,11 +281,16 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
         arch::power::initialize(acpi::AcpiPowerInfo::from_fadt(parsed_fadt, s5));
     }
 
+    if let Some(parsed_dmar) = dmar {
+        let _ = arch::iommu::initialize(memory, &parsed_dmar);
+    }
+
     (madt, mcfg.unwrap_or_default())
 }
 
 fn verify_platform(memory: &mut Memory) {
     let (madt, mcfg_entries) = parse_acpi_tables(memory);
+    let iommu_status = arch::iommu::status();
     let madt = madt.expect("missing ACPI MADT");
     let madt_cpus = madt
         .local_apics
@@ -312,7 +324,7 @@ fn verify_platform(memory: &mut Memory) {
     if let Some(mut serial) = Serial::take() {
         let _ = writeln!(
             serial,
-            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={}",
+            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={} iommu_units={} iommu_te={}",
             u8::from(smp_report.verified),
             smp_report.total_cpus,
             smp_report.online,
@@ -326,6 +338,8 @@ fn verify_platform(memory: &mut Memory) {
             acpi_pm1a,
             u8::from(acpi_s5),
             u8::from(acpi_reset),
+            iommu_status.units,
+            u8::from(iommu_status.enabled),
         );
         serial.flush();
     }

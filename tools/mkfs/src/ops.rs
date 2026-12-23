@@ -635,3 +635,106 @@ pub fn sign_package(
         payload_sha256: pkg.payload_sha256,
     })
 }
+
+/// Summary returned by [`install_gpt_disk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallDiskReport {
+    pub total_bytes: u64,
+    pub entries_crc32: u32,
+}
+
+/// Installs a complete UEFI GPT RusticOS disk image (`Protective MBR + Primary/Backup GPT +
+/// Partition 1 FAT32 ESP + Partition 2 RusticFS Root`) using pure Rust `rustic_rusticfs::gpt`.
+pub fn install_gpt_disk(
+    out_path: &Path,
+    esp_path: &Path,
+    rootfs_path: &Path,
+) -> Result<InstallDiskReport, MkfsError> {
+    use rustic_rusticfs::gpt::{
+        DEFAULT_DISK_GUID, DEFAULT_ESP_PART_GUID, DEFAULT_ROOT_PART_GUID, EFI_SYSTEM_TYPE_GUID,
+        GPT_ARRAY_SECTORS, GptPartitionSpec, RUSTICFS_TYPE_GUID, SECTOR_BYTES, build_gpt_metadata,
+        verify_gpt_sectors,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    let esp_bytes = fs::read(esp_path)?;
+    let rootfs_bytes = fs::read(rootfs_path)?;
+    if esp_bytes.is_empty() || !esp_bytes.len().is_multiple_of(SECTOR_BYTES) {
+        return Err(MkfsError::Message(String::from(
+            "ESP image size must be a positive multiple of 512 bytes",
+        )));
+    }
+    if rootfs_bytes.is_empty() || !rootfs_bytes.len().is_multiple_of(SECTOR_BYTES) {
+        return Err(MkfsError::Message(String::from(
+            "Rootfs image size must be a positive multiple of 512 bytes",
+        )));
+    }
+
+    let esp_start = 2048u64;
+    let esp_sectors = (esp_bytes.len() / SECTOR_BYTES) as u64;
+    let esp_end = esp_start + esp_sectors - 1;
+    let root_start = esp_end + 1;
+    let root_sectors = (rootfs_bytes.len() / SECTOR_BYTES) as u64;
+    let root_end = root_start + root_sectors - 1;
+    let total_sectors = root_end + 1 + GPT_ARRAY_SECTORS + 1 + 2015;
+
+    let parts = [
+        GptPartitionSpec {
+            type_guid: EFI_SYSTEM_TYPE_GUID,
+            unique_guid: DEFAULT_ESP_PART_GUID,
+            first_lba: esp_start,
+            last_lba: esp_end,
+            name: "RusticOS EFI",
+        },
+        GptPartitionSpec {
+            type_guid: RUSTICFS_TYPE_GUID,
+            unique_guid: DEFAULT_ROOT_PART_GUID,
+            first_lba: root_start,
+            last_lba: root_end,
+            name: "RusticOS Root",
+        },
+    ];
+    let meta = build_gpt_metadata(total_sectors, DEFAULT_DISK_GUID, &parts)
+        .map_err(|err| MkfsError::Message(format!("GPT build failed: {err:?}")))?;
+    verify_gpt_sectors(
+        &meta.protective_mbr,
+        &meta.primary_header,
+        &meta.backup_header,
+        &meta.entries,
+        total_sectors,
+    )
+    .map_err(|err| MkfsError::Message(format!("GPT self-verify failed: {err:?}")))?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let total_bytes = total_sectors * (SECTOR_BYTES as u64);
+    let mut file = fs::File::create(out_path)?;
+    file.set_len(total_bytes)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&meta.protective_mbr)?;
+    file.seek(SeekFrom::Start(SECTOR_BYTES as u64))?;
+    file.write_all(&meta.primary_header)?;
+    file.seek(SeekFrom::Start(2 * SECTOR_BYTES as u64))?;
+    file.write_all(&meta.entries)?;
+    file.seek(SeekFrom::Start(esp_start * SECTOR_BYTES as u64))?;
+    file.write_all(&esp_bytes)?;
+    file.seek(SeekFrom::Start(root_start * SECTOR_BYTES as u64))?;
+    file.write_all(&rootfs_bytes)?;
+    file.seek(SeekFrom::Start(
+        meta.backup_entries_lba * SECTOR_BYTES as u64,
+    ))?;
+    file.write_all(&meta.entries)?;
+    file.seek(SeekFrom::Start(
+        meta.backup_header_lba * SECTOR_BYTES as u64,
+    ))?;
+    file.write_all(&meta.backup_header)?;
+    file.sync_all()?;
+
+    Ok(InstallDiskReport {
+        total_bytes,
+        entries_crc32: meta.entries_crc32,
+    })
+}

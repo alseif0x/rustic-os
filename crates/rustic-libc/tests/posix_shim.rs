@@ -19,8 +19,13 @@ use rustic_vfs::{
     CapabilityRoot, ClientId, Fd, OpenFlags, RusticFsBackend, Vfs, VfsError, VfsRights,
 };
 
+use std::sync::Mutex;
+
+static TEST_GUARD: Mutex<()> = Mutex::new(());
+
 #[test]
 fn malloc_calloc_realloc_free_and_string_helpers() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let p = rustic_malloc(64);
     assert!(!p.is_null());
     assert_eq!((p as usize) % 16, 0, "C11 malloc must be 16-byte aligned");
@@ -78,6 +83,7 @@ fn malloc_calloc_realloc_free_and_string_helpers() {
 
 #[test]
 fn mmap_and_mprotect_strictly_enforce_wx_and_reclaim() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     // W^X violation (PROT_WRITE | PROT_EXEC) MUST be rejected with EACCES.
     let wx = rustic_mmap(
         ptr::null_mut(),
@@ -128,6 +134,7 @@ fn mmap_and_mprotect_strictly_enforce_wx_and_reclaim() {
 
 #[test]
 fn pthread_mutex_cond_clock_and_fail_closed_getrandom() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let mut mtx = PTHREAD_MUTEX_INITIALIZER;
     let mut cond = PTHREAD_COND_INITIALIZER;
     // SAFETY: Local stack `pthread_mutex_t` and `pthread_cond_t` are valid and non-null.
@@ -182,6 +189,7 @@ fn pthread_mutex_cond_clock_and_fail_closed_getrandom() {
 
 #[test]
 fn scoped_fd_table_open_write_seek_read_close() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     struct MemoryVfsTransport {
         vfs: Vfs,
         client: ClientId,
