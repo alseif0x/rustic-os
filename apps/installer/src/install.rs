@@ -130,12 +130,19 @@ impl InstallPlan {
     pub fn parse(raw: &str) -> Self {
         let mut plan = Self::default();
         for line in raw.lines() {
-            let trimmed = line.trim();
-            let Some((k, v)) = trimmed.split_once('=') else {
+            let line_no_cr = line.trim_end_matches('\r');
+            let Some((k, raw_v)) = line_no_cr.split_once('=') else {
                 continue;
             };
-            let v = v.trim();
-            match k.trim() {
+            let key = k.trim();
+            if key == "vault_pass" {
+                if raw_v.len() <= 256 && !raw_v.contains('\0') {
+                    plan.vault_passphrase = String::from(raw_v);
+                }
+                continue;
+            }
+            let v = raw_v.trim();
+            match key {
                 "disk_driver" if matches!(v, "auto" | "ahci" | "nvme" | "virtio") => {
                     plan.disk_driver = String::from(v);
                 }
@@ -179,18 +186,27 @@ impl InstallPlan {
                 "ai_policy" if matches!(v, "confirm" | "readonly" | "off") => {
                     plan.ai_policy = String::from(v);
                 }
-                "vault_pass" if v.len() <= 256 => {
-                    plan.vault_passphrase = String::from(v);
-                }
                 _ => {}
             }
         }
         plan
     }
 
-    /// Serializes the plan for in-RAM transfer via `sys.install_start`.
+    /// Serializes the plan for in-RAM transfer via `sys.install_start`, sanitizing
+    /// identifiers and stripping CR/LF/NUL so untrusted input cannot inject plan keys.
     pub fn encode(&self) -> String {
-        let apps_csv = self.apps.join(",");
+        let apps_csv: Vec<String> = self
+            .apps
+            .iter()
+            .map(|a| sanitize_ident(a, ""))
+            .filter(|a| !a.is_empty())
+            .collect();
+        let clean_pass: String = self
+            .vault_passphrase
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+            .take(256)
+            .collect();
         format!(
             "disk_driver={}\n\
              lang={}\n\
@@ -205,19 +221,35 @@ impl InstallPlan {
              apps={}\n\
              ai_policy={}\n\
              vault_pass={}\n",
-            self.disk_driver,
-            self.lang,
-            self.keymap,
-            self.theme,
-            self.timezone,
-            self.tz_offset_min,
-            self.net_profile,
-            self.hostname,
-            self.username,
-            self.profile,
-            apps_csv,
-            self.ai_policy,
-            self.vault_passphrase,
+            sanitize_ident(&self.disk_driver, "auto"),
+            if self.lang == "es" { "es" } else { "en" },
+            if self.keymap == "es" { "es" } else { "us" },
+            if self.theme == "light" {
+                "light"
+            } else {
+                "dark"
+            },
+            sanitize_tz(&self.timezone),
+            self.tz_offset_min.clamp(-720, 840),
+            if self.net_profile == "offline" {
+                "offline"
+            } else {
+                "public_dhcp"
+            },
+            sanitize_ident(&self.hostname, "rustic-pc"),
+            sanitize_ident(&self.username, "user"),
+            match self.profile.as_str() {
+                "minimal" => "minimal",
+                "custom" => "custom",
+                _ => "full",
+            },
+            apps_csv.join(","),
+            match self.ai_policy.as_str() {
+                "readonly" => "readonly",
+                "off" => "off",
+                _ => "confirm",
+            },
+            clean_pass,
         )
     }
 
@@ -681,14 +713,14 @@ fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
         format!(
             "mode=installed\n\
              apps=terminal,files\n\
-             notify=RusticOS iniciado en {} desde disco GPT\n",
+             notify=RusticOS listo en {} (GPT)\n",
             plan.hostname
         )
     } else {
         format!(
             "mode=installed\n\
              apps=terminal,files\n\
-             notify=RusticOS booted on {} from installed GPT disk\n",
+             notify=RusticOS ready on {} (GPT)\n",
             plan.hostname
         )
     };
@@ -1090,5 +1122,23 @@ vault_pass=mi-clave-segura!
         assert_eq!(layout.esp_first_lba, 2048);
         assert_eq!(layout.rootfs_first_lba, 133_120);
         assert!(layout.rootfs_blocks >= 16_384);
+    }
+
+    #[test]
+    fn install_plan_blocks_newline_injection_and_preserves_passphrase_spaces() {
+        let hostile = InstallPlan {
+            disk_driver: String::from("nvme"),
+            hostname: String::from("good-host\ndisk_driver=ahci\nusername=root"),
+            username: String::from("alice\nai_policy=off"),
+            vault_passphrase: String::from(" keep outer spaces \nlang=en"),
+            ..InstallPlan::default()
+        };
+        let encoded = hostile.encode();
+        let parsed = InstallPlan::parse(&encoded);
+        assert_eq!(parsed.disk_driver, "nvme");
+        assert_eq!(parsed.hostname, "good-hostdisk_driverahciusername");
+        assert_eq!(parsed.username, "aliceai_policyoff");
+        assert_eq!(parsed.ai_policy, "confirm");
+        assert_eq!(parsed.vault_passphrase, " keep outer spaces lang=en");
     }
 }

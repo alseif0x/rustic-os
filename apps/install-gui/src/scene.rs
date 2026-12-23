@@ -119,6 +119,16 @@ fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
     ])
 }
 
+fn fit_line(text: &str, max_px: u64) -> String {
+    let max_chars = (max_px / 8) as usize;
+    if max_chars <= 3 || text.chars().count() <= max_chars {
+        return String::from(text);
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
 fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
     Value::Map(vec![
         (String::from("kind"), Value::Str(String::from("text"))),
@@ -246,9 +256,9 @@ impl SceneBuilder {
 
 /// Builds `(nodes, draw_cmds)` for the current wizard step and window dimensions.
 pub fn build_scene(state: &WizardState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4).max(700);
+    let cw = w.saturating_sub(4).max(740);
     let ch = h.saturating_sub(28).max(460);
-    let sidebar_w = 192u64;
+    let sidebar_w = 216u64;
     let main_x = sidebar_w + 16;
     let main_w = cw.saturating_sub(main_x + 16);
     let lang = state.lang;
@@ -351,12 +361,9 @@ pub fn build_scene(state: &WizardState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         &[],
         &[],
     ));
-    sb.cmds.push(cmd_text(
-        main_x,
-        footer_y - 28,
-        sb.pal.muted,
-        &state.status_line,
-    ));
+    let status_fit = fit_line(&state.status_line, main_w);
+    sb.cmds
+        .push(cmd_text(main_x, footer_y - 28, sb.pal.muted, &status_fit));
 
     let running = state.install_state == "running";
     if !running && state.install_state != "done" {
@@ -499,8 +506,11 @@ fn render_step_language(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u
         278,
         sb.pal.muted,
         &format!(
-            "Red: {} | Audio: {} | Input: {}",
-            state.net_drv, state.audio_drv, state.input_drv
+            "{}: {} | Audio: {} | Input: {}",
+            tr(lang, "Red", "Net"),
+            state.net_drv,
+            state.audio_drv,
+            state.input_drv
         ),
     ));
 }
@@ -716,28 +726,41 @@ fn render_step_network(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u6
 
 fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
     let lang = state.lang;
-    sb.card(x, 54, w, 92);
+    sb.card(x, 54, w, 108);
     sb.cmds.push(cmd_text(
         x + 14,
-        66,
+        64,
         sb.pal.text,
         &format!(
-            "Drivers: Net={} | Audio={} | Input={}",
-            state.net_drv, state.audio_drv, state.input_drv
+            "{}: {} | Audio: {}",
+            tr(lang, "Red", "Net"),
+            state.net_drv,
+            state.audio_drv
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        86,
+        sb.pal.muted,
+        &format!(
+            "Input: {} | {}: {}",
+            state.input_drv,
+            tr(lang, "Pantalla", "Display"),
+            state.display_info
         ),
     ));
     sb.add_button(
         NODE_BTN_AUDIO_TEST,
         "TestAudio",
         tr(lang, "Probar Sonido", "Test Audio"),
-        (x + 14, 98, 168, 30),
+        (x + 14, 118, 168, 30),
         sb.pal.accent,
     );
 
-    sb.card(x, 158, w, 134);
+    sb.card(x, 174, w, 132);
     sb.cmds.push(cmd_text(
         x + 14,
-        170,
+        186,
         sb.pal.text,
         tr(lang, "Aplicaciones a instalar:", "Applications to install:"),
     ));
@@ -745,7 +768,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_PROFILE_FULL,
         "ProfileFull",
         tr(lang, "Perfil Completo", "Full Suite"),
-        (x + 14, 196, 164, 28),
+        (x + 14, 212, 164, 28),
         if state.profile == "full" {
             sb.pal.active
         } else {
@@ -756,7 +779,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_PROFILE_MIN,
         "ProfileMin",
         tr(lang, "Perfil Minimo", "Minimal"),
-        (x + 188, 196, 148, 28),
+        (x + 188, 212, 148, 28),
         if state.profile == "minimal" {
             sb.pal.active
         } else {
@@ -775,7 +798,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_APP_BROWSER,
         "ToggleBrowser",
         &toggle(state.app_browser, tr(lang, "Navegador", "Browser")),
-        (x + 14, 238, 132, 30),
+        (x + 14, 254, 132, 30),
         if state.app_browser {
             sb.pal.active
         } else {
@@ -786,7 +809,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_APP_AI,
         "ToggleAi",
         &toggle(state.app_ai, "IA Copilot"),
-        (x + 154, 238, 132, 30),
+        (x + 154, 254, 132, 30),
         if state.app_ai {
             sb.pal.active
         } else {
@@ -797,7 +820,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_APP_WASM,
         "ToggleWasm",
         &toggle(state.app_wasm, "Wasm/WASI"),
-        (x + 294, 238, 132, 30),
+        (x + 294, 254, 132, 30),
         if state.app_wasm {
             sb.pal.active
         } else {
@@ -808,7 +831,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_APP_TOOLS,
         "ToggleTools",
         &toggle(state.app_tools, tr(lang, "Herramientas", "Tools")),
-        (x + 434, 238, 140, 30),
+        (x + 434, 254, 154, 30),
         if state.app_tools {
             sb.pal.active
         } else {
@@ -816,10 +839,10 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         },
     );
 
-    sb.card(x, 304, w, 78);
+    sb.card(x, 318, w, 78);
     sb.cmds.push(cmd_text(
         x + 14,
-        314,
+        328,
         sb.pal.text,
         tr(
             lang,
@@ -831,7 +854,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_AI_CONFIRM,
         "AiConfirm",
         tr(lang, "Confirmar escrituras", "Confirm Writes"),
-        (x + 14, 340, 196, 30),
+        (x + 14, 354, 196, 30),
         if state.ai_policy == "confirm" {
             sb.pal.active
         } else {
@@ -842,7 +865,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_AI_RO,
         "AiReadOnly",
         tr(lang, "Solo lectura", "Read-Only"),
-        (x + 220, 340, 150, 30),
+        (x + 220, 354, 150, 30),
         if state.ai_policy == "readonly" {
             sb.pal.active
         } else {
@@ -853,7 +876,7 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
         NODE_BTN_AI_OFF,
         "AiOff",
         tr(lang, "Desactivada", "Disabled"),
-        (x + 380, 340, 140, 30),
+        (x + 380, 354, 140, 30),
         if state.ai_policy == "off" {
             sb.pal.active
         } else {
@@ -1068,8 +1091,8 @@ fn render_step_summary_install(sb: &mut SceneBuilder, state: &WizardState, x: u6
     }
     sb.cmds
         .push(cmd_rect("border", bar_x, 280, bar_w, 22, sb.pal.border));
-    sb.cmds
-        .push(cmd_text(bar_x, 310, sb.pal.muted, &state.install_message));
+    let msg_fit = fit_line(&state.install_message, bar_w);
+    sb.cmds.push(cmd_text(bar_x, 310, sb.pal.muted, &msg_fit));
 
     if state.install_state == "idle" || state.install_state == "failed" {
         sb.add_button(

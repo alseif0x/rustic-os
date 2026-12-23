@@ -71,9 +71,9 @@ pub struct WizardConfig {
 impl Default for WizardConfig {
     fn default() -> Self {
         Self {
-            x: 230,
+            x: 210,
             y: 110,
-            w: 820,
+            w: 860,
             h: 560,
             max_idle_polls: 0,
         }
@@ -435,93 +435,62 @@ pub fn execute(bus: &mut impl WizardBus, cfg: &WizardConfig) -> Result<(), &'sta
     let mut idle_polls = 0u64;
     let mut status_poll_div = 0u64;
     loop {
-        let poll = bus
-            .call(&rbus_req(
-                "ui",
-                "poll_event",
-                "service:ui",
-                vec![(String::from("window_id"), Value::U64(window_id))],
-            ))
-            .map_err(|_| "poll_failed")?;
-        if poll.status.is_err() {
-            break;
-        }
-        let has_event = poll
-            .payload
-            .get("has_event")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !has_event {
-            idle_polls += 1;
-            if state.install_state == "running" {
-                status_poll_div += 1;
-                if status_poll_div.is_multiple_of(3)
-                    && let Ok(st) = bus.call(&rbus_req(
-                        "sys",
-                        "install_status",
-                        "service:sys",
-                        Vec::new(),
-                    ))
-                    && st.status.is_ok()
-                {
-                    let new_state = st
-                        .payload
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("running");
-                    let new_pct = st
-                        .payload
-                        .get("percent")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(state.install_percent);
-                    let new_msg = st
-                        .payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if new_state != state.install_state
-                        || new_pct != state.install_percent
-                        || new_msg != state.install_message
-                    {
-                        state.install_state = String::from(new_state);
-                        state.install_percent = new_pct;
-                        state.install_message = String::from(new_msg);
-                        state.status_line = String::from(new_msg);
-                        push_scene(bus, window_id, &state, w, h)?;
-                    }
-                }
-            }
-            if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
-                let _ = bus.call(&rbus_req(
+        let mut handled_any = false;
+        let mut should_close = false;
+        // Drain all queued UI events in one batch before pushing a single scene redraw so rapid
+        // keyboard typing and mouse clicks stay crisp with zero accumulated blit lag.
+        for _ in 0..32 {
+            let poll = bus
+                .call(&rbus_req(
                     "ui",
-                    "close",
+                    "poll_event",
                     "service:ui",
                     vec![(String::from("window_id"), Value::U64(window_id))],
-                ));
+                ))
+                .map_err(|_| "poll_failed")?;
+            if poll.status.is_err() {
+                return Ok(());
+            }
+            let has_event = poll
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
                 break;
             }
-            bus.sleep_briefly();
-            continue;
+            handled_any = true;
+            idle_polls = 0;
+
+            let node_id = poll
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let action = poll
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arg = poll
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            if action == "close" || (node_id == NODE_BTN_TRY_LIVE && action == "click") {
+                should_close = true;
+                break;
+            }
+
+            let step_before = state.step;
+            handle_event(bus, &mut state, node_id, action, arg, &mut w, &mut h);
+            if state.step != step_before {
+                break;
+            }
         }
-        idle_polls = 0;
 
-        let node_id = poll
-            .payload
-            .get("node_id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let action = poll
-            .payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let arg = poll
-            .payload
-            .get("arg")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        if action == "close" || (node_id == NODE_BTN_TRY_LIVE && action == "click") {
+        if should_close {
             let _ = bus.call(&rbus_req(
                 "ui",
                 "close",
@@ -531,8 +500,60 @@ pub fn execute(bus: &mut impl WizardBus, cfg: &WizardConfig) -> Result<(), &'sta
             break;
         }
 
-        handle_event(bus, &mut state, node_id, action, arg, &mut w, &mut h);
-        push_scene(bus, window_id, &state, w, h)?;
+        if handled_any {
+            push_scene(bus, window_id, &state, w, h)?;
+            continue;
+        }
+
+        idle_polls += 1;
+        if state.install_state == "running" {
+            status_poll_div += 1;
+            if status_poll_div.is_multiple_of(3)
+                && let Ok(st) = bus.call(&rbus_req(
+                    "sys",
+                    "install_status",
+                    "service:sys",
+                    Vec::new(),
+                ))
+                && st.status.is_ok()
+            {
+                let new_state = st
+                    .payload
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("running");
+                let new_pct = st
+                    .payload
+                    .get("percent")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(state.install_percent);
+                let new_msg = st
+                    .payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if new_state != state.install_state
+                    || new_pct != state.install_percent
+                    || new_msg != state.install_message
+                {
+                    state.install_state = String::from(new_state);
+                    state.install_percent = new_pct;
+                    state.install_message = String::from(new_msg);
+                    state.status_line = String::from(new_msg);
+                    push_scene(bus, window_id, &state, w, h)?;
+                }
+            }
+        }
+        if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
+            let _ = bus.call(&rbus_req(
+                "ui",
+                "close",
+                "service:ui",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            ));
+            break;
+        }
+        bus.sleep_briefly();
     }
     Ok(())
 }

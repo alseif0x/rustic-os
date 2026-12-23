@@ -162,16 +162,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let plan = require_str_arg(req, "plan")?;
-        if plan.is_empty() || plan.len() > 4096 {
+        if plan.is_empty() || plan.len() > 4096 || plan.contains('\0') || !plan.contains('=') {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_install_plan",
             ));
         }
-        if self.sys.install_state == "running" {
+        if matches!(self.sys.install_state.as_str(), "running" | "done") {
             return Err(ExecFailure::with_detail(
                 RBusError::Conflict,
-                "install_already_running",
+                "install_already_running_or_done",
             ));
         }
         self.sys.pending_install_plan = Some(String::from(plan));
@@ -296,6 +296,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .unwrap_or(0)
             .min(100);
         let message = require_str_arg(req, "message")?;
+        if message.len() > 512 {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "progress_message_too_large",
+            ));
+        }
         self.sys.install_state = String::from(state);
         self.sys.install_percent = percent;
         self.sys.install_message = String::from(message);
@@ -307,6 +313,112 @@ impl<F: BrokerFs> BrokerEngine<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{BOOT_GEN, BrokerEngine, CallerContext};
+    use alloc::collections::BTreeMap;
+    use rustic_rbus::{
+        AutonomyMode, ConfirmationPolicy, GrantIssuePayload, ResourceScope, SubjectId,
+    };
+    use rustic_sdk::vfs::{DiffEntry, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
+
+    #[derive(Default)]
+    struct TinyFs {
+        files: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl BrokerFs for TinyFs {
+        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, VfsError> {
+            self.files.get(path).cloned().ok_or(VfsError::NotFound)
+        }
+        fn write_file(&mut self, path: &str, data: &[u8], append: bool) -> Result<(), VfsError> {
+            if append {
+                self.files
+                    .entry(String::from(path))
+                    .or_default()
+                    .extend_from_slice(data);
+            } else {
+                self.files.insert(String::from(path), data.to_vec());
+            }
+            Ok(())
+        }
+        fn mkdir(&mut self, _path: &str) -> Result<u64, VfsError> {
+            Ok(1)
+        }
+        fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
+            self.files.remove(path);
+            Ok(())
+        }
+        fn readdir(&mut self, _path: &str) -> Result<Vec<DirEntry>, VfsError> {
+            Ok(Vec::new())
+        }
+        fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
+            let len = self.files.get(path).ok_or(VfsError::NotFound)?.len() as u64;
+            Ok(Stat {
+                ino: 1,
+                kind: FileKind::File,
+                size: len,
+                blocks: 1,
+                mode: 0o644,
+                links: 1,
+                generation: 1,
+                created_tick: 0,
+                modified_tick: 0,
+            })
+        }
+        fn snap_create(&mut self, _path: &str, _name: &str) -> Result<(u64, u64), VfsError> {
+            Ok((1, 1))
+        }
+        fn snap_list(&mut self, _path: &str) -> Result<Vec<SnapshotInfo>, VfsError> {
+            Ok(Vec::new())
+        }
+        fn snap_diff(
+            &mut self,
+            _path: &str,
+            _from: Option<&str>,
+            _to: Option<&str>,
+        ) -> Result<Vec<DiffEntry>, VfsError> {
+            Ok(Vec::new())
+        }
+        fn snap_rollback(&mut self, _path: &str, _name: &str) -> Result<(), VfsError> {
+            Ok(())
+        }
+        fn snap_delete(&mut self, _path: &str, _name: &str) -> Result<(), VfsError> {
+            Ok(())
+        }
+        fn vault_unlock(&mut self, _passphrase: &str) -> Result<(bool, u64), VfsError> {
+            Ok((true, 96))
+        }
+        fn vault_lock(&mut self) -> Result<u64, VfsError> {
+            Ok(96)
+        }
+        fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError> {
+            Ok((false, false, 0))
+        }
+    }
+
+    const ADMIN: CallerContext = CallerContext {
+        subject: SubjectId::new(1, BOOT_GEN),
+        is_admin: true,
+    };
+    const WIZARD: CallerContext = CallerContext {
+        subject: SubjectId::new(22, BOOT_GEN),
+        is_admin: false,
+    };
+    const UNTRUSTED: CallerContext = CallerContext {
+        subject: SubjectId::new(99, BOOT_GEN),
+        is_admin: false,
+    };
+
+    fn sys_req(action: &str, args: Vec<(String, Value)>) -> CallRequest {
+        CallRequest {
+            service: String::from("sys"),
+            action: String::from(action),
+            resource: String::from("service:sys"),
+            args,
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        }
+    }
 
     #[test]
     fn sys_state_defaults_cleanly() {
@@ -315,5 +427,215 @@ mod tests {
         assert_eq!(state.install_percent, 0);
         assert!(state.pending_install_plan.is_none());
         assert!(state.pending_power.is_none());
+    }
+
+    #[test]
+    fn sys_enforces_admin_boundaries_conflict_states_and_never_logs_vault_passphrase() {
+        let mut engine = BrokerEngine::new(TinyFs::default());
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: WIZARD.subject,
+                    scope: ResourceScope::Service(String::from("sys")),
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: None,
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
+
+        // Untrusted caller with zero grants is denied.
+        assert_eq!(
+            engine
+                .handle_call(UNTRUSTED, &sys_req("hw_info", Vec::new()), 2)
+                .status,
+            Err(RBusError::Denied)
+        );
+        // Non-admin wizard with READ|WRITE cannot invoke ADMIN-only endpoints.
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "set_hw",
+                        vec![(String::from("summary"), Value::Str(String::from("x")))]
+                    ),
+                    3
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(
+            engine
+                .handle_call(WIZARD, &sys_req("poll_control", Vec::new()), 4)
+                .status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "set_progress",
+                        vec![
+                            (String::from("state"), Value::Str(String::from("done"))),
+                            (String::from("percent"), Value::U64(100)),
+                            (String::from("message"), Value::Str(String::from("spoof"))),
+                        ]
+                    ),
+                    5
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+
+        // Invalid plans (empty, missing '=', NUL byte) and invalid power actions rejected.
+        for bad_plan in ["", "no_equals_here", "disk_driver=ahci\0bad"] {
+            assert_eq!(
+                engine
+                    .handle_call(
+                        WIZARD,
+                        &sys_req(
+                            "install_start",
+                            vec![(String::from("plan"), Value::Str(String::from(bad_plan)))]
+                        ),
+                        6
+                    )
+                    .status,
+                Err(RBusError::Invalid)
+            );
+        }
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "power",
+                        vec![(String::from("action"), Value::Str(String::from("halt")))]
+                    ),
+                    7
+                )
+                .status,
+            Err(RBusError::Invalid)
+        );
+
+        // Valid install_start queues plan; duplicate while running returns Conflict.
+        let secret_plan = "disk_driver=nvme\nvault_pass=UltraSecretQaPass!\n";
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "install_start",
+                        vec![(String::from("plan"), Value::Str(String::from(secret_plan)))]
+                    ),
+                    8
+                )
+                .status,
+            Ok(())
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "install_start",
+                        vec![(String::from("plan"), Value::Str(String::from(secret_plan)))]
+                    ),
+                    9
+                )
+                .status,
+            Err(RBusError::Conflict)
+        );
+
+        // Failed install allows retry; completed install rejects re-install with Conflict.
+        assert_eq!(
+            engine
+                .handle_call(
+                    ADMIN,
+                    &sys_req(
+                        "set_progress",
+                        vec![
+                            (String::from("state"), Value::Str(String::from("failed"))),
+                            (String::from("percent"), Value::U64(0)),
+                            (
+                                String::from("message"),
+                                Value::Str(String::from("disk error"))
+                            ),
+                        ]
+                    ),
+                    10
+                )
+                .status,
+            Ok(())
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "install_start",
+                        vec![(String::from("plan"), Value::Str(String::from(secret_plan)))]
+                    ),
+                    11
+                )
+                .status,
+            Ok(())
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    ADMIN,
+                    &sys_req(
+                        "set_progress",
+                        vec![
+                            (String::from("state"), Value::Str(String::from("done"))),
+                            (String::from("percent"), Value::U64(100)),
+                            (String::from("message"), Value::Str(String::from("Done"))),
+                        ]
+                    ),
+                    12
+                )
+                .status,
+            Ok(())
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "install_start",
+                        vec![(String::from("plan"), Value::Str(String::from(secret_plan)))]
+                    ),
+                    13
+                )
+                .status,
+            Err(RBusError::Conflict)
+        );
+
+        // Security audit: `/var/audit.log` must NEVER contain the vault passphrase!
+        if let Some(audit_bytes) = engine.fs().files.get("/var/audit.log") {
+            let text = core::str::from_utf8(audit_bytes).unwrap();
+            assert!(!text.contains("UltraSecretQaPass!"));
+        }
+
+        // Empty idle `sys.poll_control` and `sys.install_status` must not append to `/var/audit.log`.
+        let before_len = engine.fs().files.get("/var/audit.log").map_or(0, Vec::len);
+        // Drain pending plan from the earlier install_start first.
+        let _ = engine.handle_call(ADMIN, &sys_req("poll_control", Vec::new()), 14);
+        let after_drain_len = engine.fs().files.get("/var/audit.log").map_or(0, Vec::len);
+        assert!(after_drain_len > before_len);
+        let idle_poll = engine.handle_call(ADMIN, &sys_req("poll_control", Vec::new()), 15);
+        assert_eq!(idle_poll.status, Ok(()));
+        assert_eq!(idle_poll.audit_seq, 0);
+        let idle_status = engine.handle_call(WIZARD, &sys_req("install_status", Vec::new()), 16);
+        assert_eq!(idle_status.status, Ok(()));
+        assert_eq!(idle_status.audit_seq, 0);
+        let after_idle_len = engine.fs().files.get("/var/audit.log").map_or(0, Vec::len);
+        assert_eq!(after_idle_len, after_drain_len);
     }
 }

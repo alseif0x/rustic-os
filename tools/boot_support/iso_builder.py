@@ -341,7 +341,7 @@ LIVE_ROOTFS_SIZE_MIB = 16
 LIVE_AUTOSTART_CFG = (
     "mode=live\n"
     "apps=install-gui\n"
-    "notify=RusticOS Live — Graphical Installer Ready\n"
+    "notify=RusticOS Live - Installer Ready\n"
 )
 
 INSTALLED_LIMINE_CONF = (

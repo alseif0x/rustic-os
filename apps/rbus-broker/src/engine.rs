@@ -1560,11 +1560,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         match outcome {
             Ok((new_version, payload, canonical_resource)) => {
-                // Skip audit persistence on empty idle `ui.poll_launch` polls so periodic
-                // supervisor taskbar polling never floods `/var/audit.log` or evicts entries.
-                let skip_idle_audit = req.service == "ui"
-                    && req.action == "poll_launch"
-                    && payload.get("has_launch").and_then(Value::as_bool) == Some(false);
+                // Skip audit persistence on empty idle high-frequency polls (`ui.poll_launch`,
+                // `ui.poll_event`, `sys.poll_control`, `sys.install_status`) so interactive GUI
+                // apps and supervisor never flood `/var/audit.log` with CoW commits while idle.
+                let skip_idle_audit = match (req.service.as_str(), req.action.as_str()) {
+                    ("ui", "poll_launch") => {
+                        payload.get("has_launch").and_then(Value::as_bool) == Some(false)
+                    }
+                    ("ui", "poll_event") => {
+                        payload.get("has_event").and_then(Value::as_bool) == Some(false)
+                    }
+                    ("sys", "poll_control") => {
+                        payload.get("has_install").and_then(Value::as_bool) == Some(false)
+                            && payload
+                                .get("power_action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                    }
+                    ("sys", "install_status") => true,
+                    _ => false,
+                };
                 let audit_detail = match consumed_approval_id {
                     Some(id) => format!("approved_id={id}"),
                     None => String::from("ok"),
