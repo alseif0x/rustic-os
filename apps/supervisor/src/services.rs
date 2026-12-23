@@ -2641,7 +2641,7 @@ fn launch_install_gui_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/install-gui.elf",
-            args: "win_x=230 win_y=110 win_w=820 win_h=560",
+            args: "win_x=210 win_y=110 win_w=860 win_h=560",
             grants: &grants,
             admin_rbus: false,
         },

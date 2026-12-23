@@ -1565,7 +1565,7 @@ impl Desktop {
         if self.notifications.is_empty() {
             return;
         }
-        let card_w: u32 = 288.min(self.surface.width().saturating_sub(24));
+        let card_w: u32 = 348.min(self.surface.width().saturating_sub(24));
         let card_h: u32 = 52;
         if card_w < 80 {
             return;
@@ -1578,6 +1578,7 @@ impl Desktop {
         for (idx, notif) in self.notifications.iter().enumerate() {
             let y = 12 + (idx as i32) * (card_h as i32 + 8);
             let rect = Rect::new(x, y, card_w, card_h);
+            let text_clip = Rect::new(x + 12, y, card_w.saturating_sub(22), card_h);
             self.surface.fill_rect(rect, bg);
             self.surface.fill_rect(Rect::new(x, y, 4, card_h), accent);
             self.surface.draw_rect_outline(rect, 1, border);
@@ -1587,7 +1588,7 @@ impl Desktop {
                 y + 8,
                 accent,
                 &notif.title,
-                Some(rect),
+                Some(text_clip),
             );
             let _ = draw_text(
                 &mut self.surface,
@@ -1595,7 +1596,7 @@ impl Desktop {
                 y + 28,
                 fg,
                 &notif.body,
-                Some(rect),
+                Some(text_clip),
             );
         }
     }

@@ -126,9 +126,10 @@ impl<S: BlitSink> CompositorService<S> {
         self.input_devices = count;
     }
 
-    /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`], enqueues emitted
-    /// semantic/close events, and blits dirty regions to the output sink.
-    pub fn handle_input_event(&mut self, event: InputEvent) {
+    /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`] and enqueues emitted
+    /// semantic/close events without immediately blitting, allowing hardware input bursts to
+    /// coalesce into a single dirty-rect blit pass.
+    fn handle_input_event_deferred(&mut self, event: InputEvent) {
         let outcomes = self.desktop.handle_input(event);
         for outcome in outcomes {
             match outcome {
@@ -177,12 +178,17 @@ impl<S: BlitSink> CompositorService<S> {
                 | DesktopOutcome::WindowActivated(_) => {}
             }
         }
+    }
+
+    /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`], enqueues emitted
+    /// semantic/close events, and blits dirty regions to the output sink.
+    pub fn handle_input_event(&mut self, event: InputEvent) {
+        self.handle_input_event_deferred(event);
         self.render_and_blit();
     }
 
-    /// Processes one raw Linux evdev `(ev_type, code, value)` packet from `virtio-input-drv`,
-    /// batching `ABS_X` + `ABS_Y` across `EV_SYN` into single diagonal pointer moves.
-    pub fn handle_raw_evdev(&mut self, ev_type: u16, code: u16, value: u32) {
+    /// Processes one raw Linux evdev `(ev_type, code, value)` packet without immediate blit.
+    pub fn handle_raw_evdev_deferred(&mut self, ev_type: u16, code: u16, value: u32) {
         self.events_received = self.events_received.saturating_add(1);
         if ev_type == EV_ABS {
             if code == ABS_X {
@@ -197,7 +203,7 @@ impl<S: BlitSink> CompositorService<S> {
         if ev_type == EV_SYN {
             if self.abs_pending {
                 self.abs_pending = false;
-                self.handle_input_event(InputEvent::PointerMoveAbs {
+                self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
                     x_norm: self.abs_x,
                     y_norm: self.abs_y,
                 });
@@ -206,14 +212,21 @@ impl<S: BlitSink> CompositorService<S> {
         }
         if self.abs_pending {
             self.abs_pending = false;
-            self.handle_input_event(InputEvent::PointerMoveAbs {
+            self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
                 x_norm: self.abs_x,
                 y_norm: self.abs_y,
             });
         }
         if let Some(ev) = decode_evdev(ev_type, code, value) {
-            self.handle_input_event(ev);
+            self.handle_input_event_deferred(ev);
         }
+    }
+
+    /// Processes one raw Linux evdev `(ev_type, code, value)` packet from `virtio-input-drv`,
+    /// batching `ABS_X` + `ABS_Y` across `EV_SYN` into single diagonal pointer moves.
+    pub fn handle_raw_evdev(&mut self, ev_type: u16, code: u16, value: u32) {
+        self.handle_raw_evdev_deferred(ev_type, code, value);
+        self.render_and_blit();
     }
 
     fn record_closed_event(&mut self, win_id: WindowId, owner_pid: u64, ev: ActionEvent) {
@@ -676,7 +689,7 @@ impl<S: BlitSink> CompositorService<S> {
             Err(status) => return Reply::error(status),
         };
 
-        let tree = if nodes.is_empty() {
+        let mut tree = if nodes.is_empty() {
             SemanticTree::for_window(win_title, client_rect)
         } else {
             let root = nodes
@@ -685,6 +698,35 @@ impl<S: BlitSink> CompositorService<S> {
                 .map_or(nodes[0].id, |n| n.id);
             SemanticTree { root, nodes }
         };
+
+        // Preserve live `TextInput` buffers and keyboard focus while the app still has unconsumed
+        // `focus` or `set_value` events queued, preventing a stale `set_scene` from overwriting
+        // newer keystrokes or stealing focus back to the previous field (e.g. from password -> user).
+        if let Some(pending) = self.events.get(&window_id)
+            && let Some(old_win) = self.desktop.window(window_id)
+        {
+            let mut preserve_focus = false;
+            for ev in pending {
+                if ev.action == "focus" {
+                    preserve_focus = true;
+                } else if ev.action == "set_value" {
+                    preserve_focus = true;
+                    if let Some(old_node) = old_win.tree.get(ev.node_id)
+                        && old_node.role == rustic_ui::Role::TextInput
+                        && let Some(new_node) = tree.get_mut(ev.node_id)
+                        && new_node.role == rustic_ui::Role::TextInput
+                    {
+                        new_node.value = old_node.value.clone();
+                    }
+                }
+            }
+            if preserve_focus
+                && let Some(old_focused) = old_win.tree.focused_node()
+                && tree.get(old_focused).is_some()
+            {
+                tree.set_focus(old_focused);
+            }
+        }
 
         let mut replaced_chars: u64 = 0;
         if !cmds.is_empty() {
@@ -1276,16 +1318,18 @@ mod guest {
 
         loop {
             let mut input_dead = false;
+            let mut got_input = false;
             if let Some(ref mut input) = input_client {
                 for _ in 0..8 {
                     match input.poll() {
                         Ok((0, _)) => break,
                         Ok((count, packed)) => {
+                            got_input = true;
                             for &raw in &packed[..count] {
                                 let ev_type = (raw & 0xffff) as u16;
                                 let code = ((raw >> 16) & 0xffff) as u16;
                                 let value = (raw >> 32) as u32;
-                                service.handle_raw_evdev(ev_type, code, value);
+                                service.handle_raw_evdev_deferred(ev_type, code, value);
                             }
                             if count < 6 {
                                 break;
@@ -1297,6 +1341,9 @@ mod guest {
                         }
                     }
                 }
+            }
+            if got_input {
+                service.render_and_blit();
             }
             if input_dead && let Some(dead) = input_client.take() {
                 let _ = dead.endpoint.close();
@@ -2065,5 +2112,221 @@ mod tests {
         // Semantic tree was preserved untouched (Submit button still present and actionable).
         let tree = svc.desktop().window(win_id).unwrap().tree.get(1).unwrap();
         assert_eq!(tree.name, "Submit");
+    }
+
+    #[test]
+    fn set_scene_preserves_inflight_text_input_while_set_value_events_queued() {
+        let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+        let mut vmo = vec![0u8; 64 * 1024];
+
+        let title = b"InputRace";
+        vmo[..title.len()].copy_from_slice(title);
+        let open = svc.dispatch(
+            Request::OpenWindow {
+                owner_pid: 42,
+                title_offset: 0,
+                title_len: title.len() as u64,
+                bounds: Rect::new(20, 20, 360, 200),
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(open.status, UI_STATUS_OK);
+        let win_id = open.w1 as u32;
+
+        let make_scene = |val: &str| {
+            let mut root =
+                SemanticNode::new(0, Role::Window, "InputRace", Rect::new(0, 0, 356, 172));
+            root.children = vec![10];
+            let mut input =
+                SemanticNode::new(10, Role::TextInput, "Field", Rect::new(10, 10, 200, 28));
+            input.focused = true;
+            input.value = String::from(val);
+            input.actions = vec![String::from("focus"), String::from("set_value")];
+            encode_scene(&[root, input], &[]).unwrap()
+        };
+
+        let s0 = make_scene("");
+        vmo[..s0.len()].copy_from_slice(&s0);
+        assert_eq!(
+            svc.dispatch(
+                Request::SetScene {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    in_offset: 0,
+                    in_len: s0.len() as u64,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+
+        // User types "hi" rapidly via hardware evdev (EV_KEY=1, KEY_H=35, KEY_I=23).
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 35, 1);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 35, 0);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 23, 1);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 23, 0);
+
+        // App consumes only the first event ("h") and pushes a stale set_scene("h")
+        // while "hi" is still queued in `self.events`.
+        let p1 = svc.dispatch(
+            Request::PollEvent {
+                window_id: win_id,
+                caller_pid: 42,
+                is_admin: false,
+                out_offset: 0,
+                out_cap: 1024,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(p1.status, UI_STATUS_OK);
+        assert_eq!(p1.w1, 1);
+
+        let s1 = make_scene("h");
+        vmo[..s1.len()].copy_from_slice(&s1);
+        assert_eq!(
+            svc.dispatch(
+                Request::SetScene {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    in_offset: 0,
+                    in_len: s1.len() as u64,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+
+        // User types 'a' (KEY_A=30) before app drains "hi": must become "hia", NOT "ha"!
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 30, 1);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 30, 0);
+
+        let cur_val = &svc
+            .desktop()
+            .window(win_id)
+            .unwrap()
+            .tree
+            .get(10)
+            .unwrap()
+            .value;
+        assert_eq!(cur_val, "hia");
+
+        // Once app drains all queued events, an explicit set_scene("") clears normally.
+        loop {
+            let p = svc.dispatch(
+                Request::PollEvent {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    out_offset: 0,
+                    out_cap: 1024,
+                },
+                Some(&mut vmo),
+            );
+            if p.w1 == 0 {
+                break;
+            }
+        }
+        let s_clear = make_scene("");
+        vmo[..s_clear.len()].copy_from_slice(&s_clear);
+        assert_eq!(
+            svc.dispatch(
+                Request::SetScene {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    in_offset: 0,
+                    in_len: s_clear.len() as u64,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        assert_eq!(
+            svc.desktop()
+                .window(win_id)
+                .unwrap()
+                .tree
+                .get(10)
+                .unwrap()
+                .value,
+            ""
+        );
+
+        // Focus-stealing regression: clicking field 11 queues `focus(11)`; a stale `set_scene`
+        // still marking field 10 focused must NOT pull focus back to field 10 while `focus(11)`
+        // is unconsumed in `self.events`.
+        let make_two_fields = |focused_id: u32, v10: &str, v11: &str| {
+            let mut root =
+                SemanticNode::new(0, Role::Window, "InputRace", Rect::new(0, 0, 356, 172));
+            root.children = vec![10, 11];
+            let mut f10 =
+                SemanticNode::new(10, Role::TextInput, "User", Rect::new(10, 10, 200, 28));
+            f10.focused = focused_id == 10;
+            f10.value = String::from(v10);
+            f10.actions = vec![String::from("focus"), String::from("set_value")];
+            let mut f11 =
+                SemanticNode::new(11, Role::TextInput, "Pass", Rect::new(10, 50, 200, 28));
+            f11.focused = focused_id == 11;
+            f11.value = String::from(v11);
+            f11.actions = vec![String::from("focus"), String::from("set_value")];
+            encode_scene(&[root, f10, f11], &[]).unwrap()
+        };
+        let s_two = make_two_fields(10, "alice", "");
+        vmo[..s_two.len()].copy_from_slice(&s_two);
+        assert_eq!(
+            svc.dispatch(
+                Request::SetScene {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    in_offset: 0,
+                    in_len: s_two.len() as u64,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        // Dispatch focus to field 11 (simulating mouse click on password input).
+        let focus_bytes = encode_action_payload("focus", "").unwrap();
+        vmo[..focus_bytes.len()].copy_from_slice(&focus_bytes);
+        let _ = svc.dispatch(
+            Request::DispatchAction {
+                window_id: win_id,
+                node_id: 11,
+                in_offset: 0,
+                in_len: focus_bytes.len() as u64,
+            },
+            Some(&mut vmo),
+        );
+        // Stale set_scene arrives still marking field 10 focused before app polls `focus(11)`.
+        let s_stale = make_two_fields(10, "alice", "");
+        vmo[..s_stale.len()].copy_from_slice(&s_stale);
+        assert_eq!(
+            svc.dispatch(
+                Request::SetScene {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    in_offset: 0,
+                    in_len: s_stale.len() as u64,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        // Typing 'a' MUST go to field 11 ("Pass"), NEVER back into field 10 ("User")!
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 30, 1);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 30, 0);
+        let win = svc.desktop().window(win_id).unwrap();
+        assert_eq!(win.tree.focused_node(), Some(11));
+        assert_eq!(win.tree.get(10).unwrap().value, "alice");
+        assert_eq!(win.tree.get(11).unwrap().value, "a");
     }
 }
