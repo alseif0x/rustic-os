@@ -40,8 +40,10 @@ pub use crate::frame::{
     parse_tcp, parse_udp, transport_checksum,
 };
 pub use crate::http::{
-    HttpMethod, HttpRequest, HttpResponse, ParsedUrl, encode_http_request, parse_http_response,
-    parse_http_response_streaming, parse_url, resolve_redirect, validate_redirect,
+    HttpMethod, HttpRequest, HttpResponse, ParsedUrl, encode_http_request,
+    extract_content_disposition_filename, parse_http_response, parse_http_response_streaming,
+    parse_url, resolve_redirect, resolve_redirect_from, resolve_redirect_with_ip,
+    validate_redirect,
 };
 pub use crate::inflate::{
     InflateError, adler32, crc32_ieee, inflate_gzip, inflate_raw, inflate_zlib,

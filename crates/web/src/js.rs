@@ -46,6 +46,11 @@ impl fmt::Display for JsError {
 
 impl core::error::Error for JsError {}
 
+/// Maximum number of `Map` or `Set` collections allocated per runtime.
+const MAX_COLLECTIONS: usize = 128;
+/// Maximum entries permitted in a single `Map` or `Set` collection.
+const MAX_COLLECTION_ENTRIES: usize = 512;
+
 /// Runtime value in the sandboxed JavaScript subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsValue {
@@ -59,14 +64,40 @@ pub enum JsValue {
     Document,
     Json,
     LocalStorage,
+    PromiseCtor,
+    ObjectCtor,
+    ArrayCtor,
+    MapCtor,
+    SetCtor,
+    Map(usize),
+    Set(usize),
     Element(NodeId),
     ClassList(NodeId),
+    Dataset(NodeId),
     Function(usize),
-    Promise(Box<JsValue>),
+    NativeResolver { cell: usize, is_resolve: bool },
+    Promise { resolved: bool, value: Box<JsValue> },
     Response { status: i64, body: String },
 }
 
 impl JsValue {
+    fn promise_resolved(val: Self) -> Self {
+        match val {
+            p @ Self::Promise { .. } => p,
+            other => Self::Promise {
+                resolved: true,
+                value: Box::new(other),
+            },
+        }
+    }
+
+    fn promise_rejected(reason: Self) -> Self {
+        Self::Promise {
+            resolved: false,
+            value: Box::new(reason),
+        }
+    }
+
     fn is_truthy(&self) -> bool {
         match self {
             Self::Undefined | Self::Null => false,
@@ -78,10 +109,19 @@ impl JsValue {
             | Self::Document
             | Self::Json
             | Self::LocalStorage
+            | Self::PromiseCtor
+            | Self::ObjectCtor
+            | Self::ArrayCtor
+            | Self::MapCtor
+            | Self::SetCtor
+            | Self::Map(_)
+            | Self::Set(_)
             | Self::Element(_)
             | Self::ClassList(_)
+            | Self::Dataset(_)
             | Self::Function(_)
-            | Self::Promise(_)
+            | Self::NativeResolver { .. }
+            | Self::Promise { .. }
             | Self::Response { .. } => true,
         }
     }
@@ -102,11 +142,48 @@ impl JsValue {
             Self::Document => String::from("[object Document]"),
             Self::Json => String::from("[object JSON]"),
             Self::LocalStorage => String::from("[object Storage]"),
+            Self::PromiseCtor => String::from("function Promise()"),
+            Self::ObjectCtor => String::from("function Object()"),
+            Self::ArrayCtor => String::from("function Array()"),
+            Self::MapCtor => String::from("function Map()"),
+            Self::SetCtor => String::from("function Set()"),
+            Self::Map(_) => String::from("[object Map]"),
+            Self::Set(_) => String::from("[object Set]"),
             Self::Element(_) => String::from("[object Element]"),
             Self::ClassList(_) => String::from("[object DOMTokenList]"),
-            Self::Function(_) => String::from("[function]"),
-            Self::Promise(_) => String::from("[object Promise]"),
+            Self::Dataset(_) => String::from("[object DOMStringMap]"),
+            Self::Function(_) | Self::NativeResolver { .. } => String::from("[function]"),
+            Self::Promise { .. } => String::from("[object Promise]"),
             Self::Response { .. } => String::from("[object Response]"),
+        }
+    }
+
+    fn js_typeof(&self) -> &'static str {
+        match self {
+            Self::Undefined => "undefined",
+            Self::Bool(_) => "boolean",
+            Self::Number(_) => "number",
+            Self::Str(_) => "string",
+            Self::Function(_)
+            | Self::NativeResolver { .. }
+            | Self::PromiseCtor
+            | Self::ObjectCtor
+            | Self::ArrayCtor
+            | Self::MapCtor
+            | Self::SetCtor => "function",
+            Self::Null
+            | Self::Array(_)
+            | Self::Object(_)
+            | Self::Document
+            | Self::Json
+            | Self::LocalStorage
+            | Self::Map(_)
+            | Self::Set(_)
+            | Self::Element(_)
+            | Self::ClassList(_)
+            | Self::Dataset(_)
+            | Self::Promise { .. }
+            | Self::Response { .. } => "object",
         }
     }
 
@@ -121,10 +198,19 @@ impl JsValue {
             | Self::Document
             | Self::Json
             | Self::LocalStorage
+            | Self::PromiseCtor
+            | Self::ObjectCtor
+            | Self::ArrayCtor
+            | Self::MapCtor
+            | Self::SetCtor
+            | Self::Map(_)
+            | Self::Set(_)
             | Self::Element(_)
             | Self::ClassList(_)
+            | Self::Dataset(_)
             | Self::Function(_)
-            | Self::Promise(_)
+            | Self::NativeResolver { .. }
+            | Self::Promise { .. }
             | Self::Response { .. } => 0,
         }
     }
@@ -147,6 +233,26 @@ impl JsValue {
     }
 }
 
+enum ExecErr {
+    Js(JsError),
+    Throw(JsValue),
+}
+
+impl From<JsError> for ExecErr {
+    fn from(err: JsError) -> Self {
+        Self::Js(err)
+    }
+}
+
+impl ExecErr {
+    fn into_js_error(self) -> JsError {
+        match self {
+            Self::Js(err) => err,
+            Self::Throw(val) => JsError::Runtime(val.to_js_string()),
+        }
+    }
+}
+
 type EnvId = usize;
 
 #[derive(Clone, Debug)]
@@ -160,6 +266,7 @@ struct JsFunction {
     params: Vec<String>,
     body: Vec<Stmt>,
     env: EnvId,
+    is_async: bool,
 }
 
 /// Persistent sandboxed JavaScript runtime attached to a single page/tab.
@@ -169,17 +276,26 @@ pub struct JsRuntime {
     functions: Vec<JsFunction>,
     click_listeners: BTreeMap<NodeId, Vec<usize>>,
     storage: BTreeMap<String, String>,
+    maps: Vec<Vec<(String, JsValue)>>,
+    sets: Vec<Vec<JsValue>>,
+    promise_cells: Vec<Option<(bool, JsValue)>>,
     steps: usize,
     call_depth: usize,
 }
 
 impl JsRuntime {
-    /// Creates a new runtime with an empty global environment containing `document`, `JSON`, and `localStorage`.
+    /// Creates a new runtime with globals: `document`, `JSON`, `localStorage`,
+    /// `Promise`, `Object`, `Array`, `Map`, and `Set`.
     pub fn new() -> Self {
         let mut globals = BTreeMap::new();
         globals.insert(String::from("document"), JsValue::Document);
         globals.insert(String::from("JSON"), JsValue::Json);
         globals.insert(String::from("localStorage"), JsValue::LocalStorage);
+        globals.insert(String::from("Promise"), JsValue::PromiseCtor);
+        globals.insert(String::from("Object"), JsValue::ObjectCtor);
+        globals.insert(String::from("Array"), JsValue::ArrayCtor);
+        globals.insert(String::from("Map"), JsValue::MapCtor);
+        globals.insert(String::from("Set"), JsValue::SetCtor);
         Self {
             envs: vec![EnvFrame {
                 parent: None,
@@ -188,6 +304,9 @@ impl JsRuntime {
             functions: Vec::new(),
             click_listeners: BTreeMap::new(),
             storage: BTreeMap::new(),
+            maps: Vec::new(),
+            sets: Vec::new(),
+            promise_cells: Vec::new(),
             steps: 0,
             call_depth: 0,
         }
@@ -211,7 +330,10 @@ impl JsRuntime {
         let stmts = Parser::new(&tokens).parse_program()?;
         self.hoist_functions(&stmts, 0);
         let mut slot: Option<&mut (dyn JsFetchHandler + 'a)> = fetcher.take();
-        match self.exec_block_in_env(&stmts, 0, dom, &mut slot)? {
+        match self
+            .exec_block_in_env(&stmts, 0, dom, &mut slot)
+            .map_err(ExecErr::into_js_error)?
+        {
             Flow::Normal | Flow::Return(_) | Flow::Break | Flow::Continue => Ok(()),
         }
     }
@@ -244,7 +366,9 @@ impl JsRuntime {
                 let env = self.push_env(0);
                 self.declare_var(env, "this", JsValue::Element(node_id));
                 self.hoist_functions(&stmts, env);
-                let _ = self.exec_block_in_env(&stmts, env, dom, &mut slot)?;
+                let _ = self
+                    .exec_block_in_env(&stmts, env, dom, &mut slot)
+                    .map_err(ExecErr::into_js_error)?;
             }
         }
 
@@ -255,7 +379,9 @@ impl JsRuntime {
             .unwrap_or_default();
         for fn_id in listener_ids {
             ran = true;
-            let _ = self.call_function(fn_id, &[JsValue::Element(node_id)], dom, &mut slot)?;
+            let _ = self
+                .call_function(fn_id, &[JsValue::Element(node_id)], dom, &mut slot)
+                .map_err(ExecErr::into_js_error)?;
         }
 
         Ok(ran)
@@ -329,12 +455,19 @@ impl JsRuntime {
 
     fn hoist_functions(&mut self, stmts: &[Stmt], env: EnvId) {
         for stmt in stmts {
-            if let Stmt::FunctionDecl { name, params, body } = stmt {
+            if let Stmt::FunctionDecl {
+                name,
+                params,
+                body,
+                is_async,
+            } = stmt
+            {
                 let fn_id = self.functions.len();
                 self.functions.push(JsFunction {
                     params: params.clone(),
                     body: body.clone(),
                     env,
+                    is_async: *is_async,
                 });
                 self.declare_var(env, name, JsValue::Function(fn_id));
             }
@@ -347,7 +480,7 @@ impl JsRuntime {
         env: EnvId,
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<Flow, JsError> {
+    ) -> Result<Flow, ExecErr> {
         for stmt in stmts {
             let flow = self.exec_stmt(stmt, env, dom, fetcher)?;
             if !matches!(flow, Flow::Normal) {
@@ -363,7 +496,7 @@ impl JsRuntime {
         env: EnvId,
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<Flow, JsError> {
+    ) -> Result<Flow, ExecErr> {
         self.tick()?;
         match stmt {
             Stmt::Empty => Ok(Flow::Normal),
@@ -377,12 +510,18 @@ impl JsRuntime {
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::FunctionDecl { name, params, body } => {
+            Stmt::FunctionDecl {
+                name,
+                params,
+                body,
+                is_async,
+            } => {
                 let fn_id = self.functions.len();
                 self.functions.push(JsFunction {
                     params: params.clone(),
                     body: body.clone(),
                     env,
+                    is_async: *is_async,
                 });
                 self.declare_var(env, name, JsValue::Function(fn_id));
                 Ok(Flow::Normal)
@@ -450,6 +589,92 @@ impl JsRuntime {
                 }
                 Ok(Flow::Normal)
             }
+            Stmt::ForOf {
+                binding,
+                iterable,
+                body,
+            } => {
+                let iter_val = self.eval_expr(iterable, env, dom, fetcher)?;
+                let items = self.iterable_to_vec(&iter_val);
+                for item in items {
+                    self.tick()?;
+                    let iter_env = self.push_env(env);
+                    match binding {
+                        ForOfBinding::Ident(name) => self.declare_var(iter_env, name, item),
+                        ForOfBinding::Pair(k_name, v_name) => {
+                            let (k, v) = match item {
+                                JsValue::Array(ref pair) => (
+                                    pair.first().cloned().unwrap_or(JsValue::Undefined),
+                                    pair.get(1).cloned().unwrap_or(JsValue::Undefined),
+                                ),
+                                other => (other, JsValue::Undefined),
+                            };
+                            self.declare_var(iter_env, k_name, k);
+                            self.declare_var(iter_env, v_name, v);
+                        }
+                    }
+                    match self.exec_stmt(body, iter_env, dom, fetcher)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => break,
+                        ret @ Flow::Return(_) => return Ok(ret),
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Try {
+                try_body,
+                catch_param,
+                catch_body,
+                finally_body,
+            } => {
+                let try_env = self.push_env(env);
+                self.hoist_functions(try_body, try_env);
+                let mut res = self.exec_block_in_env(try_body, try_env, dom, fetcher);
+                if let Err(err) = res {
+                    match err {
+                        ExecErr::Js(JsError::BudgetExceeded | JsError::Syntax(_)) => {
+                            return Err(err);
+                        }
+                        ExecErr::Throw(val) => {
+                            if let Some(cb) = catch_body {
+                                let catch_env = self.push_env(env);
+                                if let Some(param) = catch_param {
+                                    self.declare_var(catch_env, param, val);
+                                }
+                                self.hoist_functions(cb, catch_env);
+                                res = self.exec_block_in_env(cb, catch_env, dom, fetcher);
+                            } else {
+                                res = Err(ExecErr::Throw(val));
+                            }
+                        }
+                        ExecErr::Js(JsError::Runtime(msg)) => {
+                            if let Some(cb) = catch_body {
+                                let catch_env = self.push_env(env);
+                                if let Some(param) = catch_param {
+                                    self.declare_var(catch_env, param, JsValue::Str(msg));
+                                }
+                                self.hoist_functions(cb, catch_env);
+                                res = self.exec_block_in_env(cb, catch_env, dom, fetcher);
+                            } else {
+                                res = Err(ExecErr::Js(JsError::Runtime(msg)));
+                            }
+                        }
+                    }
+                }
+                if let Some(fb) = finally_body {
+                    let fin_env = self.push_env(env);
+                    self.hoist_functions(fb, fin_env);
+                    let fin_flow = self.exec_block_in_env(fb, fin_env, dom, fetcher)?;
+                    if !matches!(fin_flow, Flow::Normal) {
+                        return Ok(fin_flow);
+                    }
+                }
+                res
+            }
+            Stmt::Throw(expr) => {
+                let val = self.eval_expr(expr, env, dom, fetcher)?;
+                Err(ExecErr::Throw(val))
+            }
             Stmt::Return(expr) => {
                 let val = match expr {
                     Some(e) => self.eval_expr(e, env, dom, fetcher)?,
@@ -466,17 +691,49 @@ impl JsRuntime {
         }
     }
 
+    fn iterable_to_vec(&self, val: &JsValue) -> Vec<JsValue> {
+        match val {
+            JsValue::Array(items) => items.clone(),
+            JsValue::Set(id) => self.sets.get(*id).cloned().unwrap_or_default(),
+            JsValue::Map(id) => self
+                .maps
+                .get(*id)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|(k, v)| JsValue::Array(vec![JsValue::Str(k.clone()), v.clone()]))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            JsValue::Str(s) => s.chars().map(|c| JsValue::Str(c.to_string())).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn eval_expr<'a>(
         &mut self,
         expr: &Expr,
         env: EnvId,
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, ExecErr> {
         self.tick()?;
         match expr {
             Expr::Literal(val) => Ok(val.clone()),
             Expr::Ident(name) => Ok(self.get_var(env, name)),
+            Expr::Template(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        TemplateExprPart::Lit(s) => out.push_str(s),
+                        TemplateExprPart::Expr(e) => {
+                            let v = self.eval_expr(e, env, dom, fetcher)?;
+                            out.push_str(&v.to_js_string());
+                        }
+                    }
+                }
+                Ok(JsValue::Str(out))
+            }
             Expr::ArrayLit(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
@@ -492,14 +749,41 @@ impl JsRuntime {
                 }
                 Ok(JsValue::Object(map))
             }
-            Expr::Function { params, body } => {
+            Expr::Function {
+                params,
+                body,
+                is_async,
+            } => {
                 let fn_id = self.functions.len();
                 self.functions.push(JsFunction {
                     params: params.clone(),
                     body: body.clone(),
                     env,
+                    is_async: *is_async,
                 });
                 Ok(JsValue::Function(fn_id))
+            }
+            Expr::Await(inner) => {
+                let val = self.eval_expr(inner, env, dom, fetcher)?;
+                match val {
+                    JsValue::Promise {
+                        resolved: true,
+                        value,
+                    } => Ok(*value),
+                    JsValue::Promise {
+                        resolved: false,
+                        value,
+                    } => Err(ExecErr::Throw(*value)),
+                    other => Ok(other),
+                }
+            }
+            Expr::New { callee, args } => {
+                let ctor = self.eval_expr(callee, env, dom, fetcher)?;
+                let mut eval_args = Vec::with_capacity(args.len());
+                for arg_expr in args {
+                    eval_args.push(self.eval_expr(arg_expr, env, dom, fetcher)?);
+                }
+                self.construct_new(&ctor, &eval_args, dom, fetcher)
             }
             Expr::Unary { op, operand } => {
                 let v = self.eval_expr(operand, env, dom, fetcher)?;
@@ -507,6 +791,7 @@ impl JsRuntime {
                     UnaryOp::Not => Ok(JsValue::Bool(!v.is_truthy())),
                     UnaryOp::Neg => Ok(JsValue::Number(v.to_i64().wrapping_neg())),
                     UnaryOp::Pos => Ok(JsValue::Number(v.to_i64())),
+                    UnaryOp::Typeof => Ok(JsValue::Str(String::from(v.js_typeof()))),
                 }
             }
             Expr::Update {
@@ -533,14 +818,138 @@ impl JsRuntime {
             }
             Expr::Member { object, property } => {
                 let obj = self.eval_expr(object, env, dom, fetcher)?;
-                Ok(read_property(&obj, property, dom))
+                Ok(self.read_property_rt(&obj, property, dom))
             }
             Expr::Index { object, index } => {
                 let obj = self.eval_expr(object, env, dom, fetcher)?;
                 let idx = self.eval_expr(index, env, dom, fetcher)?;
-                Ok(read_index(&obj, &idx, dom))
+                Ok(self.read_index_rt(&obj, &idx, dom))
             }
             Expr::Call { callee, args } => self.eval_call(callee, args, env, dom, fetcher),
+        }
+    }
+
+    fn construct_new<'a>(
+        &mut self,
+        ctor: &JsValue,
+        args: &[JsValue],
+        dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Result<JsValue, ExecErr> {
+        match ctor {
+            JsValue::MapCtor => {
+                if self.maps.len() >= MAX_COLLECTIONS {
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "Map allocation limit exceeded",
+                    ))));
+                }
+                let mut entries: Vec<(String, JsValue)> = Vec::new();
+                if let Some(init) = args.first() {
+                    for pair in self.iterable_to_vec(init) {
+                        if let JsValue::Array(kv) = pair
+                            && let Some(k_val) = kv.first()
+                        {
+                            let k = k_val.to_js_string();
+                            let v = kv.get(1).cloned().unwrap_or(JsValue::Undefined);
+                            if let Some((_, existing)) = entries.iter_mut().find(|(ek, _)| ek == &k)
+                            {
+                                *existing = v;
+                            } else if entries.len() < MAX_COLLECTION_ENTRIES {
+                                entries.push((k, v));
+                            }
+                        }
+                    }
+                }
+                let id = self.maps.len();
+                self.maps.push(entries);
+                Ok(JsValue::Map(id))
+            }
+            JsValue::SetCtor => {
+                if self.sets.len() >= MAX_COLLECTIONS {
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "Set allocation limit exceeded",
+                    ))));
+                }
+                let mut items: Vec<JsValue> = Vec::new();
+                if let Some(init) = args.first() {
+                    for item in self.iterable_to_vec(init) {
+                        if !items.contains(&item) && items.len() < MAX_COLLECTION_ENTRIES {
+                            items.push(item);
+                        }
+                    }
+                }
+                let id = self.sets.len();
+                self.sets.push(items);
+                Ok(JsValue::Set(id))
+            }
+            JsValue::PromiseCtor => {
+                let Some(JsValue::Function(exec_fn)) = args.first() else {
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "Promise constructor requires an executor function",
+                    ))));
+                };
+                if self.promise_cells.len() >= MAX_COLLECTIONS {
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "Promise allocation limit exceeded",
+                    ))));
+                }
+                let cell = self.promise_cells.len();
+                self.promise_cells.push(None);
+                let resolve_fn = JsValue::NativeResolver {
+                    cell,
+                    is_resolve: true,
+                };
+                let reject_fn = JsValue::NativeResolver {
+                    cell,
+                    is_resolve: false,
+                };
+                match self.call_function(*exec_fn, &[resolve_fn, reject_fn], dom, fetcher) {
+                    Ok(_) => {}
+                    Err(ExecErr::Throw(err_val)) => {
+                        if self.promise_cells[cell].is_none() {
+                            self.promise_cells[cell] = Some((false, err_val));
+                        }
+                    }
+                    Err(ExecErr::Js(JsError::Runtime(msg))) => {
+                        if self.promise_cells[cell].is_none() {
+                            self.promise_cells[cell] = Some((false, JsValue::Str(msg)));
+                        }
+                    }
+                    Err(fatal) => return Err(fatal),
+                }
+                match self.promise_cells[cell].take() {
+                    Some((true, val)) => Ok(JsValue::promise_resolved(val)),
+                    Some((false, reason)) => Ok(JsValue::promise_rejected(reason)),
+                    None => Ok(JsValue::promise_resolved(JsValue::Undefined)),
+                }
+            }
+            _ => Err(ExecErr::Js(JsError::Runtime(String::from(
+                "target is not a constructor",
+            )))),
+        }
+    }
+
+    fn read_property_rt(&self, obj: &JsValue, property: &str, dom: &Dom) -> JsValue {
+        match obj {
+            JsValue::Map(id) if property == "size" => {
+                JsValue::Number(self.maps.get(*id).map_or(0, Vec::len) as i64)
+            }
+            JsValue::Set(id) if property == "size" => {
+                JsValue::Number(self.sets.get(*id).map_or(0, Vec::len) as i64)
+            }
+            _ => read_property(obj, property, dom),
+        }
+    }
+
+    fn read_index_rt(&self, obj: &JsValue, idx: &JsValue, dom: &Dom) -> JsValue {
+        match obj {
+            JsValue::Dataset(node_id) => {
+                let attr = camel_to_data_attr(&idx.to_js_string());
+                dom.attr(*node_id, &attr)
+                    .map(|v| JsValue::Str(v.to_string()))
+                    .unwrap_or(JsValue::Undefined)
+            }
+            _ => read_index(obj, idx, dom),
         }
     }
 
@@ -552,7 +961,7 @@ impl JsRuntime {
         env: EnvId,
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, ExecErr> {
         match target {
             AssignTarget::Ident(name) => {
                 let old = self.get_var(env, name).to_i64();
@@ -562,7 +971,7 @@ impl JsRuntime {
             }
             AssignTarget::Member { object, property } => {
                 let obj = self.eval_expr(object, env, dom, fetcher)?;
-                let old = read_property(&obj, property, dom).to_i64();
+                let old = self.read_property_rt(&obj, property, dom).to_i64();
                 let new_val = old.wrapping_add(delta);
                 write_property(&obj, property, &JsValue::Number(new_val), dom)?;
                 Ok(JsValue::Number(if prefix { new_val } else { old }))
@@ -570,9 +979,9 @@ impl JsRuntime {
             AssignTarget::Index { object, index } => {
                 let obj = self.eval_expr(object, env, dom, fetcher)?;
                 let idx = self.eval_expr(index, env, dom, fetcher)?;
-                let old = read_index(&obj, &idx, dom).to_i64();
+                let old = self.read_index_rt(&obj, &idx, dom).to_i64();
                 let new_val = old.wrapping_add(delta);
-                self.write_index_target(object, &idx, JsValue::Number(new_val), env)?;
+                self.write_index_target(object, &idx, JsValue::Number(new_val), env, dom)?;
                 Ok(JsValue::Number(if prefix { new_val } else { old }))
             }
         }
@@ -586,7 +995,7 @@ impl JsRuntime {
         env: EnvId,
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, ExecErr> {
         match op {
             BinaryOp::And => {
                 let lv = self.eval_expr(left, env, dom, fetcher)?;
@@ -615,14 +1024,18 @@ impl JsRuntime {
             BinaryOp::Div => {
                 let denom = rv.to_i64();
                 if denom == 0 {
-                    return Err(JsError::Runtime(String::from("division by zero")));
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "division by zero",
+                    ))));
                 }
                 Ok(JsValue::Number(lv.to_i64().wrapping_div(denom)))
             }
             BinaryOp::Rem => {
                 let denom = rv.to_i64();
                 if denom == 0 {
-                    return Err(JsError::Runtime(String::from("remainder by zero")));
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "remainder by zero",
+                    ))));
                 }
                 Ok(JsValue::Number(lv.to_i64().wrapping_rem(denom)))
             }
@@ -646,7 +1059,7 @@ impl JsRuntime {
         env: EnvId,
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, ExecErr> {
         let rhs = self.eval_expr(value_expr, env, dom, fetcher)?;
         match target {
             AssignTarget::Ident(name) => {
@@ -656,7 +1069,8 @@ impl JsRuntime {
             }
             AssignTarget::Member { object, property } => {
                 let obj = self.eval_expr(object, env, dom, fetcher)?;
-                let final_val = apply_assign_op(&read_property(&obj, property, dom), op, &rhs)?;
+                let final_val =
+                    apply_assign_op(&self.read_property_rt(&obj, property, dom), op, &rhs)?;
                 if let JsValue::Object(mut map) = obj {
                     if let Expr::Ident(var_name) = object.as_ref() {
                         map.insert(property.clone(), final_val.clone());
@@ -670,8 +1084,16 @@ impl JsRuntime {
             AssignTarget::Index { object, index } => {
                 let obj = self.eval_expr(object, env, dom, fetcher)?;
                 let idx = self.eval_expr(index, env, dom, fetcher)?;
-                let final_val = apply_assign_op(&read_index(&obj, &idx, dom), op, &rhs)?;
-                self.write_index_target(object, &idx, final_val.clone(), env)?;
+                let final_val = apply_assign_op(&self.read_index_rt(&obj, &idx, dom), op, &rhs)?;
+                if let JsValue::Dataset(node_id) = obj {
+                    dom.set_attr(
+                        node_id,
+                        &camel_to_data_attr(&idx.to_js_string()),
+                        &final_val.to_js_string(),
+                    );
+                    return Ok(final_val);
+                }
+                self.write_index_target(object, &idx, final_val.clone(), env, dom)?;
                 Ok(final_val)
             }
         }
@@ -683,17 +1105,20 @@ impl JsRuntime {
         idx: &JsValue,
         val: JsValue,
         env: EnvId,
-    ) -> Result<(), JsError> {
+        dom: &mut Dom,
+    ) -> Result<(), ExecErr> {
         let Expr::Ident(var_name) = object else {
-            return Err(JsError::Runtime(String::from(
+            return Err(ExecErr::Js(JsError::Runtime(String::from(
                 "index assignment requires variable target",
-            )));
+            ))));
         };
         match self.get_var(env, var_name) {
             JsValue::Array(mut items) => {
                 let i = idx.to_i64();
                 if i < 0 || (i as usize) > 1024 {
-                    return Err(JsError::Runtime(String::from("array index out of bounds")));
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "array index out of bounds",
+                    ))));
                 }
                 let ui = i as usize;
                 if ui >= items.len() {
@@ -708,9 +1133,17 @@ impl JsRuntime {
                 self.set_var(env, var_name, JsValue::Object(map));
                 Ok(())
             }
-            _ => Err(JsError::Runtime(String::from(
+            JsValue::Dataset(node_id) => {
+                dom.set_attr(
+                    node_id,
+                    &camel_to_data_attr(&idx.to_js_string()),
+                    &val.to_js_string(),
+                );
+                Ok(())
+            }
+            _ => Err(ExecErr::Js(JsError::Runtime(String::from(
                 "cannot index non-array/object",
-            ))),
+            )))),
         }
     }
 
@@ -721,8 +1154,8 @@ impl JsRuntime {
         env: EnvId,
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<JsValue, JsError> {
-        // Method call on an object (document / JSON / Array / Promise / Response / Element / Str).
+    ) -> Result<JsValue, ExecErr> {
+        // Method call on an object (document / JSON / Promise / Object / Array / Map / Set / Element / Str).
         if let Expr::Member { object, property } = callee {
             let receiver = self.eval_expr(object, env, dom, fetcher)?;
             let mut args = Vec::with_capacity(arg_exprs.len());
@@ -754,17 +1187,23 @@ impl JsRuntime {
                 }
                 let url = args.first().map(JsValue::to_js_string).unwrap_or_default();
                 let Some(bridge) = fetcher.as_deref_mut() else {
-                    return Err(JsError::Runtime(String::from(
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
                         "fetch unavailable without network bridge",
-                    )));
+                    ))));
                 };
-                let (status, body) = bridge.fetch(&url).map_err(JsError::Runtime)?;
-                return Ok(JsValue::Promise(Box::new(JsValue::Response {
-                    status: i64::from(status),
-                    body,
-                })));
+                match bridge.fetch(&url) {
+                    Ok((status, body)) => {
+                        return Ok(JsValue::promise_resolved(JsValue::Response {
+                            status: i64::from(status),
+                            body,
+                        }));
+                    }
+                    Err(err_msg) => {
+                        return Ok(JsValue::promise_rejected(JsValue::Str(err_msg)));
+                    }
+                }
             }
-            if matches!(name.as_str(), "Number" | "parseInt" | "String") {
+            if matches!(name.as_str(), "Number" | "parseInt" | "String" | "Boolean") {
                 let mut args = Vec::with_capacity(arg_exprs.len());
                 for arg_expr in arg_exprs {
                     args.push(self.eval_expr(arg_expr, env, dom, fetcher)?);
@@ -780,7 +1219,18 @@ impl JsRuntime {
         }
         match func_val {
             JsValue::Function(fn_id) => self.call_function(fn_id, &args, dom, fetcher),
-            _ => Err(JsError::Runtime(String::from("callee is not a function"))),
+            JsValue::NativeResolver { cell, is_resolve } => {
+                if let Some(slot) = self.promise_cells.get_mut(cell)
+                    && slot.is_none()
+                {
+                    let val = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    *slot = Some((is_resolve, val));
+                }
+                Ok(JsValue::Undefined)
+            }
+            _ => Err(ExecErr::Js(JsError::Runtime(String::from(
+                "callee is not a function",
+            )))),
         }
     }
 
@@ -791,7 +1241,7 @@ impl JsRuntime {
         args: &[JsValue],
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, ExecErr> {
         match (receiver, method) {
             (JsValue::Document, "getElementById") => {
                 let id_str = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -819,18 +1269,229 @@ impl JsRuntime {
             (JsValue::Document, "createElement") => {
                 let tag = args.first().map(JsValue::to_js_string).unwrap_or_default();
                 if tag.trim().is_empty() {
-                    return Err(JsError::Runtime(String::from("empty element tag")));
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "empty element tag",
+                    ))));
                 }
                 let id = dom.create_element(tag.trim(), Vec::new());
                 Ok(JsValue::Element(id))
             }
+            (JsValue::Document, "createTextNode") => {
+                let text = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let id = dom.create_text(&text);
+                Ok(JsValue::Element(id))
+            }
             (JsValue::Json, "parse") => {
                 let raw = args.first().map(JsValue::to_js_string).unwrap_or_default();
-                parse_json(&raw)
+                Ok(parse_json(&raw)?)
             }
             (JsValue::Json, "stringify") => {
                 let val = args.first().unwrap_or(&JsValue::Undefined);
                 Ok(JsValue::Str(stringify_json(val)))
+            }
+            (JsValue::PromiseCtor, "resolve") => {
+                let val = args.first().cloned().unwrap_or(JsValue::Undefined);
+                Ok(JsValue::promise_resolved(val))
+            }
+            (JsValue::PromiseCtor, "reject") => {
+                let reason = args.first().cloned().unwrap_or(JsValue::Undefined);
+                Ok(JsValue::promise_rejected(reason))
+            }
+            (JsValue::PromiseCtor, "all") => {
+                let items = args
+                    .first()
+                    .map(|v| self.iterable_to_vec(v))
+                    .unwrap_or_default();
+                let mut results = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        JsValue::Promise {
+                            resolved: true,
+                            value,
+                        } => results.push(*value),
+                        JsValue::Promise {
+                            resolved: false,
+                            value,
+                        } => return Ok(JsValue::promise_rejected(*value)),
+                        other => results.push(other),
+                    }
+                }
+                Ok(JsValue::promise_resolved(JsValue::Array(results)))
+            }
+            (JsValue::ObjectCtor, "keys") => Ok(JsValue::Array(
+                object_entries_for(args.first().unwrap_or(&JsValue::Undefined), dom)
+                    .into_iter()
+                    .map(|(k, _)| JsValue::Str(k))
+                    .collect(),
+            )),
+            (JsValue::ObjectCtor, "values") => Ok(JsValue::Array(
+                object_entries_for(args.first().unwrap_or(&JsValue::Undefined), dom)
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .collect(),
+            )),
+            (JsValue::ObjectCtor, "entries") => Ok(JsValue::Array(
+                object_entries_for(args.first().unwrap_or(&JsValue::Undefined), dom)
+                    .into_iter()
+                    .map(|(k, v)| JsValue::Array(vec![JsValue::Str(k), v]))
+                    .collect(),
+            )),
+            (JsValue::ObjectCtor, "assign") => {
+                let mut merged = match args.first() {
+                    Some(JsValue::Object(m)) => m.clone(),
+                    _ => BTreeMap::new(),
+                };
+                for src in args.iter().skip(1) {
+                    for (k, v) in object_entries_for(src, dom) {
+                        merged.insert(k, v);
+                    }
+                }
+                Ok(JsValue::Object(merged))
+            }
+            (JsValue::ArrayCtor, "isArray") => Ok(JsValue::Bool(matches!(
+                args.first(),
+                Some(JsValue::Array(_))
+            ))),
+            (JsValue::ArrayCtor, "from") => {
+                let items = args
+                    .first()
+                    .map(|v| self.iterable_to_vec(v))
+                    .unwrap_or_default();
+                if let Some(JsValue::Function(map_fn)) = args.get(1) {
+                    let mut mapped = Vec::with_capacity(items.len());
+                    for (i, item) in items.into_iter().enumerate() {
+                        mapped.push(self.call_function(
+                            *map_fn,
+                            &[item, JsValue::Number(i as i64)],
+                            dom,
+                            fetcher,
+                        )?);
+                    }
+                    Ok(JsValue::Array(mapped))
+                } else {
+                    Ok(JsValue::Array(items))
+                }
+            }
+            (JsValue::Map(id), "set") => {
+                let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let v = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                if let Some(entries) = self.maps.get_mut(*id) {
+                    if let Some((_, existing)) = entries.iter_mut().find(|(ek, _)| ek == &k) {
+                        *existing = v;
+                    } else if entries.len() < MAX_COLLECTION_ENTRIES {
+                        entries.push((k, v));
+                    }
+                }
+                Ok(JsValue::Map(*id))
+            }
+            (JsValue::Map(id), "get") => {
+                let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(self
+                    .maps
+                    .get(*id)
+                    .and_then(|entries| entries.iter().find(|(ek, _)| ek == &k))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(JsValue::Undefined))
+            }
+            (JsValue::Map(id), "has") => {
+                let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let has = self
+                    .maps
+                    .get(*id)
+                    .is_some_and(|entries| entries.iter().any(|(ek, _)| ek == &k));
+                Ok(JsValue::Bool(has))
+            }
+            (JsValue::Map(id), "delete") => {
+                let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let removed = if let Some(entries) = self.maps.get_mut(*id) {
+                    let before = entries.len();
+                    entries.retain(|(ek, _)| ek != &k);
+                    entries.len() < before
+                } else {
+                    false
+                };
+                Ok(JsValue::Bool(removed))
+            }
+            (JsValue::Map(id), "clear") => {
+                if let Some(entries) = self.maps.get_mut(*id) {
+                    entries.clear();
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Map(id), "keys") => Ok(JsValue::Array(
+                self.maps
+                    .get(*id)
+                    .map(|e| e.iter().map(|(k, _)| JsValue::Str(k.clone())).collect())
+                    .unwrap_or_default(),
+            )),
+            (JsValue::Map(id), "values") => Ok(JsValue::Array(
+                self.maps
+                    .get(*id)
+                    .map(|e| e.iter().map(|(_, v)| v.clone()).collect())
+                    .unwrap_or_default(),
+            )),
+            (JsValue::Map(id), "entries") => Ok(JsValue::Array(
+                self.maps
+                    .get(*id)
+                    .map(|e| {
+                        e.iter()
+                            .map(|(k, v)| JsValue::Array(vec![JsValue::Str(k.clone()), v.clone()]))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )),
+            (JsValue::Map(id), "forEach") => {
+                if let Some(JsValue::Function(fn_id)) = args.first() {
+                    let snapshot = self.maps.get(*id).cloned().unwrap_or_default();
+                    for (k, v) in snapshot {
+                        let _ = self.call_function(*fn_id, &[v, JsValue::Str(k)], dom, fetcher)?;
+                    }
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Set(id), "add") => {
+                let v = args.first().cloned().unwrap_or(JsValue::Undefined);
+                if let Some(items) = self.sets.get_mut(*id)
+                    && !items.contains(&v)
+                    && items.len() < MAX_COLLECTION_ENTRIES
+                {
+                    items.push(v);
+                }
+                Ok(JsValue::Set(*id))
+            }
+            (JsValue::Set(id), "has") => {
+                let v = args.first().unwrap_or(&JsValue::Undefined);
+                let has = self.sets.get(*id).is_some_and(|items| items.contains(v));
+                Ok(JsValue::Bool(has))
+            }
+            (JsValue::Set(id), "delete") => {
+                let v = args.first().unwrap_or(&JsValue::Undefined);
+                let removed = if let Some(items) = self.sets.get_mut(*id) {
+                    let before = items.len();
+                    items.retain(|item| item != v);
+                    items.len() < before
+                } else {
+                    false
+                };
+                Ok(JsValue::Bool(removed))
+            }
+            (JsValue::Set(id), "clear") => {
+                if let Some(items) = self.sets.get_mut(*id) {
+                    items.clear();
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Set(id), "values" | "keys") => Ok(JsValue::Array(
+                self.sets.get(*id).cloned().unwrap_or_default(),
+            )),
+            (JsValue::Set(id), "forEach") => {
+                if let Some(JsValue::Function(fn_id)) = args.first() {
+                    let snapshot = self.sets.get(*id).cloned().unwrap_or_default();
+                    for item in snapshot {
+                        let _ = self.call_function(*fn_id, &[item.clone(), item], dom, fetcher)?;
+                    }
+                }
+                Ok(JsValue::Undefined)
             }
             (JsValue::LocalStorage, "setItem") => {
                 let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -914,28 +1575,66 @@ impl JsRuntime {
                 dom.set_attr(*node_id, "class", &list.join(" "));
                 Ok(JsValue::Bool(present))
             }
-            (JsValue::Promise(inner), "then") => {
-                let Some(JsValue::Function(fn_id)) = args.first() else {
-                    return Ok(JsValue::Promise(inner.clone()));
-                };
-                let next = self.call_function(
-                    *fn_id,
-                    core::slice::from_ref(inner.as_ref()),
-                    dom,
-                    fetcher,
-                )?;
-                match next {
-                    p @ JsValue::Promise(_) => Ok(p),
-                    other => Ok(JsValue::Promise(Box::new(other))),
+            (JsValue::Promise { resolved, value }, "then") => {
+                if *resolved {
+                    let Some(JsValue::Function(fn_id)) = args.first() else {
+                        return Ok(JsValue::Promise {
+                            resolved: true,
+                            value: value.clone(),
+                        });
+                    };
+                    self.run_promise_callback(*fn_id, value.as_ref(), dom, fetcher)
+                } else {
+                    let Some(JsValue::Function(err_fn)) = args.get(1) else {
+                        return Ok(JsValue::Promise {
+                            resolved: false,
+                            value: value.clone(),
+                        });
+                    };
+                    self.run_promise_callback(*err_fn, value.as_ref(), dom, fetcher)
                 }
             }
+            (JsValue::Promise { resolved, value }, "catch") => {
+                if *resolved {
+                    Ok(JsValue::Promise {
+                        resolved: true,
+                        value: value.clone(),
+                    })
+                } else {
+                    let Some(JsValue::Function(err_fn)) = args.first() else {
+                        return Ok(JsValue::Promise {
+                            resolved: false,
+                            value: value.clone(),
+                        });
+                    };
+                    self.run_promise_callback(*err_fn, value.as_ref(), dom, fetcher)
+                }
+            }
+            (JsValue::Promise { resolved, value }, "finally") => {
+                if let Some(JsValue::Function(fn_id)) = args.first() {
+                    match self.call_function(*fn_id, &[], dom, fetcher) {
+                        Ok(_) => {}
+                        Err(ExecErr::Throw(reason)) => {
+                            return Ok(JsValue::promise_rejected(reason));
+                        }
+                        Err(ExecErr::Js(JsError::Runtime(msg))) => {
+                            return Ok(JsValue::promise_rejected(JsValue::Str(msg)));
+                        }
+                        Err(fatal) => return Err(fatal),
+                    }
+                }
+                Ok(JsValue::Promise {
+                    resolved: *resolved,
+                    value: value.clone(),
+                })
+            }
             (JsValue::Response { body, .. }, "text") => Ok(JsValue::Str(body.clone())),
-            (JsValue::Response { body, .. }, "json") => parse_json(body),
+            (JsValue::Response { body, .. }, "json") => Ok(parse_json(body)?),
             (JsValue::Array(items), "map") => {
                 let Some(JsValue::Function(fn_id)) = args.first() else {
-                    return Err(JsError::Runtime(String::from(
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
                         "Array.map requires a callback",
-                    )));
+                    ))));
                 };
                 let mut out = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
@@ -951,9 +1650,9 @@ impl JsRuntime {
             }
             (JsValue::Array(items), "filter") => {
                 let Some(JsValue::Function(fn_id)) = args.first() else {
-                    return Err(JsError::Runtime(String::from(
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
                         "Array.filter requires a callback",
-                    )));
+                    ))));
                 };
                 let mut out = Vec::new();
                 for (i, item) in items.iter().enumerate() {
@@ -969,6 +1668,44 @@ impl JsRuntime {
                 }
                 Ok(JsValue::Array(out))
             }
+            (JsValue::Array(items), "forEach") => {
+                if let Some(JsValue::Function(fn_id)) = args.first() {
+                    for (i, item) in items.iter().enumerate() {
+                        let _ = self.call_function(
+                            *fn_id,
+                            &[item.clone(), JsValue::Number(i as i64)],
+                            dom,
+                            fetcher,
+                        )?;
+                    }
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Array(items), "find") => {
+                let Some(JsValue::Function(fn_id)) = args.first() else {
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "Array.find requires a callback",
+                    ))));
+                };
+                for (i, item) in items.iter().enumerate() {
+                    if self
+                        .call_function(
+                            *fn_id,
+                            &[item.clone(), JsValue::Number(i as i64)],
+                            dom,
+                            fetcher,
+                        )?
+                        .is_truthy()
+                    {
+                        return Ok(item.clone());
+                    }
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Array(items), "includes") => {
+                let target = args.first().unwrap_or(&JsValue::Undefined);
+                Ok(JsValue::Bool(items.contains(target)))
+            }
             (JsValue::Array(items), "join") => {
                 let sep = args
                     .first()
@@ -976,6 +1713,26 @@ impl JsRuntime {
                     .unwrap_or_else(|| String::from(","));
                 let parts: Vec<String> = items.iter().map(JsValue::to_js_string).collect();
                 Ok(JsValue::Str(parts.join(&sep)))
+            }
+            (JsValue::Array(items), "slice") => {
+                let len = items.len() as i64;
+                let norm = |raw: i64| -> usize {
+                    if raw < 0 {
+                        (len + raw).max(0) as usize
+                    } else {
+                        raw.min(len) as usize
+                    }
+                };
+                let start = args.first().map_or(0, |v| norm(v.to_i64()));
+                let end = args
+                    .get(1)
+                    .filter(|v| !matches!(v, JsValue::Undefined))
+                    .map_or(items.len(), |v| norm(v.to_i64()));
+                if start >= end {
+                    Ok(JsValue::Array(Vec::new()))
+                } else {
+                    Ok(JsValue::Array(items[start..end].to_vec()))
+                }
             }
             (JsValue::Element(node_id), "getAttribute") => {
                 let attr_name = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -990,14 +1747,38 @@ impl JsRuntime {
                 dom.set_attr(*node_id, &attr_name, &attr_val);
                 Ok(JsValue::Undefined)
             }
+            (JsValue::Element(node_id), "removeAttribute") => {
+                let attr_name = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                dom.remove_attr(*node_id, &attr_name);
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::Element(node_id), "hasAttribute") => {
+                let attr_name = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(JsValue::Bool(dom.attr(*node_id, &attr_name).is_some()))
+            }
             (JsValue::Element(node_id), "appendChild") => {
                 let Some(JsValue::Element(child_id)) = args.first() else {
-                    return Err(JsError::Runtime(String::from(
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
                         "appendChild requires an Element",
-                    )));
+                    ))));
                 };
                 dom.append_child(*node_id, *child_id);
                 Ok(JsValue::Element(*child_id))
+            }
+            (JsValue::Element(node_id), "removeChild") => {
+                let Some(JsValue::Element(child_id)) = args.first() else {
+                    return Err(ExecErr::Js(JsError::Runtime(String::from(
+                        "removeChild requires an Element",
+                    ))));
+                };
+                dom.remove_child(*node_id, *child_id);
+                Ok(JsValue::Element(*child_id))
+            }
+            (JsValue::Element(node_id), "remove") => {
+                if let Some(parent_id) = dom.get(*node_id).and_then(|n| n.parent) {
+                    dom.remove_child(parent_id, *node_id);
+                }
+                Ok(JsValue::Undefined)
             }
             (JsValue::Element(node_id), "querySelector") => {
                 let sel = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -1028,7 +1809,49 @@ impl JsRuntime {
                 Ok(JsValue::Undefined)
             }
             (JsValue::Str(s), "trim") => Ok(JsValue::Str(s.trim().to_string())),
-            _ => Err(JsError::Runtime(format!("unsupported method '{method}'"))),
+            (JsValue::Str(s), "toLowerCase") => Ok(JsValue::Str(s.to_lowercase())),
+            (JsValue::Str(s), "toUpperCase") => Ok(JsValue::Str(s.to_uppercase())),
+            (JsValue::Str(s), "includes") => {
+                let sub = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(JsValue::Bool(s.contains(&sub)))
+            }
+            (JsValue::Str(s), "startsWith") => {
+                let p = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(JsValue::Bool(s.starts_with(&p)))
+            }
+            (JsValue::Str(s), "endsWith") => {
+                let suf = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(JsValue::Bool(s.ends_with(&suf)))
+            }
+            (JsValue::Str(s), "split") => {
+                let sep = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let parts = if sep.is_empty() {
+                    s.chars().map(|c| JsValue::Str(c.to_string())).collect()
+                } else {
+                    s.split(&sep).map(|p| JsValue::Str(p.to_string())).collect()
+                };
+                Ok(JsValue::Array(parts))
+            }
+            _ => Err(ExecErr::Js(JsError::Runtime(format!(
+                "unsupported method '{method}'"
+            )))),
+        }
+    }
+
+    fn run_promise_callback<'a>(
+        &mut self,
+        fn_id: usize,
+        arg: &JsValue,
+        dom: &mut Dom,
+        fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
+    ) -> Result<JsValue, ExecErr> {
+        match self.call_function(fn_id, core::slice::from_ref(arg), dom, fetcher) {
+            Ok(next) => Ok(JsValue::promise_resolved(next)),
+            Err(ExecErr::Throw(reason)) => Ok(JsValue::promise_rejected(reason)),
+            Err(ExecErr::Js(JsError::Runtime(msg))) => {
+                Ok(JsValue::promise_rejected(JsValue::Str(msg)))
+            }
+            Err(fatal) => Err(fatal),
         }
     }
 
@@ -1038,16 +1861,14 @@ impl JsRuntime {
         args: &[JsValue],
         dom: &mut Dom,
         fetcher: &mut Option<&mut (dyn JsFetchHandler + 'a)>,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, ExecErr> {
         self.tick()?;
         if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(JsError::BudgetExceeded);
+            return Err(ExecErr::Js(JsError::BudgetExceeded));
         }
-        let func = self
-            .functions
-            .get(fn_id)
-            .cloned()
-            .ok_or_else(|| JsError::Runtime(String::from("invalid function handle")))?;
+        let func = self.functions.get(fn_id).cloned().ok_or_else(|| {
+            ExecErr::Js(JsError::Runtime(String::from("invalid function handle")))
+        })?;
 
         self.call_depth += 1;
         let call_env = self.push_env(func.env);
@@ -1059,9 +1880,23 @@ impl JsRuntime {
         let result = self.exec_block_in_env(&func.body, call_env, dom, fetcher);
         self.call_depth -= 1;
 
-        match result? {
-            Flow::Return(val) => Ok(val),
-            Flow::Normal | Flow::Break | Flow::Continue => Ok(JsValue::Undefined),
+        if func.is_async {
+            match result {
+                Ok(Flow::Return(val)) => Ok(JsValue::promise_resolved(val)),
+                Ok(Flow::Normal | Flow::Break | Flow::Continue) => {
+                    Ok(JsValue::promise_resolved(JsValue::Undefined))
+                }
+                Err(ExecErr::Throw(reason)) => Ok(JsValue::promise_rejected(reason)),
+                Err(ExecErr::Js(JsError::Runtime(msg))) => {
+                    Ok(JsValue::promise_rejected(JsValue::Str(msg)))
+                }
+                Err(fatal) => Err(fatal),
+            }
+        } else {
+            match result? {
+                Flow::Return(val) => Ok(val),
+                Flow::Normal | Flow::Break | Flow::Continue => Ok(JsValue::Undefined),
+            }
         }
     }
 }
@@ -1076,6 +1911,7 @@ fn call_builtin(name: &str, args: &[JsValue]) -> JsValue {
     match name {
         "Number" => JsValue::Number(args.first().map_or(0, JsValue::to_i64)),
         "String" => JsValue::Str(args.first().map_or_else(String::new, JsValue::to_js_string)),
+        "Boolean" => JsValue::Bool(args.first().is_some_and(JsValue::is_truthy)),
         "parseInt" => {
             let s = args.first().map_or_else(String::new, JsValue::to_js_string);
             let radix = args
@@ -1086,6 +1922,54 @@ fn call_builtin(name: &str, args: &[JsValue]) -> JsValue {
             JsValue::Number(parse_int_js(&s, radix))
         }
         _ => JsValue::Undefined,
+    }
+}
+
+fn camel_to_data_attr(prop: &str) -> String {
+    let mut out = String::from("data-");
+    for ch in prop.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn data_attr_to_camel(attr: &str) -> Option<String> {
+    let rest = attr.strip_prefix("data-")?;
+    let mut out = String::new();
+    let mut upper_next = false;
+    for ch in rest.chars() {
+        if ch == '-' {
+            upper_next = true;
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn object_entries_for(val: &JsValue, dom: &Dom) -> Vec<(String, JsValue)> {
+    match val {
+        JsValue::Object(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        JsValue::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone()))
+            .collect(),
+        JsValue::Dataset(node_id) => dom
+            .attrs(*node_id)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|(k, v)| data_attr_to_camel(k).map(|ck| (ck, JsValue::Str(v.clone()))))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1218,15 +2102,50 @@ fn read_index(obj: &JsValue, idx: &JsValue, dom: &Dom) -> JsValue {
 
 fn read_property(obj: &JsValue, property: &str, dom: &Dom) -> JsValue {
     match obj {
+        JsValue::Document if property == "body" => dom
+            .find_by_tag("body")
+            .into_iter()
+            .next()
+            .map(JsValue::Element)
+            .unwrap_or(JsValue::Null),
         JsValue::Element(node_id) => match property {
             "textContent" | "innerText" => JsValue::Str(dom.text_content(*node_id)),
             "value" => JsValue::Str(dom.attr(*node_id, "value").unwrap_or("").to_string()),
             "id" => JsValue::Str(dom.attr(*node_id, "id").unwrap_or("").to_string()),
             "className" => JsValue::Str(dom.attr(*node_id, "class").unwrap_or("").to_string()),
             "classList" => JsValue::ClassList(*node_id),
+            "dataset" => JsValue::Dataset(*node_id),
             "tagName" => JsValue::Str(dom.tag_name(*node_id).unwrap_or("").to_ascii_uppercase()),
+            "parentElement" => dom
+                .get(*node_id)
+                .and_then(|n| n.parent)
+                .filter(|&pid| matches!(dom.get(pid).map(|p| &p.kind), Some(NodeKind::Element(_))))
+                .map(JsValue::Element)
+                .unwrap_or(JsValue::Null),
+            "children" => {
+                let elems = dom
+                    .get(*node_id)
+                    .map(|n| {
+                        n.children
+                            .iter()
+                            .copied()
+                            .filter(|&cid| {
+                                matches!(dom.get(cid).map(|c| &c.kind), Some(NodeKind::Element(_)))
+                            })
+                            .map(JsValue::Element)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                JsValue::Array(elems)
+            }
             _ => JsValue::Undefined,
         },
+        JsValue::Dataset(node_id) => {
+            let attr = camel_to_data_attr(property);
+            dom.attr(*node_id, &attr)
+                .map(|v| JsValue::Str(v.to_string()))
+                .unwrap_or(JsValue::Undefined)
+        }
         JsValue::Str(s) if property == "length" => JsValue::Number(s.chars().count() as i64),
         JsValue::Array(items) if property == "length" => JsValue::Number(items.len() as i64),
         JsValue::Object(map) => map.get(property).cloned().unwrap_or(JsValue::Undefined),
@@ -1271,6 +2190,10 @@ fn write_property(
                 _ => Ok(()),
             }
         }
+        JsValue::Dataset(node_id) => {
+            dom.set_attr(*node_id, &camel_to_data_attr(property), &val.to_js_string());
+            Ok(())
+        }
         _ => Err(JsError::Runtime(format!(
             "cannot assign property '{property}' on non-element"
         ))),
@@ -1282,6 +2205,12 @@ enum Flow {
     Return(JsValue),
     Break,
     Continue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TemplateChunk {
+    Lit(String),
+    ExprSrc(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1301,9 +2230,17 @@ enum Token {
     False,
     Null,
     Undefined,
+    Await,
+    New,
+    Try,
+    Catch,
+    Finally,
+    Throw,
+    Typeof,
     Ident(String),
     Number(i64),
     Str(String),
+    Template(Vec<TemplateChunk>),
     Plus,
     Minus,
     Star,
@@ -1376,8 +2313,16 @@ fn tokenize(src: &str) -> Result<Vec<Token>, JsError> {
             continue;
         }
 
+        // Template literal with `${expr}` interpolation
+        if b == b'`' {
+            let (chunks, next_pos) = lex_template(src, pos)?;
+            tokens.push(Token::Template(chunks));
+            pos = next_pos;
+            continue;
+        }
+
         // String literal
-        if b == b'"' || b == b'\'' || b == b'`' {
+        if b == b'"' || b == b'\'' {
             let (s, next_pos) = lex_string(src, pos)?;
             tokens.push(Token::Str(s));
             pos = next_pos;
@@ -1417,6 +2362,13 @@ fn tokenize(src: &str) -> Result<Vec<Token>, JsError> {
                 "false" => Token::False,
                 "null" => Token::Null,
                 "undefined" => Token::Undefined,
+                "await" => Token::Await,
+                "new" => Token::New,
+                "try" => Token::Try,
+                "catch" => Token::Catch,
+                "finally" => Token::Finally,
+                "throw" => Token::Throw,
+                "typeof" => Token::Typeof,
                 _ => Token::Ident(ident.to_string()),
             });
             continue;
@@ -1547,6 +2499,94 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), JsError> {
     Err(JsError::Syntax(String::from("unterminated string literal")))
 }
 
+fn lex_template(src: &str, start: usize) -> Result<(Vec<TemplateChunk>, usize), JsError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut pos = start + 1; // skip opening '`'
+    let mut chunks = Vec::new();
+    let mut lit = String::new();
+
+    while pos < len {
+        let ch = src[pos..]
+            .chars()
+            .next()
+            .ok_or_else(|| JsError::Syntax(String::from("invalid UTF-8 in template")))?;
+        if ch == '`' {
+            if !lit.is_empty() {
+                chunks.push(TemplateChunk::Lit(lit));
+            }
+            return Ok((chunks, pos + 1));
+        }
+        if ch == '\\' {
+            pos += 1;
+            if pos >= len {
+                return Err(JsError::Syntax(String::from(
+                    "unterminated template escape",
+                )));
+            }
+            let esc = src[pos..]
+                .chars()
+                .next()
+                .ok_or_else(|| JsError::Syntax(String::from("invalid escape")))?;
+            pos += esc.len_utf8();
+            match esc {
+                'n' => lit.push('\n'),
+                'r' => lit.push('\r'),
+                't' => lit.push('\t'),
+                '\\' => lit.push('\\'),
+                '`' => lit.push('`'),
+                '$' => lit.push('$'),
+                '0' => lit.push('\0'),
+                other => lit.push(other),
+            }
+            continue;
+        }
+        if ch == '$' && pos + 1 < len && bytes[pos + 1] == b'{' {
+            if !lit.is_empty() {
+                chunks.push(TemplateChunk::Lit(core::mem::take(&mut lit)));
+            }
+            pos += 2; // skip "${"
+            let expr_start = pos;
+            let mut brace_depth = 1usize;
+            while pos < len && brace_depth > 0 {
+                let b = bytes[pos];
+                if b == b'"' || b == b'\'' {
+                    let (_, next) = lex_string(src, pos)?;
+                    pos = next;
+                } else if b == b'`' {
+                    let (_, next) = lex_template(src, pos)?;
+                    pos = next;
+                } else if b == b'{' {
+                    brace_depth += 1;
+                    pos += 1;
+                } else if b == b'}' {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    pos += 1;
+                } else {
+                    pos += 1;
+                }
+            }
+            if brace_depth != 0 {
+                return Err(JsError::Syntax(String::from(
+                    "unterminated template expression",
+                )));
+            }
+            chunks.push(TemplateChunk::ExprSrc(src[expr_start..pos].to_string()));
+            pos += 1; // skip closing '}'
+            continue;
+        }
+        lit.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    Err(JsError::Syntax(String::from(
+        "unterminated template literal",
+    )))
+}
+
 fn lex_number(src: &str, start: usize) -> Result<(i64, usize), JsError> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -1584,6 +2624,18 @@ fn lex_number(src: &str, start: usize) -> Result<(i64, usize), JsError> {
 }
 
 #[derive(Clone, Debug)]
+enum ForOfBinding {
+    Ident(String),
+    Pair(String, String),
+}
+
+#[derive(Clone, Debug)]
+enum TemplateExprPart {
+    Lit(String),
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
 enum Stmt {
     Empty,
     VarDecls(Vec<(String, Option<Expr>)>),
@@ -1591,6 +2643,7 @@ enum Stmt {
         name: String,
         params: Vec<String>,
         body: Vec<Stmt>,
+        is_async: bool,
     },
     Block(Vec<Stmt>),
     If {
@@ -1608,6 +2661,18 @@ enum Stmt {
         update: Option<Expr>,
         body: Box<Stmt>,
     },
+    ForOf {
+        binding: ForOfBinding,
+        iterable: Expr,
+        body: Box<Stmt>,
+    },
+    Try {
+        try_body: Vec<Stmt>,
+        catch_param: Option<String>,
+        catch_body: Option<Vec<Stmt>>,
+        finally_body: Option<Vec<Stmt>>,
+    },
+    Throw(Expr),
     Return(Option<Expr>),
     Break,
     Continue,
@@ -1619,6 +2684,7 @@ enum UnaryOp {
     Not,
     Neg,
     Pos,
+    Typeof,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1660,11 +2726,18 @@ enum AssignTarget {
 enum Expr {
     Literal(JsValue),
     Ident(String),
+    Template(Vec<TemplateExprPart>),
     ArrayLit(Vec<Expr>),
     ObjectLit(Vec<(String, Expr)>),
     Function {
         params: Vec<String>,
         body: Vec<Stmt>,
+        is_async: bool,
+    },
+    Await(Box<Expr>),
+    New {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
     },
     Unary {
         op: UnaryOp,
@@ -1783,6 +2856,35 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_property_name(&mut self) -> Result<String, JsError> {
+        match self.advance() {
+            Some(Token::Ident(name)) => Ok(name.clone()),
+            Some(Token::Catch) => Ok(String::from("catch")),
+            Some(Token::Finally) => Ok(String::from("finally")),
+            Some(Token::Try) => Ok(String::from("try")),
+            Some(Token::Throw) => Ok(String::from("throw")),
+            Some(Token::New) => Ok(String::from("new")),
+            Some(Token::Await) => Ok(String::from("await")),
+            Some(Token::Typeof) => Ok(String::from("typeof")),
+            Some(Token::Function) => Ok(String::from("function")),
+            Some(Token::Return) => Ok(String::from("return")),
+            Some(Token::If) => Ok(String::from("if")),
+            Some(Token::Else) => Ok(String::from("else")),
+            Some(Token::While) => Ok(String::from("while")),
+            Some(Token::For) => Ok(String::from("for")),
+            Some(Token::Break) => Ok(String::from("break")),
+            Some(Token::Continue) => Ok(String::from("continue")),
+            Some(Token::Let) => Ok(String::from("let")),
+            Some(Token::Const) => Ok(String::from("const")),
+            Some(Token::Var) => Ok(String::from("var")),
+            Some(Token::True) => Ok(String::from("true")),
+            Some(Token::False) => Ok(String::from("false")),
+            Some(Token::Null) => Ok(String::from("null")),
+            Some(Token::Undefined) => Ok(String::from("undefined")),
+            _ => Err(JsError::Syntax(String::from("expected property name"))),
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, JsError> {
         self.enter()?;
         let res = self.parse_stmt_inner();
@@ -1802,11 +2904,24 @@ impl<'a> Parser<'a> {
                 self.eat(&Token::Semicolon);
                 Ok(decl)
             }
-            Some(Token::Function) => self.parse_function_decl(),
+            Some(Token::Function) => self.parse_function_decl(false),
+            Some(Token::Ident(kw))
+                if kw == "async" && self.peek_offset(1) == Some(&Token::Function) =>
+            {
+                self.advance();
+                self.parse_function_decl(true)
+            }
             Some(Token::LBrace) => Ok(Stmt::Block(self.parse_block()?)),
             Some(Token::If) => self.parse_if_stmt(),
             Some(Token::While) => self.parse_while_stmt(),
             Some(Token::For) => self.parse_for_stmt(),
+            Some(Token::Try) => self.parse_try_stmt(),
+            Some(Token::Throw) => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                self.eat(&Token::Semicolon);
+                Ok(Stmt::Throw(expr))
+            }
             Some(Token::Return) => {
                 self.advance();
                 let val = if self.at_end()
@@ -1854,12 +2969,50 @@ impl<'a> Parser<'a> {
         Ok(Stmt::VarDecls(decls))
     }
 
-    fn parse_function_decl(&mut self) -> Result<Stmt, JsError> {
+    fn parse_function_decl(&mut self, is_async: bool) -> Result<Stmt, JsError> {
         self.expect(&Token::Function, "expected 'function'")?;
         let name = self.expect_ident()?;
         let params = self.parse_param_list()?;
         let body = self.parse_block()?;
-        Ok(Stmt::FunctionDecl { name, params, body })
+        Ok(Stmt::FunctionDecl {
+            name,
+            params,
+            body,
+            is_async,
+        })
+    }
+
+    fn parse_try_stmt(&mut self) -> Result<Stmt, JsError> {
+        self.expect(&Token::Try, "expected 'try'")?;
+        let try_body = self.parse_block()?;
+        let (catch_param, catch_body) = if self.eat(&Token::Catch) {
+            let param = if self.eat(&Token::LParen) {
+                let p = self.expect_ident()?;
+                self.expect(&Token::RParen, "expected ')' after catch parameter")?;
+                Some(p)
+            } else {
+                None
+            };
+            (param, Some(self.parse_block()?))
+        } else {
+            (None, None)
+        };
+        let finally_body = if self.eat(&Token::Finally) {
+            Some(self.parse_block()?)
+        } else {
+            None
+        };
+        if catch_body.is_none() && finally_body.is_none() {
+            return Err(JsError::Syntax(String::from(
+                "try requires catch or finally",
+            )));
+        }
+        Ok(Stmt::Try {
+            try_body,
+            catch_param,
+            catch_body,
+            finally_body,
+        })
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<String>, JsError> {
@@ -1917,6 +3070,17 @@ impl<'a> Parser<'a> {
         self.expect(&Token::For, "expected 'for'")?;
         self.expect(&Token::LParen, "expected '(' after 'for'")?;
 
+        if let Some(binding) = self.try_parse_for_of_head()? {
+            let iterable = self.parse_expr()?;
+            self.expect(&Token::RParen, "expected ')' after for-of iterable")?;
+            let body = Box::new(self.parse_stmt()?);
+            return Ok(Stmt::ForOf {
+                binding,
+                iterable,
+                body,
+            });
+        }
+
         let init = if self.eat(&Token::Semicolon) {
             None
         } else if matches!(self.peek(), Some(Token::Let | Token::Const | Token::Var)) {
@@ -1955,6 +3119,47 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn try_parse_for_of_head(&mut self) -> Result<Option<ForOfBinding>, JsError> {
+        let saved = self.pos;
+        let _has_decl = matches!(self.peek(), Some(Token::Let | Token::Const | Token::Var));
+        if _has_decl {
+            self.advance();
+        }
+        let binding = if self.eat(&Token::LBracket) {
+            let Ok(k) = self.expect_ident() else {
+                self.pos = saved;
+                return Ok(None);
+            };
+            if !self.eat(&Token::Comma) {
+                self.pos = saved;
+                return Ok(None);
+            }
+            let Ok(v) = self.expect_ident() else {
+                self.pos = saved;
+                return Ok(None);
+            };
+            if !self.eat(&Token::RBracket) {
+                self.pos = saved;
+                return Ok(None);
+            }
+            ForOfBinding::Pair(k, v)
+        } else if let Some(Token::Ident(name)) = self.peek().cloned() {
+            self.advance();
+            ForOfBinding::Ident(name)
+        } else {
+            self.pos = saved;
+            return Ok(None);
+        };
+
+        if matches!(self.peek(), Some(Token::Ident(kw)) if kw == "of") {
+            self.advance();
+            Ok(Some(binding))
+        } else {
+            self.pos = saved;
+            Ok(None)
+        }
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, JsError> {
         self.enter()?;
         let res = self.parse_assignment();
@@ -1988,6 +3193,16 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_arrow(&mut self) -> Result<Option<Expr>, JsError> {
+        // Optional `async` prefix on arrow function: `async x => ...` or `async (...) => ...`
+        let saved = self.pos;
+        let is_async = matches!(self.peek(), Some(Token::Ident(kw)) if kw == "async")
+            && (matches!(self.peek_offset(1), Some(Token::Ident(_)))
+                && self.peek_offset(2) == Some(&Token::Arrow)
+                || self.peek_offset(1) == Some(&Token::LParen));
+        if is_async {
+            self.advance();
+        }
+
         // Single-parameter arrow: `x => ...`
         if matches!(self.peek(), Some(Token::Ident(_)))
             && self.peek_offset(1) == Some(&Token::Arrow)
@@ -1998,6 +3213,7 @@ impl<'a> Parser<'a> {
             return Ok(Some(Expr::Function {
                 params: vec![param],
                 body,
+                is_async,
             }));
         }
 
@@ -2006,9 +3222,14 @@ impl<'a> Parser<'a> {
             let params = self.parse_param_list()?;
             self.expect(&Token::Arrow, "expected '=>'")?;
             let body = self.parse_arrow_body()?;
-            return Ok(Some(Expr::Function { params, body }));
+            return Ok(Some(Expr::Function {
+                params,
+                body,
+                is_async,
+            }));
         }
 
+        self.pos = saved;
         Ok(None)
     }
 
@@ -2163,6 +3384,77 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Result<Expr, JsError> {
         match self.peek() {
+            Some(Token::Await) => {
+                self.advance();
+                Ok(Expr::Await(Box::new(self.parse_unary()?)))
+            }
+            Some(Token::Typeof) => {
+                self.advance();
+                Ok(Expr::Unary {
+                    op: UnaryOp::Typeof,
+                    operand: Box::new(self.parse_unary()?),
+                })
+            }
+            Some(Token::New) => {
+                self.advance();
+                let mut callee = self.parse_primary()?;
+                while self.eat(&Token::Dot) {
+                    let property = self.expect_property_name()?;
+                    callee = Expr::Member {
+                        object: Box::new(callee),
+                        property,
+                    };
+                }
+                let mut args = Vec::new();
+                if self.eat(&Token::LParen) && !self.eat(&Token::RParen) {
+                    loop {
+                        args.push(self.parse_expr()?);
+                        if self.eat(&Token::RParen) {
+                            break;
+                        }
+                        self.expect(&Token::Comma, "expected ',' or ')' in new arguments")?;
+                    }
+                }
+                let mut expr = Expr::New {
+                    callee: Box::new(callee),
+                    args,
+                };
+                // Allow chained postfix calls on `new Map().set(...)`
+                loop {
+                    match self.peek() {
+                        Some(Token::Dot) => {
+                            self.advance();
+                            let property = self.expect_property_name()?;
+                            expr = Expr::Member {
+                                object: Box::new(expr),
+                                property,
+                            };
+                        }
+                        Some(Token::LParen) => {
+                            self.advance();
+                            let mut call_args = Vec::new();
+                            if !self.eat(&Token::RParen) {
+                                loop {
+                                    call_args.push(self.parse_expr()?);
+                                    if self.eat(&Token::RParen) {
+                                        break;
+                                    }
+                                    self.expect(
+                                        &Token::Comma,
+                                        "expected ',' or ')' in call arguments",
+                                    )?;
+                                }
+                            }
+                            expr = Expr::Call {
+                                callee: Box::new(expr),
+                                args: call_args,
+                            };
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(expr)
+            }
             Some(Token::Bang) => {
                 self.advance();
                 Ok(Expr::Unary {
@@ -2212,7 +3504,7 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 Some(Token::Dot) => {
                     self.advance();
-                    let property = self.expect_ident()?;
+                    let property = self.expect_property_name()?;
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property,
@@ -2270,10 +3562,49 @@ impl<'a> Parser<'a> {
         match self.advance().cloned() {
             Some(Token::Number(n)) => Ok(Expr::Literal(JsValue::Number(n))),
             Some(Token::Str(s)) => Ok(Expr::Literal(JsValue::Str(s))),
+            Some(Token::Template(chunks)) => {
+                let mut parts = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    match chunk {
+                        TemplateChunk::Lit(s) => parts.push(TemplateExprPart::Lit(s)),
+                        TemplateChunk::ExprSrc(expr_src) => {
+                            let sub_tokens = tokenize(&expr_src)?;
+                            let mut sub_parser = Parser {
+                                tokens: &sub_tokens,
+                                pos: 0,
+                                depth: self.depth,
+                            };
+                            let expr = sub_parser.parse_expr()?;
+                            if !sub_parser.at_end() {
+                                return Err(JsError::Syntax(String::from(
+                                    "trailing tokens in template expression",
+                                )));
+                            }
+                            parts.push(TemplateExprPart::Expr(expr));
+                        }
+                    }
+                }
+                Ok(Expr::Template(parts))
+            }
             Some(Token::True) => Ok(Expr::Literal(JsValue::Bool(true))),
             Some(Token::False) => Ok(Expr::Literal(JsValue::Bool(false))),
             Some(Token::Null) => Ok(Expr::Literal(JsValue::Null)),
             Some(Token::Undefined) => Ok(Expr::Literal(JsValue::Undefined)),
+            Some(Token::Ident(name))
+                if name == "async" && self.peek() == Some(&Token::Function) =>
+            {
+                self.advance(); // consume 'function'
+                if matches!(self.peek(), Some(Token::Ident(_))) {
+                    self.advance();
+                }
+                let params = self.parse_param_list()?;
+                let body = self.parse_block()?;
+                Ok(Expr::Function {
+                    params,
+                    body,
+                    is_async: true,
+                })
+            }
             Some(Token::Ident(name)) => Ok(Expr::Ident(name)),
             Some(Token::Function) => {
                 // Optional name for function expression.
@@ -2282,7 +3613,11 @@ impl<'a> Parser<'a> {
                 }
                 let params = self.parse_param_list()?;
                 let body = self.parse_block()?;
-                Ok(Expr::Function { params, body })
+                Ok(Expr::Function {
+                    params,
+                    body,
+                    is_async: false,
+                })
             }
             Some(Token::LBracket) => {
                 let mut elems = Vec::new();

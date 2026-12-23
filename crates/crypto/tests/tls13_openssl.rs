@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustic_crypto::error::CryptoError;
-use rustic_crypto::tls13::Tls13Client;
+use rustic_crypto::tls13::{
+    CIPHER_TLS_AES_128_GCM_SHA256, CIPHER_TLS_CHACHA20_POLY1305_SHA256, Tls13Client,
+};
 use rustic_crypto::x509::{X509Cert, verify_chain};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -52,6 +54,15 @@ struct ServerGuard {
 
 impl ServerGuard {
     fn spawn(cert_pem: &Path, key_pem: &Path, response_body: &str) -> Self {
+        Self::spawn_with_ciphersuite(cert_pem, key_pem, response_body, None)
+    }
+
+    fn spawn_with_ciphersuite(
+        cert_pem: &Path,
+        key_pem: &Path,
+        response_body: &str,
+        ciphersuite: Option<&str>,
+    ) -> Self {
         let script = r#"
 import socket, ssl, sys
 
@@ -86,15 +97,32 @@ except Exception:
 finally:
     srv.close()
 "#;
-        let mut child = Command::new("python3")
-            .arg("-u")
+        let mut cmd = Command::new("python3");
+        cmd.arg("-u")
             .arg("-c")
             .arg(script)
             .arg(cert_pem)
             .arg(key_pem)
             .arg(response_body)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+
+        if let Some(suite) = ciphersuite {
+            let conf_path = cert_pem.with_extension(format!("{suite}.openssl.cnf"));
+            let conf = format!(
+                "openssl_conf = openssl_init\n\
+                 [openssl_init]\n\
+                 ssl_conf = ssl_sect\n\
+                 [ssl_sect]\n\
+                 system_default = system_default_sect\n\
+                 [system_default_sect]\n\
+                 Ciphersuites = {suite}\n"
+            );
+            fs::write(&conf_path, conf).expect("failed to write OpenSSL cipher conf");
+            cmd.env("OPENSSL_CONF", &conf_path);
+        }
+
+        let mut child = cmd
             .spawn()
             .expect("failed to launch python3 TLS 1.3 test server");
 
@@ -405,6 +433,16 @@ fn run_https_exchange(
     trust_anchors_der: Vec<Vec<u8>>,
     now_unix_secs: i64,
 ) -> Result<String, CryptoError> {
+    run_https_exchange_with_cipher(port, server_name, trust_anchors_der, now_unix_secs)
+        .map(|(resp, _)| resp)
+}
+
+fn run_https_exchange_with_cipher(
+    port: u16,
+    server_name: &str,
+    trust_anchors_der: Vec<Vec<u8>>,
+    now_unix_secs: i64,
+) -> Result<(String, Option<u16>), CryptoError> {
     let mut stream =
         TcpStream::connect(("127.0.0.1", port)).expect("failed to connect to test server");
     stream
@@ -437,6 +475,7 @@ fn run_https_exchange(
         assert!(n > 0, "server closed connection before TLS established");
         client.feed_bytes(&buf[..n])?;
     }
+    let negotiated = client.cipher_suite();
 
     // Flush Client Finished + HTTP/1.1 GET request
     let req = format!("GET /status HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n");
@@ -464,7 +503,10 @@ fn run_https_exchange(
     client.send_close_notify();
     let _ = stream.write_all(&client.take_outgoing());
 
-    Ok(String::from_utf8(response).expect("HTTP response should be UTF-8"))
+    Ok((
+        String::from_utf8(response).expect("HTTP response should be UTF-8"),
+        negotiated,
+    ))
 }
 
 #[test]
@@ -889,4 +931,54 @@ fn live_openssl_tls13_ecdsa_p256_rsa2048_and_multi_ca_pem_bundle() {
     );
 
     let _ = dir.path();
+}
+
+#[test]
+fn live_openssl_tls13_negotiates_aes128_gcm_and_chacha20_poly1305() {
+    let pki = TestPki::generate();
+    let parsed_leaf = X509Cert::parse_der(&pki.valid_leaf_der).unwrap();
+    let now_unix_secs = parsed_leaf.not_before + 30 * 86_400;
+
+    // 1. Force OpenSSL 3.x to ONLY offer TLS_AES_128_GCM_SHA256 (0x1301) with >20 KiB
+    //    multi-record response so multiple TLS 1.3 GCM record sequence numbers are exercised.
+    let big_body = "RUSTICOS-AES128-GCM-0123456789abcdef\n".repeat(600);
+    {
+        let srv = ServerGuard::spawn_with_ciphersuite(
+            &pki.valid_leaf_pem,
+            &pki.leaf_key_pem,
+            &big_body,
+            Some("TLS_AES_128_GCM_SHA256"),
+        );
+        let (resp, cipher) = run_https_exchange_with_cipher(
+            srv.port,
+            "api.rustic.test",
+            vec![pki.trusted_ca_der.clone()],
+            now_unix_secs,
+        )
+        .expect("forced TLS_AES_128_GCM_SHA256 handshake must succeed");
+        assert_eq!(cipher, Some(CIPHER_TLS_AES_128_GCM_SHA256));
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.ends_with(&big_body));
+    }
+
+    // 2. Force OpenSSL 3.x to ONLY offer TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+    {
+        let srv = ServerGuard::spawn_with_ciphersuite(
+            &pki.valid_leaf_pem,
+            &pki.leaf_key_pem,
+            "chacha20-forced-ok",
+            Some("TLS_CHACHA20_POLY1305_SHA256"),
+        );
+        let (resp, cipher) = run_https_exchange_with_cipher(
+            srv.port,
+            "api.rustic.test",
+            vec![pki.trusted_ca_der.clone()],
+            now_unix_secs,
+        )
+        .expect("forced TLS_CHACHA20_POLY1305_SHA256 handshake must succeed");
+        assert_eq!(cipher, Some(CIPHER_TLS_CHACHA20_POLY1305_SHA256));
+        assert!(resp.ends_with("\r\n\r\nchacha20-forced-ok"));
+    }
+
+    let _ = pki.dir.path();
 }

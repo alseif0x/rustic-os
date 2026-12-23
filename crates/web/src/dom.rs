@@ -119,6 +119,20 @@ impl Dom {
         self.nodes[parent].children.push(child);
     }
 
+    /// Removes `child` from `parent`'s child list if attached, returning `true` if removed.
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        if parent >= self.nodes.len() || child >= self.nodes.len() {
+            return false;
+        }
+        let before = self.nodes[parent].children.len();
+        self.nodes[parent].children.retain(|&c| c != child);
+        let removed = self.nodes[parent].children.len() < before;
+        if removed && self.nodes[child].parent == Some(parent) {
+            self.nodes[child].parent = None;
+        }
+        removed
+    }
+
     /// Returns a shared reference to node `id`.
     pub fn get(&self, id: NodeId) -> Option<&DomNode> {
         self.nodes.get(id)
@@ -187,6 +201,28 @@ impl Dom {
         }
         el.attrs.push((name.to_ascii_lowercase(), val.to_string()));
         true
+    }
+
+    /// Removes an attribute by ASCII case-insensitive `name`, returning `true` if present.
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) -> bool {
+        let Some(node) = self.nodes.get_mut(id) else {
+            return false;
+        };
+        let NodeKind::Element(el) = &mut node.kind else {
+            return false;
+        };
+        let before = el.attrs.len();
+        el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        el.attrs.len() < before
+    }
+
+    /// Returns all attributes on element `id`, or `None` if `id` is not an element.
+    pub fn attrs(&self, id: NodeId) -> Option<&[(String, String)]> {
+        let node = self.nodes.get(id)?;
+        let NodeKind::Element(el) = &node.kind else {
+            return None;
+        };
+        Some(el.attrs.as_slice())
     }
 
     /// Concatenates all descendant text content of node `id` in document order.

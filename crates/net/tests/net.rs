@@ -507,6 +507,109 @@ fn http_requests_responses_chunked_eof_and_redirect_policy() {
         validate_redirect(&policy, "//pkg.rustic.local/ambiguous"),
         Err(NetError::RedirectBlocked)
     );
+
+    // M25: relative path & query redirects resolved cleanly under EgressPolicy.
+    use rustic_net::{extract_content_disposition_filename, resolve_redirect_from};
+    let rel_next = resolve_redirect_from(
+        &policy,
+        "pkg.rustic.local",
+        443,
+        "/releases/v1/index.html",
+        "next.html",
+    )
+    .unwrap();
+    assert_eq!(rel_next.path, "/releases/v1/next.html");
+    let rel_parent = resolve_redirect_from(
+        &policy,
+        "pkg.rustic.local",
+        443,
+        "/releases/v1/index.html",
+        "../v2/app.rpkg?dl=1",
+    )
+    .unwrap();
+    assert_eq!(rel_parent.path, "/releases/v2/app.rpkg?dl=1");
+    let rel_query =
+        resolve_redirect_from(&policy, "pkg.rustic.local", 443, "/search?q=old", "?q=new").unwrap();
+    assert_eq!(rel_query.path, "/search?q=new");
+    assert_eq!(
+        resolve_redirect_from(
+            &policy,
+            "pkg.rustic.local",
+            443,
+            "/index.html",
+            "javascript:alert(1)"
+        ),
+        Err(NetError::RedirectBlocked)
+    );
+
+    // M25: empty 302 response carrying Content-Encoding: gzip must parse cleanly.
+    let raw_empty_gzip_302 =
+        b"HTTP/1.1 302 Found\r\nLocation: /v2/page.html\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n";
+    let empty_redir = parse_http_response(raw_empty_gzip_302).unwrap().unwrap();
+    assert_eq!(empty_redir.status, 302);
+    assert!(empty_redir.body.is_empty());
+
+    // M25: chunked uppercase/lowercase hex + OWS + extensions + multi-trailer & invalid rejection.
+    let raw_multi_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+        a ; ext=foo\r\n0123456789\r\n\
+        0B\r\nhello world\r\n\
+        0\r\nX-One: 1\r\nX-Two: 2\r\n\r\n";
+    let mc = parse_http_response(raw_multi_chunk).unwrap().unwrap();
+    assert_eq!(mc.body, b"0123456789hello world");
+
+    let bad_chunk_ctrl =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;bad\x01ext\r\nhello\r\n0\r\n\r\n";
+    assert_eq!(
+        parse_http_response(bad_chunk_ctrl),
+        Err(NetError::HttpFormat)
+    );
+
+    // M25: host+IP pinned egress rules allow same-host relative/absolute redirects
+    // while strictly blocking cross-host redirects.
+    use rustic_net::resolve_redirect_with_ip;
+    let mut pinned = EgressPolicy::new();
+    pinned.allow(EgressRule::host_and_ip(
+        "m25.rustic.test",
+        [10, 0, 2, 2],
+        Protocol::Https,
+        8443,
+    ));
+    let pinned_rel = resolve_redirect_with_ip(
+        &pinned,
+        "m25.rustic.test",
+        Some([10, 0, 2, 2]),
+        8443,
+        "/start",
+        "app/v4.html",
+    )
+    .unwrap();
+    assert_eq!(pinned_rel.path, "/app/v4.html");
+    assert_eq!(pinned_rel.ip, Some([10, 0, 2, 2]));
+    assert_eq!(
+        resolve_redirect_with_ip(
+            &pinned,
+            "m25.rustic.test",
+            Some([10, 0, 2, 2]),
+            8443,
+            "/start",
+            "https://evil.example:8443/steal",
+        ),
+        Err(NetError::RedirectBlocked)
+    );
+
+    // M25: Content-Disposition attachment filename parsing & traversal rejection.
+    assert_eq!(
+        extract_content_disposition_filename("attachment; filename=\"rustic-v0.2.rpkg\""),
+        Some(String::from("rustic-v0.2.rpkg"))
+    );
+    assert_eq!(
+        extract_content_disposition_filename("attachment; filename=\"../../etc/passwd\""),
+        Some(String::from("passwd"))
+    );
+    assert_eq!(
+        extract_content_disposition_filename("inline; filename=\"page.html\""),
+        None
+    );
 }
 
 #[test]

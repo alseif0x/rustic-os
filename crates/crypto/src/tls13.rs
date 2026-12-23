@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Sans-I/O RFC 8446 TLS 1.3 client supporting `TLS_CHACHA20_POLY1305_SHA256`,
-//! `X25519`, and `ed25519` certificate authentication.
+//! Sans-I/O RFC 8446 TLS 1.3 client supporting `TLS_AES_128_GCM_SHA256` (`0x1301`)
+//! and `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), `X25519`, and Ed25519 / ECDSA P-256 /
+//! RSA-PSS certificate authentication.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
+use crate::aes_gcm::Aes128Gcm;
 use crate::chacha20::ChaCha20Poly1305;
 use crate::ct::{ct_eq, ct_is_zero};
 use crate::curve25519::{ed25519_verify, x25519_base, x25519_diffie_hellman};
@@ -30,7 +32,10 @@ const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
 const HS_KEY_UPDATE: u8 = 24;
 
-const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+/// RFC 8446 `TLS_AES_128_GCM_SHA256` cipher suite identifier.
+pub const CIPHER_TLS_AES_128_GCM_SHA256: u16 = 0x1301;
+/// RFC 8446 `TLS_CHACHA20_POLY1305_SHA256` cipher suite identifier.
+pub const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 const GROUP_X25519: u16 = 0x001d;
 const SIG_ED25519: u16 = 0x0807;
 const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
@@ -69,20 +74,60 @@ enum HandshakeState {
     Established,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CipherSuite {
+    Aes128GcmSha256,
+    ChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    const fn from_wire(id: u16) -> Option<Self> {
+        match id {
+            CIPHER_TLS_AES_128_GCM_SHA256 => Some(Self::Aes128GcmSha256),
+            CIPHER_TLS_CHACHA20_POLY1305_SHA256 => Some(Self::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+
+    const fn wire_id(self) -> u16 {
+        match self {
+            Self::Aes128GcmSha256 => CIPHER_TLS_AES_128_GCM_SHA256,
+            Self::ChaCha20Poly1305Sha256 => CIPHER_TLS_CHACHA20_POLY1305_SHA256,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum TrafficKeyMaterial {
+    Aes128Gcm([u8; 16]),
+    ChaCha20Poly1305([u8; 32]),
+}
+
 #[derive(Clone)]
 struct TrafficKeys {
-    key: [u8; 32],
+    key: TrafficKeyMaterial,
     iv: [u8; 12],
     seq: u64,
 }
 
 impl TrafficKeys {
-    fn from_secret(secret: &[u8; SHA256_LEN]) -> Result<Self, CryptoError> {
-        let key_vec = hkdf_expand_label(secret, b"key", b"", 32)?;
+    fn from_secret(cipher: CipherSuite, secret: &[u8; SHA256_LEN]) -> Result<Self, CryptoError> {
+        let key = match cipher {
+            CipherSuite::Aes128GcmSha256 => {
+                let key_vec = hkdf_expand_label(secret, b"key", b"", 16)?;
+                let mut key = [0u8; 16];
+                key.copy_from_slice(&key_vec);
+                TrafficKeyMaterial::Aes128Gcm(key)
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                let key_vec = hkdf_expand_label(secret, b"key", b"", 32)?;
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&key_vec);
+                TrafficKeyMaterial::ChaCha20Poly1305(key)
+            }
+        };
         let iv_vec = hkdf_expand_label(secret, b"iv", b"", 12)?;
-        let mut key = [0u8; 32];
         let mut iv = [0u8; 12];
-        key.copy_from_slice(&key_vec);
         iv.copy_from_slice(&iv_vec);
         Ok(Self { key, iv, seq: 0 })
     }
@@ -114,7 +159,12 @@ impl TrafficKeys {
         let aad = [CT_APPLICATION_DATA, 0x03, 0x03, len_be[0], len_be[1]];
 
         let nonce = self.next_nonce()?;
-        let (ct, tag) = ChaCha20Poly1305::encrypt(&self.key, &nonce, &aad, &inner);
+        let (ct, tag) = match &self.key {
+            TrafficKeyMaterial::Aes128Gcm(k) => Aes128Gcm::encrypt(k, &nonce, &aad, &inner),
+            TrafficKeyMaterial::ChaCha20Poly1305(k) => {
+                ChaCha20Poly1305::encrypt(k, &nonce, &aad, &inner)
+            }
+        };
 
         let mut record = Vec::with_capacity(5 + encrypted_len);
         record.extend_from_slice(&aad);
@@ -136,8 +186,14 @@ impl TrafficKeys {
         tag.copy_from_slice(&fragment[ct_len..]);
 
         let nonce = self.next_nonce()?;
-        let mut plain =
-            ChaCha20Poly1305::decrypt(&self.key, &nonce, header, &fragment[..ct_len], &tag)?;
+        let mut plain = match &self.key {
+            TrafficKeyMaterial::Aes128Gcm(k) => {
+                Aes128Gcm::decrypt(k, &nonce, header, &fragment[..ct_len], &tag)?
+            }
+            TrafficKeyMaterial::ChaCha20Poly1305(k) => {
+                ChaCha20Poly1305::decrypt(k, &nonce, header, &fragment[..ct_len], &tag)?
+            }
+        };
 
         // RFC 8446 Section 5.4: strip trailing zero padding; last non-zero byte is ContentType.
         while plain.last() == Some(&0) {
@@ -162,6 +218,7 @@ pub struct Tls13Client {
     now_unix_secs: i64,
     x25519_secret: [u8; 32],
     state: HandshakeState,
+    cipher_suite: Option<CipherSuite>,
     transcript: Sha256,
     hs_secrets: Option<HandshakeSecrets>,
     c_ap_secret: Option<[u8; SHA256_LEN]>,
@@ -218,6 +275,7 @@ impl Tls13Client {
             now_unix_secs,
             x25519_secret,
             state: HandshakeState::WaitServerHello,
+            cipher_suite: None,
             transcript,
             hs_secrets: None,
             c_ap_secret: None,
@@ -254,6 +312,12 @@ impl Tls13Client {
     /// Returns the verified peer leaf certificate once certificate verification succeeds.
     pub fn peer_cert(&self) -> Option<&X509Cert> {
         self.peer_cert.as_ref()
+    }
+
+    /// Returns the negotiated RFC 8446 cipher suite wire identifier (`0x1301` or `0x1303`)
+    /// once `ServerHello` has been processed.
+    pub fn cipher_suite(&self) -> Option<u16> {
+        self.cipher_suite.map(CipherSuite::wire_id)
     }
 
     /// Feeds raw incoming transport bytes into the TLS 1.3 record parser and
@@ -478,9 +542,7 @@ impl Tls13Client {
         }
 
         let cipher_suite = r.read_u16()?;
-        if cipher_suite != CIPHER_TLS_CHACHA20_POLY1305_SHA256 {
-            return Err(CryptoError::Unsupported);
-        }
+        let cipher = CipherSuite::from_wire(cipher_suite).ok_or(CryptoError::Unsupported)?;
         let compression = r.read_u8()?;
         if compression != 0 {
             return Err(CryptoError::TlsProtocol);
@@ -546,8 +608,9 @@ impl Tls13Client {
         let c_hs_secret = derive_secret(&handshake_secret, b"c hs traffic", &ch_sh_hash)?;
         let s_hs_secret = derive_secret(&handshake_secret, b"s hs traffic", &ch_sh_hash)?;
 
-        self.rx_traffic = Some(TrafficKeys::from_secret(&s_hs_secret)?);
-        let c_hs_keys = TrafficKeys::from_secret(&c_hs_secret)?;
+        self.cipher_suite = Some(cipher);
+        self.rx_traffic = Some(TrafficKeys::from_secret(cipher, &s_hs_secret)?);
+        let c_hs_keys = TrafficKeys::from_secret(cipher, &c_hs_secret)?;
         self.hs_secrets = Some(HandshakeSecrets {
             handshake_secret,
             c_hs_secret,
@@ -714,8 +777,9 @@ impl Tls13Client {
         self.outgoing.extend_from_slice(&c_fin_rec);
 
         // Install application traffic keys.
-        self.rx_traffic = Some(TrafficKeys::from_secret(&s_ap_secret)?);
-        self.tx_traffic = Some(TrafficKeys::from_secret(&c_ap_secret)?);
+        let cipher = self.cipher_suite.ok_or(CryptoError::TlsProtocol)?;
+        self.rx_traffic = Some(TrafficKeys::from_secret(cipher, &s_ap_secret)?);
+        self.tx_traffic = Some(TrafficKeys::from_secret(cipher, &c_ap_secret)?);
         self.c_ap_secret = Some(c_ap_secret);
         self.s_ap_secret = Some(s_ap_secret);
         self.state = HandshakeState::Established;
@@ -746,11 +810,12 @@ impl Tls13Client {
                     return Err(CryptoError::TlsProtocol);
                 }
                 let req = body[0];
+                let cipher = self.cipher_suite.ok_or(CryptoError::TlsProtocol)?;
                 let old_s = self.s_ap_secret.ok_or(CryptoError::TlsProtocol)?;
                 let next_s_vec = hkdf_expand_label(&old_s, b"traffic upd", b"", SHA256_LEN)?;
                 let mut next_s = [0u8; SHA256_LEN];
                 next_s.copy_from_slice(&next_s_vec);
-                self.rx_traffic = Some(TrafficKeys::from_secret(&next_s)?);
+                self.rx_traffic = Some(TrafficKeys::from_secret(cipher, &next_s)?);
                 self.s_ap_secret = Some(next_s);
 
                 if req == 1 && !self.closed {
@@ -763,7 +828,7 @@ impl Tls13Client {
                     let next_c_vec = hkdf_expand_label(&old_c, b"traffic upd", b"", SHA256_LEN)?;
                     let mut next_c = [0u8; SHA256_LEN];
                     next_c.copy_from_slice(&next_c_vec);
-                    self.tx_traffic = Some(TrafficKeys::from_secret(&next_c)?);
+                    self.tx_traffic = Some(TrafficKeys::from_secret(cipher, &next_c)?);
                     self.c_ap_secret = Some(next_c);
                 }
                 Ok(())
@@ -823,7 +888,7 @@ fn build_client_hello(
     exts.extend_from_slice(&32u16.to_be_bytes());
     exts.extend_from_slice(client_pub);
 
-    let body_len = 2 + 32 + 1 + 4 + 2 + 2 + exts.len();
+    let body_len = 2 + 32 + 1 + 6 + 2 + 2 + exts.len();
     let mut msg = Vec::with_capacity(4 + body_len);
     msg.push(HS_CLIENT_HELLO);
     msg.push(((body_len >> 16) & 0xff) as u8);
@@ -836,8 +901,9 @@ fn build_client_hello(
     msg.extend_from_slice(client_random);
     // legacy_session_id = empty
     msg.push(0x00);
-    // cipher_suites = [TLS_CHACHA20_POLY1305_SHA256]
-    msg.extend_from_slice(&2u16.to_be_bytes());
+    // cipher_suites = [TLS_AES_128_GCM_SHA256 (0x1301), TLS_CHACHA20_POLY1305_SHA256 (0x1303)]
+    msg.extend_from_slice(&4u16.to_be_bytes());
+    msg.extend_from_slice(&CIPHER_TLS_AES_128_GCM_SHA256.to_be_bytes());
     msg.extend_from_slice(&CIPHER_TLS_CHACHA20_POLY1305_SHA256.to_be_bytes());
     // legacy_compression_methods = [null]
     msg.push(1);

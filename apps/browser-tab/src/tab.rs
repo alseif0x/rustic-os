@@ -47,6 +47,7 @@ pub const NODE_GO: u64 = 9004;
 pub const NODE_NEW_TAB: u64 = 9005;
 pub const NODE_CLOSE_TAB: u64 = 9006;
 pub const NODE_BOOKMARK: u64 = 9007;
+pub const NODE_DOWNLOAD: u64 = 9008;
 pub const NODE_TAB_BASE: u64 = 9100;
 
 /// Maximum URL entries retained in the back-navigation history stack.
@@ -210,6 +211,7 @@ pub struct TabReport {
     pub tls_rejected: Option<String>,
     pub images_loaded: usize,
     pub events_handled: usize,
+    pub downloads_saved: usize,
     pub replaced_chars: u64,
     pub final_url: String,
 }
@@ -221,6 +223,18 @@ impl TabReport {
                 "BROWSER_TAB ok tls_rejected={} vfs_denied={} url={}\r\n",
                 reason,
                 u8::from(self.vfs_denied_ok),
+                self.final_url
+            )
+        } else if self.downloads_saved > 0 {
+            format!(
+                "BROWSER_TAB ok window_id={} vfs_denied={} user_click_ok={} images={} events={} downloads={} replaced={} url={}\r\n",
+                self.window_id,
+                u8::from(self.vfs_denied_ok),
+                u8::from(self.user_click_ok),
+                self.images_loaded,
+                self.events_handled,
+                self.downloads_saved,
+                self.replaced_chars,
                 self.final_url
             )
         } else {
@@ -349,6 +363,7 @@ pub fn encode_browser_scene(
     child_ids.push(Value::U64(NODE_NEW_TAB));
     child_ids.push(Value::U64(NODE_CLOSE_TAB));
     child_ids.push(Value::U64(NODE_BOOKMARK));
+    child_ids.push(Value::U64(NODE_DOWNLOAD));
     child_ids.push(Value::U64(NODE_BACK));
     child_ids.push(Value::U64(NODE_RELOAD));
     child_ids.push(Value::U64(NODE_URL));
@@ -384,7 +399,7 @@ pub fn encode_browser_scene(
     ]));
 
     // Tab strip semantic nodes (`y = 2..22`).
-    let ctrl_reserve = 96u32;
+    let ctrl_reserve = 128u32;
     let avail_tab_w = client_w.saturating_sub(ctrl_reserve).max(48);
     let pill_w = (avail_tab_w / (tab_titles.len().max(1) as u32)).clamp(44, 140);
     let mut tab_x = 4u64;
@@ -403,9 +418,10 @@ pub fn encode_browser_scene(
         ));
         tab_x += u64::from(pill_w) + 4;
     }
-    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(88)));
+    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(122)));
     let close_tab_x = new_tab_x + 26;
     let bookmark_x = close_tab_x + 26;
+    let download_x = bookmark_x + 36;
     let bm_label = if bookmark_count > 0 {
         format!("*{bookmark_count}")
     } else {
@@ -439,6 +455,16 @@ pub fn encode_browser_scene(
         "",
         false,
         (bookmark_x, 2, 32, 20),
+        &["focus", "click"],
+    ));
+    nodes.push(toolbar_node(
+        NODE_DOWNLOAD,
+        "button",
+        "download",
+        "DL",
+        "",
+        false,
+        (download_x, 2, 28, 20),
         &["focus", "click"],
     ));
 
@@ -590,6 +616,9 @@ pub fn encode_browser_scene(
         TOOLBAR_BTN_BORDER_COLOR,
     ));
     cmds.push(cmd_text(bookmark_x + 4, 4, TOOLBAR_TEXT_COLOR, &bm_label));
+    cmds.push(cmd_rect("fill_rect", download_x, 2, 28, 20, 0xFFD1_FAE5));
+    cmds.push(cmd_rect("border", download_x, 2, 28, 20, 0xFF05_9669));
+    cmds.push(cmd_text(download_x + 6, 4, 0xFF06_5F46, "DL"));
 
     // Paint the 32px toolbar chrome (`y = 24..56`) on top so it remains crisp across resizes.
     cmds.push(cmd_rect(
@@ -1232,12 +1261,22 @@ impl TabSession {
         record_history: bool,
         ip: Option<&str>,
         bus: &mut impl TabBus,
+        downloads_saved: &mut usize,
     ) -> bool {
         let target = raw_url.trim();
         let Ok(parsed) = parse_url(target) else {
             return false;
         };
         if parsed.scheme != "https" {
+            return false;
+        }
+        if is_downloadable_url(target) {
+            if download_url_to_home(target, "", ip, bus).is_ok() {
+                *downloads_saved = downloads_saved.saturating_add(1);
+                self.url_input = String::from(self.page.base_url());
+                self.url_focused = false;
+                return true;
+            }
             return false;
         }
         let Ok(html) = fetch_html_document(target, ip, HttpMethod::Get, None, bus) else {
@@ -1386,6 +1425,153 @@ fn close_tab_window(window_id: u64, bus: &mut impl TabBus) {
     let _ = bus.call(&req);
 }
 
+fn sanitize_download_filename(url: &str, suggested: &str) -> String {
+    let raw_candidate = if !suggested.trim().is_empty() {
+        suggested.trim()
+    } else {
+        let without_frag = url.split('#').next().unwrap_or(url);
+        let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+        let after_scheme = without_query
+            .split_once("://")
+            .map_or(without_query, |(_, rest)| rest);
+        match after_scheme.find('/') {
+            Some(slash) => after_scheme[slash..].rsplit('/').next().unwrap_or(""),
+            None => "",
+        }
+    };
+    let leaf = raw_candidate.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = leaf
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    let trimmed = clean.trim_start_matches('.');
+    if trimmed.is_empty() {
+        String::from("download.html")
+    } else {
+        String::from(trimmed)
+    }
+}
+
+fn is_downloadable_url(url: &str) -> bool {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let last = without_query.rsplit('/').next().unwrap_or("");
+    let Some((_, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rpkg"
+            | "txt"
+            | "json"
+            | "bin"
+            | "wasm"
+            | "csv"
+            | "md"
+            | "tar"
+            | "gz"
+            | "zip"
+            | "pdf"
+            | "cfg"
+            | "log"
+    )
+}
+
+fn notify_toast(title: &str, body: &str, bus: &mut impl TabBus) {
+    let req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("notify"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("title"), Value::Str(String::from(title))),
+            (String::from("body"), Value::Str(String::from(body))),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = bus.call(&req);
+}
+
+fn resolve_downloads_dir(bus: &mut impl TabBus) -> String {
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("status"),
+        resource: String::from("service:session"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    if let Ok(resp) = bus.call(&req)
+        && resp.status.is_ok()
+        && let Some(home) = resp.payload.get("home").and_then(Value::as_str)
+        && home.starts_with("/home/")
+    {
+        return format!("{}/Downloads", home.trim_end_matches('/'));
+    }
+    String::from("/home/rustic/Downloads")
+}
+
+fn download_url_to_home(
+    url: &str,
+    suggested_name: &str,
+    ip: Option<&str>,
+    bus: &mut impl TabBus,
+) -> Result<(String, usize), String> {
+    let (status, bytes) =
+        fetch_https_raw(url, ip, HttpMethod::Get, None, bus).map_err(|(_, r)| r)?;
+    if !(200..300).contains(&status) {
+        let msg = format!("http_{status}");
+        notify_toast("Download Failed", &msg, bus);
+        return Err(msg);
+    }
+
+    let dl_dir = resolve_downloads_dir(bus);
+    let filename = sanitize_download_filename(url, suggested_name);
+    let dest = format!("{dl_dir}/{filename}");
+
+    let mkdir_req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("mkdir"),
+        resource: dl_dir.clone(),
+        args: vec![(String::from("path"), Value::Str(dl_dir.clone()))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = bus.call(&mkdir_req);
+
+    let len = bytes.len();
+    let content_val = match String::from_utf8(bytes) {
+        Ok(s) => Value::Str(s),
+        Err(err) => Value::Bytes(err.into_bytes()),
+    };
+    let write_req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("write"),
+        resource: dest.clone(),
+        args: vec![
+            (String::from("path"), Value::Str(dest.clone())),
+            (String::from("content"), content_val),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&write_req).map_err(|e| String::from(e.as_str()))?;
+    if let Err(err) = resp.status {
+        let reason = String::from(call_error_detail(&resp, err));
+        notify_toast("Download Failed", &reason, bus);
+        return Err(reason);
+    }
+
+    let summary = format!("{dest} ({len} B)");
+    notify_toast("Download Complete", &summary, bus);
+    Ok((dest, len))
+}
+
 fn dispatch_submission(
     sub: &FormSubmission,
     client_w: u32,
@@ -1413,10 +1599,26 @@ fn apply_click_outcome(
     session: &mut TabSession,
     ip: Option<&str>,
     bus: &mut impl TabBus,
+    downloads_saved: &mut usize,
 ) -> Result<bool, TabFailure> {
     match outcome {
         ClickOutcome::None | ClickOutcome::DomUpdated => Ok(true),
+        ClickOutcome::Download {
+            url,
+            suggested_name,
+        } => {
+            if download_url_to_home(&url, &suggested_name, ip, bus).is_ok() {
+                *downloads_saved = downloads_saved.saturating_add(1);
+            }
+            Ok(true)
+        }
         ClickOutcome::Navigate(next_url) => {
+            if is_downloadable_url(&next_url) {
+                if download_url_to_home(&next_url, "", ip, bus).is_ok() {
+                    *downloads_saved = downloads_saved.saturating_add(1);
+                }
+                return Ok(true);
+            }
             let html = fetch_html_document(&next_url, ip, HttpMethod::Get, None, bus)?;
             let doc = load_page_with_assets(
                 &next_url,
@@ -1466,6 +1668,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 tls_rejected: Some(actual),
                 images_loaded: 0,
                 events_handled: 0,
+                downloads_saved: 0,
                 replaced_chars: 0,
                 final_url: config.url.clone(),
             }),
@@ -1515,6 +1718,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         }
     };
 
+    let mut downloads_saved = 0usize;
     let mut user_click_ok = false;
     if let Some(ref dom_id) = config.user_click_id {
         let Some(target_id) = browser.current().page.dom().get_element_by_id(dom_id) else {
@@ -1547,9 +1751,13 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 return Err(err);
             }
         };
-        if let Err(err) =
-            apply_click_outcome(outcome, browser.current_mut(), config.ip.as_deref(), bus)
-        {
+        if let Err(err) = apply_click_outcome(
+            outcome,
+            browser.current_mut(),
+            config.ip.as_deref(),
+            bus,
+            &mut downloads_saved,
+        ) {
             close_tab_window(window_id, bus);
             return Err(err);
         }
@@ -1733,10 +1941,33 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         browser.toggle_bookmark();
                         true
                     }
+                    NODE_DOWNLOAD => {
+                        let target = {
+                            let cur = browser.current();
+                            let trimmed = cur.url_input.trim();
+                            if trimmed.is_empty() {
+                                String::from(cur.page.base_url())
+                            } else {
+                                String::from(trimmed)
+                            }
+                        };
+                        if download_url_to_home(&target, "", config.ip.as_deref(), bus).is_ok() {
+                            downloads_saved = downloads_saved.saturating_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     NODE_BACK => {
                         let cur = browser.current_mut();
                         if let Some(prev_url) = cur.history_back.pop() {
-                            if cur.try_navigate_url(&prev_url, false, config.ip.as_deref(), bus) {
+                            if cur.try_navigate_url(
+                                &prev_url,
+                                false,
+                                config.ip.as_deref(),
+                                bus,
+                                &mut downloads_saved,
+                            ) {
                                 true
                             } else {
                                 cur.history_back.push(prev_url);
@@ -1749,7 +1980,13 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     NODE_RELOAD => {
                         let cur = browser.current_mut();
                         let current = String::from(cur.page.base_url());
-                        cur.try_navigate_url(&current, false, config.ip.as_deref(), bus)
+                        cur.try_navigate_url(
+                            &current,
+                            false,
+                            config.ip.as_deref(),
+                            bus,
+                            &mut downloads_saved,
+                        )
                     }
                     NODE_URL => {
                         browser.current_mut().url_focused = true;
@@ -1758,7 +1995,13 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     NODE_GO => {
                         let cur = browser.current_mut();
                         let target = cur.url_input.clone();
-                        cur.try_navigate_url(&target, true, config.ip.as_deref(), bus)
+                        cur.try_navigate_url(
+                            &target,
+                            true,
+                            config.ip.as_deref(),
+                            bus,
+                            &mut downloads_saved,
+                        )
                     }
                     _ => {
                         let cur = browser.current_mut();
@@ -1773,9 +2016,13 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 .click_with_fetcher(node_id as usize, Some(&mut bridge))
                         };
                         if let Ok(outcome) = click_res {
-                            if let Err(err) =
-                                apply_click_outcome(outcome, cur, config.ip.as_deref(), bus)
-                            {
+                            if let Err(err) = apply_click_outcome(
+                                outcome,
+                                cur,
+                                config.ip.as_deref(),
+                                bus,
+                                &mut downloads_saved,
+                            ) {
                                 close_tab_window(window_id, bus);
                                 return Err(err);
                             }
@@ -1792,7 +2039,13 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             cur.url_input = String::from(arg.trim());
                         }
                         let target = cur.url_input.clone();
-                        cur.try_navigate_url(&target, true, config.ip.as_deref(), bus)
+                        cur.try_navigate_url(
+                            &target,
+                            true,
+                            config.ip.as_deref(),
+                            bus,
+                            &mut downloads_saved,
+                        )
                     } else {
                         cur.url_focused = false;
                         if let Ok(sub) = cur.page.submit_form(node_id as usize) {
@@ -1843,6 +2096,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         tls_rejected: None,
         images_loaded: browser.total_images(),
         events_handled,
+        downloads_saved,
         replaced_chars,
         final_url: browser.current().page.base_url().to_string(),
     })
@@ -1873,6 +2127,9 @@ mod tests {
         scene_pushes: usize,
         posted_bodies: Vec<(String, String)>,
         get_paths: Vec<String>,
+        written_files: BTreeMap<String, Vec<u8>>,
+        notifications: Vec<(String, String)>,
+        session_home: Option<String>,
         ticks: u64,
     }
 
@@ -1892,6 +2149,9 @@ mod tests {
                 scene_pushes: 0,
                 posted_bodies: Vec::new(),
                 get_paths: Vec::new(),
+                written_files: BTreeMap::new(),
+                notifications: Vec::new(),
+                session_home: Some(String::from("/home/joe")),
                 ticks: 100,
             }
         }
@@ -1937,6 +2197,73 @@ mod tests {
                             audit_seq: 1,
                         })
                     }
+                }
+                ("vfs", "mkdir") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(Vec::new()),
+                    audit_seq: 1,
+                }),
+                ("vfs", "write") => {
+                    let path = req
+                        .arg("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !path.starts_with("/home/") {
+                        return Ok(CallResponse {
+                            status: Err(RBusError::Denied),
+                            new_version: None,
+                            payload: Value::Map(vec![(
+                                String::from("error"),
+                                Value::Str(String::from("no_matching_grant")),
+                            )]),
+                            audit_seq: 1,
+                        });
+                    }
+                    let data = match req.arg("content") {
+                        Some(Value::Str(s)) => s.as_bytes().to_vec(),
+                        Some(Value::Bytes(b)) => b.clone(),
+                        _ => Vec::new(),
+                    };
+                    self.written_files.insert(path, data);
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(Vec::new()),
+                        audit_seq: 1,
+                    })
+                }
+                ("session", "status") => {
+                    let home = self
+                        .session_home
+                        .clone()
+                        .unwrap_or_else(|| String::from("/home/rustic"));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("home"), Value::Str(home))]),
+                        audit_seq: 1,
+                    })
+                }
+                ("ui", "notify") => {
+                    let title = req
+                        .arg("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let body = req
+                        .arg("body")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.notifications.push((title, body));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(Vec::new()),
+                        audit_seq: 1,
+                    })
                 }
                 ("net", "https_get") => {
                     let host = req.arg("host").and_then(Value::as_str).unwrap_or("");
@@ -2546,5 +2873,69 @@ mod tests {
                 .iter()
                 .any(|c| c.get("kind").and_then(Value::as_str) == Some("image"))
         );
+    }
+
+    #[test]
+    fn m25_browser_downloads_save_to_user_home_and_keep_etc_denied() {
+        assert_eq!(
+            sanitize_download_filename("https://example.test/files/hello.txt?v=1", ""),
+            "hello.txt"
+        );
+        assert_eq!(
+            sanitize_download_filename("https://example.test/x", "../../etc/passwd"),
+            "passwd"
+        );
+        assert!(is_downloadable_url("https://example.test/pkg/app.rpkg"));
+        assert!(!is_downloadable_url("https://example.test/index.html"));
+
+        let mut bus = MockTabBus::new();
+        let page_html = "<html><head><title>Downloads</title></head><body>\
+            <a id=\"dl_link\" href=\"/files/report.txt\" download=\"safe-report.txt\">Download Report</a>\
+            </body></html>";
+        let probe = WebPage::load("https://fixture.rustic.test:8443/dl", page_html, 500, 300);
+        let dl_link_id = probe.dom().get_element_by_id("dl_link").unwrap() as u64;
+
+        bus.pages
+            .insert(String::from("/dl"), Value::Str(String::from(page_html)));
+        bus.pages.insert(
+            String::from("/files/report.txt"),
+            Value::Str(String::from("RusticOS M25 Downloaded Report")),
+        );
+        bus.pages.insert(
+            String::from("/pkg/demo.rpkg"),
+            Value::Bytes(vec![0x52, 0x50, 0x4b, 0x47, 0x01, 0x02]),
+        );
+
+        // 1. Click <a download="safe-report.txt"> -> saves to /home/joe/Downloads/safe-report.txt
+        bus.push_event(dl_link_id, "click", "");
+        // 2. Navigate URL bar to .rpkg -> downloads binary payload via Value::Bytes
+        bus.push_event(
+            NODE_URL,
+            "submit",
+            "https://fixture.rustic.test:8443/pkg/demo.rpkg",
+        );
+        // 3. Click [DL] toolbar button -> saves current page
+        bus.push_event(NODE_DOWNLOAD, "click", "");
+        bus.push_event(0, "close", "");
+
+        let cfg = TabConfig::parse(
+            "url=https://fixture.rustic.test:8443/dl mode=interactive probe_vfs_denied=1",
+        )
+        .unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert!(report.vfs_denied_ok, "/etc/ssl/ca.der must remain denied");
+        assert_eq!(report.downloads_saved, 3);
+        assert!(report.format_line().contains("downloads=3"));
+        assert_eq!(
+            bus.written_files.get("/home/joe/Downloads/safe-report.txt"),
+            Some(&b"RusticOS M25 Downloaded Report".to_vec())
+        );
+        assert_eq!(
+            bus.written_files.get("/home/joe/Downloads/demo.rpkg"),
+            Some(&vec![0x52, 0x50, 0x4b, 0x47, 0x01, 0x02])
+        );
+        assert!(bus.written_files.contains_key("/home/joe/Downloads/dl"));
+        assert_eq!(bus.notifications.len(), 3);
+        assert_eq!(bus.notifications[0].0, "Download Complete");
     }
 }

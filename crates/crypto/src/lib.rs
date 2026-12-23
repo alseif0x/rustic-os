@@ -9,6 +9,7 @@ extern crate alloc;
 
 mod ct;
 
+pub mod aes_gcm;
 pub mod chacha20;
 pub mod curve25519;
 pub mod error;
@@ -20,6 +21,7 @@ pub mod shadow;
 pub mod tls13;
 pub mod x509;
 
+pub use aes_gcm::{AES_BLOCK_LEN, AES128_KEY_LEN, Aes128, Aes128Gcm, GCM_NONCE_LEN, GCM_TAG_LEN};
 pub use chacha20::{ChaCha20, ChaCha20Poly1305, Poly1305};
 pub use curve25519::{
     ed25519_public_from_seed, ed25519_sign, ed25519_verify, x25519, x25519_base,
