@@ -123,6 +123,40 @@ def cmd_pack(project_dir, version, seed_hex, out_path, pubkey_out=None):
     return out
 
 
+WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
+
+
+def cmd_pack_wasm(name, wasm_path, version, seed_hex, out_path, pubkey_out=None):
+    validate_app_name(name)
+    src = Path(wasm_path).resolve()
+    if not src.read_bytes().startswith(WASM_MAGIC):
+        raise ValueError(f"not a valid WebAssembly 1.0 binary: {src}")
+    mkfs = vfs_runner.ensure_mkfs(ROOT)
+    out = Path(out_path).resolve()
+    if pubkey_out is not None:
+        subprocess.run(
+            [str(mkfs), "pubkey", "--seed-hex", seed_hex, "--out", str(Path(pubkey_out).resolve())],
+            check=True,
+        )
+    subprocess.run(
+        [
+            str(mkfs),
+            "pkg-sign",
+            str(out),
+            "--seed-hex",
+            seed_hex,
+            "--name",
+            name,
+            "--version",
+            version,
+            "--file",
+            f"/opt/wasm/{name}.wasm={src}",
+        ],
+        check=True,
+    )
+    return out
+
+
 def cmd_verify(pkg_path, pubkey_path):
     mkfs = vfs_runner.ensure_mkfs(ROOT)
     res = subprocess.run(
@@ -160,6 +194,14 @@ def main(argv=None):
     p_pack.add_argument("--out", required=True, help="Output .rpkg path")
     p_pack.add_argument("--pubkey-out", default=None, help="Optional output 32B trusted pubkey path")
 
+    p_pack_wasm = sub.add_parser("pack-wasm", help="Ed25519-sign a compiled .wasm module into a .rpkg")
+    p_pack_wasm.add_argument("name", help="WASM app identifier (e.g. calc-wasm)")
+    p_pack_wasm.add_argument("--wasm", required=True, help="Compiled .wasm binary path")
+    p_pack_wasm.add_argument("--version", default="0.1.0", help="Package version string")
+    p_pack_wasm.add_argument("--seed-hex", required=True, help="64-hex Ed25519 signing seed")
+    p_pack_wasm.add_argument("--out", required=True, help="Output .rpkg path")
+    p_pack_wasm.add_argument("--pubkey-out", default=None, help="Optional output 32B trusted pubkey path")
+
     p_verify = sub.add_parser("verify", help="Verify an Ed25519-signed .rpkg archive")
     p_verify.add_argument("--pkg", required=True, help="Signed .rpkg archive path")
     p_verify.add_argument("--pubkey", required=True, help="32-byte trusted Ed25519 pubkey path")
@@ -171,6 +213,12 @@ def main(argv=None):
         print(cmd_build(args.project))
     elif args.cmd == "pack":
         print(cmd_pack(args.project, args.version, args.seed_hex, args.out, args.pubkey_out))
+    elif args.cmd == "pack-wasm":
+        print(
+            cmd_pack_wasm(
+                args.name, args.wasm, args.version, args.seed_hex, args.out, args.pubkey_out
+            )
+        )
     elif args.cmd == "verify":
         print(cmd_verify(args.pkg, args.pubkey))
 

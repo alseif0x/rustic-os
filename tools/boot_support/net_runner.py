@@ -36,9 +36,15 @@ AGENT_PLANNED_CONTENT = "planned by guest agent over tls13\n"
 PKG_DEMO_VERSION_CONTENT = b"v2.0\n"
 
 GUEST_AGENT_REL_PATH = "bin/guest-agent.elf"
+WASM_RUN_REL_PATH = "bin/wasm-run.elf"
 AGENT_TASK_REL_PATH = "work/agent/task.txt"
 AGENT_TASK_GUEST_PATH = "/work/agent/task.txt"
 PKG_DEMO_GUEST_PATH = "/opt/demo/version.txt"
+WASM_DEMO_GUEST_PATH = "/opt/wasm/wasm-demo.wasm"
+WASM_RESULT_GUEST_PATH = "/work/wasm/result.txt"
+WASM_SPIN_REL_PATH = "work/wasm/spin.wasm"
+WASM_SPIN_GUEST_PATH = "/work/wasm/spin.wasm"
+WASM_RESULT_CONTENT = b"wasm-rbus-ok\n"
 
 _PKG_INSTALL_SNAP_RE = re.compile(r"installed demo 2\.0 snapshot=([^\s]+) files=1")
 
@@ -805,6 +811,130 @@ def tamper_rpkg_signature(rpkg_bytes):
     return bytes(mutated)
 
 
+def _uleb(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            b |= 0x80
+        out.append(b)
+        if not v:
+            return bytes(out)
+
+
+def _wasm_section(sec_id, payload):
+    return bytes([sec_id]) + _uleb(len(payload)) + payload
+
+
+def _wasm_str(s):
+    raw = s.encode("utf-8")
+    return _uleb(len(raw)) + raw
+
+
+def build_wasi_demo_wasm():
+    """Build a real WebAssembly 1.0 + WASI module verifying stdout, traversal denial, and RBus file write."""
+    types = (
+        bytes([4])
+        + bytes([0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F])
+        + bytes([0x60, 9, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7E, 0x7E, 0x7F, 0x7F, 1, 0x7F])
+        + bytes([0x60, 1, 0x7F, 0])
+        + bytes([0x60, 0, 0])
+    )
+    imports = bytes([3])
+    for name, ty in (("fd_write", 0), ("path_open", 1), ("proc_exit", 2)):
+        imports += _wasm_str("wasi_snapshot_preview1") + _wasm_str(name) + bytes([0x00, ty])
+    funcs = bytes([1, 3])
+    mems = bytes([1, 0x00, 1])
+    exports = (
+        bytes([2])
+        + _wasm_str("_start")
+        + bytes([0x00, 3])
+        + _wasm_str("memory")
+        + bytes([0x02, 0])
+    )
+    # Page 0 static buffers & iovecs:
+    #   0..33:   "Hello from WASI inside RusticOS!\n" (33 B)
+    #   40..56:  "escape_denied=2\n" (16 B)
+    #   64..77:  "../etc/shadow" (13 B)
+    #   80..90:  "result.txt" (10 B)
+    #   96..109: "wasm-rbus-ok\n" (13 B)
+    #   128..136: iov0 { 0, 33 }
+    #   136..144: iov1 { 40, 16 }
+    #   144..152: iov2 { 96, 13 }
+    #   160: scratch nwritten / opened_fd
+    mem_init = bytearray(160)
+    mem_init[0:33] = b"Hello from WASI inside RusticOS!\n"
+    mem_init[40:56] = b"escape_denied=2\n"
+    mem_init[64:77] = b"../etc/shadow"
+    mem_init[80:90] = b"result.txt"
+    mem_init[96:109] = WASM_RESULT_CONTENT
+    struct.pack_into("<II", mem_init, 128, 0, 33)
+    struct.pack_into("<II", mem_init, 136, 40, 16)
+    struct.pack_into("<II", mem_init, 144, 96, len(WASM_RESULT_CONTENT))
+    data_sec = bytes([1, 0x00, 0x41, 0, 0x0B]) + _uleb(len(mem_init)) + bytes(mem_init)
+
+    # Signed LEB128 helpers for positive offsets >= 64
+    def i32c(n):
+        out = bytearray([0x41])
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if (n == 0 and (b & 0x40) == 0) or (n == -1 and (b & 0x40) != 0):
+                out.append(b)
+                return bytes(out)
+            out.append(b | 0x80)
+
+    body = bytearray([0x01, 0x01, 0x7F])  # 1 i32 local (local 0)
+    # 1. fd_write(1, 128, 1, 160); drop
+    body += i32c(1) + i32c(128) + i32c(1) + i32c(160) + bytes([0x10, 0, 0x1A])
+    # 2. path_open(3, 0, 64, 13, 0, 2, 2, 0, 164) == 2 -> print "escape_denied=2\n"
+    body += (
+        i32c(3) + i32c(0) + i32c(64) + i32c(13) + i32c(0)
+        + bytes([0x42, 2, 0x42, 2])
+        + i32c(0) + i32c(164) + bytes([0x10, 1])
+        + i32c(2) + bytes([0x46, 0x04, 0x40])
+        + i32c(1) + i32c(136) + i32c(1) + i32c(160) + bytes([0x10, 0, 0x1A, 0x0B])
+    )
+    # 3. path_open(3, 0, 80, 10, 9 (CREAT|TRUNC), 64 (WRITE), 64, 0, 168) -> fd_write(fd, 144, 1, 160)
+    body += (
+        i32c(3) + i32c(0) + i32c(80) + i32c(10) + i32c(9)
+        + bytes([0x42, 0xC0, 0x00, 0x42, 0xC0, 0x00])
+        + i32c(0) + i32c(168) + bytes([0x10, 1, 0x22, 0, 0x45, 0x04, 0x40])
+        + i32c(168) + bytes([0x28, 2, 0])
+        + i32c(144) + i32c(1) + i32c(160) + bytes([0x10, 0, 0x1A, 0x0B])
+    )
+    # 4. proc_exit(local 0)
+    body += bytes([0x20, 0, 0x10, 2, 0x0B])
+    code = bytes([1]) + _uleb(len(body)) + bytes(body)
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + _wasm_section(1, types)
+        + _wasm_section(2, imports)
+        + _wasm_section(3, funcs)
+        + _wasm_section(5, mems)
+        + _wasm_section(7, exports)
+        + _wasm_section(10, code)
+        + _wasm_section(11, data_sec)
+    )
+
+
+def build_spin_wasm():
+    """Build a minimal infinite-loop WebAssembly 1.0 module to verify deterministic fuel trapping."""
+    types = bytes([1, 0x60, 0, 0])
+    funcs = bytes([1, 0])
+    exports = bytes([1]) + _wasm_str("_start") + bytes([0x00, 0])
+    body = bytes([0x00, 0x03, 0x40, 0x0C, 0, 0x0B, 0x0B])
+    code = bytes([1]) + _uleb(len(body)) + body
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + _wasm_section(1, types)
+        + _wasm_section(3, funcs)
+        + _wasm_section(7, exports)
+        + _wasm_section(10, code)
+    )
+
+
 def prepare_net_disk(
     disk_path,
     mkfs_bin,
@@ -814,13 +944,16 @@ def prepare_net_disk(
     staging_dir,
     work_dir,
     ca_bundle_pem_path=None,
+    wasm_run_elf=None,
 ):
-    """Build signed & tampered packages, seed trust + guest-agent + workspace, and format disk."""
+    """Build signed & tampered packages, seed trust + guest-agent + wasm-run + workspace, and format disk."""
     staging = Path(staging_dir)
     work = Path(work_dir)
     for rel in (
         GUEST_AGENT_REL_PATH,
+        WASM_RUN_REL_PATH,
         AGENT_TASK_REL_PATH,
+        WASM_SPIN_REL_PATH,
         "etc/ssl/ca.der",
         "etc/ssl/epoch.txt",
         "etc/pkg/trusted.pub",
@@ -829,13 +962,16 @@ def prepare_net_disk(
         (staging / rel).parent.mkdir(parents=True, exist_ok=True)
 
     shutil.copyfile(guest_agent_elf, staging / GUEST_AGENT_REL_PATH)
+    if wasm_run_elf is not None:
+        shutil.copyfile(wasm_run_elf, staging / WASM_RUN_REL_PATH)
     (staging / AGENT_TASK_REL_PATH).write_bytes(AGENT_INITIAL_TASK)
+    (staging / WASM_SPIN_REL_PATH).write_bytes(build_spin_wasm())
     shutil.copyfile(ca_der_path, staging / "etc/ssl/ca.der")
     if ca_bundle_pem_path is not None:
         shutil.copyfile(ca_bundle_pem_path, staging / "etc/ssl/ca-bundle.pem")
     (staging / "etc/ssl/epoch.txt").write_text(f"{epoch_secs}\n")
 
-    # Generate 32-byte raw Ed25519 trusted public key and signed demo.rpkg via rustic-mkfs.
+    # Generate 32-byte raw Ed25519 trusted public key and signed demo.rpkg + wasm-demo.rpkg via rustic-mkfs.
     subprocess.run(
         [
             str(mkfs_bin),
@@ -867,6 +1003,26 @@ def prepare_net_disk(
         check=True,
     )
     (staging / "packages/tampered.rpkg").write_bytes(tamper_rpkg_signature(demo_rpkg.read_bytes()))
+
+    wasm_src = work / "wasm-demo.wasm"
+    wasm_src.write_bytes(build_wasi_demo_wasm())
+    wasm_rpkg = staging / "packages/wasm-demo.rpkg"
+    subprocess.run(
+        [
+            str(mkfs_bin),
+            "pkg-sign",
+            str(wasm_rpkg),
+            "--seed-hex",
+            PKG_SIGNING_SEED_HEX,
+            "--name",
+            "wasm-demo",
+            "--version",
+            "1.0.0",
+            "--file",
+            f"{WASM_DEMO_GUEST_PATH}={wasm_src}",
+        ],
+        check=True,
+    )
 
     subprocess.run(
         [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
@@ -944,10 +1100,21 @@ def verify_net_host_oracle(disk_path, mkfs_bin):
             f"host oracle /etc/sys/release.txt mismatch (rc={rel_cat.returncode}): {rel_cat.stdout!r}"
         )
 
+    wasm_cat = subprocess.run(
+        [str(mkfs_bin), "cat", str(disk_path), WASM_RESULT_GUEST_PATH],
+        capture_output=True,
+        check=False,
+    )
+    if wasm_cat.returncode != 0 or wasm_cat.stdout != WASM_RESULT_CONTENT:
+        raise RuntimeError(
+            f"host oracle {WASM_RESULT_GUEST_PATH} mismatch (rc={wasm_cat.returncode}): {wasm_cat.stdout!r}"
+        )
+
     return {
         "fsck_ok": True,
         "agent_task_persisted": True,
         "pkg_rolled_back_clean": True,
+        "wasm_output_persisted": True,
         "ab_slot_b_confirmed": True,
         "agent_task_bytes": len(task.stdout),
     }
@@ -1177,6 +1344,36 @@ def execute_net_mission(shell, ports, epoch_secs, deadline):
         raise RuntimeError(f"M18 final confirmed slots state invalid:\n{slots_final}")
     checks["m18_ab_confirmed_ok"] = True
 
+    # 9. M21: Install Ed25519-signed .wasm package, run inside WASI-over-RBus sandbox,
+    #    verify traversal denial + scoped file write + deterministic fuel trap.
+    wasm_inst = shell.run_command("pkg install /packages/wasm-demo.rpkg", deadline)
+    if "installed wasm-demo 1.0.0" not in wasm_inst:
+        raise RuntimeError(f"M21 signed wasm-demo package install failed:\n{wasm_inst}")
+    checks["m21_wasm_pkg_installed"] = True
+
+    wasm_out = shell.run_command(
+        f"wasm run {WASM_DEMO_GUEST_PATH} --scope /work/wasm --write", deadline
+    )
+    if (
+        "Hello from WASI inside RusticOS!" not in wasm_out
+        or "escape_denied=2" not in wasm_out
+        or f"WASM_RUN ok module={WASM_DEMO_GUEST_PATH} exit=0" not in wasm_out
+    ):
+        raise RuntimeError(f"M21 WASI-over-RBus execution failed:\n{wasm_out}")
+    checks["m21_wasm_wasi_ok"] = True
+
+    wasm_file = shell.run_command(f"cat {WASM_RESULT_GUEST_PATH}", deadline)
+    if "wasm-rbus-ok" not in wasm_file:
+        raise RuntimeError(f"M21 WASI scoped file write missing:\n{wasm_file}")
+    checks["m21_wasm_file_written"] = True
+
+    spin_out = shell.run_command(
+        f"wasm run {WASM_SPIN_GUEST_PATH} --scope /work/wasm --fuel 500", deadline
+    )
+    if f"WASM_RUN trap module={WASM_SPIN_GUEST_PATH} reason=out_of_fuel" not in spin_out:
+        raise RuntimeError(f"M21 WASM fuel trap failed:\n{spin_out}")
+    checks["m21_wasm_fuel_trapped"] = True
+
     clear_out = shell.run_command("net clear", deadline)
     if "egress cleared" not in clear_out:
         raise RuntimeError(f"net clear failed:\n{clear_out}")
@@ -1213,6 +1410,7 @@ def run(
         if guest_agent_elf is not None
         else shell_runner.locate_standalone_elf("guest-agent", ROOT)
     )
+    wasm_run_path = shell_runner.locate_standalone_elf("wasm-run", ROOT)
 
     config = environment.CONFIG
     memory = memory or guest_memory(metadata)
@@ -1299,6 +1497,7 @@ def run(
                 staging,
                 pkg_work,
                 ca_bundle_pem_path=pki["ca_bundle_pem"],
+                wasm_run_elf=wasm_run_path,
             )
 
             command = (

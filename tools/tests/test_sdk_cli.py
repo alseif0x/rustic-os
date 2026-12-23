@@ -43,6 +43,14 @@ class ExternalSdkCliTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rustic_sdk_cli.cmd_verify(tampered, pub_out)
 
+            # 5. Package & verify a WebAssembly 1.0 module into a signed .rpkg.
+            wasm_file = tmp_root / "mini.wasm"
+            wasm_file.write_bytes(b"\x00asm\x01\x00\x00\x00")
+            wasm_pkg = tmp_root / "mini-wasm.rpkg"
+            rustic_sdk_cli.cmd_pack_wasm("mini-wasm", wasm_file, "1.0.0", TEST_SEED_HEX, wasm_pkg)
+            w_out = rustic_sdk_cli.cmd_verify(wasm_pkg, pub_out)
+            self.assertIn("package verified: name=mini-wasm version=1.0.0 files=1", w_out)
+
 
 if __name__ == "__main__":
     unittest.main()

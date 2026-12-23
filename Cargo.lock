@@ -419,6 +419,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-wasm"
+version = "0.1.0"
+
+[[package]]
+name = "rustic-wasm-run"
+version = "0.1.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+ "rustic-wasm",
+]
+
+[[package]]
 name = "rustic-web"
 version = "0.1.0"
 

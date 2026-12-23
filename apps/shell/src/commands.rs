@@ -8,7 +8,7 @@ use rustic_sdk::abi::{runtime, supervisor};
 use crate::{
     fs_cmds::{self, ExecVmoBundle, ShellVfs, resolve_path},
     jobs::{self, JobTable},
-    m4_cmds, m5_cmds, m19_cmds,
+    m4_cmds, m5_cmds, m19_cmds, m21_cmds,
     parser::{self, CommandLine, OutputRedirect, Stage},
     rbus_cmds::{self, ShellRBus},
 };
@@ -605,6 +605,15 @@ fn execute_stage(
                 ));
             }
             m5_cmds::cmd_hwdiag(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
+        "wasm" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "wasm: pipelines and redirections are not supported",
+                ));
+            }
+            m21_cmds::cmd_wasm(&state.cwd, args, sup, vfs, rbus, out)?;
             Ok(false)
         }
         "branch" => {
