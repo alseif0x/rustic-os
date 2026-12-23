@@ -254,6 +254,7 @@ def build_live_image(mode="desktop", output_path=None):
         "bin/sysmon.elf": shell_runner.locate_standalone_elf("sysmon", ROOT),
         "bin/settings.elf": shell_runner.locate_standalone_elf("settings", ROOT),
         "bin/hwdiag.elf": shell_runner.locate_standalone_elf("hwdiag", ROOT),
+        "bin/wasm-run.elf": shell_runner.locate_standalone_elf("wasm-run", ROOT),
         "bin/edit.elf": shell_runner.locate_standalone_elf("edit", ROOT),
     }
 

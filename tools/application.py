@@ -46,6 +46,7 @@ STANDALONE_APPS = (
     "sysmon",
     "settings",
     "hwdiag",
+    "wasm-run",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

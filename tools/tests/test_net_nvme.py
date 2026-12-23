@@ -119,6 +119,10 @@ def _sample_net_checks():
         "m18_pkg_fetched": True,
         "m18_ab_rollback_ok": True,
         "m18_ab_confirmed_ok": True,
+        "m21_wasm_pkg_installed": True,
+        "m21_wasm_wasi_ok": True,
+        "m21_wasm_file_written": True,
+        "m21_wasm_fuel_trapped": True,
         "egress_cleared": True,
     }
 

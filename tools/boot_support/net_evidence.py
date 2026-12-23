@@ -59,6 +59,10 @@ def verify_net_evidence(checks):
         "m18_pkg_fetched",
         "m18_ab_rollback_ok",
         "m18_ab_confirmed_ok",
+        "m21_wasm_pkg_installed",
+        "m21_wasm_wasi_ok",
+        "m21_wasm_file_written",
+        "m21_wasm_fuel_trapped",
         "egress_cleared",
     )
     if any(checks.get(key) is not True for key in required_true):

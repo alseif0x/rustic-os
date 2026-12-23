@@ -16,6 +16,7 @@ members = [
     "crates/net",
     "crates/ui",
     "crates/web",
+    "crates/wasm",
     "apps/sdk-probe",
     "apps/supervisor",
     "apps/shell",
@@ -48,6 +49,7 @@ members = [
     "apps/sysmon",
     "apps/settings",
     "apps/hwdiag",
+    "apps/wasm-run",
     "tools/xtask",
     "tools/mkfs",
 ]
