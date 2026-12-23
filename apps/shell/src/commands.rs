@@ -703,6 +703,14 @@ fn execute_stage(
             m22_cmds::cmd_session(args, rbus, out)?;
             Ok(false)
         }
+        "passwd" => {
+            m22_cmds::cmd_passwd(args, rbus, out)?;
+            Ok(false)
+        }
+        "whoami" => {
+            m22_cmds::cmd_whoami(args, rbus, out)?;
+            Ok(false)
+        }
         "keyring" => {
             m22_cmds::cmd_keyring(args, rbus, out)?;
             Ok(false)
@@ -746,6 +754,8 @@ fn write_help(out: &mut Vec<u8>) {
         "  settings [elf] [bg=1]        Launch native Ring-3 RusticOS Settings GUI app\n",
         "  hwdiag [elf] [bg=1]          Launch native Ring-3 Hardware Diagnostics GUI app\n",
         "  date                         Show UTC date/time from hardware CMOS RTC\n",
+        "  whoami / passwd              Show active user or update KDF password in /etc/shadow.cfg\n",
+        "  session <status|login|logout|lock|unlock|users>  Manage desktop session auth\n",
         "  install-os                   Install RusticOS (UEFI GPT + FAT32 + RusticFS) to blank disk\n",
         "  poweroff / reboot / exit     Clean ACPI S5 power-off, ACPI reset, or session exit\n",
     );

@@ -33,6 +33,7 @@ pub(crate) struct SysState {
     pub install_percent: u64,
     pub install_message: String,
     pub pending_power: Option<String>,
+    pub pending_session_event: Option<String>,
 }
 
 impl Default for SysState {
@@ -50,6 +51,7 @@ impl SysState {
             install_percent: 0,
             install_message: String::from("Ready"),
             pending_power: None,
+            pending_session_event: None,
         }
     }
 }
@@ -261,12 +263,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let plan = self.sys.pending_install_plan.take();
         let power = self.sys.pending_power.take();
+        let session_event = self.sys.pending_session_event.take();
         let payload = Value::Map(vec![
             (String::from("has_install"), Value::Bool(plan.is_some())),
             (String::from("plan"), Value::Str(plan.unwrap_or_default())),
             (
                 String::from("power_action"),
                 Value::Str(power.unwrap_or_default()),
+            ),
+            (
+                String::from("session_event"),
+                Value::Str(session_event.unwrap_or_default()),
             ),
         ]);
         Ok((None, payload, String::from("service:sys")))

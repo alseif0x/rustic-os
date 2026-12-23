@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use rustic_crypto::{ShadowEntry, encode_shadow_file};
 use rustic_fat32::Fat32;
 use rustic_rusticfs::{
     BlockDevice, DEFAULT_PASSPHRASE_ROUNDS, EncryptedBlockDevice, MemoryBlockDevice, RusticFs,
@@ -260,7 +261,7 @@ impl InstallPlan {
         }
         if matches!(
             filename,
-            "desktop-term.elf" | "files.elf" | "settings.elf" | "installer.elf"
+            "desktop-term.elf" | "files.elf" | "settings.elf" | "installer.elf" | "login-gui.elf"
         ) {
             return true;
         }
@@ -546,6 +547,7 @@ fn copy_dir_recursive<D: rustic_rusticfs::BlockDevice, S: LiveSource>(
         if child_path == "/etc/sys/live.txt"
             || child_path == "/etc/sys/autostart.cfg"
             || child_path == "/etc/settings.cfg"
+            || child_path == "/etc/shadow.cfg"
         {
             continue;
         }
@@ -607,9 +609,36 @@ fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
         copy_dir_recursive(&mut rfs, source, plan, top, &mut tick, &mut copied_files)?;
     }
 
-    for dir in ["/etc", "/etc/sys", "/etc/net", "/var"] {
+    for dir in ["/etc", "/etc/sys", "/etc/net", "/var", "/home"] {
         rfs_ensure_dir(&mut rfs, dir, &mut tick)?;
     }
+
+    let user_home = format!("/home/{}", plan.username);
+    let user_downloads = format!("{user_home}/Downloads");
+    rfs_ensure_dir(&mut rfs, &user_home, &mut tick)?;
+    rfs_ensure_dir(&mut rfs, &user_downloads, &mut tick)?;
+    let home_readme = if plan.lang == "es" {
+        format!(
+            "Bienvenido a RusticOS, {}!\n\
+             Equipo: {}\n\
+             Directorio personal: {}\n\
+             Descargas: {}\n\
+             Boveda cifrada: /vault (ChaCha20-Poly1305)\n",
+            plan.username, plan.hostname, user_home, user_downloads
+        )
+    } else {
+        format!(
+            "Welcome to RusticOS, {}!\n\
+             Hostname: {}\n\
+             Home directory: {}\n\
+             Downloads: {}\n\
+             Encrypted vault: /vault (ChaCha20-Poly1305)\n",
+            plan.username, plan.hostname, user_home, user_downloads
+        )
+    };
+    let readme_path = format!("{user_home}/README.txt");
+    rfs_write_file(&mut rfs, &readme_path, home_readme.as_bytes(), &mut tick)?;
+    copied_files += 1;
 
     let settings_cfg = format!(
         "lang={}\n\
@@ -665,11 +694,35 @@ fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
     copied_files += 1;
 
     let mut vault_initialized = false;
+    let mut shadow_initialized = false;
     if !plan.vault_passphrase.is_empty() {
         let vault_ciphertext = build_encrypted_vault_image(&plan.vault_passphrase, &plan.hostname)?;
         rfs_write_file(&mut rfs, "/var/vault.rfsenc", &vault_ciphertext, &mut tick)?;
         copied_files += 1;
         vault_initialized = true;
+
+        // Derive an independent per-account salted HKDF-SHA256 hash for `/etc/shadow.cfg`
+        // (never storing plaintext credentials anywhere on disk).
+        let mut shadow_seed = [0u8; 32];
+        let h_bytes = plan.hostname.as_bytes();
+        let u_bytes = plan.username.as_bytes();
+        let h_take = h_bytes.len().min(8);
+        let u_take = u_bytes.len().min(8);
+        shadow_seed[0..h_take].copy_from_slice(&h_bytes[..h_take]);
+        shadow_seed[8..8 + u_take].copy_from_slice(&u_bytes[..u_take]);
+        shadow_seed[16..24].copy_from_slice(&(plan.vault_passphrase.len() as u64).to_le_bytes());
+        shadow_seed[24..32].copy_from_slice(b"RSHDW001");
+        let entry = ShadowEntry::create(&plan.username, &plan.vault_passphrase, &shadow_seed)
+            .ok_or(InstallError::CopyFailed)?;
+        let shadow_cfg = encode_shadow_file(&[entry]);
+        rfs_write_file(
+            &mut rfs,
+            "/etc/shadow.cfg",
+            shadow_cfg.as_bytes(),
+            &mut tick,
+        )?;
+        copied_files += 1;
+        shadow_initialized = true;
     }
 
     let marker = format!(
@@ -709,9 +762,11 @@ fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
     )?;
     copied_files += 1;
 
+    let login_flag = u8::from(shadow_initialized);
     let autostart = if plan.lang == "es" {
         format!(
             "mode=installed\n\
+             login={login_flag}\n\
              apps=terminal,files\n\
              notify=RusticOS listo en {} (GPT)\n",
             plan.hostname
@@ -719,6 +774,7 @@ fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
     } else {
         format!(
             "mode=installed\n\
+             login={login_flag}\n\
              apps=terminal,files\n\
              notify=RusticOS ready on {} (GPT)\n",
             plan.hostname
@@ -1008,18 +1064,21 @@ mod tests {
         let report = install_rusticos(&mut disk, &mut src, &mut log).unwrap();
         assert_eq!(report.esp_files, 5); // BOOTX64, limine.conf, slot-a, slot-b, RUSTIC.txt
         assert_eq!(report.kernel_bytes, 16_384);
-        assert_eq!(report.rootfs_files, 11); // 2 bins + boot-ab + welcome + settings + hostname + user + tz + net + installed + autostart
+        assert_eq!(report.rootfs_files, 12); // 2 bins + boot-ab + welcome + home/README + settings + hostname + user + tz + net + installed + autostart
         assert!(!report.vault_initialized);
         assert!(log.0.iter().any(|l| l.contains("RUSTIC INSTALL ok=1")));
 
-        // Verify live.txt was NOT copied to the installed rootfs, while installed.txt & autostart.cfg exist.
+        // Verify live.txt was NOT copied to the installed rootfs, while installed.txt, autostart.cfg & /home/user exist.
         let root_view = disk
             .block_partition(report.layout.rootfs_first_lba, report.layout.rootfs_blocks)
             .unwrap();
         let rfs = RusticFs::mount(root_view).unwrap();
         assert!(rfs.stat("/etc/sys/live.txt").is_err());
+        assert!(rfs.stat("/etc/shadow.cfg").is_err());
         assert!(rfs.stat("/etc/sys/installed.txt").is_ok());
         assert!(rfs.stat("/etc/sys/autostart.cfg").is_ok());
+        assert!(rfs.stat("/home/user/README.txt").is_ok());
+        assert!(rfs.stat("/home/user/Downloads").is_ok());
         assert_eq!(rfs.stat("/bin/desktop-term.elf").unwrap().size, 4096);
     }
 
@@ -1035,6 +1094,8 @@ mod tests {
             .insert(String::from("/bin/wasm-run.elf"), vec![0xB2; 2048]);
         src.files
             .insert(String::from("/bin/install-gui.elf"), vec![0xB3; 2048]);
+        src.files
+            .insert(String::from("/bin/login-gui.elf"), vec![0xB4; 2048]);
         src.dirs.get_mut("/bin").unwrap().extend([
             LiveEntry {
                 name: String::from("browser-tab.elf"),
@@ -1046,6 +1107,10 @@ mod tests {
             },
             LiveEntry {
                 name: String::from("install-gui.elf"),
+                kind: LiveKind::File,
+            },
+            LiveEntry {
+                name: String::from("login-gui.elf"),
                 kind: LiveKind::File,
             },
         ]);
@@ -1077,9 +1142,28 @@ vault_pass=mi-clave-segura!
             .unwrap();
         let rfs = RusticFs::mount(root_view).unwrap();
         assert!(rfs.stat("/bin/desktop-term.elf").is_ok());
+        assert!(rfs.stat("/bin/login-gui.elf").is_ok());
         assert!(rfs.stat("/bin/browser-tab.elf").is_ok());
         assert!(rfs.stat("/bin/wasm-run.elf").is_err());
         assert!(rfs.stat("/bin/install-gui.elf").is_err());
+        assert!(rfs.stat("/home/joe/README.txt").is_ok());
+        assert!(rfs.stat("/home/joe/Downloads").is_ok());
+
+        // Verify `/etc/shadow.cfg` hashes credentials with HKDF-SHA256 (zero plaintext) and sets `login=1`.
+        let mut sbuf = vec![0u8; 512];
+        let sn = rfs.read_at("/etc/shadow.cfg", 0, &mut sbuf).unwrap();
+        let shadow_text = core::str::from_utf8(&sbuf[..sn]).unwrap();
+        assert!(!shadow_text.contains("mi-clave-segura!"));
+        let entries = rustic_crypto::parse_shadow_file(shadow_text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].username, "joe");
+        assert!(entries[0].verify("mi-clave-segura!"));
+        assert!(!entries[0].verify("wrong"));
+
+        let mut abuf = vec![0u8; 256];
+        let an = rfs.read_at("/etc/sys/autostart.cfg", 0, &mut abuf).unwrap();
+        let autostart_text = core::str::from_utf8(&abuf[..an]).unwrap();
+        assert!(autostart_text.contains("login=1"));
 
         let mut buf = vec![0u8; 512];
         let n = rfs.read_at("/etc/settings.cfg", 0, &mut buf).unwrap();

@@ -613,6 +613,29 @@ impl<S: BlitSink> CompositorService<S> {
                 self.render_and_blit();
                 Reply::list_ok(id, self.desktop.notifications().len() as u64)
             }
+            Request::SetStatus { in_offset, in_len } => {
+                if in_len == 0 {
+                    self.desktop.set_status_text("");
+                    self.render_and_blit();
+                    return Reply::list_ok(0, self.blits);
+                }
+                if in_len > 128 {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let Ok(raw) = core::str::from_utf8(&buf[start..start + len]) else {
+                    return Reply::error(UI_STATUS_INVALID);
+                };
+                self.desktop.set_status_text(raw);
+                self.render_and_blit();
+                Reply::list_ok(self.desktop.status_text().len() as u64, self.blits)
+            }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }

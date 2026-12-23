@@ -16,6 +16,7 @@ pub mod hmac;
 pub mod p256;
 pub mod rsa;
 pub mod sha512;
+pub mod shadow;
 pub mod tls13;
 pub mod x509;
 
@@ -29,6 +30,10 @@ pub use hmac::{derive_secret, hkdf_expand, hkdf_expand_label, hkdf_extract, hmac
 pub use p256::{ecdsa_p256_verify_der, ecdsa_p256_verify_raw, parse_p256_public_key};
 pub use rsa::RsaPublicKey;
 pub use sha512::{Sha512, sha512};
+pub use shadow::{
+    DEFAULT_SHADOW_ROUNDS, SHADOW_VERSION, ShadowEntry, derive_shadow_salt, derive_shadow_verifier,
+    encode_shadow_file, parse_shadow_file,
+};
 pub use tls13::Tls13Client;
 pub use x509::{
     OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_EC_PUBLIC_KEY, OID_ECDSA_WITH_SHA256, OID_ED25519,

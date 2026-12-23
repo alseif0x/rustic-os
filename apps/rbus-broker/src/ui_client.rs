@@ -220,6 +220,9 @@ pub trait UiBackend {
     fn notify(&mut self, _title: &str, _body: &str) -> Result<(u64, u64), UiCallError> {
         Ok((1, 1))
     }
+    fn set_status_text(&mut self, _text: &str) -> Result<u64, UiCallError> {
+        Ok(0)
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -244,6 +247,7 @@ pub const UI_OP_PRESENT_SURFACE: u64 = 18;
 pub const UI_OP_SET_KEYMAP: u64 = 19;
 pub const UI_OP_SET_THEME: u64 = 20;
 pub const UI_OP_NOTIFY: u64 = 21;
+pub const UI_OP_SET_STATUS: u64 = 22;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -1295,6 +1299,25 @@ mod guest {
                 return Err(map_ui_status(reply[0]));
             }
             Ok((reply[1], reply[2]))
+        }
+
+        fn set_status_text(&mut self, text: &str) -> Result<u64, UiCallError> {
+            let (in_off, in_len) = if !text.is_empty() {
+                if text.len() > 128 {
+                    return Err(UiCallError::new(RBusError::TooLarge, "status_too_large"));
+                }
+                self.write_in(text.as_bytes())?
+            } else {
+                (0, 0)
+            };
+            let reply = self.rpc(
+                [UI_OP_SET_STATUS, in_off, in_len, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            Ok(reply[2])
         }
     }
 

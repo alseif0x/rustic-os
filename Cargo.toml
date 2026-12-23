@@ -53,6 +53,7 @@ members = [
     "apps/wasm-run",
     "apps/installer",
     "apps/install-gui",
+    "apps/login-gui",
     "tools/xtask",
     "tools/mkfs",
 ]

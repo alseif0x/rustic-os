@@ -50,6 +50,7 @@ STANDALONE_APPS = (
     "wasm-run",
     "installer",
     "install-gui",
+    "login-gui",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

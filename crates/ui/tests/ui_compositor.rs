@@ -1268,3 +1268,49 @@ fn spanish_iso_es_keymap_alt_tab_maximize_minimize_and_ttf_vector_rasterizer() {
             .any(|&px| px != Color::BLACK.to_argb_u32())
     );
 }
+
+#[test]
+fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
+    let mut desktop = Desktop::new(1280, 800);
+    desktop.set_status_text("joe | V:OK | 12:15 CET");
+    assert_eq!(desktop.status_text(), "joe | V:OK | 12:15 CET");
+    let _ = desktop.render();
+
+    for expected in ["settings", "lock", "power"] {
+        let rect = desktop
+            .tray_button_rect(expected)
+            .expect("tray button rect");
+        let cx = rect.x + (rect.w as i32) / 2;
+        let cy = rect.y + (rect.h as i32) / 2;
+        let x_norm = ((cx as u64) * u64::from(ABS_MAX) / 1279) as u16;
+        let y_norm = ((cy as u64) * u64::from(ABS_MAX) / 799) as u16;
+        let _ = desktop.handle_input(InputEvent::PointerMoveAbs { x_norm, y_norm });
+        let out = desktop.handle_input(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        assert!(
+            out.contains(&DesktopOutcome::LaunchRequested(String::from(expected))),
+            "clicking tray button {expected} must request launch"
+        );
+        let _ = desktop.handle_input(InputEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        });
+    }
+
+    // Ctrl+Alt+L triggers immediate lock screen launch even with no windows focused.
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTCTRL,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTALT,
+        pressed: true,
+    });
+    let lock_out = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_L,
+        pressed: true,
+    });
+    assert!(lock_out.contains(&DesktopOutcome::LaunchRequested(String::from("lock"))));
+}

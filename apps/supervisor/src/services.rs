@@ -93,6 +93,22 @@ struct LauncherSpec<'a> {
     admin_rbus: bool,
 }
 
+#[derive(Default)]
+struct DesktopSessionState {
+    deferred_apps: Vec<String>,
+    deferred_notify: Option<String>,
+    login_gate_active: bool,
+    login_gui_pid: Option<u64>,
+    last_status_tick: u64,
+    last_status_text: String,
+}
+
+enum LaunchOutcome {
+    None,
+    Handled,
+    Shutdown(ShutdownAction),
+}
+
 struct RuntimeControl<'a> {
     me: u64,
     shell_pid: u64,
@@ -888,11 +904,19 @@ pub fn run() -> u64 {
 
     let mut jobs = Vec::new();
     let mut pending_rbus = Vec::new();
+    let mut desktop_session = DesktopSessionState::default();
     if compositor_pid.is_some()
         && let Some(vfs_stack) = vfs.as_mut()
         && let Some(rbus_stack) = rbus.as_mut()
     {
-        run_autostart(me, vfs_stack, rbus_stack, &mut jobs, &pending_rbus);
+        run_autostart(
+            me,
+            vfs_stack,
+            rbus_stack,
+            &mut jobs,
+            &pending_rbus,
+            &mut desktop_session,
+        );
     }
     let shutdown_action = serve(
         me,
@@ -907,6 +931,7 @@ pub fn run() -> u64 {
         services,
         &mut jobs,
         &mut pending_rbus,
+        &mut desktop_session,
     );
     shutdown(
         me,
@@ -2045,6 +2070,7 @@ fn serve(
     services: ServiceEndpoints,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &mut Vec<PendingRBusChild>,
+    desktop_session: &mut DesktopSessionState,
 ) -> ShutdownAction {
     loop {
         match channel.receive() {
@@ -2116,17 +2142,37 @@ fn serve(
                 if gui_input_live
                     && let Some(vfs_stack) = vfs.as_mut()
                     && let Some(rbus_stack) = rbus.as_mut()
-                    && poll_and_launch_gui_app(me, vfs_stack, rbus_stack, jobs, pending_rbus)
                 {
-                    continue;
+                    match poll_and_launch_gui_app(
+                        me,
+                        vfs_stack,
+                        rbus_stack,
+                        jobs,
+                        pending_rbus,
+                        desktop_session,
+                    ) {
+                        LaunchOutcome::Handled => continue,
+                        LaunchOutcome::Shutdown(action) => return action,
+                        LaunchOutcome::None => {}
+                    }
                 }
                 if services.compositor_pid != 0
                     && let Some(vfs_stack) = vfs.as_mut()
                     && let Some(rbus_stack) = rbus.as_mut()
-                    && let Some(power_action) =
-                        poll_sys_control(me, shell_pid, channel.token(), vfs_stack, rbus_stack)
                 {
-                    return power_action;
+                    if let Some(power_action) = poll_sys_control(
+                        me,
+                        shell_pid,
+                        channel.token(),
+                        vfs_stack,
+                        rbus_stack,
+                        jobs,
+                        pending_rbus,
+                        desktop_session,
+                    ) {
+                        return power_action;
+                    }
+                    update_taskbar_status(rbus_stack, desktop_session, false);
                 }
                 let wait_ticks = if gui_input_live { 10 } else { 20 };
                 if matches!(
@@ -2185,16 +2231,16 @@ fn spawn_launcher_elf(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
     spec: LauncherSpec<'_>,
-) {
+) -> Option<u64> {
     if jobs.len() + pending_rbus.len() >= MAX_JOBS {
-        return;
+        return None;
     }
     let Ok((elf_vmo, elf_len)) = vfs.client.read_into_vmo(spec.elf_path) else {
-        return;
+        return None;
     };
     let Some((arg_vmo, arg_len)) = build_arg_vmo(spec.args) else {
         drop(elf_vmo);
-        return;
+        return None;
     };
     let Ok(spawned) = runtime::control([
         abi::SPAWN_ELF_VMO,
@@ -2208,26 +2254,26 @@ fn spawn_launcher_elf(
     ]) else {
         drop(arg_vmo);
         drop(elf_vmo);
-        return;
+        return None;
     };
     let child_pid = spawned[0];
     drop(elf_vmo);
 
     let Ok(child_arg_vmo) = share_arg_vmo(me, child_pid, arg_vmo) else {
         kill_and_reap(child_pid);
-        return;
+        return None;
     };
     let child_rbus_ep = if spec.admin_rbus {
         let ep = connect_shell_rbus(rbus, child_pid);
         if ep == 0 {
             kill_and_reap(child_pid);
-            return;
+            return None;
         }
         ep
     } else {
         let Ok(ep) = connect_unprivileged_rbus(rbus, child_pid) else {
             kill_and_reap(child_pid);
-            return;
+            return None;
         };
         ep
     };
@@ -2246,7 +2292,7 @@ fn spawn_launcher_elf(
         if rbus.client.grant_issue(&payload).is_err() {
             let _ = rbus.client.revoke_subject(subject);
             kill_and_reap(child_pid);
-            return;
+            return None;
         }
     }
 
@@ -2264,13 +2310,14 @@ fn spawn_launcher_elf(
     {
         let _ = rbus.client.revoke_subject(subject);
         kill_and_reap(child_pid);
-        return;
+        return None;
     }
 
     jobs.push(TrackedJob {
         pid: child_pid,
         auto_reap: true,
     });
+    Some(child_pid)
 }
 
 fn launch_browser_app(
@@ -2648,12 +2695,264 @@ fn launch_install_gui_app(
     );
 }
 
+fn launch_login_gui_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    desktop_session: &mut DesktopSessionState,
+    mode: &str,
+) {
+    if let Some(pid) = desktop_session.login_gui_pid
+        && jobs.iter().any(|j| j.pid == pid)
+    {
+        return;
+    }
+    let args = format!("mode={mode} win_x=370 win_y=190 win_w=540 win_h=380");
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    desktop_session.login_gui_pid = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/login-gui.elf",
+            args: &args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn launch_settings_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) {
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/vault")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/settings.elf",
+            args: "win_x=220 win_y=84 win_w=560 win_h=440",
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn query_session_locked(rbus: &mut RBusStack) -> bool {
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("status"),
+        resource: String::from("service:session"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    rbus.client
+        .call(&req)
+        .ok()
+        .and_then(|r| r.payload.get("locked").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn update_taskbar_status(
+    rbus: &mut RBusStack,
+    desktop_session: &mut DesktopSessionState,
+    force: bool,
+) {
+    let now = runtime::clock();
+    if !force && now.saturating_sub(desktop_session.last_status_tick) < 150 {
+        return;
+    }
+    desktop_session.last_status_tick = now;
+
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("status"),
+        resource: String::from("service:session"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let Ok(resp) = rbus.client.call(&req) else {
+        return;
+    };
+    if resp.status.is_err() {
+        return;
+    }
+    let user = resp
+        .payload
+        .get("user")
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    let locked = resp
+        .payload
+        .get("locked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let vault_unlocked = resp
+        .payload
+        .get("vault_unlocked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tz_offset_min = resp
+        .payload
+        .get("tz_offset_min")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(-720, 840);
+
+    let wall_ns = runtime::time_wall_ns();
+    let clock_hhmm = if wall_ns > 0 {
+        let secs = wall_ns / rustic_sdk::time::NANOS_PER_SEC;
+        let local_secs = if tz_offset_min >= 0 {
+            secs.saturating_add((tz_offset_min as u64) * 60)
+        } else {
+            secs.saturating_sub(tz_offset_min.unsigned_abs() * 60)
+        };
+        let dt = rustic_sdk::time::unix_secs_to_utc(local_secs);
+        format!("{:02}:{:02}", dt.hour, dt.minute)
+    } else {
+        String::from("--:--")
+    };
+
+    let state_tag = if locked {
+        "LOCKED"
+    } else if vault_unlocked {
+        "V:OK"
+    } else {
+        "V:LCK"
+    };
+    let status = format!("{user} | {state_tag} | {clock_hhmm}");
+    if !force && status == desktop_session.last_status_text {
+        return;
+    }
+
+    let set_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("status_bar"),
+        resource: String::from("service:ui"),
+        args: vec![(String::from("text"), Value::Str(status.clone()))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    if rbus.client.call(&set_req).is_ok() {
+        desktop_session.last_status_text = status;
+    }
+}
+
+fn launch_autostart_entries(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    apps: &[String],
+    notify: Option<&str>,
+) {
+    for app in apps {
+        match app.as_str() {
+            "install-gui" => launch_install_gui_app(me, vfs, rbus, jobs, pending_rbus),
+            "terminal" => launch_terminal_app(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                "win_x=24 win_y=28 win_w=590 win_h=350",
+            ),
+            "files" => launch_files_app(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                "win_x=24 win_y=392 win_w=590 win_h=360",
+            ),
+            "notes" => launch_notes_window(rbus),
+            _ => {}
+        }
+    }
+    if let Some(msg) = notify
+        && !msg.is_empty()
+    {
+        let req = CallRequest {
+            service: String::from("ui"),
+            action: String::from("notify"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("title"), Value::Str(String::from("RusticOS"))),
+                (String::from("body"), Value::Str(String::from(msg))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let _ = rbus.client.call(&req);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn poll_sys_control(
     me: u64,
     shell_pid: u64,
     shell_channel_token: u64,
     vfs: &mut VfsStack,
     rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    desktop_session: &mut DesktopSessionState,
 ) -> Option<ShutdownAction> {
     let req = CallRequest {
         service: String::from("sys"),
@@ -2676,6 +2975,29 @@ fn poll_sys_control(
         }
         if power == "poweroff" {
             return Some(ShutdownAction::PowerOff);
+        }
+    }
+    if let Some(sess_ev) = resp.payload.get("session_event").and_then(Value::as_str) {
+        if sess_ev == "login_ok" {
+            desktop_session.login_gui_pid = None;
+            if desktop_session.login_gate_active {
+                desktop_session.login_gate_active = false;
+                let deferred_apps = core::mem::take(&mut desktop_session.deferred_apps);
+                let deferred_notify = desktop_session.deferred_notify.take();
+                launch_autostart_entries(
+                    me,
+                    vfs,
+                    rbus,
+                    jobs,
+                    pending_rbus,
+                    &deferred_apps,
+                    deferred_notify.as_deref(),
+                );
+            }
+            update_taskbar_status(rbus, desktop_session, true);
+        } else if sess_ev == "logout" {
+            launch_login_gui_app(me, vfs, rbus, jobs, pending_rbus, desktop_session, "login");
+            update_taskbar_status(rbus, desktop_session, true);
         }
     }
     if resp.payload.get("has_install").and_then(Value::as_bool) == Some(true)
@@ -2795,57 +3117,54 @@ fn run_autostart(
     rbus: &mut RBusStack,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
+    desktop_session: &mut DesktopSessionState,
 ) {
     restore_persisted_system_settings(vfs, rbus);
     let Ok(raw) = vfs.client.read_to_vec("/etc/sys/autostart.cfg") else {
+        update_taskbar_status(rbus, desktop_session, true);
         return;
     };
     let Ok(text) = core::str::from_utf8(&raw) else {
+        update_taskbar_status(rbus, desktop_session, true);
         return;
     };
+
+    let mut require_login = false;
+    let mut apps = Vec::new();
+    let mut notify: Option<String> = None;
     for line in text.lines().map(str::trim) {
-        if let Some(apps_csv) = line.strip_prefix("apps=") {
-            for app in apps_csv.split(',').map(str::trim) {
-                match app {
-                    "install-gui" => launch_install_gui_app(me, vfs, rbus, jobs, pending_rbus),
-                    "terminal" => launch_terminal_app(
-                        me,
-                        vfs,
-                        rbus,
-                        jobs,
-                        pending_rbus,
-                        "win_x=24 win_y=28 win_w=590 win_h=350",
-                    ),
-                    "files" => launch_files_app(
-                        me,
-                        vfs,
-                        rbus,
-                        jobs,
-                        pending_rbus,
-                        "win_x=24 win_y=392 win_w=590 win_h=360",
-                    ),
-                    "notes" => launch_notes_window(rbus),
-                    _ => {}
-                }
+        if line == "login=1" {
+            require_login = true;
+        } else if let Some(apps_csv) = line.strip_prefix("apps=") {
+            for app in apps_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                apps.push(String::from(app));
             }
         } else if let Some(msg) = line.strip_prefix("notify=")
             && !msg.is_empty()
         {
-            let req = CallRequest {
-                service: String::from("ui"),
-                action: String::from("notify"),
-                resource: String::from("service:ui"),
-                args: vec![
-                    (String::from("title"), Value::Str(String::from("RusticOS"))),
-                    (String::from("body"), Value::Str(String::from(msg))),
-                ],
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
-            let _ = rbus.client.call(&req);
+            notify = Some(String::from(msg));
         }
     }
+
+    if require_login && vfs.client.stat("/etc/shadow.cfg").is_ok() {
+        let lock_req = CallRequest {
+            service: String::from("session"),
+            action: String::from("lock"),
+            resource: String::from("service:session"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let _ = rbus.client.call(&lock_req);
+        desktop_session.deferred_apps = apps;
+        desktop_session.deferred_notify = notify;
+        desktop_session.login_gate_active = true;
+        launch_login_gui_app(me, vfs, rbus, jobs, pending_rbus, desktop_session, "login");
+    } else {
+        launch_autostart_entries(me, vfs, rbus, jobs, pending_rbus, &apps, notify.as_deref());
+    }
+    update_taskbar_status(rbus, desktop_session, true);
 }
 
 fn poll_and_launch_gui_app(
@@ -2854,7 +3173,8 @@ fn poll_and_launch_gui_app(
     rbus: &mut RBusStack,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
-) -> bool {
+    desktop_session: &mut DesktopSessionState,
+) -> LaunchOutcome {
     let poll_req = CallRequest {
         service: String::from("ui"),
         action: String::from("poll_launch"),
@@ -2865,15 +3185,52 @@ fn poll_and_launch_gui_app(
         confirmed: false,
     };
     let Ok(resp) = rbus.client.call(&poll_req) else {
-        return false;
+        return LaunchOutcome::None;
     };
     if resp.status.is_err() || resp.payload.get("has_launch").and_then(Value::as_bool) != Some(true)
     {
-        return false;
+        return LaunchOutcome::None;
     }
     let Some(app) = resp.payload.get("app").and_then(Value::as_str) else {
-        return false;
+        return LaunchOutcome::None;
     };
+
+    if app == "power" {
+        return LaunchOutcome::Shutdown(ShutdownAction::PowerOff);
+    }
+    if app == "lock" {
+        let lock_req = CallRequest {
+            service: String::from("session"),
+            action: String::from("lock"),
+            resource: String::from("service:session"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let _ = rbus.client.call(&lock_req);
+        launch_login_gui_app(me, vfs, rbus, jobs, pending_rbus, desktop_session, "lock");
+        update_taskbar_status(rbus, desktop_session, true);
+        return LaunchOutcome::Handled;
+    }
+
+    // Never launch desktop apps from the taskbar while login or lock screen is active.
+    if desktop_session.login_gate_active || query_session_locked(rbus) {
+        launch_login_gui_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            desktop_session,
+            if desktop_session.login_gate_active {
+                "login"
+            } else {
+                "lock"
+            },
+        );
+        return LaunchOutcome::Handled;
+    }
 
     match app {
         "notes" => launch_notes_window(rbus),
@@ -2894,7 +3251,7 @@ fn poll_and_launch_gui_app(
             "win_x=120 win_y=64 win_w=620 win_h=440",
         ),
         "guard" => {
-            spawn_launcher_elf(
+            let _ = spawn_launcher_elf(
                 me,
                 vfs,
                 rbus,
@@ -2910,9 +3267,10 @@ fn poll_and_launch_gui_app(
         }
         "ai" => launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
         "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
+        "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
         _ => {}
     }
-    true
+    LaunchOutcome::Handled
 }
 
 #[allow(clippy::too_many_arguments)]
