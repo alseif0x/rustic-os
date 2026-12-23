@@ -779,11 +779,14 @@ pub fn cmd_browse(
 
     let elf_path = resolve_path(cwd, &args[0]).map_err(|e| format!("browse: {}: {e}", args[0]))?;
     let mut background = false;
+    let mut allow_downloads = false;
     let mut tab_args: Vec<&str> = Vec::new();
     for tok in &args[1..] {
         match tok.as_str() {
             "bg=1" | "bg=true" => background = true,
             "bg=0" | "bg=false" => background = false,
+            "downloads=1" | "downloads=true" => allow_downloads = true,
+            "downloads=0" | "downloads=false" => allow_downloads = false,
             other => tab_args.push(other),
         }
     }
@@ -820,10 +823,33 @@ pub fn cmd_browse(
         expires_tick: expires,
         snapshot_name: None,
     };
-    if let Err(err) = rbus
+    let mut grants_res = rbus
         .grant_issue(&net_grant)
-        .and_then(|_| rbus.grant_issue(&ui_grant))
-    {
+        .and_then(|_| rbus.grant_issue(&ui_grant));
+    if grants_res.is_ok() && allow_downloads {
+        let session_grant = GrantIssuePayload {
+            subject,
+            scope: ResourceScope::service("session").expect("valid session service scope"),
+            actions: ActionMask::READ,
+            autonomy: AutonomyMode::Delegated,
+            confirmation: ConfirmationPolicy::None,
+            expires_tick: expires,
+            snapshot_name: None,
+        };
+        let home_grant = GrantIssuePayload {
+            subject,
+            scope: ResourceScope::workspace("/home").expect("valid /home workspace scope"),
+            actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            autonomy: AutonomyMode::Delegated,
+            confirmation: ConfirmationPolicy::None,
+            expires_tick: expires,
+            snapshot_name: None,
+        };
+        grants_res = rbus
+            .grant_issue(&session_grant)
+            .and_then(|_| rbus.grant_issue(&home_grant));
+    }
+    if let Err(err) = grants_res {
         let _ = rbus.revoke_subject(subject);
         let _ = sup.kill_child(child_pid);
         return Err(format!("browse: failed to issue scoped grants: {err}"));

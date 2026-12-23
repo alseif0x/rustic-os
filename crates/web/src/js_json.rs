@@ -38,7 +38,10 @@ fn write_json(val: &JsValue, out: &mut String, depth: usize) {
         return;
     }
     match val {
-        JsValue::Null | JsValue::Undefined | JsValue::Function(_) => out.push_str("null"),
+        JsValue::Null
+        | JsValue::Undefined
+        | JsValue::Function(_)
+        | JsValue::NativeResolver { .. } => out.push_str("null"),
         JsValue::Bool(true) => out.push_str("true"),
         JsValue::Bool(false) => out.push_str("false"),
         JsValue::Number(n) => out.push_str(&n.to_string()),
@@ -57,7 +60,10 @@ fn write_json(val: &JsValue, out: &mut String, depth: usize) {
             out.push('{');
             let mut first = true;
             for (k, v) in map {
-                if matches!(v, JsValue::Undefined | JsValue::Function(_)) {
+                if matches!(
+                    v,
+                    JsValue::Undefined | JsValue::Function(_) | JsValue::NativeResolver { .. }
+                ) {
                     continue;
                 }
                 if !first {
@@ -73,9 +79,17 @@ fn write_json(val: &JsValue, out: &mut String, depth: usize) {
         JsValue::Document
         | JsValue::Element(_)
         | JsValue::ClassList(_)
+        | JsValue::Dataset(_)
         | JsValue::Json
         | JsValue::LocalStorage
-        | JsValue::Promise(_)
+        | JsValue::PromiseCtor
+        | JsValue::ObjectCtor
+        | JsValue::ArrayCtor
+        | JsValue::MapCtor
+        | JsValue::SetCtor
+        | JsValue::Map(_)
+        | JsValue::Set(_)
+        | JsValue::Promise { .. }
         | JsValue::Response { .. } => out.push_str("{}"),
     }
 }

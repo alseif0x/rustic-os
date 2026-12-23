@@ -40,6 +40,7 @@ pub enum ClickOutcome {
     None,
     DomUpdated,
     Navigate(String),
+    Download { url: String, suggested_name: String },
     Submit(FormSubmission),
 }
 
@@ -309,6 +310,14 @@ impl WebPage {
             let trimmed = href.trim();
             if !trimmed.is_empty() {
                 let resolved = resolve_url(&self.base_url, trimmed);
+                if let Some(dl_attr) = self.dom.attr(a_id, "download").map(str::trim) {
+                    let suggested_name = dl_attr.to_string();
+                    self.recompute();
+                    return Ok(ClickOutcome::Download {
+                        url: resolved,
+                        suggested_name,
+                    });
+                }
                 self.recompute();
                 return Ok(ClickOutcome::Navigate(resolved));
             }

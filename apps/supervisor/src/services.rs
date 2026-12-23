@@ -2350,6 +2350,16 @@ fn launch_browser_app(
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
             ConfirmationPolicy::None,
         ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/home")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ConfirmationPolicy::None,
+        ),
     ];
     spawn_launcher_elf(
         me,

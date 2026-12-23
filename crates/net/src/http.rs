@@ -14,6 +14,10 @@ use crate::policy::{EgressPolicy, Protocol, normalize_host, parse_ipv4_literal};
 pub const MAX_HTTP_HEADER_BYTES: usize = 65_536;
 /// Maximum accepted HTTP response body size (16 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum length of a single chunk-size + extension line (1 KiB).
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
+/// Maximum number of chunked trailer header lines accepted.
+const MAX_TRAILER_LINES: usize = 64;
 
 /// Supported HTTP/1.1 client methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +292,9 @@ pub fn parse_http_response_streaming(
 }
 
 fn decode_content_encoding(raw: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, NetError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some(enc_raw) = encoding else {
         return Ok(raw.to_vec());
     };
@@ -383,25 +390,187 @@ pub fn resolve_redirect(
     current_port: u16,
     location: &str,
 ) -> Result<ParsedUrl, NetError> {
-    if location.starts_with('/') && !location.starts_with("//") {
-        let norm = normalize_host(current_host).ok_or(NetError::RedirectBlocked)?;
-        let ip = parse_ipv4_literal(norm);
-        policy
-            .check(Some(norm), ip, Protocol::Https, current_port)
-            .map_err(|_| NetError::RedirectBlocked)?;
-        let path = location.split('#').next().unwrap_or(location);
-        if path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-            return Err(NetError::RedirectBlocked);
-        }
-        return Ok(ParsedUrl {
-            protocol: Protocol::Https,
-            host: norm.to_string(),
-            ip,
-            port: current_port,
-            path: path.to_string(),
-        });
+    resolve_redirect_from(policy, current_host, current_port, "/", location)
+}
+
+/// Resolves an absolute (`https://...`), root-relative (`/...`), query-relative (`?...`),
+/// or path-relative (`next.html`, `./a.html`, `../b.html`) `Location` redirect relative to
+/// `(current_host, current_port, current_path)` and strictly validates it against `policy`.
+pub fn resolve_redirect_from(
+    policy: &EgressPolicy,
+    current_host: &str,
+    current_port: u16,
+    current_path: &str,
+    location: &str,
+) -> Result<ParsedUrl, NetError> {
+    resolve_redirect_with_ip(
+        policy,
+        current_host,
+        None,
+        current_port,
+        current_path,
+        location,
+    )
+}
+
+/// Resolves a `Location` redirect relative to `(current_host, current_ip, current_port, current_path)`
+/// and validates it against `policy`, preserving `current_ip` ONLY for same-host redirects so
+/// host+IP pinned [`EgressPolicy`] rules validate accurately without weakening cross-host checks.
+pub fn resolve_redirect_with_ip(
+    policy: &EgressPolicy,
+    current_host: &str,
+    current_ip: Option<[u8; 4]>,
+    current_port: u16,
+    current_path: &str,
+    location: &str,
+) -> Result<ParsedUrl, NetError> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(NetError::RedirectBlocked);
     }
-    validate_redirect(policy, location)
+    if loc.starts_with("//") {
+        return Err(NetError::RedirectBlocked);
+    }
+    let norm = normalize_host(current_host).ok_or(NetError::RedirectBlocked)?;
+    if loc.contains("://") || has_scheme_prefix(loc) {
+        let mut parsed = parse_url(loc).map_err(|_| NetError::RedirectBlocked)?;
+        let effective_ip = if parsed.ip.is_none() && parsed.host == norm {
+            current_ip
+        } else {
+            parsed.ip
+        };
+        policy
+            .check(
+                Some(&parsed.host),
+                effective_ip,
+                parsed.protocol,
+                parsed.port,
+            )
+            .map_err(|_| NetError::RedirectBlocked)?;
+        parsed.ip = effective_ip;
+        return Ok(parsed);
+    }
+
+    let ip = parse_ipv4_literal(norm).or(current_ip);
+    policy
+        .check(Some(norm), ip, Protocol::Https, current_port)
+        .map_err(|_| NetError::RedirectBlocked)?;
+
+    let loc_no_frag = loc.split('#').next().unwrap_or(loc);
+    let resolved_path = if loc_no_frag.starts_with('/') {
+        normalize_url_path(loc_no_frag)
+    } else if loc_no_frag.starts_with('?') {
+        let base_no_query = current_path.split('?').next().unwrap_or("/");
+        let base = if base_no_query.is_empty() {
+            "/"
+        } else {
+            base_no_query
+        };
+        format!("{base}{loc_no_frag}")
+    } else {
+        let base_no_query = current_path.split('?').next().unwrap_or("/");
+        let dir = match base_no_query.rfind('/') {
+            Some(idx) => &base_no_query[..=idx],
+            None => "/",
+        };
+        let (rel_path, rel_query) = match loc_no_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (loc_no_frag, None),
+        };
+        let mut combined = normalize_url_path(&format!("{dir}{rel_path}"));
+        if let Some(q) = rel_query {
+            combined.push('?');
+            combined.push_str(q);
+        }
+        combined
+    };
+
+    Ok(ParsedUrl {
+        protocol: Protocol::Https,
+        host: norm.to_string(),
+        ip,
+        port: current_port,
+        path: resolved_path,
+    })
+}
+
+/// Extracts and sanitizes a single safe basename from an HTTP `Content-Disposition`
+/// attachment header (e.g., `attachment; filename="report.txt"`).
+///
+/// Returns `None` if the header is not an `attachment` disposition or contains no safe filename.
+pub fn extract_content_disposition_filename(header_val: &str) -> Option<String> {
+    let mut parts = header_val.split(';');
+    let disp = parts.next()?.trim();
+    if !disp.eq_ignore_ascii_case("attachment") {
+        return None;
+    }
+    for param in parts {
+        let Some((k, v)) = param.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("filename") {
+            continue;
+        }
+        let raw = v.trim().trim_matches('"').trim();
+        let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return None;
+        }
+        let clean: String = leaf
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(64)
+            .collect();
+        let trimmed = clean.trim_start_matches('.');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn has_scheme_prefix(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
+        return false;
+    };
+    if colon == 0 {
+        return true;
+    }
+    let prefix = &s[..colon];
+    if prefix.contains(['/', '?', '#']) {
+        return false;
+    }
+    prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let (p, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let trailing_slash = p.ends_with('/') && p.len() > 1;
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&stack.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
 }
 
 fn strip_scheme_ci<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
@@ -480,11 +649,26 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, NetError> {
 
     loop {
         let Some(rel_crlf) = find_crlf(&raw[pos..]) else {
+            if raw.len().saturating_sub(pos) > MAX_CHUNK_LINE_BYTES {
+                return Err(NetError::HttpFormat);
+            }
             return Ok(None);
         };
+        if rel_crlf > MAX_CHUNK_LINE_BYTES {
+            return Err(NetError::HttpFormat);
+        }
         let size_line =
             core::str::from_utf8(&raw[pos..pos + rel_crlf]).map_err(|_| NetError::HttpFormat)?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let (size_part, ext_part) = match size_line.split_once(';') {
+            Some((s, e)) => (s, Some(e)),
+            None => (size_line, None),
+        };
+        if let Some(ext) = ext_part
+            && ext.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(NetError::HttpFormat);
+        }
+        let size_hex = size_part.trim_matches(|c| c == ' ' || c == '\t');
         if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(NetError::HttpFormat);
         }
@@ -493,13 +677,24 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, NetError> {
 
         if chunk_len == 0 {
             // Consume optional trailer headers ending with an empty CRLF line.
+            let mut trailer_lines = 0usize;
             loop {
                 let Some(trailer_crlf) = find_crlf(&raw[pos..]) else {
+                    if raw.len().saturating_sub(pos) > MAX_CHUNK_LINE_BYTES {
+                        return Err(NetError::HttpFormat);
+                    }
                     return Ok(None);
                 };
+                if trailer_crlf > MAX_CHUNK_LINE_BYTES {
+                    return Err(NetError::HttpFormat);
+                }
                 pos += trailer_crlf + 2;
                 if trailer_crlf == 0 {
                     return Ok(Some(out));
+                }
+                trailer_lines += 1;
+                if trailer_lines > MAX_TRAILER_LINES {
+                    return Err(NetError::HttpFormat);
                 }
             }
         }

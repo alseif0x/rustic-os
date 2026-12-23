@@ -15,7 +15,7 @@ use rustic_net::{
     EgressRule, HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, NtpResponse,
     NtpTimestamp, Protocol, TcpState, build_a_query, build_dhcp_discover, build_dhcp_request,
     build_sntp_request, encode_http_request, parse_a_response, parse_dhcp_reply,
-    parse_http_response_streaming, parse_sntp_response, resolve_redirect,
+    parse_http_response_streaming, parse_sntp_response, resolve_redirect_with_ip,
 };
 
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
@@ -45,7 +45,7 @@ const DNS_RETRY_TICKS: u64 = 60;
 const TCP_CONNECT_TIMEOUT_TICKS: u64 = 300;
 const TLS_HANDSHAKE_TIMEOUT_TICKS: u64 = 500;
 const HTTP_RESPONSE_TIMEOUT_TICKS: u64 = 500;
-const MAX_REDIRECTS: usize = 3;
+const MAX_REDIRECTS: usize = 5;
 const MAX_DNS_CACHE_ENTRIES: usize = 64;
 
 /// Core network service state machine owning `NetStack`, `EgressPolicy`, trust anchors,
@@ -556,8 +556,15 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             let Some(location) = resp.header("location") else {
                 return Err(STATUS_REDIRECT_BLOCKED);
             };
-            let parsed = resolve_redirect(&self.policy, &host, port, location)
-                .map_err(|_| STATUS_REDIRECT_BLOCKED)?;
+            let parsed = resolve_redirect_with_ip(
+                &self.policy,
+                &host,
+                Some(target_ip),
+                port,
+                &path,
+                location,
+            )
+            .map_err(|_| STATUS_REDIRECT_BLOCKED)?;
             if parsed.protocol != Protocol::Https {
                 return Err(STATUS_REDIRECT_BLOCKED);
             }
