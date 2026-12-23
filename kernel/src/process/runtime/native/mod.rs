@@ -38,6 +38,7 @@ pub(crate) fn run(
     _interrupts: &mut interrupts::Controller,
     mcfg: Vec<McfgEntry>,
     framebuffer: Option<FramebufferDesc>,
+    live_rootfs: Option<(u64, u64)>,
 ) -> ! {
     // Enumerate PCIe devices before recording `before` so permanent ECAM bus
     // mappings in PML4 slot 480 do not pollute session frame accounting.
@@ -46,6 +47,7 @@ pub(crate) fn run(
     let mut manager = Manager::new();
     manager.attach_pci(pci_devices, mcfg);
     manager.attach_framebuffer(framebuffer);
+    manager.attach_ramdisk(live_rootfs);
     let pid = catalog::launch(&mut manager, memory, rustic_abi::runtime::SUPERVISOR)
         .expect("supervisor executable");
     manager.session.supervisor = pid.0;

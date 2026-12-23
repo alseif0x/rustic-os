@@ -85,14 +85,18 @@ pub(super) fn dispatch(
                     .copy_from_user(&process.space, request.address, &mut data)
                     .map_err(|_| Error::Address)?;
             }
-            service.broker.admit(
+            let id = service.broker.admit(
                 owner,
                 handle,
                 request.operation,
                 request.sector,
                 data,
                 geometry,
-            )
+            )?;
+            if service.is_ramdisk() {
+                service.tick(memory);
+            }
+            Ok(id)
         }
         _ => Err(Error::Request),
     })();

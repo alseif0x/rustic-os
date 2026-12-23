@@ -2,7 +2,10 @@
 //! `rustic_rusticfs::BlockDevice` client speaking 64-byte IPC + 4 KiB shared VMO
 //! to the Ring-3 `virtio-blk-drv` service.
 
-use rustic_rusticfs::{BLOCK_SIZE, Error};
+use rustic_rusticfs::{
+    BLOCK_SIZE, Error,
+    gpt::{GPT_ARRAY_SECTORS, RUSTICFS_TYPE_GUID, find_partition_by_type_guid},
+};
 use rustic_sdk::abi::runtime;
 
 /// Wire opcodes matching `apps/virtio-blk-drv/src/protocol.rs`.
@@ -172,6 +175,32 @@ pub const fn block_to_sector_range(block: u64, block_count: u64) -> Result<(u64,
     }
 }
 
+/// Resolves `(lba_offset, block_count)` for a raw or UEFI GPT disk.
+///
+/// When LBAs `0..34` contain a valid Protective MBR + Primary GPT header with a
+/// `RUSTICFS_TYPE_GUID` partition within `total_sectors`, returns that partition's
+/// `(first_lba, partition_sectors / 8)`. Otherwise falls back transparently to
+/// raw whole-disk layout `(0, total_sectors / 8)`.
+pub fn resolve_gpt_partition_blocks(
+    total_sectors: u64,
+    mbr: &[u8; 512],
+    primary_hdr: &[u8; 512],
+    entries: &[u8],
+) -> (u64, u64) {
+    if let Some(part) = find_partition_by_type_guid(mbr, primary_hdr, entries, &RUSTICFS_TYPE_GUID)
+        && part.last_lba < total_sectors
+    {
+        let blocks = part.sector_count() / SECTORS_PER_BLOCK;
+        if blocks > 0 {
+            return (part.first_lba, blocks);
+        }
+    }
+    (0, total_sectors / SECTORS_PER_BLOCK)
+}
+
+/// Number of initial 512-byte sectors needed to inspect MBR + Primary GPT header + 128 entries.
+pub const GPT_PROBE_SECTORS: u64 = 2 + GPT_ARRAY_SECTORS;
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
@@ -184,20 +213,21 @@ mod guest {
         vmo::{RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
     };
 
-    /// Synchronous 4 KiB [`BlockDevice`] backed by `virtio-blk-drv` over IPC + a 1-page shared VMO.
+    /// Synchronous 4 KiB [`BlockDevice`] backed by a Ring-3 block driver over IPC + a 1-page shared VMO.
     pub struct IpcBlockClient {
         endpoint: Option<Endpoint>,
         blk_pid: u64,
         vmo: Option<Vmo>,
         mapping: Option<VmoMapping>,
+        lba_offset: u64,
         block_count: u64,
         next_corr: Cell<u64>,
         shutdown_peer_on_drop: bool,
     }
 
     impl IpcBlockClient {
-        /// Connects to `virtio-blk-drv`, shares a 1-page (4 KiB) RW VMO via `OP_ATTACH_VMO`,
-        /// and queries disk geometry via `OP_GEOMETRY`.
+        /// Connects to a Ring-3 block driver, shares a 1-page (4 KiB) RW VMO via `OP_ATTACH_VMO`,
+        /// queries disk geometry via `OP_GEOMETRY`, and resolves any UEFI GPT `RusticFS` partition.
         pub fn new(blk_channel: u64, blk_pid: u64) -> Result<Self, Error> {
             if blk_channel == 0 {
                 return Err(Error::InvalidArg);
@@ -230,6 +260,7 @@ mod guest {
                 blk_pid,
                 vmo: Some(vmo),
                 mapping: Some(mapping),
+                lba_offset: 0,
                 block_count: 0,
                 next_corr: Cell::new(1),
                 shutdown_peer_on_drop: false,
@@ -242,7 +273,48 @@ mod guest {
             client.shutdown_peer_on_drop = true;
 
             let geom_reply = client.rpc(BlkRequest::Geometry)?;
-            client.block_count = parse_geometry(geom_reply)?;
+            let raw_blocks = parse_geometry(geom_reply)?;
+            let total_sectors = geom_reply.w1;
+            client.block_count = raw_blocks;
+
+            if total_sectors >= GPT_PROBE_SECTORS {
+                let mut probe =
+                    alloc::vec![0u8; (GPT_PROBE_SECTORS as usize) * (SECTOR_BYTES as usize)];
+                let mut ok = true;
+                let mut sec = 0u64;
+                while sec < GPT_PROBE_SECTORS {
+                    let count = (GPT_PROBE_SECTORS - sec).min(SECTORS_PER_BLOCK);
+                    let Ok(reply) = client.rpc(BlkRequest::Read {
+                        sector: sec,
+                        count,
+                        vmo_offset: 0,
+                    }) else {
+                        ok = false;
+                        break;
+                    };
+                    if map_status(reply.status).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    let Some(mapping) = client.mapping.as_ref() else {
+                        ok = false;
+                        break;
+                    };
+                    let bytes = (count as usize) * (SECTOR_BYTES as usize);
+                    let dst_off = (sec as usize) * (SECTOR_BYTES as usize);
+                    probe[dst_off..dst_off + bytes].copy_from_slice(&mapping.as_slice()[..bytes]);
+                    sec += count;
+                }
+                if ok {
+                    let mbr: &[u8; 512] = probe[0..512].try_into().unwrap();
+                    let hdr: &[u8; 512] = probe[512..1024].try_into().unwrap();
+                    let entries = &probe[1024..];
+                    let (offset, blocks) =
+                        resolve_gpt_partition_blocks(total_sectors, mbr, hdr, entries);
+                    client.lba_offset = offset;
+                    client.block_count = blocks;
+                }
+            }
             Ok(client)
         }
 
@@ -288,7 +360,8 @@ mod guest {
         }
 
         fn read_block(&self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), Error> {
-            let (sector, count) = block_to_sector_range(block, self.block_count)?;
+            let (rel_sector, count) = block_to_sector_range(block, self.block_count)?;
+            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
             let reply = self.rpc(BlkRequest::Read {
                 sector,
                 count,
@@ -301,7 +374,8 @@ mod guest {
         }
 
         fn write_block(&mut self, block: u64, data: &[u8; BLOCK_SIZE]) -> Result<(), Error> {
-            let (sector, count) = block_to_sector_range(block, self.block_count)?;
+            let (rel_sector, count) = block_to_sector_range(block, self.block_count)?;
+            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
             let mapping = self.mapping.as_mut().ok_or(Error::Io)?;
             let dst = mapping.as_mut_slice().ok_or(Error::Io)?;
             dst[..BLOCK_SIZE].copy_from_slice(data);
@@ -431,5 +505,52 @@ mod tests {
         assert_eq!(map_status(STATUS_UNSUPPORTED), Err(Error::Unsupported));
         assert_eq!(map_status(STATUS_IO), Err(Error::Io));
         assert_eq!(map_status(STATUS_NO_VMO), Err(Error::Io));
+    }
+
+    #[test]
+    fn gpt_partition_resolution_handles_gpt_and_raw_disks() {
+        use rustic_rusticfs::gpt::{
+            DEFAULT_DISK_GUID, DEFAULT_ESP_PART_GUID, DEFAULT_ROOT_PART_GUID, EFI_SYSTEM_TYPE_GUID,
+            GptPartitionSpec, build_gpt_metadata,
+        };
+
+        let total_sectors = 266_240u64;
+        let parts = [
+            GptPartitionSpec {
+                type_guid: EFI_SYSTEM_TYPE_GUID,
+                unique_guid: DEFAULT_ESP_PART_GUID,
+                first_lba: 2048,
+                last_lba: 133_119,
+                name: "RusticOS EFI",
+            },
+            GptPartitionSpec {
+                type_guid: RUSTICFS_TYPE_GUID,
+                unique_guid: DEFAULT_ROOT_PART_GUID,
+                first_lba: 133_120,
+                last_lba: 264_191,
+                name: "RusticOS Root",
+            },
+        ];
+        let meta = build_gpt_metadata(total_sectors, DEFAULT_DISK_GUID, &parts).unwrap();
+        assert_eq!(
+            resolve_gpt_partition_blocks(
+                total_sectors,
+                &meta.protective_mbr,
+                &meta.primary_header,
+                &meta.entries,
+            ),
+            (133_120, 16_384)
+        );
+
+        // Raw non-GPT disk falls back cleanly to whole-disk layout at LBA 0.
+        assert_eq!(
+            resolve_gpt_partition_blocks(
+                131_072,
+                &[0u8; 512],
+                &[0u8; 512],
+                &alloc::vec![0u8; 128 * 128],
+            ),
+            (0, 16_384)
+        );
     }
 }

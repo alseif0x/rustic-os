@@ -55,7 +55,8 @@ pub(crate) fn run() -> ! {
                 }
             }
             let fb = adapter::framebuffer(layout.hhdm);
-            crate::process::shell(&mut memory, &mut interrupts, mcfg_entries, fb)
+            let live_rootfs = adapter::live_rootfs(layout.hhdm);
+            crate::process::shell(&mut memory, &mut interrupts, mcfg_entries, fb, live_rootfs)
         }
         BootMode::Nvme => {
             let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);

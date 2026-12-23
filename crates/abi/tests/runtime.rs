@@ -51,6 +51,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(VIRTIO_SND_DRV, 17);
     assert_eq!(RTL8169_DRV, 18);
     assert_eq!(HDA_DRV, 19);
+    assert_eq!(RAMDISK_DRV, 20);
     assert_eq!(SPAWN_ELF_VMO, 14);
     assert_eq!(POWER_OFF, 15);
     assert_eq!(REBOOT, 16);
@@ -311,6 +312,26 @@ fn supervisor_request_shapes_reject_unknown_opcodes_and_trailing_words() {
         supervisor::START_WAIT,
         7,
         supervisor::EXEC_FLAG_CONSOLE,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(supervisor::validate_request([
+        supervisor::INSTALL_OS,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    ]));
+    assert!(!supervisor::validate_request([
+        supervisor::INSTALL_OS,
+        1,
+        0,
         0,
         0,
         0,

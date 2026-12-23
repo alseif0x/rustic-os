@@ -80,6 +80,40 @@ class IsoBuilderTests(unittest.TestCase):
             self.assertTrue(rust_report["gpt_verified"])
             self.assertEqual(rust_report["entries_crc32"], report["entries_crc32"])
 
+            dyn_report = iso_builder.verify_gpt_disk_dynamic(rust_installed)
+            self.assertTrue(dyn_report["gpt_verified"])
+            self.assertEqual(dyn_report["entries_crc32"], report["entries_crc32"])
+
+    def test_verify_bootable_iso_and_vm_installer_args(self):
+        from boot_support import vm_installer
+
+        with tempfile.TemporaryDirectory(prefix="rustic-iso-meta-") as tmp:
+            iso = Path(tmp) / "fake.iso"
+            blob = bytearray(64 * 1024)
+            blob[16 * 2048 : 16 * 2048 + 6] = b"\x01CD001"
+            blob[16 * 2048 + 40 : 16 * 2048 + 53] = b"RUSTICOS_LIVE"
+            blob[17 * 2048 : 17 * 2048 + 6] = b"\x00CD001"
+            blob[17 * 2048 + 7 : 17 * 2048 + 30] = b"EL TORITO SPECIFICATION"
+            iso.write_bytes(blob)
+            info = iso_builder.verify_bootable_iso(iso)
+            self.assertTrue(info["iso9660_verified"])
+            self.assertTrue(info["el_torito_verified"])
+            self.assertEqual(info["volume_id"], "RUSTICOS_LIVE")
+
+            # Corrupting El Torito descriptor must fail verification.
+            blob[17 * 2048 + 10] ^= 0xFF
+            bad = Path(tmp) / "bad.iso"
+            bad.write_bytes(blob)
+            with self.assertRaises(ValueError):
+                iso_builder.verify_bootable_iso(bad)
+
+        ahci_args = vm_installer.target_disk_qemu_args("/tmp/disk.raw", bus="ahci", bootindex=2)
+        self.assertIn("ide-hd,drive=hd0,bus=ide.1,bootindex=2", ahci_args)
+        nvme_args = vm_installer.target_disk_qemu_args("/tmp/disk.raw", bus="nvme", bootindex=1)
+        self.assertIn("nvme,serial=rusticpc0,drive=hd0,bootindex=1", nvme_args)
+        cd_args = vm_installer.cdrom_qemu_args("/tmp/rustic-os.iso", bootindex=1)
+        self.assertIn("ide-cd,drive=cd0,bus=ide.0,bootindex=1", cd_args)
+
 
 if __name__ == "__main__":
     unittest.main()

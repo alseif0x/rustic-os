@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build and test the RusticOS UEFI image from the repository root."""
 import argparse
-from boot_support import gui_launcher, iso_builder
+from boot_support import gui_launcher, iso_builder, vm_installer
 from boot_support.image import DEFAULT_MEMORY_MIB, MAX_MEMORY_MIB, build, memory_supported
 from boot_support.runner import run, suite
 from boot_support.scenarios import MODES
@@ -9,8 +9,34 @@ from boot_support.scenarios import MODES
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["image", "run", "test", "gui", "iso"])
+    parser.add_argument(
+        "action",
+        choices=["image", "run", "test", "gui", "iso", "vm-install", "vm-boot"],
+    )
     parser.add_argument("--mode", choices=MODES, default="ok")
+    parser.add_argument(
+        "--format",
+        choices=["iso", "img"],
+        default="iso",
+        help="output format for `iso` action: real UEFI El Torito `.iso` (default) or raw GPT `.img`",
+    )
+    parser.add_argument(
+        "--bus",
+        choices=["ahci", "nvme", "virtio"],
+        default="ahci",
+        help="virtual hard disk bus for `vm-install` / `vm-boot` (default: ahci SATA)",
+    )
+    parser.add_argument(
+        "--disk-mib",
+        type=int,
+        default=vm_installer.DEFAULT_DISK_MIB,
+        help="blank target virtual disk size in MiB for `vm-install` (default: 256)",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="after `vm-install` completes and verifies the installed disk, boot the installed VM graphically",
+    )
     parser.add_argument(
         "--output",
         default=None,
@@ -61,9 +87,13 @@ if __name__ == "__main__":
         parser.error("timeout must be between 1 and 120 seconds")
     if args.action == "gui" and not 5900 <= args.vnc_port <= 65535:
         parser.error("--vnc-port must be between 5900 and 65535")
-    effective_mode = "desktop" if args.action in ("gui", "iso") and args.mode == "ok" else args.mode
+    effective_mode = (
+        "desktop"
+        if args.action in ("gui", "iso", "vm-install", "vm-boot") and args.mode == "ok"
+        else args.mode
+    )
     fixed = args.action == "test" or not memory_supported(effective_mode, args.memory)
-    if args.memory != DEFAULT_MEMORY_MIB and fixed:
+    if args.action not in ("vm-install", "vm-boot") and args.memory != DEFAULT_MEMORY_MIB and fixed:
         parser.error(
             f"--memory {args.memory} is not available for `{args.action} --mode {effective_mode}`; "
             "use tools/memory_profiles_test.py or `run --mode ok|block-*|shell`"
@@ -91,6 +121,55 @@ if __name__ == "__main__":
             )
         )
     elif args.action == "iso":
-        print(iso_builder.build_live_image(mode=effective_mode, output_path=args.output))
+        if args.format == "img":
+            print(iso_builder.build_live_image(mode=effective_mode, output_path=args.output))
+        else:
+            print(iso_builder.build_bootable_iso(mode=effective_mode, output_path=args.output))
+    elif args.action == "vm-install":
+        vm_mem = (
+            vm_installer.DEFAULT_VM_MEMORY_MIB
+            if args.memory == DEFAULT_MEMORY_MIB
+            else args.memory
+        )
+        disk_path, _ = vm_installer.install_from_iso_in_vm(
+            iso_path=args.output,
+            disk_path=args.disk,
+            disk_mib=args.disk_mib,
+            bus=args.bus,
+            memory_mib=vm_mem,
+            timeout=max(args.timeout, 90.0),
+        )
+        vm_installer.verify_installed_disk_boot(
+            disk_path,
+            bus=args.bus,
+            memory_mib=vm_mem,
+            timeout=max(args.timeout, 60.0),
+        )
+        if args.gui:
+            raise SystemExit(
+                vm_installer.launch_installed_vm_gui(
+                    disk_path,
+                    bus=args.bus,
+                    display=args.display,
+                    vnc_port=args.vnc_port,
+                    memory_mib=vm_mem,
+                )
+            )
+    elif args.action == "vm-boot":
+        vm_mem = (
+            vm_installer.DEFAULT_VM_MEMORY_MIB
+            if args.memory == DEFAULT_MEMORY_MIB
+            else args.memory
+        )
+        disk_path = args.disk or str(iso_builder.ROOT / "artifacts/live/rustic-pc-disk.raw")
+        raise SystemExit(
+            vm_installer.launch_installed_vm_gui(
+                disk_path,
+                bus=args.bus,
+                display=args.display,
+                vnc_port=args.vnc_port,
+                memory_mib=vm_mem,
+            )
+        )
     else:
         suite(args.timeout)

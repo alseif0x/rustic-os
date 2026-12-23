@@ -62,6 +62,12 @@ impl Manager {
         self.hw.register_framebuffer(fb);
     }
 
+    pub(super) fn attach_ramdisk(&mut self, ramdisk: Option<(u64, u64)>) {
+        if let Some((phys_base, sectors)) = ramdisk {
+            self.block.attach_ramdisk(phys_base, sectors);
+        }
+    }
+
     pub(super) fn grant_device_cap(&mut self, pid: Pid) -> Result<(), Error> {
         if matches!(self.table.state(pid)?, State::Exited(_)) {
             return Err(Error::Process(LifecycleError::AlreadyExited));

@@ -51,6 +51,7 @@ pub const VIRTIO_GPU_DRV: u64 = 16;
 pub const VIRTIO_SND_DRV: u64 = 17;
 pub const RTL8169_DRV: u64 = 18;
 pub const HDA_DRV: u64 = 19;
+pub const RAMDISK_DRV: u64 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

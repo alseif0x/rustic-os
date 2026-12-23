@@ -28,6 +28,7 @@ members = [
     "apps/virtio-gpu-drv",
     "apps/virtio-snd-drv",
     "apps/hda-drv",
+    "apps/ramdisk-drv",
     "apps/nvme-drv",
     "apps/ahci-drv",
     "apps/e1000e-drv",
@@ -50,6 +51,7 @@ members = [
     "apps/settings",
     "apps/hwdiag",
     "apps/wasm-run",
+    "apps/installer",
     "tools/xtask",
     "tools/mkfs",
 ]

@@ -45,6 +45,15 @@ pub struct ExecOutcome {
     pub exit_code: u64,
 }
 
+/// Result of launching `/bin/installer.elf` via [`KernelControl::install_os`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallOutcome {
+    pub exit_kind: u64,
+    pub exit_code: u64,
+    pub target_driver: u64,
+    pub target_sectors: u64,
+}
+
 /// Completion state returned by [`KernelControl::poll_child`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildStatus {
@@ -103,6 +112,9 @@ pub trait KernelControl {
     fn poll_child(&mut self, pid: u64) -> Result<ChildStatus, ControlError>;
     fn wait_child(&mut self, pid: u64) -> Result<(u64, u64), ControlError>;
     fn services(&mut self) -> Result<ServiceEndpoints, ControlError>;
+    fn install_os(&mut self) -> Result<InstallOutcome, ControlError> {
+        Err(ControlError::Failed)
+    }
 }
 
 /// Returns `true` when `pid` refers to a protected core system service that the
@@ -252,6 +264,25 @@ pub fn handle(words: [u64; 8], kernel: &mut impl KernelControl) -> Response {
         supervisor::REBOOT => Response {
             reply: status(supervisor::OK),
             shutdown: Some(ShutdownAction::Reboot),
+        },
+        supervisor::INSTALL_OS => match kernel.install_os() {
+            Ok(out) => Response {
+                reply: [
+                    supervisor::OK,
+                    out.exit_kind,
+                    out.exit_code,
+                    out.target_driver,
+                    out.target_sectors,
+                    0,
+                    0,
+                    0,
+                ],
+                shutdown: None,
+            },
+            Err(err) => Response {
+                reply: error_status(err),
+                shutdown: None,
+            },
         },
         supervisor::EXEC_VMO => {
             let req = ExecRequest {
@@ -745,6 +776,20 @@ mod tests {
                 ],
                 &mut kernel
             ),
+            Response {
+                reply: status(supervisor::INVALID),
+                shutdown: None,
+            }
+        );
+        assert_eq!(
+            handle([supervisor::INSTALL_OS, 0, 0, 0, 0, 0, 0, 0], &mut kernel),
+            Response {
+                reply: status(supervisor::FAILED),
+                shutdown: None,
+            }
+        );
+        assert_eq!(
+            handle([supervisor::INSTALL_OS, 1, 0, 0, 0, 0, 0, 0], &mut kernel),
             Response {
                 reply: status(supervisor::INVALID),
                 shutdown: None,

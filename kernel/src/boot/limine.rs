@@ -6,8 +6,8 @@ use limine::{
     memory_map::EntryType,
     request::{
         ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest, HhdmRequest,
-        MemoryMapRequest, MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
-        StackSizeRequest,
+        MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker,
+        RsdpRequest, StackSizeRequest,
     },
 };
 use rustic_kernel::boot::{BootMode, MapSummary, validate_map};
@@ -52,6 +52,10 @@ static MP: MpRequest = MpRequest::new();
 // SAFETY: Resident protocol request supplies UEFI GOP framebuffer metadata.
 #[unsafe(link_section = ".limine_requests")]
 static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
+#[used]
+// SAFETY: Resident protocol request supplies optional Live ISO rootfs module.
+#[unsafe(link_section = ".limine_requests")]
+static MODULE: ModuleRequest = ModuleRequest::new();
 #[used]
 // SAFETY: Linker retains this marker after all request records.
 #[unsafe(link_section = ".limine_requests_end")]
@@ -153,4 +157,26 @@ pub(super) fn framebuffer(hhdm: u64) -> Option<rustic_kernel::hw::FramebufferDes
         blue_shift,
         size_bytes,
     })
+}
+
+/// Returns `(phys_base, sectors)` of an optional Limine-loaded Live `rootfs.rfs`
+/// module (`BOOTLOADER_RECLAIMABLE` RAM, disjoint from the kernel frame pool).
+pub(super) fn live_rootfs(hhdm: u64) -> Option<(u64, u64)> {
+    const MIN_BYTES: u64 = 4096;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let modules = MODULE.get_response()?.modules();
+    let chosen = modules
+        .iter()
+        .find(|file| file.path().to_bytes().ends_with(b"rootfs.rfs"))
+        .or_else(|| (modules.len() == 1).then(|| &modules[0]))?;
+    let size = chosen.size();
+    if !(MIN_BYTES..=MAX_BYTES).contains(&size) || !size.is_multiple_of(512) {
+        return None;
+    }
+    let raw = chosen.addr() as u64;
+    let phys_base = if raw >= hhdm { raw - hhdm } else { raw };
+    if phys_base == 0 || !phys_base.is_multiple_of(4096) {
+        return None;
+    }
+    Some((phys_base, size / 512))
 }

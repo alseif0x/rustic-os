@@ -15,11 +15,12 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import tarfile
 import tempfile
 import zlib
 
 import environment
-from . import desktop_runner, image, net_runner, shell_runner, vfs_runner
+from . import desktop_runner, gui_launcher, image, net_runner, shell_runner, vfs_runner
 
 ROOT = environment.ROOT
 SECTOR_BYTES = 512
@@ -240,12 +241,126 @@ def verify_gpt_image(image_path):
     }
 
 
-def build_live_image(mode="desktop", output_path=None):
-    """Build a complete standalone flashable UEFI GPT live USB/disk image (`rustic-os-live.img`)."""
-    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB)).resolve()
-    mkfs_bin = vfs_runner.ensure_mkfs(ROOT)
+def verify_gpt_disk_dynamic(image_path):
+    """Verify Protective MBR, Primary/Backup GPT CRC32s, and ESP + RusticFS partitions on any disk size."""
+    path = Path(image_path)
+    size = path.stat().st_size
+    if size < TOTAL_SECTORS * SECTOR_BYTES or size % SECTOR_BYTES != 0:
+        raise ValueError(f"invalid GPT disk size: {size}")
+    total_sectors = size // SECTOR_BYTES
 
-    standalone_bins = {
+    with path.open("rb") as f:
+        mbr = f.read(SECTOR_BYTES)
+        if mbr[510:512] != b"\x55\xaa" or mbr[450] != 0xEE:
+            raise ValueError("invalid protective MBR")
+
+        f.seek(1 * SECTOR_BYTES)
+        p_hdr = f.read(SECTOR_BYTES)
+        f.seek((total_sectors - 1) * SECTOR_BYTES)
+        b_hdr = f.read(SECTOR_BYTES)
+
+        f.seek(2 * SECTOR_BYTES)
+        p_entries = f.read(GPT_ARRAY_SECTORS * SECTOR_BYTES)
+        f.seek((total_sectors - 1 - GPT_ARRAY_SECTORS) * SECTOR_BYTES)
+        b_entries = f.read(GPT_ARRAY_SECTORS * SECTOR_BYTES)
+
+    if p_entries != b_entries:
+        raise ValueError("primary and backup GPT partition entry arrays differ")
+    entries_crc = zlib.crc32(p_entries) & 0xFFFF_FFFF
+
+    for label, hdr, expected_cur, expected_entries_lba in (
+        ("primary", p_hdr, 1, 2),
+        ("backup", b_hdr, total_sectors - 1, total_sectors - 1 - GPT_ARRAY_SECTORS),
+    ):
+        sig, rev, hdr_size, crc, _res, cur, _bak, _first, _last, _guid, ent_lba, ent_cnt, ent_sz, ent_crc = (
+            struct.unpack("<8sIIIIQQQQ16sQIII", hdr[:92])
+        )
+        if sig != b"EFI PART" or rev != 0x0001_0000 or hdr_size != 92:
+            raise ValueError(f"invalid {label} GPT header signature/version")
+        calc = zlib.crc32(hdr[:16] + b"\x00\x00\x00\x00" + hdr[20:92]) & 0xFFFF_FFFF
+        if calc != crc:
+            raise ValueError(f"{label} GPT header CRC32 mismatch")
+        if cur != expected_cur or ent_lba != expected_entries_lba:
+            raise ValueError(f"{label} GPT header LBA pointers mismatch")
+        if ent_cnt != GPT_ENTRY_COUNT or ent_sz != GPT_ENTRY_BYTES or ent_crc != entries_crc:
+            raise ValueError(f"{label} GPT partition array CRC32 mismatch")
+
+    esp_range = None
+    rootfs_range = None
+    for idx in range(GPT_ENTRY_COUNT):
+        entry = p_entries[idx * GPT_ENTRY_BYTES : (idx + 1) * GPT_ENTRY_BYTES]
+        ptype, _, first_lba, last_lba, _, _ = struct.unpack("<16s16sQQQ72s", entry)
+        if ptype == EFI_SYSTEM_TYPE_GUID and esp_range is None:
+            esp_range = [first_lba, last_lba]
+        elif ptype == RUSTICFS_TYPE_GUID and rootfs_range is None:
+            rootfs_range = [first_lba, last_lba]
+
+    if esp_range is None or rootfs_range is None:
+        raise ValueError("missing ESP or RusticFS GPT partition")
+    if esp_range[0] > esp_range[1] or rootfs_range[0] > rootfs_range[1]:
+        raise ValueError("invalid GPT partition bounds")
+
+    return {
+        "total_bytes": size,
+        "total_sectors": total_sectors,
+        "esp_lba_range": esp_range,
+        "rootfs_lba_range": rootfs_range,
+        "entries_crc32": f"0x{entries_crc:08x}",
+        "gpt_verified": True,
+    }
+
+
+def verify_bootable_iso(iso_path):
+    """Independently verify ISO-9660 Primary Volume Descriptor and El Torito UEFI Boot Record."""
+    path = Path(iso_path)
+    size = path.stat().st_size
+    if size < 64 * 1024:
+        raise ValueError(f"ISO image too small: {size} bytes")
+    with path.open("rb") as f:
+        f.seek(16 * 2048)
+        pvd = f.read(2048)
+        f.seek(17 * 2048)
+        el_torito = f.read(2048)
+    if len(pvd) < 64 or pvd[0:6] != b"\x01CD001":
+        raise ValueError("missing ISO-9660 Primary Volume Descriptor (CD001)")
+    if len(el_torito) < 64 or el_torito[0:6] != b"\x00CD001":
+        raise ValueError("missing El Torito Boot Record Volume Descriptor")
+    if b"EL TORITO SPECIFICATION" not in el_torito[:64]:
+        raise ValueError("missing EL TORITO SPECIFICATION marker")
+    vol_id = pvd[40:72].decode("ascii", errors="replace").strip(" \x00")
+    return {
+        "total_bytes": size,
+        "volume_id": vol_id,
+        "iso9660_verified": True,
+        "el_torito_verified": True,
+    }
+
+
+LIVE_ROOTFS_SIZE_MIB = 16
+
+LIVE_AUTOSTART_CFG = (
+    "mode=live\n"
+    "apps=terminal,files\n"
+    "notify=RusticOS Live ISO — run 'install-os' in serial/shell to install to disk\n"
+)
+
+INSTALLED_LIMINE_CONF = (
+    "timeout: 2\n"
+    "serial: yes\n"
+    "default_entry: 1\n\n"
+    "/RusticOS Slot A\n"
+    "    protocol: limine\n"
+    "    path: boot():/boot/slot-a/kernel.elf\n"
+    "    cmdline: mode=desktop\n\n"
+    "/RusticOS Slot B\n"
+    "    protocol: limine\n"
+    "    path: boot():/boot/slot-b/kernel.elf\n"
+    "    cmdline: mode=desktop\n"
+)
+
+
+def _locate_standalone_bins():
+    return {
         "bin/browser-tab.elf": shell_runner.locate_standalone_elf("browser-tab", ROOT),
         "bin/desktop-term.elf": shell_runner.locate_standalone_elf("desktop-term", ROOT),
         "bin/files.elf": shell_runner.locate_standalone_elf("files", ROOT),
@@ -256,7 +371,179 @@ def build_live_image(mode="desktop", output_path=None):
         "bin/hwdiag.elf": shell_runner.locate_standalone_elf("hwdiag", ROOT),
         "bin/wasm-run.elf": shell_runner.locate_standalone_elf("wasm-run", ROOT),
         "bin/edit.elf": shell_runner.locate_standalone_elf("edit", ROOT),
+        "bin/installer.elf": shell_runner.locate_standalone_elf("installer", ROOT),
     }
+
+
+def _extract_limine_files(dest_dir):
+    environment.fetch_bootloader()
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = ROOT / ".cache/limine-12.8.0-binary.tar.gz"
+    extracted = {}
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member_name, out_name in (
+            ("BOOTX64.EFI", "BOOTX64.EFI"),
+            ("limine-uefi-cd.bin", "limine-uefi-cd.bin"),
+            ("LICENSE", "LIMINE.txt"),
+        ):
+            member = bundle.getmember("limine-binary/" + member_name)
+            if not member.isfile() or member.size > 16 * 1024 * 1024:
+                raise RuntimeError(f"unexpected Limine archive member: {member_name}")
+            with bundle.extractfile(member) as src:
+                dst = dest / out_name
+                dst.write_bytes(src.read())
+                extracted[out_name] = dst
+    return extracted
+
+
+def build_bootable_iso(mode="desktop", output_path=None):
+    """Build a real UEFI bootable ISO-9660 + El Torito Live & Installer CD/USB image (`rustic-os.iso`)."""
+    xorriso = shutil.which("xorriso")
+    if xorriso is None:
+        raise RuntimeError("xorriso is required to build a UEFI bootable .iso (install `xorriso`)")
+
+    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB)).resolve()
+    kernel_elf = esp_image.parent / "kernel.elf"
+    mkfs_bin = vfs_runner.ensure_mkfs(ROOT)
+    standalone_bins = _locate_standalone_bins()
+
+    if output_path is None:
+        output_path = ROOT / "artifacts/live/rustic-os.iso"
+    output_path = Path(output_path).resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="rustic-uefi-iso-") as tmp:
+        tmp_root = Path(tmp)
+        limine_files = _extract_limine_files(tmp_root / "limine")
+        kernel_bytes = kernel_elf.read_bytes()
+        kernel_sha = hashlib.sha256(kernel_bytes).hexdigest()
+
+        # 1. Populate 16 MiB Live `RusticFS` rootfs image (loaded into RAM by Limine ModuleRequest).
+        staging = tmp_root / "live-rootfs"
+        for rel, src in standalone_bins.items():
+            dst = staging / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+
+        welcome = staging / desktop_runner.WELCOME_REL_PATH
+        welcome.parent.mkdir(parents=True, exist_ok=True)
+        welcome.write_text(desktop_runner.WELCOME_TEXT, encoding="utf-8")
+
+        # Seed TLS trust (including public Root CAs when available on host) and system metadata.
+        ssl_dir = staging / "etc/ssl"
+        ssl_dir.mkdir(parents=True, exist_ok=True)
+        pki = net_runner.generate_test_pki(tmp_root / "pki")
+        shutil.copyfile(pki["ca_der"], ssl_dir / "ca.der")
+        (ssl_dir / "epoch.txt").write_text(f"{pki['epoch_secs']}\n", encoding="utf-8")
+        ca_bundle = gui_launcher.build_public_web_ca_bundle(pki["ca_bundle_pem"])
+        (ssl_dir / "ca-bundle.pem").write_text(ca_bundle, encoding="utf-8")
+
+        sys_dir = staging / "etc/sys"
+        sys_dir.mkdir(parents=True, exist_ok=True)
+        (sys_dir / "live.txt").write_text("live=1\nsource=uefi-iso\n", encoding="utf-8")
+        (sys_dir / "autostart.cfg").write_text(LIVE_AUTOSTART_CFG, encoding="utf-8")
+        (sys_dir / "boot-ab.txt").write_text(
+            f"active=A\nhealthy=A\nkernel_sha256={kernel_sha}\n",
+            encoding="utf-8",
+        )
+
+        # Embed installer boot payload under `/install/` so `/bin/installer.elf` can format
+        # any blank SATA/NVMe/VirtIO disk inside the VM with zero host assistance.
+        install_dir = staging / "install"
+        install_lic_dir = install_dir / "licenses"
+        install_lic_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(limine_files["BOOTX64.EFI"], install_dir / "BOOTX64.EFI")
+        shutil.copyfile(kernel_elf, install_dir / "kernel.elf")
+        (install_dir / "limine.conf").write_text(INSTALLED_LIMINE_CONF, encoding="utf-8")
+        shutil.copyfile(ROOT / "LICENSE", install_lic_dir / "RUSTIC.txt")
+        shutil.copyfile(limine_files["LIMINE.txt"], install_lic_dir / "LIMINE.txt")
+
+        live_rootfs_img = tmp_root / "rootfs.rfs"
+        subprocess.run(
+            [str(mkfs_bin), "format", str(live_rootfs_img), "--size-mib", str(LIVE_ROOTFS_SIZE_MIB)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [str(mkfs_bin), "populate", str(live_rootfs_img), "--src", str(staging)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [str(mkfs_bin), "fsck", str(live_rootfs_img)],
+            check=True,
+            capture_output=True,
+        )
+
+        # 2. Assemble ISO-9660 + El Torito UEFI tree.
+        iso_root = tmp_root / "iso_root"
+        for sub in ("EFI/BOOT", "boot/limine", "live", "licenses"):
+            (iso_root / sub).mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(limine_files["BOOTX64.EFI"], iso_root / "EFI/BOOT/BOOTX64.EFI")
+        shutil.copyfile(limine_files["limine-uefi-cd.bin"], iso_root / "boot/limine/limine-uefi-cd.bin")
+        shutil.copyfile(kernel_elf, iso_root / "boot/kernel.elf")
+        shutil.copyfile(live_rootfs_img, iso_root / "live/rootfs.rfs")
+        shutil.copyfile(ROOT / "LICENSE", iso_root / "licenses/RUSTIC.txt")
+        shutil.copyfile(limine_files["LIMINE.txt"], iso_root / "licenses/LIMINE.txt")
+
+        live_limine_conf = (
+            "timeout: 1\n"
+            "serial: yes\n"
+            "default_entry: 1\n\n"
+            "/RusticOS Live & Installer\n"
+            "    protocol: limine\n"
+            "    path: boot():/boot/kernel.elf\n"
+            f"    cmdline: mode={mode}\n"
+            "    module_path: boot():/live/rootfs.rfs\n"
+        )
+        (iso_root / "limine.conf").write_text(live_limine_conf, encoding="utf-8")
+        (iso_root / "boot/limine/limine.conf").write_text(live_limine_conf, encoding="utf-8")
+
+        if output_path.exists():
+            output_path.unlink()
+        subprocess.run(
+            [
+                xorriso,
+                "-as",
+                "mkisofs",
+                "-R",
+                "-r",
+                "-J",
+                "-V",
+                "RUSTICOS_LIVE",
+                "--efi-boot",
+                "boot/limine/limine-uefi-cd.bin",
+                "-efi-boot-part",
+                "--efi-boot-image",
+                "--protective-msdos-label",
+                str(iso_root),
+                "-o",
+                str(output_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    info = verify_bootable_iso(output_path)
+    meta = {
+        "mode": mode,
+        "format": "iso",
+        "path": str(output_path),
+        "sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
+        "apps": sorted(standalone_bins.keys()),
+        **info,
+    }
+    output_path.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
+    return output_path
+
+
+def build_live_image(mode="desktop", output_path=None):
+    """Build a complete standalone flashable UEFI GPT live USB/disk image (`rustic-os-live.img`)."""
+    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB)).resolve()
+    mkfs_bin = vfs_runner.ensure_mkfs(ROOT)
+
+    standalone_bins = _locate_standalone_bins()
 
     if output_path is None:
         output_path = ROOT / "artifacts/live/rustic-os-live.img"
@@ -286,13 +573,16 @@ def build_live_image(mode="desktop", output_path=None):
         ab_limine = tmp_root / "limine-ab.conf"
         ab_limine.write_text(
             "timeout: 2\n"
+            "serial: yes\n"
             "default_entry: 1\n\n"
             "/RusticOS Slot A\n"
             "    protocol: limine\n"
-            "    path: boot():/boot/slot-a/kernel.elf\n\n"
+            "    path: boot():/boot/slot-a/kernel.elf\n"
+            f"    cmdline: mode={mode}\n\n"
             "/RusticOS Slot B\n"
             "    protocol: limine\n"
-            "    path: boot():/boot/slot-b/kernel.elf\n",
+            "    path: boot():/boot/slot-b/kernel.elf\n"
+            f"    cmdline: mode={mode}\n",
             encoding="utf-8",
         )
         for sub in ("::/boot", "::/boot/slot-a", "::/boot/slot-b"):

@@ -33,6 +33,7 @@ NATIVE_APPS = (
     ("virtio-snd-drv", "virtio-snd-drv.manifest"),
     ("rtl8169-drv", "rtl8169-drv.manifest"),
     ("hda-drv", "hda-drv.manifest"),
+    ("ramdisk-drv", "ramdisk-drv.manifest"),
 )
 STANDALONE_APPS = (
     "disk-probe",
@@ -47,6 +48,7 @@ STANDALONE_APPS = (
     "settings",
     "hwdiag",
     "wasm-run",
+    "installer",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 
