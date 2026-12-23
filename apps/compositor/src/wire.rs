@@ -28,6 +28,8 @@ pub const UI_OP_CLIPBOARD_SET: u64 = 16;
 pub const UI_OP_CLIPBOARD_GET: u64 = 17;
 pub const UI_OP_PRESENT_SURFACE: u64 = 18;
 pub const UI_OP_SET_KEYMAP: u64 = 19;
+pub const UI_OP_SET_THEME: u64 = 20;
+pub const UI_OP_NOTIFY: u64 = 21;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -219,6 +221,13 @@ pub enum Request {
     SetKeymap {
         mode: u64,
     },
+    SetTheme {
+        mode: u64,
+    },
+    Notify {
+        in_offset: u64,
+        in_len: u64,
+    },
     Exit,
 }
 
@@ -387,6 +396,8 @@ impl Request {
                 u64::from(stride_pixels),
             ],
             Self::SetKeymap { mode } => [UI_OP_SET_KEYMAP, mode, 0, 0, 0, 0, 0, 0],
+            Self::SetTheme { mode } => [UI_OP_SET_THEME, mode, 0, 0, 0, 0, 0, 0],
+            Self::Notify { in_offset, in_len } => [UI_OP_NOTIFY, in_offset, in_len, 0, 0, 0, 0, 0],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -553,6 +564,14 @@ impl Request {
                 )
             }
             UI_OP_SET_KEYMAP if words[1] <= 2 => (Self::SetKeymap { mode: words[1] }, 2),
+            UI_OP_SET_THEME if words[1] <= 2 => (Self::SetTheme { mode: words[1] }, 2),
+            UI_OP_NOTIFY => (
+                Self::Notify {
+                    in_offset: words[1],
+                    in_len: words[2],
+                },
+                3,
+            ),
             UI_OP_EXIT => (Self::Exit, 1),
             _ => return Err(WireError::Invalid),
         };

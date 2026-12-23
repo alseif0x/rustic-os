@@ -33,6 +33,61 @@ pub struct LauncherButton {
 
 /// Maximum UTF-8 bytes stored in the desktop clipboard.
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+/// Maximum active on-screen desktop toast notifications.
+pub const MAX_NOTIFICATIONS: usize = 4;
+
+/// Global desktop visual theme (`dark` or `light`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub const fn desktop_bg(self) -> Color {
+        match self {
+            Self::Dark => Color::DESKTOP_BG,
+            Self::Light => Color::rgb(0xE6, 0xEC, 0xF5),
+        }
+    }
+
+    pub const fn status_bg(self) -> Color {
+        match self {
+            Self::Dark => Color::STATUS_BG,
+            Self::Light => Color::rgb(0xD0, 0xDA, 0xE8),
+        }
+    }
+
+    pub const fn toast_bg(self) -> Color {
+        match self {
+            Self::Dark => Color::rgb(0x1E, 0x29, 0x3B),
+            Self::Light => Color::rgb(0xFF, 0xFF, 0xFF),
+        }
+    }
+
+    pub const fn toast_fg(self) -> Color {
+        match self {
+            Self::Dark => Color::WHITE,
+            Self::Light => Color::rgb(0x0F, 0x17, 0x2A),
+        }
+    }
+}
+
+/// On-screen desktop toast notification rendered in the top-right corner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopNotification {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+}
 
 /// Locked desktop taskbar launcher buttons rendered on the left side of the status bar.
 pub const LAUNCHER_BUTTONS: [LauncherButton; 6] = [
@@ -308,6 +363,9 @@ pub struct Desktop {
     drag: Option<DragMode>,
     cursor_prev_rect: Option<Rect>,
     clipboard: String,
+    theme: ThemeMode,
+    notifications: Vec<DesktopNotification>,
+    next_notification_id: u64,
 }
 
 impl Desktop {
@@ -329,7 +387,47 @@ impl Desktop {
             drag: None,
             cursor_prev_rect: None,
             clipboard: String::new(),
+            theme: ThemeMode::Dark,
+            notifications: Vec::new(),
+            next_notification_id: 1,
         }
+    }
+
+    /// Returns the active desktop visual theme (`ThemeMode::Dark` or `ThemeMode::Light`).
+    pub const fn theme(&self) -> ThemeMode {
+        self.theme
+    }
+
+    /// Switches the active desktop visual theme and repaints the full desktop surface.
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+        self.damage.mark_dirty(self.surface.bounds());
+    }
+
+    /// Pushes a bounded on-screen toast notification onto the top-right desktop overlay.
+    pub fn push_notification(&mut self, title: String, body: String) -> u64 {
+        let id = self.next_notification_id;
+        self.next_notification_id = self.next_notification_id.saturating_add(1);
+        if self.notifications.len() >= MAX_NOTIFICATIONS {
+            self.notifications.remove(0);
+        }
+        self.notifications
+            .push(DesktopNotification { id, title, body });
+        self.damage.mark_dirty(self.surface.bounds());
+        id
+    }
+
+    /// Clears all active toast notifications.
+    pub fn clear_notifications(&mut self) {
+        if !self.notifications.is_empty() {
+            self.notifications.clear();
+            self.damage.mark_dirty(self.surface.bounds());
+        }
+    }
+
+    /// Returns the currently displayed toast notifications.
+    pub fn notifications(&self) -> &[DesktopNotification] {
+        &self.notifications
     }
 
     /// Returns the active desktop keyboard layout (`Keymap::Us` or `Keymap::Es`).
@@ -1297,12 +1395,13 @@ impl Desktop {
             return (&self.surface, &self.last_damage);
         }
 
-        self.surface.clear(Color::DESKTOP_BG);
+        self.surface.clear(self.theme.desktop_bg());
         for win in &self.windows {
             if win.visible {
                 render_window_into(&mut self.surface, win, 0, 0);
             }
         }
+        self.render_notifications();
         self.render_status_bar();
         if self.pointer.visible {
             draw_cursor(&mut self.surface, self.pointer.x, self.pointer.y);
@@ -1462,12 +1561,51 @@ impl Desktop {
         pills
     }
 
+    fn render_notifications(&mut self) {
+        if self.notifications.is_empty() {
+            return;
+        }
+        let card_w: u32 = 288.min(self.surface.width().saturating_sub(24));
+        let card_h: u32 = 52;
+        if card_w < 80 {
+            return;
+        }
+        let x = (self.surface.width() - card_w - 12) as i32;
+        let bg = self.theme.toast_bg();
+        let fg = self.theme.toast_fg();
+        let accent = Color::rgb(0x38, 0xBD, 0xF8);
+        let border = Color::BORDER_ACTIVE;
+        for (idx, notif) in self.notifications.iter().enumerate() {
+            let y = 12 + (idx as i32) * (card_h as i32 + 8);
+            let rect = Rect::new(x, y, card_w, card_h);
+            self.surface.fill_rect(rect, bg);
+            self.surface.fill_rect(Rect::new(x, y, 4, card_h), accent);
+            self.surface.draw_rect_outline(rect, 1, border);
+            let _ = draw_text(
+                &mut self.surface,
+                x + 12,
+                y + 8,
+                accent,
+                &notif.title,
+                Some(rect),
+            );
+            let _ = draw_text(
+                &mut self.surface,
+                x + 12,
+                y + 28,
+                fg,
+                &notif.body,
+                Some(rect),
+            );
+        }
+    }
+
     fn render_status_bar(&mut self) {
         let bar = self.status_bar_rect();
         if bar.is_empty() {
             return;
         }
-        self.surface.fill_rect(bar, Color::STATUS_BG);
+        self.surface.fill_rect(bar, self.theme.status_bg());
         self.surface
             .fill_rect(Rect::new(bar.x, bar.y, bar.w, 1), Color::BORDER_INACTIVE);
 

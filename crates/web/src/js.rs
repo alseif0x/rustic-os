@@ -58,7 +58,9 @@ pub enum JsValue {
     Object(BTreeMap<String, JsValue>),
     Document,
     Json,
+    LocalStorage,
     Element(NodeId),
+    ClassList(NodeId),
     Function(usize),
     Promise(Box<JsValue>),
     Response { status: i64, body: String },
@@ -75,7 +77,9 @@ impl JsValue {
             | Self::Object(_)
             | Self::Document
             | Self::Json
+            | Self::LocalStorage
             | Self::Element(_)
+            | Self::ClassList(_)
             | Self::Function(_)
             | Self::Promise(_)
             | Self::Response { .. } => true,
@@ -97,7 +101,9 @@ impl JsValue {
             Self::Object(_) => String::from("[object Object]"),
             Self::Document => String::from("[object Document]"),
             Self::Json => String::from("[object JSON]"),
+            Self::LocalStorage => String::from("[object Storage]"),
             Self::Element(_) => String::from("[object Element]"),
+            Self::ClassList(_) => String::from("[object DOMTokenList]"),
             Self::Function(_) => String::from("[function]"),
             Self::Promise(_) => String::from("[object Promise]"),
             Self::Response { .. } => String::from("[object Response]"),
@@ -114,7 +120,9 @@ impl JsValue {
             | Self::Object(_)
             | Self::Document
             | Self::Json
+            | Self::LocalStorage
             | Self::Element(_)
+            | Self::ClassList(_)
             | Self::Function(_)
             | Self::Promise(_)
             | Self::Response { .. } => 0,
@@ -160,16 +168,18 @@ pub struct JsRuntime {
     envs: Vec<EnvFrame>,
     functions: Vec<JsFunction>,
     click_listeners: BTreeMap<NodeId, Vec<usize>>,
+    storage: BTreeMap<String, String>,
     steps: usize,
     call_depth: usize,
 }
 
 impl JsRuntime {
-    /// Creates a new runtime with an empty global environment containing `document` and `JSON`.
+    /// Creates a new runtime with an empty global environment containing `document`, `JSON`, and `localStorage`.
     pub fn new() -> Self {
         let mut globals = BTreeMap::new();
         globals.insert(String::from("document"), JsValue::Document);
         globals.insert(String::from("JSON"), JsValue::Json);
+        globals.insert(String::from("localStorage"), JsValue::LocalStorage);
         Self {
             envs: vec![EnvFrame {
                 parent: None,
@@ -177,6 +187,7 @@ impl JsRuntime {
             }],
             functions: Vec::new(),
             click_listeners: BTreeMap::new(),
+            storage: BTreeMap::new(),
             steps: 0,
             call_depth: 0,
         }
@@ -821,6 +832,88 @@ impl JsRuntime {
                 let val = args.first().unwrap_or(&JsValue::Undefined);
                 Ok(JsValue::Str(stringify_json(val)))
             }
+            (JsValue::LocalStorage, "setItem") => {
+                let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let v = args.get(1).map(JsValue::to_js_string).unwrap_or_default();
+                if self.storage.len() < 128 || self.storage.contains_key(&k) {
+                    self.storage.insert(k, v);
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::LocalStorage, "getItem") => {
+                let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                Ok(self
+                    .storage
+                    .get(&k)
+                    .cloned()
+                    .map(JsValue::Str)
+                    .unwrap_or(JsValue::Null))
+            }
+            (JsValue::LocalStorage, "removeItem") => {
+                let k = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                self.storage.remove(&k);
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::LocalStorage, "clear") => {
+                self.storage.clear();
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::ClassList(node_id), "contains") => {
+                let cls = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let has = dom
+                    .attr(*node_id, "class")
+                    .is_some_and(|c| c.split_whitespace().any(|t| t == cls));
+                Ok(JsValue::Bool(has))
+            }
+            (JsValue::ClassList(node_id), "add") => {
+                let cls = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                if !cls.trim().is_empty() {
+                    let mut list: Vec<String> = dom
+                        .attr(*node_id, "class")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(String::from)
+                        .collect();
+                    if !list.iter().any(|t| t == cls.trim()) {
+                        list.push(cls.trim().to_string());
+                        dom.set_attr(*node_id, "class", &list.join(" "));
+                    }
+                }
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::ClassList(node_id), "remove") => {
+                let cls = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let list: Vec<String> = dom
+                    .attr(*node_id, "class")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .filter(|t| *t != cls.trim())
+                    .map(String::from)
+                    .collect();
+                dom.set_attr(*node_id, "class", &list.join(" "));
+                Ok(JsValue::Undefined)
+            }
+            (JsValue::ClassList(node_id), "toggle") => {
+                let cls = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                let target = cls.trim();
+                let mut list: Vec<String> = dom
+                    .attr(*node_id, "class")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                let present = if let Some(pos) = list.iter().position(|t| t == target) {
+                    list.remove(pos);
+                    false
+                } else {
+                    if !target.is_empty() {
+                        list.push(target.to_string());
+                    }
+                    true
+                };
+                dom.set_attr(*node_id, "class", &list.join(" "));
+                Ok(JsValue::Bool(present))
+            }
             (JsValue::Promise(inner), "then") => {
                 let Some(JsValue::Function(fn_id)) = args.first() else {
                     return Ok(JsValue::Promise(inner.clone()));
@@ -1130,6 +1223,7 @@ fn read_property(obj: &JsValue, property: &str, dom: &Dom) -> JsValue {
             "value" => JsValue::Str(dom.attr(*node_id, "value").unwrap_or("").to_string()),
             "id" => JsValue::Str(dom.attr(*node_id, "id").unwrap_or("").to_string()),
             "className" => JsValue::Str(dom.attr(*node_id, "class").unwrap_or("").to_string()),
+            "classList" => JsValue::ClassList(*node_id),
             "tagName" => JsValue::Str(dom.tag_name(*node_id).unwrap_or("").to_ascii_uppercase()),
             _ => JsValue::Undefined,
         },

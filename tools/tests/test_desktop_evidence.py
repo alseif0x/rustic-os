@@ -257,6 +257,9 @@ def _sample_desktop_checks():
         "m19_vsock_llm_ok": True,
         "m19_workflow_ok": True,
         "m19_branch_guard_merge_ok": True,
+        "m22_browser_v3_ok": True,
+        "m22_keyring_session_ok": True,
+        "m22_theme_notify_ok": True,
         "tab_pids": [20, 21, 22, 23, 24],
     }
 

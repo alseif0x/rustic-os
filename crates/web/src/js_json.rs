@@ -72,7 +72,9 @@ fn write_json(val: &JsValue, out: &mut String, depth: usize) {
         }
         JsValue::Document
         | JsValue::Element(_)
+        | JsValue::ClassList(_)
         | JsValue::Json
+        | JsValue::LocalStorage
         | JsValue::Promise(_)
         | JsValue::Response { .. } => out.push_str("{}"),
     }

@@ -215,6 +215,61 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
+        "theme" => {
+            if rest.len() > 1 {
+                return Err(String::from("usage: ui theme [dark|light]"));
+            }
+            let call_args = if let Some(mode) = rest.first() {
+                vec![(String::from("mode"), Value::Str(mode.clone()))]
+            } else {
+                Vec::new()
+            };
+            let resp = rbus
+                .call(&ui_request("theme", call_args))
+                .map_err(|e| format!("ui theme: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("ui theme: {}", ui_error_detail(&resp, err)));
+            }
+            let theme = resp
+                .payload
+                .get("theme")
+                .and_then(Value::as_str)
+                .unwrap_or("dark");
+            let blits = resp
+                .payload
+                .get("blits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.extend_from_slice(format!("theme={theme} blits={blits}\n").as_bytes());
+            Ok(())
+        }
+        "notify" => {
+            let (title, body) = match rest.len() {
+                0 => (String::new(), String::new()),
+                1 => (rest[0].clone(), String::new()),
+                _ => (rest[0].clone(), rest[1..].join(" ")),
+            };
+            let resp = rbus
+                .call(&ui_request(
+                    "notify",
+                    vec![
+                        (String::from("title"), Value::Str(title)),
+                        (String::from("body"), Value::Str(body)),
+                    ],
+                ))
+                .map_err(|e| format!("ui notify: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("ui notify: {}", ui_error_detail(&resp, err)));
+            }
+            let id = resp.payload.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let active = resp
+                .payload
+                .get("active")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.extend_from_slice(format!("notify id={id} active={active}\n").as_bytes());
+            Ok(())
+        }
         "windows" => {
             if !rest.is_empty() {
                 return Err(String::from("usage: ui windows"));

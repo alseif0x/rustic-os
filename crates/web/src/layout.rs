@@ -7,8 +7,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::css::{
-    AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, JustifyContent, Rgba, StyleSheet,
-    compute_style,
+    AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, GridTrack, JustifyContent, Rgba,
+    StyleSheet, compute_style,
 };
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::image::DecodedImage;
@@ -413,6 +413,9 @@ impl<'a> LayoutCtx<'a> {
             _ if style.display == DisplayMode::Flex => {
                 self.layout_flex_container(node_id, style, container_x, cursor_y, avail_w)
             }
+            _ if style.display == DisplayMode::Grid => {
+                self.layout_grid_container(node_id, style, container_x, cursor_y, avail_w)
+            }
             _ => self.layout_block_container(node_id, tag, style, container_x, cursor_y, avail_w),
         }
     }
@@ -679,6 +682,192 @@ impl<'a> LayoutCtx<'a> {
             }
         };
 
+        let box_h = style.height.unwrap_or_else(|| content_h + pad_v);
+        self.result.boxes[box_idx].h = box_h;
+        if let Some(idx) = bg_idx
+            && let DrawCmd::FillRect { h, .. } = &mut self.result.display_list[idx]
+        {
+            *h = box_h;
+        }
+        if let Some(idx) = border_idx
+            && let DrawCmd::DrawBorder { h, .. } = &mut self.result.display_list[idx]
+        {
+            *h = box_h;
+        }
+
+        let next_y = box_y + box_h as i32 + style.margin.bottom;
+        self.result.content_height = self.result.content_height.max(next_y.max(0) as u32);
+        next_y
+    }
+
+    fn layout_grid_container(
+        &mut self,
+        node_id: NodeId,
+        style: &ComputedStyle,
+        container_x: i32,
+        cursor_y: i32,
+        avail_w: u32,
+    ) -> i32 {
+        let horiz_margin = nonneg_u32(style.margin.left) + nonneg_u32(style.margin.right);
+        let pad_h = nonneg_u32(style.padding.left) + nonneg_u32(style.padding.right);
+        let pad_v = nonneg_u32(style.padding.top) + nonneg_u32(style.padding.bottom);
+
+        let box_x = container_x + style.margin.left;
+        let box_y = cursor_y + style.margin.top;
+        let box_w = style
+            .width
+            .unwrap_or_else(|| avail_w.saturating_sub(horiz_margin));
+
+        let box_idx = self.result.boxes.len();
+        self.result.boxes.push(LayoutBox {
+            node_id,
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: style.height.unwrap_or(0),
+            margin: style.margin,
+            padding: style.padding,
+            bg_color: style.bg_color,
+            fg_color: style.color,
+            border_color: style.border_color,
+        });
+
+        let bg_idx = style.bg_color.map(|color| {
+            let idx = self.result.display_list.len();
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: style.height.unwrap_or(0),
+                color,
+            });
+            idx
+        });
+
+        let border_idx = style.border_color.map(|color| {
+            let idx = self.result.display_list.len();
+            self.result.display_list.push(DrawCmd::DrawBorder {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: style.height.unwrap_or(0),
+                color,
+            });
+            idx
+        });
+
+        let inner_x = box_x + style.padding.left;
+        let inner_y = box_y + style.padding.top;
+        let inner_w = box_w.saturating_sub(pad_h).max(CHAR_WIDTH);
+
+        let mut grid_items: Vec<NodeId> = Vec::new();
+        if let Some(node) = self.dom.get(node_id) {
+            for &child_id in &node.children {
+                let Some(child) = self.dom.get(child_id) else {
+                    continue;
+                };
+                match &child.kind {
+                    NodeKind::Element(_) => {
+                        let cstyle = compute_style(self.dom, child_id, self.sheet, style.color);
+                        if cstyle.display != DisplayMode::None {
+                            grid_items.push(child_id);
+                        }
+                    }
+                    NodeKind::Text(t) if !t.trim().is_empty() => {
+                        grid_items.push(child_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let tracks = if style.grid_columns.is_empty() {
+            alloc::vec![GridTrack::Fr(1)]
+        } else {
+            style.grid_columns.clone()
+        };
+        let col_count = tracks.len().max(1);
+        let gap = style.gap;
+        let col_gaps = gap.saturating_mul((col_count.saturating_sub(1)) as u32);
+        let fixed_sum: u32 = tracks
+            .iter()
+            .filter_map(|t| match *t {
+                GridTrack::Px(px) => Some(px),
+                GridTrack::Fr(_) => None,
+            })
+            .fold(0u32, u32::saturating_add);
+        let fr_sum: u32 = tracks
+            .iter()
+            .filter_map(|t| match *t {
+                GridTrack::Fr(f) => Some(f.max(1)),
+                GridTrack::Px(_) => None,
+            })
+            .fold(0u32, u32::saturating_add);
+        let rem_w = inner_w.saturating_sub(col_gaps.saturating_add(fixed_sum));
+        let col_widths: Vec<u32> = tracks
+            .iter()
+            .map(|t| match *t {
+                GridTrack::Px(px) => px.max(CHAR_WIDTH),
+                GridTrack::Fr(f) => {
+                    if fr_sum == 0 {
+                        CHAR_WIDTH
+                    } else {
+                        ((rem_w as u64 * u64::from(f.max(1))) / u64::from(fr_sum))
+                            .max(u64::from(CHAR_WIDTH)) as u32
+                    }
+                }
+            })
+            .collect();
+
+        let mut col_x = Vec::with_capacity(col_count);
+        let mut x_acc = inner_x;
+        for &w in &col_widths {
+            col_x.push(x_acc);
+            x_acc += w as i32 + gap as i32;
+        }
+
+        let mut cur_y = inner_y;
+        for row_items in grid_items.chunks(col_count) {
+            let mut row_h = 0u32;
+            let mut row_frags: Vec<(usize, LayoutResult)> = Vec::with_capacity(row_items.len());
+            for (c_idx, &child_id) in row_items.iter().enumerate() {
+                let cell_w = col_widths[c_idx];
+                let mut sub = LayoutCtx {
+                    dom: self.dom,
+                    sheet: self.sheet,
+                    base_url: self.base_url,
+                    images: self.images,
+                    focused_node: self.focused_node,
+                    viewport_w: cell_w,
+                    viewport_h: self.viewport_h,
+                    result: LayoutResult::default(),
+                };
+                let mut sub_y = 0i32;
+                let mut sub_inline = InlineCursor::new(0, 0, cell_w);
+                sub.layout_child_in_flow(
+                    child_id,
+                    0,
+                    cell_w,
+                    style.color,
+                    &mut sub_inline,
+                    &mut sub_y,
+                );
+                sub_inline.flush(&mut sub_y);
+                let fh = sub.result.content_height.max(sub_y.max(0) as u32);
+                row_h = row_h.max(fh);
+                row_frags.push((c_idx, sub.result));
+            }
+            for (c_idx, frag) in row_frags {
+                self.append_shifted_fragment(frag, col_x[c_idx], cur_y);
+            }
+            cur_y += row_h as i32 + gap as i32;
+        }
+
+        let content_h = if grid_items.is_empty() {
+            0
+        } else {
+            (cur_y - inner_y - gap as i32).max(0) as u32
+        };
         let box_h = style.height.unwrap_or_else(|| content_h + pad_v);
         self.result.boxes[box_idx].h = box_h;
         if let Some(idx) = bg_idx
