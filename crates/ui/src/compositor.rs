@@ -98,8 +98,9 @@ pub struct TrayButton {
     pub bg: Color,
 }
 
-/// Built-in right-aligned taskbar system-tray buttons (`[Set]`, `[Lock]`, `[Pwr]`).
-pub const SYSTEM_TRAY_BUTTONS: [TrayButton; 3] = [
+/// Built-in right-aligned taskbar system-tray buttons
+/// (`[Kb]`, `[Vol]`, `[USB]`, `[Set]`, `[Lock]`, `[Pwr]`).
+pub const SYSTEM_TRAY_BUTTONS: [TrayButton; 6] = [
     TrayButton {
         id: "power",
         label: "Pwr",
@@ -121,9 +122,30 @@ pub const SYSTEM_TRAY_BUTTONS: [TrayButton; 3] = [
         w: 38,
         bg: Color::rgb(0x2D, 0x74, 0xC4),
     },
+    TrayButton {
+        id: "eject_usb",
+        label: "USB",
+        right_offset: 136,
+        w: 34,
+        bg: Color::rgb(0x1E, 0x7A, 0x7A),
+    },
+    TrayButton {
+        id: "volume",
+        label: "Vol",
+        right_offset: 174,
+        w: 34,
+        bg: Color::rgb(0x4A, 0x5B, 0x8F),
+    },
+    TrayButton {
+        id: "keymap",
+        label: "Kb",
+        right_offset: 212,
+        w: 28,
+        bg: Color::rgb(0x3E, 0x52, 0x6A),
+    },
 ];
 
-const SYSTEM_TRAY_TOTAL_W: u32 = 136;
+const SYSTEM_TRAY_TOTAL_W: u32 = 244;
 
 /// On-screen desktop toast notification rendered in the top-right corner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,7 +497,8 @@ impl Desktop {
         &self.status_text
     }
 
-    /// Returns the desktop rectangle of a right-aligned system-tray button (`"settings"`, `"lock"`, `"power"`).
+    /// Returns the desktop rectangle of a right-aligned system-tray button
+    /// (`"keymap"`, `"volume"`, `"eject_usb"`, `"settings"`, `"lock"`, `"power"`).
     pub fn tray_button_rect(&self, id: &str) -> Option<Rect> {
         let btn = SYSTEM_TRAY_BUTTONS.iter().find(|b| b.id == id)?;
         let bar = self.status_bar_rect();

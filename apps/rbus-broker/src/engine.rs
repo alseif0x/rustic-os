@@ -941,6 +941,8 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) session_locked: bool,
     pub(crate) active_user: String,
     pub(crate) theme: String,
+    pub(crate) keymap: String,
+    pub(crate) audio_volume: u64,
     pub(crate) sys: SysState,
 }
 
@@ -973,6 +975,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             session_locked: false,
             active_user: String::new(),
             theme: String::from("dark"),
+            keymap: String::from("us"),
+            audio_volume: 80,
             sys: SysState::new(),
         }
     }
@@ -1539,6 +1543,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("session", "logout") => self.exec_session_logout(),
             ("session", "set_password") => self.exec_session_set_password(req, tick),
             ("session", "users") => self.exec_session_users(),
+            ("session", "create_user") => self.exec_session_create_user(req, tick),
+            ("session", "delete_user") => self.exec_session_delete_user(req),
+            ("session", "verify_admin") => self.exec_session_verify_admin(req),
             ("sys", "hw_info") => self.exec_sys_hw_info(),
             ("sys", "install_start") => self.exec_sys_install_start(req),
             ("sys", "install_status") => self.exec_sys_install_status(),
@@ -1548,6 +1555,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_progress") => self.exec_sys_set_progress(caller, req),
             ("sys", "open_file") => self.exec_sys_open_file(req),
             ("sys", "set_timezone") => self.exec_sys_set_timezone(req),
+            ("sys", "eject_usb") => self.exec_sys_eject_usb(),
+            ("sys", "set_usb_status") => self.exec_sys_set_usb_status(caller, req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "tone") => self.exec_audio_tone(req),
@@ -1604,6 +1613,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .is_empty()
+                            && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
                     }
                     ("sys", "install_status") | ("ui", "status_bar") | ("session", "status") => {
                         true
@@ -3074,6 +3084,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
         let active = ui.keymap(layout).map_err(ExecFailure::from_ui)?;
+        self.keymap = active.clone();
+        if layout.is_some() {
+            self.persist_settings_kv("keymap", &active);
+        }
         let payload = Value::Map(vec![(String::from("keymap"), Value::Str(active))]);
         Ok((None, payload, String::from("service:ui")))
     }
@@ -3084,6 +3098,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable"))?;
         let info = audio.info().map_err(ExecFailure::from_audio)?;
+        self.audio_volume = u64::from(info.volume_pct);
         let payload = Value::Map(vec![
             (String::from("streams"), Value::U64(u64::from(info.streams))),
             (
@@ -3125,6 +3140,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ));
             }
         };
+        self.audio_volume = u64::from(volume);
         let payload = Value::Map(vec![(
             String::from("volume"),
             Value::U64(u64::from(volume)),

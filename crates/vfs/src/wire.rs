@@ -98,6 +98,7 @@ pub enum VfsOp {
     VaultUnlock = 23,
     VaultLock = 24,
     VaultStatus = 25,
+    Unmount = 26,
 }
 
 impl VfsOp {
@@ -129,6 +130,7 @@ impl VfsOp {
             23 => Some(Self::VaultUnlock),
             24 => Some(Self::VaultLock),
             25 => Some(Self::VaultStatus),
+            26 => Some(Self::Unmount),
             _ => None,
         }
     }
@@ -295,6 +297,10 @@ pub enum RequestPayload {
         tick: u64,
     },
     VaultStatus,
+    Unmount {
+        path_offset: u64,
+        path_len: u64,
+    },
 }
 
 impl RequestPayload {
@@ -326,6 +332,7 @@ impl RequestPayload {
             Self::VaultUnlock { .. } => VfsOp::VaultUnlock,
             Self::VaultLock { .. } => VfsOp::VaultLock,
             Self::VaultStatus => VfsOp::VaultStatus,
+            Self::Unmount { .. } => VfsOp::Unmount,
         }
     }
 }
@@ -493,6 +500,10 @@ impl VfsRequest {
             } => (0, pass_offset, pass_len, tick, 0, 0, 0),
             RequestPayload::VaultLock { tick } => (0, tick, 0, 0, 0, 0, 0),
             RequestPayload::VaultStatus => (0, 0, 0, 0, 0, 0, 0),
+            RequestPayload::Unmount {
+                path_offset,
+                path_len,
+            } => (0, path_offset, path_len, 0, 0, 0, 0),
         };
         let header = (VFS_WIRE_VERSION as u64) | (op << 16) | ((flags as u64) << 32);
         [header, self.request_id, a0, a1, a2, a3, a4, a5]
@@ -794,6 +805,19 @@ impl VfsRequest {
             }
             VfsOp::VaultLock => (RequestPayload::VaultLock { tick: words[2] }, 1, false),
             VfsOp::VaultStatus => (RequestPayload::VaultStatus, 0, false),
+            VfsOp::Unmount => {
+                if words[3] == 0 {
+                    return Err(WireError::InvalidValue);
+                }
+                (
+                    RequestPayload::Unmount {
+                        path_offset: words[2],
+                        path_len: words[3],
+                    },
+                    2,
+                    false,
+                )
+            }
         };
 
         if !allow_flags && flags != 0 {

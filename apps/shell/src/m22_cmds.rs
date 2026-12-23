@@ -74,6 +74,11 @@ pub fn cmd_session(
                 .get("user")
                 .and_then(Value::as_str)
                 .unwrap_or("user");
+            let role = resp
+                .payload
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("admin");
             let home = resp
                 .payload
                 .get("home")
@@ -87,7 +92,7 @@ pub fn cmd_session(
             );
             out.extend_from_slice(
                 format!(
-                    "session user={user} home={home} locked={locked} vault_unlocked={vault} theme={theme} has_password={has_pw}\n"
+                    "session user={user} role={role} home={home} locked={locked} vault_unlocked={vault} theme={theme} has_password={has_pw}\n"
                 )
                 .as_bytes(),
             );
@@ -232,6 +237,7 @@ pub fn cmd_session(
                     if let Some(u) = item.as_str() {
                         out.extend_from_slice(format!("  {u}\n").as_bytes());
                     } else if let Some(u) = item.get("username").and_then(Value::as_str) {
+                        let role = item.get("role").and_then(Value::as_str).unwrap_or("admin");
                         let home = item
                             .get("home")
                             .and_then(Value::as_str)
@@ -242,7 +248,8 @@ pub fn cmd_session(
                                 .unwrap_or(false),
                         );
                         out.extend_from_slice(
-                            format!("  {u} home={home} has_password={has_pw}\n").as_bytes(),
+                            format!("  {u} role={role} home={home} has_password={has_pw}\n")
+                                .as_bytes(),
                         );
                     }
                 }
@@ -328,7 +335,188 @@ pub fn cmd_whoami(
         .get("user")
         .and_then(Value::as_str)
         .unwrap_or("user");
-    out.extend_from_slice(format!("{user}\n").as_bytes());
+    let role = resp
+        .payload
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("admin");
+    out.extend_from_slice(format!("{user} ({role})\n").as_bytes());
+    Ok(())
+}
+
+fn require_active_admin(
+    rbus: &mut impl ShellRBus,
+    elevated: bool,
+    cmd: &str,
+) -> Result<(), String> {
+    if elevated {
+        return Ok(());
+    }
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("status"),
+        resource: String::from("service:session"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    if let Ok(resp) = rbus.call(&req)
+        && resp.status.is_ok()
+        && resp.payload.get("is_admin").and_then(Value::as_bool) == Some(false)
+    {
+        return Err(format!(
+            "{cmd}: admin privileges required (use: sudo <admin_password> {cmd} ...)"
+        ));
+    }
+    Ok(())
+}
+
+/// Executes `useradd <username> <password> [standard|admin]` over `RBus`.
+pub fn cmd_useradd(
+    args: &[String],
+    elevated: bool,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    if args.len() < 2 || args.len() > 3 {
+        return Err(String::from(
+            "usage: useradd <username> <password> [standard|admin]",
+        ));
+    }
+    require_active_admin(rbus, elevated, "useradd")?;
+    let username = args[0].clone();
+    let password = args[1].clone();
+    let role = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| String::from("standard"));
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("create_user"),
+        resource: String::from("service:session"),
+        args: vec![
+            (String::from("username"), Value::Str(username.clone())),
+            (String::from("password"), Value::Str(password)),
+            (String::from("role"), Value::Str(role.clone())),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("useradd: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!("useradd: {}", err_detail(&resp, err)));
+    }
+    let home = resp
+        .payload
+        .get("home")
+        .and_then(Value::as_str)
+        .unwrap_or("/home/user");
+    let created_role = resp
+        .payload
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or(&role);
+    out.extend_from_slice(
+        format!("useradd ok user={username} role={created_role} home={home}\n").as_bytes(),
+    );
+    Ok(())
+}
+
+/// Executes `userdel <username>` over `RBus`.
+pub fn cmd_userdel(
+    args: &[String],
+    elevated: bool,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    require_rbus(rbus)?;
+    if args.len() != 1 {
+        return Err(String::from("usage: userdel <username>"));
+    }
+    require_active_admin(rbus, elevated, "userdel")?;
+    let username = args[0].clone();
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("delete_user"),
+        resource: String::from("service:session"),
+        args: vec![(String::from("username"), Value::Str(username.clone()))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("userdel: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!("userdel: {}", err_detail(&resp, err)));
+    }
+    let remaining = resp
+        .payload
+        .get("remaining")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    out.extend_from_slice(format!("userdel ok user={username} remaining={remaining}\n").as_bytes());
+    Ok(())
+}
+
+/// Verifies administrator credentials for `sudo <admin_password> <cmd...>` via `session.verify_admin`.
+pub fn verify_sudo_admin(password: &str, rbus: &mut impl ShellRBus) -> Result<String, String> {
+    require_rbus(rbus)?;
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("verify_admin"),
+        resource: String::from("service:session"),
+        args: vec![(String::from("password"), Value::Str(String::from(password)))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("sudo: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!(
+            "sudo: authentication failed ({})",
+            err_detail(&resp, err)
+        ));
+    }
+    Ok(resp
+        .payload
+        .get("admin_user")
+        .and_then(Value::as_str)
+        .unwrap_or("admin")
+        .into())
+}
+
+/// Executes `eject` over `RBus` (`sys.eject_usb`) to flush and safely unmount `/mnt/usb`.
+pub fn cmd_eject(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !args.is_empty() && args != ["/mnt/usb"] {
+        return Err(String::from("usage: eject [/mnt/usb]"));
+    }
+    require_rbus(rbus)?;
+    let req = CallRequest {
+        service: String::from("sys"),
+        action: String::from("eject_usb"),
+        resource: String::from("service:sys"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("eject: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!("eject: {}", err_detail(&resp, err)));
+    }
+    let mounted = u8::from(
+        resp.payload
+            .get("usb_mounted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
+    out.extend_from_slice(format!("eject requested path=/mnt/usb mounted={mounted}\n").as_bytes());
     Ok(())
 }
 
@@ -469,5 +657,185 @@ pub fn cmd_keyring(
         _ => Err(format!(
             "keyring: unknown subcommand '{sub}' (use set|get|list|del)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustic_sdk::rbus::{
+        AuditEntry, GrantId, GrantIssuePayload, GrantRecord, ServiceDesc, SubjectId,
+    };
+
+    struct MockM27Bus {
+        is_admin: bool,
+        admin_pass: &'static str,
+        created: Vec<(String, String)>,
+        deleted: Vec<String>,
+        ejected: bool,
+    }
+
+    impl ShellRBus for MockM27Bus {
+        fn available(&self) -> bool {
+            true
+        }
+        fn mcp_pid(&self) -> u64 {
+            0
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+        fn list(&mut self) -> Result<Vec<String>, RBusError> {
+            Ok(Vec::new())
+        }
+        fn describe(&mut self, _service: &str) -> Result<ServiceDesc, RBusError> {
+            Err(RBusError::NotFound)
+        }
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let mut status = Ok(());
+            let payload = match (req.service.as_str(), req.action.as_str()) {
+                ("session", "status") => Value::Map(vec![
+                    (
+                        String::from("user"),
+                        Value::Str(String::from(if self.is_admin { "joe" } else { "alice" })),
+                    ),
+                    (
+                        String::from("role"),
+                        Value::Str(String::from(if self.is_admin {
+                            "admin"
+                        } else {
+                            "standard"
+                        })),
+                    ),
+                    (String::from("is_admin"), Value::Bool(self.is_admin)),
+                    (
+                        String::from("home"),
+                        Value::Str(String::from("/home/alice")),
+                    ),
+                ]),
+                ("session", "verify_admin") => {
+                    let pw = req.arg("password").and_then(Value::as_str).unwrap_or("");
+                    if pw == self.admin_pass {
+                        Value::Map(vec![
+                            (String::from("verified"), Value::Bool(true)),
+                            (String::from("admin_user"), Value::Str(String::from("joe"))),
+                        ])
+                    } else {
+                        status = Err(RBusError::Denied);
+                        Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("invalid_admin_credentials")),
+                        )])
+                    }
+                }
+                ("session", "create_user") => {
+                    let u = req
+                        .arg("username")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
+                    let r = req
+                        .arg("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("standard")
+                        .into();
+                    self.created.push((u, r));
+                    Value::Map(vec![
+                        (String::from("created"), Value::Bool(true)),
+                        (String::from("role"), Value::Str(String::from("standard"))),
+                        (String::from("home"), Value::Str(String::from("/home/bob"))),
+                    ])
+                }
+                ("session", "delete_user") => {
+                    let u = req
+                        .arg("username")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
+                    self.deleted.push(u);
+                    Value::Map(vec![(String::from("remaining"), Value::U64(1))])
+                }
+                ("sys", "eject_usb") => {
+                    self.ejected = true;
+                    Value::Map(vec![
+                        (String::from("accepted"), Value::Bool(true)),
+                        (String::from("usb_mounted"), Value::Bool(true)),
+                    ])
+                }
+                _ => Value::Null,
+            };
+            Ok(CallResponse {
+                status,
+                new_version: None,
+                payload,
+                audit_seq: 1,
+            })
+        }
+        fn grant_issue(&mut self, _payload: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+            Ok(GrantId(1))
+        }
+        fn grant_revoke(&mut self, _grant_id: GrantId) -> Result<(), RBusError> {
+            Ok(())
+        }
+        fn revoke_subject(&mut self, _subject: SubjectId) -> Result<u64, RBusError> {
+            Ok(0)
+        }
+        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+            Ok(Vec::new())
+        }
+        fn audit_tail(&mut self, _max_entries: usize) -> Result<Vec<AuditEntry>, RBusError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn useradd_userdel_sudo_and_eject_enforce_roles_and_verify_admin() {
+        let mut bus = MockM27Bus {
+            is_admin: false,
+            admin_pass: "RootPass!26",
+            created: Vec::new(),
+            deleted: Vec::new(),
+            ejected: false,
+        };
+        let mut out = Vec::new();
+
+        // Standard user blocked from direct useradd without sudo elevation.
+        let denied = cmd_useradd(
+            &[String::from("bob"), String::from("BobPass1!")],
+            false,
+            &mut bus,
+            &mut out,
+        );
+        assert!(denied.is_err());
+        assert!(denied.unwrap_err().contains("sudo"));
+
+        // Wrong sudo password rejected.
+        assert!(verify_sudo_admin("WrongPass", &mut bus).is_err());
+
+        // Correct sudo password verifies as `joe` and allows elevated useradd/userdel.
+        assert_eq!(
+            verify_sudo_admin("RootPass!26", &mut bus).as_deref(),
+            Ok("joe")
+        );
+        cmd_useradd(
+            &[
+                String::from("bob"),
+                String::from("BobPass1!"),
+                String::from("standard"),
+            ],
+            true,
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(bus.created.len(), 1);
+        cmd_userdel(&[String::from("bob")], true, &mut bus, &mut out).unwrap();
+        assert_eq!(bus.deleted, vec![String::from("bob")]);
+
+        // Safe USB eject request.
+        cmd_eject(&[], &mut bus, &mut out).unwrap();
+        assert!(bus.ejected);
+        let text = core::str::from_utf8(&out).unwrap();
+        assert!(text.contains("eject requested path=/mnt/usb"));
     }
 }

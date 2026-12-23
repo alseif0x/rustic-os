@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_crypto::{ShadowEntry, encode_shadow_file, parse_shadow_file};
+use rustic_crypto::{ShadowEntry, UserRole, encode_shadow_file, parse_shadow_file};
 use rustic_rbus::{
     ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, SchemaRegistry,
     ServiceDesc, Value,
@@ -30,6 +30,8 @@ pub const USER_CFG_PATH: &str = "/etc/user.cfg";
 pub const HOSTNAME_PATH: &str = "/etc/hostname";
 /// Constant-time KDF password shadow file on `RusticFS` (never stores plaintext passwords).
 pub const SHADOW_CFG_PATH: &str = "/etc/shadow.cfg";
+/// Maximum total user accounts persisted in `/etc/shadow.cfg`.
+pub const MAX_SHADOW_USERS: usize = 32;
 /// Maximum total secrets stored in `/vault/keyring.dat`.
 pub const MAX_KEYRING_SECRETS: usize = 128;
 
@@ -164,9 +166,50 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
             },
             ActionDesc {
                 name: String::from("users"),
-                description: String::from("List configured user accounts and shadow status"),
+                description: String::from("List configured user accounts, roles, and shadow status"),
                 required_action: ActionMask::READ,
                 params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("create_user"),
+                description: String::from(
+                    "Admin: create a new KDF-hashed user account ('admin' or 'standard') with /home/<user>",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    p("username", ParamType::Str, true, "New account username"),
+                    p("password", ParamType::Str, true, "Initial account password"),
+                    p(
+                        "role",
+                        ParamType::Str,
+                        false,
+                        "Account role: 'standard' (default) or 'admin'",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("delete_user"),
+                description: String::from(
+                    "Admin: remove a non-active user account (never deletes the last admin)",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![p("username", ParamType::Str, true, "Username to remove")],
+            },
+            ActionDesc {
+                name: String::from("verify_admin"),
+                description: String::from(
+                    "Verify administrator credentials in constant time for sudo / privilege elevation",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    p("password", ParamType::Str, true, "Administrator password"),
+                    p(
+                        "username",
+                        ParamType::Str,
+                        false,
+                        "Optional specific administrator username",
+                    ),
+                ],
             },
         ],
     });
@@ -430,7 +473,41 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let home = format!("/home/{username}");
         let _ = self.fs.mkdir("/home");
         let _ = self.fs.mkdir(&home);
+        let _ = self.fs.mkdir(&format!("{home}/Downloads"));
         home
+    }
+
+    fn resolve_user_role(&self, entries: &[ShadowEntry], username: &str) -> UserRole {
+        entries
+            .iter()
+            .find(|e| e.username == username)
+            .map_or(UserRole::Admin, |e| e.role)
+    }
+
+    pub(crate) fn persist_settings_kv(&mut self, key: &str, value: &str) {
+        let _ = self.fs.mkdir("/etc");
+        let prefix = format!("{key}=");
+        let mut merged = String::new();
+        let mut replaced = false;
+        if let Ok(existing) = self.fs.read_file(SETTINGS_CFG_PATH)
+            && let Ok(text) = core::str::from_utf8(&existing)
+        {
+            for line in text.lines() {
+                if line.starts_with(&prefix) {
+                    merged.push_str(&format!("{key}={value}\n"));
+                    replaced = true;
+                } else if !line.trim().is_empty() {
+                    merged.push_str(line);
+                    merged.push('\n');
+                }
+            }
+        }
+        if !replaced {
+            merged.push_str(&format!("{key}={value}\n"));
+        }
+        let _ = self
+            .fs
+            .write_file(SETTINGS_CFG_PATH, merged.as_bytes(), false);
     }
 
     pub(crate) fn exec_session_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
@@ -443,15 +520,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let home = format!("/home/{user}");
         let shadow = self.load_shadow_entries();
         let has_password = shadow.iter().any(|e| e.username == user);
+        let role = self.resolve_user_role(&shadow, &user);
         let (hostname, lang, timezone, tz_offset_min) = self.read_system_meta();
         let payload = Value::Map(vec![
             (String::from("locked"), Value::Bool(self.session_locked)),
             (String::from("user"), Value::Str(user)),
+            (
+                String::from("role"),
+                Value::Str(String::from(role.as_str())),
+            ),
+            (String::from("is_admin"), Value::Bool(role.is_admin())),
             (String::from("home"), Value::Str(home)),
             (String::from("has_password"), Value::Bool(has_password)),
             (String::from("vault_unlocked"), Value::Bool(vault_unlocked)),
             (String::from("vault_exists"), Value::Bool(vault_exists)),
             (String::from("theme"), Value::Str(self.theme.clone())),
+            (String::from("keymap"), Value::Str(self.keymap.clone())),
+            (String::from("volume"), Value::U64(self.audio_volume)),
+            (
+                String::from("usb_mounted"),
+                Value::Bool(self.sys.usb_mounted),
+            ),
             (String::from("lang"), Value::Str(lang)),
             (String::from("hostname"), Value::Str(hostname)),
             (String::from("timezone"), Value::Str(timezone)),
@@ -554,6 +643,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         self.session_locked = false;
         self.active_user = String::from(username);
+        let role = self.resolve_user_role(&shadow, username);
         let home = self.ensure_home_dir(username);
 
         // Auto-unlock `/vault` when `/var/vault.rfsenc` exists and matches the login password.
@@ -575,6 +665,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("authenticated"), Value::Bool(true)),
             (String::from("locked"), Value::Bool(false)),
             (String::from("user"), Value::Str(String::from(username))),
+            (
+                String::from("role"),
+                Value::Str(String::from(role.as_str())),
+            ),
+            (String::from("is_admin"), Value::Bool(role.is_admin())),
             (String::from("home"), Value::Str(home)),
             (String::from("vault_unlocked"), Value::Bool(vault_unlocked)),
         ]);
@@ -610,7 +705,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ));
         }
         let mut entries = self.load_shadow_entries();
-        if let Some(existing) = entries.iter().find(|e| e.username == username) {
+        let preserved_role = if let Some(existing) = entries.iter().find(|e| e.username == username)
+        {
             let Some(old) = old_password else {
                 return Err(ExecFailure::with_detail(
                     RBusError::Denied,
@@ -623,9 +719,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     "invalid_credentials",
                 ));
             }
-        }
+            existing.role
+        } else {
+            UserRole::Admin
+        };
         let seed = format!("shadow:{username}:{tick}:{}", new_password.len());
-        let Some(new_entry) = ShadowEntry::create(username, new_password, seed.as_bytes()) else {
+        let Some(new_entry) =
+            ShadowEntry::create_with_role(username, new_password, preserved_role, seed.as_bytes())
+        else {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_password_update",
@@ -645,7 +746,168 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("updated"), Value::Bool(true)),
             (String::from("user"), Value::Str(String::from(username))),
+            (
+                String::from("role"),
+                Value::Str(String::from(preserved_role.as_str())),
+            ),
             (String::from("home"), Value::Str(home)),
+        ]);
+        Ok((None, payload, String::from("service:session")))
+    }
+
+    pub(crate) fn exec_session_create_user(
+        &mut self,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let username = require_str_arg(req, "username")?.trim();
+        let password = require_str_arg(req, "password")?;
+        let role_raw = optional_str_arg(req, "role")?.unwrap_or("standard");
+        let Some(role) = UserRole::parse(role_raw) else {
+            return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_role"));
+        };
+        if !valid_ident(username) || username.len() > 32 || password.is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_user_spec",
+            ));
+        }
+        let mut entries = self.load_shadow_entries();
+        if entries.iter().any(|e| e.username == username) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "user_already_exists",
+            ));
+        }
+        if entries.len() >= MAX_SHADOW_USERS {
+            return Err(ExecFailure::with_detail(RBusError::Full, "too_many_users"));
+        }
+        let seed = format!(
+            "shadow:create:{username}:{}:{tick}:{}",
+            role.as_str(),
+            password.len()
+        );
+        let Some(entry) = ShadowEntry::create_with_role(username, password, role, seed.as_bytes())
+        else {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_user_spec",
+            ));
+        };
+        entries.push(entry);
+        let _ = self.fs.mkdir("/etc");
+        let encoded = encode_shadow_file(&entries);
+        self.fs
+            .write_file(SHADOW_CFG_PATH, encoded.as_bytes(), false)
+            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
+        let home = self.ensure_home_dir(username);
+        let payload = Value::Map(vec![
+            (String::from("created"), Value::Bool(true)),
+            (String::from("username"), Value::Str(String::from(username))),
+            (
+                String::from("role"),
+                Value::Str(String::from(role.as_str())),
+            ),
+            (String::from("home"), Value::Str(home)),
+            (String::from("count"), Value::U64(entries.len() as u64)),
+        ]);
+        Ok((None, payload, format!("user:{username}")))
+    }
+
+    pub(crate) fn exec_session_delete_user(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let username = require_str_arg(req, "username")?.trim();
+        if !valid_ident(username) || username.len() > 32 {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_username",
+            ));
+        }
+        let active = if self.active_user.is_empty() {
+            self.configured_default_user()
+        } else {
+            self.active_user.clone()
+        };
+        if username == active {
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "cannot_delete_active_user",
+            ));
+        }
+        let mut entries = self.load_shadow_entries();
+        let Some(idx) = entries.iter().position(|e| e.username == username) else {
+            return Err(ExecFailure::with_detail(
+                RBusError::NotFound,
+                "user_not_found",
+            ));
+        };
+        if entries[idx].role.is_admin() {
+            let admin_count = entries.iter().filter(|e| e.role.is_admin()).count();
+            if admin_count <= 1 {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Conflict,
+                    "cannot_delete_last_admin",
+                ));
+            }
+        }
+        entries.remove(idx);
+        let _ = self.fs.mkdir("/etc");
+        let encoded = encode_shadow_file(&entries);
+        self.fs
+            .write_file(SHADOW_CFG_PATH, encoded.as_bytes(), false)
+            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
+        let payload = Value::Map(vec![
+            (String::from("deleted"), Value::Bool(true)),
+            (String::from("username"), Value::Str(String::from(username))),
+            (String::from("remaining"), Value::U64(entries.len() as u64)),
+        ]);
+        Ok((None, payload, format!("user:{username}")))
+    }
+
+    pub(crate) fn exec_session_verify_admin(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let password = require_str_arg(req, "password")?;
+        let target_user = optional_str_arg(req, "username")?.map(str::trim);
+        if password.is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "invalid_admin_credentials",
+            ));
+        }
+        let entries = self.load_shadow_entries();
+        if entries.is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "no_admin_shadow_configured",
+            ));
+        }
+        let mut matched_admin: Option<String> = None;
+        for entry in &entries {
+            if !entry.role.is_admin() {
+                continue;
+            }
+            if let Some(want) = target_user
+                && entry.username != want
+            {
+                continue;
+            }
+            if entry.verify(password) && matched_admin.is_none() {
+                matched_admin = Some(entry.username.clone());
+            }
+        }
+        let Some(admin_user) = matched_admin else {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "invalid_admin_credentials",
+            ));
+        };
+        let payload = Value::Map(vec![
+            (String::from("verified"), Value::Bool(true)),
+            (String::from("admin_user"), Value::Str(admin_user)),
         ]);
         Ok((None, payload, String::from("service:session")))
     }
@@ -658,6 +920,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         } else {
             self.active_user.clone()
         };
+        let active_role = self.resolve_user_role(&shadow, &active_user);
         let mut names: Vec<String> = shadow.iter().map(|e| e.username.clone()).collect();
         if !names.iter().any(|n| n == &default_user) {
             names.push(default_user);
@@ -665,9 +928,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let list: Vec<Value> = names
             .iter()
             .map(|u| {
-                let has_pw = shadow.iter().any(|e| &e.username == u);
+                let entry = shadow.iter().find(|e| &e.username == u);
+                let has_pw = entry.is_some();
+                let role = entry.map_or(UserRole::Admin, |e| e.role);
                 Value::Map(vec![
                     (String::from("username"), Value::Str(u.clone())),
+                    (
+                        String::from("role"),
+                        Value::Str(String::from(role.as_str())),
+                    ),
                     (String::from("home"), Value::Str(format!("/home/{u}"))),
                     (String::from("has_password"), Value::Bool(has_pw)),
                 ])
@@ -676,6 +945,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("count"), Value::U64(list.len() as u64)),
             (String::from("active_user"), Value::Str(active_user)),
+            (
+                String::from("active_role"),
+                Value::Str(String::from(active_role.as_str())),
+            ),
             (String::from("users"), Value::List(list)),
         ]);
         Ok((None, payload, String::from("service:session")))
@@ -701,28 +974,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
         self.theme = theme_name.clone();
         if mode.is_some() {
-            let _ = self.fs.mkdir("/etc");
-            let mut merged = String::new();
-            let mut replaced = false;
-            if let Ok(existing) = self.fs.read_file(SETTINGS_CFG_PATH)
-                && let Ok(text) = core::str::from_utf8(&existing)
-            {
-                for line in text.lines() {
-                    if line.starts_with("theme=") {
-                        merged.push_str(&format!("theme={theme_name}\n"));
-                        replaced = true;
-                    } else if !line.trim().is_empty() {
-                        merged.push_str(line);
-                        merged.push('\n');
-                    }
-                }
-            }
-            if !replaced {
-                merged.push_str(&format!("theme={theme_name}\n"));
-            }
-            let _ = self
-                .fs
-                .write_file(SETTINGS_CFG_PATH, merged.as_bytes(), false);
+            self.persist_settings_kv("theme", &theme_name);
         }
         let payload = Value::Map(vec![
             (String::from("theme"), Value::Str(theme_name)),
@@ -1030,6 +1282,227 @@ mod tests {
         // Audit log must NEVER contain plaintext password.
         if let Some(audit) = engine.fs().files.get("/var/audit.log") {
             let text = core::str::from_utf8(audit).unwrap();
+            assert!(!text.contains("LoginPass2026!"));
+        }
+
+        // M27: Multi-user creation (standard + admin), role preservation, deletion guards & sudo verify_admin.
+        let created = engine.handle_call(
+            admin,
+            &sreq(
+                "create_user",
+                vec![
+                    (String::from("username"), Value::Str(String::from("alice"))),
+                    (
+                        String::from("password"),
+                        Value::Str(String::from("AliceStd#26")),
+                    ),
+                    (String::from("role"), Value::Str(String::from("standard"))),
+                ],
+            ),
+            8,
+        );
+        assert_eq!(created.status, Ok(()));
+        assert_eq!(
+            created.payload.get("role").and_then(Value::as_str),
+            Some("standard")
+        );
+        assert!(engine.fs().dirs.iter().any(|d| d == "/home/alice"));
+        assert!(
+            engine
+                .fs()
+                .dirs
+                .iter()
+                .any(|d| d == "/home/alice/Downloads")
+        );
+
+        // Duplicate username rejected with Conflict.
+        assert_eq!(
+            engine
+                .handle_call(
+                    admin,
+                    &sreq(
+                        "create_user",
+                        vec![
+                            (String::from("username"), Value::Str(String::from("alice"))),
+                            (String::from("password"), Value::Str(String::from("other"))),
+                        ]
+                    ),
+                    9
+                )
+                .status,
+            Err(RBusError::Conflict)
+        );
+
+        // Non-admin caller cannot create or delete users.
+        assert_eq!(
+            engine
+                .handle_call(
+                    login_app,
+                    &sreq(
+                        "create_user",
+                        vec![
+                            (String::from("username"), Value::Str(String::from("bob"))),
+                            (
+                                String::from("password"),
+                                Value::Str(String::from("BobPass!1"))
+                            ),
+                        ]
+                    ),
+                    10
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+
+        // Log in as standard user `alice` and verify role + verify_admin (`sudo`).
+        let alice_login = engine.handle_call(
+            login_app,
+            &sreq(
+                "login",
+                vec![
+                    (String::from("username"), Value::Str(String::from("alice"))),
+                    (
+                        String::from("password"),
+                        Value::Str(String::from("AliceStd#26")),
+                    ),
+                ],
+            ),
+            11,
+        );
+        assert_eq!(alice_login.status, Ok(()));
+        assert_eq!(
+            alice_login.payload.get("role").and_then(Value::as_str),
+            Some("standard")
+        );
+        assert_eq!(
+            alice_login.payload.get("is_admin").and_then(Value::as_bool),
+            Some(false)
+        );
+
+        // `verify_admin` rejects standard user's own password and wrong passwords, accepts admin `joe`.
+        assert_eq!(
+            engine
+                .handle_call(
+                    login_app,
+                    &sreq(
+                        "verify_admin",
+                        vec![(
+                            String::from("password"),
+                            Value::Str(String::from("AliceStd#26"))
+                        )]
+                    ),
+                    12
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+        let sudo_ok = engine.handle_call(
+            login_app,
+            &sreq(
+                "verify_admin",
+                vec![(
+                    String::from("password"),
+                    Value::Str(String::from("LoginPass2026!")),
+                )],
+            ),
+            13,
+        );
+        assert_eq!(sudo_ok.status, Ok(()));
+        assert_eq!(
+            sudo_ok.payload.get("admin_user").and_then(Value::as_str),
+            Some("joe")
+        );
+
+        // Cannot delete active user (`alice`) or the last remaining admin (`joe`).
+        assert_eq!(
+            engine
+                .handle_call(
+                    admin,
+                    &sreq(
+                        "delete_user",
+                        vec![(String::from("username"), Value::Str(String::from("alice")))]
+                    ),
+                    14
+                )
+                .status,
+            Err(RBusError::Conflict)
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    admin,
+                    &sreq(
+                        "delete_user",
+                        vec![(String::from("username"), Value::Str(String::from("joe")))]
+                    ),
+                    15
+                )
+                .status,
+            Err(RBusError::Conflict)
+        );
+
+        // Password update on `alice` preserves `standard` role (no privilege escalation!).
+        let pw_upd = engine.handle_call(
+            admin,
+            &sreq(
+                "set_password",
+                vec![
+                    (String::from("username"), Value::Str(String::from("alice"))),
+                    (
+                        String::from("old_password"),
+                        Value::Str(String::from("AliceStd#26")),
+                    ),
+                    (
+                        String::from("new_password"),
+                        Value::Str(String::from("AliceNew#27")),
+                    ),
+                ],
+            ),
+            16,
+        );
+        assert_eq!(pw_upd.status, Ok(()));
+        assert_eq!(
+            pw_upd.payload.get("role").and_then(Value::as_str),
+            Some("standard")
+        );
+
+        // Switch back to `joe`, then delete `alice` cleanly.
+        assert_eq!(
+            engine
+                .handle_call(
+                    login_app,
+                    &sreq(
+                        "login",
+                        vec![
+                            (String::from("username"), Value::Str(String::from("joe"))),
+                            (
+                                String::from("password"),
+                                Value::Str(String::from("LoginPass2026!")),
+                            ),
+                        ]
+                    ),
+                    17
+                )
+                .status,
+            Ok(())
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    admin,
+                    &sreq(
+                        "delete_user",
+                        vec![(String::from("username"), Value::Str(String::from("alice")))]
+                    ),
+                    18
+                )
+                .status,
+            Ok(())
+        );
+        if let Some(audit) = engine.fs().files.get("/var/audit.log") {
+            let text = core::str::from_utf8(audit).unwrap();
+            assert!(!text.contains("AliceStd#26"));
+            assert!(!text.contains("AliceNew#27"));
             assert!(!text.contains("LoginPass2026!"));
         }
     }

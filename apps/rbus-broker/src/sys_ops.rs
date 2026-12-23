@@ -36,6 +36,8 @@ pub(crate) struct SysState {
     pub pending_power: Option<String>,
     pub pending_session_event: Option<String>,
     pub pending_open_path: Option<String>,
+    pub usb_mounted: bool,
+    pub pending_usb_eject: bool,
 }
 
 impl Default for SysState {
@@ -55,6 +57,8 @@ impl SysState {
             pending_power: None,
             pending_session_event: None,
             pending_open_path: None,
+            usb_mounted: false,
+            pending_usb_eject: false,
         }
     }
 }
@@ -163,6 +167,25 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                         "Signed UTC offset in minutes (-720..=840)",
                     ),
                 ],
+            },
+            ActionDesc {
+                name: String::from("eject_usb"),
+                description: String::from(
+                    "Request supervisor to flush and safely unmount /mnt/usb",
+                ),
+                required_action: ActionMask::WRITE,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("set_usb_status"),
+                description: String::from("Admin: update live /mnt/usb mounted status"),
+                required_action: ActionMask::ADMIN,
+                params: vec![p(
+                    "mounted",
+                    ParamType::Bool,
+                    true,
+                    "Whether /mnt/usb is currently mounted",
+                )],
             },
         ],
     });
@@ -297,6 +320,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let power = self.sys.pending_power.take();
         let session_event = self.sys.pending_session_event.take();
         let open_path = self.sys.pending_open_path.take();
+        let eject_usb = core::mem::replace(&mut self.sys.pending_usb_eject, false);
         let payload = Value::Map(vec![
             (String::from("has_install"), Value::Bool(plan.is_some())),
             (String::from("plan"), Value::Str(plan.unwrap_or_default())),
@@ -312,6 +336,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("open_path"),
                 Value::Str(open_path.unwrap_or_default()),
             ),
+            (String::from("eject_usb"), Value::Bool(eject_usb)),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }
@@ -440,6 +465,41 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.sys.install_percent = percent;
         self.sys.install_message = String::from(message);
         let payload = Value::Map(vec![(String::from("ok"), Value::Bool(true))]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_eject_usb(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        self.sys.pending_usb_eject = true;
+        let payload = Value::Map(vec![
+            (String::from("accepted"), Value::Bool(true)),
+            (
+                String::from("usb_mounted"),
+                Value::Bool(self.sys.usb_mounted),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_set_usb_status(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let mounted = req
+            .arg("mounted")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "missing_mounted"))?;
+        self.sys.usb_mounted = mounted;
+        let payload = Value::Map(vec![
+            (String::from("ok"), Value::Bool(true)),
+            (String::from("usb_mounted"), Value::Bool(mounted)),
+        ]);
         Ok((None, payload, String::from("service:sys")))
     }
 }
@@ -771,5 +831,53 @@ mod tests {
         assert_eq!(idle_status.audit_seq, 0);
         let after_idle_len = engine.fs().files.get("/var/audit.log").map_or(0, Vec::len);
         assert_eq!(after_idle_len, after_drain_len);
+
+        // M27: USB mounted status + safe eject request control round-trip.
+        assert_eq!(
+            engine
+                .handle_call(
+                    WIZARD,
+                    &sys_req(
+                        "set_usb_status",
+                        vec![(String::from("mounted"), Value::Bool(true))]
+                    ),
+                    17
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    ADMIN,
+                    &sys_req(
+                        "set_usb_status",
+                        vec![(String::from("mounted"), Value::Bool(true))]
+                    ),
+                    18
+                )
+                .status,
+            Ok(())
+        );
+        let ej = engine.handle_call(WIZARD, &sys_req("eject_usb", Vec::new()), 19);
+        assert_eq!(ej.status, Ok(()));
+        assert_eq!(
+            ej.payload.get("usb_mounted").and_then(Value::as_bool),
+            Some(true)
+        );
+        let ctrl = engine.handle_call(ADMIN, &sys_req("poll_control", Vec::new()), 20);
+        assert_eq!(ctrl.status, Ok(()));
+        assert_eq!(
+            ctrl.payload.get("eject_usb").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(ctrl.audit_seq > 0);
+        // Subsequent idle poll clears eject_usb and stays silent in audit log.
+        let ctrl2 = engine.handle_call(ADMIN, &sys_req("poll_control", Vec::new()), 21);
+        assert_eq!(
+            ctrl2.payload.get("eject_usb").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(ctrl2.audit_seq, 0);
     }
 }

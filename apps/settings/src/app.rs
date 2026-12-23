@@ -33,6 +33,32 @@ pub const NODE_BTN_TZ_TOKYO: u64 = 20;
 pub const NODE_OLD_PASS_INPUT: u64 = 21;
 pub const NODE_NEW_PASS_INPUT: u64 = 22;
 pub const NODE_BTN_PASSWD: u64 = 23;
+pub const NODE_TAB_GENERAL: u64 = 24;
+pub const NODE_TAB_USERS: u64 = 25;
+pub const NODE_BTN_SWITCH_USER: u64 = 26;
+pub const NODE_NEW_USER_INPUT: u64 = 27;
+pub const NODE_NEW_USER_PASS_INPUT: u64 = 28;
+pub const NODE_BTN_ROLE_TOGGLE: u64 = 29;
+pub const NODE_BTN_CREATE_USER: u64 = 30;
+pub const NODE_BTN_DELETE_USER: u64 = 31;
+pub const NODE_BTN_REFRESH_USERS: u64 = 32;
+pub const NODE_BTN_LOGOUT: u64 = 33;
+pub const NODE_BTN_EJECT_USB: u64 = 34;
+pub const NODE_USER_ROW_BASE: u64 = 40;
+pub const MAX_VISIBLE_USERS: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Users,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserAccount {
+    pub username: String,
+    pub role: String,
+    pub home: String,
+}
 
 struct Palette {
     bg: u64,
@@ -139,11 +165,15 @@ pub trait SettingsBus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsState {
+    pub active_tab: SettingsTab,
     pub keymap: String,
     pub theme: String,
     pub timezone: String,
     pub username: String,
+    pub role: String,
+    pub is_admin: bool,
     pub home: String,
+    pub usb_mounted: bool,
     pub audio_available: bool,
     pub volume: u64,
     pub tones: u64,
@@ -151,6 +181,11 @@ pub struct SettingsState {
     pub passphrase: String,
     pub old_pass: String,
     pub new_pass: String,
+    pub users: Vec<UserAccount>,
+    pub selected_user: String,
+    pub new_user_name: String,
+    pub new_user_pass: String,
+    pub new_user_role: String,
     pub focused_input: u64,
     pub status_line: String,
 }
@@ -158,11 +193,15 @@ pub struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
+            active_tab: SettingsTab::General,
             keymap: String::from("us"),
             theme: String::from("dark"),
             timezone: String::from("UTC"),
             username: String::from("user"),
+            role: String::from("admin"),
+            is_admin: true,
             home: String::from("/home/user"),
+            usb_mounted: false,
             audio_available: false,
             volume: 80,
             tones: 0,
@@ -170,6 +209,11 @@ impl Default for SettingsState {
             passphrase: String::new(),
             old_pass: String::new(),
             new_pass: String::new(),
+            users: Vec::new(),
+            selected_user: String::new(),
+            new_user_name: String::new(),
+            new_user_pass: String::new(),
+            new_user_role: String::from("standard"),
             focused_input: NODE_VAULT_INPUT,
             status_line: String::from("Ready"),
         }
@@ -216,10 +260,20 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
         if let Some(u) = resp.payload.get("user").and_then(Value::as_str) {
             state.username = String::from(u);
         }
+        if let Some(r) = resp.payload.get("role").and_then(Value::as_str) {
+            state.role = String::from(r);
+        }
+        if let Some(a) = resp.payload.get("is_admin").and_then(Value::as_bool) {
+            state.is_admin = a;
+        }
         if let Some(h) = resp.payload.get("home").and_then(Value::as_str) {
             state.home = String::from(h);
         }
+        if let Some(u) = resp.payload.get("usb_mounted").and_then(Value::as_bool) {
+            state.usb_mounted = u;
+        }
     }
+    refresh_users(bus, state);
     if let Ok(resp) = bus.call(&rbus_req("audio", "info", "service:audio", Vec::new()))
         && resp.status.is_ok()
     {
@@ -248,7 +302,133 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
 }
 
+pub fn refresh_users(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let Ok(resp) = bus.call(&rbus_req("session", "users", "service:session", Vec::new())) else {
+        return;
+    };
+    if resp.status.is_err() {
+        return;
+    }
+    let mut parsed = Vec::new();
+    if let Some(Value::List(items)) = resp.payload.get("users") {
+        for item in items {
+            if let Some(u) = item.get("username").and_then(Value::as_str) {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("admin");
+                let home = item
+                    .get("home")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/home/user");
+                parsed.push(UserAccount {
+                    username: String::from(u),
+                    role: String::from(role),
+                    home: String::from(home),
+                });
+            }
+        }
+    }
+    if !parsed.is_empty() {
+        state.users = parsed;
+        if state.selected_user.is_empty()
+            || !state
+                .users
+                .iter()
+                .any(|u| u.username == state.selected_user)
+        {
+            state.selected_user = state
+                .users
+                .iter()
+                .find(|u| u.username != state.username)
+                .or_else(|| state.users.first())
+                .map(|u| u.username.clone())
+                .unwrap_or_default();
+        }
+    }
+}
+
 pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    if state.active_tab == SettingsTab::Users {
+        return build_users_scene(state, w, h);
+    }
+    build_general_scene(state, w, h)
+}
+
+fn header_nodes_and_cmds(
+    state: &SettingsState,
+    cw: u64,
+    pal: &Palette,
+) -> (Vec<Value>, Vec<Value>) {
+    let gen_col = if state.active_tab == SettingsTab::General {
+        pal.green
+    } else {
+        pal.accent
+    };
+    let usr_col = if state.active_tab == SettingsTab::Users {
+        pal.green
+    } else {
+        pal.accent
+    };
+    let switch_x = cw.saturating_sub(126);
+    let users_x = switch_x.saturating_sub(136);
+    let gen_x = users_x.saturating_sub(96);
+    let nodes = vec![
+        node(
+            NODE_HEADING,
+            "heading",
+            "Title",
+            "RusticOS Settings",
+            "",
+            false,
+            (14, 10, gen_x.saturating_sub(20), 22),
+            &[],
+            &[],
+        ),
+        node(
+            NODE_TAB_GENERAL,
+            "button",
+            "TabGeneral",
+            "General",
+            "",
+            false,
+            (gen_x, 7, 88, 24),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_TAB_USERS,
+            "button",
+            "TabUsers",
+            "Users & Session",
+            "",
+            false,
+            (users_x, 7, 128, 24),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_SWITCH_USER,
+            "button",
+            "SwitchUser",
+            "Switch User",
+            "",
+            false,
+            (switch_x, 7, 112, 24),
+            &["focus", "click"],
+            &[],
+        ),
+    ];
+    let cmds = vec![
+        cmd_text(14, 12, pal.text, "RusticOS Settings"),
+        cmd_rect("fill_rect", gen_x, 7, 88, 24, gen_col),
+        cmd_text(gen_x + 16, 12, pal.btn_text, "General"),
+        cmd_rect("fill_rect", users_x, 7, 128, 24, usr_col),
+        cmd_text(users_x + 4, 12, pal.btn_text, "Users & Session"),
+        cmd_rect("fill_rect", switch_x, 7, 112, 24, pal.warn),
+        cmd_text(switch_x + 12, 12, pal.btn_text, "Switch User"),
+    ];
+    (nodes, cmds)
+}
+
+fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
     let cw = w.saturating_sub(4).max(500);
     let ch = h.saturating_sub(28).max(420);
     let card_w = cw.saturating_sub(28);
@@ -294,53 +474,47 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
         "*".repeat(state.new_pass.len().min(18))
     };
 
-    let nodes = vec![
-        node(
-            NODE_WINDOW,
-            "window",
-            "Settings",
-            "",
-            "",
-            false,
-            (0, 0, cw, ch),
-            &[],
-            &[
-                NODE_HEADING,
-                NODE_KEYMAP_LABEL,
-                NODE_BTN_US,
-                NODE_BTN_ES,
-                NODE_BTN_THEME_DARK,
-                NODE_BTN_THEME_LIGHT,
-                NODE_BTN_TZ_UTC,
-                NODE_BTN_TZ_MADRID,
-                NODE_BTN_TZ_NY,
-                NODE_BTN_TZ_TOKYO,
-                NODE_AUDIO_LABEL,
-                NODE_BTN_VOL_DOWN,
-                NODE_BTN_VOL_UP,
-                NODE_BTN_TONE,
-                NODE_VAULT_LABEL,
-                NODE_VAULT_INPUT,
-                NODE_BTN_VAULT_UNLOCK,
-                NODE_BTN_VAULT_LOCK,
-                NODE_OLD_PASS_INPUT,
-                NODE_NEW_PASS_INPUT,
-                NODE_BTN_PASSWD,
-                NODE_STATUS,
-                NODE_BTN_CLOSE,
-            ],
-        ),
-        node(
+    let (hdr_nodes, hdr_cmds) = header_nodes_and_cmds(state, cw, &pal);
+    let mut nodes = vec![node(
+        NODE_WINDOW,
+        "window",
+        "Settings",
+        "",
+        "",
+        false,
+        (0, 0, cw, ch),
+        &[],
+        &[
             NODE_HEADING,
-            "heading",
-            "Title",
-            "RusticOS Settings",
-            "",
-            false,
-            (14, 10, card_w, 22),
-            &[],
-            &[],
-        ),
+            NODE_TAB_GENERAL,
+            NODE_TAB_USERS,
+            NODE_BTN_SWITCH_USER,
+            NODE_KEYMAP_LABEL,
+            NODE_BTN_US,
+            NODE_BTN_ES,
+            NODE_BTN_THEME_DARK,
+            NODE_BTN_THEME_LIGHT,
+            NODE_BTN_TZ_UTC,
+            NODE_BTN_TZ_MADRID,
+            NODE_BTN_TZ_NY,
+            NODE_BTN_TZ_TOKYO,
+            NODE_AUDIO_LABEL,
+            NODE_BTN_VOL_DOWN,
+            NODE_BTN_VOL_UP,
+            NODE_BTN_TONE,
+            NODE_VAULT_LABEL,
+            NODE_VAULT_INPUT,
+            NODE_BTN_VAULT_UNLOCK,
+            NODE_BTN_VAULT_LOCK,
+            NODE_OLD_PASS_INPUT,
+            NODE_NEW_PASS_INPUT,
+            NODE_BTN_PASSWD,
+            NODE_STATUS,
+            NODE_BTN_CLOSE,
+        ],
+    )];
+    nodes.extend(hdr_nodes);
+    nodes.extend(vec![
         // Card 1: Keyboard + Theme
         node(
             NODE_KEYMAP_LABEL,
@@ -589,7 +763,7 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
             &["focus", "click"],
             &[],
         ),
-    ];
+    ]);
 
     let us_col = if state.keymap == "us" {
         pal.green
@@ -622,9 +796,9 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
     let vault_in_w = card_w.saturating_sub(260).max(160);
     let footer_y = ch.saturating_sub(40);
 
-    let cmds = vec![
-        cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg),
-        cmd_text(14, 12, pal.text, "RusticOS Settings"),
+    let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
+    cmds.extend(hdr_cmds);
+    cmds.extend(vec![
         // Card 1: Keyboard + Theme
         cmd_rect("fill_rect", 14, 36, card_w, 64, pal.card),
         cmd_rect("border", 14, 36, card_w, 64, pal.border),
@@ -763,7 +937,392 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
             pal.danger,
         ),
         cmd_text(cw.saturating_sub(78), footer_y + 6, pal.btn_text, "Close"),
+    ]);
+
+    (nodes, cmds)
+}
+
+fn build_users_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    let cw = w.saturating_sub(4).max(500);
+    let ch = h.saturating_sub(28).max(420);
+    let card_w = cw.saturating_sub(28);
+    let pal = palette_for(&state.theme);
+    let footer_y = ch.saturating_sub(40);
+    let (hdr_nodes, hdr_cmds) = header_nodes_and_cmds(state, cw, &pal);
+
+    let mut children = vec![
+        NODE_HEADING,
+        NODE_TAB_GENERAL,
+        NODE_TAB_USERS,
+        NODE_BTN_SWITCH_USER,
+        NODE_NEW_USER_INPUT,
+        NODE_NEW_USER_PASS_INPUT,
+        NODE_BTN_ROLE_TOGGLE,
+        NODE_BTN_CREATE_USER,
+        NODE_BTN_DELETE_USER,
+        NODE_BTN_REFRESH_USERS,
+        NODE_BTN_LOGOUT,
+        NODE_BTN_EJECT_USB,
+        NODE_STATUS,
+        NODE_BTN_CLOSE,
     ];
+    let visible_users = state.users.len().min(MAX_VISIBLE_USERS);
+    for idx in 0..visible_users {
+        children.push(NODE_USER_ROW_BASE + idx as u64);
+    }
+
+    let mut nodes = vec![node(
+        NODE_WINDOW,
+        "window",
+        "Settings",
+        "",
+        "",
+        false,
+        (0, 0, cw, ch),
+        &[],
+        &children,
+    )];
+    nodes.extend(hdr_nodes);
+
+    let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
+    cmds.extend(hdr_cmds);
+
+    // Card 1: Configured accounts
+    cmds.push(cmd_rect("fill_rect", 14, 38, card_w, 152, pal.card));
+    cmds.push(cmd_rect("border", 14, 38, card_w, 152, pal.border));
+    let list_hdr = format!(
+        "Accounts (active: {} [{}]) — click a row to select:",
+        state.username, state.role
+    );
+    cmds.push(cmd_text(
+        22,
+        44,
+        pal.text,
+        &fit_line(&list_hdr, card_w.saturating_sub(16)),
+    ));
+    if visible_users == 0 {
+        cmds.push(cmd_text(
+            22,
+            72,
+            pal.muted,
+            "No shadow accounts loaded yet. Use Create below.",
+        ));
+    } else {
+        for (idx, acct) in state.users.iter().take(MAX_VISIBLE_USERS).enumerate() {
+            let row_y = 66 + (idx as u64) * 24;
+            let row_id = NODE_USER_ROW_BASE + idx as u64;
+            let is_sel = acct.username == state.selected_user;
+            let is_act = acct.username == state.username;
+            let marker = if is_act { "*" } else { " " };
+            let label = format!(
+                "[{marker}] {} ({}) — {}",
+                acct.username, acct.role, acct.home
+            );
+            nodes.push(node(
+                row_id,
+                "button",
+                &format!("UserRow{idx}"),
+                &label,
+                &acct.username,
+                false,
+                (22, row_y, card_w.saturating_sub(16), 22),
+                &["focus", "click"],
+                &[],
+            ));
+            let row_bg = if is_sel { pal.accent } else { pal.input };
+            let row_fg = if is_sel { pal.btn_text } else { pal.text };
+            cmds.push(cmd_rect(
+                "fill_rect",
+                22,
+                row_y,
+                card_w.saturating_sub(16),
+                22,
+                row_bg,
+            ));
+            cmds.push(cmd_text(
+                28,
+                row_y + 4,
+                row_fg,
+                &fit_line(&label, card_w.saturating_sub(28)),
+            ));
+        }
+    }
+
+    // Card 2: Create / Delete Account & Session Actions
+    cmds.push(cmd_rect("fill_rect", 14, 198, card_w, 102, pal.card));
+    cmds.push(cmd_rect("border", 14, 198, card_w, 102, pal.border));
+    let create_hdr = if state.is_admin {
+        "Create Account (KDF-hashed in /etc/shadow.cfg):"
+    } else {
+        "Account Management (Administrator role required):"
+    };
+    cmds.push(cmd_text(
+        22,
+        204,
+        pal.text,
+        &fit_line(create_hdr, card_w.saturating_sub(16)),
+    ));
+
+    let user_disp = if state.new_user_name.is_empty() {
+        String::from("(username)")
+    } else {
+        state.new_user_name.clone()
+    };
+    let pass_disp = if state.new_user_pass.is_empty() {
+        String::from("(password)")
+    } else {
+        "*".repeat(state.new_user_pass.len().min(18))
+    };
+    let role_btn = if state.new_user_role == "admin" {
+        "Role: Admin"
+    } else {
+        "Role: Std"
+    };
+
+    nodes.extend(vec![
+        node(
+            NODE_NEW_USER_INPUT,
+            "text_input",
+            "NewUsername",
+            "",
+            &state.new_user_name,
+            state.focused_input == NODE_NEW_USER_INPUT,
+            (22, 226, 152, 26),
+            &["focus", "set_value", "submit"],
+            &[],
+        ),
+        node(
+            NODE_NEW_USER_PASS_INPUT,
+            "text_input",
+            "NewUserPassword",
+            "",
+            &state.new_user_pass,
+            state.focused_input == NODE_NEW_USER_PASS_INPUT,
+            (182, 226, 170, 26),
+            &["focus", "set_value", "submit"],
+            &[],
+        ),
+        node(
+            NODE_BTN_ROLE_TOGGLE,
+            "button",
+            "ToggleRole",
+            role_btn,
+            "",
+            false,
+            (360, 226, 106, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_CREATE_USER,
+            "button",
+            "CreateUser",
+            "Create User",
+            "",
+            false,
+            (474, 226, 100, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_DELETE_USER,
+            "button",
+            "DeleteUser",
+            "Delete Selected",
+            "",
+            false,
+            (22, 264, 156, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_REFRESH_USERS,
+            "button",
+            "RefreshUsers",
+            "Refresh",
+            "",
+            false,
+            (186, 264, 88, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_LOGOUT,
+            "button",
+            "LogoutSwitch",
+            "Logout / Switch",
+            "",
+            false,
+            (282, 264, 154, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_EJECT_USB,
+            "button",
+            "EjectUsb",
+            "Eject USB",
+            "",
+            false,
+            (444, 264, 130, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_STATUS,
+            "label",
+            "Status",
+            &state.status_line,
+            "",
+            false,
+            (14, ch.saturating_sub(36), card_w.saturating_sub(100), 22),
+            &[],
+            &[],
+        ),
+        node(
+            NODE_BTN_CLOSE,
+            "button",
+            "Close",
+            "Close",
+            "",
+            false,
+            (cw.saturating_sub(102), footer_y, 88, 28),
+            &["focus", "click"],
+            &[],
+        ),
+    ]);
+
+    cmds.extend(vec![
+        cmd_rect("fill_rect", 22, 226, 152, 26, pal.input),
+        cmd_rect(
+            "border",
+            22,
+            226,
+            152,
+            26,
+            if state.focused_input == NODE_NEW_USER_INPUT {
+                pal.accent
+            } else {
+                pal.border
+            },
+        ),
+        cmd_text(
+            30,
+            232,
+            if state.new_user_name.is_empty() {
+                pal.muted
+            } else {
+                pal.text
+            },
+            &fit_line(&user_disp, 136),
+        ),
+        cmd_rect("fill_rect", 182, 226, 170, 26, pal.input),
+        cmd_rect(
+            "border",
+            182,
+            226,
+            170,
+            26,
+            if state.focused_input == NODE_NEW_USER_PASS_INPUT {
+                pal.accent
+            } else {
+                pal.border
+            },
+        ),
+        cmd_text(
+            190,
+            232,
+            if state.new_user_pass.is_empty() {
+                pal.muted
+            } else {
+                pal.text
+            },
+            &fit_line(&pass_disp, 154),
+        ),
+        cmd_rect("fill_rect", 360, 226, 106, 26, pal.accent),
+        cmd_text(370, 232, pal.btn_text, role_btn),
+        cmd_rect("fill_rect", 474, 226, 100, 26, pal.green),
+        cmd_text(482, 232, pal.btn_text, "Create User"),
+        cmd_rect("fill_rect", 22, 264, 156, 26, pal.danger),
+        cmd_text(34, 270, pal.btn_text, "Delete Selected"),
+        cmd_rect("fill_rect", 186, 264, 88, 26, pal.accent),
+        cmd_text(200, 270, pal.btn_text, "Refresh"),
+        cmd_rect("fill_rect", 282, 264, 154, 26, pal.warn),
+        cmd_text(294, 270, pal.btn_text, "Logout / Switch"),
+        cmd_rect(
+            "fill_rect",
+            444,
+            264,
+            130,
+            26,
+            if state.usb_mounted {
+                pal.green
+            } else {
+                pal.accent
+            },
+        ),
+        cmd_text(466, 270, pal.btn_text, "Eject USB"),
+    ]);
+
+    // Card 3: Security & USB status summary
+    cmds.push(cmd_rect("fill_rect", 14, 308, card_w, 82, pal.card));
+    cmds.push(cmd_rect("border", 14, 308, card_w, 82, pal.border));
+    let scope_line = if state.is_admin {
+        format!(
+            "Scope: Administrator ({}) — full RBus & workspace access",
+            state.username
+        )
+    } else {
+        format!(
+            "Scope: Standard ({}) — confined to {} & /mnt/usb",
+            state.username, state.home
+        )
+    };
+    let usb_line = if state.usb_mounted {
+        "USB Storage: Mounted at /mnt/usb (click Eject USB or tray [USB])"
+    } else {
+        "USB Storage: No removable USB drive mounted"
+    };
+    cmds.push(cmd_text(
+        22,
+        320,
+        pal.text,
+        &fit_line(&scope_line, card_w.saturating_sub(16)),
+    ));
+    cmds.push(cmd_text(
+        22,
+        344,
+        pal.muted,
+        &fit_line(usb_line, card_w.saturating_sub(16)),
+    ));
+    cmds.push(cmd_text(
+        22,
+        366,
+        pal.muted,
+        "Tip: Use 'sudo <admin_pass> <cmd>' in Terminal for admin elevation.",
+    ));
+
+    // Footer
+    cmds.push(cmd_text(
+        14,
+        footer_y + 6,
+        pal.muted,
+        &fit_line(&state.status_line, card_w.saturating_sub(100)),
+    ));
+    cmds.push(cmd_rect(
+        "fill_rect",
+        cw.saturating_sub(102),
+        footer_y,
+        88,
+        28,
+        pal.danger,
+    ));
+    cmds.push(cmd_text(
+        cw.saturating_sub(78),
+        footer_y + 6,
+        pal.btn_text,
+        "Close",
+    ));
 
     (nodes, cmds)
 }
@@ -912,6 +1471,74 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 }
                 (NODE_NEW_PASS_INPUT, "submit") | (NODE_BTN_PASSWD, "click") => {
                     update_password(bus, &mut state);
+                }
+                (NODE_TAB_GENERAL, "click") => {
+                    state.active_tab = SettingsTab::General;
+                }
+                (NODE_TAB_USERS, "click") => {
+                    state.active_tab = SettingsTab::Users;
+                    state.focused_input = NODE_NEW_USER_INPUT;
+                    refresh_state(bus, &mut state);
+                }
+                (NODE_BTN_SWITCH_USER, "click") | (NODE_BTN_LOGOUT, "click") => {
+                    if logout_session(bus, &mut state) {
+                        let _ = bus.call(&rbus_req(
+                            "ui",
+                            "close",
+                            "service:ui",
+                            vec![(String::from("window_id"), Value::U64(window_id))],
+                        ));
+                        should_close = true;
+                        break;
+                    }
+                }
+                (NODE_NEW_USER_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NEW_USER_INPUT;
+                }
+                (NODE_NEW_USER_INPUT, "set_value") => {
+                    state.focused_input = NODE_NEW_USER_INPUT;
+                    state.new_user_name = String::from(arg);
+                }
+                (NODE_NEW_USER_INPUT, "submit") => {
+                    state.focused_input = NODE_NEW_USER_PASS_INPUT;
+                }
+                (NODE_NEW_USER_PASS_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NEW_USER_PASS_INPUT;
+                }
+                (NODE_NEW_USER_PASS_INPUT, "set_value") => {
+                    state.focused_input = NODE_NEW_USER_PASS_INPUT;
+                    state.new_user_pass = String::from(arg);
+                }
+                (NODE_BTN_ROLE_TOGGLE, "click") => {
+                    state.new_user_role = if state.new_user_role == "admin" {
+                        String::from("standard")
+                    } else {
+                        String::from("admin")
+                    };
+                    state.status_line = format!("New user role set to {}", state.new_user_role);
+                }
+                (NODE_NEW_USER_PASS_INPUT, "submit") | (NODE_BTN_CREATE_USER, "click") => {
+                    create_user(bus, &mut state);
+                }
+                (NODE_BTN_DELETE_USER, "click") => {
+                    delete_selected_user(bus, &mut state);
+                }
+                (NODE_BTN_REFRESH_USERS, "click") => {
+                    refresh_state(bus, &mut state);
+                    state.status_line = String::from("Refreshed users and device state");
+                }
+                (NODE_BTN_EJECT_USB, "click") => {
+                    eject_usb(bus, &mut state);
+                }
+                (id, "click")
+                    if (NODE_USER_ROW_BASE..NODE_USER_ROW_BASE + MAX_VISIBLE_USERS as u64)
+                        .contains(&id) =>
+                {
+                    let idx = (id - NODE_USER_ROW_BASE) as usize;
+                    if let Some(acct) = state.users.get(idx) {
+                        state.selected_user = acct.username.clone();
+                        state.status_line = format!("Selected {} ({})", acct.username, acct.role);
+                    }
                 }
                 _ => {}
             }
@@ -1131,6 +1758,109 @@ fn update_password(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
 }
 
+fn create_user(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let uname = state.new_user_name.trim();
+    if uname.is_empty() || state.new_user_pass.is_empty() {
+        state.status_line = String::from("Enter username and password first");
+        return;
+    }
+    let username = String::from(uname);
+    let role = state.new_user_role.clone();
+    let resp = bus.call(&rbus_req(
+        "session",
+        "create_user",
+        "service:session",
+        vec![
+            (String::from("username"), Value::Str(username.clone())),
+            (
+                String::from("password"),
+                Value::Str(state.new_user_pass.clone()),
+            ),
+            (String::from("role"), Value::Str(role.clone())),
+        ],
+    ));
+    state.new_user_pass.clear();
+    match resp {
+        Ok(r) if r.status.is_ok() => {
+            state.new_user_name.clear();
+            state.selected_user = username.clone();
+            refresh_users(bus, state);
+            state.status_line = format!("Created user {username} ({role})");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Create user rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Create user IPC error");
+        }
+    }
+}
+
+fn delete_selected_user(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if state.selected_user.is_empty() {
+        state.status_line = String::from("Select an account to delete first");
+        return;
+    }
+    let target = state.selected_user.clone();
+    match bus.call(&rbus_req(
+        "session",
+        "delete_user",
+        "service:session",
+        vec![(String::from("username"), Value::Str(target.clone()))],
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_users(bus, state);
+            state.status_line = format!("Deleted user {target}");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Delete user rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Delete user IPC error");
+        }
+    }
+}
+
+fn logout_session(bus: &mut impl SettingsBus, state: &mut SettingsState) -> bool {
+    match bus.call(&rbus_req(
+        "session",
+        "logout",
+        "service:session",
+        Vec::new(),
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            state.status_line = String::from("Logging out to Switch User...");
+            true
+        }
+        _ => {
+            state.status_line = String::from("Logout failed");
+            false
+        }
+    }
+}
+
+fn eject_usb(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("sys", "eject_usb", "service:sys", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            state.usb_mounted = false;
+            state.status_line = String::from("Requested safe unmount of /mnt/usb");
+        }
+        _ => {
+            state.status_line = String::from("USB eject request failed");
+        }
+    }
+}
+
 fn push_scene(
     bus: &mut impl SettingsBus,
     window_id: u64,
@@ -1230,6 +1960,9 @@ mod tests {
         tones: u64,
         vault_unlocked: bool,
         passwd_updated: bool,
+        users: Vec<(String, String)>,
+        ejected_usb: bool,
+        logged_out: bool,
         events: Vec<(u64, &'static str, &'static str)>,
         closed: bool,
     }
@@ -1260,11 +1993,61 @@ mod tests {
                     (String::from("theme"), Value::Str(self.theme.clone())),
                     (String::from("timezone"), Value::Str(self.timezone.clone())),
                     (String::from("user"), Value::Str(String::from("joe"))),
+                    (String::from("role"), Value::Str(String::from("admin"))),
+                    (String::from("is_admin"), Value::Bool(true)),
                     (String::from("home"), Value::Str(String::from("/home/joe"))),
+                    (String::from("usb_mounted"), Value::Bool(!self.ejected_usb)),
                 ]),
+                ("session", "users") => Value::Map(vec![
+                    (String::from("count"), Value::U64(self.users.len() as u64)),
+                    (String::from("active_user"), Value::Str(String::from("joe"))),
+                    (
+                        String::from("users"),
+                        Value::List(
+                            self.users
+                                .iter()
+                                .map(|(u, r)| {
+                                    Value::Map(vec![
+                                        (String::from("username"), Value::Str(u.clone())),
+                                        (String::from("role"), Value::Str(r.clone())),
+                                        (String::from("home"), Value::Str(format!("/home/{u}"))),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]),
+                ("session", "create_user") => {
+                    let u = req
+                        .arg("username")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
+                    let r = req
+                        .arg("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("standard")
+                        .into();
+                    self.users.push((u, r));
+                    Value::Map(vec![(String::from("created"), Value::Bool(true))])
+                }
+                ("session", "delete_user") => {
+                    if let Some(u) = req.arg("username").and_then(Value::as_str) {
+                        self.users.retain(|(name, _)| name != u);
+                    }
+                    Value::Map(vec![(String::from("deleted"), Value::Bool(true))])
+                }
+                ("session", "logout") => {
+                    self.logged_out = true;
+                    Value::Map(vec![(String::from("locked"), Value::Bool(true))])
+                }
                 ("session", "set_password") => {
                     self.passwd_updated = true;
                     Value::Map(vec![(String::from("updated"), Value::Bool(true))])
+                }
+                ("sys", "eject_usb") => {
+                    self.ejected_usb = true;
+                    Value::Map(vec![(String::from("accepted"), Value::Bool(true))])
                 }
                 ("sys", "set_timezone") => {
                     if let Some(tz) = req.arg("timezone").and_then(Value::as_str) {
@@ -1341,6 +2124,9 @@ mod tests {
             tones: 0,
             vault_unlocked: false,
             passwd_updated: false,
+            users: vec![(String::from("joe"), String::from("admin"))],
+            ejected_usb: false,
+            logged_out: false,
             events: vec![
                 (NODE_BTN_ES, "click", ""),
                 (NODE_BTN_THEME_LIGHT, "click", ""),
@@ -1364,6 +2150,38 @@ mod tests {
         assert_eq!(bus.tones, 1);
         assert!(bus.vault_unlocked);
         assert!(bus.passwd_updated);
+        assert!(bus.closed);
+    }
+
+    #[test]
+    fn settings_users_tab_creates_deletes_ejects_usb_and_switches_user() {
+        let mut bus = MockSettingsBus {
+            keymap: String::from("us"),
+            theme: String::from("dark"),
+            timezone: String::from("UTC"),
+            volume: 80,
+            tones: 0,
+            vault_unlocked: true,
+            passwd_updated: false,
+            users: vec![(String::from("joe"), String::from("admin"))],
+            ejected_usb: false,
+            logged_out: false,
+            events: vec![
+                (NODE_TAB_USERS, "click", ""),
+                (NODE_NEW_USER_INPUT, "set_value", "alice"),
+                (NODE_NEW_USER_PASS_INPUT, "set_value", "AlicePass#26"),
+                (NODE_BTN_CREATE_USER, "click", ""),
+                (NODE_BTN_EJECT_USB, "click", ""),
+                (NODE_BTN_DELETE_USER, "click", ""),
+                (NODE_BTN_LOGOUT, "click", ""),
+            ],
+            closed: false,
+        };
+        execute(&mut bus, &SettingsConfig::default()).unwrap();
+        assert_eq!(bus.users.len(), 1);
+        assert_eq!(bus.users[0].0, "joe");
+        assert!(bus.ejected_usb);
+        assert!(bus.logged_out);
         assert!(bus.closed);
     }
 }

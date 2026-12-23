@@ -17,6 +17,39 @@ pub const DEFAULT_SHADOW_ROUNDS: u32 = 1024;
 const HKDF_INFO_SHADOW_SALT: &[u8] = b"rusticos-shadow-salt-v1";
 const HKDF_INFO_SHADOW_KEY: &[u8] = b"rusticos-shadow-v1";
 
+/// Privilege role assigned to a `/etc/shadow.cfg` user account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserRole {
+    /// Full system administrator (user management, packages, settings, `sudo`).
+    Admin,
+    /// Unprivileged desktop account confined to `/home/<user>` and removable media.
+    Standard,
+}
+
+impl UserRole {
+    /// Returns the canonical lowercase string tag persisted in `/etc/shadow.cfg`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Standard => "standard",
+        }
+    }
+
+    /// Parses a persisted role string (`"admin"` or `"standard"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "admin" => Some(Self::Admin),
+            "standard" => Some(Self::Standard),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this role holds administrative privileges.
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
 /// One parsed `/etc/shadow.cfg` user credential record (never stores plaintext passwords).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowEntry {
@@ -24,6 +57,7 @@ pub struct ShadowEntry {
     pub salt: [u8; 16],
     pub verifier: [u8; 32],
     pub rounds: u32,
+    pub role: UserRole,
 }
 
 /// Derives a 16-byte per-user shadow salt from caller-supplied seed entropy.
@@ -96,8 +130,18 @@ fn decode_hex_n<const N: usize>(hex: &str) -> Option<[u8; N]> {
 }
 
 impl ShadowEntry {
-    /// Creates a new KDF-backed shadow entry for `username` and `password`.
+    /// Creates a new KDF-backed administrator shadow entry for `username` and `password`.
     pub fn create(username: &str, password: &str, seed: &[u8]) -> Option<Self> {
+        Self::create_with_role(username, password, UserRole::Admin, seed)
+    }
+
+    /// Creates a new KDF-backed shadow entry with an explicit privilege [`UserRole`].
+    pub fn create_with_role(
+        username: &str,
+        password: &str,
+        role: UserRole,
+        seed: &[u8],
+    ) -> Option<Self> {
         if !is_valid_username(username) || password.is_empty() || password.len() > 256 {
             return None;
         }
@@ -108,6 +152,7 @@ impl ShadowEntry {
             salt,
             verifier,
             rounds: DEFAULT_SHADOW_ROUNDS,
+            role,
         })
     }
 
@@ -120,19 +165,22 @@ impl ShadowEntry {
         ct_eq(&derived, &self.verifier)
     }
 
-    /// Encodes this entry as a single `/etc/shadow.cfg` line (`v1:<user>:<salt>:<verifier>:<rounds>`).
+    /// Encodes this entry as a single `/etc/shadow.cfg` line
+    /// (`v1:<user>:<salt>:<verifier>:<rounds>:<role>`).
     pub fn encode_line(&self) -> String {
         format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             SHADOW_VERSION,
             self.username,
             encode_hex(&self.salt),
             encode_hex(&self.verifier),
-            self.rounds
+            self.rounds,
+            self.role.as_str()
         )
     }
 
-    /// Parses one `/etc/shadow.cfg` line, returning `None` on any malformed field.
+    /// Parses one `/etc/shadow.cfg` line (supporting both legacy 5-field admin lines and
+    /// 6-field role-tagged lines), returning `None` on any malformed field.
     pub fn parse_line(line: &str) -> Option<Self> {
         let mut parts = line.trim().split(':');
         let ver = parts.next()?;
@@ -140,6 +188,10 @@ impl ShadowEntry {
         let salt_hex = parts.next()?;
         let verifier_hex = parts.next()?;
         let rounds_str = parts.next()?;
+        let role = match parts.next() {
+            None => UserRole::Admin,
+            Some(raw_role) => UserRole::parse(raw_role)?,
+        };
         if parts.next().is_some() || ver != SHADOW_VERSION || !is_valid_username(username) {
             return None;
         }
@@ -154,6 +206,7 @@ impl ShadowEntry {
             salt,
             verifier,
             rounds,
+            role,
         })
     }
 }
@@ -208,5 +261,32 @@ mod tests {
         assert!(ShadowEntry::create("", "secret", b"seed").is_none());
         assert!(ShadowEntry::create("bad:user", "secret", b"seed").is_none());
         assert!(ShadowEntry::create("joe", "", b"seed").is_none());
+    }
+
+    #[test]
+    fn shadow_roles_round_trip_and_accept_legacy_five_field_lines() {
+        let std_user =
+            ShadowEntry::create_with_role("alice", "AlicePass!26", UserRole::Standard, b"seed-a")
+                .unwrap();
+        let line = std_user.encode_line();
+        assert!(line.ends_with(":standard"));
+        assert!(!line.contains("AlicePass!26"));
+        let decoded = ShadowEntry::parse_line(&line).unwrap();
+        assert_eq!(decoded, std_user);
+        assert_eq!(decoded.role, UserRole::Standard);
+        assert!(!decoded.role.is_admin());
+        assert!(decoded.verify("AlicePass!26"));
+
+        // Legacy 5-field line defaults to Admin role for full backward compatibility.
+        let legacy_line = line.strip_suffix(":standard").unwrap();
+        let legacy = ShadowEntry::parse_line(legacy_line).unwrap();
+        assert_eq!(legacy.role, UserRole::Admin);
+        assert!(legacy.role.is_admin());
+
+        // Unknown role tag or trailing extra colon is rejected.
+        let bad_role = format!("{legacy_line}:superuser");
+        assert!(ShadowEntry::parse_line(&bad_role).is_none());
+        let extra = format!("{line}:extra");
+        assert!(ShadowEntry::parse_line(&extra).is_none());
     }
 }

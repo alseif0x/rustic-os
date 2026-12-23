@@ -1277,7 +1277,7 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
     assert_eq!(desktop.status_text(), "joe | V:OK | 12:15 CET");
     let _ = desktop.render();
 
-    for expected in ["settings", "lock", "power"] {
+    for expected in ["keymap", "volume", "eject_usb", "settings", "lock", "power"] {
         let rect = desktop
             .tray_button_rect(expected)
             .expect("tray button rect");
