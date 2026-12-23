@@ -1337,6 +1337,73 @@ pub fn cmd_driver(
     Ok(())
 }
 
+/// Prints live SMP CPU utilization, RAM summary, and per-process CPU% telemetry (`top`).
+pub fn cmd_top(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err(String::from("usage: top"));
+    }
+    require_rbus(rbus)?;
+    let resp = call_service(rbus, "sys", "telemetry", "service:sys", Vec::new())?;
+    let cores = resp
+        .payload
+        .get("cpu_cores")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
+    let cpu_pct = resp
+        .payload
+        .get("cpu_usage_pct")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(100);
+    let free_frames = resp
+        .payload
+        .get("free_frames")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_frames = resp
+        .payload
+        .get("total_frames")
+        .and_then(Value::as_u64)
+        .unwrap_or(free_frames)
+        .max(free_frames);
+    let ipc = resp
+        .payload
+        .get("ipc_channels")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let free_mib = (free_frames * 4) / 1024;
+    let total_mib = (total_frames * 4) / 1024;
+    let used_mib = total_mib.saturating_sub(free_mib);
+
+    let mut text = format!(
+        "top cpus={cores} cpu={cpu_pct}% ram={used_mib}/{total_mib}MiB ipc={ipc}\nPID  CPU%  ROLE       NAME\n"
+    );
+    let mut rows: Vec<(u64, u64, &str, &str)> = Vec::new();
+    if let Some(Value::List(items)) = resp.payload.get("procs") {
+        for item in items {
+            let pid = item.get("pid").and_then(Value::as_u64).unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let cpu = item.get("cpu_pct").and_then(Value::as_u64).unwrap_or(0);
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("System");
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("proc");
+            rows.push((pid, cpu, role, name));
+        }
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (pid, cpu, role, name) in rows {
+        let _ = writeln!(text, "{pid:<4} {cpu:>3}%  {role:<10} {name}");
+    }
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
 /// Manages the ChaCha20-Poly1305 encrypted `/vault` container (`vault <status|unlock <pass>|lock>`).
 pub fn cmd_vault(
     args: &[String],

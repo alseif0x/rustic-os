@@ -14,9 +14,14 @@ use rustic_crypto::{CryptoError, Tls13Client, parse_ca_bundle};
 use rustic_net::{
     CookieJar, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER, DHCP_SERVER_PORT, DhcpLease, EgressPolicy,
     EgressRule, HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, NtpResponse,
-    NtpTimestamp, Protocol, TcpState, build_a_query, build_dhcp_discover, build_dhcp_request,
-    build_sntp_request, encode_http_request, parse_a_response_with_ttl, parse_dhcp_reply,
-    parse_http_response_streaming, parse_sntp_response, resolve_redirect_with_ip,
+    NtpTimestamp, Protocol, TcpState, build_a_query, build_aaaa_query, build_dhcp_discover,
+    build_dhcp_request, build_sntp_request, encode_http_request, parse_a_response_with_ttl,
+    parse_aaaa_response, parse_dhcp_reply, parse_http_response_streaming, parse_sntp_response,
+    resolve_redirect_with_ip,
+    ws::{
+        WsError, WsOpcode, build_upgrade_request, decode_frame, encode_client_frame,
+        verify_upgrade_response,
+    },
 };
 
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
@@ -25,7 +30,7 @@ use crate::wire::{
     STATUS_CERT_NOT_YET_VALID, STATUS_DNS_NXDOMAIN, STATUS_DNS_SERVFAIL, STATUS_EGRESS_DENIED,
     STATUS_HOSTNAME_MISMATCH, STATUS_HTTP_ERROR, STATUS_INVALID, STATUS_IO, STATUS_NO_VMO,
     STATUS_REDIRECT_BLOCKED, STATUS_TIMEOUT, STATUS_TLS_ERROR, STATUS_UNTRUSTED_CA,
-    decode_https_payload, validate_vmo_range,
+    STATUS_WS_ERROR, decode_https_payload, validate_vmo_range,
 };
 
 /// Static fallback QEMU slirp guest IPv4 interface configuration when DHCP is unavailable.
@@ -494,6 +499,82 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 let _ = self.acquire_dhcp_lease();
                 self.build_info_reply()
             }
+            Request::DnsAaaa {
+                host_offset,
+                host_len,
+                dns_ip,
+                dns_port,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(STATUS_NO_VMO);
+                };
+                if host_len == 0 || host_len > MAX_HOST_BYTES as u64 {
+                    return Reply::error(STATUS_INVALID);
+                }
+                let (start, len) = match validate_vmo_range(host_offset, host_len, buf.len()) {
+                    Ok(range) => range,
+                    Err(status) => return Reply::error(status),
+                };
+                let Ok(host_str) = core::str::from_utf8(&buf[start..start + len]) else {
+                    return Reply::error(STATUS_INVALID);
+                };
+                let hostname = String::from(host_str);
+                match self.resolve_dns_aaaa(&hostname, dns_ip, dns_port) {
+                    Ok(ip6) => Reply::dns_aaaa_resolved(ip6),
+                    Err(status) => Reply::error(status),
+                }
+            }
+            Request::WsExchange {
+                req_offset,
+                req_len,
+                out_offset,
+                out_cap,
+                ip,
+                port,
+                now_unix_secs,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(STATUS_NO_VMO);
+                };
+                let (req_start, req_count) =
+                    match validate_vmo_range(req_offset, req_len, buf.len()) {
+                        Ok(range) => range,
+                        Err(status) => return Reply::error(status),
+                    };
+                let (out_start, out_len_cap) =
+                    match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                        Ok(range) => range,
+                        Err(status) => return Reply::error(status),
+                    };
+                let payload = match decode_https_payload(&buf[req_start..req_start + req_count]) {
+                    Ok(p) => p,
+                    Err(status) => return Reply::error(status),
+                };
+                let effective_now = if now_unix_secs != 0 {
+                    i64::try_from(now_unix_secs).unwrap_or(i64::MAX)
+                } else if self.now_unix_secs != 0 {
+                    self.now_unix_secs
+                } else {
+                    self.clock.wall_unix_secs()
+                };
+                match self.ws_exchange(
+                    &payload.host,
+                    ip,
+                    port,
+                    &payload.path,
+                    &payload.body,
+                    effective_now,
+                ) {
+                    Ok((opcode, data)) => {
+                        if data.len() > out_len_cap {
+                            return Reply::error(STATUS_BOUNDS);
+                        }
+                        buf[out_start..out_start + data.len()].copy_from_slice(&data);
+                        Reply::ws_ok(u64::from(opcode), data.len() as u64)
+                    }
+                    Err(status) => Reply::error(status),
+                }
+            }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
         }
     }
@@ -569,6 +650,285 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 return Err(STATUS_TIMEOUT);
             }
         }
+    }
+
+    fn resolve_dns_aaaa(
+        &mut self,
+        hostname: &str,
+        dns_ip: [u8; 4],
+        dns_port: u16,
+    ) -> Result<[u8; 16], u64> {
+        let server_allowed = self
+            .policy
+            .check(None, Some(dns_ip), Protocol::Udp, dns_port)
+            .is_ok();
+        let host_allowed = self
+            .policy
+            .check(Some(hostname), Some(dns_ip), Protocol::Udp, dns_port)
+            .is_ok();
+        if !server_allowed && !host_allowed {
+            return Err(STATUS_EGRESS_DENIED);
+        }
+
+        let mut entropy = [0u8; 4];
+        self.rng.fill(&mut entropy)?;
+        let tx_id = u16::from_le_bytes([entropy[0], entropy[1]]);
+        let local_port = self.next_ephemeral_port(u16::from_le_bytes([entropy[2], entropy[3]]));
+
+        let query = build_aaaa_query(tx_id, hostname).map_err(|_| STATUS_INVALID)?;
+
+        let start = self.clock.now_ticks();
+        let deadline = start.saturating_add(DNS_TIMEOUT_TICKS);
+        let mut next_send = start;
+
+        loop {
+            let now = self.clock.now_ticks();
+            if now >= next_send {
+                self.flush_tx()?;
+                self.stack
+                    .send_udp(dns_ip, local_port, dns_port, &query)
+                    .map_err(|_| STATUS_IO)?;
+                self.flush_tx()?;
+                next_send = now.saturating_add(DNS_RETRY_TICKS);
+            }
+
+            self.pump(POLL_STEP_TICKS)?;
+
+            while let Some((src_ip, src_port, payload)) = self.stack.recv_udp(local_port) {
+                if src_ip != dns_ip || src_port != dns_port {
+                    continue;
+                }
+                if payload.len() < 2 || u16::from_be_bytes([payload[0], payload[1]]) != tx_id {
+                    continue;
+                }
+                match parse_aaaa_response(tx_id, &payload) {
+                    Ok(ip6) => return Ok(ip6),
+                    Err(NetError::DnsNxDomain) => return Err(STATUS_DNS_NXDOMAIN),
+                    Err(NetError::DnsServFail) => return Err(STATUS_DNS_SERVFAIL),
+                    Err(_) => return Err(STATUS_INVALID),
+                }
+            }
+
+            if self.clock.now_ticks() >= deadline {
+                return Err(STATUS_TIMEOUT);
+            }
+        }
+    }
+
+    fn ws_exchange(
+        &mut self,
+        host: &str,
+        explicit_ip: Option<[u8; 4]>,
+        port: u16,
+        path: &str,
+        message: &[u8],
+        now_unix_secs: i64,
+    ) -> Result<(u8, Vec<u8>), u64> {
+        let target_ip = self.select_target_ip(host, explicit_ip);
+        self.policy
+            .check(Some(host), Some(target_ip), Protocol::Https, port)
+            .map_err(|_| STATUS_EGRESS_DENIED)?;
+
+        let mut entropy = [0u8; 94];
+        self.rng.fill(&mut entropy)?;
+        let isn = u32::from_le_bytes([entropy[0], entropy[1], entropy[2], entropy[3]]);
+        let port_salt = u16::from_le_bytes([entropy[4], entropy[5]]);
+        let mut client_random = [0u8; 32];
+        client_random.copy_from_slice(&entropy[6..38]);
+        let mut x25519_secret = [0u8; 32];
+        x25519_secret.copy_from_slice(&entropy[38..70]);
+        let mut ws_nonce = [0u8; 16];
+        ws_nonce.copy_from_slice(&entropy[70..86]);
+        let mask_msg = [entropy[86], entropy[87], entropy[88], entropy[89]];
+        let mask_ctrl = [entropy[90], entropy[91], entropy[92], entropy[93]];
+
+        let local_port = self.next_ephemeral_port(port_salt);
+        let now = self.clock.now_ticks();
+        let conn = self
+            .stack
+            .tcp_connect(target_ip, port, local_port, isn, now);
+
+        let result = (|| -> Result<(u8, Vec<u8>), u64> {
+            // 1. TCP 3-way handshake
+            let connect_deadline = now.saturating_add(TCP_CONNECT_TIMEOUT_TICKS);
+            loop {
+                self.pump(POLL_STEP_TICKS)?;
+                match self.stack.tcp_state(conn) {
+                    TcpState::Established => break,
+                    TcpState::Closed => return Err(STATUS_IO),
+                    _ => {}
+                }
+                if self.stack.tcp_is_reset(conn) {
+                    return Err(STATUS_IO);
+                }
+                if self.clock.now_ticks() >= connect_deadline {
+                    return Err(STATUS_TIMEOUT);
+                }
+            }
+
+            // 2. TLS 1.3 handshake with X.509 CA + SAN validation
+            let mut tls = Tls13Client::new(
+                host,
+                self.trust_anchors_der.clone(),
+                now_unix_secs,
+                client_random,
+                x25519_secret,
+            )
+            .map_err(map_crypto_error)?;
+
+            let client_hello = tls.take_outgoing();
+            let t = self.clock.now_ticks();
+            self.stack
+                .tcp_send(conn, &client_hello, t)
+                .map_err(|_| STATUS_IO)?;
+            self.flush_tx()?;
+
+            let hs_deadline = t.saturating_add(TLS_HANDSHAKE_TIMEOUT_TICKS);
+            while !tls.is_established() {
+                self.pump(POLL_STEP_TICKS)?;
+                let incoming = self.stack.tcp_recv(conn);
+                if !incoming.is_empty() {
+                    tls.feed_bytes(&incoming).map_err(map_crypto_error)?;
+                }
+                let out = tls.take_outgoing();
+                if !out.is_empty() {
+                    let _ = self.stack.tcp_send(conn, &out, self.clock.now_ticks());
+                }
+                if tls.is_established() {
+                    break;
+                }
+                if self.stack.tcp_is_reset(conn)
+                    || matches!(
+                        self.stack.tcp_state(conn),
+                        TcpState::CloseWait | TcpState::Closed
+                    )
+                {
+                    return Err(STATUS_TLS_ERROR);
+                }
+                if self.clock.now_ticks() >= hs_deadline {
+                    return Err(STATUS_TIMEOUT);
+                }
+            }
+
+            // 3. RFC 6455 HTTP/1.1 Upgrade: websocket handshake
+            let host_header = if port == 443 {
+                String::from(host)
+            } else {
+                format!("{host}:{port}")
+            };
+            let (upgrade_req, key_b64) = build_upgrade_request(&host_header, path, ws_nonce);
+            tls.write_app_data(&upgrade_req).map_err(map_crypto_error)?;
+            let flight = tls.take_outgoing();
+            let t_req = self.clock.now_ticks();
+            self.stack
+                .tcp_send(conn, &flight, t_req)
+                .map_err(|_| STATUS_IO)?;
+            self.flush_tx()?;
+
+            let mut app_buf = tls.take_app_data();
+            let deadline = t_req.saturating_add(HTTP_RESPONSE_TIMEOUT_TICKS);
+            let hdr_end = loop {
+                if let Some(pos) = app_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if self.clock.now_ticks() >= deadline {
+                    return Err(STATUS_TIMEOUT);
+                }
+                if tls.is_closed()
+                    || matches!(
+                        self.stack.tcp_state(conn),
+                        TcpState::CloseWait | TcpState::Closed
+                    )
+                {
+                    return Err(STATUS_WS_ERROR);
+                }
+                self.pump(POLL_STEP_TICKS)?;
+                let incoming = self.stack.tcp_recv(conn);
+                if !incoming.is_empty() {
+                    tls.feed_bytes(&incoming).map_err(map_crypto_error)?;
+                    app_buf.extend_from_slice(&tls.take_app_data());
+                }
+            };
+            verify_upgrade_response(&app_buf[..hdr_end], &key_b64).map_err(|_| STATUS_WS_ERROR)?;
+            app_buf.drain(..hdr_end);
+
+            // 4. Send masked RFC 6455 Text frame
+            let frame_bytes = encode_client_frame(WsOpcode::Text, mask_msg, message);
+            tls.write_app_data(&frame_bytes).map_err(map_crypto_error)?;
+            let out_frame = tls.take_outgoing();
+            self.stack
+                .tcp_send(conn, &out_frame, self.clock.now_ticks())
+                .map_err(|_| STATUS_IO)?;
+            self.flush_tx()?;
+
+            // 5. Read server frame (answering Ping with Pong), then send masked Close + close_notify
+            let reply_deadline = self
+                .clock
+                .now_ticks()
+                .saturating_add(HTTP_RESPONSE_TIMEOUT_TICKS);
+            loop {
+                match decode_frame(&app_buf) {
+                    Ok((frame, consumed)) => {
+                        app_buf.drain(..consumed);
+                        match frame.opcode {
+                            WsOpcode::Ping => {
+                                let pong =
+                                    encode_client_frame(WsOpcode::Pong, mask_ctrl, &frame.payload);
+                                let _ = tls.write_app_data(&pong);
+                                let out = tls.take_outgoing();
+                                if !out.is_empty() {
+                                    let _ = self.stack.tcp_send(conn, &out, self.clock.now_ticks());
+                                    let _ = self.flush_tx();
+                                }
+                            }
+                            WsOpcode::Pong => {}
+                            WsOpcode::Close => return Err(STATUS_WS_ERROR),
+                            WsOpcode::Text | WsOpcode::Binary | WsOpcode::Continuation => {
+                                let close_frame =
+                                    encode_client_frame(WsOpcode::Close, mask_ctrl, &[]);
+                                let _ = tls.write_app_data(&close_frame);
+                                tls.send_close_notify();
+                                let out = tls.take_outgoing();
+                                if !out.is_empty() {
+                                    let _ = self.stack.tcp_send(conn, &out, self.clock.now_ticks());
+                                }
+                                return Ok((frame.opcode as u8, frame.payload));
+                            }
+                        }
+                    }
+                    Err(WsError::Incomplete) => {}
+                    Err(_) => return Err(STATUS_WS_ERROR),
+                }
+
+                if self.clock.now_ticks() >= reply_deadline {
+                    return Err(STATUS_TIMEOUT);
+                }
+                if tls.is_closed()
+                    || matches!(
+                        self.stack.tcp_state(conn),
+                        TcpState::CloseWait | TcpState::Closed
+                    )
+                {
+                    return Err(STATUS_WS_ERROR);
+                }
+                self.pump(POLL_STEP_TICKS)?;
+                let incoming = self.stack.tcp_recv(conn);
+                if !incoming.is_empty() {
+                    tls.feed_bytes(&incoming).map_err(map_crypto_error)?;
+                    app_buf.extend_from_slice(&tls.take_app_data());
+                }
+                let out = tls.take_outgoing();
+                if !out.is_empty() {
+                    let _ = self.stack.tcp_send(conn, &out, self.clock.now_ticks());
+                }
+            }
+        })();
+
+        let t_close = self.clock.now_ticks();
+        let _ = self.stack.tcp_close(conn, t_close);
+        let _ = self.flush_tx();
+        self.stack.tcp_remove(conn);
+        result
     }
 
     fn query_ntp(&mut self, server_ip: [u8; 4], server_port: u16) -> Result<NtpResponse, u64> {
@@ -1754,5 +2114,66 @@ mod tests {
         );
         assert_eq!(bad.status, STATUS_INVALID);
         assert_eq!(svc.net_config().ip, [192, 168, 50, 10]);
+    }
+
+    #[test]
+    fn m36_dns_aaaa_and_ws_exchange_enforce_default_deny_egress_and_wire_codec() {
+        let mut svc = NetService::new(MockDnsNic::new(), MockRng::new(), MockClock { ticks: 0 });
+        let mut vmo = [0u8; 1024];
+        let host = b"ws.rustic.test";
+        vmo[..host.len()].copy_from_slice(host);
+
+        // DNS AAAA denied by default egress policy.
+        let aaaa_denied = svc.dispatch(
+            Request::DnsAaaa {
+                host_offset: 0,
+                host_len: host.len() as u64,
+                dns_ip: [10, 0, 2, 2],
+                dns_port: 5353,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(aaaa_denied.status, STATUS_EGRESS_DENIED);
+
+        // WSS exchange denied by default egress policy.
+        let ws_req = encode_https_payload("ws.rustic.test", "/echo", b"hello-ws").unwrap();
+        vmo[..ws_req.len()].copy_from_slice(&ws_req);
+        let ws_denied = svc.dispatch(
+            Request::WsExchange {
+                req_offset: 0,
+                req_len: ws_req.len() as u64,
+                out_offset: 256,
+                out_cap: 512,
+                ip: Some([10, 0, 2, 2]),
+                port: 8443,
+                now_unix_secs: 1_780_000_000,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(ws_denied.status, STATUS_EGRESS_DENIED);
+
+        // Wire roundtrip for both new opcodes + IPv6 packing.
+        let ip6 = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0x00, 0xff, 0xfe, 0x12, 0x34, 0x56,
+        ];
+        let rep6 = Reply::dns_aaaa_resolved(ip6);
+        assert_eq!(crate::wire::unpack_ipv6(rep6.w1, rep6.w2), ip6);
+        let req_ws = Request::WsExchange {
+            req_offset: 0,
+            req_len: 32,
+            out_offset: 256,
+            out_cap: 512,
+            ip: Some([10, 0, 2, 2]),
+            port: 8443,
+            now_unix_secs: 1_780_000_000,
+        };
+        assert_eq!(Request::decode(&req_ws.encode()), Ok(req_ws));
+        let req_aaaa = Request::DnsAaaa {
+            host_offset: 0,
+            host_len: 14,
+            dns_ip: [10, 0, 2, 2],
+            dns_port: 5353,
+        };
+        assert_eq!(Request::decode(&req_aaaa.encode()), Ok(req_aaaa));
     }
 }

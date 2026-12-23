@@ -120,6 +120,12 @@ struct DesktopSessionState {
     baseline_total_frames: u64,
     driver_recoveries: u64,
     last_recovery: String,
+    prev_cpu_wall_tick: u64,
+    prev_cpu_busy: u64,
+    cpu_cores: u64,
+    cpu_usage_pct: u64,
+    prev_proc_ticks: alloc::collections::BTreeMap<u64, u64>,
+    last_proc_cpu_pct: alloc::collections::BTreeMap<u64, u64>,
 }
 
 enum LaunchOutcome {
@@ -3578,8 +3584,16 @@ fn publish_live_telemetry(
         .baseline_total_frames
         .max(free_frames.saturating_add(heap_pages).saturating_add(4096));
 
-    let mut user_rows = String::new();
-    let mut sys_rows = String::new();
+    let (cpu_cores, cpu_busy) = match runtime::control([abi::IPC_INFO, 0, 0, 0, 0, 0, 0, 0]) {
+        Ok(ipc_info) => (ipc_info[6].max(1), ipc_info[7]),
+        Err(_) => (
+            desktop_session.cpu_cores.max(1),
+            desktop_session.prev_cpu_busy,
+        ),
+    };
+    desktop_session.cpu_cores = cpu_cores;
+
+    let mut raw_entries: Vec<(u64, u64, u64)> = Vec::new();
     for slot in 0..capacity {
         let Ok(entry) = runtime::control([abi::PROCESS, slot, 0, 0, 0, 0, 0, 0]) else {
             continue;
@@ -3589,17 +3603,79 @@ fn publish_live_telemetry(
         if pid == 0 || state == 0 {
             continue;
         }
+        raw_entries.push((pid, entry[6], entry[7]));
+    }
+
+    let dt = now.saturating_sub(desktop_session.prev_cpu_wall_tick);
+    if desktop_session.prev_cpu_wall_tick == 0 || dt >= 10 {
+        let denom = dt.max(1).saturating_mul(cpu_cores);
+        let d_busy = cpu_busy.saturating_sub(desktop_session.prev_cpu_busy);
+        let mut proc_sum_pct = 0u64;
+        let mut next_prev = alloc::collections::BTreeMap::new();
+        let mut next_pcts = alloc::collections::BTreeMap::new();
+        for &(pid, _, cpu_ticks) in &raw_entries {
+            let prev = desktop_session
+                .prev_proc_ticks
+                .get(&pid)
+                .copied()
+                .unwrap_or(0);
+            let d_proc = cpu_ticks.saturating_sub(prev);
+            let pct = if desktop_session.prev_cpu_wall_tick == 0 {
+                d_proc
+                    .saturating_mul(100)
+                    .checked_div(now.max(1).saturating_mul(cpu_cores))
+                    .unwrap_or(0)
+                    .min(100)
+            } else {
+                d_proc
+                    .saturating_mul(100)
+                    .checked_div(denom)
+                    .unwrap_or(0)
+                    .min(100)
+            };
+            proc_sum_pct = proc_sum_pct.saturating_add(pct);
+            next_prev.insert(pid, cpu_ticks);
+            next_pcts.insert(pid, pct);
+        }
+        let total_from_busy = if desktop_session.prev_cpu_wall_tick == 0 {
+            cpu_busy
+                .saturating_mul(100)
+                .checked_div(now.max(1).saturating_mul(cpu_cores))
+                .unwrap_or(0)
+                .min(100)
+        } else {
+            d_busy
+                .saturating_mul(100)
+                .checked_div(denom)
+                .unwrap_or(0)
+                .min(100)
+        };
+        desktop_session.cpu_usage_pct = total_from_busy.max(proc_sum_pct.min(100));
+        desktop_session.prev_cpu_wall_tick = now;
+        desktop_session.prev_cpu_busy = cpu_busy;
+        desktop_session.prev_proc_ticks = next_prev;
+        desktop_session.last_proc_cpu_pct = next_pcts;
+    }
+
+    let mut user_rows = String::new();
+    let mut sys_rows = String::new();
+    for (pid, prog, _) in raw_entries {
+        let cpu_pct = desktop_session
+            .last_proc_cpu_pct
+            .get(&pid)
+            .copied()
+            .unwrap_or(0);
         if let Some(job) = jobs.iter().find(|j| j.pid == pid) {
             let killable = !matches!(job.name.as_str(), "login-gui" | "sysmon");
             let role = if killable { "User App" } else { "Desktop" };
             user_rows.push_str(&format!(
-                "{pid}|{}|{role}|{}\n",
+                "{pid}|{}|{role}|{}|{cpu_pct}\n",
                 job.name,
                 u8::from(killable)
             ));
         } else {
-            let pname = builtin_program_name(entry[6]);
-            sys_rows.push_str(&format!("{pid}|{pname}|System|0\n"));
+            let pname = builtin_program_name(prog);
+            sys_rows.push_str(&format!("{pid}|{pname}|System|0|{cpu_pct}\n"));
         }
     }
     let mut procs = user_rows;
@@ -3623,6 +3699,11 @@ fn publish_live_telemetry(
                 String::from("last_recovery"),
                 Value::Str(desktop_session.last_recovery.clone()),
             ),
+            (
+                String::from("cpu_usage_pct"),
+                Value::U64(desktop_session.cpu_usage_pct),
+            ),
+            (String::from("cpu_cores"), Value::U64(cpu_cores)),
         ],
         expected_version: None,
         idempotency_key: None,

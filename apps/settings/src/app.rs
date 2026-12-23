@@ -212,6 +212,7 @@ pub struct SettingsState {
     pub net_gateway: String,
     pub net_dns: String,
     pub net_mac: String,
+    pub net_ipv6: String,
     pub net_dhcp: bool,
     pub net_ntp_synced: bool,
     pub net_profile: String,
@@ -260,6 +261,7 @@ impl Default for SettingsState {
             net_gateway: String::from("0.0.0.0"),
             net_dns: String::from("0.0.0.0"),
             net_mac: String::from("00:00:00:00:00:00"),
+            net_ipv6: String::from("fe80::"),
             net_dhcp: false,
             net_ntp_synced: false,
             net_profile: String::from("offline"),
@@ -396,6 +398,9 @@ pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
         }
         if let Some(mac) = resp.payload.get("mac").and_then(Value::as_str) {
             state.net_mac = String::from(mac);
+        }
+        if let Some(ipv6) = resp.payload.get("ipv6").and_then(Value::as_str) {
+            state.net_ipv6 = String::from(ipv6);
         }
         state.net_dhcp = resp
             .payload
@@ -1563,8 +1568,8 @@ fn build_network_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         String::from("Network stack unavailable (no active NIC / USB-Ethernet)")
     };
     let meta_line = format!(
-        "MAC: {} | {} | NTP: {} | DNS: {} ({})",
-        state.net_mac,
+        "IPv6: {} | {} | NTP:{} | DNS:{}/{}",
+        state.net_ipv6,
         state.net_profile.to_ascii_uppercase(),
         if state.net_ntp_synced { "SYNC" } else { "RTC" },
         state.net_dns_entries,

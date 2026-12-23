@@ -647,6 +647,10 @@ fn execute_stage(
             m5_cmds::cmd_driver(args, rbus, out)?;
             Ok(false)
         }
+        "top" => {
+            m5_cmds::cmd_top(args, rbus, out)?;
+            Ok(false)
+        }
         "vault" => {
             m5_cmds::cmd_vault(args, rbus, out)?;
             Ok(false)

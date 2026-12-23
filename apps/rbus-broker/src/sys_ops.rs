@@ -43,7 +43,9 @@ pub(crate) struct SysState {
     pub telemetry_total_frames: u64,
     pub telemetry_heap_pages: u64,
     pub telemetry_ipc_channels: u64,
-    pub telemetry_procs: Vec<(u64, String, String, bool)>,
+    pub telemetry_cpu_pct: u64,
+    pub telemetry_cpu_cores: u64,
+    pub telemetry_procs: Vec<(u64, String, String, bool, u64)>,
     pub pending_kill_pid: Option<u64>,
     pub pending_restart_driver: Option<String>,
     pub driver_recoveries: u64,
@@ -74,6 +76,8 @@ impl SysState {
             telemetry_total_frames: 0,
             telemetry_heap_pages: 0,
             telemetry_ipc_channels: 0,
+            telemetry_cpu_pct: 0,
+            telemetry_cpu_cores: 1,
             telemetry_procs: Vec::new(),
             pending_kill_pid: None,
             pending_restart_driver: None,
@@ -256,6 +260,18 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                         ParamType::Str,
                         false,
                         "Summary of most recent driver watchdog recovery",
+                    ),
+                    p(
+                        "cpu_usage_pct",
+                        ParamType::U64,
+                        false,
+                        "Aggregate SMP CPU utilization percentage (0..=100)",
+                    ),
+                    p(
+                        "cpu_cores",
+                        ParamType::U64,
+                        false,
+                        "Online SMP CPU core count",
                     ),
                 ],
             },
@@ -648,12 +664,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .sys
             .telemetry_procs
             .iter()
-            .map(|(pid, name, role, killable)| {
+            .map(|(pid, name, role, killable, cpu_pct)| {
                 Value::Map(vec![
                     (String::from("pid"), Value::U64(*pid)),
                     (String::from("name"), Value::Str(name.clone())),
                     (String::from("role"), Value::Str(role.clone())),
                     (String::from("killable"), Value::Bool(*killable)),
+                    (String::from("cpu_pct"), Value::U64(*cpu_pct)),
                 ])
             })
             .collect();
@@ -673,6 +690,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (
                 String::from("ipc_channels"),
                 Value::U64(self.sys.telemetry_ipc_channels),
+            ),
+            (
+                String::from("cpu_usage_pct"),
+                Value::U64(self.sys.telemetry_cpu_pct),
+            ),
+            (
+                String::from("cpu_cores"),
+                Value::U64(self.sys.telemetry_cpu_cores.max(1)),
             ),
             (
                 String::from("hw_summary"),
@@ -723,7 +748,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             if trimmed.is_empty() {
                 continue;
             }
-            let mut parts = trimmed.splitn(4, '|');
+            let mut parts = trimmed.splitn(5, '|');
             let Some(pid_s) = parts.next() else {
                 continue;
             };
@@ -734,11 +759,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 continue;
             };
             let killable = parts.next() == Some("1");
+            let cpu_pct = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(100);
             if let Ok(pid) = pid_s.parse::<u64>()
                 && pid > 0
                 && parsed.len() < 48
             {
-                parsed.push((pid, String::from(name), String::from(role), killable));
+                parsed.push((
+                    pid,
+                    String::from(name),
+                    String::from(role),
+                    killable,
+                    cpu_pct,
+                ));
             }
         }
         self.sys.telemetry_free_frames = free_frames;
@@ -746,6 +782,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.sys.telemetry_heap_pages = heap_pages;
         self.sys.telemetry_ipc_channels = ipc_channels;
         self.sys.telemetry_procs = parsed;
+        if let Some(cpu_pct) = req.arg("cpu_usage_pct").and_then(Value::as_u64) {
+            self.sys.telemetry_cpu_pct = cpu_pct.min(100);
+        }
+        if let Some(cores) = req.arg("cpu_cores").and_then(Value::as_u64) {
+            self.sys.telemetry_cpu_cores = cores.max(1);
+        }
         if let Some(rec) = req.arg("driver_recoveries").and_then(Value::as_u64) {
             self.sys.driver_recoveries = rec;
         }
@@ -786,11 +828,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .and_then(Value::as_u64)
             .filter(|&p| p > 0)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
-        let Some((_, name, _, killable)) = self
+        let Some((_, name, _, killable, _)) = self
             .sys
             .telemetry_procs
             .iter()
-            .find(|(p, _, _, _)| *p == pid)
+            .find(|(p, _, _, _, _)| *p == pid)
             .cloned()
         else {
             return Err(ExecFailure::with_detail(

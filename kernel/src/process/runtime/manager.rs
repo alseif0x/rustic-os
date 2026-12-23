@@ -130,6 +130,7 @@ impl Manager {
             running_threads: 0,
             quiescing: false,
             preemptions: 0,
+            cpu_ticks: 0,
             reports: 0,
             last_report: 0,
             calls: 0,
@@ -258,6 +259,7 @@ impl Manager {
             32..=47 | 64..=95 | 251 | 252 => {
                 if event.vector == 32 || event.vector == 252 {
                     process.preemptions += 1;
+                    process.cpu_ticks = process.cpu_ticks.saturating_add(1);
                 }
                 Action::Resume
             }

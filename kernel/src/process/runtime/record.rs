@@ -101,6 +101,7 @@ pub(super) struct Process {
     /// Set while a CPU is draining sibling threads out of Ring 3 before mutating `space`.
     pub(super) quiescing: bool,
     pub(super) preemptions: u64,
+    pub(super) cpu_ticks: u64,
     pub(super) reports: u64,
     pub(super) last_report: u64,
     pub(super) calls: u64,

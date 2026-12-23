@@ -130,6 +130,7 @@ pub struct ProcEntry {
     pub name: String,
     pub role: String,
     pub killable: bool,
+    pub cpu_pct: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -141,6 +142,8 @@ pub struct TelemetrySnapshot {
     pub total_frames: u64,
     pub heap_pages: u64,
     pub ipc_channels: u64,
+    pub cpu_usage_pct: u64,
+    pub cpu_cores: u64,
     pub fb_summary: String,
     pub net_summary: String,
     pub audio_summary: String,
@@ -275,6 +278,8 @@ pub fn collect_snapshot(
     let mut total_frames = 0u64;
     let mut heap_pages = 0u64;
     let mut ipc_channels = 0u64;
+    let mut cpu_usage_pct = 0u64;
+    let mut cpu_cores = 1u64;
     let mut driver_recoveries = 0u64;
     let mut last_recovery = String::new();
     let mut drivers_summary = String::from("Drivers: Ring-3 isolated capabilities active");
@@ -303,6 +308,18 @@ pub fn collect_snapshot(
             .get("ipc_channels")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        cpu_usage_pct = r
+            .payload
+            .get("cpu_usage_pct")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(100);
+        cpu_cores = r
+            .payload
+            .get("cpu_cores")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
         if let Some(hw) = r.payload.get("hw_summary").and_then(Value::as_str)
             && !hw.is_empty()
         {
@@ -328,11 +345,17 @@ pub fn collect_snapshot(
                     .get("killable")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let cpu_pct = item
+                    .get("cpu_pct")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(100);
                 procs.push(ProcEntry {
                     pid,
                     name: String::from(name),
                     role: String::from(role),
                     killable,
+                    cpu_pct,
                 });
             }
         }
@@ -379,6 +402,8 @@ pub fn collect_snapshot(
         total_frames,
         heap_pages,
         ipc_channels,
+        cpu_usage_pct,
+        cpu_cores,
         fb_summary,
         net_summary,
         audio_summary,
@@ -409,9 +434,11 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
         .checked_div(snap.total_frames)
         .unwrap_or(0)
         .min(100);
+    let cpu_pct = snap.cpu_usage_pct.min(100);
+    let cores = snap.cpu_cores.max(1);
     let mem_line = format!(
-        "RAM: {} / {} MiB ({}%) | Free: {} frames | IPC: {}",
-        used_mib, total_mib, used_pct, snap.free_frames, snap.ipc_channels
+        "CPU ({cores}c): {cpu_pct}%  |  RAM: {used_mib}/{total_mib} MiB ({used_pct}%)  |  IPC: {}",
+        snap.ipc_channels
     );
     let sub_line = format!(
         "{} | {} | {}",
@@ -573,7 +600,17 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
     ];
 
     let bar_w = card_w.saturating_sub(16);
-    let fill_w = (bar_w.saturating_mul(used_pct.max(3))) / 100;
+    let half_w = bar_w.saturating_sub(12) / 2;
+    let cpu_fill_w = (half_w.saturating_mul(cpu_pct.max(2))) / 100;
+    let cpu_col = if cpu_pct >= 80 {
+        pal.danger
+    } else if cpu_pct >= 55 {
+        pal.warn
+    } else {
+        pal.accent
+    };
+    let ram_x = 22 + half_w + 12;
+    let fill_w = (half_w.saturating_mul(used_pct.max(3))) / 100;
     let bar_col = if used_pct >= 80 {
         pal.danger
     } else if used_pct >= 60 {
@@ -586,7 +623,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
         cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg),
         cmd_text(14, 12, pal.text, "RusticOS System Monitor"),
         cmd_text(cw.saturating_sub(176), 12, pal.muted, &hdr_right),
-        // Card 1: Memory + Drivers + Subsystems
+        // Card 1: SMP CPU + Memory Bars + Drivers + Subsystems
         cmd_rect("fill_rect", 14, 36, card_w, 120, pal.card),
         cmd_rect("border", 14, 36, card_w, 120, pal.border),
         cmd_text(
@@ -595,9 +632,14 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             pal.text,
             &fit_line(&mem_line, card_w.saturating_sub(16)),
         ),
-        cmd_rect("fill_rect", 22, 64, bar_w, 14, pal.bar_bg),
-        cmd_rect("fill_rect", 22, 64, fill_w.min(bar_w), 14, bar_col),
-        cmd_rect("border", 22, 64, bar_w, 14, pal.border),
+        // Left bar: SMP CPU %
+        cmd_rect("fill_rect", 22, 64, half_w, 14, pal.bar_bg),
+        cmd_rect("fill_rect", 22, 64, cpu_fill_w.min(half_w), 14, cpu_col),
+        cmd_rect("border", 22, 64, half_w, 14, pal.border),
+        // Right bar: Physical RAM %
+        cmd_rect("fill_rect", ram_x, 64, half_w, 14, pal.bar_bg),
+        cmd_rect("fill_rect", ram_x, 64, fill_w.min(half_w), 14, bar_col),
+        cmd_rect("border", ram_x, 64, half_w, 14, pal.border),
         cmd_text(
             22,
             86,
@@ -643,7 +685,10 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             let row_id = NODE_PROC_ROW_BASE + idx as u64;
             let is_sel = p.pid == snap.selected_pid;
             let tag = if p.killable { "[User]" } else { "[Sys] " };
-            let label = format!("PID {:<3}  {tag}  {:<18}  ({})", p.pid, p.name, p.role);
+            let label = format!(
+                "PID {:<3} {:>3}% {tag} {:<17} ({})",
+                p.pid, p.cpu_pct, p.name, p.role
+            );
             nodes.push(node(
                 row_id,
                 "button",
@@ -1063,6 +1108,7 @@ mod tests {
                                     (String::from("name"), Value::Str(String::from("wasm-run"))),
                                     (String::from("role"), Value::Str(String::from("User App"))),
                                     (String::from("killable"), Value::Bool(true)),
+                                    (String::from("cpu_pct"), Value::U64(37)),
                                 ]),
                                 Value::Map(vec![
                                     (String::from("pid"), Value::U64(10)),

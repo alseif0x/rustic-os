@@ -77,6 +77,17 @@ static KERNEL_LOCK: KernelLock = KernelLock::new();
 static SHARED: AtomicU64 = AtomicU64::new(0);
 static IN_USER_CPUS: AtomicUsize = AtomicUsize::new(0);
 static MAX_CONCURRENT_USER: AtomicUsize = AtomicUsize::new(0);
+const MAX_TRACKED_CPUS: usize = 16;
+static PER_CPU_BUSY_TICKS: [AtomicU64; MAX_TRACKED_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_TRACKED_CPUS];
+
+pub(super) fn cpu_busy_total() -> u64 {
+    let mut sum = 0u64;
+    for slot in &PER_CPU_BUSY_TICKS {
+        sum = sum.saturating_add(slot.load(Ordering::Relaxed));
+    }
+    sum
+}
 
 struct SharedContext {
     manager: *mut Manager,
@@ -93,6 +104,7 @@ struct CheckedOutSlice {
     frame: Frame,
     fpu: FpuState,
     fs_base: u64,
+    start_tick: u64,
 }
 
 /// Summary telemetry collected across a completed multi-core SMP scheduling session.
@@ -286,6 +298,7 @@ fn checkout_slice(
         frame,
         fpu,
         fs_base,
+        start_tick: interrupts::ticks(),
     })
 }
 
@@ -342,6 +355,18 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
         process.threads[thread_idx].fpu = slice.fpu;
         process.threads[thread_idx].running_on = None;
         process.running_threads = process.running_threads.saturating_sub(1);
+
+        let elapsed = interrupts::ticks().saturating_sub(slice.start_tick);
+        let credit = if event.vector == 32 || event.vector == 252 {
+            elapsed.max(1)
+        } else {
+            elapsed
+        };
+        if credit > 0 {
+            process.cpu_ticks = process.cpu_ticks.saturating_add(credit);
+            PER_CPU_BUSY_TICKS[cpu_id.min(MAX_TRACKED_CPUS - 1)]
+                .fetch_add(credit, Ordering::Relaxed);
+        }
 
         if matches!(
             manager.table.state(slice.pid),
