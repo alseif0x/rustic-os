@@ -2763,18 +2763,32 @@ fn launch_browser_app(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
 ) {
-    let Ok(raw) = vfs.client.read_to_vec("/etc/browser/home.txt") else {
-        return;
-    };
-    let Ok(text) = core::str::from_utf8(&raw) else {
-        return;
-    };
-    let Some(url) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
-        return;
+    let url = vfs
+        .client
+        .read_to_vec("/etc/browser/home.txt")
+        .ok()
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|text| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| String::from("about:home"));
+    let ip_part = if url.contains("fixture.rustic.test") || url.contains("10.0.2.2") {
+        " ip=10.0.2.2"
+    } else {
+        ""
     };
     let args = format!(
-        "mode=interactive max_events=0 timeout_ticks=0 win_x=650 win_y=40 win_w=584 win_h=680 ip=10.0.2.2 url={url}"
+        "mode=interactive max_events=0 timeout_ticks=0 win_x=650 win_y=40 win_w=584 win_h=680{ip_part} url={url}"
     );
+    let (_, active_home, _) = query_active_session(rbus);
+    let user_home = if active_home.starts_with("/home/") {
+        active_home
+    } else {
+        String::from("/home/rustic")
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("net")),
@@ -2792,7 +2806,7 @@ fn launch_browser_app(
             ConfirmationPolicy::None,
         ),
         (
-            ResourceScope::Workspace(String::from("/home")),
+            ResourceScope::Workspace(user_home),
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
             ConfirmationPolicy::None,
         ),
