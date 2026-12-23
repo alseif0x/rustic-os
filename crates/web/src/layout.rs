@@ -410,6 +410,9 @@ impl<'a> LayoutCtx<'a> {
             "input" | "textarea" => {
                 self.layout_input(node_id, tag, style, container_x, cursor_y, avail_w)
             }
+            "select" => self.layout_select(node_id, style, container_x, cursor_y, avail_w),
+            "table" => self.layout_table(node_id, style, container_x, cursor_y, avail_w),
+            "pre" => self.layout_pre(node_id, style, container_x, cursor_y, avail_w),
             _ if style.display == DisplayMode::Flex => {
                 self.layout_flex_container(node_id, style, container_x, cursor_y, avail_w)
             }
@@ -694,6 +697,15 @@ impl<'a> LayoutCtx<'a> {
         {
             *h = box_h;
         }
+        if self.dom.tag_name(node_id) == Some("blockquote") && box_h > 0 {
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: 4,
+                h: box_h,
+                color: Rgba::rgb(59, 130, 246),
+            });
+        }
 
         let next_y = box_y + box_h as i32 + style.margin.bottom;
         self.result.content_height = self.result.content_height.max(next_y.max(0) as u32);
@@ -879,6 +891,15 @@ impl<'a> LayoutCtx<'a> {
             && let DrawCmd::DrawBorder { h, .. } = &mut self.result.display_list[idx]
         {
             *h = box_h;
+        }
+        if self.dom.tag_name(node_id) == Some("blockquote") && box_h > 0 {
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: 4,
+                h: box_h,
+                color: Rgba::rgb(59, 130, 246),
+            });
         }
 
         let next_y = box_y + box_h as i32 + style.margin.bottom;
@@ -1138,6 +1159,8 @@ impl<'a> LayoutCtx<'a> {
             && (input_type.eq_ignore_ascii_case("submit")
                 || input_type.eq_ignore_ascii_case("button")
                 || input_type.eq_ignore_ascii_case("reset"));
+        let is_checkbox = tag == "input" && input_type.eq_ignore_ascii_case("checkbox");
+        let is_radio = tag == "input" && input_type.eq_ignore_ascii_case("radio");
 
         let value = if tag == "textarea" {
             self.dom
@@ -1148,7 +1171,27 @@ impl<'a> LayoutCtx<'a> {
             self.dom.attr(node_id, "value").unwrap_or("").to_string()
         };
 
-        let (display_text, text_color) = if is_button_input {
+        let (display_text, text_color) = if is_checkbox {
+            let checked = self.dom.attr(node_id, "checked").is_some();
+            let mark = if checked { "[x]" } else { "[ ]" };
+            let lbl = crate::forms::accessible_label(self.dom, node_id);
+            let txt = if lbl.is_empty() {
+                String::from(mark)
+            } else {
+                format!("{mark} {lbl}")
+            };
+            (txt, style.color)
+        } else if is_radio {
+            let checked = self.dom.attr(node_id, "checked").is_some();
+            let mark = if checked { "(*)" } else { "( )" };
+            let lbl = crate::forms::accessible_label(self.dom, node_id);
+            let txt = if lbl.is_empty() {
+                String::from(mark)
+            } else {
+                format!("{mark} {lbl}")
+            };
+            (txt, style.color)
+        } else if is_button_input {
             let text = if value.is_empty() {
                 String::from("Submit")
             } else {
@@ -1169,9 +1212,11 @@ impl<'a> LayoutCtx<'a> {
         let horiz_margin = nonneg_u32(style.margin.left) + nonneg_u32(style.margin.right);
         let max_w = avail_w.saturating_sub(horiz_margin).max(64);
 
-        let default_w = if is_button_input {
+        let default_w = if is_button_input || is_checkbox || is_radio {
             let text_w = (display_text.chars().count() as u32).max(4) * CHAR_WIDTH;
             (text_w + pad_h).max(56).min(max_w)
+        } else if tag == "textarea" {
+            280u32.min(max_w)
         } else {
             200u32.min(max_w)
         };
@@ -1225,13 +1270,367 @@ impl<'a> LayoutCtx<'a> {
         }
         if !display_text.is_empty() {
             let max_chars = (box_w.saturating_sub(pad_h) / CHAR_WIDTH).max(1) as usize;
-            let visible: String = display_text.chars().take(max_chars).collect();
-            self.result.display_list.push(DrawCmd::DrawText {
-                x: box_x + style.padding.left,
-                y: box_y + style.padding.top,
-                color: text_color,
-                text: visible,
+            if tag == "textarea" {
+                let max_lines = (box_h.saturating_sub(pad_v) / LINE_HEIGHT).max(1) as usize;
+                let mut row = 0usize;
+                for raw_line in display_text.split('\n') {
+                    let mut rest = raw_line;
+                    if rest.is_empty() {
+                        row += 1;
+                        if row >= max_lines {
+                            break;
+                        }
+                        continue;
+                    }
+                    while !rest.is_empty() && row < max_lines {
+                        let (chunk, next) = split_line_chunk(rest, max_chars, true);
+                        let shown = if chunk.is_empty() {
+                            let take_bytes = rest
+                                .char_indices()
+                                .nth(max_chars)
+                                .map_or(rest.len(), |(i, _)| i);
+                            rest = &rest[take_bytes..];
+                            &raw_line[..0]
+                        } else {
+                            rest = next;
+                            chunk
+                        };
+                        if !shown.is_empty() {
+                            self.result.display_list.push(DrawCmd::DrawText {
+                                x: box_x + style.padding.left,
+                                y: box_y + style.padding.top + (row as i32) * (LINE_HEIGHT as i32),
+                                color: text_color,
+                                text: shown.to_string(),
+                            });
+                        }
+                        row += 1;
+                    }
+                    if row >= max_lines {
+                        break;
+                    }
+                }
+            } else {
+                let visible: String = display_text.chars().take(max_chars).collect();
+                self.result.display_list.push(DrawCmd::DrawText {
+                    x: box_x + style.padding.left,
+                    y: box_y + style.padding.top,
+                    color: text_color,
+                    text: visible,
+                });
+            }
+        }
+
+        let next_y = box_y + box_h as i32 + style.margin.bottom;
+        self.result.content_height = self.result.content_height.max(next_y.max(0) as u32);
+        next_y
+    }
+
+    fn layout_select(
+        &mut self,
+        node_id: NodeId,
+        style: &ComputedStyle,
+        container_x: i32,
+        cursor_y: i32,
+        avail_w: u32,
+    ) -> i32 {
+        let label = crate::forms::selected_option(self.dom, node_id)
+            .map(|(_, l)| l)
+            .unwrap_or_else(|| String::from("(none)"));
+        let display_text = format!("{label}  v");
+        let pad_h = nonneg_u32(style.padding.left) + nonneg_u32(style.padding.right);
+        let pad_v = nonneg_u32(style.padding.top) + nonneg_u32(style.padding.bottom);
+        let horiz_margin = nonneg_u32(style.margin.left) + nonneg_u32(style.margin.right);
+        let max_w = avail_w.saturating_sub(horiz_margin).max(64);
+        let box_w = style.width.unwrap_or_else(|| 200u32.min(max_w));
+        let box_h = style.height.unwrap_or(LINE_HEIGHT + pad_v);
+        let box_x = container_x + style.margin.left;
+        let box_y = cursor_y + style.margin.top;
+        let is_focused = self.focused_node == Some(node_id);
+        let border = if is_focused {
+            Some(FOCUS_RING_COLOR)
+        } else {
+            style.border_color
+        };
+
+        self.result.boxes.push(LayoutBox {
+            node_id,
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: box_h,
+            margin: style.margin,
+            padding: style.padding,
+            bg_color: style.bg_color,
+            fg_color: style.color,
+            border_color: border,
+        });
+        if let Some(bg) = style.bg_color {
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: box_h,
+                color: bg,
             });
+        }
+        if let Some(bc) = border {
+            self.result.display_list.push(DrawCmd::DrawBorder {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: box_h,
+                color: bc,
+            });
+        }
+        let max_chars = (box_w.saturating_sub(pad_h) / CHAR_WIDTH).max(1) as usize;
+        let visible: String = display_text.chars().take(max_chars).collect();
+        self.result.display_list.push(DrawCmd::DrawText {
+            x: box_x + style.padding.left,
+            y: box_y + style.padding.top,
+            color: style.color,
+            text: visible,
+        });
+
+        let next_y = box_y + box_h as i32 + style.margin.bottom;
+        self.result.content_height = self.result.content_height.max(next_y.max(0) as u32);
+        next_y
+    }
+
+    fn layout_pre(
+        &mut self,
+        node_id: NodeId,
+        style: &ComputedStyle,
+        container_x: i32,
+        cursor_y: i32,
+        avail_w: u32,
+    ) -> i32 {
+        let horiz_margin = nonneg_u32(style.margin.left) + nonneg_u32(style.margin.right);
+        let pad_h = nonneg_u32(style.padding.left) + nonneg_u32(style.padding.right);
+        let pad_v = nonneg_u32(style.padding.top) + nonneg_u32(style.padding.bottom);
+        let box_x = container_x + style.margin.left;
+        let box_y = cursor_y + style.margin.top;
+        let box_w = style
+            .width
+            .unwrap_or_else(|| avail_w.saturating_sub(horiz_margin))
+            .max(CHAR_WIDTH * 4);
+        let inner_w = box_w.saturating_sub(pad_h).max(CHAR_WIDTH);
+        let max_chars = (inner_w / CHAR_WIDTH).max(1) as usize;
+
+        let raw = self.dom.text_content(node_id);
+        let trimmed = raw.trim_matches('\n');
+        let mut lines: Vec<String> = Vec::new();
+        for src_line in trimmed.split('\n') {
+            let expanded = src_line.replace('\r', "").replace('\t', "  ");
+            if expanded.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut cur = String::new();
+            let mut count = 0usize;
+            for ch in expanded.chars() {
+                if count >= max_chars {
+                    lines.push(core::mem::take(&mut cur));
+                    count = 0;
+                }
+                cur.push(ch);
+                count += 1;
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+
+        let content_h = (lines.len() as u32) * LINE_HEIGHT;
+        let box_h = style.height.unwrap_or(content_h + pad_v);
+
+        self.result.boxes.push(LayoutBox {
+            node_id,
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: box_h,
+            margin: style.margin,
+            padding: style.padding,
+            bg_color: style.bg_color,
+            fg_color: style.color,
+            border_color: style.border_color,
+        });
+        if let Some(bg) = style.bg_color {
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: box_h,
+                color: bg,
+            });
+        }
+        if let Some(bc) = style.border_color {
+            self.result.display_list.push(DrawCmd::DrawBorder {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: box_h,
+                color: bc,
+            });
+        }
+        let text_x = box_x + style.padding.left;
+        let text_y0 = box_y + style.padding.top;
+        for (idx, line) in lines.into_iter().enumerate() {
+            if !line.is_empty() {
+                self.result.display_list.push(DrawCmd::DrawText {
+                    x: text_x,
+                    y: text_y0 + (idx as i32) * (LINE_HEIGHT as i32),
+                    color: style.color,
+                    text: line,
+                });
+            }
+        }
+
+        let next_y = box_y + box_h as i32 + style.margin.bottom;
+        self.result.content_height = self.result.content_height.max(next_y.max(0) as u32);
+        next_y
+    }
+
+    fn layout_table(
+        &mut self,
+        node_id: NodeId,
+        style: &ComputedStyle,
+        container_x: i32,
+        cursor_y: i32,
+        avail_w: u32,
+    ) -> i32 {
+        let horiz_margin = nonneg_u32(style.margin.left) + nonneg_u32(style.margin.right);
+        let box_x = container_x + style.margin.left;
+        let box_y = cursor_y + style.margin.top;
+        let box_w = style
+            .width
+            .unwrap_or_else(|| avail_w.saturating_sub(horiz_margin))
+            .max(CHAR_WIDTH * 4);
+
+        let mut rows: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+        if let Some(table_node) = self.dom.get(node_id) {
+            for &child in &table_node.children {
+                match self.dom.tag_name(child) {
+                    Some("tr") => {
+                        rows.push((child, collect_table_cells(self.dom, child)));
+                    }
+                    Some("thead" | "tbody" | "tfoot") => {
+                        if let Some(sec) = self.dom.get(child) {
+                            for &tr_id in &sec.children {
+                                if self.dom.tag_name(tr_id) == Some("tr") {
+                                    rows.push((tr_id, collect_table_cells(self.dom, tr_id)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let max_cols = rows.iter().map(|(_, c)| c.len()).max().unwrap_or(1).max(1);
+        let col_w = (box_w / max_cols as u32).max(CHAR_WIDTH * 2);
+
+        let box_idx = self.result.boxes.len();
+        self.result.boxes.push(LayoutBox {
+            node_id,
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: 0,
+            margin: style.margin,
+            padding: style.padding,
+            bg_color: style.bg_color,
+            fg_color: style.color,
+            border_color: style.border_color,
+        });
+        let bg_idx = style.bg_color.map(|color| {
+            let idx = self.result.display_list.len();
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: 0,
+                color,
+            });
+            idx
+        });
+        let border_idx = style.border_color.map(|color| {
+            let idx = self.result.display_list.len();
+            self.result.display_list.push(DrawCmd::DrawBorder {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: 0,
+                color,
+            });
+            idx
+        });
+
+        let mut cur_y = box_y;
+        for (_, cells) in rows {
+            let row_start_box = self.result.boxes.len();
+            let row_start_cmd = self.result.display_list.len();
+            let mut row_bottom = cur_y + (LINE_HEIGHT + 8) as i32;
+            let mut cell_records: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
+
+            for (col_idx, cell_id) in cells.into_iter().enumerate() {
+                let cell_x = box_x + (col_idx as i32) * (col_w as i32);
+                let cell_w = if col_idx + 1 == max_cols {
+                    box_w.saturating_sub((col_idx as u32) * col_w).max(col_w)
+                } else {
+                    col_w
+                };
+                let mut cell_style = compute_style(self.dom, cell_id, self.sheet, style.color);
+                cell_style.margin = Edges::default();
+                cell_style.width = Some(cell_w);
+                let before_boxes = self.result.boxes.len();
+                let before_cmds = self.result.display_list.len();
+                let tag = self.dom.tag_name(cell_id).unwrap_or("td");
+                let cell_end =
+                    self.layout_block_container(cell_id, tag, &cell_style, cell_x, cur_y, cell_w);
+                row_bottom = row_bottom.max(cell_end);
+                let c_bg = (before_cmds..self.result.display_list.len()).find(|&i| {
+                    matches!(self.result.display_list[i], DrawCmd::FillRect { x, y, .. } if x == cell_x && y == cur_y)
+                });
+                let c_border = (before_cmds..self.result.display_list.len()).find(|&i| {
+                    matches!(self.result.display_list[i], DrawCmd::DrawBorder { x, y, .. } if x == cell_x && y == cur_y)
+                });
+                if before_boxes < self.result.boxes.len() {
+                    cell_records.push((before_boxes, c_bg, c_border));
+                }
+            }
+            let _ = (row_start_box, row_start_cmd);
+            let row_h = (row_bottom - cur_y).max(LINE_HEIGHT as i32) as u32;
+            for (b_idx, c_bg, c_border) in cell_records {
+                self.result.boxes[b_idx].h = row_h;
+                if let Some(ci) = c_bg
+                    && let DrawCmd::FillRect { h, .. } = &mut self.result.display_list[ci]
+                {
+                    *h = row_h;
+                }
+                if let Some(ci) = c_border
+                    && let DrawCmd::DrawBorder { h, .. } = &mut self.result.display_list[ci]
+                {
+                    *h = row_h;
+                }
+            }
+            cur_y += row_h as i32;
+        }
+
+        let box_h = ((cur_y - box_y).max(0) as u32).max(LINE_HEIGHT);
+        self.result.boxes[box_idx].h = box_h;
+        if let Some(idx) = bg_idx
+            && let DrawCmd::FillRect { h, .. } = &mut self.result.display_list[idx]
+        {
+            *h = box_h;
+        }
+        if let Some(idx) = border_idx
+            && let DrawCmd::DrawBorder { h, .. } = &mut self.result.display_list[idx]
+        {
+            *h = box_h;
         }
 
         let next_y = box_y + box_h as i32 + style.margin.bottom;
@@ -1351,6 +1750,15 @@ impl<'a> LayoutCtx<'a> {
             && let DrawCmd::DrawBorder { h, .. } = &mut self.result.display_list[idx]
         {
             *h = box_h;
+        }
+        if self.dom.tag_name(node_id) == Some("blockquote") && box_h > 0 {
+            self.result.display_list.push(DrawCmd::FillRect {
+                x: box_x,
+                y: box_y,
+                w: 4,
+                h: box_h,
+                color: Rgba::rgb(59, 130, 246),
+            });
         }
 
         let next_y = box_y + box_h as i32 + style.margin.bottom;
@@ -1475,4 +1883,15 @@ fn parse_u32_attr(dom: &Dom, node_id: NodeId, name: &str) -> Option<u32> {
 
 fn nonneg_u32(v: i32) -> u32 {
     v.max(0) as u32
+}
+
+fn collect_table_cells(dom: &Dom, tr_id: NodeId) -> Vec<NodeId> {
+    let Some(tr) = dom.get(tr_id) else {
+        return Vec::new();
+    };
+    tr.children
+        .iter()
+        .copied()
+        .filter(|&cid| matches!(dom.tag_name(cid), Some("td" | "th")))
+        .collect()
 }

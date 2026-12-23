@@ -625,6 +625,65 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
                 left: 0,
             };
         }
+        "select" => {
+            style.display = DisplayMode::Block;
+            style.color = Rgba::rgb(20, 20, 20);
+            style.bg_color = Some(Rgba::rgb(248, 250, 252));
+            style.border_color = Some(Rgba::rgb(100, 116, 139));
+            style.padding = Edges::symmetric(4, 6);
+            style.margin = Edges {
+                top: 2,
+                right: 0,
+                bottom: 6,
+                left: 0,
+            };
+        }
+        "table" => {
+            style.display = DisplayMode::Block;
+            style.bg_color = Some(Rgba::rgb(255, 255, 255));
+            style.border_color = Some(Rgba::rgb(148, 163, 184));
+            style.margin = Edges::symmetric(6, 0);
+        }
+        "thead" | "tbody" | "tfoot" | "tr" => {
+            style.display = DisplayMode::Block;
+        }
+        "th" => {
+            style.display = DisplayMode::Block;
+            style.color = Rgba::rgb(15, 23, 42);
+            style.bg_color = Some(Rgba::rgb(226, 232, 240));
+            style.border_color = Some(Rgba::rgb(148, 163, 184));
+            style.padding = Edges::symmetric(4, 6);
+        }
+        "td" => {
+            style.display = DisplayMode::Block;
+            style.border_color = Some(Rgba::rgb(203, 213, 225));
+            style.padding = Edges::symmetric(4, 6);
+        }
+        "pre" => {
+            style.display = DisplayMode::Block;
+            style.color = Rgba::rgb(226, 232, 240);
+            style.bg_color = Some(Rgba::rgb(24, 34, 48));
+            style.border_color = Some(Rgba::rgb(71, 85, 105));
+            style.padding = Edges::all(8);
+            style.margin = Edges::symmetric(6, 0);
+        }
+        "code" => {
+            style.display = DisplayMode::Inline;
+            style.color = Rgba::rgb(180, 35, 24);
+            style.bg_color = Some(Rgba::rgb(226, 232, 240));
+        }
+        "blockquote" => {
+            style.display = DisplayMode::Block;
+            style.color = Rgba::rgb(51, 65, 85);
+            style.bg_color = Some(Rgba::rgb(241, 245, 249));
+            style.padding = Edges {
+                top: 6,
+                right: 8,
+                bottom: 6,
+                left: 12,
+            };
+            style.margin = Edges::symmetric(6, 0);
+        }
         _ => {}
     }
 

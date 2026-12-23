@@ -204,6 +204,14 @@ fn collect_form_pairs(
                         pairs.push((name.to_string(), val));
                     }
                 }
+                "select" => {
+                    if let Some(name) = dom.attr(id, "name")
+                        && !name.is_empty()
+                        && let Some((val, _)) = selected_option(dom, id)
+                    {
+                        pairs.push((name.to_string(), val));
+                    }
+                }
                 "button" => {
                     if id == trigger_node_id
                         && is_submit_control(dom, id)
@@ -249,7 +257,7 @@ fn label_text_excluding_controls(dom: &Dom, label_id: NodeId) -> String {
         match &node.kind {
             NodeKind::Text(t) => out.push_str(t),
             NodeKind::Element(el) => {
-                if matches!(el.tag.as_str(), "input" | "button" | "textarea") {
+                if matches!(el.tag.as_str(), "input" | "button" | "textarea" | "select") {
                     continue;
                 }
                 for &child in node.children.iter().rev() {
@@ -280,4 +288,74 @@ fn collapse_ws(s: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// Collects `(value, label)` pairs from direct or nested `<option>` elements of `select_id`.
+pub fn select_options(dom: &Dom, select_id: NodeId) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![select_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = dom.get(id) else {
+            continue;
+        };
+        if id != select_id
+            && let NodeKind::Element(el) = &node.kind
+            && el.tag == "option"
+        {
+            let label = collapse_ws(&dom.text_content(id));
+            let val = dom
+                .attr(id, "value")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| label.clone());
+            out.push((
+                val,
+                if label.is_empty() {
+                    String::from(" ")
+                } else {
+                    label
+                },
+            ));
+            continue;
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+/// Resolves the currently selected `(value, label)` of a `<select>` control.
+pub fn selected_option(dom: &Dom, select_id: NodeId) -> Option<(String, String)> {
+    let opts = select_options(dom, select_id);
+    if opts.is_empty() {
+        return None;
+    }
+    if let Some(cur) = dom.attr(select_id, "value")
+        && let Some(found) = opts.iter().find(|(v, _)| v == cur)
+    {
+        return Some(found.clone());
+    }
+    // Check explicit `<option selected>` attribute in DOM order.
+    let mut stack = vec![select_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = dom.get(id) else {
+            continue;
+        };
+        if id != select_id
+            && let NodeKind::Element(el) = &node.kind
+            && el.tag == "option"
+            && dom.attr(id, "selected").is_some()
+        {
+            let label = collapse_ws(&dom.text_content(id));
+            let val = dom
+                .attr(id, "value")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| label.clone());
+            return Some((val, label));
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    opts.into_iter().next()
 }
