@@ -2,6 +2,7 @@
 //! First-party `sys` `RBus` service coordinating Live hardware discovery,
 //! graphical OS installation plans/progress, and authorized power actions.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -34,6 +35,7 @@ pub(crate) struct SysState {
     pub install_message: String,
     pub pending_power: Option<String>,
     pub pending_session_event: Option<String>,
+    pub pending_open_path: Option<String>,
 }
 
 impl Default for SysState {
@@ -52,6 +54,7 @@ impl SysState {
             install_message: String::from("Ready"),
             pending_power: None,
             pending_session_event: None,
+            pending_open_path: None,
         }
     }
 }
@@ -130,6 +133,35 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                     p("state", ParamType::Str, true, "idle|running|done|failed"),
                     p("percent", ParamType::U64, true, "Progress percentage 0..=100"),
                     p("message", ParamType::Str, true, "Human-readable status line"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("open_file"),
+                description: String::from(
+                    "Request supervisor to open a file path with its associated desktop application",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![p(
+                    "path",
+                    ParamType::Str,
+                    true,
+                    "Absolute file path to open",
+                )],
+            },
+            ActionDesc {
+                name: String::from("set_timezone"),
+                description: String::from(
+                    "Update persisted system timezone and UTC offset in /etc/settings.cfg and /etc/timezone",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    p("timezone", ParamType::Str, true, "IANA timezone name"),
+                    p(
+                        "tz_offset_min",
+                        ParamType::Str,
+                        true,
+                        "Signed UTC offset in minutes (-720..=840)",
+                    ),
                 ],
             },
         ],
@@ -264,6 +296,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let plan = self.sys.pending_install_plan.take();
         let power = self.sys.pending_power.take();
         let session_event = self.sys.pending_session_event.take();
+        let open_path = self.sys.pending_open_path.take();
         let payload = Value::Map(vec![
             (String::from("has_install"), Value::Bool(plan.is_some())),
             (String::from("plan"), Value::Str(plan.unwrap_or_default())),
@@ -274,6 +307,100 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (
                 String::from("session_event"),
                 Value::Str(session_event.unwrap_or_default()),
+            ),
+            (
+                String::from("open_path"),
+                Value::Str(open_path.unwrap_or_default()),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_open_file(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let path = require_str_arg(req, "path")?.trim();
+        if !path.starts_with('/')
+            || path.len() < 2
+            || path.len() > 256
+            || path.contains("..")
+            || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_open_path",
+            ));
+        }
+        self.sys.pending_open_path = Some(String::from(path));
+        let payload = Value::Map(vec![
+            (String::from("queued"), Value::Bool(true)),
+            (String::from("path"), Value::Str(String::from(path))),
+        ]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_set_timezone(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let tz = require_str_arg(req, "timezone")?.trim();
+        if tz.is_empty()
+            || tz.len() > 48
+            || !tz
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_timezone",
+            ));
+        }
+        let off_raw = require_str_arg(req, "tz_offset_min")?.trim();
+        let Ok(offset) = off_raw.parse::<i64>() else {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_tz_offset",
+            ));
+        };
+        let clamped = offset.clamp(-720, 840);
+        let _ = self.fs.mkdir("/etc");
+        let mut merged = String::new();
+        let mut saw_tz = false;
+        let mut saw_off = false;
+        if let Ok(existing) = self.fs.read_file("/etc/settings.cfg")
+            && let Ok(text) = core::str::from_utf8(&existing)
+        {
+            for line in text.lines() {
+                if line.starts_with("timezone=") {
+                    merged.push_str(&format!("timezone={tz}\n"));
+                    saw_tz = true;
+                } else if line.starts_with("tz_offset_min=") {
+                    merged.push_str(&format!("tz_offset_min={clamped}\n"));
+                    saw_off = true;
+                } else if !line.trim().is_empty() {
+                    merged.push_str(line);
+                    merged.push('\n');
+                }
+            }
+        }
+        if !saw_tz {
+            merged.push_str(&format!("timezone={tz}\n"));
+        }
+        if !saw_off {
+            merged.push_str(&format!("tz_offset_min={clamped}\n"));
+        }
+        let _ = self
+            .fs
+            .write_file("/etc/settings.cfg", merged.as_bytes(), false);
+        let _ = self
+            .fs
+            .write_file("/etc/timezone", format!("{tz}\n").as_bytes(), false);
+        let payload = Value::Map(vec![
+            (String::from("timezone"), Value::Str(String::from(tz))),
+            (
+                String::from("tz_offset_min"),
+                Value::Str(format!("{clamped}")),
             ),
         ]);
         Ok((None, payload, String::from("service:sys")))

@@ -1381,6 +1381,98 @@ pub fn cmd_settings(
                 ResourceScope::workspace("/vault").expect("valid vault scope"),
                 ActionMask::READ | ActionMask::WRITE,
             ),
+            (
+                ResourceScope::service("session").expect("valid session scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
+            ),
+            (
+                ResourceScope::service("sys").expect("valid sys scope"),
+                ActionMask::READ | ActionMask::WRITE,
+            ),
+        ],
+        jobs,
+        sup,
+        vfs,
+        rbus,
+        out,
+    )
+}
+
+/// Launches the standalone Ring-3 Graphical App Store & A/B Updater (`/bin/store.elf`).
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_store(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    launch_scoped_gui_app(
+        "store",
+        "/bin/store.elf",
+        cwd,
+        args,
+        &[
+            (
+                ResourceScope::service("ui").expect("valid ui scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ),
+            (
+                ResourceScope::service("pkg").expect("valid pkg scope"),
+                ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
+            ),
+            (
+                ResourceScope::service("session").expect("valid session scope"),
+                ActionMask::READ,
+            ),
+            (
+                ResourceScope::workspace("/packages").expect("valid packages scope"),
+                ActionMask::READ,
+            ),
+            (
+                ResourceScope::workspace("/etc/pkg").expect("valid pkg cfg scope"),
+                ActionMask::READ,
+            ),
+        ],
+        jobs,
+        sup,
+        vfs,
+        rbus,
+        out,
+    )
+}
+
+/// Launches the standalone Ring-3 Graphical Text Editor (`/bin/editor-gui.elf`).
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_editor(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    launch_scoped_gui_app(
+        "editor",
+        "/bin/editor-gui.elf",
+        cwd,
+        args,
+        &[
+            (
+                ResourceScope::service("ui").expect("valid ui scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ),
+            (
+                ResourceScope::workspace("/").expect("valid root scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
+            ),
+            (
+                ResourceScope::service("session").expect("valid session scope"),
+                ActionMask::READ,
+            ),
         ],
         jobs,
         sup,

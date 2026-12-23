@@ -29,6 +29,8 @@ pub const NODE_SNAP_CREATE: u64 = 12;
 pub const NODE_PATH: u64 = 13;
 pub const NODE_STATUS: u64 = 14;
 pub const NODE_PREVIEW_TITLE: u64 = 15;
+pub const NODE_HOME: u64 = 16;
+pub const NODE_OPEN_FILE: u64 = 17;
 pub const NODE_ENTRY_BASE: u64 = 100;
 pub const NODE_PREVIEW_BASE: u64 = 200;
 pub const NODE_SNAP_BASE: u64 = 300;
@@ -567,6 +569,63 @@ impl FilesState {
         fits.clamp(1, MAX_VISIBLE_ENTRIES)
     }
 
+    fn open_file_in_app(&mut self, full_path: &str, bus: &mut impl FilesBus) {
+        let req = CallRequest {
+            service: String::from("sys"),
+            action: String::from("open_file"),
+            resource: String::from("service:sys"),
+            args: vec![(String::from("path"), Value::Str(String::from(full_path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.status = format!("Opening {full_path}");
+            }
+            Ok(resp) => {
+                let detail =
+                    call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied));
+                self.status = format!("Open error: {detail}");
+            }
+            Err(err) => {
+                self.status = format!("Open error: {err}");
+            }
+        }
+    }
+
+    fn navigate_home(&mut self, bus: &mut impl FilesBus) {
+        let home = bus
+            .call(&CallRequest {
+                service: String::from("session"),
+                action: String::from("status"),
+                resource: String::from("service:session"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            })
+            .ok()
+            .filter(|r| r.status.is_ok())
+            .and_then(|r| {
+                r.payload
+                    .get("home")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .filter(|h| h.starts_with('/'))
+            .unwrap_or_else(|| String::from("/work"));
+        self.cwd = home;
+        self.preview_path = None;
+        self.preview_lines.clear();
+        self.refresh_dir(bus);
+        if self.status.starts_with("List error:") {
+            self.cwd = String::from("/work");
+            self.refresh_dir(bus);
+        }
+        self.status = format!("Opened {}", self.cwd);
+    }
+
     /// Handles a `"click"` semantic action on `node_id`. Returns `true` when state/scene changed.
     pub fn handle_click(&mut self, node_id: u64, bus: &mut impl FilesBus) -> bool {
         match node_id {
@@ -588,6 +647,18 @@ impl FilesState {
                 self.create_snapshot(bus);
                 true
             }
+            NODE_HOME => {
+                self.navigate_home(bus);
+                true
+            }
+            NODE_OPEN_FILE => {
+                if let Some(path) = self.preview_path.clone() {
+                    self.open_file_in_app(&path, bus);
+                    true
+                } else {
+                    false
+                }
+            }
             id if (NODE_ENTRY_BASE..NODE_PREVIEW_BASE).contains(&id) => {
                 let idx = (id - NODE_ENTRY_BASE) as usize;
                 let Some(entry) = self.entries.get(idx).cloned() else {
@@ -600,10 +671,13 @@ impl FilesState {
                     self.preview_lines.clear();
                     self.refresh_dir(bus);
                     self.status = format!("Opened {}", self.cwd);
+                } else if self.preview_path.as_deref() == Some(full_path.as_str()) {
+                    // Second click (double-click) on selected file opens it in associated app!
+                    self.open_file_in_app(&full_path, bus);
                 } else {
                     self.load_preview(&full_path, bus);
                     if self.preview_path.is_some() && !self.status.starts_with("Read error:") {
-                        self.status = format!("Previewing {}", entry.name);
+                        self.status = format!("Previewing {} (click again or Open)", entry.name);
                     }
                 }
                 true
@@ -636,12 +710,16 @@ impl FilesState {
         let visible_preview = self.preview_lines.len().min(MAX_PREVIEW_LINES);
         let snaps = self.visible_snapshots();
 
-        let mut child_ids = Vec::with_capacity(6 + visible_entries + visible_preview + snaps.len());
+        let mut child_ids = Vec::with_capacity(8 + visible_entries + visible_preview + snaps.len());
         child_ids.push(Value::U64(NODE_UP));
         child_ids.push(Value::U64(NODE_REFRESH));
         child_ids.push(Value::U64(NODE_SNAP_CREATE));
+        child_ids.push(Value::U64(NODE_HOME));
         child_ids.push(Value::U64(NODE_PATH));
         child_ids.push(Value::U64(NODE_PREVIEW_TITLE));
+        if self.preview_path.is_some() {
+            child_ids.push(Value::U64(NODE_OPEN_FILE));
+        }
         for idx in 0..visible_entries {
             child_ids.push(Value::U64(NODE_ENTRY_BASE + idx as u64));
         }
@@ -722,20 +800,30 @@ impl FilesState {
             BTN_PRIMARY_BG_COLOR,
             TEXT_PRIMARY_COLOR,
         );
+        push_button_widget(
+            &mut nodes,
+            &mut cmds,
+            NODE_HOME,
+            "home",
+            "Home",
+            (208, 4, 52, 24),
+            BTN_BG_COLOR,
+            TEXT_PRIMARY_COLOR,
+        );
 
-        let path_w = self.client_w.saturating_sub(218).max(40);
+        let path_w = self.client_w.saturating_sub(274).max(40);
         let path_text = format!("Path: {}", self.cwd);
         nodes.push(semantic_node(
             NODE_PATH,
             "heading",
             "path",
             &path_text,
-            (210, 8, u64::from(path_w), u64::from(LINE_HEIGHT)),
+            (266, 8, u64::from(path_w), u64::from(LINE_HEIGHT)),
             &[],
             Vec::new(),
         ));
         let path_draw = truncate_chars(&path_text, (path_w / CHAR_WIDTH).max(4) as usize);
-        cmds.push(cmd_text(210, 8, TEXT_ACCENT_COLOR, &path_draw));
+        cmds.push(cmd_text(266, 8, TEXT_ACCENT_COLOR, &path_draw));
 
         // Left pane: directory listing.
         cmds.push(cmd_fill_rect(
@@ -841,7 +929,13 @@ impl FilesState {
             None => String::from("Preview: (select a file)"),
         };
         let preview_inner_w = right_w.saturating_sub(12).max(40);
+        let heading_w = if self.preview_path.is_some() {
+            preview_inner_w.saturating_sub(62).max(40)
+        } else {
+            preview_inner_w
+        };
         let preview_max_chars = (preview_inner_w / CHAR_WIDTH).max(6) as usize;
+        let heading_max_chars = (heading_w / CHAR_WIDTH).max(6) as usize;
         nodes.push(semantic_node(
             NODE_PREVIEW_TITLE,
             "heading",
@@ -850,19 +944,32 @@ impl FilesState {
             (
                 u64::from(right_x + 6),
                 42,
-                u64::from(preview_inner_w),
+                u64::from(heading_w),
                 u64::from(LINE_HEIGHT),
             ),
             &[],
             Vec::new(),
         ));
-        let heading_draw = truncate_chars(&preview_heading, preview_max_chars);
+        let heading_draw = truncate_chars(&preview_heading, heading_max_chars);
         cmds.push(cmd_text(
             u64::from(right_x + 6),
             42,
             TEXT_ACCENT_COLOR,
             &heading_draw,
         ));
+        if self.preview_path.is_some() {
+            let open_x = u64::from(right_x + right_w.saturating_sub(58));
+            push_button_widget(
+                &mut nodes,
+                &mut cmds,
+                NODE_OPEN_FILE,
+                "open_file",
+                "Open",
+                (open_x, 40, 54, 18),
+                BTN_PRIMARY_BG_COLOR,
+                TEXT_PRIMARY_COLOR,
+            );
+        }
 
         if self.preview_lines.is_empty() {
             let hint = truncate_chars("Click a file to preview.", preview_max_chars);

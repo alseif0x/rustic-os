@@ -665,6 +665,24 @@ fn execute_stage(
             m5_cmds::cmd_settings(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "store" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "store: pipelines and redirections are not supported",
+                ));
+            }
+            m5_cmds::cmd_store(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
+        "editor" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "editor: pipelines and redirections are not supported",
+                ));
+            }
+            m5_cmds::cmd_editor(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         "hwdiag" => {
             if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
                 return Err(String::from(
@@ -752,6 +770,8 @@ fn write_help(out: &mut Vec<u8>) {
         "  vault <status|unlock|lock>   Manage ChaCha20-Poly1305 encrypted /vault container\n",
         "  sysmon [elf] [bg=1]          Launch native Ring-3 System Monitor GUI app\n",
         "  settings [elf] [bg=1]        Launch native Ring-3 RusticOS Settings GUI app\n",
+        "  store [elf] [bg=1]           Launch native Ring-3 Graphical App Store & A/B Updater\n",
+        "  editor [elf] [bg=1] [path=]  Launch native Ring-3 Graphical Text Editor\n",
         "  hwdiag [elf] [bg=1]          Launch native Ring-3 Hardware Diagnostics GUI app\n",
         "  date                         Show UTC date/time from hardware CMOS RTC\n",
         "  whoami / passwd              Show active user or update KDF password in /etc/shadow.cfg\n",
