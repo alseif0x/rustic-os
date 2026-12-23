@@ -1142,7 +1142,13 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             let mut http_req = match method {
                 HttpMethod::Get => HttpRequest::get(host, path),
                 HttpMethod::Post => {
-                    HttpRequest::post(host, path, "application/json", body.to_vec())
+                    let trimmed = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+                    let content_type = if matches!(trimmed, Some(b'{' | b'[')) {
+                        "application/json"
+                    } else {
+                        "application/x-www-form-urlencoded"
+                    };
+                    HttpRequest::post(host, path, content_type, body.to_vec())
                 }
             };
             if let Some(cookie_hdr) =

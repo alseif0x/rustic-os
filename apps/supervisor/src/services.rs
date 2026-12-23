@@ -2908,6 +2908,8 @@ fn launch_browser_app(
     } else {
         String::from("/home/rustic")
     };
+    let _ = vfs.client.mkdir("/home");
+    let _ = vfs.client.mkdir(&user_home);
     let grants = [
         (
             ResourceScope::Service(String::from("net")),

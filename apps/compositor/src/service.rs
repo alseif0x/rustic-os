@@ -747,14 +747,15 @@ impl<S: BlitSink> CompositorService<S> {
         };
 
         // Preserve live `TextInput` buffers and keyboard focus while the app still has unconsumed
-        // `focus` or `set_value` events queued, preventing a stale `set_scene` from overwriting
-        // newer keystrokes or stealing focus back to the previous field (e.g. from password -> user).
+        // `focus`, `click`, or `set_value` events queued, preventing a stale `set_scene` from
+        // overwriting newer keystrokes or stealing focus back to the previous field (e.g. from
+        // password -> user or notes -> password after a mouse click).
         if let Some(pending) = self.events.get(&window_id)
             && let Some(old_win) = self.desktop.window(window_id)
         {
             let mut preserve_focus = false;
             for ev in pending {
-                if ev.action == "focus" {
+                if ev.action == "focus" || ev.action == "click" {
                     preserve_focus = true;
                 } else if ev.action == "set_value" {
                     preserve_focus = true;
@@ -2659,6 +2660,48 @@ mod tests {
         assert_eq!(win.tree.focused_node(), Some(11));
         assert_eq!(win.tree.get(10).unwrap().value, "alice");
         assert_eq!(win.tree.get(11).unwrap().value, "a");
+
+        // Same focus-preservation guarantee when a raw mouse click queues `click(10)` and a stale
+        // `set_scene` still marking field 11 focused arrives before the app consumes `click(10)`.
+        loop {
+            let p = svc.dispatch(
+                Request::PollEvent {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    out_offset: 0,
+                    out_cap: 1024,
+                },
+                Some(&mut vmo),
+            );
+            if p.w1 == 0 {
+                break;
+            }
+        }
+        // Raw hardware mouse click inside field 10 at (42, 66) queues `click(10)` and focuses 10.
+        svc.handle_raw_evdev_deferred(EV_ABS, ABS_X, (42 * u32::from(ABS_MAX)) / 639);
+        svc.handle_raw_evdev_deferred(EV_ABS, ABS_Y, (66 * u32::from(ABS_MAX)) / 479);
+        svc.handle_raw_evdev(EV_SYN, 0, 0);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 0x110, 1);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, 0x110, 0);
+        let s_stale_11 = make_two_fields(11, "alice", "a");
+        vmo[..s_stale_11.len()].copy_from_slice(&s_stale_11);
+        assert_eq!(
+            svc.dispatch(
+                Request::SetScene {
+                    window_id: win_id,
+                    caller_pid: 42,
+                    is_admin: false,
+                    in_offset: 0,
+                    in_len: s_stale_11.len() as u64,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        let win_after_click = svc.desktop().window(win_id).unwrap();
+        assert_eq!(win_after_click.tree.focused_node(), Some(10));
     }
 
     struct MockVirtioGpuSink {

@@ -248,6 +248,9 @@ impl WebPage {
                 self.dom.set_attr(node_id, "value", value);
                 self.dom.set_text_content(node_id, value);
             }
+            Some("select") => {
+                self.dom.set_attr(node_id, "value", value);
+            }
             _ => return Err(WebError::NotEditable),
         }
         self.recompute();
@@ -297,6 +300,63 @@ impl WebPage {
             let submission = forms::build_form_submission(&self.dom, &self.base_url, node_id)?;
             self.recompute();
             return Ok(ClickOutcome::Submit(submission));
+        }
+
+        // Interactive HTML checkbox, radio, and <select> option cycling on click.
+        match self.dom.tag_name(node_id) {
+            Some("input") => {
+                let ty = self.dom.attr(node_id, "type").unwrap_or("text");
+                if ty.eq_ignore_ascii_case("checkbox") {
+                    if self.dom.attr(node_id, "checked").is_some() {
+                        self.dom.remove_attr(node_id, "checked");
+                    } else {
+                        self.dom.set_attr(node_id, "checked", "checked");
+                    }
+                    self.recompute();
+                    return Ok(ClickOutcome::DomUpdated);
+                } else if ty.eq_ignore_ascii_case("radio") {
+                    let group_name = self.dom.attr(node_id, "name").map(ToString::to_string);
+                    if let Some(name) = group_name {
+                        let scope_root = self
+                            .dom
+                            .ancestor_by_tag(node_id, "form")
+                            .unwrap_or(Dom::ROOT_ID);
+                        let mut stack = vec![scope_root];
+                        while let Some(cur) = stack.pop() {
+                            if let Some(n) = self.dom.get(cur) {
+                                let children = n.children.clone();
+                                if self.dom.tag_name(cur) == Some("input")
+                                    && self
+                                        .dom
+                                        .attr(cur, "type")
+                                        .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                                    && self.dom.attr(cur, "name") == Some(name.as_str())
+                                {
+                                    self.dom.remove_attr(cur, "checked");
+                                }
+                                stack.extend(children);
+                            }
+                        }
+                    }
+                    self.dom.set_attr(node_id, "checked", "checked");
+                    self.recompute();
+                    return Ok(ClickOutcome::DomUpdated);
+                }
+            }
+            Some("select") => {
+                let opts = forms::select_options(&self.dom, node_id);
+                if !opts.is_empty() {
+                    let cur_val = forms::selected_option(&self.dom, node_id)
+                        .map(|(v, _)| v)
+                        .unwrap_or_default();
+                    let cur_idx = opts.iter().position(|(v, _)| v == &cur_val).unwrap_or(0);
+                    let next_val = opts[(cur_idx + 1) % opts.len()].0.clone();
+                    self.dom.set_attr(node_id, "value", &next_val);
+                    self.recompute();
+                    return Ok(ClickOutcome::DomUpdated);
+                }
+            }
+            _ => {}
         }
 
         let anchor_id = if self.dom.tag_name(node_id) == Some("a") {
@@ -361,7 +421,7 @@ impl WebPage {
                 continue;
             }
             let focusable = match self.dom.tag_name(id) {
-                Some("button" | "textarea") => true,
+                Some("button" | "textarea" | "select") => true,
                 Some("input") => !self
                     .dom
                     .attr(id, "type")
@@ -642,7 +702,11 @@ impl WebPage {
                         } else {
                             "textbox"
                         };
-                        let mut actions = vec![String::from("focus"), String::from("set_value")];
+                        let mut actions = if role == "checkbox" || role == "radio" {
+                            vec![String::from("focus"), String::from("click")]
+                        } else {
+                            vec![String::from("focus"), String::from("set_value")]
+                        };
                         if self.dom.ancestor_by_tag(id, "form").is_some() {
                             actions.push(String::from("submit"));
                         }
@@ -678,6 +742,32 @@ impl WebPage {
                         name: forms::accessible_label(&self.dom, id),
                         text: value.clone(),
                         value,
+                        href: String::new(),
+                        focused,
+                        x: lbox.x,
+                        y: lbox.y,
+                        w: lbox.w,
+                        h: lbox.h,
+                        actions,
+                    })
+                }
+                "select" => {
+                    let (val, label) = forms::selected_option(&self.dom, id)
+                        .unwrap_or_else(|| (String::new(), String::new()));
+                    let mut actions = vec![
+                        String::from("focus"),
+                        String::from("click"),
+                        String::from("set_value"),
+                    ];
+                    if self.dom.ancestor_by_tag(id, "form").is_some() {
+                        actions.push(String::from("submit"));
+                    }
+                    Some(WebSemanticNode {
+                        node_id: id,
+                        role: String::from("button"),
+                        name: forms::accessible_label(&self.dom, id),
+                        text: label,
+                        value: val,
                         href: String::new(),
                         focused,
                         x: lbox.x,
