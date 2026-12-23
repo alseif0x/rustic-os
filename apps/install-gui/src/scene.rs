@@ -10,11 +10,12 @@ use crate::{
         NODE_BTN_APP_BROWSER, NODE_BTN_APP_TOOLS, NODE_BTN_APP_WASM, NODE_BTN_AUDIO_TEST,
         NODE_BTN_BACK, NODE_BTN_DISK_BASE, NODE_BTN_INSTALL, NODE_BTN_KEYMAP_ES,
         NODE_BTN_KEYMAP_US, NODE_BTN_LANG_EN, NODE_BTN_LANG_ES, NODE_BTN_NET_OFFLINE,
-        NODE_BTN_NET_PUBLIC, NODE_BTN_NET_TEST, NODE_BTN_NEXT, NODE_BTN_POWEROFF,
-        NODE_BTN_PROFILE_FULL, NODE_BTN_PROFILE_MIN, NODE_BTN_REBOOT, NODE_BTN_THEME_DARK,
-        NODE_BTN_THEME_LIGHT, NODE_BTN_TRY_LIVE, NODE_BTN_TZ_BASE, NODE_HEADING, NODE_INPUT_HOST,
-        NODE_INPUT_KEYTEST, NODE_INPUT_USER, NODE_INPUT_VAULT, NODE_STATUS, NODE_WINDOW,
-        WizardState,
+        NODE_BTN_NET_PUBLIC, NODE_BTN_NET_STATIC_MODE, NODE_BTN_NET_TEST, NODE_BTN_NEXT,
+        NODE_BTN_POWEROFF, NODE_BTN_PROFILE_FULL, NODE_BTN_PROFILE_MIN, NODE_BTN_REBOOT,
+        NODE_BTN_THEME_DARK, NODE_BTN_THEME_LIGHT, NODE_BTN_TRY_LIVE, NODE_BTN_TZ_BASE,
+        NODE_HEADING, NODE_INPUT_HOST, NODE_INPUT_KEYTEST, NODE_INPUT_NET_DNS, NODE_INPUT_NET_GW,
+        NODE_INPUT_NET_IP, NODE_INPUT_NET_MASK, NODE_INPUT_USER, NODE_INPUT_VAULT, NODE_STATUS,
+        NODE_WINDOW, WizardState,
     },
     i18n::{TIMEZONES, step_labels, tr},
 };
@@ -677,15 +678,15 @@ fn render_step_network(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u6
         sb.pal.accent,
     );
 
-    sb.card(x, 204, w, 152);
+    sb.card(x, 204, w, 204);
     sb.cmds.push(cmd_text(
         x + 14,
-        218,
+        216,
         sb.pal.text,
         tr(
             lang,
-            "Politica de Internet para el sistema instalado:",
-            "Internet policy for the installed system:",
+            "Politica de Internet y direccionamiento IPv4:",
+            "Internet policy & IPv4 addressing:",
         ),
     ));
     let pub_col = if state.net_profile == "public_dhcp" {
@@ -702,26 +703,92 @@ fn render_step_network(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u6
         NODE_BTN_NET_PUBLIC,
         "NetPublic",
         tr(lang, "DHCP + HTTPS Publico", "DHCP + Public HTTPS"),
-        (x + 14, 248, 240, 32),
+        (x + 14, 242, 240, 30),
         pub_col,
     );
     sb.add_button(
         NODE_BTN_NET_OFFLINE,
         "NetOffline",
         tr(lang, "Offline / Default-Deny", "Offline / Default-Deny"),
-        (x + 268, 248, 240, 32),
+        (x + 268, 242, 240, 30),
         off_col,
     );
-    sb.cmds.push(cmd_text(
-        x + 14,
-        298,
-        sb.pal.muted,
+    let mode_col = if state.net_mode == "static" {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    let mode_label = if state.net_mode == "static" {
         tr(
             lang,
-            "DHCP + HTTPS carga Root CAs publicas y valida TLS 1.3 con CMOS RTC.",
-            "Public HTTPS loads public Root CAs and validates TLS 1.3 via CMOS RTC.",
-        ),
-    ));
+            "IPv4: Estatica (Clic -> DHCP)",
+            "IPv4: Static (Click -> DHCP)",
+        )
+    } else {
+        tr(
+            lang,
+            "IPv4: DHCP Auto (Clic -> Estatica)",
+            "IPv4: Auto DHCP (Click -> Static)",
+        )
+    };
+    sb.add_button(
+        NODE_BTN_NET_STATIC_MODE,
+        "NetStaticToggle",
+        mode_label,
+        (x + 14, 282, 310, 28),
+        mode_col,
+    );
+    if state.net_mode == "static" {
+        sb.cmds.push(cmd_text(
+            x + 14,
+            318,
+            sb.pal.muted,
+            "IPv4 / Mask / Gateway / DNS:",
+        ));
+        let col_w = (w.saturating_sub(52)) / 4;
+        for (idx, (nid, name, val)) in [
+            (NODE_INPUT_NET_IP, "NetWizardIp", state.static_ip.as_str()),
+            (
+                NODE_INPUT_NET_MASK,
+                "NetWizardMask",
+                state.static_netmask.as_str(),
+            ),
+            (
+                NODE_INPUT_NET_GW,
+                "NetWizardGw",
+                state.static_gateway.as_str(),
+            ),
+            (
+                NODE_INPUT_NET_DNS,
+                "NetWizardDns",
+                state.static_dns.as_str(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ix = x + 14 + (idx as u64) * (col_w + 8);
+            sb.add_input(
+                nid,
+                name,
+                val,
+                val,
+                state.focused_input == nid,
+                (ix, 340, col_w, 28),
+            );
+        }
+    } else {
+        sb.cmds.push(cmd_text(
+            x + 14,
+            326,
+            sb.pal.muted,
+            tr(
+                lang,
+                "DHCP + HTTPS carga Root CAs publicas y valida TLS 1.3 con CMOS RTC.",
+                "Public HTTPS loads public Root CAs and validates TLS 1.3 via CMOS RTC.",
+            ),
+        ));
+    }
 }
 
 fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {

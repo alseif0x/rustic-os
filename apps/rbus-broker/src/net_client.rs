@@ -41,6 +41,7 @@ pub struct NtpTime {
 pub struct NetInfo {
     pub mac: [u8; 6],
     pub ip: [u8; 4],
+    pub netmask: [u8; 4],
     pub gateway: [u8; 4],
     pub dns_server: [u8; 4],
     pub rules: u64,
@@ -65,12 +66,35 @@ pub trait NetBackend {
         Ok(NetInfo {
             mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
             ip: [10, 0, 2, 15],
+            netmask: [255, 255, 255, 0],
             gateway: [10, 0, 2, 2],
             dns_server: [10, 0, 2, 3],
             rules: 0,
             anchors: 0,
             dhcp_acquired: false,
         })
+    }
+    fn set_static(
+        &mut self,
+        ip: [u8; 4],
+        netmask: [u8; 4],
+        gateway: [u8; 4],
+        dns_server: [u8; 4],
+    ) -> Result<NetInfo, NetCallError> {
+        let cur = self.info()?;
+        Ok(NetInfo {
+            mac: cur.mac,
+            ip,
+            netmask,
+            gateway,
+            dns_server,
+            rules: cur.rules,
+            anchors: cur.anchors,
+            dhcp_acquired: false,
+        })
+    }
+    fn dhcp_renew(&mut self) -> Result<NetInfo, NetCallError> {
+        self.info()
     }
     fn set_trust(&mut self, ca_der: &[u8], now_unix_secs: u64) -> Result<(u64, u64), NetCallError>;
     fn allow_egress(
@@ -119,6 +143,8 @@ pub const NET_OP_INFO: u64 = 7;
 pub const NET_OP_EXIT: u64 = 8;
 pub const NET_OP_NTP_QUERY: u64 = 9;
 pub const NET_OP_LIST_EGRESS: u64 = 10;
+pub const NET_OP_SET_STATIC: u64 = 11;
+pub const NET_OP_DHCP_RENEW: u64 = 12;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -429,15 +455,56 @@ mod guest {
             let gw_dns = reply[5];
             let gateway = ((gw_dns & 0xFFFF_FFFF) as u32).to_le_bytes();
             let dns_server = ((gw_dns >> 32) as u32).to_le_bytes();
+            let raw_mask = ((reply[6] >> 32) as u32).to_le_bytes();
+            let netmask = if raw_mask == [0, 0, 0, 0] {
+                [255, 255, 255, 0]
+            } else {
+                raw_mask
+            };
             Ok(NetInfo {
                 mac,
                 ip,
+                netmask,
                 gateway,
                 dns_server,
                 rules: reply[3],
                 anchors: reply[4],
-                dhcp_acquired: reply[6] != 0,
+                dhcp_acquired: (reply[6] & 1) != 0,
             })
+        }
+
+        fn set_static(
+            &mut self,
+            ip: [u8; 4],
+            netmask: [u8; 4],
+            gateway: [u8; 4],
+            dns_server: [u8; 4],
+        ) -> Result<NetInfo, NetCallError> {
+            let reply = self.rpc(
+                [
+                    NET_OP_SET_STATIC,
+                    pack_ipv4(ip),
+                    pack_ipv4(netmask),
+                    pack_ipv4(gateway),
+                    pack_ipv4(dns_server),
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            self.info()
+        }
+
+        fn dhcp_renew(&mut self) -> Result<NetInfo, NetCallError> {
+            let reply = self.rpc([NET_OP_DHCP_RENEW, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            self.info()
         }
 
         fn set_trust(

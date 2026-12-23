@@ -76,33 +76,49 @@ const fn extended_set1_to_evdev(code: u8) -> Option<u16> {
     }
 }
 
-/// Decoded 3-byte PS/2 auxiliary mouse packet with screen-oriented deltas (`dy > 0` moves down).
+/// Decoded 3-byte (standard) or 4-byte (IntelliMouse) PS/2 auxiliary mouse packet
+/// with screen-oriented deltas (`dy > 0` moves down; `dz > 0` scrolls up matching Linux `REL_WHEEL`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ps2MousePacket {
     pub dx: i32,
     pub dy: i32,
+    pub dz: i32,
     pub left: bool,
     pub right: bool,
     pub middle: bool,
 }
 
-/// Incremental 3-byte PS/2 standard auxiliary mouse packet decoder.
+/// Incremental 3-byte standard or 4-byte Microsoft IntelliMouse PS/2 mouse packet decoder.
 ///
 /// Validates bit 3 (`0x08`) synchronization on byte 0 so lost bytes self-resync
-/// cleanly, sign-extends 9-bit X/Y deltas, negates Y into screen coordinates, and
-/// drops overflow packets (`0x40`/`0x80`).
+/// cleanly, sign-extends 9-bit X/Y deltas, negates Y into screen coordinates,
+/// negates IntelliMouse signed Z-byte into Linux `REL_WHEEL` polarity (`+` up / `-` down),
+/// and drops overflow packets (`0x40`/`0x80`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ps2MouseDecoder {
     phase: u8,
-    bytes: [u8; 3],
+    intellimouse: bool,
+    bytes: [u8; 4],
 }
 
 impl Ps2MouseDecoder {
     pub const fn new() -> Self {
         Self {
             phase: 0,
-            bytes: [0; 3],
+            intellimouse: false,
+            bytes: [0; 4],
         }
+    }
+
+    /// Enables or disables 4-byte Microsoft IntelliMouse (Device ID `0x03`) scroll-wheel decoding.
+    pub fn set_intellimouse(&mut self, enabled: bool) {
+        self.intellimouse = enabled;
+        self.phase = 0;
+    }
+
+    /// Returns whether 4-byte IntelliMouse scroll-wheel decoding is active.
+    pub const fn is_intellimouse(&self) -> bool {
+        self.intellimouse
     }
 
     /// Resets packet framing state back to byte 0.
@@ -127,34 +143,51 @@ impl Ps2MouseDecoder {
                 self.phase = 2;
                 None
             }
-            _ => {
+            2 => {
                 self.bytes[2] = byte;
-                self.phase = 0;
-                let flags = self.bytes[0];
-                // Drop hardware overflow packets to avoid wild cursor jumps.
-                if (flags & 0xC0) != 0 {
+                if self.intellimouse {
+                    self.phase = 3;
                     return None;
                 }
-                let raw_x = if (flags & 0x10) != 0 {
-                    i32::from(self.bytes[1]) - 256
-                } else {
-                    i32::from(self.bytes[1])
-                };
-                let raw_y = if (flags & 0x20) != 0 {
-                    i32::from(self.bytes[2]) - 256
-                } else {
-                    i32::from(self.bytes[2])
-                };
-                Some(Ps2MousePacket {
-                    dx: raw_x,
-                    // PS/2 Y axis is positive upward; evdev/screen Y is positive downward.
-                    dy: -raw_y,
-                    left: (flags & 0x01) != 0,
-                    right: (flags & 0x02) != 0,
-                    middle: (flags & 0x04) != 0,
-                })
+                self.phase = 0;
+                self.decode_packet(0)
+            }
+            _ => {
+                self.bytes[3] = byte;
+                self.phase = 0;
+                // IntelliMouse byte 3 is signed 8-bit where +1 = scroll down, -1 = scroll up.
+                // Negate to match Linux evdev `REL_WHEEL` (+1 = scroll up, -1 = scroll down).
+                let dz = -i32::from(byte as i8);
+                self.decode_packet(dz)
             }
         }
+    }
+
+    fn decode_packet(&self, dz: i32) -> Option<Ps2MousePacket> {
+        let flags = self.bytes[0];
+        // Drop hardware overflow packets to avoid wild cursor jumps.
+        if (flags & 0xC0) != 0 {
+            return None;
+        }
+        let raw_x = if (flags & 0x10) != 0 {
+            i32::from(self.bytes[1]) - 256
+        } else {
+            i32::from(self.bytes[1])
+        };
+        let raw_y = if (flags & 0x20) != 0 {
+            i32::from(self.bytes[2]) - 256
+        } else {
+            i32::from(self.bytes[2])
+        };
+        Some(Ps2MousePacket {
+            dx: raw_x,
+            // PS/2 Y axis is positive upward; evdev/screen Y is positive downward.
+            dy: -raw_y,
+            dz,
+            left: (flags & 0x01) != 0,
+            right: (flags & 0x02) != 0,
+            middle: (flags & 0x04) != 0,
+        })
     }
 }
 
@@ -234,6 +267,7 @@ mod tests {
             Some(Ps2MousePacket {
                 dx: 10,
                 dy: -4,
+                dz: 0,
                 left: true,
                 right: false,
                 middle: false,
@@ -249,6 +283,7 @@ mod tests {
             Some(Ps2MousePacket {
                 dx: -5,
                 dy: 8,
+                dz: 0,
                 left: false,
                 right: true,
                 middle: false,
@@ -259,5 +294,66 @@ mod tests {
         assert_eq!(mouse.feed(0x48), None);
         assert_eq!(mouse.feed(1), None);
         assert_eq!(mouse.feed(1), None);
+    }
+
+    #[test]
+    fn decodes_4byte_intellimouse_scroll_wheel_packets() {
+        let mut mouse = Ps2MouseDecoder::new();
+        assert!(!mouse.is_intellimouse());
+        mouse.set_intellimouse(true);
+        assert!(mouse.is_intellimouse());
+
+        // Scroll wheel down (PS/2 z = +1 -> evdev REL_WHEEL = -1) with simultaneous move dx=+3, dy=0.
+        assert_eq!(mouse.feed(0x08), None);
+        assert_eq!(mouse.feed(3), None);
+        assert_eq!(mouse.feed(0), None);
+        assert_eq!(
+            mouse.feed(1),
+            Some(Ps2MousePacket {
+                dx: 3,
+                dy: 0,
+                dz: -1,
+                left: false,
+                right: false,
+                middle: false,
+            })
+        );
+
+        // Scroll wheel up (PS/2 z = -2 = 0xFE -> evdev REL_WHEEL = +2), middle button held.
+        assert_eq!(mouse.feed(0x08 | 0x04), None);
+        assert_eq!(mouse.feed(0), None);
+        assert_eq!(mouse.feed(0), None);
+        assert_eq!(
+            mouse.feed((-2i8) as u8),
+            Some(Ps2MousePacket {
+                dx: 0,
+                dy: 0,
+                dz: 2,
+                left: false,
+                right: false,
+                middle: true,
+            })
+        );
+
+        // Overflow 4-byte packet is dropped cleanly without losing sync.
+        assert_eq!(mouse.feed(0x88), None);
+        assert_eq!(mouse.feed(0), None);
+        assert_eq!(mouse.feed(0), None);
+        assert_eq!(mouse.feed(1), None);
+        // Next valid packet still decodes properly.
+        assert_eq!(mouse.feed(0x08), None);
+        assert_eq!(mouse.feed(1), None);
+        assert_eq!(mouse.feed(0), None);
+        assert_eq!(
+            mouse.feed(0),
+            Some(Ps2MousePacket {
+                dx: 1,
+                dy: 0,
+                dz: 0,
+                left: false,
+                right: false,
+                middle: false,
+            })
+        );
     }
 }

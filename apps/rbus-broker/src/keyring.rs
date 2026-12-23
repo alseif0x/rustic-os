@@ -548,6 +548,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("tz_offset_min"),
                 Value::Str(format!("{tz_offset_min}")),
             ),
+            (String::from("ntp_synced"), Value::Bool(self.ntp_synced)),
+            (
+                String::from("ntp_offset_secs"),
+                Value::Str(format!("{}", self.ntp_offset_secs)),
+            ),
         ]);
         Ok((None, payload, String::from("service:session")))
     }

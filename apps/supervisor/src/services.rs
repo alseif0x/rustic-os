@@ -3412,7 +3412,7 @@ fn launch_settings_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/settings.elf",
-            args: "win_x=220 win_y=52 win_w=600 win_h=468",
+            args: "win_x=220 win_y=44 win_w=600 win_h=548",
             grants: &grants,
             admin_rbus: false,
         },
@@ -4183,14 +4183,25 @@ fn update_taskbar_status(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0)
         .clamp(-720, 840);
+    let ntp_offset_secs = resp
+        .payload
+        .get("ntp_offset_secs")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
 
     let wall_ns = runtime::time_wall_ns();
     let clock_hhmm = if wall_ns > 0 {
-        let secs = wall_ns / rustic_sdk::time::NANOS_PER_SEC;
-        let local_secs = if tz_offset_min >= 0 {
-            secs.saturating_add((tz_offset_min as u64) * 60)
+        let base_secs = wall_ns / rustic_sdk::time::NANOS_PER_SEC;
+        let synced_secs = if ntp_offset_secs >= 0 {
+            base_secs.saturating_add(ntp_offset_secs as u64)
         } else {
-            secs.saturating_sub(tz_offset_min.unsigned_abs() * 60)
+            base_secs.saturating_sub(ntp_offset_secs.unsigned_abs())
+        };
+        let local_secs = if tz_offset_min >= 0 {
+            synced_secs.saturating_add((tz_offset_min as u64) * 60)
+        } else {
+            synced_secs.saturating_sub(tz_offset_min.unsigned_abs() * 60)
         };
         let dt = rustic_sdk::time::unix_secs_to_utc(local_secs);
         format!("{:02}:{:02}", dt.hour, dt.minute)
@@ -4519,25 +4530,129 @@ fn restore_persisted_system_settings(vfs: &mut VfsStack, rbus: &mut RBusStack) {
 
     if let Ok(raw) = vfs.client.read_to_vec("/etc/net/config.cfg")
         && let Ok(text) = core::str::from_utf8(&raw)
-        && text.lines().any(|l| l.trim() == "profile=public_dhcp")
-        && vfs.client.stat("/etc/ssl/ca-bundle.pem").is_ok()
     {
-        let req = CallRequest {
-            service: String::from("net"),
-            action: String::from("load_trust"),
-            resource: String::from("service:net"),
-            args: vec![
+        let mut net_profile = "";
+        let mut net_mode = "";
+        let mut static_ip = "";
+        let mut static_mask = "";
+        let mut static_gw = "";
+        let mut static_dns = "";
+        let mut ntp_server = "";
+        for line in text.lines().map(str::trim) {
+            if let Some(v) = line.strip_prefix("profile=") {
+                net_profile = v.trim();
+            } else if let Some(v) = line.strip_prefix("mode=") {
+                net_mode = v.trim();
+            } else if let Some(v) = line.strip_prefix("ip=") {
+                static_ip = v.trim();
+            } else if let Some(v) = line.strip_prefix("netmask=") {
+                static_mask = v.trim();
+            } else if let Some(v) = line.strip_prefix("gateway=") {
+                static_gw = v.trim();
+            } else if let Some(v) = line.strip_prefix("dns=") {
+                static_dns = v.trim();
+            } else if let Some(v) = line.strip_prefix("ntp_server=") {
+                ntp_server = v.trim();
+            }
+        }
+        if net_mode == "static"
+            && !static_ip.is_empty()
+            && !static_mask.is_empty()
+            && !static_gw.is_empty()
+            && !static_dns.is_empty()
+        {
+            let mut args = vec![
+                (String::from("ip"), Value::Str(String::from(static_ip))),
                 (
-                    String::from("ca_path"),
-                    Value::Str(String::from("/etc/ssl/ca-bundle.pem")),
+                    String::from("netmask"),
+                    Value::Str(String::from(static_mask)),
                 ),
-                (String::from("epoch_path"), Value::Str(String::from("rtc"))),
-            ],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
+                (String::from("gateway"), Value::Str(String::from(static_gw))),
+                (String::from("dns"), Value::Str(String::from(static_dns))),
+            ];
+            if !ntp_server.is_empty() {
+                args.push((
+                    String::from("ntp_server"),
+                    Value::Str(String::from(ntp_server)),
+                ));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("set_static"),
+                resource: String::from("service:net"),
+                args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&req);
+        }
+        let mapped_profile = match net_profile {
+            "public_dhcp" | "public_web" => Some("public_web"),
+            "strict" => Some("strict"),
+            _ => None,
         };
-        let _ = rbus.client.call(&req);
+        if let Some(prof) = mapped_profile {
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("set_profile"),
+                resource: String::from("service:net"),
+                args: vec![(String::from("profile"), Value::Str(String::from(prof)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&req);
+        }
+        if matches!(net_profile, "public_dhcp" | "public_web")
+            && vfs.client.stat("/etc/ssl/ca-bundle.pem").is_ok()
+        {
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("load_trust"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (
+                        String::from("ca_path"),
+                        Value::Str(String::from("/etc/ssl/ca-bundle.pem")),
+                    ),
+                    (String::from("epoch_path"), Value::Str(String::from("rtc"))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&req);
+        }
+        if !ntp_server.is_empty() && net_profile != "offline" {
+            let allow_req = CallRequest {
+                service: String::from("net"),
+                action: String::from("allow_egress"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (String::from("protocol"), Value::Str(String::from("udp"))),
+                    (String::from("port"), Value::U64(123)),
+                    (String::from("ip"), Value::Str(String::from(ntp_server))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&allow_req);
+            let ntp_req = CallRequest {
+                service: String::from("net"),
+                action: String::from("ntp"),
+                resource: String::from("service:net"),
+                args: vec![(
+                    String::from("server_ip"),
+                    Value::Str(String::from(ntp_server)),
+                )],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&ntp_req);
+        }
     }
 }
 

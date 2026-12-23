@@ -36,10 +36,15 @@ pub const CFG_PORT2_CLOCK_DISABLE: u8 = 0x20;
 pub const CFG_PORT1_TRANSLATION: u8 = 0x40;
 
 /// PS/2 keyboard / auxiliary mouse device commands (`0x60` write).
+pub const DEV_CMD_GET_DEVICE_ID: u8 = 0xF2;
+pub const DEV_CMD_SET_SAMPLE_RATE: u8 = 0xF3;
 pub const DEV_CMD_ENABLE_SCANNING: u8 = 0xF4;
 pub const DEV_CMD_DISABLE_SCANNING: u8 = 0xF5;
 pub const DEV_CMD_SET_DEFAULTS: u8 = 0xF6;
 pub const DEV_REPLY_ACK: u8 = 0xFA;
+
+/// Microsoft IntelliMouse PS/2 Device ID returned by `0xF2` after magic rate `200, 100, 80`.
+pub const DEV_ID_INTELLIMOUSE: u8 = 0x03;
 
 /// IPC wire opcodes (64-byte `[u64; 8]` little-endian messages).
 pub const INPUT_OP_INFO: u64 = 2;

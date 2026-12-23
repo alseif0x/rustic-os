@@ -11,9 +11,24 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["image", "run", "test", "gui", "iso", "vm-install", "vm-boot", "vm-live"],
+        choices=[
+            "image",
+            "run",
+            "test",
+            "gui",
+            "iso",
+            "release",
+            "vm-install",
+            "vm-boot",
+            "vm-live",
+        ],
     )
     parser.add_argument("--mode", choices=MODES, default="ok")
+    parser.add_argument(
+        "--version",
+        default="v1.0",
+        help="release version tag for `release` action (default: v1.0)",
+    )
     parser.add_argument(
         "--format",
         choices=["iso", "img"],
@@ -106,7 +121,8 @@ if __name__ == "__main__":
         parser.error("--vnc-port must be between 5900 and 65535")
     effective_mode = (
         "desktop"
-        if args.action in ("gui", "iso", "vm-install", "vm-boot", "vm-live") and args.mode == "ok"
+        if args.action in ("gui", "iso", "release", "vm-install", "vm-boot", "vm-live")
+        and args.mode == "ok"
         else args.mode
     )
     fixed = args.action == "test" or not memory_supported(effective_mode, args.memory)
@@ -146,6 +162,17 @@ if __name__ == "__main__":
             print(iso_builder.build_live_image(mode=effective_mode, output_path=args.output))
         else:
             print(iso_builder.build_bootable_iso(mode=effective_mode, output_path=args.output))
+    elif args.action == "release":
+        result = iso_builder.build_release_kit(
+            version=args.version,
+            mode=effective_mode,
+            output_dir=args.output,
+        )
+        print(f"Release kit {args.version} verified in {result['output_dir']}:")
+        print(f"  ISO:       {result['iso']}")
+        print(f"  USB IMG:   {result['img']}")
+        print(f"  Checksums: {result['checksums']}")
+        print(f"  Manifest:  {result['manifest']}")
     elif args.action == "vm-install":
         vm_mem = (
             vm_installer.DEFAULT_VM_MEMORY_MIB

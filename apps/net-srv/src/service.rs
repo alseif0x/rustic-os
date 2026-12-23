@@ -224,22 +224,45 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         self.rng.shutdown();
     }
 
+    fn build_info_reply(&self) -> Reply {
+        let cfg = self.stack.config();
+        Reply::info(
+            cfg.mac,
+            cfg.ip,
+            cfg.netmask,
+            self.policy.rules().len() as u64,
+            self.trust_anchors_der.len() as u64,
+            cfg.gateway,
+            self.dns_server,
+            self.dhcp_acquired,
+        )
+    }
+
+    /// Reconfigures the interface to a static IPv4/Netmask/Gateway/Custom DNS setup,
+    /// flushing cached DNS entries so subsequent lookups use the new resolver.
+    pub fn configure_static(
+        &mut self,
+        ip: [u8; 4],
+        netmask: [u8; 4],
+        gateway: [u8; 4],
+        dns: [u8; 4],
+    ) {
+        self.stack.reconfigure(NetConfig {
+            mac: self.nic.mac(),
+            ip,
+            netmask,
+            gateway,
+        });
+        self.dns_server = dns;
+        self.dhcp_acquired = false;
+        self.dns_cache.clear();
+    }
+
     /// Dispatches one decoded IPC [`Request`] (excluding `AttachVmo` and `Exit`)
     /// against this service and an optional attached shared VMO slice.
     pub fn dispatch(&mut self, request: Request, vmo: Option<&mut [u8]>) -> Reply {
         match request {
-            Request::Info => {
-                let cfg = self.stack.config();
-                Reply::info(
-                    cfg.mac,
-                    cfg.ip,
-                    self.policy.rules().len() as u64,
-                    self.trust_anchors_der.len() as u64,
-                    cfg.gateway,
-                    self.dns_server,
-                    self.dhcp_acquired,
-                )
-            }
+            Request::Info => self.build_info_reply(),
             Request::SetTrust {
                 ca_offset,
                 ca_len,
@@ -402,7 +425,15 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 server_ip,
                 server_port,
             } => match self.query_ntp(server_ip, server_port) {
-                Ok(resp) => Reply::ntp_ok(resp.unix_secs, resp.unix_nanos, resp.stratum),
+                Ok(resp) => {
+                    if resp.stratum > 0
+                        && resp.unix_secs >= 1_700_000_000
+                        && let Ok(secs) = i64::try_from(resp.unix_secs)
+                    {
+                        self.now_unix_secs = secs;
+                    }
+                    Reply::ntp_ok(resp.unix_secs, resp.unix_nanos, resp.stratum)
+                }
                 Err(status) => Reply::error(status),
             },
             Request::ListEgress {
@@ -445,6 +476,23 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     self.dns_cache.len() as u64,
                     self.dns_cache_hits,
                 )
+            }
+            Request::SetStatic {
+                ip,
+                netmask,
+                gateway,
+                dns,
+            } => {
+                if ip == [0, 0, 0, 0] || netmask == [0, 0, 0, 0] {
+                    return Reply::error(STATUS_INVALID);
+                }
+                self.configure_static(ip, netmask, gateway, dns);
+                self.build_info_reply()
+            }
+            Request::DhcpRenew => {
+                self.dns_cache.clear();
+                let _ = self.acquire_dhcp_lease();
+                self.build_info_reply()
             }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
         }
@@ -1547,7 +1595,8 @@ mod tests {
         let info = svc.dispatch(Request::Info, None);
         assert_eq!(info.status, STATUS_OK);
         assert_eq!(unpack_ipv4(info.w2), Some([192, 168, 77, 42]));
-        assert_eq!(info.w6, 1);
+        assert_eq!(info.w6 & 1, 1);
+        assert_eq!(((info.w6 >> 32) as u32).to_le_bytes(), [255, 255, 255, 0]);
 
         // 2. Absent DHCP server -> restores static 10.0.2.15/24 fallback cleanly.
         let mut no_dhcp = NetService::new(
@@ -1670,5 +1719,40 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(list_expired.w2, 0);
+    }
+
+    #[test]
+    fn set_static_reconfigures_ipv4_netmask_gateway_custom_dns_and_clears_cache() {
+        let mut svc = NetService::new(MockDnsNic::new(), MockRng::new(), MockClock { ticks: 0 });
+        let rep = svc.dispatch(
+            Request::SetStatic {
+                ip: [192, 168, 50, 10],
+                netmask: [255, 255, 255, 0],
+                gateway: [192, 168, 50, 1],
+                dns: [1, 1, 1, 1],
+            },
+            None,
+        );
+        assert_eq!(rep.status, STATUS_OK);
+        assert_eq!(svc.net_config().ip, [192, 168, 50, 10]);
+        assert_eq!(svc.net_config().netmask, [255, 255, 255, 0]);
+        assert_eq!(svc.net_config().gateway, [192, 168, 50, 1]);
+        assert_eq!(svc.dns_server, [1, 1, 1, 1]);
+        assert!(!svc.dhcp_acquired());
+        assert_eq!(rep.w6 & 1, 0);
+        assert_eq!(((rep.w6 >> 32) as u32).to_le_bytes(), [255, 255, 255, 0]);
+
+        // Zero IP or netmask is rejected cleanly without mutating state.
+        let bad = svc.dispatch(
+            Request::SetStatic {
+                ip: [0, 0, 0, 0],
+                netmask: [255, 255, 255, 0],
+                gateway: [192, 168, 50, 1],
+                dns: [1, 1, 1, 1],
+            },
+            None,
+        );
+        assert_eq!(bad.status, STATUS_INVALID);
+        assert_eq!(svc.net_config().ip, [192, 168, 50, 10]);
     }
 }
