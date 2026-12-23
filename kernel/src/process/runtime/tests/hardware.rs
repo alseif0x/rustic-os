@@ -673,11 +673,13 @@ fn verify_xhci(manager: &mut Manager, memory: &mut Memory) -> (u64, u64, u64, u6
     let usb_net_word = info[7];
     let usb_nets = usb_net_word >> 48;
     assert!(usb_nets >= 1, "expected >= 1 xHCI USB-Ethernet adapter");
-    let expected_usb_mac: u64 = 0x5254_0077_8899;
-    assert_eq!(
-        usb_net_word & 0x0000_FFFF_FFFF_FFFF,
-        expected_usb_mac,
-        "xHCI USB-Ethernet CDC-ECM MAC mismatch"
+    // QEMU 8.2 `hw/usb/dev-network.c` rewrites the guest CDC-ECM MAC first octet
+    // to `0x40` (`40:54:00:77:88:99`) to avoid colliding with the host-side `52:54:...`
+    // address, while QEMU 10.x emits the configured `52:54:00:77:88:99` verbatim.
+    let usb_mac = usb_net_word & 0x0000_FFFF_FFFF_FFFF;
+    assert!(
+        usb_mac == 0x5254_0077_8899 || usb_mac == 0x4054_0077_8899,
+        "xHCI USB-Ethernet CDC-ECM MAC mismatch: {usb_mac:#014x}"
     );
 
     let polled = rpc_call(
