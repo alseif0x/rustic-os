@@ -1852,32 +1852,21 @@ fn poll_usb_hotplug(
         .is_ok()
     {
         vfs.usb_blk_pid = Some(usb.pid);
-        if notify_desktop && let Some(rbus_stack) = rbus {
-            let kib = sectors / 2;
-            let size_label = if kib >= 1024 {
-                format!("{} MiB", kib / 1024)
-            } else {
-                format!("{kib} KiB")
-            };
-            let req = CallRequest {
-                service: String::from("ui"),
-                action: String::from("notify"),
-                resource: String::from("service:ui"),
-                args: vec![
-                    (
-                        String::from("title"),
-                        Value::Str(String::from("USB Drive Mounted")),
-                    ),
-                    (
-                        String::from("body"),
-                        Value::Str(format!("/mnt/usb ({size_label} FAT32 ready)")),
-                    ),
-                ],
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
-            let _ = rbus_stack.client.call(&req);
+        if let Some(rbus_stack) = rbus {
+            set_usb_mounted_status(rbus_stack, true);
+            if notify_desktop {
+                let kib = sectors / 2;
+                let size_label = if kib >= 1024 {
+                    format!("{} MiB", kib / 1024)
+                } else {
+                    format!("{kib} KiB")
+                };
+                notify_desktop_toast(
+                    rbus_stack,
+                    "USB Drive Mounted",
+                    &format!("/mnt/usb ({size_label} FAT32 ready)"),
+                );
+            }
         }
     }
 }
@@ -2949,20 +2938,20 @@ fn launch_files_app(
     pending_rbus: &[PendingRBusChild],
     args: &str,
 ) {
-    let grants = [
+    let (_, home, is_admin) = query_active_session(rbus);
+    let effective_args = if !is_admin && !args.contains("path=") {
+        if args.is_empty() {
+            format!("path={home}")
+        } else {
+            format!("{args} path={home}")
+        }
+    } else {
+        String::from(args)
+    };
+    let mut grants = vec![
         (
             ResourceScope::Service(String::from("ui")),
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Workspace(String::from("/")),
-            ActionMask::READ
-                | ActionMask::WRITE
-                | ActionMask::CREATE
-                | ActionMask::DELETE
-                | ActionMask::SNAPSHOT
-                | ActionMask::ROLLBACK,
             ConfirmationPolicy::None,
         ),
         (
@@ -2976,6 +2965,35 @@ fn launch_files_app(
             ConfirmationPolicy::None,
         ),
     ];
+    if is_admin {
+        grants.push((
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ
+                | ActionMask::WRITE
+                | ActionMask::CREATE
+                | ActionMask::DELETE
+                | ActionMask::SNAPSHOT
+                | ActionMask::ROLLBACK,
+            ConfirmationPolicy::None,
+        ));
+    } else {
+        // Confine standard users strictly to their own `/home/<user>` and `/mnt/usb`.
+        grants.push((
+            ResourceScope::Workspace(home),
+            ActionMask::READ
+                | ActionMask::WRITE
+                | ActionMask::CREATE
+                | ActionMask::DELETE
+                | ActionMask::SNAPSHOT
+                | ActionMask::ROLLBACK,
+            ConfirmationPolicy::None,
+        ));
+        grants.push((
+            ResourceScope::Workspace(String::from("/mnt/usb")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ));
+    }
     spawn_launcher_elf(
         me,
         vfs,
@@ -2984,7 +3002,7 @@ fn launch_files_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/files.elf",
-            args,
+            args: &effective_args,
             grants: &grants,
             admin_rbus: false,
         },
@@ -3094,6 +3112,12 @@ fn launch_settings_app(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
 ) {
+    let (_, _, is_admin) = query_active_session(rbus);
+    let session_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN
+    } else {
+        ActionMask::READ | ActionMask::WRITE
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -3112,7 +3136,7 @@ fn launch_settings_app(
         ),
         (
             ResourceScope::Service(String::from("session")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
+            session_mask,
             ConfirmationPolicy::None,
         ),
         (
@@ -3144,6 +3168,12 @@ fn launch_store_app(
     pending_rbus: &[PendingRBusChild],
     extra_args: &str,
 ) {
+    let (_, _, is_admin) = query_active_session(rbus);
+    let pkg_mask = if is_admin {
+        ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK
+    } else {
+        ActionMask::READ
+    };
     let args = if extra_args.is_empty() {
         String::from("win_x=180 win_y=64 win_w=680 win_h=480")
     } else {
@@ -3157,7 +3187,7 @@ fn launch_store_app(
         ),
         (
             ResourceScope::Service(String::from("pkg")),
-            ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
+            pkg_mask,
             ConfirmationPolicy::None,
         ),
         (
@@ -3203,21 +3233,20 @@ fn launch_editor_gui_app(
         launch_notes_window(rbus);
         return;
     }
+    let (_, home, is_admin) = query_active_session(rbus);
     let args = match path {
         Some(p) if p.starts_with('/') && !p.contains("..") => {
             format!("win_x=160 win_y=72 win_w=660 win_h=460 path={p}")
         }
+        _ if !is_admin => {
+            format!("win_x=160 win_y=72 win_w=660 win_h=460 path={home}/notes.txt")
+        }
         _ => String::from("win_x=160 win_y=72 win_w=660 win_h=460 path=/work/notes.txt"),
     };
-    let grants = [
+    let mut grants = vec![
         (
             ResourceScope::Service(String::from("ui")),
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Workspace(String::from("/")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
             ConfirmationPolicy::None,
         ),
         (
@@ -3226,6 +3255,24 @@ fn launch_editor_gui_app(
             ConfirmationPolicy::None,
         ),
     ];
+    if is_admin {
+        grants.push((
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
+            ConfirmationPolicy::None,
+        ));
+    } else {
+        grants.push((
+            ResourceScope::Workspace(home),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
+            ConfirmationPolicy::None,
+        ));
+        grants.push((
+            ResourceScope::Workspace(String::from("/mnt/usb")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ConfirmationPolicy::None,
+        ));
+    }
     let _ = spawn_launcher_elf(
         me,
         vfs,
@@ -3239,6 +3286,117 @@ fn launch_editor_gui_app(
             admin_rbus: false,
         },
     );
+}
+
+fn query_active_session(rbus: &mut RBusStack) -> (String, String, bool) {
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("status"),
+        resource: String::from("service:session"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let Ok(resp) = rbus.client.call(&req) else {
+        return (String::from("user"), String::from("/home/user"), true);
+    };
+    if resp.status.is_err() {
+        return (String::from("user"), String::from("/home/user"), true);
+    }
+    let user = resp
+        .payload
+        .get("user")
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    let home = resp
+        .payload
+        .get("home")
+        .and_then(Value::as_str)
+        .unwrap_or("/home/user");
+    let is_admin = resp
+        .payload
+        .get("is_admin")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    (String::from(user), String::from(home), is_admin)
+}
+
+fn set_usb_mounted_status(rbus: &mut RBusStack, mounted: bool) {
+    let req = CallRequest {
+        service: String::from("sys"),
+        action: String::from("set_usb_status"),
+        resource: String::from("service:sys"),
+        args: vec![(String::from("mounted"), Value::Bool(mounted))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = rbus.client.call(&req);
+}
+
+fn notify_desktop_toast(rbus: &mut RBusStack, title: &str, body: &str) {
+    let req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("notify"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("title"), Value::Str(String::from(title))),
+            (String::from("body"), Value::Str(String::from(body))),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = rbus.client.call(&req);
+}
+
+fn eject_usb_drive(
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    desktop_session: &mut DesktopSessionState,
+) {
+    if vfs.usb_blk_pid.is_none() {
+        notify_desktop_toast(rbus, "No USB Drive", "No removable USB drive is mounted");
+        return;
+    }
+    match vfs.client.unmount("/mnt/usb") {
+        Ok(()) => {
+            vfs.usb_blk_pid = None;
+            set_usb_mounted_status(rbus, false);
+            update_taskbar_status(rbus, desktop_session, true);
+            notify_desktop_toast(
+                rbus,
+                "USB Drive Ejected",
+                "Safe to remove /mnt/usb (FAT32 synced)",
+            );
+        }
+        Err(rustic_sdk::vfs::VfsError::Busy) => {
+            notify_desktop_toast(rbus, "USB Drive Busy", "Close open files in /mnt/usb first");
+        }
+        Err(_) => {
+            notify_desktop_toast(rbus, "USB Eject Failed", "Could not unmount /mnt/usb");
+        }
+    }
+}
+
+fn terminate_user_desktop_jobs(
+    jobs: &mut Vec<TrackedJob>,
+    rbus: &mut RBusStack,
+    keep_pid: Option<u64>,
+) {
+    let mut kept = Vec::new();
+    for job in jobs.drain(..) {
+        if job.auto_reap && Some(job.pid) != keep_pid {
+            kill_and_reap(job.pid);
+            let _ = rbus
+                .client
+                .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, job.pid));
+        } else {
+            kept.push(job);
+        }
+    }
+    *jobs = kept;
 }
 
 fn query_session_locked(rbus: &mut RBusStack) -> bool {
@@ -3299,6 +3457,21 @@ fn update_taskbar_status(
         .get("vault_unlocked")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let keymap = resp
+        .payload
+        .get("keymap")
+        .and_then(Value::as_str)
+        .unwrap_or("us");
+    let volume = resp
+        .payload
+        .get("volume")
+        .and_then(Value::as_u64)
+        .unwrap_or(80);
+    let usb_mounted = resp
+        .payload
+        .get("usb_mounted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let tz_offset_min = resp
         .payload
         .get("tz_offset_min")
@@ -3321,6 +3494,13 @@ fn update_taskbar_status(
         String::from("--:--")
     };
 
+    let km_tag = if keymap == "es" { "ES" } else { "US" };
+    let vol_tag = if volume == 0 {
+        String::from("MUTE")
+    } else {
+        format!("V{volume}")
+    };
+    let usb_tag = if usb_mounted { "USB | " } else { "" };
     let state_tag = if locked {
         "LOCKED"
     } else if vault_unlocked {
@@ -3328,7 +3508,7 @@ fn update_taskbar_status(
     } else {
         "V:LCK"
     };
-    let status = format!("{user} | {state_tag} | {clock_hhmm}");
+    let status = format!("{user} | {km_tag} | {vol_tag} | {usb_tag}{state_tag} | {clock_hhmm}");
     if !force && status == desktop_session.last_status_text {
         return;
     }
@@ -3451,9 +3631,15 @@ fn poll_sys_control(
             }
             update_taskbar_status(rbus, desktop_session, true);
         } else if sess_ev == "logout" {
+            terminate_user_desktop_jobs(jobs, rbus, None);
+            desktop_session.login_gui_pid = None;
+            desktop_session.login_gate_active = true;
             launch_login_gui_app(me, vfs, rbus, jobs, pending_rbus, desktop_session, "login");
             update_taskbar_status(rbus, desktop_session, true);
         }
+    }
+    if resp.payload.get("eject_usb").and_then(Value::as_bool) == Some(true) {
+        eject_usb_drive(vfs, rbus, desktop_session);
     }
     if let Some(open_path) = resp.payload.get("open_path").and_then(Value::as_str)
         && !open_path.is_empty()
@@ -3700,6 +3886,78 @@ fn poll_and_launch_gui_app(
     }
 
     match app {
+        "keymap" => {
+            let cur_req = CallRequest {
+                service: String::from("ui"),
+                action: String::from("keymap"),
+                resource: String::from("service:ui"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let cur = rbus
+                .client
+                .call(&cur_req)
+                .ok()
+                .and_then(|r| {
+                    r.payload
+                        .get("keymap")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| String::from("us"));
+            let next = if cur == "es" { "us" } else { "es" };
+            let set_req = CallRequest {
+                service: String::from("ui"),
+                action: String::from("keymap"),
+                resource: String::from("service:ui"),
+                args: vec![(String::from("layout"), Value::Str(String::from(next)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&set_req);
+            update_taskbar_status(rbus, desktop_session, true);
+        }
+        "volume" => {
+            let cur_req = CallRequest {
+                service: String::from("audio"),
+                action: String::from("volume"),
+                resource: String::from("service:audio"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let cur = rbus
+                .client
+                .call(&cur_req)
+                .ok()
+                .and_then(|r| r.payload.get("volume").and_then(Value::as_u64))
+                .unwrap_or(80);
+            let next = if cur >= 75 {
+                50
+            } else if cur >= 25 {
+                0
+            } else {
+                100
+            };
+            let set_req = CallRequest {
+                service: String::from("audio"),
+                action: String::from("volume"),
+                resource: String::from("service:audio"),
+                args: vec![(String::from("level"), Value::U64(next))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&set_req);
+            update_taskbar_status(rbus, desktop_session, true);
+        }
+        "eject_usb" => {
+            eject_usb_drive(vfs, rbus, desktop_session);
+        }
         "notes" | "editor" => launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, None),
         "store" => launch_store_app(me, vfs, rbus, jobs, pending_rbus, ""),
         "terminal" => launch_terminal_app(
@@ -3719,19 +3977,24 @@ fn poll_and_launch_gui_app(
             "win_x=120 win_y=64 win_w=620 win_h=440",
         ),
         "guard" => {
-            let _ = spawn_launcher_elf(
-                me,
-                vfs,
-                rbus,
-                jobs,
-                pending_rbus,
-                LauncherSpec {
-                    elf_path: "/bin/approvals.elf",
-                    args: "win_x=180 win_y=72 win_w=600 win_h=430",
-                    grants: &[],
-                    admin_rbus: true,
-                },
-            );
+            let (_, _, is_admin) = query_active_session(rbus);
+            if !is_admin {
+                notify_desktop_toast(rbus, "Admin Required", "Agent Guard requires admin role");
+            } else {
+                let _ = spawn_launcher_elf(
+                    me,
+                    vfs,
+                    rbus,
+                    jobs,
+                    pending_rbus,
+                    LauncherSpec {
+                        elf_path: "/bin/approvals.elf",
+                        args: "win_x=180 win_y=72 win_w=600 win_h=430",
+                        grants: &[],
+                        admin_rbus: true,
+                    },
+                );
+            }
         }
         "ai" => launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
         "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),

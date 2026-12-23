@@ -33,8 +33,8 @@ pub use p256::{ecdsa_p256_verify_der, ecdsa_p256_verify_raw, parse_p256_public_k
 pub use rsa::RsaPublicKey;
 pub use sha512::{Sha512, sha512};
 pub use shadow::{
-    DEFAULT_SHADOW_ROUNDS, SHADOW_VERSION, ShadowEntry, derive_shadow_salt, derive_shadow_verifier,
-    encode_shadow_file, parse_shadow_file,
+    DEFAULT_SHADOW_ROUNDS, SHADOW_VERSION, ShadowEntry, UserRole, derive_shadow_salt,
+    derive_shadow_verifier, encode_shadow_file, parse_shadow_file,
 };
 pub use tls13::Tls13Client;
 pub use x509::{

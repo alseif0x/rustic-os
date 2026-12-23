@@ -415,6 +415,18 @@ mod guest {
             Ok(())
         }
 
+        /// Flushes and safely unmounts a non-root mount point such as `/mnt/usb`
+        /// (bootstrap client only; returns [`VfsError::Busy`] if files remain open).
+        pub fn unmount(&mut self, path: &str) -> Result<(), VfsError> {
+            let (path_offset, path_len) =
+                self.write_slot(INPUT_A_OFF, path, VfsError::InvalidPath)?;
+            self.rpc(RequestPayload::Unmount {
+                path_offset,
+                path_len,
+            })?;
+            Ok(())
+        }
+
         /// Queries filesystem statistics for the mount covering `path`.
         pub fn statfs(&mut self, path: &str) -> Result<FsStats, VfsError> {
             let (path_offset, path_len) =

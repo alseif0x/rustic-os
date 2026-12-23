@@ -729,6 +729,52 @@ fn execute_stage(
             m22_cmds::cmd_whoami(args, rbus, out)?;
             Ok(false)
         }
+        "useradd" => {
+            m22_cmds::cmd_useradd(args, false, rbus, out)?;
+            Ok(false)
+        }
+        "userdel" => {
+            m22_cmds::cmd_userdel(args, false, rbus, out)?;
+            Ok(false)
+        }
+        "sudo" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "sudo: pipelines and redirections are not supported",
+                ));
+            }
+            if args.len() < 2 {
+                return Err(String::from(
+                    "usage: sudo <admin_password> <command> [args...]",
+                ));
+            }
+            let admin_user = m22_cmds::verify_sudo_admin(&args[0], rbus)?;
+            out.extend_from_slice(format!("[sudo] elevated as {admin_user}\n").as_bytes());
+            let sub_cmd = args[1].as_str();
+            let sub_args = &args[2..];
+            match sub_cmd {
+                "useradd" => {
+                    m22_cmds::cmd_useradd(sub_args, true, rbus, out)?;
+                    Ok(false)
+                }
+                "userdel" => {
+                    m22_cmds::cmd_userdel(sub_args, true, rbus, out)?;
+                    Ok(false)
+                }
+                _ => {
+                    let sub_stage = crate::parser::Stage {
+                        argv: args[1..].to_vec(),
+                        stdin_file: None,
+                        stdout_file: None,
+                    };
+                    execute_stage(&sub_stage, stdin, true, state, history, sup, vfs, rbus, out)
+                }
+            }
+        }
+        "eject" => {
+            m22_cmds::cmd_eject(args, rbus, out)?;
+            Ok(false)
+        }
         "keyring" => {
             m22_cmds::cmd_keyring(args, rbus, out)?;
             Ok(false)
@@ -775,6 +821,8 @@ fn write_help(out: &mut Vec<u8>) {
         "  hwdiag [elf] [bg=1]          Launch native Ring-3 Hardware Diagnostics GUI app\n",
         "  date                         Show UTC date/time from hardware CMOS RTC\n",
         "  whoami / passwd              Show active user or update KDF password in /etc/shadow.cfg\n",
+        "  useradd / userdel / sudo     Manage admin/standard users and elevated commands\n",
+        "  eject [/mnt/usb]             Flush and safely unmount removable USB drive\n",
         "  session <status|login|logout|lock|unlock|users>  Manage desktop session auth\n",
         "  install-os                   Install RusticOS (UEFI GPT + FAT32 + RusticFS) to blank disk\n",
         "  poweroff / reboot / exit     Clean ACPI S5 power-off, ACPI reset, or session exit\n",

@@ -451,7 +451,36 @@ fn dispatch_inner(
             let flags = u64::from(unlocked) | (u64::from(exists) << 1);
             Ok((flags, blocks))
         }
+        RequestPayload::Unmount {
+            path_offset,
+            path_len,
+        } => {
+            handle_unmount_request(vfs, client, path_offset, path_len, vmo_buf.as_deref())?;
+            Ok((0, 0))
+        }
     }
+}
+
+/// Flushes and safely unmounts a non-root removable mount point (bootstrap client only).
+pub fn handle_unmount_request(
+    vfs: &mut Vfs,
+    client: ClientId,
+    path_offset: u64,
+    path_len: u64,
+    vmo_buf: Option<&[u8]>,
+) -> Result<(), VfsError> {
+    if client != BOOTSTRAP_CLIENT {
+        return Err(VfsError::Denied);
+    }
+    let raw_path = read_vmo_str(vmo_buf, path_offset, path_len, VfsError::InvalidPath)?;
+    let norm = rustic_vfs::normalize_path(&raw_path)?;
+    if matches!(norm.as_str(), "/" | "/tmp" | "/vault") {
+        return Err(VfsError::Denied);
+    }
+    vfs.sync_path(client, &norm)?;
+    let backend = vfs.unmount(&norm)?;
+    drop(backend);
+    Ok(())
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -1401,5 +1430,92 @@ mod tests {
             validate_mount_fat32_request(BOOTSTRAP_CLIENT, 9, root_off, root_len, Some(&vmo)),
             Err(VfsError::AlreadyExists)
         );
+    }
+
+    #[test]
+    fn unmount_request_enforces_bootstrap_non_root_and_busy_guards() {
+        let mut vfs = test_vfs();
+        vfs.mount("/mnt/usb", Box::new(TmpFs::new(TMPFS_QUOTA_BYTES)))
+            .unwrap();
+        let mut vmo = vec![0u8; 4096];
+
+        // Non-bootstrap clients cannot unmount removable mounts.
+        let (usb_off, usb_len) = put_bytes(&mut vmo, 0, b"/mnt/usb");
+        let denied = dispatch_request(
+            &mut vfs,
+            ClientId(2),
+            VfsRequest {
+                request_id: 1,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(denied, VfsReply::err(1, VfsError::Denied));
+
+        // Core mounts (`/`, `/tmp`, `/vault`) cannot be unmounted via Unmount.
+        for protected in [b"/" as &[u8], b"/tmp", b"/vault"] {
+            let (off, len) = put_bytes(&mut vmo, 64, protected);
+            assert_eq!(
+                handle_unmount_request(&mut vfs, BOOTSTRAP_CLIENT, off, len, Some(&vmo)),
+                Err(VfsError::Denied)
+            );
+        }
+
+        // Open handle inside `/mnt/usb` must block unmount with `Busy`.
+        let fd = vfs
+            .open(
+                BOOTSTRAP_CLIENT,
+                "/mnt/usb/hello.txt",
+                OpenFlags::WRITE | OpenFlags::CREATE,
+            )
+            .unwrap();
+        let busy = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 2,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(busy, VfsReply::err(2, VfsError::Busy));
+
+        // After closing the open file handle, safe unmount flushes and detaches `/mnt/usb`.
+        vfs.close(BOOTSTRAP_CLIENT, fd).unwrap();
+        let ok = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 3,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(ok.status, Ok(()));
+        assert!(!vfs.mount_points().iter().any(|m| m == "/mnt/usb"));
+
+        // Second unmount returns `NotFound`.
+        let again = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 4,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(again, VfsReply::err(4, VfsError::NotFound));
     }
 }
