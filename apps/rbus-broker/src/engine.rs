@@ -1546,6 +1546,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_hw") => self.exec_sys_set_hw(caller, req),
             ("sys", "poll_control") => self.exec_sys_poll_control(caller),
             ("sys", "set_progress") => self.exec_sys_set_progress(caller, req),
+            ("sys", "open_file") => self.exec_sys_open_file(req),
+            ("sys", "set_timezone") => self.exec_sys_set_timezone(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "tone") => self.exec_audio_tone(req),
@@ -1594,6 +1596,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                                 .is_empty()
                             && payload
                                 .get("session_event")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                            && payload
+                                .get("open_path")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .is_empty()

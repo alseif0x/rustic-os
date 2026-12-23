@@ -134,7 +134,7 @@ pub struct DesktopNotification {
 }
 
 /// Locked desktop taskbar launcher buttons rendered on the left side of the status bar.
-pub const LAUNCHER_BUTTONS: [LauncherButton; 6] = [
+pub const LAUNCHER_BUTTONS: [LauncherButton; 7] = [
     LauncherButton {
         id: "terminal",
         label: "Terminal",
@@ -155,7 +155,7 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 6] = [
     },
     LauncherButton {
         id: "notes",
-        label: "Notes",
+        label: "Editor",
         x: 230,
         w: 60,
     },
@@ -171,9 +171,15 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 6] = [
         x: 358,
         w: 40,
     },
+    LauncherButton {
+        id: "store",
+        label: "Store",
+        x: 402,
+        w: 54,
+    },
 ];
 
-const TASKBAR_PILL_START_X: i32 = 406;
+const TASKBAR_PILL_START_X: i32 = 462;
 const TASKBAR_PILL_WIDTH: u32 = 116;
 const TASKBAR_PILL_GAP: i32 = 4;
 

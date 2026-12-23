@@ -598,7 +598,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let username = require_str_arg(req, "username")?.trim();
-        let old_password = optional_str_arg(req, "old_password")?;
+        let old_password = req
+            .arg("old_password")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let new_password = require_str_arg(req, "new_password")?;
         if !valid_ident(username) || username.len() > 32 || new_password.is_empty() {
             return Err(ExecFailure::with_detail(

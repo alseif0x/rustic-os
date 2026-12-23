@@ -261,7 +261,13 @@ impl InstallPlan {
         }
         if matches!(
             filename,
-            "desktop-term.elf" | "files.elf" | "settings.elf" | "installer.elf" | "login-gui.elf"
+            "desktop-term.elf"
+                | "files.elf"
+                | "settings.elf"
+                | "installer.elf"
+                | "login-gui.elf"
+                | "store.elf"
+                | "editor-gui.elf"
         ) {
             return true;
         }

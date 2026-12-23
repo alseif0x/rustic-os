@@ -2630,6 +2630,16 @@ fn launch_files_app(
                 | ActionMask::ROLLBACK,
             ConfirmationPolicy::None,
         ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
     ];
     spawn_launcher_elf(
         me,
@@ -2767,6 +2777,11 @@ fn launch_settings_app(
         ),
         (
             ResourceScope::Service(String::from("session")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
             ActionMask::READ | ActionMask::WRITE,
             ConfirmationPolicy::None,
         ),
@@ -2779,7 +2794,112 @@ fn launch_settings_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/settings.elf",
-            args: "win_x=220 win_y=84 win_w=560 win_h=440",
+            args: "win_x=220 win_y=52 win_w=600 win_h=468",
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn launch_store_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    extra_args: &str,
+) {
+    let args = if extra_args.is_empty() {
+        String::from("win_x=180 win_y=64 win_w=680 win_h=480")
+    } else {
+        format!("win_x=180 win_y=64 win_w=680 win_h=480 {extra_args}")
+    };
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("pkg")),
+            ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/packages")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/etc/pkg")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/store.elf",
+            args: &args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn launch_editor_gui_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    path: Option<&str>,
+) {
+    if vfs.client.stat("/bin/editor-gui.elf").is_err() {
+        launch_notes_window(rbus);
+        return;
+    }
+    let args = match path {
+        Some(p) if p.starts_with('/') && !p.contains("..") => {
+            format!("win_x=160 win_y=72 win_w=660 win_h=460 path={p}")
+        }
+        _ => String::from("win_x=160 win_y=72 win_w=660 win_h=460 path=/work/notes.txt"),
+    };
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/editor-gui.elf",
+            args: &args,
             grants: &grants,
             admin_rbus: false,
         },
@@ -2998,6 +3118,18 @@ fn poll_sys_control(
         } else if sess_ev == "logout" {
             launch_login_gui_app(me, vfs, rbus, jobs, pending_rbus, desktop_session, "login");
             update_taskbar_status(rbus, desktop_session, true);
+        }
+    }
+    if let Some(open_path) = resp.payload.get("open_path").and_then(Value::as_str)
+        && !open_path.is_empty()
+        && !desktop_session.login_gate_active
+        && !query_session_locked(rbus)
+    {
+        if open_path.ends_with(".rpkg") {
+            let arg = format!("pkg={open_path}");
+            launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
+        } else {
+            launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, Some(open_path));
         }
     }
     if resp.payload.get("has_install").and_then(Value::as_bool) == Some(true)
@@ -3233,7 +3365,8 @@ fn poll_and_launch_gui_app(
     }
 
     match app {
-        "notes" => launch_notes_window(rbus),
+        "notes" | "editor" => launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, None),
+        "store" => launch_store_app(me, vfs, rbus, jobs, pending_rbus, ""),
         "terminal" => launch_terminal_app(
             me,
             vfs,

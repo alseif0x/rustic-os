@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Semantic tree and 2D draw-command renderer for `/bin/store.elf`.
+
+use alloc::{format, string::String, vec, vec::Vec};
+use rustic_sdk::rbus::Value;
+
+use crate::app::{
+    MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REFRESH,
+    NODE_BTN_ROLLBACK_SLOT, NODE_BTN_TAB_APPS, NODE_BTN_TAB_SYSTEM, NODE_HEADING,
+    NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_STATUS, NODE_WINDOW,
+    PkgKind, StoreState, StoreTab,
+};
+
+struct Palette {
+    bg: u64,
+    card: u64,
+    row: u64,
+    border: u64,
+    accent: u64,
+    active: u64,
+    warn: u64,
+    danger: u64,
+    input: u64,
+    text: u64,
+    muted: u64,
+    btn_text: u64,
+}
+
+fn palette_for(theme: &str) -> Palette {
+    if theme == "light" {
+        Palette {
+            bg: 0xFFF2_F5FA,
+            card: 0xFFFF_FFFF,
+            row: 0xFFF7_FAFD,
+            border: 0xFFB8_C7DC,
+            accent: 0xFF2B_6CB0,
+            active: 0xFF1F_8A5B,
+            warn: 0xFFA6_6A1E,
+            danger: 0xFFC5_3030,
+            input: 0xFFFF_FFFF,
+            text: 0xFF14_2030,
+            muted: 0xFF4A_607A,
+            btn_text: 0xFFFF_FFFF,
+        }
+    } else {
+        Palette {
+            bg: 0xFF0E_1622,
+            card: 0xFF16_2232,
+            row: 0xFF1C_2A3E,
+            border: 0xFF2E_4663,
+            accent: 0xFF2D_74C4,
+            active: 0xFF24_8256,
+            warn: 0xFFA6_6A1E,
+            danger: 0xFFB8_3B4A,
+            input: 0xFF0A_1018,
+            text: 0xFFEA_F2FB,
+            muted: 0xFF8F_A8C4,
+            btn_text: 0xFFFF_FFFF,
+        }
+    }
+}
+
+fn fit_line(text: &str, max_px: u64) -> String {
+    let max_chars = (max_px / 8) as usize;
+    if max_chars <= 3 || text.chars().count() <= max_chars {
+        return String::from(text);
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node(
+    id: u64,
+    role: &str,
+    name: &str,
+    text: &str,
+    value: &str,
+    focused: bool,
+    bounds: (u64, u64, u64, u64),
+    actions: &[&str],
+    children: &[u64],
+) -> Value {
+    Value::Map(vec![
+        (String::from("id"), Value::U64(id)),
+        (String::from("role"), Value::Str(String::from(role))),
+        (String::from("name"), Value::Str(String::from(name))),
+        (String::from("text"), Value::Str(String::from(text))),
+        (String::from("value"), Value::Str(String::from(value))),
+        (String::from("href"), Value::Str(String::new())),
+        (String::from("focused"), Value::Bool(focused)),
+        (String::from("x"), Value::U64(bounds.0)),
+        (String::from("y"), Value::U64(bounds.1)),
+        (String::from("w"), Value::U64(bounds.2)),
+        (String::from("h"), Value::U64(bounds.3)),
+        (
+            String::from("actions"),
+            Value::List(
+                actions
+                    .iter()
+                    .map(|&a| Value::Str(String::from(a)))
+                    .collect(),
+            ),
+        ),
+        (
+            String::from("children"),
+            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
+        ),
+    ])
+}
+
+fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from(kind))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("w"), Value::U64(w)),
+        (String::from("h"), Value::U64(h)),
+        (String::from("color"), Value::U64(color)),
+    ])
+}
+
+fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("text"))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("color"), Value::U64(color)),
+        (String::from("text"), Value::Str(String::from(text))),
+    ])
+}
+
+pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    let cw = w.saturating_sub(4).max(600);
+    let ch = h.saturating_sub(28).max(400);
+    let pal = palette_for(&state.theme);
+    let pad = 16u64;
+    let card_w = cw.saturating_sub(pad * 2);
+
+    let mut nodes = Vec::new();
+    let mut children = Vec::new();
+    let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
+
+    // Top bar: Title + Tabs + Refresh
+    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 44, pal.card));
+    cmds.push(cmd_rect("fill_rect", 0, 43, cw, 1, pal.border));
+    cmds.push(cmd_text(pad, 14, pal.text, "RusticOS App Store"));
+    children.push(NODE_HEADING);
+    nodes.push(node(
+        NODE_HEADING,
+        "heading",
+        "StoreHeading",
+        "RusticOS App Store",
+        "",
+        false,
+        (pad, 10, 170, 24),
+        &[],
+        &[],
+    ));
+
+    let tab_apps_col = if state.tab == StoreTab::Apps {
+        pal.active
+    } else {
+        pal.accent
+    };
+    let tab_sys_col = if state.tab == StoreTab::SystemAb {
+        pal.active
+    } else {
+        pal.accent
+    };
+
+    children.push(NODE_BTN_TAB_APPS);
+    nodes.push(node(
+        NODE_BTN_TAB_APPS,
+        "button",
+        "TabApps",
+        "Apps & Repo",
+        "",
+        false,
+        (196, 8, 126, 28),
+        &["focus", "click"],
+        &[],
+    ));
+    cmds.push(cmd_rect("fill_rect", 196, 8, 126, 28, tab_apps_col));
+    cmds.push(cmd_rect("border", 196, 8, 126, 28, pal.border));
+    cmds.push(cmd_text(210, 14, pal.btn_text, "Apps & Repo"));
+
+    children.push(NODE_BTN_TAB_SYSTEM);
+    nodes.push(node(
+        NODE_BTN_TAB_SYSTEM,
+        "button",
+        "TabSystem",
+        "System A/B",
+        "",
+        false,
+        (330, 8, 118, 28),
+        &["focus", "click"],
+        &[],
+    ));
+    cmds.push(cmd_rect("fill_rect", 330, 8, 118, 28, tab_sys_col));
+    cmds.push(cmd_rect("border", 330, 8, 118, 28, pal.border));
+    cmds.push(cmd_text(344, 14, pal.btn_text, "System A/B"));
+
+    let refresh_x = cw.saturating_sub(114);
+    children.push(NODE_BTN_REFRESH);
+    nodes.push(node(
+        NODE_BTN_REFRESH,
+        "button",
+        "RefreshStore",
+        "Refresh",
+        "",
+        false,
+        (refresh_x, 8, 98, 28),
+        &["focus", "click"],
+        &[],
+    ));
+    cmds.push(cmd_rect("fill_rect", refresh_x, 8, 98, 28, pal.accent));
+    cmds.push(cmd_rect("border", refresh_x, 8, 98, 28, pal.border));
+    cmds.push(cmd_text(refresh_x + 18, 14, pal.btn_text, "Refresh"));
+
+    match state.tab {
+        StoreTab::Apps => {
+            // Signed HTTPS Repo bar
+            cmds.push(cmd_rect("fill_rect", pad, 56, card_w, 64, pal.card));
+            cmds.push(cmd_rect("border", pad, 56, card_w, 64, pal.border));
+            cmds.push(cmd_text(
+                pad + 12,
+                64,
+                pal.muted,
+                "Signed Ed25519 HTTPS Repository Index (or local /packages/*.rpkg):",
+            ));
+            let repo_in_w = card_w.saturating_sub(24);
+            let repo_focused = state.focused_input == NODE_INPUT_REPO_URL;
+            children.push(NODE_INPUT_REPO_URL);
+            nodes.push(node(
+                NODE_INPUT_REPO_URL,
+                "text_input",
+                "RepoUrlInput",
+                "",
+                &state.repo_url,
+                repo_focused,
+                (pad + 12, 84, repo_in_w, 26),
+                &["focus", "set_value", "submit"],
+                &[],
+            ));
+            cmds.push(cmd_rect(
+                "fill_rect",
+                pad + 12,
+                84,
+                repo_in_w,
+                26,
+                pal.input,
+            ));
+            cmds.push(cmd_rect(
+                "border",
+                pad + 12,
+                84,
+                repo_in_w,
+                26,
+                if repo_focused { pal.accent } else { pal.border },
+            ));
+            cmds.push(cmd_text(
+                pad + 20,
+                90,
+                pal.text,
+                &fit_line(&state.repo_url, repo_in_w.saturating_sub(16)),
+            ));
+
+            // Package list card
+            let list_y = 132u64;
+            let list_h = ch.saturating_sub(list_y + 42).max(160);
+            cmds.push(cmd_rect("fill_rect", pad, list_y, card_w, list_h, pal.card));
+            cmds.push(cmd_rect("border", pad, list_y, card_w, list_h, pal.border));
+            cmds.push(cmd_text(
+                pad + 12,
+                list_y + 10,
+                pal.text,
+                &format!(
+                    "Packages ({}) — Ed25519 Verified + CoW Atomic Rollback",
+                    state.items.len()
+                ),
+            ));
+            cmds.push(cmd_rect(
+                "fill_rect",
+                pad,
+                list_y + 30,
+                card_w,
+                1,
+                pal.border,
+            ));
+
+            if state.items.is_empty() {
+                cmds.push(cmd_text(
+                    pad + 14,
+                    list_y + 46,
+                    pal.muted,
+                    "No signed packages found yet. Click Refresh or place .rpkg in /packages.",
+                ));
+            } else {
+                for (idx, item) in state.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
+                    let ry = list_y + 38 + (idx as u64) * 38;
+                    if ry + 34 > list_y + list_h {
+                        break;
+                    }
+                    let rw = card_w.saturating_sub(24);
+                    cmds.push(cmd_rect("fill_rect", pad + 12, ry, rw, 32, pal.row));
+                    cmds.push(cmd_rect("border", pad + 12, ry, rw, 32, pal.border));
+
+                    let (tag, btn_label, btn_col) = match item.kind {
+                        PkgKind::Installed => ("Installed", "Rollback", pal.warn),
+                        PkgKind::RepoAvailable => ("HTTPS Repo", "Install", pal.active),
+                        PkgKind::LocalArchive => ("Local .rpkg", "Install", pal.active),
+                    };
+                    let info = format!("{} v{}  [{}]", item.name, item.version, tag);
+                    cmds.push(cmd_text(
+                        pad + 20,
+                        ry + 8,
+                        pal.text,
+                        &fit_line(&info, rw.saturating_sub(126)),
+                    ));
+
+                    let bx = pad + 12 + rw.saturating_sub(104);
+                    let btn_id = NODE_ROW_ACTION_BASE + idx as u64;
+                    children.push(btn_id);
+                    nodes.push(node(
+                        btn_id,
+                        "button",
+                        &format!("PkgAction_{}", item.name),
+                        btn_label,
+                        &item.source,
+                        false,
+                        (bx, ry + 3, 98, 26),
+                        &["focus", "click"],
+                        &[],
+                    ));
+                    cmds.push(cmd_rect("fill_rect", bx, ry + 3, 98, 26, btn_col));
+                    cmds.push(cmd_rect("border", bx, ry + 3, 98, 26, pal.border));
+                    cmds.push(cmd_text(bx + 14, ry + 8, pal.btn_text, btn_label));
+                }
+            }
+        }
+        StoreTab::SystemAb => {
+            // A/B System Slots card
+            cmds.push(cmd_rect("fill_rect", pad, 58, card_w, 134, pal.card));
+            cmds.push(cmd_rect("border", pad, 58, card_w, 134, pal.border));
+            cmds.push(cmd_text(
+                pad + 14,
+                70,
+                pal.text,
+                "Atomic A/B System Slots (RusticFS CoW + Ed25519 Verified)",
+            ));
+            let health_str = if state.slots.health_confirmed {
+                "HEALTHY (confirmed)"
+            } else {
+                "PENDING HEALTH CONFIRMATION"
+            };
+            cmds.push(cmd_text(
+                pad + 14,
+                98,
+                pal.text,
+                &format!(
+                    "Active Slot: {}   |   OS Version: {}   |   Pending: {}",
+                    state.slots.active_slot, state.slots.active_version, state.slots.pending_slot
+                ),
+            ));
+            cmds.push(cmd_text(
+                pad + 14,
+                124,
+                if state.slots.health_confirmed {
+                    pal.active
+                } else {
+                    pal.warn
+                },
+                &format!(
+                    "Health Status: {}   (upgrade_seq={})",
+                    health_str, state.slots.upgrade_seq
+                ),
+            ));
+            cmds.push(cmd_text(
+                pad + 14,
+                150,
+                pal.muted,
+                &fit_line(
+                    &format!("Rollback CoW Snapshot: {}", state.slots.rollback_snapshot),
+                    card_w.saturating_sub(28),
+                ),
+            ));
+
+            // Upgrade Controls Card
+            cmds.push(cmd_rect("fill_rect", pad, 206, card_w, 152, pal.card));
+            cmds.push(cmd_rect("border", pad, 206, card_w, 152, pal.border));
+            cmds.push(cmd_text(
+                pad + 14,
+                218,
+                pal.text,
+                "Apply Signed System Update (.rpkg) to Inactive Slot:",
+            ));
+            let up_in_w = card_w.saturating_sub(28);
+            let up_focused = state.focused_input == NODE_INPUT_UPGRADE_PATH;
+            children.push(NODE_INPUT_UPGRADE_PATH);
+            nodes.push(node(
+                NODE_INPUT_UPGRADE_PATH,
+                "text_input",
+                "UpgradePathInput",
+                "",
+                &state.upgrade_path,
+                up_focused,
+                (pad + 14, 246, up_in_w, 28),
+                &["focus", "set_value", "submit"],
+                &[],
+            ));
+            cmds.push(cmd_rect("fill_rect", pad + 14, 246, up_in_w, 28, pal.input));
+            cmds.push(cmd_rect(
+                "border",
+                pad + 14,
+                246,
+                up_in_w,
+                28,
+                if up_focused { pal.accent } else { pal.border },
+            ));
+            cmds.push(cmd_text(
+                pad + 22,
+                253,
+                pal.text,
+                &fit_line(&state.upgrade_path, up_in_w.saturating_sub(16)),
+            ));
+
+            children.push(NODE_BTN_APPLY_UPGRADE);
+            nodes.push(node(
+                NODE_BTN_APPLY_UPGRADE,
+                "button",
+                "ApplyUpgrade",
+                "Apply A/B Upgrade",
+                "",
+                false,
+                (pad + 14, 294, 178, 32),
+                &["focus", "click"],
+                &[],
+            ));
+            cmds.push(cmd_rect("fill_rect", pad + 14, 294, 178, 32, pal.active));
+            cmds.push(cmd_rect("border", pad + 14, 294, 178, 32, pal.border));
+            cmds.push(cmd_text(pad + 28, 302, pal.btn_text, "Apply A/B Upgrade"));
+
+            children.push(NODE_BTN_CONFIRM_HEALTH);
+            nodes.push(node(
+                NODE_BTN_CONFIRM_HEALTH,
+                "button",
+                "ConfirmHealth",
+                "Confirm Healthy",
+                "",
+                false,
+                (pad + 204, 294, 156, 32),
+                &["focus", "click"],
+                &[],
+            ));
+            cmds.push(cmd_rect("fill_rect", pad + 204, 294, 156, 32, pal.accent));
+            cmds.push(cmd_rect("border", pad + 204, 294, 156, 32, pal.border));
+            cmds.push(cmd_text(pad + 218, 302, pal.btn_text, "Confirm Healthy"));
+
+            children.push(NODE_BTN_ROLLBACK_SLOT);
+            nodes.push(node(
+                NODE_BTN_ROLLBACK_SLOT,
+                "button",
+                "RollbackSlot",
+                "Rollback Slot",
+                "",
+                false,
+                (pad + 372, 294, 146, 32),
+                &["focus", "click"],
+                &[],
+            ));
+            cmds.push(cmd_rect("fill_rect", pad + 372, 294, 146, 32, pal.danger));
+            cmds.push(cmd_rect("border", pad + 372, 294, 146, 32, pal.border));
+            cmds.push(cmd_text(pad + 388, 302, pal.btn_text, "Rollback Slot"));
+        }
+    }
+
+    // Bottom status bar
+    let status_y = ch.saturating_sub(28);
+    children.push(NODE_STATUS);
+    nodes.push(node(
+        NODE_STATUS,
+        "label",
+        "StoreStatus",
+        &state.status_line,
+        "",
+        false,
+        (pad, status_y, card_w, 20),
+        &[],
+        &[],
+    ));
+    cmds.push(cmd_text(
+        pad,
+        status_y,
+        if state.status_is_error {
+            pal.danger
+        } else {
+            pal.muted
+        },
+        &fit_line(&state.status_line, card_w),
+    ));
+
+    let mut all_nodes = Vec::with_capacity(nodes.len() + 1);
+    all_nodes.push(node(
+        NODE_WINDOW,
+        "window",
+        "RusticOS App Store",
+        "",
+        "",
+        false,
+        (0, 0, cw, ch),
+        &[],
+        &children,
+    ));
+    all_nodes.extend(nodes);
+    (all_nodes, cmds)
+}

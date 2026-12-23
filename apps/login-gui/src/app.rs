@@ -336,7 +336,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             }
 
             match (node_id, action) {
-                (NODE_INPUT_USER, "focus") if state.mode == LoginMode::Login => {
+                (NODE_INPUT_USER, "focus" | "click") if state.mode == LoginMode::Login => {
                     state.focused_input = NODE_INPUT_USER;
                 }
                 (NODE_INPUT_USER, "set_value") if state.mode == LoginMode::Login => {
@@ -346,7 +346,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                 (NODE_INPUT_USER, "submit") => {
                     state.focused_input = NODE_INPUT_PASS;
                 }
-                (NODE_INPUT_PASS, "focus") => {
+                (NODE_INPUT_PASS, "focus" | "click") => {
                     state.focused_input = NODE_INPUT_PASS;
                 }
                 (NODE_INPUT_PASS, "set_value") => {

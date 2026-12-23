@@ -271,15 +271,18 @@ pub fn cmd_passwd(
             ));
         }
     };
+    let mut call_args = vec![
+        (String::from("username"), Value::Str(username.clone())),
+        (String::from("new_password"), Value::Str(new_password)),
+    ];
+    if !old_password.is_empty() {
+        call_args.push((String::from("old_password"), Value::Str(old_password)));
+    }
     let req = CallRequest {
         service: String::from("session"),
         action: String::from("set_password"),
         resource: String::from("service:session"),
-        args: vec![
-            (String::from("username"), Value::Str(username.clone())),
-            (String::from("old_password"), Value::Str(old_password)),
-            (String::from("new_password"), Value::Str(new_password)),
-        ],
+        args: call_args,
         expected_version: None,
         idempotency_key: None,
         confirmed: false,
