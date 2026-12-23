@@ -52,6 +52,7 @@ members = [
     "apps/hwdiag",
     "apps/wasm-run",
     "apps/installer",
+    "apps/install-gui",
     "tools/xtask",
     "tools/mkfs",
 ]

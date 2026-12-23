@@ -6,10 +6,14 @@
 extern crate alloc;
 
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rustic_installer::{
-    install::{InstallError, LiveEntry, LiveKind, LiveSource, ProgressSink, install_rusticos},
+    install::{
+        InstallError, InstallPlan, LiveEntry, LiveKind, LiveSource, ProgressSink,
+        install_rusticos_with_plan,
+    },
     target_blk::{CachedTargetDisk, IpcTargetDisk},
 };
 use rustic_sdk::{
@@ -85,6 +89,13 @@ impl LiveSource for VfsLiveSource {
     fn exists(&mut self, path: &str) -> bool {
         self.vfs.stat(path).is_ok()
     }
+
+    fn report_progress(&mut self, percent: u64, line: &str) {
+        let entry = format!("{percent}|{line}\n");
+        let _ = self
+            .vfs
+            .write_all("/tmp/install-progress.txt", entry.as_bytes(), false);
+    }
 }
 
 /// Entry point for `/bin/installer.elf`.
@@ -110,14 +121,21 @@ fn run(vfs_ep: u64, target_blk_ep: u64, target_blk_pid: u64) -> u64 {
     };
 
     let mut source = VfsLiveSource { vfs };
+    let plan = source
+        .read_file("/tmp/install-plan.cfg")
+        .ok()
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .map(|text| InstallPlan::parse(&text))
+        .unwrap_or_default();
     let mut disk = CachedTargetDisk::new(raw_target);
-    let rc = match install_rusticos(&mut disk, &mut source, &mut console) {
+    let rc = match install_rusticos_with_plan(&mut disk, &mut source, &plan, &mut console) {
         Ok(_) => {
             console
                 .log("Installation complete! Eject the ISO and power on from the installed disk.");
             0
         }
         Err(err) => {
+            source.report_progress(0, &format!("FAILED ({err:?})"));
             console.log(&format!("installer: FAILED ({err:?})"));
             4
         }

@@ -49,6 +49,7 @@ STANDALONE_APPS = (
     "hwdiag",
     "wasm-run",
     "installer",
+    "install-gui",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

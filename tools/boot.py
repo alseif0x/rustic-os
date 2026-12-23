@@ -11,7 +11,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["image", "run", "test", "gui", "iso", "vm-install", "vm-boot"],
+        choices=["image", "run", "test", "gui", "iso", "vm-install", "vm-boot", "vm-live"],
     )
     parser.add_argument("--mode", choices=MODES, default="ok")
     parser.add_argument(
@@ -30,7 +30,24 @@ if __name__ == "__main__":
         "--disk-mib",
         type=int,
         default=vm_installer.DEFAULT_DISK_MIB,
-        help="blank target virtual disk size in MiB for `vm-install` (default: 256)",
+        help="blank target virtual disk size in MiB for `vm-install` / `vm-live` (default: 256)",
+    )
+    parser.add_argument(
+        "--extra-disk-mib",
+        type=int,
+        default=None,
+        help="optional second blank disk size in MiB for `vm-live` multi-disk testing",
+    )
+    parser.add_argument(
+        "--extra-bus",
+        choices=["ahci", "nvme", "virtio"],
+        default="nvme",
+        help="bus for the optional second blank disk in `vm-live` (default: nvme)",
+    )
+    parser.add_argument(
+        "--wizard",
+        action="store_true",
+        help="run automated end-to-end 7-step graphical installer verification in `vm-install`",
     )
     parser.add_argument(
         "--gui",
@@ -85,15 +102,19 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 1 <= args.timeout <= 120:
         parser.error("timeout must be between 1 and 120 seconds")
-    if args.action == "gui" and not 5900 <= args.vnc_port <= 65535:
+    if args.action in ("gui", "vm-boot", "vm-live") and not 5900 <= args.vnc_port <= 65535:
         parser.error("--vnc-port must be between 5900 and 65535")
     effective_mode = (
         "desktop"
-        if args.action in ("gui", "iso", "vm-install", "vm-boot") and args.mode == "ok"
+        if args.action in ("gui", "iso", "vm-install", "vm-boot", "vm-live") and args.mode == "ok"
         else args.mode
     )
     fixed = args.action == "test" or not memory_supported(effective_mode, args.memory)
-    if args.action not in ("vm-install", "vm-boot") and args.memory != DEFAULT_MEMORY_MIB and fixed:
+    if (
+        args.action not in ("vm-install", "vm-boot", "vm-live")
+        and args.memory != DEFAULT_MEMORY_MIB
+        and fixed
+    ):
         parser.error(
             f"--memory {args.memory} is not available for `{args.action} --mode {effective_mode}`; "
             "use tools/memory_profiles_test.py or `run --mode ok|block-*|shell`"
@@ -131,30 +152,57 @@ if __name__ == "__main__":
             if args.memory == DEFAULT_MEMORY_MIB
             else args.memory
         )
-        disk_path, _ = vm_installer.install_from_iso_in_vm(
-            iso_path=args.output,
-            disk_path=args.disk,
-            disk_mib=args.disk_mib,
-            bus=args.bus,
-            memory_mib=vm_mem,
-            timeout=max(args.timeout, 90.0),
-        )
-        vm_installer.verify_installed_disk_boot(
-            disk_path,
-            bus=args.bus,
-            memory_mib=vm_mem,
-            timeout=max(args.timeout, 60.0),
-        )
-        if args.gui:
-            raise SystemExit(
-                vm_installer.launch_installed_vm_gui(
-                    disk_path,
-                    bus=args.bus,
-                    display=args.display,
-                    vnc_port=args.vnc_port,
-                    memory_mib=vm_mem,
-                )
+        if args.wizard:
+            vm_installer.verify_graphical_wizard_install(
+                iso_path=args.output,
+                disk_dir=args.disk,
+                memory_mib=vm_mem,
+                timeout=max(args.timeout, 120.0),
             )
+        else:
+            disk_path, _ = vm_installer.install_from_iso_in_vm(
+                iso_path=args.output,
+                disk_path=args.disk,
+                disk_mib=args.disk_mib,
+                bus=args.bus,
+                memory_mib=vm_mem,
+                timeout=max(args.timeout, 90.0),
+            )
+            vm_installer.verify_installed_disk_boot(
+                disk_path,
+                bus=args.bus,
+                memory_mib=vm_mem,
+                timeout=max(args.timeout, 60.0),
+            )
+            if args.gui:
+                raise SystemExit(
+                    vm_installer.launch_installed_vm_gui(
+                        disk_path,
+                        bus=args.bus,
+                        display=args.display,
+                        vnc_port=args.vnc_port,
+                        memory_mib=vm_mem,
+                    )
+                )
+    elif args.action == "vm-live":
+        vm_mem = (
+            vm_installer.DEFAULT_VM_MEMORY_MIB
+            if args.memory == DEFAULT_MEMORY_MIB
+            else args.memory
+        )
+        raise SystemExit(
+            vm_installer.launch_live_wizard_gui(
+                iso_path=args.output,
+                disk_path=args.disk,
+                disk_mib=args.disk_mib,
+                bus=args.bus,
+                extra_disk_mib=args.extra_disk_mib,
+                extra_bus=args.extra_bus,
+                display=args.display,
+                vnc_port=args.vnc_port,
+                memory_mib=vm_mem,
+            )
+        )
     elif args.action == "vm-boot":
         vm_mem = (
             vm_installer.DEFAULT_VM_MEMORY_MIB

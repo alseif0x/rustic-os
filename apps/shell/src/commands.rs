@@ -316,12 +316,55 @@ fn execute_stage(
                 String::from("date: unavailable (no RTC)\n")
             } else {
                 let secs = wall_ns / rustic_sdk::time::NANOS_PER_SEC;
-                format!(
-                    "{} (epoch={secs})\n",
-                    rustic_sdk::time::format_utc_iso8601(secs)
-                )
+                let utc = rustic_sdk::time::format_utc_iso8601(secs);
+                let mut tz_name: Option<String> = None;
+                let mut tz_offset_min: i64 = 0;
+                if vfs.available()
+                    && let Ok(raw) = vfs.read_to_vec("/etc/settings.cfg")
+                    && let Ok(text) = core::str::from_utf8(&raw)
+                {
+                    for cfg_line in text.lines().map(str::trim) {
+                        if let Some(v) = cfg_line.strip_prefix("timezone=")
+                            && !v.is_empty()
+                        {
+                            tz_name = Some(String::from(v));
+                        } else if let Some(v) = cfg_line.strip_prefix("tz_offset_min=")
+                            && let Ok(mins) = v.parse::<i64>()
+                        {
+                            tz_offset_min = mins.clamp(-720, 840);
+                        }
+                    }
+                }
+                if let Some(tz) = tz_name {
+                    let local_secs = if tz_offset_min >= 0 {
+                        secs.saturating_add((tz_offset_min as u64) * 60)
+                    } else {
+                        secs.saturating_sub((tz_offset_min.unsigned_abs()) * 60)
+                    };
+                    let local = rustic_sdk::time::format_utc_iso8601(local_secs);
+                    let local_no_z = local.strip_suffix('Z').unwrap_or(&local);
+                    format!("{local_no_z} {tz} (UTC {utc}, epoch={secs})\n")
+                } else {
+                    format!("{utc} (epoch={secs})\n")
+                }
             };
             out.extend_from_slice(line.as_bytes());
+            Ok(false)
+        }
+        "hostname" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: hostname"));
+            }
+            let name = if vfs.available()
+                && let Ok(raw) = vfs.read_to_vec("/etc/hostname")
+                && let Ok(text) = core::str::from_utf8(&raw)
+                && let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty())
+            {
+                String::from(first)
+            } else {
+                String::from("rustic-os")
+            };
+            out.extend_from_slice(format!("{name}\n").as_bytes());
             Ok(false)
         }
         "mem" => {

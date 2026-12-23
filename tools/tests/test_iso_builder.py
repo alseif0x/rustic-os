@@ -111,8 +111,13 @@ class IsoBuilderTests(unittest.TestCase):
         self.assertIn("ide-hd,drive=hd0,bus=ide.1,bootindex=2", ahci_args)
         nvme_args = vm_installer.target_disk_qemu_args("/tmp/disk.raw", bus="nvme", bootindex=1)
         self.assertIn("nvme,serial=rusticpc0,drive=hd0,bootindex=1", nvme_args)
+        nvme2_args = vm_installer.target_disk_qemu_args(
+            "/tmp/disk2.raw", bus="nvme", bootindex=3, index=1
+        )
+        self.assertIn("nvme,serial=rusticpc1,drive=hd1,bootindex=3", nvme2_args)
         cd_args = vm_installer.cdrom_qemu_args("/tmp/rustic-os.iso", bootindex=1)
         self.assertIn("ide-cd,drive=cd0,bus=ide.0,bootindex=1", cd_args)
+        self.assertIn("apps=install-gui", iso_builder.LIVE_AUTOSTART_CFG)
 
 
 if __name__ == "__main__":

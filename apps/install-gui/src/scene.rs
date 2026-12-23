@@ -1,0 +1,1098 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Semantic tree and 2D draw-command renderer for the 7-step RusticOS Installer GUI.
+
+use alloc::{format, string::String, vec, vec::Vec};
+use rustic_sdk::rbus::Value;
+
+use crate::{
+    app::{
+        NODE_BTN_AI_CONFIRM, NODE_BTN_AI_OFF, NODE_BTN_AI_RO, NODE_BTN_APP_AI,
+        NODE_BTN_APP_BROWSER, NODE_BTN_APP_TOOLS, NODE_BTN_APP_WASM, NODE_BTN_AUDIO_TEST,
+        NODE_BTN_BACK, NODE_BTN_DISK_BASE, NODE_BTN_INSTALL, NODE_BTN_KEYMAP_ES,
+        NODE_BTN_KEYMAP_US, NODE_BTN_LANG_EN, NODE_BTN_LANG_ES, NODE_BTN_NET_OFFLINE,
+        NODE_BTN_NET_PUBLIC, NODE_BTN_NET_TEST, NODE_BTN_NEXT, NODE_BTN_POWEROFF,
+        NODE_BTN_PROFILE_FULL, NODE_BTN_PROFILE_MIN, NODE_BTN_REBOOT, NODE_BTN_THEME_DARK,
+        NODE_BTN_THEME_LIGHT, NODE_BTN_TRY_LIVE, NODE_BTN_TZ_BASE, NODE_HEADING, NODE_INPUT_HOST,
+        NODE_INPUT_KEYTEST, NODE_INPUT_USER, NODE_INPUT_VAULT, NODE_STATUS, NODE_WINDOW,
+        WizardState,
+    },
+    i18n::{TIMEZONES, step_labels, tr},
+};
+
+struct Palette {
+    bg: u64,
+    sidebar: u64,
+    card: u64,
+    border: u64,
+    accent: u64,
+    active: u64,
+    danger: u64,
+    input: u64,
+    text: u64,
+    muted: u64,
+    btn_text: u64,
+    bar_bg: u64,
+}
+
+fn palette_for(theme: &str) -> Palette {
+    if theme == "light" {
+        Palette {
+            bg: 0xFFF3_F6FA,
+            sidebar: 0xFFE5_ECF5,
+            card: 0xFFFF_FFFF,
+            border: 0xFFB8_C7DC,
+            accent: 0xFF2B_6CB0,
+            active: 0xFF1F_8A5B,
+            danger: 0xFFC5_3030,
+            input: 0xFFF8_FAFC,
+            text: 0xFF14_2030,
+            muted: 0xFF4A_607A,
+            btn_text: 0xFFFF_FFFF,
+            bar_bg: 0xFFD2_DFEE,
+        }
+    } else {
+        Palette {
+            bg: 0xFF0F_1722,
+            sidebar: 0xFF13_1E2D,
+            card: 0xFF18_2536,
+            border: 0xFF2E_4663,
+            accent: 0xFF2D_74C4,
+            active: 0xFF24_8256,
+            danger: 0xFFB8_3B4A,
+            input: 0xFF0C_121B,
+            text: 0xFFEA_F2FB,
+            muted: 0xFF8F_A8C4,
+            btn_text: 0xFFFF_FFFF,
+            bar_bg: 0xFF22_3347,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node(
+    id: u64,
+    role: &str,
+    name: &str,
+    text: &str,
+    value: &str,
+    focused: bool,
+    bounds: (u64, u64, u64, u64),
+    actions: &[&str],
+    children: &[u64],
+) -> Value {
+    Value::Map(vec![
+        (String::from("id"), Value::U64(id)),
+        (String::from("role"), Value::Str(String::from(role))),
+        (String::from("name"), Value::Str(String::from(name))),
+        (String::from("text"), Value::Str(String::from(text))),
+        (String::from("value"), Value::Str(String::from(value))),
+        (String::from("href"), Value::Str(String::new())),
+        (String::from("focused"), Value::Bool(focused)),
+        (String::from("x"), Value::U64(bounds.0)),
+        (String::from("y"), Value::U64(bounds.1)),
+        (String::from("w"), Value::U64(bounds.2)),
+        (String::from("h"), Value::U64(bounds.3)),
+        (
+            String::from("actions"),
+            Value::List(
+                actions
+                    .iter()
+                    .map(|&a| Value::Str(String::from(a)))
+                    .collect(),
+            ),
+        ),
+        (
+            String::from("children"),
+            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
+        ),
+    ])
+}
+
+fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from(kind))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("w"), Value::U64(w)),
+        (String::from("h"), Value::U64(h)),
+        (String::from("color"), Value::U64(color)),
+    ])
+}
+
+fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("text"))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("color"), Value::U64(color)),
+        (String::from("text"), Value::Str(String::from(text))),
+    ])
+}
+
+struct SceneBuilder {
+    nodes: Vec<Value>,
+    child_ids: Vec<u64>,
+    cmds: Vec<Value>,
+    pal: Palette,
+}
+
+impl SceneBuilder {
+    fn new(theme: &str) -> Self {
+        Self {
+            nodes: Vec::new(),
+            child_ids: Vec::new(),
+            cmds: Vec::new(),
+            pal: palette_for(theme),
+        }
+    }
+
+    fn add_button(
+        &mut self,
+        id: u64,
+        name: &str,
+        label: &str,
+        bounds: (u64, u64, u64, u64),
+        bg_color: u64,
+    ) {
+        self.child_ids.push(id);
+        self.nodes.push(node(
+            id,
+            "button",
+            name,
+            label,
+            "",
+            false,
+            bounds,
+            &["focus", "click"],
+            &[],
+        ));
+        self.cmds.push(cmd_rect(
+            "fill_rect",
+            bounds.0,
+            bounds.1,
+            bounds.2,
+            bounds.3,
+            bg_color,
+        ));
+        self.cmds.push(cmd_rect(
+            "border",
+            bounds.0,
+            bounds.1,
+            bounds.2,
+            bounds.3,
+            self.pal.border,
+        ));
+        self.cmds.push(cmd_text(
+            bounds.0 + 10,
+            bounds.1 + 7,
+            self.pal.btn_text,
+            label,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_input(
+        &mut self,
+        id: u64,
+        name: &str,
+        display_val: &str,
+        raw_val: &str,
+        focused: bool,
+        bounds: (u64, u64, u64, u64),
+    ) {
+        self.child_ids.push(id);
+        self.nodes.push(node(
+            id,
+            "text_input",
+            name,
+            "",
+            raw_val,
+            focused,
+            bounds,
+            &["focus", "set_value", "submit"],
+            &[],
+        ));
+        self.cmds.push(cmd_rect(
+            "fill_rect",
+            bounds.0,
+            bounds.1,
+            bounds.2,
+            bounds.3,
+            self.pal.input,
+        ));
+        let border_col = if focused {
+            self.pal.accent
+        } else {
+            self.pal.border
+        };
+        self.cmds.push(cmd_rect(
+            "border", bounds.0, bounds.1, bounds.2, bounds.3, border_col,
+        ));
+        self.cmds.push(cmd_text(
+            bounds.0 + 8,
+            bounds.1 + 7,
+            self.pal.text,
+            display_val,
+        ));
+    }
+
+    fn card(&mut self, x: u64, y: u64, w: u64, h: u64) {
+        self.cmds
+            .push(cmd_rect("fill_rect", x, y, w, h, self.pal.card));
+        self.cmds
+            .push(cmd_rect("border", x, y, w, h, self.pal.border));
+    }
+}
+
+/// Builds `(nodes, draw_cmds)` for the current wizard step and window dimensions.
+pub fn build_scene(state: &WizardState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    let cw = w.saturating_sub(4).max(700);
+    let ch = h.saturating_sub(28).max(460);
+    let sidebar_w = 192u64;
+    let main_x = sidebar_w + 16;
+    let main_w = cw.saturating_sub(main_x + 16);
+    let lang = state.lang;
+
+    let mut sb = SceneBuilder::new(&state.theme);
+    sb.cmds.push(cmd_rect("fill_rect", 0, 0, cw, ch, sb.pal.bg));
+
+    // Left sidebar with 7-step progress indicator.
+    sb.cmds
+        .push(cmd_rect("fill_rect", 0, 0, sidebar_w, ch, sb.pal.sidebar));
+    sb.cmds.push(cmd_rect(
+        "fill_rect",
+        sidebar_w - 1,
+        0,
+        1,
+        ch,
+        sb.pal.border,
+    ));
+    sb.cmds
+        .push(cmd_text(14, 16, sb.pal.accent, "RusticOS Setup"));
+    sb.cmds.push(cmd_text(
+        14,
+        36,
+        sb.pal.muted,
+        tr(lang, "Asistente UEFI", "UEFI Installer"),
+    ));
+
+    let labels = step_labels(lang);
+    for (idx, label) in labels.iter().enumerate() {
+        let sy = 70 + (idx as u64) * 38;
+        let is_cur = idx == state.step;
+        let is_done = idx < state.step || state.install_state == "done";
+        if is_cur {
+            sb.cmds.push(cmd_rect(
+                "fill_rect",
+                8,
+                sy - 4,
+                sidebar_w - 16,
+                28,
+                sb.pal.accent,
+            ));
+        }
+        let prefix = if is_done && !is_cur { "[ok] " } else { "" };
+        let col = if is_cur {
+            sb.pal.btn_text
+        } else if is_done {
+            sb.pal.active
+        } else {
+            sb.pal.muted
+        };
+        sb.cmds
+            .push(cmd_text(14, sy + 2, col, &format!("{prefix}{label}")));
+    }
+
+    // Header + status labels.
+    let step_title = labels[state.step.min(6)];
+    sb.child_ids.push(NODE_HEADING);
+    sb.nodes.push(node(
+        NODE_HEADING,
+        "heading",
+        "StepHeading",
+        step_title,
+        "",
+        false,
+        (main_x, 16, main_w, 24),
+        &[],
+        &[],
+    ));
+    sb.cmds.push(cmd_text(main_x, 18, sb.pal.text, step_title));
+
+    match state.step {
+        0 => render_step_language(&mut sb, state, main_x, main_w),
+        1 => render_step_keyboard_theme(&mut sb, state, main_x, main_w),
+        2 => render_step_timezone(&mut sb, state, main_x, main_w),
+        3 => render_step_network(&mut sb, state, main_x, main_w),
+        4 => render_step_hardware_apps(&mut sb, state, main_x, main_w),
+        5 => render_step_disk_account(&mut sb, state, main_x, main_w),
+        _ => render_step_summary_install(&mut sb, state, main_x, main_w),
+    }
+
+    // Footer status line + navigation buttons.
+    let footer_y = ch.saturating_sub(54);
+    sb.cmds.push(cmd_rect(
+        "fill_rect",
+        main_x,
+        footer_y - 10,
+        main_w,
+        1,
+        sb.pal.border,
+    ));
+    sb.child_ids.push(NODE_STATUS);
+    sb.nodes.push(node(
+        NODE_STATUS,
+        "label",
+        "StatusLine",
+        &state.status_line,
+        "",
+        false,
+        (main_x, footer_y - 28, main_w, 18),
+        &[],
+        &[],
+    ));
+    sb.cmds.push(cmd_text(
+        main_x,
+        footer_y - 28,
+        sb.pal.muted,
+        &state.status_line,
+    ));
+
+    let running = state.install_state == "running";
+    if !running && state.install_state != "done" {
+        sb.add_button(
+            NODE_BTN_TRY_LIVE,
+            "TryLive",
+            tr(lang, "Probar Live", "Try Live"),
+            (main_x, footer_y, 132, 32),
+            sb.pal.card,
+        );
+        // Re-draw text in readable foreground on neutral card button.
+        sb.cmds.push(cmd_text(
+            main_x + 10,
+            footer_y + 7,
+            sb.pal.text,
+            tr(lang, "Probar Live", "Try Live"),
+        ));
+    }
+
+    if state.step > 0 && !running && state.install_state != "done" {
+        sb.add_button(
+            NODE_BTN_BACK,
+            "Back",
+            tr(lang, "< Atras", "< Back"),
+            (cw.saturating_sub(268), footer_y, 114, 32),
+            sb.pal.accent,
+        );
+    }
+    if state.step < 6 && !running {
+        sb.add_button(
+            NODE_BTN_NEXT,
+            "Next",
+            tr(lang, "Siguiente >", "Next >"),
+            (cw.saturating_sub(144), footer_y, 128, 32),
+            sb.pal.active,
+        );
+    }
+
+    let mut all_nodes = Vec::with_capacity(sb.nodes.len() + 1);
+    all_nodes.push(node(
+        NODE_WINDOW,
+        "window",
+        "RusticOS Installer",
+        "",
+        "",
+        false,
+        (0, 0, cw, ch),
+        &[],
+        &sb.child_ids,
+    ));
+    all_nodes.extend(sb.nodes);
+    (all_nodes, sb.cmds)
+}
+
+fn render_step_language(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
+    let lang = state.lang;
+    sb.card(x, 54, w, 140);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        68,
+        sb.pal.text,
+        tr(
+            lang,
+            "Bienvenido al instalador de RusticOS",
+            "Welcome to the RusticOS Installer",
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        96,
+        sb.pal.muted,
+        tr(
+            lang,
+            "Elige tu idioma. Podras configurar teclado, zona horaria,",
+            "Choose your language. Next you will configure keyboard, timezone,",
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        118,
+        sb.pal.muted,
+        tr(
+            lang,
+            "Internet, drivers, apps, disco GPT y cifrado /vault.",
+            "Internet, drivers, apps, GPT disk, and /vault encryption.",
+        ),
+    ));
+
+    let es_col = if lang == crate::i18n::Lang::Es {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    let en_col = if lang == crate::i18n::Lang::En {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    sb.add_button(
+        NODE_BTN_LANG_ES,
+        "LangEs",
+        "Espanol (ES)",
+        (x + 14, 148, 170, 32),
+        es_col,
+    );
+    sb.add_button(
+        NODE_BTN_LANG_EN,
+        "LangEn",
+        "English (EN)",
+        (x + 198, 148, 170, 32),
+        en_col,
+    );
+
+    sb.card(x, 212, w, 130);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        226,
+        sb.pal.text,
+        tr(
+            lang,
+            "Hardware detectado en este PC:",
+            "Detected hardware on this PC:",
+        ),
+    ));
+    let disk_count = state.disks.len();
+    sb.cmds.push(cmd_text(
+        x + 14,
+        254,
+        sb.pal.muted,
+        &format!(
+            "{}: {} | {}: {}",
+            tr(lang, "Discos", "Disks"),
+            disk_count,
+            tr(lang, "Pantalla", "Display"),
+            state.display_info
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        278,
+        sb.pal.muted,
+        &format!(
+            "Red: {} | Audio: {} | Input: {}",
+            state.net_drv, state.audio_drv, state.input_drv
+        ),
+    ));
+}
+
+fn render_step_keyboard_theme(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
+    let lang = state.lang;
+    sb.card(x, 54, w, 166);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        68,
+        sb.pal.text,
+        tr(
+            lang,
+            "Distribucion de teclado (se aplica en vivo):",
+            "Keyboard layout (applied live):",
+        ),
+    ));
+    let es_col = if state.keymap == "es" {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    let us_col = if state.keymap == "us" {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    sb.add_button(
+        NODE_BTN_KEYMAP_ES,
+        "KeymapEs",
+        "Espanol (ISO-ES)",
+        (x + 14, 96, 176, 32),
+        es_col,
+    );
+    sb.add_button(
+        NODE_BTN_KEYMAP_US,
+        "KeymapUs",
+        "English (US ANSI)",
+        (x + 204, 96, 184, 32),
+        us_col,
+    );
+    sb.cmds.push(cmd_text(
+        x + 14,
+        142,
+        sb.pal.muted,
+        tr(
+            lang,
+            "Prueba tu teclado aqui (n, acentos, simbolos):",
+            "Test your keyboard here:",
+        ),
+    ));
+    let shown = if state.key_test.is_empty() {
+        tr(lang, "Escribe aqui para probar...", "Type here to test...")
+    } else {
+        &state.key_test
+    };
+    sb.add_input(
+        NODE_INPUT_KEYTEST,
+        "KeyTestInput",
+        shown,
+        &state.key_test,
+        true,
+        (x + 14, 168, w.saturating_sub(28), 32),
+    );
+
+    sb.card(x, 236, w, 112);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        250,
+        sb.pal.text,
+        tr(
+            lang,
+            "Tema visual del escritorio (se aplica en vivo):",
+            "Desktop visual theme (applied live):",
+        ),
+    ));
+    let dark_col = if state.theme == "dark" {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    let light_col = if state.theme == "light" {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    sb.add_button(
+        NODE_BTN_THEME_DARK,
+        "ThemeDark",
+        tr(lang, "Oscuro (Dark)", "Dark Theme"),
+        (x + 14, 282, 176, 32),
+        dark_col,
+    );
+    sb.add_button(
+        NODE_BTN_THEME_LIGHT,
+        "ThemeLight",
+        tr(lang, "Claro (Light)", "Light Theme"),
+        (x + 204, 282, 176, 32),
+        light_col,
+    );
+}
+
+fn render_step_timezone(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
+    let lang = state.lang;
+    sb.card(x, 54, w, 300);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        68,
+        sb.pal.text,
+        tr(
+            lang,
+            "Selecciona tu zona horaria (persistida en /etc/timezone):",
+            "Select your timezone (saved to /etc/timezone):",
+        ),
+    ));
+    for (idx, tz) in TIMEZONES.iter().enumerate() {
+        let col_idx = (idx % 2) as u64;
+        let row_idx = (idx / 2) as u64;
+        let bx = x + 14 + col_idx * 274;
+        let by = 104 + row_idx * 48;
+        let bg = if state.tz_index == idx {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        };
+        sb.add_button(
+            NODE_BTN_TZ_BASE + idx as u64,
+            tz.id,
+            tz.label,
+            (bx, by, 260, 34),
+            bg,
+        );
+    }
+    let cur = TIMEZONES[state.tz_index.min(TIMEZONES.len() - 1)];
+    sb.cmds.push(cmd_text(
+        x + 14,
+        266,
+        sb.pal.muted,
+        &format!(
+            "{}: {} (offset={} min)",
+            tr(lang, "Seleccionada", "Selected"),
+            cur.id,
+            cur.offset_min
+        ),
+    ));
+}
+
+fn render_step_network(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
+    let lang = state.lang;
+    sb.card(x, 54, w, 134);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        68,
+        sb.pal.text,
+        tr(lang, "Estado de red detectado:", "Detected network status:"),
+    ));
+    sb.cmds
+        .push(cmd_text(x + 14, 96, sb.pal.muted, &state.net_status));
+    sb.add_button(
+        NODE_BTN_NET_TEST,
+        "TestNet",
+        tr(lang, "Comprobar Red / DHCP", "Test Network / DHCP"),
+        (x + 14, 132, 220, 32),
+        sb.pal.accent,
+    );
+
+    sb.card(x, 204, w, 152);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        218,
+        sb.pal.text,
+        tr(
+            lang,
+            "Politica de Internet para el sistema instalado:",
+            "Internet policy for the installed system:",
+        ),
+    ));
+    let pub_col = if state.net_profile == "public_dhcp" {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    let off_col = if state.net_profile == "offline" {
+        sb.pal.active
+    } else {
+        sb.pal.accent
+    };
+    sb.add_button(
+        NODE_BTN_NET_PUBLIC,
+        "NetPublic",
+        tr(lang, "DHCP + HTTPS Publico", "DHCP + Public HTTPS"),
+        (x + 14, 248, 240, 32),
+        pub_col,
+    );
+    sb.add_button(
+        NODE_BTN_NET_OFFLINE,
+        "NetOffline",
+        tr(lang, "Offline / Default-Deny", "Offline / Default-Deny"),
+        (x + 268, 248, 240, 32),
+        off_col,
+    );
+    sb.cmds.push(cmd_text(
+        x + 14,
+        298,
+        sb.pal.muted,
+        tr(
+            lang,
+            "DHCP + HTTPS carga Root CAs publicas y valida TLS 1.3 con CMOS RTC.",
+            "Public HTTPS loads public Root CAs and validates TLS 1.3 via CMOS RTC.",
+        ),
+    ));
+}
+
+fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
+    let lang = state.lang;
+    sb.card(x, 54, w, 92);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        66,
+        sb.pal.text,
+        &format!(
+            "Drivers: Net={} | Audio={} | Input={}",
+            state.net_drv, state.audio_drv, state.input_drv
+        ),
+    ));
+    sb.add_button(
+        NODE_BTN_AUDIO_TEST,
+        "TestAudio",
+        tr(lang, "Probar Sonido", "Test Audio"),
+        (x + 14, 98, 168, 30),
+        sb.pal.accent,
+    );
+
+    sb.card(x, 158, w, 134);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        170,
+        sb.pal.text,
+        tr(lang, "Aplicaciones a instalar:", "Applications to install:"),
+    ));
+    sb.add_button(
+        NODE_BTN_PROFILE_FULL,
+        "ProfileFull",
+        tr(lang, "Perfil Completo", "Full Suite"),
+        (x + 14, 196, 164, 28),
+        if state.profile == "full" {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+    sb.add_button(
+        NODE_BTN_PROFILE_MIN,
+        "ProfileMin",
+        tr(lang, "Perfil Minimo", "Minimal"),
+        (x + 188, 196, 148, 28),
+        if state.profile == "minimal" {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+
+    let toggle = |flag: bool, lbl: &str| {
+        if flag {
+            format!("[x] {lbl}")
+        } else {
+            format!("[ ] {lbl}")
+        }
+    };
+    sb.add_button(
+        NODE_BTN_APP_BROWSER,
+        "ToggleBrowser",
+        &toggle(state.app_browser, tr(lang, "Navegador", "Browser")),
+        (x + 14, 238, 132, 30),
+        if state.app_browser {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+    sb.add_button(
+        NODE_BTN_APP_AI,
+        "ToggleAi",
+        &toggle(state.app_ai, "IA Copilot"),
+        (x + 154, 238, 132, 30),
+        if state.app_ai {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+    sb.add_button(
+        NODE_BTN_APP_WASM,
+        "ToggleWasm",
+        &toggle(state.app_wasm, "Wasm/WASI"),
+        (x + 294, 238, 132, 30),
+        if state.app_wasm {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+    sb.add_button(
+        NODE_BTN_APP_TOOLS,
+        "ToggleTools",
+        &toggle(state.app_tools, tr(lang, "Herramientas", "Tools")),
+        (x + 434, 238, 140, 30),
+        if state.app_tools {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+
+    sb.card(x, 304, w, 78);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        314,
+        sb.pal.text,
+        tr(
+            lang,
+            "Politica de autonomia IA por defecto (ADR-0002):",
+            "Default AI autonomy policy (ADR-0002):",
+        ),
+    ));
+    sb.add_button(
+        NODE_BTN_AI_CONFIRM,
+        "AiConfirm",
+        tr(lang, "Confirmar escrituras", "Confirm Writes"),
+        (x + 14, 340, 196, 30),
+        if state.ai_policy == "confirm" {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+    sb.add_button(
+        NODE_BTN_AI_RO,
+        "AiReadOnly",
+        tr(lang, "Solo lectura", "Read-Only"),
+        (x + 220, 340, 150, 30),
+        if state.ai_policy == "readonly" {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+    sb.add_button(
+        NODE_BTN_AI_OFF,
+        "AiOff",
+        tr(lang, "Desactivada", "Disabled"),
+        (x + 380, 340, 140, 30),
+        if state.ai_policy == "off" {
+            sb.pal.active
+        } else {
+            sb.pal.accent
+        },
+    );
+}
+
+fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
+    let lang = state.lang;
+    sb.card(x, 54, w, 128);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        66,
+        sb.pal.text,
+        tr(
+            lang,
+            "Selecciona el disco destino (UEFI GPT: 64 MiB EFI + RusticFS):",
+            "Select target disk (UEFI GPT: 64 MiB EFI + RusticFS):",
+        ),
+    ));
+    if state.disks.is_empty() {
+        sb.cmds.push(cmd_text(
+            x + 14,
+            100,
+            sb.pal.danger,
+            tr(
+                lang,
+                "No se detectaron discos duros libres (SATA/NVMe/VirtIO).",
+                "No free hard disks detected (SATA/NVMe/VirtIO).",
+            ),
+        ));
+    } else {
+        for (idx, disk) in state.disks.iter().take(3).enumerate() {
+            let bx = x + 14 + (idx as u64) * 188;
+            let bg = if state.selected_disk == idx {
+                sb.pal.active
+            } else {
+                sb.pal.accent
+            };
+            let label = format!("{} ({} MiB)", disk.driver.to_ascii_uppercase(), disk.mib);
+            sb.add_button(
+                NODE_BTN_DISK_BASE + idx as u64,
+                &format!("Disk_{}", disk.driver),
+                &label,
+                (bx, 96, 178, 34),
+                bg,
+            );
+        }
+        let sel = &state.disks[state.selected_disk.min(state.disks.len() - 1)];
+        let root_mib = sel.mib.saturating_sub(66).min(256);
+        sb.cmds.push(cmd_text(
+            x + 14,
+            146,
+            sb.pal.muted,
+            &format!(
+                "GPT: [Part 1: 64 MiB FAT32 EFI A/B] + [Part 2: {} MiB RusticFS CoW]",
+                root_mib
+            ),
+        ));
+    }
+
+    sb.card(x, 196, w, 196);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        208,
+        sb.pal.text,
+        tr(
+            lang,
+            "Nombre del equipo, usuario y cifrado /vault (ChaCha20-Poly1305):",
+            "Hostname, user account, and /vault encryption (ChaCha20-Poly1305):",
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        238,
+        sb.pal.muted,
+        tr(lang, "Equipo (hostname):", "Hostname:"),
+    ));
+    sb.add_input(
+        NODE_INPUT_HOST,
+        "HostnameInput",
+        &state.hostname,
+        &state.hostname,
+        state.focused_input == NODE_INPUT_HOST,
+        (x + 186, 232, 260, 28),
+    );
+    sb.cmds.push(cmd_text(
+        x + 14,
+        278,
+        sb.pal.muted,
+        tr(lang, "Usuario:", "Username:"),
+    ));
+    sb.add_input(
+        NODE_INPUT_USER,
+        "UsernameInput",
+        &state.username,
+        &state.username,
+        state.focused_input == NODE_INPUT_USER,
+        (x + 186, 272, 260, 28),
+    );
+    sb.cmds.push(cmd_text(
+        x + 14,
+        318,
+        sb.pal.muted,
+        tr(lang, "Clave /vault (opc.):", "/vault pass (opt.):"),
+    ));
+    let masked = if state.vault_pass.is_empty() {
+        String::from(tr(lang, "(vacio = sin cifrar)", "(empty = skip)"))
+    } else {
+        "*".repeat(state.vault_pass.len().min(24))
+    };
+    sb.add_input(
+        NODE_INPUT_VAULT,
+        "VaultPassInput",
+        &masked,
+        &state.vault_pass,
+        state.focused_input == NODE_INPUT_VAULT,
+        (x + 186, 312, 260, 28),
+    );
+    sb.cmds.push(cmd_text(
+        x + 14,
+        356,
+        sb.pal.muted,
+        tr(
+            lang,
+            "La clave nunca se guarda en texto claro; crea /var/vault.rfsenc real.",
+            "Passphrase is never saved in plaintext; creates real /var/vault.rfsenc.",
+        ),
+    ));
+}
+
+fn render_step_summary_install(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
+    let lang = state.lang;
+    let tz = TIMEZONES[state.tz_index.min(TIMEZONES.len() - 1)];
+    let disk_desc = state
+        .disks
+        .get(state.selected_disk)
+        .map(|d| format!("{} ({} MiB)", d.driver.to_ascii_uppercase(), d.mib))
+        .unwrap_or_else(|| String::from("auto"));
+
+    sb.card(x, 54, w, 174);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        68,
+        sb.pal.text,
+        tr(lang, "Resumen de la instalacion:", "Installation summary:"),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        96,
+        sb.pal.muted,
+        &format!(
+            "Idioma/Lang: {} | Teclado/Key: {} | Tema: {}",
+            state.lang.code(),
+            state.keymap,
+            state.theme
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        120,
+        sb.pal.muted,
+        &format!("Zona/TZ: {} | Red/Net: {}", tz.id, state.net_profile),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        144,
+        sb.pal.muted,
+        &format!(
+            "Disco: {} | Equipo: {} | Usuario: {}",
+            disk_desc, state.hostname, state.username
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        168,
+        sb.pal.muted,
+        &format!(
+            "Apps: {} | IA: {} | /vault: {}",
+            state.apps_summary(),
+            state.ai_policy,
+            if state.vault_pass.is_empty() {
+                "off"
+            } else {
+                "ChaCha20-Poly1305"
+            }
+        ),
+    ));
+
+    // Action / progress card.
+    sb.card(x, 242, w, 146);
+    let bar_x = x + 14;
+    let bar_w = w.saturating_sub(28);
+    let fill_w = (bar_w * state.install_percent.min(100)) / 100;
+    sb.cmds.push(cmd_text(
+        bar_x,
+        254,
+        sb.pal.text,
+        &format!(
+            "{}: {}% ({})",
+            tr(lang, "Progreso", "Progress"),
+            state.install_percent,
+            state.install_state
+        ),
+    ));
+    sb.cmds
+        .push(cmd_rect("fill_rect", bar_x, 280, bar_w, 22, sb.pal.bar_bg));
+    if fill_w > 0 {
+        sb.cmds
+            .push(cmd_rect("fill_rect", bar_x, 280, fill_w, 22, sb.pal.active));
+    }
+    sb.cmds
+        .push(cmd_rect("border", bar_x, 280, bar_w, 22, sb.pal.border));
+    sb.cmds
+        .push(cmd_text(bar_x, 310, sb.pal.muted, &state.install_message));
+
+    if state.install_state == "idle" || state.install_state == "failed" {
+        sb.add_button(
+            NODE_BTN_INSTALL,
+            "InstallNow",
+            tr(lang, "Borrar disco e Instalar", "Erase Disk & Install"),
+            (bar_x, 342, 236, 34),
+            sb.pal.danger,
+        );
+    } else if state.install_state == "done" {
+        sb.add_button(
+            NODE_BTN_REBOOT,
+            "RebootNow",
+            tr(lang, "Reiniciar ahora", "Reboot Now"),
+            (bar_x, 342, 180, 34),
+            sb.pal.active,
+        );
+        sb.add_button(
+            NODE_BTN_POWEROFF,
+            "PowerOffNow",
+            tr(lang, "Apagar equipo", "Power Off"),
+            (bar_x + 194, 342, 170, 34),
+            sb.pal.accent,
+        );
+    }
+}
