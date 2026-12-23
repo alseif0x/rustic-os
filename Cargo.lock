@@ -191,6 +191,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-install-gui"
+version = "0.1.0"
+dependencies = [
+ "rustic-installer",
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-installer"
 version = "0.1.0"
 dependencies = [

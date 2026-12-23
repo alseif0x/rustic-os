@@ -15,6 +15,7 @@ pub mod keyring;
 pub mod llm_client;
 pub mod net_client;
 pub mod server;
+pub mod sys_ops;
 pub mod ui_client;
 pub mod workflow;
 

@@ -151,6 +151,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-wasm-run",
             "-p",
             "rustic-installer",
+            "-p",
+            "rustic-install-gui",
             "--features",
             "native",
             "--target",

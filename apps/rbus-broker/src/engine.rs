@@ -30,6 +30,7 @@ use crate::index::WorkspaceIndex;
 use crate::keyring::register_m22_schemas;
 use crate::llm_client::LlmBackend;
 use crate::net_client::{NetBackend, NetCallError};
+use crate::sys_ops::{SysState, register_sys_schema};
 use crate::ui_client::{UiBackend, UiCallError, UiNode, UiSceneCmd};
 use crate::workflow::WorkflowManager;
 
@@ -859,6 +860,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
 
     register_m19_schemas(&mut registry);
     register_m22_schemas(&mut registry);
+    register_sys_schema(&mut registry);
 
     registry
 }
@@ -930,6 +932,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) workflows: WorkflowManager,
     pub(crate) session_locked: bool,
     pub(crate) theme: String,
+    pub(crate) sys: SysState,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -960,6 +963,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             workflows: WorkflowManager::new(),
             session_locked: false,
             theme: String::from("dark"),
+            sys: SysState::new(),
         }
     }
 
@@ -1520,6 +1524,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("session", "status") => self.exec_session_status(),
             ("session", "lock") => self.exec_session_lock(),
             ("session", "unlock") => self.exec_session_unlock(req),
+            ("sys", "hw_info") => self.exec_sys_hw_info(),
+            ("sys", "install_start") => self.exec_sys_install_start(req),
+            ("sys", "install_status") => self.exec_sys_install_status(),
+            ("sys", "power") => self.exec_sys_power(req),
+            ("sys", "set_hw") => self.exec_sys_set_hw(caller, req),
+            ("sys", "poll_control") => self.exec_sys_poll_control(caller),
+            ("sys", "set_progress") => self.exec_sys_set_progress(caller, req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "tone") => self.exec_audio_tone(req),
@@ -3906,6 +3917,11 @@ fn resolve_scope(
             String::from("service:session"),
             String::new(),
         )),
+        "sys" => Ok((
+            ResourceScope::Service(String::from("sys")),
+            String::from("service:sys"),
+            String::new(),
+        )),
         _ => Err(RBusError::NotFound),
     }
 }
@@ -4375,7 +4391,7 @@ mod tests {
             reg.list_services(),
             vec![
                 "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
-                "llm", "workflow", "keyring", "session"
+                "llm", "workflow", "keyring", "session", "sys"
             ]
         );
 

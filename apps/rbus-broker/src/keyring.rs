@@ -399,8 +399,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.theme = theme_name.clone();
         if mode.is_some() {
             let _ = self.fs.mkdir("/etc");
-            let cfg = format!("theme={theme_name}\n");
-            let _ = self.fs.write_file(SETTINGS_CFG_PATH, cfg.as_bytes(), false);
+            let mut merged = String::new();
+            let mut replaced = false;
+            if let Ok(existing) = self.fs.read_file(SETTINGS_CFG_PATH)
+                && let Ok(text) = core::str::from_utf8(&existing)
+            {
+                for line in text.lines() {
+                    if line.starts_with("theme=") {
+                        merged.push_str(&format!("theme={theme_name}\n"));
+                        replaced = true;
+                    } else if !line.trim().is_empty() {
+                        merged.push_str(line);
+                        merged.push('\n');
+                    }
+                }
+            }
+            if !replaced {
+                merged.push_str(&format!("theme={theme_name}\n"));
+            }
+            let _ = self
+                .fs
+                .write_file(SETTINGS_CFG_PATH, merged.as_bytes(), false);
         }
         let payload = Value::Map(vec![
             (String::from("theme"), Value::Str(theme_name)),

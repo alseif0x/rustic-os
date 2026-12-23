@@ -340,8 +340,8 @@ LIVE_ROOTFS_SIZE_MIB = 16
 
 LIVE_AUTOSTART_CFG = (
     "mode=live\n"
-    "apps=terminal,files\n"
-    "notify=RusticOS Live ISO — run 'install-os' in serial/shell to install to disk\n"
+    "apps=install-gui\n"
+    "notify=RusticOS Live — Graphical Installer Ready\n"
 )
 
 INSTALLED_LIMINE_CONF = (
@@ -372,6 +372,7 @@ def _locate_standalone_bins():
         "bin/wasm-run.elf": shell_runner.locate_standalone_elf("wasm-run", ROOT),
         "bin/edit.elf": shell_runner.locate_standalone_elf("edit", ROOT),
         "bin/installer.elf": shell_runner.locate_standalone_elf("installer", ROOT),
+        "bin/install-gui.elf": shell_runner.locate_standalone_elf("install-gui", ROOT),
     }
 
 

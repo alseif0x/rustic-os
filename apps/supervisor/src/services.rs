@@ -45,7 +45,15 @@ const LLM_VSOCK_PORT: u64 = 11434;
 
 struct InputDriverProbe {
     pid: u64,
+    driver_id: u64,
     sup_ep: u64,
+}
+
+struct NetStack {
+    rng_pid: u64,
+    net_drv_pid: u64,
+    net_drv_id: u64,
+    net_srv_pid: u64,
 }
 
 struct VfsStack {
@@ -64,12 +72,6 @@ struct RBusStack {
 struct McpStack {
     vsock_pid: u64,
     mcp_pid: u64,
-}
-
-struct NetStack {
-    rng_pid: u64,
-    net_drv_pid: u64,
-    net_srv_pid: u64,
 }
 
 struct PendingRBusChild {
@@ -503,119 +505,256 @@ impl KernelControl for RuntimeControl<'_> {
         let Some(vfs) = self.vfs.as_mut() else {
             return Err(ControlError::Failed);
         };
-        let Ok((elf_vmo, elf_len)) = vfs.client.read_into_vmo("/bin/installer.elf") else {
-            return Err(ControlError::Failed);
-        };
-
-        let mut target = None;
-        for driver_id in [abi::VIRTIO_BLK_DRV, abi::NVME_DRV, abi::AHCI_DRV] {
-            if driver_id == vfs.root_driver_id {
-                continue;
-            }
-            if let Some(probed) = spawn_and_probe_block_driver(self.me, driver_id) {
-                target = Some((driver_id, probed.0, probed.1, probed.2));
-                break;
-            }
-        }
-        let Some((target_driver, blk_pid, sup_blk_ep, target_sectors)) = target else {
-            drop(elf_vmo);
-            return Err(ControlError::Failed);
-        };
-
-        let Ok(spawned) = runtime::control([
-            abi::SPAWN_ELF_VMO,
-            elf_vmo.handle(),
-            elf_len as u64,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]) else {
-            drop(elf_vmo);
-            let ep = Endpoint::from_bootstrap(sup_blk_ep);
-            send_driver_exit(&ep, BLK_OP_EXIT);
-            let _ = ep.close();
-            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
-            return Err(ControlError::Failed);
-        };
-        let child_pid = spawned[0];
-        drop(elf_vmo);
-
-        let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, child_pid, 0, 0, 0, 0, 0])
-        else {
-            kill_and_reap(child_pid);
-            let ep = Endpoint::from_bootstrap(sup_blk_ep);
-            send_driver_exit(&ep, BLK_OP_EXIT);
-            let _ = ep.close();
-            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
-            return Err(ControlError::Failed);
-        };
-        let (vfs_ep, child_vfs_ep) = (vfs_pair[0], vfs_pair[1]);
-        if vfs
+        let requested_driver = vfs
             .client
-            .add_client(vfs_ep, child_pid, VfsRights::READ, "/")
-            .is_err()
-        {
-            let _ = runtime::control([abi::CLOSE_ENDPOINT, vfs.vfs_pid, vfs_ep, 0, 0, 0, 0, 0]);
-            kill_and_reap(child_pid);
-            let ep = Endpoint::from_bootstrap(sup_blk_ep);
-            send_driver_exit(&ep, BLK_OP_EXIT);
-            let _ = ep.close();
-            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
-            return Err(ControlError::Failed);
-        }
-
-        let Ok(moved_blk) = runtime::control([
-            abi::MOVE_ENDPOINT,
+            .read_to_vec("/tmp/install-plan.cfg")
+            .ok()
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .and_then(|text| parse_requested_disk_driver(&text));
+        let outcome = run_installer_process(
             self.me,
-            sup_blk_ep,
-            child_pid,
-            u64::from(ipc::READ | ipc::WRITE),
-            0,
-            0,
-            0,
-        ]) else {
-            kill_and_reap(child_pid);
-            let ep = Endpoint::from_bootstrap(sup_blk_ep);
-            send_driver_exit(&ep, BLK_OP_EXIT);
-            let _ = ep.close();
-            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
-            return Err(ControlError::Failed);
-        };
-        let child_blk_ep = moved_blk[0];
-
-        if runtime::control([abi::CONSOLE_GRANT, child_pid, 0, 0, 0, 0, 0, 0]).is_err()
-            || runtime::control([
-                abi::START,
-                child_pid,
-                child_vfs_ep,
-                child_blk_ep,
-                blk_pid,
-                0,
-                0,
-                0,
-            ])
-            .is_err()
-        {
-            let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
-            kill_and_reap(child_pid);
-            reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
-            return Err(ControlError::Failed);
-        }
-
-        let (exit_kind, exit_code) = self.wait_for_child(child_pid);
-        if !self.shell_dead {
-            let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
-        }
-        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
-        Ok(InstallOutcome {
-            exit_kind,
-            exit_code,
-            target_driver,
-            target_sectors,
-        })
+            self.shell_pid,
+            self.shell_channel_token,
+            vfs,
+            None,
+            requested_driver,
+            true,
+            &mut self.shell_dead,
+        )?;
+        let _ = vfs.client.unlink("/tmp/install-plan.cfg");
+        Ok(outcome)
     }
+}
+
+fn driver_short_name(driver_id: u64) -> &'static str {
+    match driver_id {
+        abi::VIRTIO_BLK_DRV => "virtio",
+        abi::NVME_DRV => "nvme",
+        abi::AHCI_DRV => "ahci",
+        abi::RAMDISK_DRV => "ramdisk",
+        abi::VIRTIO_NET_DRV => "virtio-net-drv",
+        abi::E1000E_DRV => "e1000e-drv",
+        abi::RTL8169_DRV => "rtl8169-drv",
+        abi::VIRTIO_SND_DRV => "virtio-snd-drv",
+        abi::HDA_DRV => "hda-drv",
+        abi::VIRTIO_INPUT_DRV => "virtio-input-drv",
+        abi::XHCI_DRV => "xhci-drv",
+        _ => "none",
+    }
+}
+
+fn parse_requested_disk_driver(plan_text: &str) -> Option<u64> {
+    for line in plan_text.lines().map(str::trim) {
+        if let Some(val) = line.strip_prefix("disk_driver=") {
+            return match val.trim() {
+                "ahci" | "ahci-drv" => Some(abi::AHCI_DRV),
+                "nvme" | "nvme-drv" => Some(abi::NVME_DRV),
+                "virtio" | "virtio-blk" | "virtio-blk-drv" => Some(abi::VIRTIO_BLK_DRV),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn parse_progress_line(text: &str) -> Option<(u64, String)> {
+    let last = text.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    let (pct_str, msg) = last.split_once('|')?;
+    let pct = pct_str.trim().parse::<u64>().ok()?.min(100);
+    Some((pct, String::from(msg.trim())))
+}
+
+fn report_sys_progress(rbus: &mut RBusStack, state: &str, percent: u64, message: &str) {
+    let req = CallRequest {
+        service: String::from("sys"),
+        action: String::from("set_progress"),
+        resource: String::from("service:sys"),
+        args: vec![
+            (String::from("state"), Value::Str(String::from(state))),
+            (String::from("percent"), Value::U64(percent.min(100))),
+            (String::from("message"), Value::Str(String::from(message))),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = rbus.client.call(&req);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_installer_process(
+    me: u64,
+    shell_pid: u64,
+    shell_channel_token: u64,
+    vfs: &mut VfsStack,
+    mut rbus_progress: Option<&mut RBusStack>,
+    requested_driver: Option<u64>,
+    grant_console: bool,
+    shell_dead: &mut bool,
+) -> Result<InstallOutcome, ControlError> {
+    let Ok((elf_vmo, elf_len)) = vfs.client.read_into_vmo("/bin/installer.elf") else {
+        return Err(ControlError::Failed);
+    };
+
+    let candidates: [u64; 3] = match requested_driver {
+        Some(abi::AHCI_DRV) => [abi::AHCI_DRV, abi::NVME_DRV, abi::VIRTIO_BLK_DRV],
+        Some(abi::NVME_DRV) => [abi::NVME_DRV, abi::AHCI_DRV, abi::VIRTIO_BLK_DRV],
+        _ => [abi::VIRTIO_BLK_DRV, abi::NVME_DRV, abi::AHCI_DRV],
+    };
+
+    let mut target = None;
+    for driver_id in candidates {
+        if driver_id == vfs.root_driver_id {
+            continue;
+        }
+        if let Some(req_id) = requested_driver
+            && driver_id != req_id
+        {
+            continue;
+        }
+        if let Some(probed) = spawn_and_probe_block_driver(me, driver_id) {
+            target = Some((driver_id, probed.0, probed.1, probed.2));
+            break;
+        }
+    }
+    let Some((target_driver, blk_pid, sup_blk_ep, target_sectors)) = target else {
+        drop(elf_vmo);
+        return Err(ControlError::Failed);
+    };
+
+    let Ok(spawned) = runtime::control([
+        abi::SPAWN_ELF_VMO,
+        elf_vmo.handle(),
+        elf_len as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]) else {
+        drop(elf_vmo);
+        let ep = Endpoint::from_bootstrap(sup_blk_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        return Err(ControlError::Failed);
+    };
+    let child_pid = spawned[0];
+    drop(elf_vmo);
+
+    let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, child_pid, 0, 0, 0, 0, 0])
+    else {
+        kill_and_reap(child_pid);
+        let ep = Endpoint::from_bootstrap(sup_blk_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        return Err(ControlError::Failed);
+    };
+    let (vfs_ep, child_vfs_ep) = (vfs_pair[0], vfs_pair[1]);
+    // Grant READ|WRITE|CREATE so installer can read Live OS and stream progress to `/tmp/install-progress.txt`.
+    if vfs
+        .client
+        .add_client(
+            vfs_ep,
+            child_pid,
+            VfsRights::READ | VfsRights::WRITE | VfsRights::CREATE,
+            "/",
+        )
+        .is_err()
+    {
+        let _ = runtime::control([abi::CLOSE_ENDPOINT, vfs.vfs_pid, vfs_ep, 0, 0, 0, 0, 0]);
+        kill_and_reap(child_pid);
+        let ep = Endpoint::from_bootstrap(sup_blk_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        return Err(ControlError::Failed);
+    }
+
+    let Ok(moved_blk) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_blk_ep,
+        child_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        kill_and_reap(child_pid);
+        let ep = Endpoint::from_bootstrap(sup_blk_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        return Err(ControlError::Failed);
+    };
+    let child_blk_ep = moved_blk[0];
+
+    if grant_console && runtime::control([abi::CONSOLE_GRANT, child_pid, 0, 0, 0, 0, 0, 0]).is_err()
+    {
+        kill_and_reap(child_pid);
+        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        return Err(ControlError::Failed);
+    }
+    if runtime::control([
+        abi::START,
+        child_pid,
+        child_vfs_ep,
+        child_blk_ep,
+        blk_pid,
+        0,
+        0,
+        0,
+    ])
+    .is_err()
+    {
+        if grant_console {
+            let _ = runtime::control([abi::CONSOLE_GRANT, shell_pid, 0, 0, 0, 0, 0, 0]);
+        }
+        kill_and_reap(child_pid);
+        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        return Err(ControlError::Failed);
+    }
+
+    let mut last_pct = 0u64;
+    let (exit_kind, exit_code) = loop {
+        match runtime::control([abi::REAP, child_pid, 0, 0, 0, 0, 0, 0]) {
+            Ok(reaped) => break (reaped[0], reaped[1]),
+            Err(abi::Error::NotFound) => break (supervisor::EXIT_KILLED, 0),
+            Err(_) => {
+                if let Some(broker) = rbus_progress.as_deref_mut()
+                    && let Ok(raw) = vfs.client.read_to_vec("/tmp/install-progress.txt")
+                    && let Ok(text) = core::str::from_utf8(&raw)
+                    && let Some((pct, msg)) = parse_progress_line(text)
+                    && pct > last_pct
+                {
+                    last_pct = pct;
+                    report_sys_progress(broker, "running", pct, &msg);
+                }
+                if matches!(
+                    runtime::wait_set(&[shell_channel_token], 8),
+                    Err(abi::Error::Closed)
+                ) {
+                    kill_and_reap(child_pid);
+                    *shell_dead = true;
+                    break (supervisor::EXIT_KILLED, 0);
+                }
+                let _ = runtime::clock();
+            }
+        }
+    };
+
+    if grant_console && !*shell_dead {
+        let _ = runtime::control([abi::CONSOLE_GRANT, shell_pid, 0, 0, 0, 0, 0, 0]);
+    }
+    reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    Ok(InstallOutcome {
+        exit_kind,
+        exit_code,
+        target_driver,
+        target_sectors,
+    })
 }
 
 pub fn run() -> u64 {
@@ -635,16 +774,35 @@ pub fn run() -> u64 {
     let net = rbus.as_mut().and_then(|broker| start_net_stack(me, broker));
     let comp_stack = rbus.as_mut().and_then(|broker| {
         let input_drv = start_input_driver(me);
-        start_compositor(me, broker, input_drv)
+        let input_drv_id = input_drv.as_ref().map(|p| p.driver_id);
+        start_compositor(me, broker, input_drv).map(|(c, inp)| (c, inp, input_drv_id))
     });
-    let compositor_pid = comp_stack.map(|(comp, _)| comp);
-    let input_drv_pid = comp_stack.and_then(|(_, inp)| inp);
-    let audio_drv_pid = rbus
+    let compositor_pid = comp_stack.map(|(comp, _, _)| comp);
+    let input_drv_pid = comp_stack.and_then(|(_, inp, _)| inp);
+    let input_drv_id = comp_stack.and_then(|(_, _, id)| id);
+    let audio_started = rbus
         .as_mut()
         .and_then(|broker| start_audio_driver(me, broker));
+    let audio_drv_pid = audio_started.map(|(pid, _)| pid);
+    let audio_drv_id = audio_started.map(|(_, id)| id);
     let llm_drv_pid = rbus
         .as_mut()
         .and_then(|broker| start_llm_bridge(me, broker));
+
+    if let Some(vfs_stack) = vfs.as_ref()
+        && let Some(rbus_stack) = rbus.as_mut()
+        && vfs_stack.root_driver_id == abi::RAMDISK_DRV
+    {
+        let net_drv_id = net.as_ref().map(|n| n.net_drv_id);
+        publish_live_hardware_inventory(
+            me,
+            vfs_stack.root_driver_id,
+            rbus_stack,
+            net_drv_id,
+            audio_drv_id,
+            input_drv_id,
+        );
+    }
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
         shutdown_rbus_mcp_and_net(
@@ -1268,7 +1426,7 @@ fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack> {
     Some(McpStack { vsock_pid, mcp_pid })
 }
 
-fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64)> {
+fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64, u64)> {
     for driver_id in [abi::VIRTIO_NET_DRV, abi::E1000E_DRV, abi::RTL8169_DRV] {
         let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
             continue;
@@ -1286,7 +1444,7 @@ fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64)> {
         }
         let probe = Endpoint::from_bootstrap(sup_ep);
         if probe_driver_info(&probe, pid) {
-            return Some((pid, sup_ep));
+            return Some((pid, sup_ep, driver_id));
         }
         let _ = probe.close();
         reap_with_grace(pid, SHUTDOWN_GRACE_TICKS);
@@ -1315,7 +1473,7 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
     }
 
     // 2. Probe Ethernet NIC driver (`virtio-net-drv` or Intel `e1000e-drv`).
-    let Some((net_drv_pid, sup_net_ep)) = spawn_and_probe_net_driver(me) else {
+    let Some((net_drv_pid, sup_net_ep, net_drv_id)) = spawn_and_probe_net_driver(me) else {
         send_driver_exit(&rng_probe, RNG_OP_EXIT);
         let _ = rng_probe.close();
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
@@ -1450,6 +1608,7 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
     Some(NetStack {
         rng_pid,
         net_drv_pid,
+        net_drv_id,
         net_srv_pid,
     })
 }
@@ -1478,6 +1637,7 @@ fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
         if probe_driver_info(&probe_ep, input_pid) {
             return Some(InputDriverProbe {
                 pid: input_pid,
+                driver_id,
                 sup_ep,
             });
         }
@@ -1601,7 +1761,7 @@ fn start_compositor(
     Some((comp_pid, input_drv_pid))
 }
 
-fn start_audio_driver(me: u64, rbus: &mut RBusStack) -> Option<u64> {
+fn start_audio_driver(me: u64, rbus: &mut RBusStack) -> Option<(u64, u64)> {
     for driver_id in [abi::VIRTIO_SND_DRV, abi::HDA_DRV] {
         let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
             continue;
@@ -1673,9 +1833,56 @@ fn start_audio_driver(me: u64, rbus: &mut RBusStack) -> Option<u64> {
             continue;
         }
 
-        return Some(snd_pid);
+        return Some((snd_pid, driver_id));
     }
     None
+}
+
+fn publish_live_hardware_inventory(
+    me: u64,
+    root_driver_id: u64,
+    rbus: &mut RBusStack,
+    net_drv_id: Option<u64>,
+    audio_drv_id: Option<u64>,
+    input_drv_id: Option<u64>,
+) {
+    let mut disks_csv = String::new();
+    for driver_id in [abi::AHCI_DRV, abi::NVME_DRV, abi::VIRTIO_BLK_DRV] {
+        if driver_id == root_driver_id {
+            continue;
+        }
+        if let Some((blk_pid, sup_ep, sectors)) = spawn_and_probe_block_driver(me, driver_id) {
+            let ep = Endpoint::from_bootstrap(sup_ep);
+            send_driver_exit(&ep, BLK_OP_EXIT);
+            let _ = ep.close();
+            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+            let mib = (sectors * 512) / (1024 * 1024);
+            if !disks_csv.is_empty() {
+                disks_csv.push(',');
+            }
+            disks_csv.push_str(&format!("{}:{sectors}:{mib}", driver_short_name(driver_id)));
+        }
+    }
+    let summary = format!(
+        "live=1\n\
+         disks={disks_csv}\n\
+         net_drv={}\n\
+         audio_drv={}\n\
+         input_drv={}\n",
+        net_drv_id.map_or("none", driver_short_name),
+        audio_drv_id.map_or("none", driver_short_name),
+        input_drv_id.map_or("none", driver_short_name),
+    );
+    let req = CallRequest {
+        service: String::from("sys"),
+        action: String::from("set_hw"),
+        resource: String::from("service:sys"),
+        args: vec![(String::from("summary"), Value::Str(summary))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = rbus.client.call(&req);
 }
 
 fn start_llm_bridge(me: u64, rbus: &mut RBusStack) -> Option<u64> {
@@ -1792,6 +1999,7 @@ fn shutdown_rbus_mcp_and_net(
     if let Some(NetStack {
         rng_pid,
         net_drv_pid,
+        net_drv_id: _,
         net_srv_pid,
     }) = net
     {
@@ -1911,6 +2119,14 @@ fn serve(
                     && poll_and_launch_gui_app(me, vfs_stack, rbus_stack, jobs, pending_rbus)
                 {
                     continue;
+                }
+                if services.compositor_pid != 0
+                    && let Some(vfs_stack) = vfs.as_mut()
+                    && let Some(rbus_stack) = rbus.as_mut()
+                    && let Some(power_action) =
+                        poll_sys_control(me, shell_pid, channel.token(), vfs_stack, rbus_stack)
+                {
+                    return power_action;
                 }
                 let wait_ticks = if gui_input_live { 10 } else { 20 };
                 if matches!(
@@ -2383,6 +2599,196 @@ fn launch_files_app(
     );
 }
 
+fn launch_install_gui_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) {
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/etc")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/install-gui.elf",
+            args: "win_x=230 win_y=110 win_w=820 win_h=560",
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn poll_sys_control(
+    me: u64,
+    shell_pid: u64,
+    shell_channel_token: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+) -> Option<ShutdownAction> {
+    let req = CallRequest {
+        service: String::from("sys"),
+        action: String::from("poll_control"),
+        resource: String::from("service:sys"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let Ok(resp) = rbus.client.call(&req) else {
+        return None;
+    };
+    if resp.status.is_err() {
+        return None;
+    }
+    if let Some(power) = resp.payload.get("power_action").and_then(Value::as_str) {
+        if power == "reboot" {
+            return Some(ShutdownAction::Reboot);
+        }
+        if power == "poweroff" {
+            return Some(ShutdownAction::PowerOff);
+        }
+    }
+    if resp.payload.get("has_install").and_then(Value::as_bool) == Some(true)
+        && let Some(plan) = resp.payload.get("plan").and_then(Value::as_str)
+    {
+        let _ = vfs.client.unlink("/tmp/install-progress.txt");
+        let _ = vfs
+            .client
+            .write_all("/tmp/install-plan.cfg", plan.as_bytes(), false);
+        let requested_driver = parse_requested_disk_driver(plan);
+        report_sys_progress(rbus, "running", 10, "Preparing target disk installation...");
+        let mut shell_dead = false;
+        let result = run_installer_process(
+            me,
+            shell_pid,
+            shell_channel_token,
+            vfs,
+            Some(rbus),
+            requested_driver,
+            false,
+            &mut shell_dead,
+        );
+        // Immediately wipe in-RAM plan file so optional vault passphrase never lingers in TmpFs.
+        let _ = vfs.client.unlink("/tmp/install-plan.cfg");
+        let _ = vfs.client.unlink("/tmp/install-progress.txt");
+        match result {
+            Ok(out) if out.exit_code == 0 => {
+                let mib = (out.target_sectors * 512) / (1024 * 1024);
+                let msg = format!(
+                    "Installed to {} ({mib} MiB) — GPT, FAT32 EFI A/B & RusticFS verified!",
+                    driver_short_name(out.target_driver)
+                );
+                report_sys_progress(rbus, "done", 100, &msg);
+            }
+            Ok(out) => {
+                let msg = format!("Installer exited with code {}", out.exit_code);
+                report_sys_progress(rbus, "failed", 0, &msg);
+            }
+            Err(_) => {
+                report_sys_progress(
+                    rbus,
+                    "failed",
+                    0,
+                    "Failed to launch /bin/installer.elf or open target disk",
+                );
+            }
+        }
+        if shell_dead {
+            return Some(ShutdownAction::Exit);
+        }
+    }
+    None
+}
+
+fn restore_persisted_system_settings(vfs: &mut VfsStack, rbus: &mut RBusStack) {
+    if let Ok(raw) = vfs.client.read_to_vec("/etc/settings.cfg")
+        && let Ok(text) = core::str::from_utf8(&raw)
+    {
+        for line in text.lines().map(str::trim) {
+            if let Some(km) = line.strip_prefix("keymap=")
+                && matches!(km, "us" | "es")
+            {
+                let req = CallRequest {
+                    service: String::from("ui"),
+                    action: String::from("keymap"),
+                    resource: String::from("service:ui"),
+                    args: vec![(String::from("layout"), Value::Str(String::from(km)))],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                };
+                let _ = rbus.client.call(&req);
+            } else if let Some(mode) = line.strip_prefix("theme=")
+                && matches!(mode, "dark" | "light")
+            {
+                let req = CallRequest {
+                    service: String::from("ui"),
+                    action: String::from("theme"),
+                    resource: String::from("service:ui"),
+                    args: vec![(String::from("mode"), Value::Str(String::from(mode)))],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                };
+                let _ = rbus.client.call(&req);
+            }
+        }
+    }
+
+    if let Ok(raw) = vfs.client.read_to_vec("/etc/net/config.cfg")
+        && let Ok(text) = core::str::from_utf8(&raw)
+        && text.lines().any(|l| l.trim() == "profile=public_dhcp")
+        && vfs.client.stat("/etc/ssl/ca-bundle.pem").is_ok()
+    {
+        let req = CallRequest {
+            service: String::from("net"),
+            action: String::from("load_trust"),
+            resource: String::from("service:net"),
+            args: vec![
+                (
+                    String::from("ca_path"),
+                    Value::Str(String::from("/etc/ssl/ca-bundle.pem")),
+                ),
+                (String::from("epoch_path"), Value::Str(String::from("rtc"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let _ = rbus.client.call(&req);
+    }
+}
+
 fn run_autostart(
     me: u64,
     vfs: &mut VfsStack,
@@ -2390,6 +2796,7 @@ fn run_autostart(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
 ) {
+    restore_persisted_system_settings(vfs, rbus);
     let Ok(raw) = vfs.client.read_to_vec("/etc/sys/autostart.cfg") else {
         return;
     };
@@ -2400,6 +2807,7 @@ fn run_autostart(
         if let Some(apps_csv) = line.strip_prefix("apps=") {
             for app in apps_csv.split(',').map(str::trim) {
                 match app {
+                    "install-gui" => launch_install_gui_app(me, vfs, rbus, jobs, pending_rbus),
                     "terminal" => launch_terminal_app(
                         me,
                         vfs,
@@ -2427,7 +2835,10 @@ fn run_autostart(
                 service: String::from("ui"),
                 action: String::from("notify"),
                 resource: String::from("service:ui"),
-                args: vec![(String::from("text"), Value::Str(String::from(msg)))],
+                args: vec![
+                    (String::from("title"), Value::Str(String::from("RusticOS"))),
+                    (String::from("body"), Value::Str(String::from(msg))),
+                ],
                 expected_version: None,
                 idempotency_key: None,
                 confirmed: false,
