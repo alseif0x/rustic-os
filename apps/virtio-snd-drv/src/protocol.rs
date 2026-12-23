@@ -112,6 +112,11 @@ pub const SND_OP_SET_VOLUME: u64 = 1;
 pub const SND_OP_INFO: u64 = 2;
 pub const SND_OP_PLAY_TONE: u64 = 3;
 pub const SND_OP_EXIT: u64 = 4;
+pub const SND_OP_ATTACH_VMO: u64 = 5;
+pub const SND_OP_PLAY_PCM: u64 = 6;
+
+/// Maximum shared PCM transfer VMO size (64 KiB = 16 pages = 16_384 stereo S16 frames).
+pub const MAX_PCM_VMO_BYTES: usize = 65_536;
 
 pub const STATUS_OK: u64 = 0;
 pub const STATUS_INVALID: u64 = 1;
@@ -404,11 +409,33 @@ pub fn synthesize_pcm_period(
     max_frames * frame_bytes
 }
 
+/// Scales little-endian S16_LE PCM bytes by `volume_pct` (`0..=100`) into `dst`,
+/// zero-padding any trailing bytes up to `dst.len()`.
+pub fn scale_pcm_s16_volume(src: &[u8], volume_pct: u8, dst: &mut [u8]) {
+    let vol = i32::from(volume_pct.min(100));
+    let copy_len = src.len().min(dst.len()) & !1;
+    let mut i = 0usize;
+    while i < copy_len {
+        let sample = i16::from_le_bytes([src[i], src[i + 1]]);
+        let scaled = ((i32::from(sample) * vol) / 100)
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let le = scaled.to_le_bytes();
+        dst[i] = le[0];
+        dst[i + 1] = le[1];
+        i += 2;
+    }
+    for byte in &mut dst[copy_len..] {
+        *byte = 0;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Info,
     SetVolume { level: u8 },
     PlayTone { freq_hz: u32, duration_ms: u32 },
+    AttachVmo { handle: u64, bytes: u64 },
+    PlayPcm { offset: u64, byte_len: u64 },
     Exit,
 }
 
@@ -446,6 +473,32 @@ impl Request {
                     duration_ms: duration,
                 })
             }
+            SND_OP_ATTACH_VMO => {
+                if words[3..].iter().any(|&w| w != 0)
+                    || words[1] == 0
+                    || words[2] == 0
+                    || words[2] > MAX_PCM_VMO_BYTES as u64
+                {
+                    return Err(ProtocolError::Invalid);
+                }
+                Ok(Self::AttachVmo {
+                    handle: words[1],
+                    bytes: words[2],
+                })
+            }
+            SND_OP_PLAY_PCM => {
+                if words[3..].iter().any(|&w| w != 0)
+                    || words[2] == 0
+                    || words[2] > MAX_PCM_VMO_BYTES as u64
+                    || !words[2].is_multiple_of(4)
+                {
+                    return Err(ProtocolError::Invalid);
+                }
+                Ok(Self::PlayPcm {
+                    offset: words[1],
+                    byte_len: words[2],
+                })
+            }
             SND_OP_EXIT => {
                 if words[1..].iter().any(|&w| w != 0) {
                     return Err(ProtocolError::Invalid);
@@ -473,6 +526,10 @@ impl Request {
                 0,
                 0,
             ],
+            Self::AttachVmo { handle, bytes } => [SND_OP_ATTACH_VMO, handle, bytes, 0, 0, 0, 0, 0],
+            Self::PlayPcm { offset, byte_len } => {
+                [SND_OP_PLAY_PCM, offset, byte_len, 0, 0, 0, 0, 0]
+            }
             Self::Exit => [SND_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -626,5 +683,47 @@ mod tests {
             ),
             Err(ProtocolError::Invalid)
         );
+        assert_eq!(
+            Request::decode(
+                &Request::AttachVmo {
+                    handle: 7,
+                    bytes: 65_536,
+                }
+                .encode()
+            ),
+            Ok(Request::AttachVmo {
+                handle: 7,
+                bytes: 65_536,
+            })
+        );
+        assert_eq!(
+            Request::decode(
+                &Request::PlayPcm {
+                    offset: 0,
+                    byte_len: 1024,
+                }
+                .encode()
+            ),
+            Ok(Request::PlayPcm {
+                offset: 0,
+                byte_len: 1024,
+            })
+        );
+        assert_eq!(
+            Request::decode(
+                &Request::PlayPcm {
+                    offset: 0,
+                    byte_len: 3,
+                }
+                .encode()
+            ),
+            Err(ProtocolError::Invalid)
+        );
+        let src = [0x00, 0x40, 0x00, 0xC0]; // +16384, -16384
+        let mut scaled = [0u8; 8];
+        scale_pcm_s16_volume(&src, 50, &mut scaled);
+        assert_eq!(i16::from_le_bytes([scaled[0], scaled[1]]), 8192);
+        assert_eq!(i16::from_le_bytes([scaled[2], scaled[3]]), -8192);
+        assert_eq!(&scaled[4..8], &[0, 0, 0, 0]);
     }
 }

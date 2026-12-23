@@ -890,6 +890,32 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     ),
                 ],
             },
+            ActionDesc {
+                name: String::from("play_wav"),
+                description: String::from(
+                    "Decode a RIFF/WAVE PCM file from VFS and stream 48 kHz S16_LE audio over shared VMO",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![param(
+                    "path",
+                    ParamType::Str,
+                    true,
+                    "Absolute VFS path to an uncompressed PCM .wav file (caller requires VFS READ grant)",
+                )],
+            },
+            ActionDesc {
+                name: String::from("wav_info"),
+                description: String::from(
+                    "Inspect RIFF/WAVE PCM metadata (sample rate, channels, bit depth, duration) from VFS",
+                ),
+                required_action: ActionMask::READ,
+                params: vec![param(
+                    "path",
+                    ParamType::Str,
+                    true,
+                    "Absolute VFS path to a .wav file (caller requires VFS READ grant)",
+                )],
+            },
         ],
     });
 
@@ -1585,6 +1611,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "poll_control") => self.exec_sys_poll_control(caller),
             ("sys", "set_progress") => self.exec_sys_set_progress(caller, req),
             ("sys", "open_file") => self.exec_sys_open_file(req),
+            ("sys", "launch_app") => self.exec_sys_launch_app(req),
             ("sys", "set_timezone") => self.exec_sys_set_timezone(req),
             ("sys", "eject_usb") => self.exec_sys_eject_usb(),
             ("sys", "set_usb_status") => self.exec_sys_set_usb_status(caller, req),
@@ -1594,6 +1621,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "tone") => self.exec_audio_tone(req),
+            ("audio", "play_wav") => self.exec_audio_play_wav(caller, req, tick),
+            ("audio", "wav_info") => self.exec_audio_wav_info(caller, req, tick),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
@@ -3330,6 +3359,131 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:audio")))
     }
 
+    fn read_authorized_wav_bytes(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<(String, Vec<u8>), ExecFailure> {
+        let raw_path = require_str_arg(req, "path")?;
+        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        if !caller.is_admin {
+            self.authority
+                .authorize(
+                    caller.subject,
+                    &ResourceScope::Workspace(norm.clone()),
+                    ActionMask::READ,
+                    tick,
+                    false,
+                )
+                .map_err(|_| ExecFailure::with_detail(RBusError::Denied, "vfs_read_denied"))?;
+        }
+        let bytes = self
+            .fs
+            .read_file(&norm)
+            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
+        Ok((norm, bytes))
+    }
+
+    fn exec_audio_wav_info(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let (norm, bytes) = self.read_authorized_wav_bytes(caller, req, tick)?;
+        let wav = crate::wav::parse_wav(&bytes)
+            .map_err(|e| ExecFailure::with_detail(RBusError::Invalid, e.as_str()))?;
+        let payload = Value::Map(vec![
+            (String::from("path"), Value::Str(norm)),
+            (
+                String::from("sample_rate"),
+                Value::U64(u64::from(wav.sample_rate)),
+            ),
+            (
+                String::from("channels"),
+                Value::U64(u64::from(wav.channels)),
+            ),
+            (
+                String::from("bits_per_sample"),
+                Value::U64(u64::from(wav.bits_per_sample)),
+            ),
+            (
+                String::from("source_frames"),
+                Value::U64(wav.source_frames as u64),
+            ),
+            (String::from("duration_ms"), Value::U64(wav.duration_ms)),
+            (String::from("bytes"), Value::U64(bytes.len() as u64)),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    fn exec_audio_play_wav(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if self.audio.is_none() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Unsupported,
+                "audio_unavailable",
+            ));
+        }
+        let (norm, bytes) = self.read_authorized_wav_bytes(caller, req, tick)?;
+        let wav = crate::wav::parse_wav(&bytes)
+            .map_err(|e| ExecFailure::with_detail(RBusError::Invalid, e.as_str()))?;
+        let total_out_frames = crate::wav::output_frame_count(&wav);
+        let sample_rate = wav.sample_rate;
+        let channels = wav.channels;
+        let bits_per_sample = wav.bits_per_sample;
+        let duration_ms = wav.duration_ms;
+
+        let audio = self
+            .audio
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable"))?;
+
+        let mut chunk_buf = vec![0u8; crate::audio_client::PCM_VMO_BYTES];
+        let mut out_cursor = 0usize;
+        let mut frames_sent = 0u64;
+        let mut tones = 0u64;
+        while out_cursor < total_out_frames {
+            let (written_frames, written_bytes) = crate::wav::resample_chunk_to_48k_s16_stereo(
+                &wav,
+                out_cursor,
+                total_out_frames,
+                &mut chunk_buf,
+            );
+            if written_frames == 0 || written_bytes == 0 {
+                break;
+            }
+            let (sent, t) = audio
+                .play_pcm(&chunk_buf[..written_bytes])
+                .map_err(ExecFailure::from_audio)?;
+            frames_sent = frames_sent.saturating_add(sent);
+            tones = t;
+            out_cursor += written_frames;
+        }
+
+        let payload = Value::Map(vec![
+            (String::from("path"), Value::Str(norm)),
+            (
+                String::from("sample_rate"),
+                Value::U64(u64::from(sample_rate)),
+            ),
+            (String::from("channels"), Value::U64(u64::from(channels))),
+            (
+                String::from("bits_per_sample"),
+                Value::U64(u64::from(bits_per_sample)),
+            ),
+            (String::from("duration_ms"), Value::U64(duration_ms)),
+            (String::from("frames"), Value::U64(frames_sent)),
+            (String::from("tones"), Value::U64(tones)),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
     fn exec_vfs_vault_unlock(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
         let passphrase = require_str_arg(req, "passphrase")?;
         let (created, blocks) = self
@@ -4708,7 +4862,10 @@ mod tests {
 
         let audio = reg.describe("audio").unwrap();
         let audio_actions: Vec<&str> = audio.actions.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(audio_actions, vec!["info", "volume", "tone"]);
+        assert_eq!(
+            audio_actions,
+            vec!["info", "volume", "tone", "play_wav", "wav_info"]
+        );
     }
 
     #[test]
@@ -6494,6 +6651,13 @@ mod tests {
             self.frames += frames;
             Ok((frames, self.tones))
         }
+
+        fn play_pcm(&mut self, pcm_s16le_48k_stereo: &[u8]) -> Result<(u64, u64), AudioCallError> {
+            let frames = (pcm_s16le_48k_stereo.len() / 4) as u64;
+            self.tones += 1;
+            self.frames += frames;
+            Ok((frames, self.tones))
+        }
     }
 
     #[test]
@@ -6769,5 +6933,142 @@ mod tests {
         );
         let persisted = engine.fs.read_file("/etc/net/config.cfg").unwrap();
         assert_eq!(persisted, b"profile=public_dhcp\n");
+    }
+
+    #[test]
+    fn audio_play_wav_enforces_vfs_read_grant_and_streams_pcm() {
+        let mut engine = seeded_engine();
+        engine.attach_audio(Box::new(MockAudio {
+            volume: 80,
+            tones: 0,
+            frames: 0,
+        }));
+
+        // Build a valid 24 kHz 16-bit mono 10 ms WAV (240 source frames -> 480 output frames @ 48 kHz).
+        let mut pcm = Vec::new();
+        for i in 0..240i16 {
+            pcm.extend_from_slice(&(i * 40).to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        let body_len = 4 + 24 + 8 + pcm.len();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(body_len as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&24_000u32.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        engine
+            .fs
+            .write_file("/work/alpha/beep.wav", &wav, false)
+            .unwrap();
+        let _ = engine.fs.mkdir("/etc");
+        engine
+            .fs
+            .write_file("/etc/secret.wav", &wav, false)
+            .unwrap();
+
+        // Grant AGENT audio READ|WRITE and VFS READ strictly on /work/alpha.
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::service("audio").unwrap(),
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(1_000),
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::workspace("/work/alpha").unwrap(),
+                    actions: ActionMask::READ,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(1_000),
+                    snapshot_name: None,
+                },
+                2,
+            )
+            .unwrap();
+
+        // Attempting to inspect/play outside granted VFS scope is strictly DENIED.
+        let denied_req = CallRequest {
+            service: String::from("audio"),
+            action: String::from("play_wav"),
+            resource: String::from("service:audio"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/etc/secret.wav")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &denied_req, 3).status,
+            Err(RBusError::Denied)
+        );
+
+        // Authorized wav_info + play_wav succeeds and resamples 24k mono -> 48k stereo (480 frames).
+        let info_req = CallRequest {
+            service: String::from("audio"),
+            action: String::from("wav_info"),
+            resource: String::from("service:audio"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/work/alpha/beep.wav")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let info_resp = engine.handle_call(AGENT, &info_req, 4);
+        assert_eq!(info_resp.status, Ok(()));
+        assert_eq!(
+            info_resp.payload.get("sample_rate").and_then(Value::as_u64),
+            Some(24_000)
+        );
+        assert_eq!(
+            info_resp.payload.get("duration_ms").and_then(Value::as_u64),
+            Some(10)
+        );
+
+        let play_req = CallRequest {
+            service: String::from("audio"),
+            action: String::from("play_wav"),
+            resource: String::from("service:audio"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/work/alpha/beep.wav")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let play_resp = engine.handle_call(AGENT, &play_req, 5);
+        assert_eq!(play_resp.status, Ok(()));
+        assert_eq!(
+            play_resp.payload.get("frames").and_then(Value::as_u64),
+            Some(480)
+        );
+        assert_eq!(
+            play_resp.payload.get("tones").and_then(Value::as_u64),
+            Some(1)
+        );
     }
 }

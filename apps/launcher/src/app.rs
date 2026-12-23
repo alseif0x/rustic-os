@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure `#![no_std]` state machine and `RBus` controller for `/bin/launcher.elf` (Spotlight).
+
+use alloc::{format, string::String, vec, vec::Vec};
+use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+
+use crate::scene::build_scene;
+
+pub const NODE_WINDOW: u64 = 0;
+pub const NODE_HEADING: u64 = 1;
+pub const NODE_QUERY: u64 = 2;
+pub const NODE_BTN_LAUNCH: u64 = 3;
+pub const NODE_BTN_CLOSE: u64 = 4;
+pub const NODE_STATUS: u64 = 5;
+pub const NODE_RESULT_BASE: u64 = 20;
+pub const MAX_VISIBLE_RESULTS: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct BuiltinApp {
+    id: &'static str,
+    title: &'static str,
+    keywords: &'static str,
+}
+
+const BUILTIN_APPS: &[BuiltinApp] = &[
+    BuiltinApp {
+        id: "terminal",
+        title: "Terminal",
+        keywords: "terminal shell console cli bash",
+    },
+    BuiltinApp {
+        id: "browser",
+        title: "Browser",
+        keywords: "browser web internet https html",
+    },
+    BuiltinApp {
+        id: "files",
+        title: "Files",
+        keywords: "files manager explorer snapshots folders",
+    },
+    BuiltinApp {
+        id: "editor",
+        title: "Editor",
+        keywords: "editor notes text code notepad",
+    },
+    BuiltinApp {
+        id: "sysmon",
+        title: "System Monitor",
+        keywords: "sysmon system monitor cpu ram memory processes",
+    },
+    BuiltinApp {
+        id: "settings",
+        title: "Settings",
+        keywords: "settings config theme keymap audio network users",
+    },
+    BuiltinApp {
+        id: "store",
+        title: "App Store",
+        keywords: "store packages apps update install",
+    },
+    BuiltinApp {
+        id: "ai",
+        title: "AI Assistant",
+        keywords: "ai assistant llm chat agent",
+    },
+    BuiltinApp {
+        id: "guard",
+        title: "Agent Guard",
+        keywords: "guard security approvals audit permissions",
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherConfig {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub scope: String,
+    pub max_idle_polls: u64,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            x: 340,
+            y: 110,
+            w: 600,
+            h: 360,
+            scope: String::from("/work"),
+            max_idle_polls: 0,
+        }
+    }
+}
+
+impl LauncherConfig {
+    pub fn parse(raw: &str) -> Self {
+        let mut cfg = Self::default();
+        for tok in raw.split_whitespace() {
+            if let Some((k, v)) = tok.split_once('=') {
+                if k == "scope" && v.starts_with('/') && !v.contains("..") {
+                    cfg.scope = String::from(v);
+                } else if let Ok(n) = v.parse::<u64>() {
+                    match k {
+                        "win_x" => cfg.x = n,
+                        "win_y" => cfg.y = n,
+                        "win_w" => cfg.w = n.clamp(440, 1000),
+                        "win_h" => cfg.h = n.clamp(280, 680),
+                        "max_polls" => cfg.max_idle_polls = n,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cfg
+    }
+}
+
+pub trait LauncherBus {
+    fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
+    fn sleep_briefly(&mut self);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResultTarget {
+    App(String),
+    File(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchResult {
+    pub badge: &'static str,
+    pub label: String,
+    pub detail: String,
+    pub target: ResultTarget,
+}
+
+#[derive(Clone, Debug)]
+pub struct LauncherState {
+    pub theme: String,
+    pub query: String,
+    pub scope: String,
+    pub user_home: String,
+    pub cached_files: Vec<String>,
+    pub results: Vec<SearchResult>,
+    pub selected: usize,
+    pub status_line: String,
+}
+
+impl LauncherState {
+    fn new(scope: String) -> Self {
+        Self {
+            theme: String::from("dark"),
+            query: String::new(),
+            scope,
+            user_home: String::from("/home/rustic"),
+            cached_files: Vec::new(),
+            results: Vec::new(),
+            selected: 0,
+            status_line: String::from("Type to search apps & files | Enter: Launch | Esc: Close"),
+        }
+    }
+}
+
+fn rbus_req(
+    service: &str,
+    action: &str,
+    resource: &str,
+    args: Vec<(String, Value)>,
+) -> CallRequest {
+    CallRequest {
+        service: String::from(service),
+        action: String::from(action),
+        resource: String::from(resource),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn collect_dir_files(bus: &mut impl LauncherBus, dir: &str, out: &mut Vec<String>) {
+    let Ok(resp) = bus.call(&rbus_req(
+        "vfs",
+        "list",
+        dir,
+        vec![(String::from("path"), Value::Str(String::from(dir)))],
+    )) else {
+        return;
+    };
+    if resp.status.is_err() {
+        return;
+    }
+    let Some(Value::List(entries)) = resp.payload.get("entries") else {
+        return;
+    };
+    for item in entries {
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        if kind != "file" || name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let full = if dir == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", dir.trim_end_matches('/'))
+        };
+        if !out.iter().any(|p| p == &full) {
+            out.push(full);
+        }
+    }
+}
+
+fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState) {
+    if let Ok(resp) = bus.call(&rbus_req(
+        "session",
+        "status",
+        "service:session",
+        Vec::new(),
+    )) && resp.status.is_ok()
+    {
+        if let Some(t) = resp.payload.get("theme").and_then(Value::as_str) {
+            state.theme = String::from(t);
+        }
+        if let Some(h) = resp.payload.get("home").and_then(Value::as_str)
+            && h.starts_with('/')
+        {
+            state.user_home = String::from(h);
+        }
+    }
+    let mut files = Vec::new();
+    collect_dir_files(bus, &state.user_home, &mut files);
+    let dl_dir = format!("{}/Downloads", state.user_home.trim_end_matches('/'));
+    collect_dir_files(bus, &dl_dir, &mut files);
+    if state.scope != state.user_home {
+        collect_dir_files(bus, &state.scope, &mut files);
+    }
+    files.sort();
+    state.cached_files = files;
+}
+
+fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
+    let q = state.query.trim();
+    let mut results = Vec::new();
+
+    for app in BUILTIN_APPS {
+        if q.is_empty()
+            || contains_ascii_ci(app.title, q)
+            || contains_ascii_ci(app.id, q)
+            || contains_ascii_ci(app.keywords, q)
+        {
+            results.push(SearchResult {
+                badge: "APP",
+                label: String::from(app.title),
+                detail: format!("Launch {}", app.title),
+                target: ResultTarget::App(String::from(app.id)),
+            });
+        }
+    }
+
+    // Match cached filenames in user home, Downloads, and active scope.
+    for path in &state.cached_files {
+        if results.len() >= MAX_VISIBLE_RESULTS {
+            break;
+        }
+        if q.is_empty() || contains_ascii_ci(path, q) {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            results.push(SearchResult {
+                badge: "FILE",
+                label: String::from(name),
+                detail: path.clone(),
+                target: ResultTarget::File(path.clone()),
+            });
+        }
+    }
+
+    // Query semantic content index when a search term is typed.
+    if q.len() >= 2 && results.len() < MAX_VISIBLE_RESULTS {
+        let req = rbus_req(
+            "index",
+            "search",
+            &state.scope,
+            vec![
+                (String::from("path"), Value::Str(state.scope.clone())),
+                (String::from("query"), Value::Str(String::from(q))),
+                (String::from("limit"), Value::U64(4)),
+            ],
+        );
+        if let Ok(resp) = bus.call(&req)
+            && resp.status.is_ok()
+            && let Some(Value::List(hits)) = resp.payload.get("hits")
+        {
+            for hit in hits {
+                if results.len() >= MAX_VISIBLE_RESULTS {
+                    break;
+                }
+                let Some(path) = hit.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if results
+                    .iter()
+                    .any(|r| matches!(&r.target, ResultTarget::File(p) if p == path))
+                {
+                    continue;
+                }
+                let name = path.rsplit('/').next().unwrap_or(path);
+                results.push(SearchResult {
+                    badge: "IDX",
+                    label: String::from(name),
+                    detail: String::from(path),
+                    target: ResultTarget::File(String::from(path)),
+                });
+            }
+        }
+    }
+
+    results.truncate(MAX_VISIBLE_RESULTS);
+    state.results = results;
+    if state.selected >= state.results.len() {
+        state.selected = 0;
+    }
+    state.status_line = if state.results.is_empty() {
+        format!("No matches for '{q}' — press Esc to close")
+    } else {
+        format!(
+            "{} result(s) — Enter or click to launch",
+            state.results.len()
+        )
+    };
+}
+
+fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
+    let req = match target {
+        ResultTarget::App(app_id) => rbus_req(
+            "sys",
+            "launch_app",
+            "service:sys",
+            vec![(String::from("app"), Value::Str(app_id.clone()))],
+        ),
+        ResultTarget::File(path) => rbus_req(
+            "sys",
+            "open_file",
+            "service:sys",
+            vec![(String::from("path"), Value::Str(path.clone()))],
+        ),
+    };
+    matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+}
+
+fn push_scene(
+    bus: &mut impl LauncherBus,
+    window_id: u64,
+    state: &LauncherState,
+    w: u64,
+    h: u64,
+) -> Result<(), &'static str> {
+    let (nodes, cmds) = build_scene(state, w, h);
+    let resp = bus
+        .call(&rbus_req(
+            "ui",
+            "set_scene",
+            "service:ui",
+            vec![
+                (String::from("window_id"), Value::U64(window_id)),
+                (String::from("nodes"), Value::List(nodes)),
+                (String::from("cmds"), Value::List(cmds)),
+            ],
+        ))
+        .map_err(|_| "set_scene_ipc")?;
+    if resp.status.is_err() {
+        return Err("set_scene_err");
+    }
+    Ok(())
+}
+
+pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &'static str> {
+    let mut state = LauncherState::new(cfg.scope.clone());
+    init_session_and_files(bus, &mut state);
+    rebuild_results(bus, &mut state);
+
+    let open = bus
+        .call(&rbus_req(
+            "ui",
+            "open",
+            "service:ui",
+            vec![
+                (String::from("title"), Value::Str(String::from("Spotlight"))),
+                (String::from("x"), Value::U64(cfg.x)),
+                (String::from("y"), Value::U64(cfg.y)),
+                (String::from("w"), Value::U64(cfg.w)),
+                (String::from("h"), Value::U64(cfg.h)),
+            ],
+        ))
+        .map_err(|_| "ui_open_ipc")?;
+    if open.status.is_err() {
+        return Err("ui_open_err");
+    }
+    let window_id = open
+        .payload
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .ok_or("missing_window_id")?;
+
+    push_scene(bus, window_id, &state, cfg.w, cfg.h)?;
+
+    let mut idle_polls = 0u64;
+    loop {
+        let poll = bus
+            .call(&rbus_req(
+                "ui",
+                "poll_event",
+                "service:ui",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            ))
+            .map_err(|_| "poll_ipc")?;
+        if poll.status.is_err() {
+            break;
+        }
+        let has_event = poll
+            .payload
+            .get("has_event")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !has_event {
+            idle_polls = idle_polls.saturating_add(1);
+            if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
+                let _ = bus.call(&rbus_req(
+                    "ui",
+                    "close",
+                    "service:ui",
+                    vec![(String::from("window_id"), Value::U64(window_id))],
+                ));
+                break;
+            }
+            bus.sleep_briefly();
+            continue;
+        }
+        idle_polls = 0;
+
+        let action = poll
+            .payload
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let node_id = poll
+            .payload
+            .get("node_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let arg = poll
+            .payload
+            .get("arg")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if action == "close"
+            || (action == "key" && arg == "Escape")
+            || (action == "click" && node_id == NODE_BTN_CLOSE)
+        {
+            let _ = bus.call(&rbus_req(
+                "ui",
+                "close",
+                "service:ui",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            ));
+            break;
+        }
+
+        let mut should_close = false;
+        let mut dirty = false;
+
+        match action {
+            "set_value" if node_id == NODE_QUERY => {
+                state.query = String::from(arg);
+                state.selected = 0;
+                rebuild_results(bus, &mut state);
+                dirty = true;
+            }
+            "submit" if node_id == NODE_QUERY => {
+                if !arg.is_empty() && arg != state.query {
+                    state.query = String::from(arg);
+                    rebuild_results(bus, &mut state);
+                }
+                if let Some(item) = state.results.get(state.selected) {
+                    let target = item.target.clone();
+                    should_close = activate_result(bus, &target);
+                    if !should_close {
+                        state.status_line = String::from("Launch denied or unavailable");
+                        dirty = true;
+                    }
+                }
+            }
+            "click" if node_id == NODE_BTN_LAUNCH => {
+                if let Some(item) = state.results.get(state.selected) {
+                    let target = item.target.clone();
+                    should_close = activate_result(bus, &target);
+                    if !should_close {
+                        state.status_line = String::from("Launch denied or unavailable");
+                        dirty = true;
+                    }
+                }
+            }
+            "click" if node_id >= NODE_RESULT_BASE => {
+                let idx = (node_id - NODE_RESULT_BASE) as usize;
+                if let Some(item) = state.results.get(idx) {
+                    let target = item.target.clone();
+                    should_close = activate_result(bus, &target);
+                    if !should_close {
+                        state.status_line = String::from("Launch denied or unavailable");
+                        dirty = true;
+                    }
+                }
+            }
+            "key" => match arg {
+                "Down" if !state.results.is_empty() => {
+                    state.selected = (state.selected + 1) % state.results.len();
+                    dirty = true;
+                }
+                "Up" if !state.results.is_empty() => {
+                    state.selected = if state.selected == 0 {
+                        state.results.len() - 1
+                    } else {
+                        state.selected - 1
+                    };
+                    dirty = true;
+                }
+                "Enter" => {
+                    if let Some(item) = state.results.get(state.selected) {
+                        let target = item.target.clone();
+                        should_close = activate_result(bus, &target);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+
+        if should_close {
+            let _ = bus.call(&rbus_req(
+                "ui",
+                "close",
+                "service:ui",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            ));
+            break;
+        }
+        if dirty {
+            push_scene(bus, window_id, &state, cfg.w, cfg.h)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::VecDeque;
+
+    struct MockLauncherBus {
+        events: VecDeque<(&'static str, u64, &'static str)>,
+        launched_apps: Vec<String>,
+        opened_files: Vec<String>,
+    }
+
+    impl LauncherBus for MockLauncherBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("session", "status") => ok(Value::Map(vec![
+                    (String::from("theme"), Value::Str(String::from("dark"))),
+                    (String::from("home"), Value::Str(String::from("/home/joe"))),
+                ])),
+                ("vfs", "list") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    let entries = if path == "/home/joe" {
+                        vec![Value::Map(vec![
+                            (String::from("kind"), Value::Str(String::from("file"))),
+                            (String::from("name"), Value::Str(String::from("photo.jpg"))),
+                        ])]
+                    } else {
+                        Vec::new()
+                    };
+                    ok(Value::Map(vec![(
+                        String::from("entries"),
+                        Value::List(entries),
+                    )]))
+                }
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))])),
+                ("ui", "set_scene") | ("ui", "close") => ok(Value::Map(Vec::new())),
+                ("ui", "poll_event") => {
+                    if let Some((action, node_id, arg)) = self.events.pop_front() {
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("action"), Value::Str(String::from(action))),
+                            (String::from("node_id"), Value::U64(node_id)),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                ("sys", "launch_app") => {
+                    if let Some(app) = req.arg("app").and_then(Value::as_str) {
+                        self.launched_apps.push(String::from(app));
+                    }
+                    ok(Value::Map(vec![(
+                        String::from("queued"),
+                        Value::Bool(true),
+                    )]))
+                }
+                ("sys", "open_file") => {
+                    if let Some(path) = req.arg("path").and_then(Value::as_str) {
+                        self.opened_files.push(String::from(path));
+                    }
+                    ok(Value::Map(vec![(
+                        String::from("queued"),
+                        Value::Bool(true),
+                    )]))
+                }
+                _ => ok(Value::Map(Vec::new())),
+            }
+        }
+
+        fn sleep_briefly(&mut self) {}
+    }
+
+    #[test]
+    fn spotlight_filters_and_launches_matching_app_on_enter() {
+        let mut bus = MockLauncherBus {
+            events: VecDeque::from([
+                ("set_value", NODE_QUERY, "sysm"),
+                ("submit", NODE_QUERY, "sysm"),
+            ]),
+            launched_apps: Vec::new(),
+            opened_files: Vec::new(),
+        };
+        execute(&mut bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(bus.launched_apps, vec![String::from("sysmon")]);
+    }
+
+    #[test]
+    fn spotlight_finds_and_opens_user_file() {
+        let mut bus = MockLauncherBus {
+            events: VecDeque::from([
+                ("set_value", NODE_QUERY, "photo"),
+                ("click", NODE_RESULT_BASE, ""),
+            ]),
+            launched_apps: Vec::new(),
+            opened_files: Vec::new(),
+        };
+        execute(&mut bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(bus.opened_files, vec![String::from("/home/joe/photo.jpg")]);
+    }
+}

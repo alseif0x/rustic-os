@@ -36,6 +36,7 @@ pub(crate) struct SysState {
     pub pending_power: Option<String>,
     pub pending_session_event: Option<String>,
     pub pending_open_path: Option<String>,
+    pub pending_launch_app: Option<String>,
     pub usb_mounted: bool,
     pub pending_usb_eject: bool,
     pub telemetry_free_frames: u64,
@@ -63,6 +64,7 @@ impl SysState {
             pending_power: None,
             pending_session_event: None,
             pending_open_path: None,
+            pending_launch_app: None,
             usb_mounted: false,
             pending_usb_eject: false,
             telemetry_free_frames: 0,
@@ -162,6 +164,19 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                     ParamType::Str,
                     true,
                     "Absolute file path to open",
+                )],
+            },
+            ActionDesc {
+                name: String::from("launch_app"),
+                description: String::from(
+                    "Request supervisor to launch a named desktop application from Spotlight or launcher",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![p(
+                    "app",
+                    ParamType::Str,
+                    true,
+                    "Application identifier (terminal, browser, files, editor, guard, ai, store, sysmon, settings)",
                 )],
             },
             ActionDesc {
@@ -372,6 +387,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let power = self.sys.pending_power.take();
         let session_event = self.sys.pending_session_event.take();
         let open_path = self.sys.pending_open_path.take();
+        let launch_app = self.sys.pending_launch_app.take();
         let eject_usb = core::mem::replace(&mut self.sys.pending_usb_eject, false);
         let kill_pid = self.sys.pending_kill_pid.take().unwrap_or(0);
         let payload = Value::Map(vec![
@@ -388,6 +404,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (
                 String::from("open_path"),
                 Value::Str(open_path.unwrap_or_default()),
+            ),
+            (
+                String::from("launch_app"),
+                Value::Str(launch_app.unwrap_or_default()),
             ),
             (String::from("eject_usb"), Value::Bool(eject_usb)),
             (String::from("kill_pid"), Value::U64(kill_pid)),
@@ -415,6 +435,36 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("queued"), Value::Bool(true)),
             (String::from("path"), Value::Str(String::from(path))),
+        ]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_launch_app(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let app = require_str_arg(req, "app")?.trim();
+        if !matches!(
+            app,
+            "terminal"
+                | "browser"
+                | "files"
+                | "editor"
+                | "guard"
+                | "ai"
+                | "store"
+                | "sysmon"
+                | "settings"
+        ) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_launch_app",
+            ));
+        }
+        self.sys.pending_launch_app = Some(String::from(app));
+        let payload = Value::Map(vec![
+            (String::from("queued"), Value::Bool(true)),
+            (String::from("app"), Value::Str(String::from(app))),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }

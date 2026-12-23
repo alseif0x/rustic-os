@@ -57,6 +57,8 @@ members = [
     "apps/login-gui",
     "apps/store",
     "apps/editor-gui",
+    "apps/viewer",
+    "apps/launcher",
     "tools/xtask",
     "tools/mkfs",
 ]

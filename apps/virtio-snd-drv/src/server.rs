@@ -7,6 +7,8 @@ pub trait AudioDriverBackend {
     fn info(&self) -> AudioInfo;
     fn set_volume(&mut self, level: u8) -> u8;
     fn play_tone(&mut self, freq_hz: u32, duration_ms: u32) -> Result<(u64, u64), u64>;
+    fn attach_vmo(&mut self, handle: u64, bytes: u64) -> Result<(), u64>;
+    fn play_pcm(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64>;
 }
 
 pub fn dispatch_snd_request(backend: &mut impl AudioDriverBackend, request: Request) -> Reply {
@@ -17,6 +19,14 @@ pub fn dispatch_snd_request(backend: &mut impl AudioDriverBackend, request: Requ
             freq_hz,
             duration_ms,
         } => match backend.play_tone(freq_hz, duration_ms) {
+            Ok((frames, tones)) => Reply::tone(frames, tones),
+            Err(status) => Reply::error(status),
+        },
+        Request::AttachVmo { handle, bytes } => match backend.attach_vmo(handle, bytes) {
+            Ok(()) => Reply::ok(),
+            Err(status) => Reply::error(status),
+        },
+        Request::PlayPcm { offset, byte_len } => match backend.play_pcm(offset, byte_len) {
             Ok((frames, tones)) => Reply::tone(frames, tones),
             Err(status) => Reply::error(status),
         },
@@ -47,6 +57,14 @@ mod guest {
 
         fn play_tone(&mut self, freq_hz: u32, duration_ms: u32) -> Result<(u64, u64), u64> {
             VirtioSndDriver::play_tone(self, freq_hz, duration_ms)
+        }
+
+        fn attach_vmo(&mut self, handle: u64, bytes: u64) -> Result<(), u64> {
+            VirtioSndDriver::attach_vmo(self, handle, bytes)
+        }
+
+        fn play_pcm(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
+            VirtioSndDriver::play_pcm(self, offset, byte_len)
         }
     }
 
@@ -141,6 +159,7 @@ mod tests {
         volume: u8,
         tones: u64,
         frames: u64,
+        vmo_bytes: u64,
     }
 
     impl AudioDriverBackend for MockAudio {
@@ -167,6 +186,21 @@ mod tests {
             self.frames += frames;
             Ok((frames, self.tones))
         }
+
+        fn attach_vmo(&mut self, _handle: u64, bytes: u64) -> Result<(), u64> {
+            self.vmo_bytes = bytes;
+            Ok(())
+        }
+
+        fn play_pcm(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
+            if offset + byte_len > self.vmo_bytes {
+                return Err(STATUS_INVALID);
+            }
+            let frames = byte_len / 4;
+            self.tones += 1;
+            self.frames += frames;
+            Ok((frames, self.tones))
+        }
     }
 
     #[test]
@@ -175,6 +209,7 @@ mod tests {
             volume: 80,
             tones: 0,
             frames: 0,
+            vmo_bytes: 0,
         };
         let info = dispatch_snd_request(&mut dev, Request::Info);
         assert_eq!(info.words[0], STATUS_OK);
@@ -195,5 +230,25 @@ mod tests {
         assert_eq!(tone.words[0], STATUS_OK);
         assert_eq!(tone.words[1], 2400);
         assert_eq!(tone.words[2], 1);
+
+        let vmo_ok = dispatch_snd_request(
+            &mut dev,
+            Request::AttachVmo {
+                handle: 9,
+                bytes: 4096,
+            },
+        );
+        assert_eq!(vmo_ok.words[0], STATUS_OK);
+
+        let pcm_ok = dispatch_snd_request(
+            &mut dev,
+            Request::PlayPcm {
+                offset: 0,
+                byte_len: 1024,
+            },
+        );
+        assert_eq!(pcm_ok.words[0], STATUS_OK);
+        assert_eq!(pcm_ok.words[1], 256);
+        assert_eq!(pcm_ok.words[2], 2);
     }
 }

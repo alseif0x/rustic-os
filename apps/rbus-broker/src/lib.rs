@@ -17,6 +17,7 @@ pub mod net_client;
 pub mod server;
 pub mod sys_ops;
 pub mod ui_client;
+pub mod wav;
 pub mod workflow;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

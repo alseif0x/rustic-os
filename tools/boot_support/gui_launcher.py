@@ -120,6 +120,8 @@ def prepare_gui_disk(
     sysmon_elf=None,
     settings_elf=None,
     hwdiag_elf=None,
+    viewer_elf=None,
+    launcher_elf=None,
     llm_url=None,
     ca_bundle_pem_text=None,
     valid_port=None,
@@ -154,6 +156,10 @@ def prepare_gui_disk(
         rel_paths.append(desktop_runner.SETTINGS_REL_PATH)
     if hwdiag_elf is not None:
         rel_paths.append(desktop_runner.HWDIAG_REL_PATH)
+    if viewer_elf is not None:
+        rel_paths.append(desktop_runner.VIEWER_REL_PATH)
+    if launcher_elf is not None:
+        rel_paths.append(desktop_runner.LAUNCHER_REL_PATH)
     if llm_url is not None or valid_port is not None:
         rel_paths.append(desktop_runner.ASSISTANT_ENDPOINT_REL_PATH)
     if ca_bundle_pem_text is not None:
@@ -175,6 +181,10 @@ def prepare_gui_disk(
         shutil.copyfile(settings_elf, staging / desktop_runner.SETTINGS_REL_PATH)
     if hwdiag_elf is not None:
         shutil.copyfile(hwdiag_elf, staging / desktop_runner.HWDIAG_REL_PATH)
+    if viewer_elf is not None:
+        shutil.copyfile(viewer_elf, staging / desktop_runner.VIEWER_REL_PATH)
+    if launcher_elf is not None:
+        shutil.copyfile(launcher_elf, staging / desktop_runner.LAUNCHER_REL_PATH)
     if llm_url is not None:
         (staging / desktop_runner.ASSISTANT_ENDPOINT_REL_PATH).write_text(
             f"{llm_url.strip()}\n", encoding="utf-8"
@@ -347,6 +357,8 @@ def run(
     sysmon_elf = shell_runner.locate_standalone_elf("sysmon", ROOT)
     settings_elf = shell_runner.locate_standalone_elf("settings", ROOT)
     hwdiag_elf = shell_runner.locate_standalone_elf("hwdiag", ROOT)
+    viewer_elf = shell_runner.locate_standalone_elf("viewer", ROOT)
+    launcher_elf = shell_runner.locate_standalone_elf("launcher", ROOT)
     browser_tab_elf = shell_runner.locate_standalone_elf("browser-tab", ROOT)
     edit_elf = shell_runner.locate_standalone_elf("edit", ROOT)
 
@@ -394,6 +406,8 @@ def run(
                 sysmon_elf=sysmon_elf,
                 settings_elf=settings_elf,
                 hwdiag_elf=hwdiag_elf,
+                viewer_elf=viewer_elf,
+                launcher_elf=launcher_elf,
                 llm_url=llm_url,
                 ca_bundle_pem_text=ca_bundle_text,
                 valid_port=valid_srv.port,

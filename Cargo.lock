@@ -226,6 +226,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-launcher"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-libc"
 version = "0.1.0"
 dependencies = [
@@ -424,6 +431,14 @@ dependencies = [
  "rustic-rusticfs",
  "rustic-sdk",
  "rustic-vfs",
+]
+
+[[package]]
+name = "rustic-viewer"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
+ "rustic-web",
 ]
 
 [[package]]
