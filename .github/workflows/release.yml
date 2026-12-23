@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Kit
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v1.1)"
+        required: true
+        default: "v1.1"
+      publish_release:
+        description: "Publish GitHub Release on workflow_dispatch"
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            SHOULD_PUBLISH="true"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+            SHOULD_PUBLISH="${{ github.event.inputs.publish_release }}"
+          fi
+          if [[ ! "$VERSION" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release version: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+      - name: Install reference VM and ISO tools
+        run: python3 tools/environment.py install
+      - name: Run workspace checks and tooling tests
+        run: |
+          set -euo pipefail
+          cargo xtask check
+          python3 -m unittest discover -s tools/tests -v
+          bash tools/check-failure.sh
+      - name: Build freestanding C11 Ring-3 sample apps
+        run: |
+          set -euo pipefail
+          python3 tools/build_c11_smoke.py
+          python3 tools/build_c11_gui.py
+      - name: Build reproducible UEFI Release Kit (.iso + .img + SHA256SUMS)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          KIT_DIR="artifacts/release/${RELEASE_VERSION}"
+          python3 tools/boot.py release --version "$RELEASE_VERSION" --output "$KIT_DIR"
+          (
+            cd "$KIT_DIR"
+            sha256sum -c SHA256SUMS
+            ls -lh "rustic-os-${RELEASE_VERSION}-x86_64.iso" \
+                   "rustic-os-${RELEASE_VERSION}-x86_64.img" \
+                   SHA256SUMS \
+                   release-manifest.json
+          )
+      - name: Upload release kit workflow artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustic-os-${{ steps.meta.outputs.version }}-x86_64
+          path: artifacts/release/${{ steps.meta.outputs.version }}/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          KIT_DIR="artifacts/release/${RELEASE_VERSION}"
+          ISO_PATH="${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.iso"
+          IMG_PATH="${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.img"
+          SUMS_PATH="${KIT_DIR}/SHA256SUMS"
+          MANIFEST_PATH="${KIT_DIR}/release-manifest.json"
+          if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_VERSION" \
+              "$ISO_PATH" "$IMG_PATH" "$SUMS_PATH" "$MANIFEST_PATH" --clobber
+          else
+            gh release create "$RELEASE_VERSION" \
+              "$ISO_PATH" "$IMG_PATH" "$SUMS_PATH" "$MANIFEST_PATH" \
+              --title "RusticOS ${RELEASE_VERSION}" \
+              --generate-notes
+          fi

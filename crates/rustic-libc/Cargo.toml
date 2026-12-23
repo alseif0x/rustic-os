@@ -13,6 +13,7 @@ default = []
 c-crt = []
 
 [dependencies]
+rustic-rbus = { path = "../rbus" }
 rustic-sdk = { path = "../sdk" }
 rustic-std = { path = "../rustic-std" }
 

@@ -236,6 +236,7 @@ dependencies = [
 name = "rustic-libc"
 version = "0.1.0"
 dependencies = [
+ "rustic-rbus",
  "rustic-rusticfs",
  "rustic-sdk",
  "rustic-std",

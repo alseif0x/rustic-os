@@ -45,6 +45,29 @@ class ReleaseKitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 iso_builder.verify_release_checksums(sums)
 
+    def test_release_workflow_ci_contract(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        wf = repo_root / ".github/workflows/release.yml"
+        self.assertTrue(wf.is_file(), f"missing release workflow: {wf}")
+        text = wf.read_text(encoding="utf-8")
+        for required in (
+            'tags:',
+            '"v*"',
+            "workflow_dispatch:",
+            "contents: write",
+            "1.98.1",
+            "x86_64-unknown-none",
+            "cargo xtask check",
+            "python3 tools/build_c11_gui.py",
+            'python3 tools/boot.py release --version "$RELEASE_VERSION" --output "$KIT_DIR"',
+            "sha256sum -c SHA256SUMS",
+            "rustic-os-${RELEASE_VERSION}-x86_64.iso",
+            "rustic-os-${RELEASE_VERSION}-x86_64.img",
+            "release-manifest.json",
+            'gh release create "$RELEASE_VERSION"',
+        ):
+            self.assertIn(required, text, f"release.yml missing {required!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

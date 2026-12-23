@@ -17,6 +17,7 @@ pub mod mman;
 pub mod pthread;
 pub mod string;
 pub mod time_rand;
+pub mod ui;
 
 use core::sync::atomic::{AtomicI32, Ordering};
 
@@ -326,6 +327,138 @@ mod c_abi {
         // SAFETY: Caller guarantees valid readable buffers of length `n`.
         unsafe { rustic_memcmp(a, b, n) }
     }
+
+    /// Opens an isolated Ring-3 desktop window for a `w x h` canvas scaled by `scale`.
+    /// Returns the non-zero `window_id` on success, or `-1` with `errno` set on error.
+    ///
+    /// # Safety
+    /// If non-null, `title` must be a valid NUL-terminated UTF-8/ASCII C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_ui_open(
+        title: *const c_char,
+        x: c_uint,
+        y: c_uint,
+        w: c_uint,
+        h: c_uint,
+        scale: c_uint,
+    ) -> i64 {
+        let title_str = if title.is_null() {
+            "RusticOS C11 App"
+        } else {
+            // SAFETY: Caller guarantees `title` is a valid NUL-terminated C string.
+            let len = unsafe { rustic_strnlen(title, 128) };
+            // SAFETY: `title` is readable for `len` bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(title.cast::<u8>(), len) };
+            core::str::from_utf8(bytes).unwrap_or("RusticOS C11 App")
+        };
+        match ui::with_guest_bus(|bus| ui::open_window(bus, title_str, x, y, w, h, scale)) {
+            Ok(wid) => wid as i64,
+            Err(_) => -1,
+        }
+    }
+
+    /// Presents a `w x h` RGBA8888 pixel buffer (`w * h * 4` bytes) to `win_id`.
+    /// Returns `0` on success or `-1` with `errno` set on error.
+    ///
+    /// # Safety
+    /// `rgba` must point to at least `w * h * 4` readable bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_ui_present_rgba(
+        win_id: u64,
+        rgba: *const u8,
+        w: c_uint,
+        h: c_uint,
+        scale: c_uint,
+    ) -> c_int {
+        if rgba.is_null() {
+            return ui::record_err(EFAULT);
+        }
+        let Some(len) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return ui::record_err(EINVAL);
+        };
+        if len == 0 || len > ui::MAX_SURFACE_RGBA_BYTES {
+            return ui::record_err(EINVAL);
+        }
+        // SAFETY: Caller guarantees `rgba` points to `len` readable bytes.
+        let slice = unsafe { core::slice::from_raw_parts(rgba, len) };
+        match ui::with_guest_bus(|bus| ui::present_rgba(bus, win_id, w, h, scale, slice)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// Polls the next queued desktop event for `win_id`.
+    /// Returns `0` (none), `1` (click), `2` (close), `3` (key), or `-1` on error.
+    ///
+    /// # Safety
+    /// If `out_arg` is non-null and `arg_cap > 0`, `out_arg` must be writable for `arg_cap` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_ui_poll_event(
+        win_id: u64,
+        out_arg: *mut c_char,
+        arg_cap: size_t,
+    ) -> c_int {
+        match ui::with_guest_bus(|bus| ui::poll_event(bus, win_id)) {
+            Ok((code, arg)) => {
+                // SAFETY: Caller guarantees `out_arg` is writable for `arg_cap` bytes if non-null.
+                unsafe { ui::write_c_string_buf(out_arg, arg_cap, &arg) };
+                code
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// Closes `win_id` cleanly. Returns `0` on success or `-1` on error.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rustic_ui_close(win_id: u64) -> c_int {
+        match ui::with_guest_bus(|bus| ui::close_window(bus, win_id)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// Yields the CPU for approximately `ticks` kernel timer ticks (~10 ms each).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rustic_sleep_ticks(ticks: u64) {
+        ui::sleep_ticks_now(ticks);
+    }
+
+    /// Writes `len` bytes to absolute `path` via scoped `RBus` `vfs.write`.
+    ///
+    /// # Safety
+    /// `path` must be a valid NUL-terminated UTF-8 string and `data` readable for `len` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_vfs_write(
+        path: *const c_char,
+        data: *const c_void,
+        len: size_t,
+    ) -> ssize_t {
+        if path.is_null() || (data.is_null() && len != 0) {
+            set_errno(EFAULT);
+            return -1;
+        }
+        // SAFETY: Caller guarantees `path` is a valid NUL-terminated C string.
+        let path_len = unsafe { rustic_strnlen(path, 256) };
+        // SAFETY: `path` is readable for `path_len` bytes.
+        let path_bytes = unsafe { core::slice::from_raw_parts(path.cast::<u8>(), path_len) };
+        let Ok(path_str) = core::str::from_utf8(path_bytes) else {
+            set_errno(EINVAL);
+            return -1;
+        };
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `data` is readable for `len` bytes.
+            unsafe { core::slice::from_raw_parts(data.cast::<u8>(), len) }
+        };
+        match ui::with_guest_bus(|bus| ui::vfs_write(bus, path_str, bytes)) {
+            Ok(written) => written as ssize_t,
+            Err(_) => -1,
+        }
+    }
 }
 
 #[cfg(all(feature = "c-crt", target_arch = "x86_64", target_os = "none"))]
@@ -338,7 +471,8 @@ mod c_crt {
 
     rustic_sdk::entry!(run_c_main);
 
-    fn run_c_main(_a: u64, _b: u64, _c: u64) -> u64 {
+    fn run_c_main(rbus_ep: u64, _b: u64, _c: u64) -> u64 {
+        crate::ui::init_bootstrap_rbus_ep(rbus_ep);
         // SAFETY: Linked freestanding C11 object provides `int main(void)`.
         let rc = unsafe { main() };
         rc as u64
