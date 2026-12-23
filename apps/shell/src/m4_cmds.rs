@@ -49,7 +49,7 @@ fn parse_port(raw: &str, label: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("{label}: invalid port '{raw}'"))
 }
 
-/// Executes `net <info|load-trust|allow|clear|dns|ntp|get|post> ...` over `RBus`.
+/// Executes `net <info|rules|profile|load-trust|allow|clear|dns|ntp|get|post> ...` over `RBus`.
 pub fn cmd_net(
     args: &[String],
     rbus: &mut impl ShellRBus,
@@ -58,7 +58,7 @@ pub fn cmd_net(
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: net <info|load-trust|allow|clear|dns|ntp|get|post> ...",
+            "usage: net <info|rules|profile|load-trust|allow|clear|dns|ntp|get|post> ...",
         ));
     };
     let rest = &args[1..];
@@ -119,6 +119,87 @@ pub fn cmd_net(
             let line = format!(
                 "net ip={ip} gw={gw} dns={dns} mac={mac} dhcp={dhcp} rules={rules} anchors={anchors}\n"
             );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "rules" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: net rules"));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("list_egress"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net rules: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net rules: {}", call_error_detail(&resp, err)));
+            }
+            let profile = resp
+                .payload
+                .get("profile")
+                .and_then(Value::as_str)
+                .unwrap_or("offline");
+            let count = resp
+                .payload
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let dns_entries = resp
+                .payload
+                .get("dns_cache_entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let dns_hits = resp
+                .payload
+                .get("dns_cache_hits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let hdr = format!(
+                "net profile={profile} rules={count} dns_cache={dns_entries} dns_hits={dns_hits}\n"
+            );
+            out.extend_from_slice(hdr.as_bytes());
+            if let Some(Value::List(items)) = resp.payload.get("rules") {
+                for item in items {
+                    if let Some(rule) = item.as_str() {
+                        out.extend_from_slice(b"  ");
+                        out.extend_from_slice(rule.as_bytes());
+                        out.push(b'\n');
+                    }
+                }
+            }
+            Ok(())
+        }
+        "profile" => {
+            if rest.len() != 1 {
+                return Err(String::from(
+                    "usage: net profile <offline|strict|public_web>",
+                ));
+            }
+            let profile = rest[0].as_str();
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("set_profile"),
+                resource: String::from("service:net"),
+                args: vec![(String::from("profile"), Value::Str(String::from(profile)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net profile: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net profile: {}", call_error_detail(&resp, err)));
+            }
+            let rules = resp
+                .payload
+                .get("rules")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("net profile set to {profile} (rules={rules})\n");
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Abstract `net-srv` backend trait and Ring-3 IPC + shared-VMO client for `rbus-broker`.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use rustic_net::{HttpMethod, Protocol};
@@ -47,6 +48,14 @@ pub struct NetInfo {
     pub dhcp_acquired: bool,
 }
 
+/// Live network egress rules and TTL DNS cache counters reported by `net-srv` (`OP_LIST_EGRESS`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EgressListResult {
+    pub rules: Vec<String>,
+    pub dns_cache_entries: u64,
+    pub dns_cache_hits: u64,
+}
+
 /// Abstract network service backend consumed by [`crate::engine::BrokerEngine`].
 ///
 /// Backed by `NetSrvClient` over Ring-3 IPC to `apps/net-srv` on guest targets,
@@ -72,6 +81,9 @@ pub trait NetBackend {
         ip: Option<[u8; 4]>,
     ) -> Result<u64, NetCallError>;
     fn clear_egress(&mut self) -> Result<(), NetCallError>;
+    fn list_egress(&mut self) -> Result<EgressListResult, NetCallError> {
+        Ok(EgressListResult::default())
+    }
     fn dns_resolve(
         &mut self,
         host: &str,
@@ -106,6 +118,7 @@ pub const NET_OP_HTTPS_REQUEST: u64 = 6;
 pub const NET_OP_INFO: u64 = 7;
 pub const NET_OP_EXIT: u64 = 8;
 pub const NET_OP_NTP_QUERY: u64 = 9;
+pub const NET_OP_LIST_EGRESS: u64 = 10;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -482,6 +495,41 @@ mod guest {
                 return Err(map_net_status(reply[0]));
             }
             Ok(())
+        }
+
+        fn list_egress(&mut self) -> Result<EgressListResult, NetCallError> {
+            let reply = self.rpc(
+                [
+                    NET_OP_LIST_EGRESS,
+                    OUT_OFF as u64,
+                    OUT_CAP as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let len = usize::try_from(reply[1])
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let raw = self.read_out(len)?;
+            let text = core::str::from_utf8(&raw)
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let rules = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+            Ok(EgressListResult {
+                rules,
+                dns_cache_entries: reply[2],
+                dns_cache_hits: reply[3],
+            })
         }
 
         fn dns_resolve(

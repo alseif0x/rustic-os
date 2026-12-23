@@ -18,6 +18,7 @@ pub const OP_HTTPS_REQUEST: u64 = 6;
 pub const OP_INFO: u64 = 7;
 pub const OP_EXIT: u64 = 8;
 pub const OP_NTP_QUERY: u64 = 9;
+pub const OP_LIST_EGRESS: u64 = 10;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -293,6 +294,10 @@ pub enum Request {
         server_ip: [u8; 4],
         server_port: u16,
     },
+    ListEgress {
+        out_offset: u64,
+        out_cap: u64,
+    },
 }
 
 impl Request {
@@ -370,6 +375,10 @@ impl Request {
                 0,
                 0,
             ],
+            Self::ListEgress {
+                out_offset,
+                out_cap,
+            } => [OP_LIST_EGRESS, out_offset, out_cap, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
     }
@@ -485,6 +494,13 @@ impl Request {
                     3,
                 )
             }
+            OP_LIST_EGRESS if words[2] != 0 => (
+                Self::ListEgress {
+                    out_offset: words[1],
+                    out_cap: words[2],
+                },
+                3,
+            ),
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -597,6 +613,18 @@ impl Reply {
             w1: http_status,
             w2: body_len,
             w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn egress_list(bytes_len: u64, dns_entries: u64, dns_hits: u64) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: bytes_len,
+            w2: dns_entries,
+            w3: dns_hits,
             w4: 0,
             w5: 0,
             w6: 0,

@@ -23,6 +23,10 @@ use crate::{
         decode_read_capacity_10, encode_cbw, fnv1a_64, parse_msc_bot_config, scsi_inquiry,
         scsi_read_10, scsi_read_capacity_10, scsi_request_sense, scsi_write_10,
     },
+    net_proto::{
+        ETH_MTU, MAX_ETH_FRAME_BYTES, MIN_ETH_FRAME_BYTES, NET_STATUS_BOUNDS, NET_STATUS_INVALID,
+        NET_STATUS_IO, NET_STATUS_NO_VMO, NetReply, NetRequest, validate_net_vmo_range,
+    },
     protocol::{
         CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1, CAP_HCSPARAMS2, CAP_RTSOFF,
         CC_SHORT_PACKET, CC_SUCCESS, CMD_RING_OFFSET, CTRL_DATA_OFFSET, DCBAA_OFFSET,
@@ -38,7 +42,7 @@ use crate::{
         USBSTS_CNR, USBSTS_HCH, VirtioInputEvent, dci_in, dci_out, default_ep0_mps, dev_slot_base,
         encode_xhci_interval,
     },
-    usb_net::{decode_usb_mac_string, pack_usb_net_word, parse_usb_net_config},
+    usb_net::{UsbNetConfig, decode_usb_mac_string, pack_usb_net_word, parse_usb_net_config},
 };
 
 const RESET_POLL_BUDGET: usize = 500_000;
@@ -116,6 +120,15 @@ const MSC_CBW_OFF: usize = PAGE_BYTES;
 const MSC_CSW_OFF: usize = PAGE_BYTES + 0x0100;
 const MSC_DATA_OFF: usize = 2 * PAGE_BYTES;
 
+const USB_NET_DMA_PAGES: u64 = 6;
+const USB_NET_OUT_RING_OFF: usize = 0x0000;
+const USB_NET_IN_RING_OFF: usize = 0x0400;
+const USB_NET_TX_BUF_OFF: usize = PAGE_BYTES;
+const USB_NET_RX_BASE_OFF: usize = 2 * PAGE_BYTES;
+const USB_NET_RX_SLOTS: usize = 8;
+const USB_NET_RX_SLOT_BYTES: usize = 2048;
+const MAX_NET_RX_QUEUE: usize = 64;
+
 struct MscDevice {
     dma: DmaBuffer,
     slot_id: u8,
@@ -126,6 +139,19 @@ struct MscDevice {
     in_ring: ProducerRing,
     next_tag: u32,
     sectors: u64,
+}
+
+struct UsbNetDevice {
+    dma: DmaBuffer,
+    slot_id: u8,
+    dci_o: u8,
+    dci_i: u8,
+    bulk_out_mps: u16,
+    mac: [u8; 6],
+    out_ring: ProducerRing,
+    in_ring: ProducerRing,
+    rx_trb_phys: [u64; USB_NET_RX_SLOTS],
+    rx_queue: VecDeque<Vec<u8>>,
 }
 
 pub struct XhciDriver {
@@ -148,6 +174,7 @@ pub struct XhciDriver {
     msc_count: u64,
     msc_sectors: u64,
     msc_lba0_hash: u64,
+    usb_net_dev: Option<UsbNetDevice>,
     usb_net_count: u16,
     usb_net_mac: [u8; 6],
 }
@@ -374,6 +401,7 @@ impl XhciDriver {
             msc_count: 0,
             msc_sectors: 0,
             msc_lba0_hash: 0,
+            usb_net_dev: None,
             usb_net_count: 0,
             usb_net_mac: [0; 6],
         };
@@ -619,6 +647,10 @@ impl XhciDriver {
                     }
                     self.usb_net_count = self.usb_net_count.saturating_add(1);
                     self.usb_net_mac = mac;
+                    if usb_net.is_ecm && self.usb_net_dev.is_none() {
+                        let _ =
+                            self.init_usb_net(slot_id, out_ctx_off, &mut ep0_ring, usb_net, mac);
+                    }
                     return Ok(());
                 }
                 return Err(DriverError::Protocol(3));
@@ -951,6 +983,241 @@ impl XhciDriver {
             });
         }
         Ok(())
+    }
+
+    fn init_usb_net(
+        &mut self,
+        slot_id: u8,
+        out_ctx_off: usize,
+        ep0_ring: &mut ProducerRing,
+        usb_net: UsbNetConfig,
+        mac: [u8; 6],
+    ) -> Result<(), DriverError> {
+        // 1. Activate CDC-ECM configuration and Bulk-capable Data alternate setting.
+        let set_cfg = [
+            0x00,
+            0x09,
+            usb_net.config_value,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        self.control_transfer(slot_id, ep0_ring, set_cfg, None)
+            .map_err(|_| DriverError::Hardware(34))?;
+
+        if usb_net.data_alt != 0 {
+            let set_iface = [
+                0x01,
+                0x0b,
+                usb_net.data_alt,
+                0x00,
+                usb_net.data_iface,
+                0x00,
+                0x00,
+                0x00,
+            ];
+            self.control_transfer(slot_id, ep0_ring, set_iface, None)
+                .map_err(|_| DriverError::Hardware(35))?;
+        }
+
+        // Best-effort CDC-ECM SET_ETHERNET_PACKET_FILTER (Directed + Broadcast + Multicast + Promiscuous).
+        let set_filter = [0x21, 0x43, 0x0f, 0x00, usb_net.comm_iface, 0x00, 0x00, 0x00];
+        let _ = self.control_transfer(slot_id, ep0_ring, set_filter, None);
+
+        // 2. Allocate dedicated 6-page (24 KiB) DMA pool for CDC-ECM Bulk rings + TX + 8x2KiB RX slots.
+        let net_dma = DmaBuffer::alloc(USB_NET_DMA_PAGES).map_err(|_| DriverError::Hardware(36))?;
+        for off in (0..(USB_NET_DMA_PAGES as usize) * PAGE_BYTES).step_by(8) {
+            let _ = net_dma.write64(off, 0);
+        }
+        let net_phys = net_dma.phys();
+
+        let dci_o = dci_out(usb_net.bulk_out_ep);
+        let dci_i = dci_in(usb_net.bulk_in_ep);
+        let max_dci = dci_o.max(dci_i);
+
+        for off in (0..PAGE_BYTES).step_by(8) {
+            let _ = self.dma.write64(INPUT_CTX_OFFSET + off, 0);
+        }
+        let add_flags = 1u32 | (1u32 << dci_o) | (1u32 << dci_i);
+        self.dma
+            .write32(INPUT_CTX_OFFSET + 4, add_flags)
+            .map_err(|_| DriverError::Hardware(36))?;
+
+        let slot_ctx_off = INPUT_CTX_OFFSET + self.ctx_size;
+        let out_dw0 = self
+            .dma
+            .read32(out_ctx_off)
+            .map_err(|_| DriverError::Hardware(36))?;
+        let out_dw1 = self
+            .dma
+            .read32(out_ctx_off + 4)
+            .map_err(|_| DriverError::Hardware(36))?;
+        let updated_dw0 = (out_dw0 & !(0x1f << 27)) | (u32::from(max_dci) << 27);
+        self.dma
+            .write32(slot_ctx_off, updated_dw0)
+            .map_err(|_| DriverError::Hardware(36))?;
+        self.dma
+            .write32(slot_ctx_off + 4, out_dw1)
+            .map_err(|_| DriverError::Hardware(36))?;
+
+        let out_mps = usb_net.bulk_out_mps.clamp(8, 512);
+        let out_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_o) + 1) * self.ctx_size;
+        self.dma
+            .write32(
+                out_ep_off + 4,
+                (u32::from(out_mps) << 16) | (EP_TYPE_BULK_OUT << 3) | (3 << 1),
+            )
+            .map_err(|_| DriverError::Hardware(36))?;
+        self.dma
+            .write64(out_ep_off + 8, (net_phys + USB_NET_OUT_RING_OFF as u64) | 1)
+            .map_err(|_| DriverError::Hardware(36))?;
+        self.dma
+            .write32(out_ep_off + 16, 1514)
+            .map_err(|_| DriverError::Hardware(36))?;
+
+        let in_mps = usb_net.bulk_in_mps.clamp(8, 512);
+        let in_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_i) + 1) * self.ctx_size;
+        self.dma
+            .write32(
+                in_ep_off + 4,
+                (u32::from(in_mps) << 16) | (EP_TYPE_BULK_IN << 3) | (3 << 1),
+            )
+            .map_err(|_| DriverError::Hardware(36))?;
+        self.dma
+            .write64(in_ep_off + 8, (net_phys + USB_NET_IN_RING_OFF as u64) | 1)
+            .map_err(|_| DriverError::Hardware(36))?;
+        self.dma
+            .write32(in_ep_off + 16, 1514)
+            .map_err(|_| DriverError::Hardware(36))?;
+
+        let _ = self
+            .run_command(Trb::configure_endpoint(
+                self.dma.phys() + INPUT_CTX_OFFSET as u64,
+                slot_id,
+                self.cmd_ring.cycle,
+            ))
+            .map_err(|_| DriverError::Hardware(37))?;
+
+        let out_ring = ProducerRing::new(USB_NET_OUT_RING_OFF);
+        let mut in_ring = ProducerRing::new(USB_NET_IN_RING_OFF);
+        let mut rx_trb_phys = [0u64; USB_NET_RX_SLOTS];
+
+        // 3. Pre-post 8 pipelined 2048-byte Bulk IN TRBs for incoming CDC-ECM Ethernet frames.
+        for (slot, phys_slot) in rx_trb_phys.iter_mut().enumerate() {
+            let buf_phys = net_phys + (USB_NET_RX_BASE_OFF + slot * USB_NET_RX_SLOT_BYTES) as u64;
+            let trb = Trb::normal_in(buf_phys, USB_NET_RX_SLOT_BYTES as u32, in_ring.cycle);
+            *phys_slot = in_ring.push(&net_dma, trb)?;
+        }
+        fence(Ordering::SeqCst);
+        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(37))?;
+        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_i))
+            .map_err(|_| DriverError::Hardware(37))?;
+
+        self.usb_net_dev = Some(UsbNetDevice {
+            dma: net_dma,
+            slot_id,
+            dci_o,
+            dci_i,
+            bulk_out_mps: out_mps,
+            mac,
+            out_ring,
+            in_ring,
+            rx_trb_phys,
+            rx_queue: VecDeque::with_capacity(MAX_NET_RX_QUEUE),
+        });
+        Ok(())
+    }
+
+    pub fn usb_net_mac_active(&self) -> Option<[u8; 6]> {
+        self.usb_net_dev.as_ref().map(|d| d.mac)
+    }
+
+    pub fn usb_net_send_frame(&mut self, frame: &[u8]) -> Result<(), u64> {
+        if !(MIN_ETH_FRAME_BYTES..=MAX_ETH_FRAME_BYTES).contains(&frame.len()) {
+            return Err(NET_STATUS_BOUNDS);
+        }
+        let (slot_id, dci_o, needs_zlp, tx_phys_addr, trb_phys) = {
+            let net = self.usb_net_dev.as_mut().ok_or(NET_STATUS_IO)?;
+            for (i, &b) in frame.iter().enumerate() {
+                net.dma
+                    .write8(USB_NET_TX_BUF_OFF + i, b)
+                    .map_err(|_| NET_STATUS_IO)?;
+            }
+            let tx_phys_addr = net.dma.phys() + USB_NET_TX_BUF_OFF as u64;
+            let tx_trb = Trb::normal_out(tx_phys_addr, frame.len() as u32, net.out_ring.cycle);
+            let trb_phys = net
+                .out_ring
+                .push(&net.dma, tx_trb)
+                .map_err(|_| NET_STATUS_IO)?;
+            let needs_zlp =
+                net.bulk_out_mps > 0 && frame.len().is_multiple_of(usize::from(net.bulk_out_mps));
+            (net.slot_id, net.dci_o, needs_zlp, tx_phys_addr, trb_phys)
+        };
+        fence(Ordering::SeqCst);
+        let bar0 = self.bar0.as_ref().ok_or(NET_STATUS_IO)?;
+        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
+            .map_err(|_| NET_STATUS_IO)?;
+        let _ = self
+            .wait_for_event(|ev| {
+                ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
+                    && ev.slot_id() == slot_id
+                    && ev.endpoint_id() == dci_o
+                    && ev.param == trb_phys
+            })
+            .map_err(|_| NET_STATUS_IO)?;
+
+        // CDC-ECM framing: append a Zero-Length Packet when length is an exact multiple of MPS.
+        if needs_zlp {
+            let zlp_phys = {
+                let net = self.usb_net_dev.as_mut().ok_or(NET_STATUS_IO)?;
+                let zlp = Trb::normal_out(tx_phys_addr, 0, net.out_ring.cycle);
+                net.out_ring
+                    .push(&net.dma, zlp)
+                    .map_err(|_| NET_STATUS_IO)?
+            };
+            fence(Ordering::SeqCst);
+            let bar0 = self.bar0.as_ref().ok_or(NET_STATUS_IO)?;
+            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
+                .map_err(|_| NET_STATUS_IO)?;
+            let _ = self
+                .wait_for_event(|ev| {
+                    ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
+                        && ev.slot_id() == slot_id
+                        && ev.endpoint_id() == dci_o
+                        && ev.param == zlp_phys
+                })
+                .map_err(|_| NET_STATUS_IO)?;
+        }
+        Ok(())
+    }
+
+    pub fn usb_net_recv_frame(&mut self, timeout_ticks: u64) -> Option<Vec<u8>> {
+        self.poll_all();
+        if let Some(frame) = self
+            .usb_net_dev
+            .as_mut()
+            .and_then(|d| d.rx_queue.pop_front())
+        {
+            return Some(frame);
+        }
+        if timeout_ticks == 0 {
+            return None;
+        }
+        let deadline = sdk_runtime::clock().saturating_add(timeout_ticks);
+        while sdk_runtime::clock() < deadline {
+            self.poll_all();
+            if let Some(frame) = self
+                .usb_net_dev
+                .as_mut()
+                .and_then(|d| d.rx_queue.pop_front())
+            {
+                return Some(frame);
+            }
+            core::hint::spin_loop();
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1442,6 +1709,51 @@ impl XhciDriver {
         let cc = ev.completion_code();
         let slot_id = ev.slot_id();
         let dci = ev.endpoint_id();
+
+        if let Some(net) = self.usb_net_dev.as_mut()
+            && net.slot_id == slot_id
+            && net.dci_i == dci
+        {
+            if let Some(slot_idx) = net.rx_trb_phys.iter().position(|&p| p == ev.param) {
+                if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
+                    let residual = (ev.status & 0x00FF_FFFF) as usize;
+                    let actual = USB_NET_RX_SLOT_BYTES.saturating_sub(residual);
+                    if (MIN_ETH_FRAME_BYTES..=MAX_ETH_FRAME_BYTES).contains(&actual) {
+                        let base = USB_NET_RX_BASE_OFF + slot_idx * USB_NET_RX_SLOT_BYTES;
+                        let mut frame = Vec::with_capacity(actual);
+                        let mut ok = true;
+                        for i in 0..actual {
+                            match net.dma.read8(base + i) {
+                                Ok(b) => frame.push(b),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            if net.rx_queue.len() >= MAX_NET_RX_QUEUE {
+                                let _ = net.rx_queue.pop_front();
+                            }
+                            net.rx_queue.push_back(frame);
+                        }
+                    }
+                }
+                let buf_phys = net.dma.phys()
+                    + (USB_NET_RX_BASE_OFF + slot_idx * USB_NET_RX_SLOT_BYTES) as u64;
+                let trb = Trb::normal_in(buf_phys, USB_NET_RX_SLOT_BYTES as u32, net.in_ring.cycle);
+                if let Ok(phys) = net.in_ring.push(&net.dma, trb) {
+                    net.rx_trb_phys[slot_idx] = phys;
+                    fence(Ordering::SeqCst);
+                    if let Some(bar0) = self.bar0.as_ref() {
+                        let _ =
+                            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci));
+                    }
+                }
+            }
+            return;
+        }
+
         let Some(dev_pos) = self
             .devices
             .iter()
@@ -1644,17 +1956,41 @@ fn send_block_reply(
     }
 }
 
-pub fn run(client_channel: u64, client_pid: u64, block_channel: u64) -> u64 {
+fn send_net_reply(
+    endpoint: &Endpoint,
+    correlation: u64,
+    reply: NetReply,
+) -> Result<(), rustic_sdk::Error> {
+    let message = Message::new(correlation, &reply.encode())?;
+    loop {
+        match endpoint.send(&message) {
+            Ok(()) => return Ok(()),
+            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                sdk_runtime::wait_set(&[endpoint.token()], 1)
+                    .map_err(|_| rustic_sdk::Error::Protocol)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
+    let block_channel = aux_channels & 0xFFFF_FFFF;
+    let net_channel = aux_channels >> 32;
     if client_channel == 0 {
         if block_channel != 0 {
             let _ = Endpoint::from_bootstrap(block_channel).close();
+        }
+        if net_channel != 0 {
+            let _ = Endpoint::from_bootstrap(net_channel).close();
         }
         return 1;
     }
     let mut input_ep = Some(Endpoint::from_bootstrap(client_channel));
     let mut block_ep = (block_channel != 0).then(|| Endpoint::from_bootstrap(block_channel));
+    let mut net_ep = (net_channel != 0).then(|| Endpoint::from_bootstrap(net_channel));
 
-    let allow_empty = block_ep.is_some();
+    let allow_empty = block_ep.is_some() || net_ep.is_some();
     let mut driver = match XhciDriver::open(allow_empty) {
         Ok(d) => d,
         Err(err) => {
@@ -1664,11 +2000,15 @@ pub fn run(client_channel: u64, client_pid: u64, block_channel: u64) -> u64 {
             if let Some(ep) = block_ep.take() {
                 let _ = ep.close();
             }
+            if let Some(ep) = net_ep.take() {
+                let _ = ep.close();
+            }
             return err.exit_code();
         }
     };
 
     let mut block_vmo: Option<AttachedBlockVmo> = None;
+    let mut net_vmo: Option<AttachedBlockVmo> = None;
 
     loop {
         driver.poll_all();
@@ -1716,7 +2056,7 @@ pub fn run(client_channel: u64, client_pid: u64, block_channel: u64) -> u64 {
                         if let Some(done) = input_ep.take() {
                             let _ = done.close();
                         }
-                        if block_vmo.is_none() {
+                        if block_vmo.is_none() && net_vmo.is_none() {
                             break;
                         }
                     }
@@ -1726,7 +2066,7 @@ pub fn run(client_channel: u64, client_pid: u64, block_channel: u64) -> u64 {
                     if let Some(dead) = input_ep.take() {
                         let _ = dead.close();
                     }
-                    if block_vmo.is_none() {
+                    if block_vmo.is_none() && net_vmo.is_none() {
                         break;
                     }
                 }
@@ -1883,18 +2223,149 @@ pub fn run(client_channel: u64, client_pid: u64, block_channel: u64) -> u64 {
             }
         }
 
-        if input_ep.is_none() && (block_ep.is_none() || block_vmo.is_none()) {
+        if let Some(ep) = net_ep.as_ref() {
+            match ep.receive() {
+                Ok(msg) => {
+                    progressed = true;
+                    let correlation = msg.correlation();
+                    let req = match NetRequest::decode(msg.payload()) {
+                        Ok(r) => r,
+                        Err(st) => {
+                            if send_net_reply(ep, correlation, NetReply::error(st)).is_err() {
+                                if let Some(dead) = net_ep.take() {
+                                    let _ = dead.close();
+                                }
+                                if let Some(v) = net_vmo.take() {
+                                    v.detach();
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    let mut close_net = false;
+                    let reply = match req {
+                        NetRequest::AttachVmo { handle, bytes } => {
+                            if let Some(prev) = net_vmo.take() {
+                                prev.detach();
+                            }
+                            let vmo = Vmo::from_handle(handle);
+                            match vmo.map(true) {
+                                Ok(mapping) => {
+                                    let mapped = mapping.len() as u64;
+                                    if bytes != 0 && bytes > mapped {
+                                        let _ = mapping.unmap();
+                                        let _ = vmo.close();
+                                        NetReply::error(NET_STATUS_BOUNDS)
+                                    } else {
+                                        let active = if bytes == 0 { mapped } else { bytes };
+                                        net_vmo = Some(AttachedBlockVmo { vmo, mapping });
+                                        NetReply::with_w1(active)
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = vmo.close();
+                                    NetReply::error(NET_STATUS_INVALID)
+                                }
+                            }
+                        }
+                        NetRequest::Info => match driver.usb_net_mac_active() {
+                            Some(mac) => NetReply::info(mac, ETH_MTU),
+                            None => NetReply::error(NET_STATUS_IO),
+                        },
+                        NetRequest::SendFrame { vmo_offset, len } => {
+                            if let Some(ref attached) = net_vmo {
+                                let slice = attached.mapping.as_slice();
+                                match validate_net_vmo_range(vmo_offset, len, slice.len()) {
+                                    Ok((start, count)) => {
+                                        match driver
+                                            .usb_net_send_frame(&slice[start..start + count])
+                                        {
+                                            Ok(()) => NetReply::with_w1(count as u64),
+                                            Err(st) => NetReply::error(st),
+                                        }
+                                    }
+                                    Err(st) => NetReply::error(st),
+                                }
+                            } else {
+                                NetReply::error(NET_STATUS_NO_VMO)
+                            }
+                        }
+                        NetRequest::RecvFrame {
+                            vmo_offset,
+                            max_len,
+                            timeout_ticks,
+                        } => {
+                            if let Some(ref mut attached) = net_vmo {
+                                if let Some(slice) = attached.mapping.as_mut_slice() {
+                                    match validate_net_vmo_range(vmo_offset, max_len, slice.len()) {
+                                        Ok((start, cap)) => {
+                                            match driver.usb_net_recv_frame(timeout_ticks) {
+                                                Some(frame) => {
+                                                    if frame.len() > cap {
+                                                        NetReply::error(NET_STATUS_BOUNDS)
+                                                    } else {
+                                                        slice[start..start + frame.len()]
+                                                            .copy_from_slice(&frame);
+                                                        NetReply::with_w1(frame.len() as u64)
+                                                    }
+                                                }
+                                                None => NetReply::with_w1(0),
+                                            }
+                                        }
+                                        Err(st) => NetReply::error(st),
+                                    }
+                                } else {
+                                    NetReply::error(NET_STATUS_NO_VMO)
+                                }
+                            } else {
+                                NetReply::error(NET_STATUS_NO_VMO)
+                            }
+                        }
+                        NetRequest::Exit => {
+                            close_net = true;
+                            NetReply::ok()
+                        }
+                    };
+                    if send_net_reply(ep, correlation, reply).is_err() || close_net {
+                        if let Some(done) = net_ep.take() {
+                            let _ = done.close();
+                        }
+                        if let Some(v) = net_vmo.take() {
+                            v.detach();
+                        }
+                    }
+                }
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {}
+                Err(_) => {
+                    if let Some(dead) = net_ep.take() {
+                        let _ = dead.close();
+                    }
+                    if let Some(v) = net_vmo.take() {
+                        v.detach();
+                    }
+                }
+            }
+        }
+
+        if input_ep.is_none()
+            && (block_ep.is_none() || block_vmo.is_none())
+            && (net_ep.is_none() || net_vmo.is_none())
+        {
             break;
         }
 
         if !progressed {
-            let mut wait_tokens = [0u64; 2];
+            let mut wait_tokens = [0u64; 3];
             let mut n = 0usize;
             if let Some(ep) = input_ep.as_ref() {
                 wait_tokens[n] = ep.token();
                 n += 1;
             }
             if let Some(ep) = block_ep.as_ref() {
+                wait_tokens[n] = ep.token();
+                n += 1;
+            }
+            if let Some(ep) = net_ep.as_ref() {
                 wait_tokens[n] = ep.token();
                 n += 1;
             }
@@ -1905,13 +2376,19 @@ pub fn run(client_channel: u64, client_pid: u64, block_channel: u64) -> u64 {
                 if n == 1 {
                     break;
                 }
-                // When waiting on both endpoints, re-poll receive() so only the closed
-                // endpoint is retired without terminating the surviving channel.
+                // When waiting on multiple endpoints, re-poll receive() so only the closed
+                // endpoint is retired without terminating surviving channels.
                 continue;
             }
         }
     }
 
+    if let Some(v) = net_vmo.take() {
+        v.detach();
+    }
+    if let Some(ep) = net_ep.take() {
+        let _ = ep.close();
+    }
     if let Some(v) = block_vmo.take() {
         v.detach();
     }

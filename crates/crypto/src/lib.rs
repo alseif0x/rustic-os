@@ -29,7 +29,10 @@ pub use curve25519::{
 };
 pub use error::CryptoError;
 pub use hmac::{derive_secret, hkdf_expand, hkdf_expand_label, hkdf_extract, hmac_sha256, sha256};
-pub use p256::{ecdsa_p256_verify_der, ecdsa_p256_verify_raw, parse_p256_public_key};
+pub use p256::{
+    ecdsa_p256_verify_der, ecdsa_p256_verify_raw, p256_derive_scalar_bytes, p256_diffie_hellman,
+    p256_public_from_secret, parse_p256_public_key,
+};
 pub use rsa::RsaPublicKey;
 pub use sha512::{Sha512, sha512};
 pub use shadow::{

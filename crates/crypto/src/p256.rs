@@ -433,14 +433,102 @@ impl JacobianPoint {
         }
     }
 
-    fn to_affine_x(self) -> Option<[u64; 4]> {
+    fn to_affine(self) -> Option<([u64; 4], [u64; 4])> {
         if self.is_infinity() {
             return None;
         }
         let z_inv = self.z.invert();
         let z_inv2 = z_inv.square();
-        Some(self.x.mul(z_inv2).to_u256())
+        let z_inv3 = z_inv2.mul(z_inv);
+        Some((self.x.mul(z_inv2).to_u256(), self.y.mul(z_inv3).to_u256()))
     }
+
+    fn to_affine_x(self) -> Option<[u64; 4]> {
+        self.to_affine().map(|(x, _)| x)
+    }
+}
+
+#[inline]
+fn ct_select_u256(a: [u64; 4], b: [u64; 4], pick_b: bool) -> [u64; 4] {
+    let mask = 0u64.wrapping_sub(u64::from(pick_b));
+    let inv = !mask;
+    [
+        (a[0] & inv) | (b[0] & mask),
+        (a[1] & inv) | (b[1] & mask),
+        (a[2] & inv) | (b[2] & mask),
+        (a[3] & inv) | (b[3] & mask),
+    ]
+}
+
+#[inline]
+fn ct_select_jacobian(a: JacobianPoint, b: JacobianPoint, pick_b: bool) -> JacobianPoint {
+    JacobianPoint {
+        x: Fp(ct_select_u256(a.x.0, b.x.0, pick_b)),
+        y: Fp(ct_select_u256(a.y.0, b.y.0, pick_b)),
+        z: Fp(ct_select_u256(a.z.0, b.z.0, pick_b)),
+    }
+}
+
+/// Constant-iteration scalar multiplication `k * P` using a 256-step Montgomery ladder
+/// over Jacobian coordinates (executes 1 `add` and 1 `double` per bit).
+fn scalar_mul(k: &[u64; 4], p: JacobianPoint) -> JacobianPoint {
+    let mut r0 = JacobianPoint::INFINITY;
+    let mut r1 = p;
+    for limb_idx in (0..4).rev() {
+        let word = k[limb_idx];
+        for bit in (0..64).rev() {
+            let b = ((word >> bit) & 1) != 0;
+            let sum = r0.add(r1);
+            let dbl0 = r0.double();
+            let dbl1 = r1.double();
+            r0 = ct_select_jacobian(dbl0, sum, b);
+            r1 = ct_select_jacobian(sum, dbl1, b);
+        }
+    }
+    r0
+}
+
+/// Derives a valid NIST P-256 secret scalar in `[1, n - 1]` from 32 uniform entropy bytes.
+pub fn p256_derive_scalar_bytes(seed: &[u8; 32]) -> [u8; 32] {
+    let mut k = be_bytes_to_u256(seed);
+    if cmp_u256(&k, &N) != core::cmp::Ordering::Less {
+        k = sub_u256(&k, &N).0;
+    }
+    if is_zero_u256(&k) {
+        k = [1, 0, 0, 0];
+    }
+    u256_to_be_bytes(&k)
+}
+
+fn validate_secret_scalar(secret: &[u8; 32]) -> Result<[u64; 4], CryptoError> {
+    let d = be_bytes_to_u256(secret);
+    if is_zero_u256(&d) || cmp_u256(&d, &N) != core::cmp::Ordering::Less {
+        return Err(CryptoError::InvalidKey);
+    }
+    Ok(d)
+}
+
+/// Computes the uncompressed 65-byte SEC1 P-256 public key (`0x04 || X || Y`) for `secret`.
+pub fn p256_public_from_secret(secret: &[u8; 32]) -> Result<[u8; 65], CryptoError> {
+    let d = validate_secret_scalar(secret)?;
+    let pub_pt = scalar_mul(&d, JacobianPoint::generator());
+    let (x, y) = pub_pt.to_affine().ok_or(CryptoError::InvalidKey)?;
+    let mut out = [0u8; 65];
+    out[0] = 0x04;
+    out[1..33].copy_from_slice(&u256_to_be_bytes(&x));
+    out[33..65].copy_from_slice(&u256_to_be_bytes(&y));
+    Ok(out)
+}
+
+/// Performs RFC 8446 / NIST SP 800-56A ECDH over NIST P-256 (`secp256r1`), validating
+/// that `peer_sec1` lies on the curve and returning the 32-byte big-endian X coordinate.
+pub fn p256_diffie_hellman(secret: &[u8; 32], peer_sec1: &[u8]) -> Result<[u8; 32], CryptoError> {
+    let d = validate_secret_scalar(secret)?;
+    let (qx, qy) = parse_p256_public_key(peer_sec1)?;
+    let peer_pt = JacobianPoint::from_affine(Fp::from_u256(qx), Fp::from_u256(qy));
+    let shared_pt = scalar_mul(&d, peer_pt);
+    let shared_x = shared_pt.to_affine_x().ok_or(CryptoError::InvalidKey)?;
+    Ok(u256_to_be_bytes(&shared_x))
 }
 
 /// Computes `u1 * G + u2 * Q` using Shamir's simultaneous double-and-add trick.
@@ -701,6 +789,52 @@ mod tests {
         assert_eq!(
             ecdsa_p256_verify_raw(&pubkey, b"sample", &r_rfc, &bad_s),
             Err(CryptoError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn p256_ecdh_rfc5903_vector_commutativity_and_validation() {
+        // RFC 5903 Section 8.1 (256-bit Random ECP Group / secp256r1) Known-Answer Test.
+        let d_i: [u8; 32] = [
+            0xc8, 0x8f, 0x01, 0xf5, 0x10, 0xd9, 0xac, 0x3f, 0x70, 0xa2, 0x92, 0xda, 0xa2, 0x31,
+            0x6d, 0xe5, 0x44, 0xe9, 0xaa, 0xb8, 0xaf, 0xe8, 0x40, 0x49, 0xc6, 0x2a, 0x9c, 0x57,
+            0x86, 0x2d, 0x14, 0x33,
+        ];
+        let d_r: [u8; 32] = [
+            0xc6, 0xef, 0x9c, 0x5d, 0x78, 0xae, 0x01, 0x2a, 0x01, 0x11, 0x64, 0xac, 0xb3, 0x97,
+            0xce, 0x20, 0x88, 0x68, 0x5d, 0x8f, 0x06, 0xbf, 0x9b, 0xe0, 0xb2, 0x83, 0xab, 0x46,
+            0x47, 0x6b, 0xee, 0x53,
+        ];
+        let expected_shared: [u8; 32] = [
+            0xd6, 0x84, 0x0f, 0x6b, 0x42, 0xf6, 0xed, 0xaf, 0xd1, 0x31, 0x16, 0xe0, 0xe1, 0x25,
+            0x65, 0x20, 0x2f, 0xef, 0x8e, 0x9e, 0xce, 0x7d, 0xce, 0x03, 0x81, 0x24, 0x64, 0xd0,
+            0x4b, 0x94, 0x42, 0xde,
+        ];
+
+        let pub_i = p256_public_from_secret(&d_i).unwrap();
+        let pub_r = p256_public_from_secret(&d_r).unwrap();
+        assert_eq!(pub_i[0], 0x04);
+        assert_eq!(pub_r[0], 0x04);
+
+        let shared_ir = p256_diffie_hellman(&d_i, &pub_r).unwrap();
+        let shared_ri = p256_diffie_hellman(&d_r, &pub_i).unwrap();
+        assert_eq!(shared_ir, expected_shared);
+        assert_eq!(shared_ri, expected_shared);
+
+        // Zero scalar, >= N scalar, and off-curve peer key must be rejected.
+        assert_eq!(
+            p256_public_from_secret(&[0u8; 32]),
+            Err(CryptoError::InvalidKey)
+        );
+        assert_eq!(
+            p256_public_from_secret(&u256_to_be_bytes(&N)),
+            Err(CryptoError::InvalidKey)
+        );
+        let mut bad_pub = pub_r;
+        bad_pub[64] ^= 1;
+        assert_eq!(
+            p256_diffie_hellman(&d_i, &bad_pub),
+            Err(CryptoError::InvalidKey)
         );
     }
 }

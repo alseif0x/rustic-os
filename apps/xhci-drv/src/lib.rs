@@ -13,6 +13,7 @@ pub mod block_proto;
 pub mod driver;
 pub mod hid;
 pub mod msc;
+pub mod net_proto;
 pub mod protocol;
 pub mod usb_net;
 

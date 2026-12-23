@@ -3,8 +3,9 @@
 //!
 //! Controls keyboard layout (`ui.keymap`), live Dark/Light theme (`ui.theme`),
 //! persisted timezone (`sys.set_timezone`), VirtIO/HDA audio mixer (`audio.*`),
-//! ChaCha20-Poly1305 `/vault` unlock/lock (`vfs.vault_*`), and KDF account
-//! password updates (`session.set_password`) over scoped `RBus`.
+//! ChaCha20-Poly1305 `/vault` unlock/lock (`vfs.vault_*`), KDF account
+//! management (`session.*`), and Network & Egress Firewall policies (`net.*`)
+//! over scoped `RBus`.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
@@ -44,13 +45,25 @@ pub const NODE_BTN_DELETE_USER: u64 = 31;
 pub const NODE_BTN_REFRESH_USERS: u64 = 32;
 pub const NODE_BTN_LOGOUT: u64 = 33;
 pub const NODE_BTN_EJECT_USB: u64 = 34;
+pub const NODE_TAB_NETWORK: u64 = 35;
 pub const NODE_USER_ROW_BASE: u64 = 40;
 pub const MAX_VISIBLE_USERS: usize = 5;
+pub const NODE_BTN_NET_OFFLINE: u64 = 50;
+pub const NODE_BTN_NET_STRICT: u64 = 51;
+pub const NODE_BTN_NET_PUBLIC: u64 = 52;
+pub const NODE_BTN_NET_REFRESH: u64 = 53;
+pub const NODE_NET_HOST_INPUT: u64 = 54;
+pub const NODE_NET_PORT_INPUT: u64 = 55;
+pub const NODE_BTN_NET_PROTO: u64 = 56;
+pub const NODE_BTN_NET_ADD_RULE: u64 = 57;
+pub const NODE_BTN_NET_CLEAR: u64 = 58;
+pub const MAX_VISIBLE_NET_RULES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     Users,
+    Network,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +199,20 @@ pub struct SettingsState {
     pub new_user_name: String,
     pub new_user_pass: String,
     pub new_user_role: String,
+    pub net_available: bool,
+    pub net_ip: String,
+    pub net_gateway: String,
+    pub net_dns: String,
+    pub net_mac: String,
+    pub net_dhcp: bool,
+    pub net_profile: String,
+    pub net_anchors: u64,
+    pub net_rules: Vec<String>,
+    pub net_dns_entries: u64,
+    pub net_dns_hits: u64,
+    pub net_host_input: String,
+    pub net_port_input: String,
+    pub net_proto: String,
     pub focused_input: u64,
     pub status_line: String,
 }
@@ -214,6 +241,20 @@ impl Default for SettingsState {
             new_user_name: String::new(),
             new_user_pass: String::new(),
             new_user_role: String::from("standard"),
+            net_available: false,
+            net_ip: String::from("0.0.0.0"),
+            net_gateway: String::from("0.0.0.0"),
+            net_dns: String::from("0.0.0.0"),
+            net_mac: String::from("00:00:00:00:00:00"),
+            net_dhcp: false,
+            net_profile: String::from("offline"),
+            net_anchors: 0,
+            net_rules: Vec::new(),
+            net_dns_entries: 0,
+            net_dns_hits: 0,
+            net_host_input: String::new(),
+            net_port_input: String::from("443"),
+            net_proto: String::from("https"),
             focused_input: NODE_VAULT_INPUT,
             status_line: String::from("Ready"),
         }
@@ -300,6 +341,73 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             .and_then(Value::as_bool)
             .unwrap_or(false);
     }
+    refresh_network(bus, state);
+}
+
+pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if let Ok(resp) = bus.call(&rbus_req("net", "info", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        state.net_available = true;
+        if let Some(ip) = resp.payload.get("ip").and_then(Value::as_str) {
+            state.net_ip = String::from(ip);
+        }
+        if let Some(gw) = resp.payload.get("gateway").and_then(Value::as_str) {
+            state.net_gateway = String::from(gw);
+        }
+        if let Some(dns) = resp.payload.get("dns").and_then(Value::as_str) {
+            state.net_dns = String::from(dns);
+        }
+        if let Some(mac) = resp.payload.get("mac").and_then(Value::as_str) {
+            state.net_mac = String::from(mac);
+        }
+        state.net_dhcp = resp
+            .payload
+            .get("dhcp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(p) = resp.payload.get("profile").and_then(Value::as_str) {
+            state.net_profile = String::from(p);
+        }
+        state.net_anchors = resp
+            .payload
+            .get("anchors")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+    } else {
+        state.net_available = false;
+        state.net_rules.clear();
+        state.net_dns_entries = 0;
+        state.net_dns_hits = 0;
+        return;
+    }
+
+    if let Ok(resp) = bus.call(&rbus_req("net", "list_egress", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        if let Some(p) = resp.payload.get("profile").and_then(Value::as_str) {
+            state.net_profile = String::from(p);
+        }
+        state.net_dns_entries = resp
+            .payload
+            .get("dns_cache_entries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.net_dns_hits = resp
+            .payload
+            .get("dns_cache_hits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut parsed = Vec::new();
+        if let Some(Value::List(items)) = resp.payload.get("rules") {
+            for item in items {
+                if let Some(line) = item.as_str() {
+                    parsed.push(String::from(line));
+                }
+            }
+        }
+        state.net_rules = parsed;
+    }
 }
 
 pub fn refresh_users(bus: &mut impl SettingsBus, state: &mut SettingsState) {
@@ -346,10 +454,11 @@ pub fn refresh_users(bus: &mut impl SettingsBus, state: &mut SettingsState) {
 }
 
 pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    if state.active_tab == SettingsTab::Users {
-        return build_users_scene(state, w, h);
+    match state.active_tab {
+        SettingsTab::General => build_general_scene(state, w, h),
+        SettingsTab::Users => build_users_scene(state, w, h),
+        SettingsTab::Network => build_network_scene(state, w, h),
     }
-    build_general_scene(state, w, h)
 }
 
 fn header_nodes_and_cmds(
@@ -367,9 +476,15 @@ fn header_nodes_and_cmds(
     } else {
         pal.accent
     };
-    let switch_x = cw.saturating_sub(126);
-    let users_x = switch_x.saturating_sub(136);
-    let gen_x = users_x.saturating_sub(96);
+    let net_col = if state.active_tab == SettingsTab::Network {
+        pal.green
+    } else {
+        pal.accent
+    };
+    let switch_x = cw.saturating_sub(114);
+    let net_x = switch_x.saturating_sub(82);
+    let users_x = net_x.saturating_sub(68);
+    let gen_x = users_x.saturating_sub(80);
     let nodes = vec![
         node(
             NODE_HEADING,
@@ -389,7 +504,7 @@ fn header_nodes_and_cmds(
             "General",
             "",
             false,
-            (gen_x, 7, 88, 24),
+            (gen_x, 7, 74, 24),
             &["focus", "click"],
             &[],
         ),
@@ -397,10 +512,21 @@ fn header_nodes_and_cmds(
             NODE_TAB_USERS,
             "button",
             "TabUsers",
-            "Users & Session",
+            "Users",
             "",
             false,
-            (users_x, 7, 128, 24),
+            (users_x, 7, 62, 24),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_TAB_NETWORK,
+            "button",
+            "TabNetwork",
+            "Network",
+            "",
+            false,
+            (net_x, 7, 76, 24),
             &["focus", "click"],
             &[],
         ),
@@ -411,19 +537,21 @@ fn header_nodes_and_cmds(
             "Switch User",
             "",
             false,
-            (switch_x, 7, 112, 24),
+            (switch_x, 7, 100, 24),
             &["focus", "click"],
             &[],
         ),
     ];
     let cmds = vec![
         cmd_text(14, 12, pal.text, "RusticOS Settings"),
-        cmd_rect("fill_rect", gen_x, 7, 88, 24, gen_col),
-        cmd_text(gen_x + 16, 12, pal.btn_text, "General"),
-        cmd_rect("fill_rect", users_x, 7, 128, 24, usr_col),
-        cmd_text(users_x + 4, 12, pal.btn_text, "Users & Session"),
-        cmd_rect("fill_rect", switch_x, 7, 112, 24, pal.warn),
-        cmd_text(switch_x + 12, 12, pal.btn_text, "Switch User"),
+        cmd_rect("fill_rect", gen_x, 7, 74, 24, gen_col),
+        cmd_text(gen_x + 9, 12, pal.btn_text, "General"),
+        cmd_rect("fill_rect", users_x, 7, 62, 24, usr_col),
+        cmd_text(users_x + 11, 12, pal.btn_text, "Users"),
+        cmd_rect("fill_rect", net_x, 7, 76, 24, net_col),
+        cmd_text(net_x + 10, 12, pal.btn_text, "Network"),
+        cmd_rect("fill_rect", switch_x, 7, 100, 24, pal.warn),
+        cmd_text(switch_x + 6, 12, pal.btn_text, "Switch User"),
     ];
     (nodes, cmds)
 }
@@ -488,6 +616,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
             NODE_HEADING,
             NODE_TAB_GENERAL,
             NODE_TAB_USERS,
+            NODE_TAB_NETWORK,
             NODE_BTN_SWITCH_USER,
             NODE_KEYMAP_LABEL,
             NODE_BTN_US,
@@ -954,6 +1083,7 @@ fn build_users_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<
         NODE_HEADING,
         NODE_TAB_GENERAL,
         NODE_TAB_USERS,
+        NODE_TAB_NETWORK,
         NODE_BTN_SWITCH_USER,
         NODE_NEW_USER_INPUT,
         NODE_NEW_USER_PASS_INPUT,
@@ -1327,6 +1457,390 @@ fn build_users_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<
     (nodes, cmds)
 }
 
+fn build_network_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    let cw = w.saturating_sub(4).max(500);
+    let ch = h.saturating_sub(28).max(420);
+    let card_w = cw.saturating_sub(28);
+    let pal = palette_for(&state.theme);
+    let footer_y = ch.saturating_sub(40);
+    let (hdr_nodes, hdr_cmds) = header_nodes_and_cmds(state, cw, &pal);
+
+    let children = vec![
+        NODE_HEADING,
+        NODE_TAB_GENERAL,
+        NODE_TAB_USERS,
+        NODE_TAB_NETWORK,
+        NODE_BTN_SWITCH_USER,
+        NODE_BTN_NET_OFFLINE,
+        NODE_BTN_NET_STRICT,
+        NODE_BTN_NET_PUBLIC,
+        NODE_BTN_NET_REFRESH,
+        NODE_NET_HOST_INPUT,
+        NODE_NET_PORT_INPUT,
+        NODE_BTN_NET_PROTO,
+        NODE_BTN_NET_ADD_RULE,
+        NODE_BTN_NET_CLEAR,
+        NODE_STATUS,
+        NODE_BTN_CLOSE,
+    ];
+
+    let mut nodes = vec![node(
+        NODE_WINDOW,
+        "window",
+        "Settings",
+        "",
+        "",
+        false,
+        (0, 0, cw, ch),
+        &[],
+        &children,
+    )];
+    nodes.extend(hdr_nodes);
+
+    let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
+    cmds.extend(hdr_cmds);
+
+    // Card 1: Interface & Firewall Profile
+    cmds.push(cmd_rect("fill_rect", 14, 38, card_w, 98, pal.card));
+    cmds.push(cmd_rect("border", 14, 38, card_w, 98, pal.border));
+    let iface_line = if state.net_available {
+        format!(
+            "IP: {}  GW: {}  DNS: {}  [{}]",
+            state.net_ip,
+            state.net_gateway,
+            state.net_dns,
+            if state.net_dhcp { "DHCP" } else { "STATIC" }
+        )
+    } else {
+        String::from("Network stack unavailable (no active NIC / USB-Ethernet)")
+    };
+    let meta_line = format!(
+        "MAC: {} | Profile: {} | DNS Cache: {} (hits: {})",
+        state.net_mac,
+        state.net_profile.to_ascii_uppercase(),
+        state.net_dns_entries,
+        state.net_dns_hits
+    );
+    cmds.push(cmd_text(
+        22,
+        46,
+        pal.text,
+        &fit_line(&iface_line, card_w.saturating_sub(16)),
+    ));
+    cmds.push(cmd_text(
+        22,
+        68,
+        pal.muted,
+        &fit_line(&meta_line, card_w.saturating_sub(16)),
+    ));
+
+    let offline_col = if state.net_profile == "offline" {
+        pal.green
+    } else {
+        pal.accent
+    };
+    let strict_col = if state.net_profile == "strict" {
+        pal.green
+    } else {
+        pal.accent
+    };
+    let public_col = if state.net_profile == "public_web" {
+        pal.green
+    } else {
+        pal.accent
+    };
+
+    nodes.extend(vec![
+        node(
+            NODE_BTN_NET_OFFLINE,
+            "button",
+            "NetProfileOffline",
+            "Offline (Deny)",
+            "",
+            false,
+            (22, 96, 136, 28),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_NET_STRICT,
+            "button",
+            "NetProfileStrict",
+            "Strict (DNS)",
+            "",
+            false,
+            (166, 96, 130, 28),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_NET_PUBLIC,
+            "button",
+            "NetProfilePublic",
+            "Public Web",
+            "",
+            false,
+            (304, 96, 118, 28),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_NET_REFRESH,
+            "button",
+            "NetRefresh",
+            "Refresh Net",
+            "",
+            false,
+            (430, 96, 144, 28),
+            &["focus", "click"],
+            &[],
+        ),
+    ]);
+    cmds.extend(vec![
+        cmd_rect("fill_rect", 22, 96, 136, 28, offline_col),
+        cmd_text(34, 103, pal.btn_text, "Offline (Deny)"),
+        cmd_rect("fill_rect", 166, 96, 130, 28, strict_col),
+        cmd_text(182, 103, pal.btn_text, "Strict (DNS)"),
+        cmd_rect("fill_rect", 304, 96, 118, 28, public_col),
+        cmd_text(323, 103, pal.btn_text, "Public Web"),
+        cmd_rect("fill_rect", 430, 96, 144, 28, pal.accent),
+        cmd_text(458, 103, pal.btn_text, "Refresh Net"),
+    ]);
+
+    // Card 2: Active Egress Rules
+    cmds.push(cmd_rect("fill_rect", 14, 144, card_w, 150, pal.card));
+    cmds.push(cmd_rect("border", 14, 144, card_w, 150, pal.border));
+    let rules_hdr = format!(
+        "Egress Firewall Rules ({} active | TLS anchors: {}):",
+        state.net_rules.len(),
+        state.net_anchors
+    );
+    cmds.push(cmd_text(
+        22,
+        150,
+        pal.text,
+        &fit_line(&rules_hdr, card_w.saturating_sub(16)),
+    ));
+    if state.net_rules.is_empty() {
+        cmds.push(cmd_text(
+            22,
+            180,
+            pal.muted,
+            "Default-deny active: all outbound UDP/TCP/HTTPS traffic blocked.",
+        ));
+    } else {
+        for (idx, rule) in state
+            .net_rules
+            .iter()
+            .take(MAX_VISIBLE_NET_RULES)
+            .enumerate()
+        {
+            let row_y = 174 + (idx as u64) * 22;
+            let row_text = format!("{}. {rule}", idx + 1);
+            cmds.push(cmd_rect(
+                "fill_rect",
+                22,
+                row_y,
+                card_w.saturating_sub(16),
+                20,
+                pal.input,
+            ));
+            cmds.push(cmd_text(
+                28,
+                row_y + 3,
+                pal.text,
+                &fit_line(&row_text, card_w.saturating_sub(28)),
+            ));
+        }
+    }
+
+    // Card 3: Add Custom Egress Rule / Clear
+    cmds.push(cmd_rect("fill_rect", 14, 302, card_w, 88, pal.card));
+    cmds.push(cmd_rect("border", 14, 302, card_w, 88, pal.border));
+    let add_hdr = if state.is_admin {
+        "Add Egress Rule (host, IP, or * + port + protocol):"
+    } else {
+        "Firewall Rules (Read-Only — Administrator role required):"
+    };
+    cmds.push(cmd_text(
+        22,
+        308,
+        pal.text,
+        &fit_line(add_hdr, card_w.saturating_sub(16)),
+    ));
+
+    let host_disp = if state.net_host_input.is_empty() {
+        String::from("(host or *)")
+    } else {
+        state.net_host_input.clone()
+    };
+    let port_disp = if state.net_port_input.is_empty() {
+        String::from("(443)")
+    } else {
+        state.net_port_input.clone()
+    };
+    let proto_label = format!("Proto:{}", state.net_proto);
+
+    nodes.extend(vec![
+        node(
+            NODE_NET_HOST_INPUT,
+            "text_input",
+            "NetHostInput",
+            "",
+            &state.net_host_input,
+            state.focused_input == NODE_NET_HOST_INPUT,
+            (22, 334, 188, 26),
+            &["focus", "set_value", "submit"],
+            &[],
+        ),
+        node(
+            NODE_NET_PORT_INPUT,
+            "text_input",
+            "NetPortInput",
+            "",
+            &state.net_port_input,
+            state.focused_input == NODE_NET_PORT_INPUT,
+            (218, 334, 72, 26),
+            &["focus", "set_value", "submit"],
+            &[],
+        ),
+        node(
+            NODE_BTN_NET_PROTO,
+            "button",
+            "NetProtoToggle",
+            &proto_label,
+            "",
+            false,
+            (298, 334, 96, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_NET_ADD_RULE,
+            "button",
+            "NetAddRule",
+            "+ Allow",
+            "",
+            false,
+            (402, 334, 82, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_NET_CLEAR,
+            "button",
+            "NetClearRules",
+            "Clear All",
+            "",
+            false,
+            (492, 334, 82, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_STATUS,
+            "label",
+            "Status",
+            &state.status_line,
+            "",
+            false,
+            (14, ch.saturating_sub(36), card_w.saturating_sub(100), 22),
+            &[],
+            &[],
+        ),
+        node(
+            NODE_BTN_CLOSE,
+            "button",
+            "Close",
+            "Close",
+            "",
+            false,
+            (cw.saturating_sub(102), footer_y, 88, 28),
+            &["focus", "click"],
+            &[],
+        ),
+    ]);
+
+    cmds.extend(vec![
+        cmd_rect("fill_rect", 22, 334, 188, 26, pal.input),
+        cmd_rect(
+            "border",
+            22,
+            334,
+            188,
+            26,
+            if state.focused_input == NODE_NET_HOST_INPUT {
+                pal.accent
+            } else {
+                pal.border
+            },
+        ),
+        cmd_text(
+            30,
+            340,
+            if state.net_host_input.is_empty() {
+                pal.muted
+            } else {
+                pal.text
+            },
+            &fit_line(&host_disp, 172),
+        ),
+        cmd_rect("fill_rect", 218, 334, 72, 26, pal.input),
+        cmd_rect(
+            "border",
+            218,
+            334,
+            72,
+            26,
+            if state.focused_input == NODE_NET_PORT_INPUT {
+                pal.accent
+            } else {
+                pal.border
+            },
+        ),
+        cmd_text(
+            226,
+            340,
+            if state.net_port_input.is_empty() {
+                pal.muted
+            } else {
+                pal.text
+            },
+            &fit_line(&port_disp, 56),
+        ),
+        cmd_rect("fill_rect", 298, 334, 96, 26, pal.accent),
+        cmd_text(304, 340, pal.btn_text, &proto_label),
+        cmd_rect("fill_rect", 402, 334, 82, 26, pal.green),
+        cmd_text(415, 340, pal.btn_text, "+ Allow"),
+        cmd_rect("fill_rect", 492, 334, 82, 26, pal.danger),
+        cmd_text(497, 340, pal.btn_text, "Clear All"),
+        cmd_text(
+            22,
+            368,
+            pal.muted,
+            "TLS 1.3: X25519 + secp256r1 (P-256) | RFC 1035 TTL DNS cache",
+        ),
+        // Footer
+        cmd_text(
+            14,
+            footer_y + 6,
+            pal.muted,
+            &fit_line(&state.status_line, card_w.saturating_sub(100)),
+        ),
+        cmd_rect(
+            "fill_rect",
+            cw.saturating_sub(102),
+            footer_y,
+            88,
+            28,
+            pal.danger,
+        ),
+        cmd_text(cw.saturating_sub(78), footer_y + 6, pal.btn_text, "Close"),
+    ]);
+
+    (nodes, cmds)
+}
+
 pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &'static str> {
     let open = bus
         .call(&rbus_req(
@@ -1479,6 +1993,50 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     state.active_tab = SettingsTab::Users;
                     state.focused_input = NODE_NEW_USER_INPUT;
                     refresh_state(bus, &mut state);
+                }
+                (NODE_TAB_NETWORK, "click") => {
+                    state.active_tab = SettingsTab::Network;
+                    state.focused_input = NODE_NET_HOST_INPUT;
+                    refresh_network(bus, &mut state);
+                }
+                (NODE_BTN_NET_OFFLINE, "click") => set_net_profile(bus, &mut state, "offline"),
+                (NODE_BTN_NET_STRICT, "click") => set_net_profile(bus, &mut state, "strict"),
+                (NODE_BTN_NET_PUBLIC, "click") => set_net_profile(bus, &mut state, "public_web"),
+                (NODE_BTN_NET_REFRESH, "click") => {
+                    refresh_network(bus, &mut state);
+                    state.status_line =
+                        String::from("Refreshed network interface and firewall rules");
+                }
+                (NODE_NET_HOST_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NET_HOST_INPUT;
+                }
+                (NODE_NET_HOST_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_HOST_INPUT;
+                    state.net_host_input = String::from(arg);
+                }
+                (NODE_NET_HOST_INPUT, "submit") => {
+                    state.focused_input = NODE_NET_PORT_INPUT;
+                }
+                (NODE_NET_PORT_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NET_PORT_INPUT;
+                }
+                (NODE_NET_PORT_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_PORT_INPUT;
+                    state.net_port_input = String::from(arg);
+                }
+                (NODE_BTN_NET_PROTO, "click") => {
+                    state.net_proto = match state.net_proto.as_str() {
+                        "https" => String::from("tcp"),
+                        "tcp" => String::from("udp"),
+                        _ => String::from("https"),
+                    };
+                    state.status_line = format!("Rule protocol set to {}", state.net_proto);
+                }
+                (NODE_NET_PORT_INPUT, "submit") | (NODE_BTN_NET_ADD_RULE, "click") => {
+                    add_net_rule(bus, &mut state);
+                }
+                (NODE_BTN_NET_CLEAR, "click") => {
+                    clear_net_rules(bus, &mut state);
                 }
                 (NODE_BTN_SWITCH_USER, "click") | (NODE_BTN_LOGOUT, "click") => {
                     if logout_session(bus, &mut state) {
@@ -1861,6 +2419,119 @@ fn eject_usb(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
 }
 
+fn is_ipv4_literal(s: &str) -> bool {
+    let mut parts = s.split('.');
+    for _ in 0..4 {
+        let Some(p) = parts.next() else {
+            return false;
+        };
+        if p.parse::<u8>().is_err() {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+fn set_net_profile(bus: &mut impl SettingsBus, state: &mut SettingsState, profile: &str) {
+    match bus.call(&rbus_req(
+        "net",
+        "set_profile",
+        "service:net",
+        vec![(String::from("profile"), Value::Str(String::from(profile)))],
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_network(bus, state);
+            state.status_line = format!("Firewall profile set to {profile}");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Profile change rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Network profile IPC error");
+        }
+    }
+}
+
+fn add_net_rule(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let target = state.net_host_input.trim();
+    if target.is_empty() {
+        state.status_line = String::from("Enter a host, IP, or * first");
+        return;
+    }
+    let port_raw = state.net_port_input.trim();
+    let port: u16 = if port_raw.is_empty() {
+        match state.net_proto.as_str() {
+            "udp" => 53,
+            "tcp" => 80,
+            _ => 443,
+        }
+    } else if let Ok(p) = port_raw.parse::<u16>()
+        && p > 0
+    {
+        p
+    } else {
+        state.status_line = String::from("Enter a valid port (1-65535)");
+        return;
+    };
+    let mut args = vec![
+        (
+            String::from("protocol"),
+            Value::Str(state.net_proto.clone()),
+        ),
+        (String::from("port"), Value::U64(u64::from(port))),
+    ];
+    if is_ipv4_literal(target) {
+        args.push((String::from("ip"), Value::Str(String::from(target))));
+    } else {
+        args.push((String::from("host"), Value::Str(String::from(target))));
+    }
+    let target_owned = String::from(target);
+    let proto_owned = state.net_proto.clone();
+    match bus.call(&rbus_req("net", "allow_egress", "service:net", args)) {
+        Ok(r) if r.status.is_ok() => {
+            state.net_host_input.clear();
+            refresh_network(bus, state);
+            state.status_line = format!("Allowed {proto_owned} {target_owned}:{port}");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Add rule rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Add rule IPC error");
+        }
+    }
+}
+
+fn clear_net_rules(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("net", "clear_egress", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_network(bus, state);
+            state.status_line = String::from("Cleared all egress rules (default-deny)");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Clear rules rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Clear rules IPC error");
+        }
+    }
+}
+
 fn push_scene(
     bus: &mut impl SettingsBus,
     window_id: u64,
@@ -1961,6 +2632,8 @@ mod tests {
         vault_unlocked: bool,
         passwd_updated: bool,
         users: Vec<(String, String)>,
+        net_profile: String,
+        net_rules: Vec<String>,
         ejected_usb: bool,
         logged_out: bool,
         events: Vec<(u64, &'static str, &'static str)>,
@@ -2084,6 +2757,78 @@ mod tests {
                     self.vault_unlocked = false;
                     Value::Map(vec![(String::from("unlocked"), Value::Bool(false))])
                 }
+                ("net", "info") => Value::Map(vec![
+                    (String::from("ip"), Value::Str(String::from("10.0.2.15"))),
+                    (
+                        String::from("gateway"),
+                        Value::Str(String::from("10.0.2.2")),
+                    ),
+                    (String::from("dns"), Value::Str(String::from("10.0.2.3"))),
+                    (
+                        String::from("mac"),
+                        Value::Str(String::from("52:54:00:aa:bb:28")),
+                    ),
+                    (String::from("dhcp"), Value::Bool(true)),
+                    (
+                        String::from("profile"),
+                        Value::Str(self.net_profile.clone()),
+                    ),
+                    (String::from("anchors"), Value::U64(1)),
+                ]),
+                ("net", "list_egress") => Value::Map(vec![
+                    (
+                        String::from("profile"),
+                        Value::Str(self.net_profile.clone()),
+                    ),
+                    (
+                        String::from("rules"),
+                        Value::List(
+                            self.net_rules
+                                .iter()
+                                .map(|r| Value::Str(r.clone()))
+                                .collect(),
+                        ),
+                    ),
+                    (String::from("dns_cache_entries"), Value::U64(1)),
+                    (String::from("dns_cache_hits"), Value::U64(2)),
+                ]),
+                ("net", "set_profile") => {
+                    let p = req
+                        .arg("profile")
+                        .and_then(Value::as_str)
+                        .unwrap_or("offline");
+                    self.net_profile = String::from(p);
+                    self.net_rules.clear();
+                    if p == "strict" || p == "public_web" {
+                        self.net_rules.push(String::from("udp 10.0.2.3:53"));
+                    }
+                    if p == "public_web" {
+                        self.net_rules.push(String::from("https *:443"));
+                    }
+                    Value::Map(vec![(
+                        String::from("profile"),
+                        Value::Str(self.net_profile.clone()),
+                    )])
+                }
+                ("net", "allow_egress") => {
+                    let proto = req
+                        .arg("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("https");
+                    let port = req.arg("port").and_then(Value::as_u64).unwrap_or(443);
+                    let target = req
+                        .arg("host")
+                        .or_else(|| req.arg("ip"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("*");
+                    self.net_rules.push(format!("{proto} {target}:{port}"));
+                    Value::Map(vec![(String::from("allowed"), Value::Bool(true))])
+                }
+                ("net", "clear_egress") => {
+                    self.net_rules.clear();
+                    self.net_profile = String::from("offline");
+                    Value::Map(vec![(String::from("cleared"), Value::Bool(true))])
+                }
                 ("ui", "poll_event") => {
                     if let Some((node_id, action, arg)) = self.events.first().copied() {
                         self.events.remove(0);
@@ -2125,6 +2870,8 @@ mod tests {
             vault_unlocked: false,
             passwd_updated: false,
             users: vec![(String::from("joe"), String::from("admin"))],
+            net_profile: String::from("offline"),
+            net_rules: Vec::new(),
             ejected_usb: false,
             logged_out: false,
             events: vec![
@@ -2164,6 +2911,8 @@ mod tests {
             vault_unlocked: true,
             passwd_updated: false,
             users: vec![(String::from("joe"), String::from("admin"))],
+            net_profile: String::from("offline"),
+            net_rules: Vec::new(),
             ejected_usb: false,
             logged_out: false,
             events: vec![
@@ -2182,6 +2931,39 @@ mod tests {
         assert_eq!(bus.users[0].0, "joe");
         assert!(bus.ejected_usb);
         assert!(bus.logged_out);
+        assert!(bus.closed);
+    }
+
+    #[test]
+    fn settings_network_tab_switches_profiles_and_manages_egress_rules() {
+        let mut bus = MockSettingsBus {
+            keymap: String::from("us"),
+            theme: String::from("dark"),
+            timezone: String::from("UTC"),
+            volume: 80,
+            tones: 0,
+            vault_unlocked: true,
+            passwd_updated: false,
+            users: vec![(String::from("joe"), String::from("admin"))],
+            net_profile: String::from("offline"),
+            net_rules: Vec::new(),
+            ejected_usb: false,
+            logged_out: false,
+            events: vec![
+                (NODE_TAB_NETWORK, "click", ""),
+                (NODE_BTN_NET_STRICT, "click", ""),
+                (NODE_NET_HOST_INPUT, "set_value", "api.rustic.test"),
+                (NODE_NET_PORT_INPUT, "set_value", "8443"),
+                (NODE_BTN_NET_ADD_RULE, "click", ""),
+                (NODE_BTN_NET_PUBLIC, "click", ""),
+                (NODE_BTN_NET_CLEAR, "click", ""),
+                (NODE_BTN_CLOSE, "click", ""),
+            ],
+            closed: false,
+        };
+        execute(&mut bus, &SettingsConfig::default()).unwrap();
+        assert_eq!(bus.net_profile, "offline");
+        assert!(bus.net_rules.is_empty());
         assert!(bus.closed);
     }
 }
