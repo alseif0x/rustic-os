@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Ring-3 hardware-capability syscalls (`36..=43`).
+//! Ring-3 hardware-capability syscalls (`36..=43`, `48..=51`).
 //!
 //! Pure PCIe claim and MMIO/DMA window policy lives in `rustic_kernel::hw`;
 //! this layer enforces the process's `allow_device` capability gate, validates
@@ -45,6 +45,8 @@ pub(super) fn dispatch(
         abi::FB_MAP => fb_map(args, owner, space, hw, memory),
         abi::IRQ_BIND => irq_bind(args, owner, hw, mcfg, memory),
         abi::IRQ_ACK => irq_ack(args, owner, hw),
+        abi::PORT_IN8 => port_in8(args),
+        abi::PORT_OUT8 => port_out8(args),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -288,4 +290,29 @@ fn irq_ack(args: [u64; 3], owner: u64, hw: &mut HwTable) -> Result<u64, Error> {
     let (vector_slot, _) = hw.resolve_irq(owner, irq_handle).map_err(Error::from)?;
     let observed = irq_dispatch::msix_count(vector_slot);
     hw.ack_irq(owner, irq_handle, observed).map_err(Error::from)
+}
+
+fn port_in8(args: [u64; 3]) -> Result<u64, Error> {
+    let [port_raw, reserved1, reserved2] = args;
+    if reserved1 != 0 || reserved2 != 0 {
+        return Err(Error::Invalid);
+    }
+    let port = u16::try_from(port_raw).map_err(|_| Error::Denied)?;
+    crate::arch::ps2_read_u8(port)
+        .map(u64::from)
+        .ok_or(Error::Denied)
+}
+
+fn port_out8(args: [u64; 3]) -> Result<u64, Error> {
+    let [port_raw, value_raw, reserved] = args;
+    if reserved != 0 {
+        return Err(Error::Invalid);
+    }
+    let port = u16::try_from(port_raw).map_err(|_| Error::Denied)?;
+    let value = u8::try_from(value_raw).map_err(|_| Error::Invalid)?;
+    if crate::arch::ps2_write_u8(port, value) {
+        Ok(0)
+    } else {
+        Err(Error::Denied)
+    }
 }

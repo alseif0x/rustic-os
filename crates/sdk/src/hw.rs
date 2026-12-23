@@ -9,9 +9,10 @@
 pub use rustic_abi::hw::{
     BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, DISABLE_INTX, ENABLE_ALL, ENABLE_BUS_MASTER,
     ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, IRQ_ACK, IRQ_BIND, IRQ_HANDLE_DOMAIN, MAX_BARS,
-    MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PciBarInfo, PciDeviceInfo,
-    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
-    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo,
+    MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PORT_IN8, PORT_OUT8,
+    PS2_DATA_PORT, PS2_STATUS_PORT, PciBarInfo, PciDeviceInfo, VIRTIO_PCI_CAP_COMMON_CFG,
+    VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
+    VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo, is_allowed_io_port,
 };
 pub use rustic_abi::runtime::Error;
 
@@ -538,7 +539,38 @@ mod guest {
             Ok(())
         }
     }
+
+    /// Reads one byte from an allowlisted legacy x86_64 I/O port (`0x60` or `0x64` for i8042 PS/2).
+    ///
+    /// Requires the process's kernel `device` capability; returns `Err(Error::Denied)` for
+    /// unauthorized callers or any non-allowlisted I/O port.
+    pub fn port_in8(port: u16) -> Result<u8, Error> {
+        if !abi::is_allowed_io_port(port) {
+            return Err(Error::Denied);
+        }
+        // SAFETY: PORT_IN8 passes integer port only; kernel enforces device capability and port allowlist.
+        let value = Error::decode(unsafe { arch::call(abi::PORT_IN8, u64::from(port), 0, 0) })?;
+        u8::try_from(value).map_err(|_| Error::Protocol)
+    }
+
+    /// Writes one byte to an allowlisted legacy x86_64 I/O port (`0x60` or `0x64` for i8042 PS/2).
+    ///
+    /// Requires the process's kernel `device` capability; returns `Err(Error::Denied)` for
+    /// unauthorized callers or any non-allowlisted I/O port.
+    pub fn port_out8(port: u16, value: u8) -> Result<(), Error> {
+        if !abi::is_allowed_io_port(port) {
+            return Err(Error::Denied);
+        }
+        // SAFETY: PORT_OUT8 passes integer port and byte value only; kernel enforces allowlist.
+        let result = Error::decode(unsafe {
+            arch::call(abi::PORT_OUT8, u64::from(port), u64::from(value), 0)
+        })?;
+        if result != 0 {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest::{DmaBuffer, Framebuffer, IrqHandle, MmioBar, PciDevice};
+pub use guest::{DmaBuffer, Framebuffer, IrqHandle, MmioBar, PciDevice, port_in8, port_out8};

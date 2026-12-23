@@ -123,6 +123,7 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
                 "nvme-drv",
                 "compositor",
                 "virtio-input-drv",
+                "ps2-drv",
                 "ahci-drv",
                 "e1000e-drv",
                 "xhci-drv",

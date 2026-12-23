@@ -110,6 +110,8 @@ pub(super) fn run() -> Result<(), String> {
             "-p",
             "rustic-virtio-input-drv",
             "-p",
+            "rustic-ps2-drv",
+            "-p",
             "rustic-ahci-drv",
             "-p",
             "rustic-e1000e-drv",

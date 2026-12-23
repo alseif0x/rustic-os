@@ -61,7 +61,12 @@ fn hw_numbers_occupy_36_to_43_without_colliding() {
         );
     }
     assert_eq!(VERSION, 1);
-    assert_eq!([IRQ_BIND, IRQ_ACK], [48, 49]);
+    assert_eq!([IRQ_BIND, IRQ_ACK, PORT_IN8, PORT_OUT8], [48, 49, 50, 51]);
+    assert!(is_allowed_io_port(PS2_DATA_PORT));
+    assert!(is_allowed_io_port(PS2_STATUS_PORT));
+    assert!(!is_allowed_io_port(0xCF8));
+    assert!(!is_allowed_io_port(0x3F8));
+    assert_eq!(runtime::PS2_DRV, 21);
     assert_eq!(IRQ_HANDLE_DOMAIN, 4);
     assert_eq!(MAX_MSIX_VECTORS, 32);
     assert_eq!(application::DEVICE, 1 << 5);

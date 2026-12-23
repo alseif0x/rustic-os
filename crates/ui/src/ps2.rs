@@ -76,6 +76,88 @@ const fn extended_set1_to_evdev(code: u8) -> Option<u16> {
     }
 }
 
+/// Decoded 3-byte PS/2 auxiliary mouse packet with screen-oriented deltas (`dy > 0` moves down).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ps2MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+}
+
+/// Incremental 3-byte PS/2 standard auxiliary mouse packet decoder.
+///
+/// Validates bit 3 (`0x08`) synchronization on byte 0 so lost bytes self-resync
+/// cleanly, sign-extends 9-bit X/Y deltas, negates Y into screen coordinates, and
+/// drops overflow packets (`0x40`/`0x80`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ps2MouseDecoder {
+    phase: u8,
+    bytes: [u8; 3],
+}
+
+impl Ps2MouseDecoder {
+    pub const fn new() -> Self {
+        Self {
+            phase: 0,
+            bytes: [0; 3],
+        }
+    }
+
+    /// Resets packet framing state back to byte 0.
+    pub fn reset(&mut self) {
+        self.phase = 0;
+    }
+
+    /// Feeds one raw auxiliary mouse byte read from i8042 port `0x60` (`AUXB = 1`).
+    pub fn feed(&mut self, byte: u8) -> Option<Ps2MousePacket> {
+        match self.phase {
+            0 => {
+                // Bit 3 of PS/2 mouse byte 0 is always 1; drop out-of-sync bytes.
+                if (byte & 0x08) == 0 {
+                    return None;
+                }
+                self.bytes[0] = byte;
+                self.phase = 1;
+                None
+            }
+            1 => {
+                self.bytes[1] = byte;
+                self.phase = 2;
+                None
+            }
+            _ => {
+                self.bytes[2] = byte;
+                self.phase = 0;
+                let flags = self.bytes[0];
+                // Drop hardware overflow packets to avoid wild cursor jumps.
+                if (flags & 0xC0) != 0 {
+                    return None;
+                }
+                let raw_x = if (flags & 0x10) != 0 {
+                    i32::from(self.bytes[1]) - 256
+                } else {
+                    i32::from(self.bytes[1])
+                };
+                let raw_y = if (flags & 0x20) != 0 {
+                    i32::from(self.bytes[2]) - 256
+                } else {
+                    i32::from(self.bytes[2])
+                };
+                Some(Ps2MousePacket {
+                    dx: raw_x,
+                    // PS/2 Y axis is positive upward; evdev/screen Y is positive downward.
+                    dy: -raw_y,
+                    left: (flags & 0x01) != 0,
+                    right: (flags & 0x02) != 0,
+                    middle: (flags & 0x04) != 0,
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +217,47 @@ mod tests {
                 pressed: true
             }
         );
+    }
+
+    #[test]
+    fn decodes_ps2_mouse_packets_with_sign_y_invert_resync_and_overflow_drop() {
+        let mut mouse = Ps2MouseDecoder::new();
+        // Out-of-sync byte without bit 3 set is ignored.
+        assert_eq!(mouse.feed(0x00), None);
+        assert_eq!(mouse.feed(0x05), None);
+
+        // Move right +10, up +4 (screen dy = -4), left button down: flags = 0x08 | 0x01 = 0x09.
+        assert_eq!(mouse.feed(0x09), None);
+        assert_eq!(mouse.feed(10), None);
+        assert_eq!(
+            mouse.feed(4),
+            Some(Ps2MousePacket {
+                dx: 10,
+                dy: -4,
+                left: true,
+                right: false,
+                middle: false,
+            })
+        );
+
+        // Move left -5 (0xFB with X sign bit 0x10), down -8 (0xF8 with Y sign bit 0x20 -> screen dy = +8), right button down (0x02).
+        let flags = 0x08 | 0x10 | 0x20 | 0x02;
+        assert_eq!(mouse.feed(flags), None);
+        assert_eq!(mouse.feed((-5i8) as u8), None);
+        assert_eq!(
+            mouse.feed((-8i8) as u8),
+            Some(Ps2MousePacket {
+                dx: -5,
+                dy: 8,
+                left: false,
+                right: true,
+                middle: false,
+            })
+        );
+
+        // X/Y overflow packet is dropped cleanly.
+        assert_eq!(mouse.feed(0x48), None);
+        assert_eq!(mouse.feed(1), None);
+        assert_eq!(mouse.feed(1), None);
     }
 }

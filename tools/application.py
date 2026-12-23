@@ -34,6 +34,7 @@ NATIVE_APPS = (
     ("rtl8169-drv", "rtl8169-drv.manifest"),
     ("hda-drv", "hda-drv.manifest"),
     ("ramdisk-drv", "ramdisk-drv.manifest"),
+    ("ps2-drv", "ps2-drv.manifest"),
 )
 STANDALONE_APPS = (
     "disk-probe",

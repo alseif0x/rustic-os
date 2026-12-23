@@ -169,6 +169,7 @@ impl Manager {
                         | RTL8169_DRV
                         | HDA_DRV
                         | RAMDISK_DRV
+                        | PS2_DRV
                 ) {
                     return Err(Error::Invalid);
                 }

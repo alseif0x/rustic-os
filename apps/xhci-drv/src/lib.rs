@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod block_proto;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod driver;
 pub mod hid;

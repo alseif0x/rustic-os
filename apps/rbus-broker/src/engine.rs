@@ -2760,6 +2760,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("height"), Value::U64(u64::from(info.height))),
             (String::from("bpp"), Value::U64(u64::from(info.bpp))),
             (String::from("gop"), Value::Bool(info.gop)),
+            (String::from("gpu_accel"), Value::Bool(info.gpu_accel)),
+            (
+                String::from("backend"),
+                Value::Str(String::from(if info.gpu_accel {
+                    "virtio-gpu"
+                } else if info.gop {
+                    "gop"
+                } else {
+                    "headless"
+                })),
+            ),
             (String::from("windows"), Value::U64(info.windows)),
             (String::from("blits"), Value::U64(info.blits)),
         ]);
@@ -5362,6 +5373,7 @@ mod tests {
                 height: 768,
                 bpp: 32,
                 gop: true,
+                gpu_accel: false,
                 windows: self.windows.len() as u64,
                 blits: self.blits,
             })

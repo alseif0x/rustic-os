@@ -654,12 +654,31 @@ impl Reply {
         windows: u64,
         blits: u64,
     ) -> Self {
+        Self::info_with_flags(width, height, bpp, gop, false, windows, blits)
+    }
+
+    pub const fn info_with_flags(
+        width: u32,
+        height: u32,
+        bpp: u8,
+        gop: bool,
+        gpu_accel: bool,
+        windows: u64,
+        blits: u64,
+    ) -> Self {
+        let mut flags = 0u64;
+        if gop {
+            flags |= 1 << 0;
+        }
+        if gpu_accel {
+            flags |= 1 << 1;
+        }
         Self {
             status: UI_STATUS_OK,
             w1: width as u64,
             w2: height as u64,
             w3: bpp as u64,
-            w4: if gop { 1 } else { 0 },
+            w4: flags,
             w5: windows,
             w6: blits,
         }
