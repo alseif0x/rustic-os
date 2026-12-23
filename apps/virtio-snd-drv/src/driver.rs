@@ -12,6 +12,7 @@ use rustic_sdk::{
         VirtioCapInfo,
     },
     runtime as sdk_runtime,
+    vmo::{Vmo, VmoMapping},
 };
 
 use crate::protocol::{
@@ -21,16 +22,18 @@ use crate::protocol::{
     COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF,
     COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, CTRL_REQ_MAX, CTRL_REQ_OFFSET, CTRL_RESP_MAX,
     CTRL_RESP_OFFSET, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, DEFAULT_VOLUME_PCT,
-    DEVICE_CFG_MIN_LEN, DEVICE_CFG_STREAMS, MAX_PCI_SCAN_INDEX, MAX_QUERY_STREAMS,
-    PCM_INFO_ENTRY_BYTES, PERIOD_FRAMES, QUEUE_CONTROL, QUEUE_DMA_PAGES, QUEUE_TX, QueueLayout,
-    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK,
-    STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, TX_DATA_MAX, TX_DATA_OFFSET, TX_HDR_BYTES,
-    TX_HDR_OFFSET, TX_STATUS_BYTES, TX_STATUS_OFFSET, VIRTIO_SND_DEVICE_ID, VIRTIO_SND_PCM_FMT_S16,
-    VIRTIO_SND_PCM_RATE_48000, VIRTIO_SND_R_PCM_PREPARE, VIRTIO_SND_R_PCM_RELEASE,
-    VIRTIO_SND_R_PCM_START, VIRTIO_SND_R_PCM_STOP, VIRTIO_SND_S_OK, VIRTIO_VENDOR_ID,
-    VRING_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, decode_pcm_info_list,
-    decode_status_code, encode_pcm_cmd, encode_pcm_info, encode_pcm_set_params, negotiate_features,
-    notify_doorbell_offset, select_output_stream, select_queue_size, synthesize_pcm_period,
+    DEVICE_CFG_MIN_LEN, DEVICE_CFG_STREAMS, MAX_PCI_SCAN_INDEX, MAX_PCM_VMO_BYTES,
+    MAX_QUERY_STREAMS, PCM_INFO_ENTRY_BYTES, PERIOD_FRAMES, QUEUE_CONTROL, QUEUE_DMA_PAGES,
+    QUEUE_TX, QueueLayout, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED,
+    STATUS_FEATURES_OK, STATUS_INVALID, STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, TX_DATA_MAX,
+    TX_DATA_OFFSET, TX_HDR_BYTES, TX_HDR_OFFSET, TX_STATUS_BYTES, TX_STATUS_OFFSET,
+    VIRTIO_SND_DEVICE_ID, VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000,
+    VIRTIO_SND_R_PCM_PREPARE, VIRTIO_SND_R_PCM_RELEASE, VIRTIO_SND_R_PCM_START,
+    VIRTIO_SND_R_PCM_STOP, VIRTIO_SND_S_OK, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT,
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, decode_pcm_info_list, decode_status_code,
+    encode_pcm_cmd, encode_pcm_info, encode_pcm_set_params, negotiate_features,
+    notify_doorbell_offset, scale_pcm_s16_volume, select_output_stream, select_queue_size,
+    synthesize_pcm_period,
 };
 
 const RESET_POLL_BUDGET: usize = 500_000;
@@ -69,6 +72,7 @@ pub struct VirtioSndDriver {
     volume_pct: u8,
     tones_played: u64,
     frames_sent: u64,
+    pcm_vmo: Option<(Vmo, VmoMapping)>,
 }
 
 impl VirtioSndDriver {
@@ -256,6 +260,7 @@ impl VirtioSndDriver {
             volume_pct: DEFAULT_VOLUME_PCT,
             tones_played: 0,
             frames_sent: 0,
+            pcm_vmo: None,
         };
 
         if let Err(err) = driver.probe_output_stream() {
@@ -363,7 +368,119 @@ impl VirtioSndDriver {
         Ok((sent_frames, self.tones_played))
     }
 
+    pub fn attach_vmo(&mut self, handle: u64, bytes: u64) -> Result<(), u64> {
+        if handle == 0 || bytes == 0 || bytes > MAX_PCM_VMO_BYTES as u64 {
+            return Err(STATUS_INVALID);
+        }
+        let vmo = Vmo::from_handle(handle);
+        let mapping = match vmo.map(false) {
+            Ok(m) => m,
+            Err(_) => return Err(STATUS_IO),
+        };
+        if mapping.len() < bytes as usize {
+            let _ = mapping.unmap();
+            return Err(STATUS_INVALID);
+        }
+        if let Some((old_vmo, old_map)) = self.pcm_vmo.take() {
+            let _ = old_map.unmap();
+            let _ = old_vmo.close();
+        }
+        self.pcm_vmo = Some((vmo, mapping));
+        Ok(())
+    }
+
+    pub fn play_pcm(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
+        let ch = usize::from(self.channels);
+        let frame_bytes = ch * 2;
+        let period_bytes = PERIOD_FRAMES * frame_bytes;
+        if period_bytes == 0 || period_bytes > TX_DATA_MAX || frame_bytes != 4 {
+            return Err(STATUS_IO);
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Err(STATUS_INVALID);
+        };
+        let Ok(len) = usize::try_from(byte_len) else {
+            return Err(STATUS_INVALID);
+        };
+        if len == 0 || !len.is_multiple_of(4) || len > MAX_PCM_VMO_BYTES {
+            return Err(STATUS_INVALID);
+        }
+        let end = off.checked_add(len).ok_or(STATUS_INVALID)?;
+        let Some((_, ref map)) = self.pcm_vmo else {
+            return Err(STATUS_INVALID);
+        };
+        if end > map.len() {
+            return Err(STATUS_INVALID);
+        }
+
+        let buffer_bytes = (period_bytes * 4) as u32;
+        let set_params = encode_pcm_set_params(
+            self.output_stream_id,
+            buffer_bytes,
+            period_bytes as u32,
+            self.channels,
+            VIRTIO_SND_PCM_FMT_S16,
+            self.rate_code,
+        );
+        self.send_ctrl_ok(&set_params)?;
+        self.send_ctrl_ok(&encode_pcm_cmd(
+            VIRTIO_SND_R_PCM_PREPARE,
+            self.output_stream_id,
+        ))?;
+        if let Err(err) = self.send_ctrl_ok(&encode_pcm_cmd(
+            VIRTIO_SND_R_PCM_START,
+            self.output_stream_id,
+        )) {
+            let _ = self.send_ctrl_ok(&encode_pcm_cmd(
+                VIRTIO_SND_R_PCM_RELEASE,
+                self.output_stream_id,
+            ));
+            return Err(err);
+        }
+
+        let mut pcm_buf = [0u8; TX_DATA_MAX];
+        let mut cursor = 0usize;
+        let mut sent_frames = 0u64;
+        let mut tx_result = Ok(());
+
+        while cursor < len {
+            let chunk = (len - cursor).min(period_bytes);
+            {
+                let Some((_, ref map)) = self.pcm_vmo else {
+                    tx_result = Err(STATUS_INVALID);
+                    break;
+                };
+                let src = &map.as_slice()[off + cursor..off + cursor + chunk];
+                scale_pcm_s16_volume(src, self.volume_pct, &mut pcm_buf[..period_bytes]);
+            }
+            if let Err(err) = self.submit_tx_period(&pcm_buf[..period_bytes]) {
+                tx_result = Err(err);
+                break;
+            }
+            cursor += chunk;
+            sent_frames += (chunk / 4) as u64;
+        }
+
+        let _ = self.send_ctrl_ok(&encode_pcm_cmd(
+            VIRTIO_SND_R_PCM_STOP,
+            self.output_stream_id,
+        ));
+        let _ = self.send_ctrl_ok(&encode_pcm_cmd(
+            VIRTIO_SND_R_PCM_RELEASE,
+            self.output_stream_id,
+        ));
+
+        tx_result?;
+        self.tones_played += 1;
+        self.frames_sent += sent_frames;
+        Ok((sent_frames, self.tones_played))
+    }
+
     pub fn shutdown(mut self) {
+        if let Some((vmo, map)) = self.pcm_vmo.take() {
+            let _ = map.unmap();
+            let _ = vmo.close();
+        }
         if let Some(common_bar) = self.bars[self.common_bar_idx].as_ref() {
             let _ = reset_device(common_bar, self.common_offset);
         }

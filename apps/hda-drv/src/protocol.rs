@@ -95,6 +95,9 @@ pub const SND_OP_SET_VOLUME: u64 = 1;
 pub const SND_OP_INFO: u64 = 2;
 pub const SND_OP_PLAY_TONE: u64 = 3;
 pub const SND_OP_EXIT: u64 = 4;
+pub const SND_OP_ATTACH_VMO: u64 = 5;
+pub const SND_OP_PLAY_PCM: u64 = 6;
+pub const MAX_PCM_VMO_BYTES: usize = 65_536;
 
 pub const STATUS_OK: u64 = 0;
 pub const STATUS_INVALID: u64 = 1;
@@ -165,12 +168,34 @@ pub fn synthesize_tone_s16_stereo(
     out
 }
 
+/// Scales little-endian S16_LE PCM bytes by `volume_pct` (`0..=100`) into `dst`,
+/// zero-padding any trailing bytes up to `dst.len()`.
+pub fn scale_pcm_s16_volume(src: &[u8], volume_pct: u8, dst: &mut [u8]) {
+    let vol = i32::from(volume_pct.min(100));
+    let copy_len = src.len().min(dst.len()) & !1;
+    let mut i = 0usize;
+    while i < copy_len {
+        let sample = i16::from_le_bytes([src[i], src[i + 1]]);
+        let scaled = ((i32::from(sample) * vol) / 100)
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let le = scaled.to_le_bytes();
+        dst[i] = le[0];
+        dst[i + 1] = le[1];
+        i += 2;
+    }
+    for byte in &mut dst[copy_len..] {
+        *byte = 0;
+    }
+}
+
 /// Decoded 64-byte Audio IPC request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     SetVolume { level_pct: u64 },
     Info,
     PlayTone { freq_hz: u32, duration_ms: u32 },
+    AttachVmo { handle: u64, bytes: u64 },
+    PlayPcm { offset: u64, byte_len: u64 },
     Exit,
 }
 
@@ -188,6 +213,27 @@ impl Request {
                 Ok(Self::PlayTone {
                     freq_hz,
                     duration_ms,
+                })
+            }
+            SND_OP_ATTACH_VMO => {
+                if words[1] == 0 || words[2] == 0 || words[2] > MAX_PCM_VMO_BYTES as u64 {
+                    return Err(STATUS_INVALID);
+                }
+                Ok(Self::AttachVmo {
+                    handle: words[1],
+                    bytes: words[2],
+                })
+            }
+            SND_OP_PLAY_PCM => {
+                if words[2] == 0
+                    || words[2] > MAX_PCM_VMO_BYTES as u64
+                    || !words[2].is_multiple_of(4)
+                {
+                    return Err(STATUS_INVALID);
+                }
+                Ok(Self::PlayPcm {
+                    offset: words[1],
+                    byte_len: words[2],
                 })
             }
             SND_OP_EXIT => Ok(Self::Exit),

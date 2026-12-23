@@ -1141,7 +1141,7 @@ pub fn cmd_files(
     }
 }
 
-/// Manages the Ring-3 VirtIO 1.0 Sound service (`audio <info|volume [0..100]|tone [freq] [ms]>`).
+/// Manages the Ring-3 VirtIO 1.0 Sound service (`audio <info|volume [0..100]|tone [freq] [ms]|play <path.wav>>`).
 pub fn cmd_audio(
     args: &[String],
     rbus: &mut impl ShellRBus,
@@ -1150,7 +1150,7 @@ pub fn cmd_audio(
     require_rbus(rbus)?;
     if args.is_empty() {
         return Err(String::from(
-            "usage: audio <info|volume [0..100]|tone [freq_hz] [duration_ms]>",
+            "usage: audio <info|volume [0..100]|tone [freq_hz] [duration_ms]|play <path.wav>>",
         ));
     }
     match args[0].as_str() {
@@ -1253,6 +1253,54 @@ pub fn cmd_audio(
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let line = format!("audio tone {freq}Hz {ms}ms ok frames={frames} tones={tones}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "play" => {
+            if args.len() != 2 {
+                return Err(String::from("usage: audio play <path.wav>"));
+            }
+            let path = args[1].as_str();
+            let resp = call_service(
+                rbus,
+                "audio",
+                "play_wav",
+                "service:audio",
+                vec![(String::from("path"), Value::Str(String::from(path)))],
+            )?;
+            let rate = resp
+                .payload
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ch = resp
+                .payload
+                .get("channels")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let bits = resp
+                .payload
+                .get("bits_per_sample")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ms = resp
+                .payload
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let frames = resp
+                .payload
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tones = resp
+                .payload
+                .get("tones")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!(
+                "audio play {path} ok rate={rate}Hz ch={ch} bits={bits} duration={ms}ms frames={frames} tones={tones}\n"
+            );
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }

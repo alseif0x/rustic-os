@@ -7,20 +7,21 @@ use rustic_sdk::{
     hw::{self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MmioBar, PciDevice},
     ipc::{Endpoint, Message},
     runtime,
+    vmo::{Vmo, VmoMapping},
 };
 
 use crate::protocol::{
     BDL_OFFSET, CORB_OFFSET, CORBCTL_RUN, CORBRP_RST, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE,
     DEFAULT_VOLUME_PCT, GCTL_CRST, HDA_DMA_PAGES, HDA_FMT_48K_S16_STEREO, HdaCaps, ICS_ICB,
-    ICS_IRV, MAX_PCI_SCAN_INDEX, MAX_TONE_DURATION_MS, MAX_TONE_FREQ_HZ, MIN_TONE_DURATION_MS,
-    MIN_TONE_FREQ_HZ, PARAM_VENDOR_ID, PCI_CLASS_HDA, PCM_BUF_BYTES, PCM_BUF0_OFFSET,
-    PCM_BUF1_OFFSET, PCM_TOTAL_BYTES, REG_CORBCTL, REG_CORBLBASE, REG_CORBRP, REG_CORBSIZE,
-    REG_CORBUBASE, REG_CORBWP, REG_GCAP, REG_GCTL, REG_ICS, REG_ICW, REG_INTCTL, REG_IRR,
-    REG_RINTCNT, REG_RIRBCTL, REG_RIRBLBASE, REG_RIRBSIZE, REG_RIRBUBASE, REG_RIRBWP, REG_STATESTS,
-    RIRB_OFFSET, RIRBCTL_DMAEN, RIRBWP_RST, Reply, Request, SD_BDPL, SD_BDPU, SD_CBL, SD_CTL,
-    SD_FMT, SD_LVI, SD_STS, SDCTL_IOCE, SDCTL_RUN, SDCTL_SRST, SDSTS_CLEAR_ALL, STATUS_INVALID,
-    STATUS_IO, VERB_GET_PARAMETER, VERB_SET_POWER_STATE, encode_bdl_entry, encode_verb,
-    synthesize_tone_s16_stereo,
+    ICS_IRV, MAX_PCI_SCAN_INDEX, MAX_PCM_VMO_BYTES, MAX_TONE_DURATION_MS, MAX_TONE_FREQ_HZ,
+    MIN_TONE_DURATION_MS, MIN_TONE_FREQ_HZ, PARAM_VENDOR_ID, PCI_CLASS_HDA, PCM_BUF_BYTES,
+    PCM_BUF0_OFFSET, PCM_BUF1_OFFSET, PCM_TOTAL_BYTES, REG_CORBCTL, REG_CORBLBASE, REG_CORBRP,
+    REG_CORBSIZE, REG_CORBUBASE, REG_CORBWP, REG_GCAP, REG_GCTL, REG_ICS, REG_ICW, REG_INTCTL,
+    REG_IRR, REG_RINTCNT, REG_RIRBCTL, REG_RIRBLBASE, REG_RIRBSIZE, REG_RIRBUBASE, REG_RIRBWP,
+    REG_STATESTS, RIRB_OFFSET, RIRBCTL_DMAEN, RIRBWP_RST, Reply, Request, SD_BDPL, SD_BDPU, SD_CBL,
+    SD_CTL, SD_FMT, SD_LVI, SD_STS, SDCTL_IOCE, SDCTL_RUN, SDCTL_SRST, SDSTS_CLEAR_ALL,
+    STATUS_INVALID, STATUS_IO, VERB_GET_PARAMETER, VERB_SET_POWER_STATE, encode_bdl_entry,
+    encode_verb, scale_pcm_s16_volume, synthesize_tone_s16_stereo,
 };
 
 const POLL_BUDGET: usize = 200_000;
@@ -39,6 +40,7 @@ pub struct HdaDriver {
     rirb_rp: u16,
     volume_pct: u8,
     tones_played: u64,
+    pcm_vmo: Option<(Vmo, VmoMapping)>,
 }
 
 impl HdaDriver {
@@ -142,6 +144,7 @@ impl HdaDriver {
             rirb_rp: 0,
             volume_pct: DEFAULT_VOLUME_PCT,
             tones_played: 0,
+            pcm_vmo: None,
         };
 
         driver.setup_corb_rirb();
@@ -328,7 +331,93 @@ impl HdaDriver {
         Ok(frames as u64)
     }
 
-    fn shutdown(self) {
+    fn attach_vmo(&mut self, handle: u64, bytes: u64) -> Result<(), u64> {
+        if handle == 0 || bytes == 0 || bytes > MAX_PCM_VMO_BYTES as u64 {
+            return Err(STATUS_INVALID);
+        }
+        let vmo = Vmo::from_handle(handle);
+        let mapping = match vmo.map(false) {
+            Ok(m) => m,
+            Err(_) => return Err(STATUS_IO),
+        };
+        if mapping.len() < bytes as usize {
+            let _ = mapping.unmap();
+            return Err(STATUS_INVALID);
+        }
+        if let Some((old_vmo, old_map)) = self.pcm_vmo.take() {
+            let _ = old_map.unmap();
+            let _ = old_vmo.close();
+        }
+        self.pcm_vmo = Some((vmo, mapping));
+        Ok(())
+    }
+
+    fn play_pcm(&mut self, offset: u64, byte_len: u64) -> Result<u64, u64> {
+        let Ok(off) = usize::try_from(offset) else {
+            return Err(STATUS_INVALID);
+        };
+        let Ok(len) = usize::try_from(byte_len) else {
+            return Err(STATUS_INVALID);
+        };
+        if len == 0 || !len.is_multiple_of(4) || len > MAX_PCM_VMO_BYTES {
+            return Err(STATUS_INVALID);
+        }
+        let end = off.checked_add(len).ok_or(STATUS_INVALID)?;
+        let Some((_, ref map)) = self.pcm_vmo else {
+            return Err(STATUS_INVALID);
+        };
+        if end > map.len() {
+            return Err(STATUS_INVALID);
+        }
+
+        let mut chunk_buf = [0u8; PCM_TOTAL_BYTES];
+        let mut cursor = 0usize;
+        let mut total_frames = 0u64;
+        let base = self.osd_off;
+
+        while cursor < len {
+            let chunk = (len - cursor).min(PCM_TOTAL_BYTES);
+            {
+                let Some((_, ref map)) = self.pcm_vmo else {
+                    return Err(STATUS_INVALID);
+                };
+                let src = &map.as_slice()[off + cursor..off + cursor + chunk];
+                scale_pcm_s16_volume(src, self.volume_pct, &mut chunk_buf);
+            }
+            for (idx, b) in chunk_buf.iter().enumerate() {
+                if self.dma.write8(PCM_BUF0_OFFSET + idx, *b).is_err() {
+                    return Err(STATUS_IO);
+                }
+            }
+            fence(Ordering::SeqCst);
+
+            let _ = self.bar.write8(base + SD_STS, SDSTS_CLEAR_ALL);
+            let _ = self
+                .bar
+                .write32(base + SD_CTL, (1u32 << 20) | SDCTL_IOCE | SDCTL_RUN);
+            let deadline = runtime::clock().saturating_add(4);
+            while runtime::clock() < deadline {
+                if self.bar.read8(base + SD_STS).unwrap_or(0) & 0x04 != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let _ = self.bar.write32(base + SD_CTL, 1u32 << 20);
+            let _ = self.bar.write8(base + SD_STS, SDSTS_CLEAR_ALL);
+
+            cursor += chunk;
+            total_frames += (chunk / 4) as u64;
+        }
+
+        self.tones_played = self.tones_played.saturating_add(1);
+        Ok(total_frames)
+    }
+
+    fn shutdown(mut self) {
+        if let Some((vmo, map)) = self.pcm_vmo.take() {
+            let _ = map.unmap();
+            let _ = vmo.close();
+        }
         let _ = self.bar.write32(self.osd_off + SD_CTL, 0);
         let _ = self.bar.write8(REG_CORBCTL, 0);
         let _ = self.bar.write8(REG_RIRBCTL, 0);
@@ -424,6 +513,24 @@ pub fn run(client_channel: u64, client_pid: u64) -> u64 {
                 duration_ms,
             } => {
                 let reply = match driver.play_tone(freq_hz, duration_ms) {
+                    Ok(frames) => Reply::tone_played(frames, driver.tones_played),
+                    Err(st) => Reply::error(st),
+                };
+                if send_reply(&endpoint, corr, reply).is_err() {
+                    break;
+                }
+            }
+            Request::AttachVmo { handle, bytes } => {
+                let reply = match driver.attach_vmo(handle, bytes) {
+                    Ok(()) => Reply::ok(),
+                    Err(st) => Reply::error(st),
+                };
+                if send_reply(&endpoint, corr, reply).is_err() {
+                    break;
+                }
+            }
+            Request::PlayPcm { offset, byte_len } => {
+                let reply = match driver.play_pcm(offset, byte_len) {
                     Ok(frames) => Reply::tone_played(frames, driver.tones_played),
                     Err(st) => Reply::error(st),
                 };

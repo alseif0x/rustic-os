@@ -268,6 +268,8 @@ impl InstallPlan {
                 | "login-gui.elf"
                 | "store.elf"
                 | "editor-gui.elf"
+                | "viewer.elf"
+                | "launcher.elf"
         ) {
             return true;
         }

@@ -400,6 +400,30 @@ impl FilesState {
     }
 
     fn load_preview(&mut self, full_path: &str, bus: &mut impl FilesBus) {
+        if let Some(kind_label) = media_file_label(full_path) {
+            let stat_req = CallRequest {
+                service: String::from("vfs"),
+                action: String::from("stat"),
+                resource: String::from(full_path),
+                args: vec![(String::from("path"), Value::Str(String::from(full_path)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let size = bus
+                .call(&stat_req)
+                .ok()
+                .filter(|r| r.status.is_ok())
+                .and_then(|r| r.payload.get("size").and_then(Value::as_u64))
+                .unwrap_or(0);
+            self.preview_path = Some(String::from(full_path));
+            self.preview_lines = vec![
+                format!("[{kind_label}: {size} bytes]"),
+                String::from("Click [Open] to launch Media Viewer"),
+            ];
+            self.status = format!("Selected {kind_label} ({size} bytes)");
+            return;
+        }
         let req = CallRequest {
             service: String::from("vfs"),
             action: String::from("read"),
@@ -1071,6 +1095,24 @@ impl FilesState {
         }
 
         (nodes, cmds)
+    }
+}
+
+/// Returns a human-readable media format label for paths handled by `/bin/viewer.elf`.
+pub fn media_file_label(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?;
+    if ext.eq_ignore_ascii_case("wav") {
+        Some("WAV Audio")
+    } else if ext.eq_ignore_ascii_case("png") {
+        Some("PNG Image")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("JPEG Image")
+    } else if ext.eq_ignore_ascii_case("ppm") {
+        Some("PPM Image")
+    } else if ext.eq_ignore_ascii_case("svg") {
+        Some("SVG Vector")
+    } else {
+        None
     }
 }
 

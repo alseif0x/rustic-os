@@ -1358,3 +1358,72 @@ fn fullhd_1920x1080_desktop_taskbar_and_tray_layout() {
     assert!(pwr_rect.right() <= 1920);
     assert_eq!(pwr_rect.y, 1080 - 22);
 }
+
+#[test]
+fn m32_window_snapping_alt_arrows_and_alt_space_launcher() {
+    for (w, h) in [(1280u32, 800u32), (1920u32, 1080u32)] {
+        let mut desktop = Desktop::new(w, h);
+        let orig = Rect::new(120, 80, 500, 360);
+        let wid = desktop
+            .open_window(42, String::from("Viewer"), orig)
+            .unwrap();
+        let work_h = h - WindowChrome::STATUS_BAR_HEIGHT;
+
+        // Alt+Space triggers Quick Spotlight Launcher even when a window is focused.
+        let _ = desktop.handle_input(InputEvent::Key {
+            code: rustic_ui::input::KEY_LEFTALT,
+            pressed: true,
+        });
+        let space_out = desktop.handle_input(InputEvent::Key {
+            code: rustic_ui::input::KEY_SPACE,
+            pressed: true,
+        });
+        assert!(space_out.contains(&DesktopOutcome::LaunchRequested(String::from("launcher"))));
+
+        // Alt+Left snaps to left half and emits resize action.
+        let left_out = desktop.handle_input(InputEvent::Key {
+            code: rustic_ui::input::KEY_LEFT,
+            pressed: true,
+        });
+        assert_eq!(
+            desktop.window(wid).unwrap().bounds,
+            Rect::new(0, 0, w / 2, work_h)
+        );
+        assert!(left_out.iter().any(|o| matches!(
+            o,
+            DesktopOutcome::Action(ev) if ev.window_id == wid && ev.action == "resize"
+        )));
+
+        // Alt+Right snaps to right half.
+        let _ = desktop.handle_input(InputEvent::Key {
+            code: rustic_ui::input::KEY_RIGHT,
+            pressed: true,
+        });
+        assert_eq!(
+            desktop.window(wid).unwrap().bounds,
+            Rect::new((w / 2) as i32, 0, w / 2, work_h)
+        );
+
+        // Alt+Up maximizes to full work area.
+        let _ = desktop.handle_input(InputEvent::Key {
+            code: rustic_ui::input::KEY_UP,
+            pressed: true,
+        });
+        assert_eq!(
+            desktop.window(wid).unwrap().bounds,
+            Rect::new(0, 0, w, work_h)
+        );
+
+        // Alt+Down restores original pre-snap bounds.
+        let _ = desktop.handle_input(InputEvent::Key {
+            code: rustic_ui::input::KEY_DOWN,
+            pressed: true,
+        });
+        assert_eq!(desktop.window(wid).unwrap().bounds, orig);
+
+        let _ = desktop.handle_input(InputEvent::Key {
+            code: rustic_ui::input::KEY_LEFTALT,
+            pressed: false,
+        });
+    }
+}

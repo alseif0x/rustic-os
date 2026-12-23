@@ -366,6 +366,15 @@ pub struct ActionEvent {
     pub arg: String,
 }
 
+/// Directional window snapping mode triggered by `Alt+Arrow` shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSnap {
+    Left,
+    Right,
+    Maximize,
+    Restore,
+}
+
 /// Structured outcome emitted by [`Desktop::handle_input`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopOutcome {
@@ -750,6 +759,58 @@ impl Desktop {
         Ok(new_bounds)
     }
 
+    /// Snaps window `id` to the left half, right half, full workspace, or restores pre-snap bounds.
+    pub fn snap_window(&mut self, id: WindowId, snap: WindowSnap) -> Result<Rect, UiError> {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return Err(UiError::WindowNotFound);
+        };
+        let old_bounds = self.windows[pos].bounds;
+        let desk_w = self.surface.width().max(MIN_WINDOW_WIDTH);
+        let work_h = self
+            .surface
+            .height()
+            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
+            .max(MIN_WINDOW_HEIGHT);
+        let half_w = (desk_w / 2).max(MIN_WINDOW_WIDTH);
+
+        let new_bounds = match snap {
+            WindowSnap::Left => {
+                if self.windows[pos].restore_bounds.is_none() {
+                    self.windows[pos].restore_bounds = Some(old_bounds);
+                }
+                Rect::new(0, 0, half_w, work_h)
+            }
+            WindowSnap::Right => {
+                if self.windows[pos].restore_bounds.is_none() {
+                    self.windows[pos].restore_bounds = Some(old_bounds);
+                }
+                let right_w = desk_w.saturating_sub(half_w).max(MIN_WINDOW_WIDTH);
+                let right_x = desk_w.saturating_sub(right_w) as i32;
+                Rect::new(right_x, 0, right_w, work_h)
+            }
+            WindowSnap::Maximize => {
+                if self.windows[pos].restore_bounds.is_none() {
+                    self.windows[pos].restore_bounds = Some(old_bounds);
+                }
+                Rect::new(0, 0, desk_w, work_h)
+            }
+            WindowSnap::Restore => {
+                if let Some(saved) = self.windows[pos].restore_bounds.take() {
+                    saved
+                } else {
+                    old_bounds
+                }
+            }
+        };
+
+        self.windows[pos].bounds = new_bounds;
+        self.windows[pos].visible = true;
+        self.mark_clamped_dirty(old_bounds);
+        self.mark_clamped_dirty(new_bounds);
+        self.mark_clamped_dirty(self.status_bar_rect());
+        Ok(new_bounds)
+    }
+
     /// Cycles active focus across open visible windows (`Alt+Tab`).
     pub fn cycle_window_focus(&mut self) -> Option<WindowId> {
         let visible_ids: Vec<WindowId> = self
@@ -1121,6 +1182,38 @@ impl Desktop {
                     && self.modifiers.alt
                 {
                     outcomes.push(DesktopOutcome::LaunchRequested(String::from("lock")));
+                    return outcomes;
+                }
+                if kind == KeyKind::Char(' ') && self.modifiers.alt && !self.modifiers.ctrl {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+                    return outcomes;
+                }
+                if self.modifiers.alt
+                    && !self.modifiers.ctrl
+                    && let Some(snap) = match kind {
+                        KeyKind::Left => Some(WindowSnap::Left),
+                        KeyKind::Right => Some(WindowSnap::Right),
+                        KeyKind::Up => Some(WindowSnap::Maximize),
+                        KeyKind::Down => Some(WindowSnap::Restore),
+                        _ => None,
+                    }
+                {
+                    if let Some(win_id) = self.active_window_id()
+                        && let Ok(new_bounds) = self.snap_window(win_id, snap)
+                    {
+                        let client = WindowChrome::client_rect(new_bounds);
+                        outcomes.push(DesktopOutcome::WindowResized {
+                            id: win_id,
+                            w: new_bounds.w,
+                            h: new_bounds.h,
+                        });
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: win_id,
+                            node_id: 0,
+                            action: String::from("resize"),
+                            arg: format!("{}x{}", client.w, client.h),
+                        }));
+                    }
                     return outcomes;
                 }
                 let Some(win_id) = self.active_window_id() else {
@@ -1684,10 +1777,16 @@ impl Desktop {
         ids.sort_unstable();
         let pill_h = bar.h.saturating_sub(4);
         let pill_y = bar.y.saturating_add(2);
+        let tray_reserve = if bar.w >= SYSTEM_TRAY_TOTAL_W + 420 {
+            SYSTEM_TRAY_TOTAL_W as i32 + 4
+        } else {
+            0
+        };
+        let pill_limit_x = bar.right().saturating_sub(tray_reserve);
         let mut x = bar.x.saturating_add(TASKBAR_PILL_START_X);
         let mut pills = Vec::with_capacity(ids.len());
         for id in ids {
-            let avail = bar.right().saturating_sub(x).max(0) as u32;
+            let avail = pill_limit_x.saturating_sub(x).max(0) as u32;
             let pill_w = TASKBAR_PILL_WIDTH.min(avail);
             if pill_w < 36 {
                 break;

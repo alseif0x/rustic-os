@@ -8,6 +8,11 @@ pub const SND_OP_SET_VOLUME: u64 = 1;
 pub const SND_OP_INFO: u64 = 2;
 pub const SND_OP_PLAY_TONE: u64 = 3;
 pub const SND_OP_EXIT: u64 = 4;
+pub const SND_OP_ATTACH_VMO: u64 = 5;
+pub const SND_OP_PLAY_PCM: u64 = 6;
+
+pub const PCM_VMO_PAGES: u64 = 16;
+pub const PCM_VMO_BYTES: usize = 65_536;
 
 pub const SND_STATUS_OK: u64 = 0;
 pub const SND_STATUS_INVALID: u64 = 1;
@@ -45,6 +50,7 @@ pub trait AudioBackend {
     fn info(&mut self) -> Result<AudioStatus, AudioCallError>;
     fn set_volume(&mut self, level: u8) -> Result<u8, AudioCallError>;
     fn play_tone(&mut self, freq_hz: u32, duration_ms: u32) -> Result<(u64, u64), AudioCallError>;
+    fn play_pcm(&mut self, pcm_s16le_48k_stereo: &[u8]) -> Result<(u64, u64), AudioCallError>;
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -54,15 +60,17 @@ mod guest {
         abi::{ipc as ipc_abi, runtime as rt_abi},
         ipc::{Endpoint, Message},
         runtime as sdk_runtime,
+        vmo::{RIGHT_MAP, RIGHT_READ, Vmo, VmoMapping},
     };
 
     const RPC_TIMEOUT_TICKS: u64 = 600;
 
-    /// Ring-3 IPC client connected to isolated `virtio-snd-drv`.
+    /// Ring-3 IPC client connected to isolated `virtio-snd-drv` or `hda-drv`.
     pub struct AudioDriverClient {
         endpoint: Option<Endpoint>,
         expected_pid: u64,
         next_corr: u64,
+        pcm_vmo: Option<(Vmo, VmoMapping)>,
     }
 
     impl AudioDriverClient {
@@ -74,10 +82,46 @@ mod guest {
                 endpoint: Some(Endpoint::from_bootstrap(endpoint_token)),
                 expected_pid,
                 next_corr: 1,
+                pcm_vmo: None,
             };
             // Verify live responsiveness immediately on attach.
             let _ = client.info()?;
             Ok(client)
+        }
+
+        fn ensure_pcm_vmo(&mut self) -> Result<(), AudioCallError> {
+            if self.pcm_vmo.is_some() {
+                return Ok(());
+            }
+            let vmo = Vmo::create(PCM_VMO_PAGES)
+                .map_err(|_| AudioCallError::new(RBusError::Io, "audio_vmo_create_failed"))?;
+            let mapping = vmo
+                .map(true)
+                .map_err(|_| AudioCallError::new(RBusError::Io, "audio_vmo_map_failed"))?;
+            let peer_handle = {
+                let endpoint = self
+                    .endpoint
+                    .as_ref()
+                    .ok_or_else(|| AudioCallError::new(RBusError::Io, "audio_closed"))?;
+                vmo.share(endpoint, RIGHT_READ | RIGHT_MAP)
+                    .map_err(|_| AudioCallError::new(RBusError::Io, "audio_vmo_share_failed"))?
+            };
+            if let Err(err) = self.rpc([
+                SND_OP_ATTACH_VMO,
+                peer_handle,
+                PCM_VMO_BYTES as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]) {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                return Err(err);
+            }
+            self.pcm_vmo = Some((vmo, mapping));
+            Ok(())
         }
 
         fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], AudioCallError> {
@@ -175,10 +219,41 @@ mod guest {
             ])?;
             Ok((w[1], w[2]))
         }
+
+        fn play_pcm(&mut self, pcm_s16le_48k_stereo: &[u8]) -> Result<(u64, u64), AudioCallError> {
+            if pcm_s16le_48k_stereo.is_empty() || !pcm_s16le_48k_stereo.len().is_multiple_of(4) {
+                return Err(AudioCallError::new(RBusError::Invalid, "invalid_pcm_len"));
+            }
+            self.ensure_pcm_vmo()?;
+            let mut cursor = 0usize;
+            let mut total_frames = 0u64;
+            let mut last_tones = 0u64;
+            while cursor < pcm_s16le_48k_stereo.len() {
+                let chunk = (pcm_s16le_48k_stereo.len() - cursor).min(PCM_VMO_BYTES);
+                {
+                    let Some((_, ref mut map)) = self.pcm_vmo else {
+                        return Err(AudioCallError::new(RBusError::Io, "audio_vmo_missing"));
+                    };
+                    let Some(dst) = map.as_mut_slice() else {
+                        return Err(AudioCallError::new(RBusError::Io, "audio_vmo_readonly"));
+                    };
+                    dst[..chunk].copy_from_slice(&pcm_s16le_48k_stereo[cursor..cursor + chunk]);
+                }
+                let w = self.rpc([SND_OP_PLAY_PCM, 0, chunk as u64, 0, 0, 0, 0, 0])?;
+                total_frames = total_frames.saturating_add(w[1]);
+                last_tones = w[2];
+                cursor += chunk;
+            }
+            Ok((total_frames, last_tones))
+        }
     }
 
     impl Drop for AudioDriverClient {
         fn drop(&mut self) {
+            if let Some((vmo, map)) = self.pcm_vmo.take() {
+                let _ = map.unmap();
+                let _ = vmo.close();
+            }
             let _ = self.rpc([SND_OP_EXIT, 0, 0, 0, 0, 0, 0, 0]);
             if let Some(ep) = self.endpoint.take() {
                 let _ = ep.close();

@@ -113,6 +113,7 @@ struct DesktopSessionState {
     deferred_notify: Option<String>,
     login_gate_active: bool,
     login_gui_pid: Option<u64>,
+    launcher_pid: Option<u64>,
     last_status_tick: u64,
     last_status_text: String,
     last_telemetry_tick: u64,
@@ -3669,6 +3670,208 @@ fn launch_editor_gui_app(
     );
 }
 
+fn is_viewer_media_path(path: &str) -> bool {
+    let Some(ext) = path.rsplit('.').next() else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("ppm")
+        || ext.eq_ignore_ascii_case("svg")
+        || ext.eq_ignore_ascii_case("wav")
+}
+
+fn launch_viewer_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    path: &str,
+) {
+    if vfs.client.stat("/bin/viewer.elf").is_err() || !path.starts_with('/') || path.contains("..")
+    {
+        return;
+    }
+    let (_, home, is_admin) = query_active_session(rbus);
+    let args = format!("win_x=190 win_y=66 win_w=600 win_h=440 path={path}");
+    let mut grants = vec![
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    if is_admin {
+        grants.push((
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ));
+    } else {
+        grants.push((
+            ResourceScope::Workspace(home),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ));
+        grants.push((
+            ResourceScope::Workspace(String::from("/mnt/usb")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ));
+    }
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/viewer.elf",
+            args: &args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn launch_spotlight_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    desktop_session: &mut DesktopSessionState,
+) {
+    if vfs.client.stat("/bin/launcher.elf").is_err() {
+        return;
+    }
+    if let Some(pid) = desktop_session.launcher_pid
+        && jobs.iter().any(|j| j.pid == pid)
+    {
+        return;
+    }
+    let (_, home, is_admin) = query_active_session(rbus);
+    let scope = if is_admin {
+        String::from("/work")
+    } else {
+        home.clone()
+    };
+    let args = format!("win_x=340 win_y=110 win_w=600 win_h=360 scope={scope}");
+    let mut grants = vec![
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    if is_admin {
+        grants.push((
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ));
+    } else {
+        grants.push((
+            ResourceScope::Workspace(home),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ));
+    }
+    desktop_session.launcher_pid = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/launcher.elf",
+            args: &args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_desktop_app_launch(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    desktop_session: &mut DesktopSessionState,
+    app: &str,
+) {
+    match app {
+        "notes" | "editor" => launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, None),
+        "store" => launch_store_app(me, vfs, rbus, jobs, pending_rbus, ""),
+        "terminal" => launch_terminal_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            "win_x=48 win_y=44 win_w=620 win_h=420",
+        ),
+        "files" => launch_files_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            "win_x=120 win_y=64 win_w=620 win_h=440",
+        ),
+        "guard" => {
+            let (_, _, is_admin) = query_active_session(rbus);
+            if !is_admin {
+                notify_desktop_toast(rbus, "Admin Required", "Agent Guard requires admin role");
+            } else {
+                let _ = spawn_launcher_elf(
+                    me,
+                    vfs,
+                    rbus,
+                    jobs,
+                    pending_rbus,
+                    LauncherSpec {
+                        elf_path: "/bin/approvals.elf",
+                        args: "win_x=180 win_y=72 win_w=600 win_h=430",
+                        grants: &[],
+                        admin_rbus: true,
+                    },
+                );
+            }
+        }
+        "ai" => launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
+        "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
+        "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
+        "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
+        "launcher" => launch_spotlight_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
+        _ => {}
+    }
+}
+
 fn query_active_session(rbus: &mut RBusStack) -> (String, String, bool) {
     let req = CallRequest {
         service: String::from("session"),
@@ -4052,9 +4255,28 @@ fn poll_sys_control(
         } else if open_path.ends_with(".wasm") {
             launch_wasm_ui_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
+        } else if is_viewer_media_path(open_path) {
+            launch_viewer_app(me, vfs, rbus, jobs, pending_rbus, open_path);
+            publish_live_telemetry(rbus, jobs, desktop_session, true);
         } else {
             launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, Some(open_path));
         }
+    }
+    if let Some(launch_app) = resp.payload.get("launch_app").and_then(Value::as_str)
+        && !launch_app.is_empty()
+        && !desktop_session.login_gate_active
+        && !query_session_locked(rbus)
+    {
+        dispatch_desktop_app_launch(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            desktop_session,
+            launch_app,
+        );
+        publish_live_telemetry(rbus, jobs, desktop_session, true);
     }
     if resp.payload.get("has_install").and_then(Value::as_bool) == Some(true)
         && let Some(plan) = resp.payload.get("plan").and_then(Value::as_str)
@@ -4361,49 +4583,9 @@ fn poll_and_launch_gui_app(
         "eject_usb" => {
             eject_usb_drive(vfs, rbus, desktop_session);
         }
-        "notes" | "editor" => launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, None),
-        "store" => launch_store_app(me, vfs, rbus, jobs, pending_rbus, ""),
-        "terminal" => launch_terminal_app(
-            me,
-            vfs,
-            rbus,
-            jobs,
-            pending_rbus,
-            "win_x=48 win_y=44 win_w=620 win_h=420",
-        ),
-        "files" => launch_files_app(
-            me,
-            vfs,
-            rbus,
-            jobs,
-            pending_rbus,
-            "win_x=120 win_y=64 win_w=620 win_h=440",
-        ),
-        "guard" => {
-            let (_, _, is_admin) = query_active_session(rbus);
-            if !is_admin {
-                notify_desktop_toast(rbus, "Admin Required", "Agent Guard requires admin role");
-            } else {
-                let _ = spawn_launcher_elf(
-                    me,
-                    vfs,
-                    rbus,
-                    jobs,
-                    pending_rbus,
-                    LauncherSpec {
-                        elf_path: "/bin/approvals.elf",
-                        args: "win_x=180 win_y=72 win_w=600 win_h=430",
-                        grants: &[],
-                        admin_rbus: true,
-                    },
-                );
-            }
+        other => {
+            dispatch_desktop_app_launch(me, vfs, rbus, jobs, pending_rbus, desktop_session, other)
         }
-        "ai" => launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
-        "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
-        "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
-        "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
-        _ => {}
     }
     publish_live_telemetry(rbus, jobs, desktop_session, true);
     LaunchOutcome::Handled
