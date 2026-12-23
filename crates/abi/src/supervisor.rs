@@ -111,6 +111,13 @@ pub const POWER_OFF: u64 = 11;
 /// Reply: `[OK, 0, ..]`
 pub const REBOOT: u64 = 12;
 
+/// Launch `/bin/installer.elf` against the first available unmounted target block disk
+/// (`virtio-blk`, `nvme`, or `ahci`) with foreground console output.
+///
+/// Request: `[INSTALL_OS, 0, ..]`
+/// Reply: `[OK, exit_kind, exit_code, target_driver_id, target_sectors, 0, 0, 0]`
+pub const INSTALL_OS: u64 = 13;
+
 /// Grant interactive console ownership to the foreground child until it exits.
 pub const EXEC_FLAG_CONSOLE: u64 = 1;
 /// Connect the child to `vfs-srv` and pass the client endpoint in bootstrap arg 0.
@@ -142,7 +149,7 @@ pub const PROGRAM_DISK_APP: u64 = u64::MAX;
 /// Verify that a request carries a known opcode, valid field invariants, and zeroed trailing words.
 pub fn validate_request(words: [u64; 8]) -> bool {
     let end = match words[0] {
-        INFO | EXIT | GET_SERVICES | POWER_OFF | REBOOT => 1,
+        INFO | EXIT | GET_SERVICES | POWER_OFF | REBOOT | INSTALL_OS => 1,
         PROCESS => 2,
         KILL_CHILD | POLL_CHILD | WAIT_CHILD => {
             if words[1] == 0 {

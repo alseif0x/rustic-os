@@ -168,6 +168,7 @@ impl Manager {
                         | VIRTIO_SND_DRV
                         | RTL8169_DRV
                         | HDA_DRV
+                        | RAMDISK_DRV
                 ) {
                     return Err(Error::Invalid);
                 }

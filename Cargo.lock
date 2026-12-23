@@ -191,6 +191,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-installer"
+version = "0.1.0"
+dependencies = [
+ "rustic-fat32",
+ "rustic-rusticfs",
+ "rustic-sdk",
+ "rustic-vfs",
+]
+
+[[package]]
 name = "rustic-kernel"
 version = "0.1.0"
 dependencies = [
@@ -252,6 +262,13 @@ version = "0.1.0"
 dependencies = [
  "rustic-crypto",
  "sha2",
+]
+
+[[package]]
+name = "rustic-ramdisk-drv"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
 ]
 
 [[package]]

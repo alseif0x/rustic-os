@@ -3,9 +3,9 @@
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
 use rustic_abi::runtime::{
-    AHCI_DRV, COMPOSITOR, E1000E_DRV, Error, HDA_DRV, MCP_ADAPTER, NET_SRV, NVME_DRV, RBUS_BROKER,
-    RTL8169_DRV, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV, VIRTIO_GPU_DRV, VIRTIO_INPUT_DRV,
-    VIRTIO_NET_DRV, VIRTIO_RNG_DRV, VIRTIO_SND_DRV, VIRTIO_VSOCK_DRV, XHCI_DRV,
+    AHCI_DRV, COMPOSITOR, E1000E_DRV, Error, HDA_DRV, MCP_ADAPTER, NET_SRV, NVME_DRV, RAMDISK_DRV,
+    RBUS_BROKER, RTL8169_DRV, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV, VIRTIO_GPU_DRV,
+    VIRTIO_INPUT_DRV, VIRTIO_NET_DRV, VIRTIO_RNG_DRV, VIRTIO_SND_DRV, VIRTIO_VSOCK_DRV, XHCI_DRV,
 };
 use rustic_kernel::process::lifecycle::Pid;
 
@@ -126,11 +126,21 @@ pub(in super::super) fn launch(
             "hda-drv.elf",
             image!("hda-drv", ".elf"),
         ),
+        RAMDISK_DRV => (
+            image!("ramdisk-drv", ".manifest"),
+            "ramdisk-drv.elf",
+            image!("ramdisk-drv", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
     let available = match program {
         VFS_SRV | RBUS_BROKER | MCP_ADAPTER | NET_SRV => {
             rustic_abi::application::IPC | rustic_abi::application::DIAGNOSTIC
+        }
+        RAMDISK_DRV => {
+            rustic_abi::application::IPC
+                | rustic_abi::application::DIAGNOSTIC
+                | rustic_abi::application::BLOCK
         }
         _ => rustic_abi::application::KNOWN,
     };

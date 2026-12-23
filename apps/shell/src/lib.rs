@@ -144,6 +144,15 @@ mod session {
             }
         }
 
+        fn install_os(&mut self) -> Result<[u64; 8], ClientError> {
+            let reply = self.words_blocking([supervisor::INSTALL_OS, 0, 0, 0, 0, 0, 0, 0])?;
+            if reply[0] == supervisor::OK {
+                Ok(reply)
+            } else {
+                Err(ClientError)
+            }
+        }
+
         fn exec_vmo(
             &mut self,
             bundle: ExecVmoBundle,

@@ -9,12 +9,12 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use crate::control::{
-    self, ChildStatus, ControlError, ExecOutcome, ExecRequest, KernelControl, ProtectedPids,
-    ServiceEndpoints, ShutdownAction, SpawnRBusRequest, is_protected_pid,
+    self, ChildStatus, ControlError, ExecOutcome, ExecRequest, InstallOutcome, KernelControl,
+    ProtectedPids, ServiceEndpoints, ShutdownAction, SpawnRBusRequest, is_protected_pid,
 };
 use rustic_sdk::{
     Error,
-    abi::{ipc, runtime as abi, supervisor},
+    abi::{block as block_abi, ipc, runtime as abi, supervisor},
     ipc::{Endpoint, Message},
     process,
     rbus::{
@@ -50,6 +50,7 @@ struct InputDriverProbe {
 
 struct VfsStack {
     blk_pid: u64,
+    root_driver_id: u64,
     fat_blk_pid: Option<u64>,
     vfs_pid: u64,
     client: VfsClient,
@@ -497,6 +498,124 @@ impl KernelControl for RuntimeControl<'_> {
     fn services(&mut self) -> Result<ServiceEndpoints, ControlError> {
         Ok(self.services)
     }
+
+    fn install_os(&mut self) -> Result<InstallOutcome, ControlError> {
+        let Some(vfs) = self.vfs.as_mut() else {
+            return Err(ControlError::Failed);
+        };
+        let Ok((elf_vmo, elf_len)) = vfs.client.read_into_vmo("/bin/installer.elf") else {
+            return Err(ControlError::Failed);
+        };
+
+        let mut target = None;
+        for driver_id in [abi::VIRTIO_BLK_DRV, abi::NVME_DRV, abi::AHCI_DRV] {
+            if driver_id == vfs.root_driver_id {
+                continue;
+            }
+            if let Some(probed) = spawn_and_probe_block_driver(self.me, driver_id) {
+                target = Some((driver_id, probed.0, probed.1, probed.2));
+                break;
+            }
+        }
+        let Some((target_driver, blk_pid, sup_blk_ep, target_sectors)) = target else {
+            drop(elf_vmo);
+            return Err(ControlError::Failed);
+        };
+
+        let Ok(spawned) = runtime::control([
+            abi::SPAWN_ELF_VMO,
+            elf_vmo.handle(),
+            elf_len as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]) else {
+            drop(elf_vmo);
+            let ep = Endpoint::from_bootstrap(sup_blk_ep);
+            send_driver_exit(&ep, BLK_OP_EXIT);
+            let _ = ep.close();
+            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+            return Err(ControlError::Failed);
+        };
+        let child_pid = spawned[0];
+        drop(elf_vmo);
+
+        let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, child_pid, 0, 0, 0, 0, 0])
+        else {
+            kill_and_reap(child_pid);
+            let ep = Endpoint::from_bootstrap(sup_blk_ep);
+            send_driver_exit(&ep, BLK_OP_EXIT);
+            let _ = ep.close();
+            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+            return Err(ControlError::Failed);
+        };
+        let (vfs_ep, child_vfs_ep) = (vfs_pair[0], vfs_pair[1]);
+        if vfs
+            .client
+            .add_client(vfs_ep, child_pid, VfsRights::READ, "/")
+            .is_err()
+        {
+            let _ = runtime::control([abi::CLOSE_ENDPOINT, vfs.vfs_pid, vfs_ep, 0, 0, 0, 0, 0]);
+            kill_and_reap(child_pid);
+            let ep = Endpoint::from_bootstrap(sup_blk_ep);
+            send_driver_exit(&ep, BLK_OP_EXIT);
+            let _ = ep.close();
+            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+            return Err(ControlError::Failed);
+        }
+
+        let Ok(moved_blk) = runtime::control([
+            abi::MOVE_ENDPOINT,
+            self.me,
+            sup_blk_ep,
+            child_pid,
+            u64::from(ipc::READ | ipc::WRITE),
+            0,
+            0,
+            0,
+        ]) else {
+            kill_and_reap(child_pid);
+            let ep = Endpoint::from_bootstrap(sup_blk_ep);
+            send_driver_exit(&ep, BLK_OP_EXIT);
+            let _ = ep.close();
+            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+            return Err(ControlError::Failed);
+        };
+        let child_blk_ep = moved_blk[0];
+
+        if runtime::control([abi::CONSOLE_GRANT, child_pid, 0, 0, 0, 0, 0, 0]).is_err()
+            || runtime::control([
+                abi::START,
+                child_pid,
+                child_vfs_ep,
+                child_blk_ep,
+                blk_pid,
+                0,
+                0,
+                0,
+            ])
+            .is_err()
+        {
+            let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+            kill_and_reap(child_pid);
+            reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+            return Err(ControlError::Failed);
+        }
+
+        let (exit_kind, exit_code) = self.wait_for_child(child_pid);
+        if !self.shell_dead {
+            let _ = runtime::control([abi::CONSOLE_GRANT, self.shell_pid, 0, 0, 0, 0, 0, 0]);
+        }
+        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        Ok(InstallOutcome {
+            exit_kind,
+            exit_code,
+            target_driver,
+            target_sectors,
+        })
+    }
 }
 
 pub fn run() -> u64 {
@@ -611,6 +730,12 @@ pub fn run() -> u64 {
 
     let mut jobs = Vec::new();
     let mut pending_rbus = Vec::new();
+    if compositor_pid.is_some()
+        && let Some(vfs_stack) = vfs.as_mut()
+        && let Some(rbus_stack) = rbus.as_mut()
+    {
+        run_autostart(me, vfs_stack, rbus_stack, &mut jobs, &pending_rbus);
+    }
     let shutdown_action = serve(
         me,
         shell_pid,
@@ -682,11 +807,9 @@ fn connect_shell_rbus(broker: &mut RBusStack, shell_pid: u64) -> u64 {
     }
 }
 
-fn probe_blk_geometry(endpoint: &Endpoint, driver_pid: u64) -> bool {
+fn probe_blk_geometry(endpoint: &Endpoint, driver_pid: u64) -> Option<u64> {
     let req = abi::encode([BLK_OP_GEOMETRY, 0, 0, 0, 0, 0, 0, 0]);
-    let Ok(msg) = Message::new(1, &req) else {
-        return false;
-    };
+    let msg = Message::new(1, &req).ok()?;
     let deadline = runtime::clock().saturating_add(PROBE_TIMEOUT_TICKS);
 
     loop {
@@ -694,13 +817,13 @@ fn probe_blk_geometry(endpoint: &Endpoint, driver_pid: u64) -> bool {
             Ok(()) => break,
             Err(Error::Ipc(ipc::Error::WouldBlock)) => {
                 if runtime::clock() >= deadline {
-                    return false;
+                    return None;
                 }
                 if runtime::wait_set(&[endpoint.token()], 10).is_err() {
-                    return false;
+                    return None;
                 }
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
 
@@ -708,27 +831,25 @@ fn probe_blk_geometry(endpoint: &Endpoint, driver_pid: u64) -> bool {
         match endpoint.receive() {
             Ok(reply) => {
                 if reply.correlation() != 1 || reply.sender() != driver_pid {
-                    return false;
+                    return None;
                 }
-                let Ok(words) = abi::decode(reply.payload()) else {
-                    return false;
-                };
-                return words[0] == DRIVER_STATUS_OK && words[1] > 0;
+                let words = abi::decode(reply.payload()).ok()?;
+                return (words[0] == DRIVER_STATUS_OK && words[1] > 0).then_some(words[1]);
             }
             Err(Error::Ipc(ipc::Error::WouldBlock)) => {
                 if runtime::clock() >= deadline {
-                    return false;
+                    return None;
                 }
                 if runtime::wait_set(&[endpoint.token()], 10).is_err() {
-                    return false;
+                    return None;
                 }
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
 }
 
-fn spawn_and_probe_block_driver(me: u64, driver_id: u64) -> Option<(u64, u64)> {
+fn spawn_and_probe_block_driver(me: u64, driver_id: u64) -> Option<(u64, u64, u64)> {
     let blk_pid = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]).ok()?[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, blk_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(blk_pid);
@@ -741,7 +862,41 @@ fn spawn_and_probe_block_driver(me: u64, driver_id: u64) -> Option<(u64, u64)> {
         return None;
     }
     let probe_ep = Endpoint::from_bootstrap(sup_ep);
-    if !probe_blk_geometry(&probe_ep, blk_pid) {
+    let Some(sectors) = probe_blk_geometry(&probe_ep, blk_pid) else {
+        let _ = probe_ep.close();
+        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    Some((blk_pid, sup_ep, sectors))
+}
+
+fn spawn_and_probe_ramdisk_driver(me: u64) -> Option<(u64, u64)> {
+    let dev_info = runtime::control([abi::DEVICE, 0, 0, 0, 0, 0, 0, 0]).ok()?;
+    let sectors = dev_info[0];
+    if sectors == 0 {
+        return None;
+    }
+    let blk_pid = runtime::control([abi::SPAWN, abi::RAMDISK_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, blk_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(blk_pid);
+        return None;
+    };
+    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+    let rights = u64::from(block_abi::READ | block_abi::WRITE | block_abi::FLUSH);
+    let Ok(grant) = runtime::control([abi::BLOCK_GRANT, blk_pid, rights, 0, sectors, 0, 0, 0])
+    else {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        kill_and_reap(blk_pid);
+        return None;
+    };
+    let blk_token = grant[0];
+    if runtime::control([abi::START, blk_pid, drv_ep, blk_token, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        kill_and_reap(blk_pid);
+        return None;
+    }
+    let probe_ep = Endpoint::from_bootstrap(sup_ep);
+    if probe_blk_geometry(&probe_ep, blk_pid).is_none() {
         let _ = probe_ep.close();
         reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
         return None;
@@ -749,8 +904,12 @@ fn spawn_and_probe_block_driver(me: u64, driver_id: u64) -> Option<(u64, u64)> {
     Some((blk_pid, sup_ep))
 }
 
-fn try_start_primary_vfs(me: u64, driver_id: u64) -> Option<VfsStack> {
-    let (blk_pid, sup_blk_ep) = spawn_and_probe_block_driver(me, driver_id)?;
+fn mount_primary_vfs_on_driver(
+    me: u64,
+    driver_id: u64,
+    blk_pid: u64,
+    sup_blk_ep: u64,
+) -> Option<VfsStack> {
     let Ok(vfs_spawned) = runtime::control([abi::SPAWN, abi::VFS_SRV, 0, 0, 0, 0, 0, 0]) else {
         let ep = Endpoint::from_bootstrap(sup_blk_ep);
         send_driver_exit(&ep, BLK_OP_EXIT);
@@ -818,14 +977,25 @@ fn try_start_primary_vfs(me: u64, driver_id: u64) -> Option<VfsStack> {
 
     Some(VfsStack {
         blk_pid,
+        root_driver_id: driver_id,
         fat_blk_pid: None,
         vfs_pid,
         client,
     })
 }
 
+fn try_start_primary_vfs(me: u64, driver_id: u64) -> Option<VfsStack> {
+    let (blk_pid, sup_blk_ep, _) = spawn_and_probe_block_driver(me, driver_id)?;
+    mount_primary_vfs_on_driver(me, driver_id, blk_pid, sup_blk_ep)
+}
+
+fn try_start_ramdisk_vfs(me: u64) -> Option<VfsStack> {
+    let (blk_pid, sup_blk_ep) = spawn_and_probe_ramdisk_driver(me)?;
+    mount_primary_vfs_on_driver(me, abi::RAMDISK_DRV, blk_pid, sup_blk_ep)
+}
+
 fn try_mount_secondary_fat32(me: u64, stack: &mut VfsStack, driver_id: u64) {
-    let Some((fat_blk_pid, sup_fat_ep)) = spawn_and_probe_block_driver(me, driver_id) else {
+    let Some((fat_blk_pid, sup_fat_ep, _)) = spawn_and_probe_block_driver(me, driver_id) else {
         return;
     };
     let Ok(moved) = runtime::control([
@@ -867,6 +1037,11 @@ fn start_vfs_stack(me: u64) -> Option<VfsStack> {
             stack = Some(s);
             break;
         }
+    }
+    if stack.is_none() {
+        // Live ISO fallback: mount `/` from the Limine-loaded RAM disk module and leave
+        // all physical/virtual disks unclaimed so `/bin/installer.elf` can partition them.
+        return try_start_ramdisk_vfs(me);
     }
     let mut stack = stack?;
     let primary_idx = primary_idx?;
@@ -1629,6 +1804,7 @@ fn shutdown_rbus_mcp_and_net(
 fn shutdown_vfs_stack(vfs: Option<VfsStack>) {
     let Some(VfsStack {
         blk_pid,
+        root_driver_id: _,
         fat_blk_pid,
         vfs_pid,
         client,
@@ -2132,6 +2308,135 @@ fn launch_notes_window(rbus: &mut RBusStack) {
     let _ = rbus.client.call(&scene_req);
 }
 
+fn launch_terminal_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    args: &str,
+) {
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/desktop-term.elf",
+            args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn launch_files_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    args: &str,
+) {
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ
+                | ActionMask::WRITE
+                | ActionMask::CREATE
+                | ActionMask::DELETE
+                | ActionMask::SNAPSHOT
+                | ActionMask::ROLLBACK,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/files.elf",
+            args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn run_autostart(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) {
+    let Ok(raw) = vfs.client.read_to_vec("/etc/sys/autostart.cfg") else {
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(&raw) else {
+        return;
+    };
+    for line in text.lines().map(str::trim) {
+        if let Some(apps_csv) = line.strip_prefix("apps=") {
+            for app in apps_csv.split(',').map(str::trim) {
+                match app {
+                    "terminal" => launch_terminal_app(
+                        me,
+                        vfs,
+                        rbus,
+                        jobs,
+                        pending_rbus,
+                        "win_x=24 win_y=28 win_w=590 win_h=350",
+                    ),
+                    "files" => launch_files_app(
+                        me,
+                        vfs,
+                        rbus,
+                        jobs,
+                        pending_rbus,
+                        "win_x=24 win_y=392 win_w=590 win_h=360",
+                    ),
+                    "notes" => launch_notes_window(rbus),
+                    _ => {}
+                }
+            }
+        } else if let Some(msg) = line.strip_prefix("notify=")
+            && !msg.is_empty()
+        {
+            let req = CallRequest {
+                service: String::from("ui"),
+                action: String::from("notify"),
+                resource: String::from("service:ui"),
+                args: vec![(String::from("text"), Value::Str(String::from(msg)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&req);
+        }
+    }
+}
+
 fn poll_and_launch_gui_app(
     me: u64,
     vfs: &mut VfsStack,
@@ -2161,65 +2466,22 @@ fn poll_and_launch_gui_app(
 
     match app {
         "notes" => launch_notes_window(rbus),
-        "terminal" => {
-            let grants = [
-                (
-                    ResourceScope::Service(String::from("ui")),
-                    ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-                    ConfirmationPolicy::None,
-                ),
-                (
-                    ResourceScope::Workspace(String::from("/")),
-                    ActionMask::READ,
-                    ConfirmationPolicy::None,
-                ),
-            ];
-            spawn_launcher_elf(
-                me,
-                vfs,
-                rbus,
-                jobs,
-                pending_rbus,
-                LauncherSpec {
-                    elf_path: "/bin/desktop-term.elf",
-                    args: "win_x=48 win_y=44 win_w=620 win_h=420",
-                    grants: &grants,
-                    admin_rbus: false,
-                },
-            );
-        }
-        "files" => {
-            let grants = [
-                (
-                    ResourceScope::Service(String::from("ui")),
-                    ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-                    ConfirmationPolicy::None,
-                ),
-                (
-                    ResourceScope::Workspace(String::from("/")),
-                    ActionMask::READ
-                        | ActionMask::WRITE
-                        | ActionMask::CREATE
-                        | ActionMask::DELETE
-                        | ActionMask::SNAPSHOT
-                        | ActionMask::ROLLBACK,
-                    ConfirmationPolicy::None,
-                ),
-            ];
-            spawn_launcher_elf(
-                me,
-                vfs,
-                rbus,
-                jobs,
-                pending_rbus,
-                LauncherSpec {
-                    elf_path: "/bin/files.elf",
-                    args: "win_x=120 win_y=64 win_w=620 win_h=440",
-                    grants: &grants,
-                    admin_rbus: false,
-                },
-            );
-        }
+        "terminal" => launch_terminal_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            "win_x=48 win_y=44 win_w=620 win_h=420",
+        ),
+        "files" => launch_files_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            "win_x=120 win_y=64 win_w=620 win_h=440",
+        ),
         "guard" => {
             spawn_launcher_elf(
                 me,

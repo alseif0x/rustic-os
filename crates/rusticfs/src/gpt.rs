@@ -36,6 +36,22 @@ pub struct GptPartitionSpec<'a> {
     pub name: &'a str,
 }
 
+/// Discovered inclusive LBA range of one partition inside a validated UEFI GPT table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptPartitionRange {
+    pub first_lba: u64,
+    pub last_lba: u64,
+}
+
+impl GptPartitionRange {
+    /// Total number of 512-byte sectors in this partition (inclusive range).
+    pub const fn sector_count(self) -> u64 {
+        self.last_lba
+            .saturating_sub(self.first_lba)
+            .saturating_add(1)
+    }
+}
+
 /// Complete serialized GPT metadata blocks ready to write to LBA 0..33 and backup LBAs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GptMetadata {
@@ -247,6 +263,81 @@ pub fn verify_gpt_sectors(
     Ok(calc_entries_crc)
 }
 
+/// Validates a Protective MBR, Primary GPT header (LBA 1), and 128-entry partition array
+/// (LBAs 2..33), returning the first partition matching `type_guid`.
+pub fn find_partition_by_type_guid(
+    mbr: &[u8; SECTOR_BYTES],
+    primary_hdr: &[u8; SECTOR_BYTES],
+    entries: &[u8],
+    type_guid: &[u8; 16],
+) -> Option<GptPartitionRange> {
+    if mbr[510] != 0x55 || mbr[511] != 0xAA || mbr[450] != 0xEE {
+        return None;
+    }
+    if entries.len() != GPT_ENTRY_COUNT * GPT_ENTRY_BYTES {
+        return None;
+    }
+    if &primary_hdr[0..8] != b"EFI PART" {
+        return None;
+    }
+    let rev = u32::from_le_bytes([
+        primary_hdr[8],
+        primary_hdr[9],
+        primary_hdr[10],
+        primary_hdr[11],
+    ]);
+    let sz = u32::from_le_bytes([
+        primary_hdr[12],
+        primary_hdr[13],
+        primary_hdr[14],
+        primary_hdr[15],
+    ]);
+    if rev != 0x0001_0000 || sz != 92 {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes([
+        primary_hdr[16],
+        primary_hdr[17],
+        primary_hdr[18],
+        primary_hdr[19],
+    ]);
+    let mut copy = [0u8; 92];
+    copy.copy_from_slice(&primary_hdr[0..92]);
+    copy[16..20].fill(0);
+    if ieee_crc32(&copy) != stored_crc {
+        return None;
+    }
+    let cur = u64::from_le_bytes(primary_hdr[24..32].try_into().ok()?);
+    let first_usable = u64::from_le_bytes(primary_hdr[40..48].try_into().ok()?);
+    let last_usable = u64::from_le_bytes(primary_hdr[48..56].try_into().ok()?);
+    let ent_lba = u64::from_le_bytes(primary_hdr[72..80].try_into().ok()?);
+    let ent_cnt = u32::from_le_bytes(primary_hdr[80..84].try_into().ok()?);
+    let ent_sz = u32::from_le_bytes(primary_hdr[84..88].try_into().ok()?);
+    let ent_crc = u32::from_le_bytes(primary_hdr[88..92].try_into().ok()?);
+    if cur != 1
+        || ent_lba != 2
+        || ent_cnt != GPT_ENTRY_COUNT as u32
+        || ent_sz != GPT_ENTRY_BYTES as u32
+        || ent_crc != ieee_crc32(entries)
+    {
+        return None;
+    }
+
+    for chunk in entries.as_chunks::<GPT_ENTRY_BYTES>().0 {
+        if &chunk[0..16] == type_guid {
+            let first_lba = u64::from_le_bytes(chunk[32..40].try_into().ok()?);
+            let last_lba = u64::from_le_bytes(chunk[40..48].try_into().ok()?);
+            if first_lba >= first_usable && last_lba <= last_usable && first_lba <= last_lba {
+                return Some(GptPartitionRange {
+                    first_lba,
+                    last_lba,
+                });
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,8 +372,51 @@ mod tests {
         .unwrap();
         assert_eq!(crc, meta.entries_crc32);
 
+        assert_eq!(
+            find_partition_by_type_guid(
+                &meta.protective_mbr,
+                &meta.primary_header,
+                &meta.entries,
+                &EFI_SYSTEM_TYPE_GUID
+            ),
+            Some(GptPartitionRange {
+                first_lba: 2048,
+                last_lba: 133_119
+            })
+        );
+        assert_eq!(
+            find_partition_by_type_guid(
+                &meta.protective_mbr,
+                &meta.primary_header,
+                &meta.entries,
+                &RUSTICFS_TYPE_GUID
+            ),
+            Some(GptPartitionRange {
+                first_lba: 133_120,
+                last_lba: 264_191
+            })
+        );
+        assert_eq!(
+            find_partition_by_type_guid(
+                &[0u8; SECTOR_BYTES],
+                &meta.primary_header,
+                &meta.entries,
+                &RUSTICFS_TYPE_GUID
+            ),
+            None
+        );
+
         let mut bad_hdr = meta.primary_header;
         bad_hdr[30] ^= 1;
+        assert_eq!(
+            find_partition_by_type_guid(
+                &meta.protective_mbr,
+                &bad_hdr,
+                &meta.entries,
+                &RUSTICFS_TYPE_GUID
+            ),
+            None
+        );
         assert_eq!(
             verify_gpt_sectors(
                 &meta.protective_mbr,

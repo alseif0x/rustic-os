@@ -54,6 +54,9 @@ pub trait SupervisorClient {
     fn request_reboot(&mut self) -> Result<(), ClientError> {
         self.request_exit()
     }
+    fn install_os(&mut self) -> Result<[u64; 8], ClientError> {
+        Err(ClientError)
+    }
     fn exec_vmo(&mut self, bundle: ExecVmoBundle, flags: u64) -> Result<ExecOutcome, ClientError>;
     fn spawn_rbus(&mut self, bundle: ExecVmoBundle) -> Result<u64, ClientError>;
     fn start_wait(&mut self, pid: u64, flags: u64) -> Result<ExecOutcome, ClientError>;
@@ -378,6 +381,27 @@ fn execute_stage(
             out.extend_from_slice(b"rebooting (ACPI reset)...\n");
             Ok(true)
         }
+        "install-os" => {
+            if !args.is_empty() {
+                return Err(String::from("usage: install-os"));
+            }
+            if !is_single {
+                return Err(String::from("install-os: cannot run inside a pipeline"));
+            }
+            let reply = sup
+                .install_os()
+                .map_err(|_| String::from("error: install-os failed (no unmounted target disk or /bin/installer.elf missing)"))?;
+            let exit_kind = reply[1];
+            let exit_code = reply[2];
+            let driver = program_name(reply[3]);
+            let sectors = reply[4];
+            let mib = (sectors * 512) / (1024 * 1024);
+            let line = format!(
+                "install-os: driver={driver} sectors={sectors} ({mib} MiB) exit_kind={exit_kind} exit_code={exit_code}\n"
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(false)
+        }
         "history" => {
             if !args.is_empty() {
                 return Err(String::from("usage: history"));
@@ -679,6 +703,7 @@ fn write_help(out: &mut Vec<u8>) {
         "  settings [elf] [bg=1]        Launch native Ring-3 RusticOS Settings GUI app\n",
         "  hwdiag [elf] [bg=1]          Launch native Ring-3 Hardware Diagnostics GUI app\n",
         "  date                         Show UTC date/time from hardware CMOS RTC\n",
+        "  install-os                   Install RusticOS (UEFI GPT + FAT32 + RusticFS) to blank disk\n",
         "  poweroff / reboot / exit     Clean ACPI S5 power-off, ACPI reset, or session exit\n",
     );
     out.extend_from_slice(text.as_bytes());
@@ -867,6 +892,10 @@ fn program_name(program: u64) -> &'static str {
         runtime::E1000E_DRV => "e1000e-drv",
         runtime::XHCI_DRV => "xhci-drv",
         runtime::VIRTIO_GPU_DRV => "virtio-gpu-drv",
+        runtime::VIRTIO_SND_DRV => "virtio-snd-drv",
+        runtime::RTL8169_DRV => "rtl8169-drv",
+        runtime::HDA_DRV => "hda-drv",
+        runtime::RAMDISK_DRV => "ramdisk-drv",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }
