@@ -27,8 +27,8 @@ pub const MAX_MAPPINGS: usize = 512;
 pub const MAX_MAPPINGS_PER_OWNER: usize = 64;
 /// Maximum total VMO physical pages (8 MiB) owned/created by a single process.
 pub const MAX_VMO_PAGES_PER_OWNER: u64 = 2048;
-/// Maximum combined physical memory pages (heap + created VMOs = 20 MiB) per process.
-pub const MAX_PROC_MEMORY_PAGES: u64 = 5120;
+/// Maximum combined physical memory pages (heap + created VMOs = 36 MiB) per process.
+pub const MAX_PROC_MEMORY_PAGES: u64 = 9_216;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmoError {

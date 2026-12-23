@@ -44,18 +44,36 @@ pub(crate) fn run() -> ! {
     let layout = adapter::memory_layout().unwrap_or_else(|reason| diagnostic::fatal(reason));
     let mut memory = arch::memory::Memory::initialize(layout, adapter::memory_regions())
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
+    let fb = adapter::framebuffer(layout.hhdm);
+    if let Some(fb_desc) =
+        crate::drivers::fb_console::init(&mut memory, fb, diagnostic::BUILD, summary.usable_bytes)
+        && let Some(mut serial) = Serial::take()
+    {
+        let _ = writeln!(
+            serial,
+            "RUSTIC FB_CONSOLE active=1 width={} height={} bpp={}",
+            fb_desc.width, fb_desc.height, fb_desc.bpp
+        );
+        serial.flush();
+    }
     match mode {
         BootMode::Shell | BootMode::Rbus | BootMode::Net | BootMode::Desktop => {
+            crate::drivers::fb_console::log_line("[boot] Parsing ACPI tables & PCIe ECAM...");
             let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
             if let Some(ref madt) = madt {
                 let _ = arch::apic::initialize(&mut memory, madt);
                 let _ = arch::rtc::initialize();
                 if let Some(mp) = adapter::mp_response() {
                     let _ = arch::smp::bring_up(memory.kernel_root(), mp);
+                    crate::drivers::fb_console::log_line(
+                        "[boot] APIC & SMP application processors online",
+                    );
                 }
             }
-            let fb = adapter::framebuffer(layout.hhdm);
             let live_rootfs = adapter::live_rootfs(layout.hhdm);
+            crate::drivers::fb_console::log_line(
+                "[boot] Starting Ring-3 Supervisor & isolated drivers...",
+            );
             crate::process::shell(&mut memory, &mut interrupts, mcfg_entries, fb, live_rootfs)
         }
         BootMode::Nvme => {
@@ -155,6 +173,7 @@ pub(crate) fn run() -> ! {
         BootMode::TimerStall => interrupts.stall(),
         BootMode::Panic => panic!("deliberate boot test"),
         BootMode::Hang => {
+            crate::drivers::fb_console::log_line("[boot] Mode: Hang (deliberate halt)");
             if let Some(mut serial) = Serial::take() {
                 let _ = writeln!(serial, "RUSTIC HANG deliberate=1");
                 serial.flush();

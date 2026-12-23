@@ -22,6 +22,51 @@ pub const CAP_HCCPARAMS1: usize = 0x10;
 pub const CAP_DBOFF: usize = 0x14;
 pub const CAP_RTSOFF: usize = 0x18;
 
+/// xHCI Extended Capabilities (`HCCPARAMS1.xECP`, xHCI 1.2 §7.1) BIOS-to-OS handoff.
+pub const XECP_ID_LEGACY_SUPPORT: u8 = 1;
+pub const XECP_MAX_CHAIN: usize = 64;
+/// `USBLEGSUP` HC BIOS Owned Semaphore (bit 16) and OS Owned Semaphore (bit 24).
+pub const USBLEGSUP_BIOS_OWNED: u32 = 1 << 16;
+pub const USBLEGSUP_OS_OWNED: u32 = 1 << 24;
+/// `USBLEGCTLSTS` register offset relative to `USBLEGSUP` (`+4`).
+pub const USBLEGCTLSTS_OFFSET: usize = 4;
+/// Legacy SMI enable bits (`0, 4, 13, 14, 15`) cleared during OS handoff.
+pub const USBLEGCTLSTS_SMI_ENABLES: u32 = (1 << 0) | (1 << 4) | (1 << 13) | (1 << 14) | (1 << 15);
+/// Legacy SMI RW1C event status bits (`29, 30, 31`) cleared during OS handoff.
+pub const USBLEGCTLSTS_SMI_STATUS_W1C: u32 = (1 << 29) | (1 << 30) | (1 << 31);
+
+/// Decodes the initial byte offset of the xHCI Extended Capabilities list from `HCCPARAMS1`.
+pub const fn xecp_initial_offset(hccparams1: u32, bar_len: usize) -> Option<usize> {
+    let xecp_dwords = ((hccparams1 >> 16) & 0xffff) as usize;
+    if xecp_dwords == 0 {
+        return None;
+    }
+    let off = xecp_dwords * 4;
+    if off + 8 <= bar_len { Some(off) } else { None }
+}
+
+/// Decodes `(cap_id, next_offset)` for one xHCI Extended Capability header dword.
+pub const fn xecp_step(dword: u32, current_offset: usize, bar_len: usize) -> (u8, Option<usize>) {
+    let cap_id = (dword & 0xff) as u8;
+    let next_dwords = ((dword >> 8) & 0xff) as usize;
+    if next_dwords == 0 {
+        return (cap_id, None);
+    }
+    let Some(next) = current_offset.checked_add(next_dwords * 4) else {
+        return (cap_id, None);
+    };
+    if next + 8 <= bar_len {
+        (cap_id, Some(next))
+    } else {
+        (cap_id, None)
+    }
+}
+
+/// Computes the `USBLEGCTLSTS` value that disables all BIOS legacy SMIs and clears sticky SMI status bits.
+pub const fn clear_usblegctlsts_smis(current: u32) -> u32 {
+    (current & !USBLEGCTLSTS_SMI_ENABLES) | USBLEGCTLSTS_SMI_STATUS_W1C
+}
+
 /// xHCI Operational register offsets (relative to `CAPLENGTH`).
 pub const OP_USBCMD: usize = 0x00;
 pub const OP_USBSTS: usize = 0x04;
@@ -477,5 +522,27 @@ mod tests {
         }
         let rep = Reply::info(2, 1, 1);
         assert_eq!(Reply::decode(&rep.encode()), Ok(rep));
+
+        // xHCI Extended Capability (`xECP`) chain walking & BIOS handoff bit logic.
+        assert_eq!(xecp_initial_offset(0x0000_0005, 0x4000), None);
+        // xECP = 0x0100 dwords -> byte offset 0x0400.
+        assert_eq!(xecp_initial_offset(0x0100_0005, 0x4000), Some(0x0400));
+        // Out-of-bounds xECP rejected safely.
+        assert_eq!(xecp_initial_offset(0x2000_0005, 0x4000), None);
+        // Walk from Supported Protocol (ID=2, next=+0x10 dwords = +0x40) -> Legacy Support (ID=1, next=0).
+        let (id0, next0) = xecp_step((0x10u32 << 8) | 2, 0x0400, 0x4000);
+        assert_eq!((id0, next0), (2, Some(0x0440)));
+        let (id1, next1) = xecp_step(
+            u32::from(XECP_ID_LEGACY_SUPPORT) | USBLEGSUP_BIOS_OWNED,
+            0x0440,
+            0x4000,
+        );
+        assert_eq!((id1, next1), (XECP_ID_LEGACY_SUPPORT, None));
+        let cleared = clear_usblegctlsts_smis(USBLEGCTLSTS_SMI_ENABLES | 0x0000_0200);
+        assert_eq!(cleared & USBLEGCTLSTS_SMI_ENABLES, 0);
+        assert_eq!(
+            cleared & USBLEGCTLSTS_SMI_STATUS_W1C,
+            USBLEGCTLSTS_SMI_STATUS_W1C
+        );
     }
 }

@@ -25,10 +25,10 @@ pub const MAX_EVENTS_PER_WINDOW: usize = 32;
 pub const MAX_CLOSED_EVENT_WINDOWS: usize = 16;
 /// Maximum queued taskbar launcher app requests retained until polled by `supervisor`.
 pub const MAX_LAUNCH_QUEUE: usize = 16;
-/// Maximum composited desktop width (bounds software backbuffer to <= 4 MiB in Ring-3 heap).
-pub const MAX_DESKTOP_WIDTH: u32 = 1280;
-/// Maximum composited desktop height (bounds software backbuffer to <= 4 MiB in Ring-3 heap).
-pub const MAX_DESKTOP_HEIGHT: u32 = 800;
+/// Maximum composited desktop width (supports FullHD `1920x1080` / `1920x1200` displays).
+pub const MAX_DESKTOP_WIDTH: u32 = 1920;
+/// Maximum composited desktop height (supports FullHD `1920x1080` / `1920x1200` displays).
+pub const MAX_DESKTOP_HEIGHT: u32 = 1200;
 
 /// Output framebuffer sink for composited dirty rectangles.
 ///

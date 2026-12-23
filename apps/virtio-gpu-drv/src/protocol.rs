@@ -58,10 +58,10 @@ pub const CMD_REQ_MAX: usize = 2048;
 pub const CMD_RESP_OFFSET: usize = PAGE_BYTES + 2048;
 pub const CMD_RESP_MAX: usize = 2048;
 
-/// Maximum 2D scanout dimensions backed by contiguous 64-page DMA chunks (`<= 16` chunks = 4 MiB).
-pub const MAX_SCANOUT_WIDTH: u32 = 1280;
-pub const MAX_SCANOUT_HEIGHT: u32 = 800;
-pub const MAX_BACKING_CHUNKS: usize = 24;
+/// Maximum 2D scanout dimensions backed by contiguous 64-page DMA chunks (`<= 48` chunks = 12 MiB, FullHD+ ready).
+pub const MAX_SCANOUT_WIDTH: u32 = 1920;
+pub const MAX_SCANOUT_HEIGHT: u32 = 1200;
+pub const MAX_BACKING_CHUNKS: usize = 48;
 pub const PRIMARY_RESOURCE_ID: u32 = 1;
 pub const PRIMARY_SCANOUT_ID: u32 = 0;
 
@@ -537,6 +537,19 @@ mod tests {
 
         let mut resp = vec![0u8; DISPLAY_INFO_RESP_BYTES];
         resp[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+        // Scanout 0: 1920x1080 FullHD enabled
+        resp[24 + 8..24 + 12].copy_from_slice(&1920u32.to_le_bytes());
+        resp[24 + 12..24 + 16].copy_from_slice(&1080u32.to_le_bytes());
+        resp[24 + 16..24 + 20].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(decode_display_info(&resp), Ok((1920, 1080, 1)));
+        // 32 contiguous 64-page (256 KiB) backing chunks for 1920x1080@32bpp fit within CMD_REQ_MAX.
+        let fullhd_chunks: Vec<(u64, u32)> = (0..32)
+            .map(|i| (0x1000_0000 + i * 262_144, 262_144))
+            .collect();
+        let fullhd_attach = encode_resource_attach_backing(1, &fullhd_chunks);
+        assert!(fullhd_attach.len() <= CMD_REQ_MAX);
+        assert!(fullhd_chunks.len() <= MAX_BACKING_CHUNKS);
+
         // Scanout 0: 1280x800 enabled
         resp[24 + 8..24 + 12].copy_from_slice(&1280u32.to_le_bytes());
         resp[24 + 12..24 + 16].copy_from_slice(&800u32.to_le_bytes());

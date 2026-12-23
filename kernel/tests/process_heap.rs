@@ -127,7 +127,7 @@ fn the_window_stays_between_the_image_and_the_stack_guard() {
     use rustic_kernel::process::elf::{STACK_GUARD, STACK_TOP};
     assert_eq!(WINDOW_BASE, 0x1000_0000);
     assert_eq!(WINDOW_PAGES, 16_384);
-    assert_eq!(PROCESS_PAGES, 4_096);
+    assert_eq!(PROCESS_PAGES, 8_192);
     assert_eq!(WINDOW_END, WINDOW_BASE + WINDOW_PAGES * PAGE_SIZE);
     // The policy constants are checked at compile time as well as here.
     const { assert!(PROCESS_PAGES < WINDOW_PAGES) };
