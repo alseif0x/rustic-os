@@ -59,6 +59,27 @@ class IsoBuilderTests(unittest.TestCase):
             fsck = subprocess.run([str(mkfs), "fsck", str(sliced)], capture_output=True, text=True)
             self.assertEqual(fsck.returncode, 0, fsck.stderr)
 
+            # M20: Pure-Rust `rustic-mkfs install-disk` produces identical CRC32-valid UEFI GPT disk.
+            rust_installed = root / "rust-installed.img"
+            inst = subprocess.run(
+                [
+                    str(mkfs),
+                    "install-disk",
+                    str(rust_installed),
+                    "--esp",
+                    str(esp),
+                    "--rootfs",
+                    str(real_rfs),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+            self.assertIn("disk installed:", inst.stdout)
+            rust_report = iso_builder.verify_gpt_image(rust_installed)
+            self.assertTrue(rust_report["gpt_verified"])
+            self.assertEqual(rust_report["entries_crc32"], report["entries_crc32"])
+
 
 if __name__ == "__main__":
     unittest.main()

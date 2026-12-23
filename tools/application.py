@@ -32,6 +32,7 @@ NATIVE_APPS = (
     ("virtio-gpu-drv", "virtio-gpu-drv.manifest"),
     ("virtio-snd-drv", "virtio-snd-drv.manifest"),
     ("rtl8169-drv", "rtl8169-drv.manifest"),
+    ("hda-drv", "hda-drv.manifest"),
 )
 STANDALONE_APPS = (
     "disk-probe",

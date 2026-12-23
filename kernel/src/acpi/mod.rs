@@ -4,11 +4,17 @@
 //! Operates exclusively on validated byte slices with zero `unsafe` code;
 //! physical-to-virtual mapping belongs to the architecture memory owner.
 
+mod dmar;
 mod fadt;
 mod madt;
 mod mcfg;
 mod rsdp;
 mod tables;
+
+pub use dmar::{
+    DMAR_HEADER_LEN, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRHD_FLAG_INCLUDE_PCI_ALL, DeviceScope, Dmar,
+    DrhdUnit, RmrrEntry, parse_dmar,
+};
 
 pub use fadt::{
     AcpiPowerInfo, FADT_FLAG_RESET_REG_SUP, Fadt, GAS_SPACE_SYSTEM_IO, GAS_SPACE_SYSTEM_MEMORY,

@@ -21,6 +21,7 @@ Usage:
   rustic-mkfs pkg-sign <out.rpkg> --seed-hex <64hex> --name <name> --version <ver> --file <guest>=<host> [--exec-file <guest>=<host>]...
   rustic-mkfs pkg-verify <in.rpkg> --pubkey <path>
   rustic-mkfs repo-sign <out.index> --seed-hex <64hex> --channel <ch> --entry <name>|<ver>|<url_path>|<host_rpkg>...
+  rustic-mkfs install-disk <out.img> --esp <esp.img> --rootfs <rootfs.img>
 ";
 
 /// Parsed `rustic-mkfs` CLI command.
@@ -78,6 +79,11 @@ pub enum Command {
         channel: String,
         entries: Vec<RepoEntrySpec>,
     },
+    InstallDisk {
+        out: PathBuf,
+        esp: PathBuf,
+        rootfs: PathBuf,
+    },
 }
 
 /// Parses command-line arguments (excluding `argv[0]`).
@@ -125,6 +131,7 @@ where
         "pkg-sign" => parse_pkg_sign(&rest),
         "pkg-verify" => parse_pkg_verify(&rest),
         "repo-sign" => parse_repo_sign(&rest),
+        "install-disk" => parse_install_disk(&rest),
         other => Err(MkfsError::Usage(format!("unknown subcommand '{other}'"))),
     }
 }
@@ -762,7 +769,68 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
             )?;
             Ok(())
         }
+        Command::InstallDisk {
+            out: path,
+            esp,
+            rootfs,
+        } => {
+            let report = ops::install_gpt_disk(&path, &esp, &rootfs)?;
+            writeln!(
+                out,
+                "disk installed: path={} bytes={} entries_crc32=0x{:08x}",
+                path.display(),
+                report.total_bytes,
+                report.entries_crc32
+            )?;
+            Ok(())
+        }
     }
+}
+
+fn parse_install_disk(args: &[String]) -> Result<Command, MkfsError> {
+    let mut out: Option<PathBuf> = None;
+    let mut esp: Option<PathBuf> = None;
+    let mut rootfs: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--esp" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--esp requires a path")))?;
+            esp = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--esp=") {
+            esp = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--rootfs" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--rootfs requires a path")))?;
+            rootfs = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--rootfs=") {
+            rootfs = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(MkfsError::Usage(format!(
+                "unknown flag '{arg}' for install-disk"
+            )));
+        } else if out.is_none() {
+            out = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(MkfsError::Usage(format!(
+                "unexpected argument '{arg}' for install-disk"
+            )));
+        }
+    }
+    let out =
+        out.ok_or_else(|| MkfsError::Usage(String::from("install-disk requires <out.img>")))?;
+    let esp = esp.ok_or_else(|| MkfsError::Usage(String::from("install-disk requires --esp")))?;
+    let rootfs =
+        rootfs.ok_or_else(|| MkfsError::Usage(String::from("install-disk requires --rootfs")))?;
+    Ok(Command::InstallDisk { out, esp, rootfs })
 }
 
 /// Parses `std::env::args()`, executes the requested subcommand, and returns a process exit code.

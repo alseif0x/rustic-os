@@ -18,6 +18,14 @@ impl Memory {
         unsafe {
             (virtual_base as *mut u8).write_bytes(0, pages * 4096);
         }
+        if crate::arch::iommu::map_dma_range(self, physical, pages as u64).is_err() {
+            for page in 0..pages {
+                self.physical
+                    .release(physical + page as u64 * 4096)
+                    .expect("rollback DMA frame");
+            }
+            return Err(Error::Frames(FrameError::Exhausted));
+        }
         Ok(DmaRegion {
             physical,
             virtual_base,
@@ -27,6 +35,7 @@ impl Memory {
     }
     /// Caller must confirm reset completion; CPU/device may no longer access the region.
     pub(crate) unsafe fn release_dma(&mut self, region: DmaRegion) {
+        crate::arch::iommu::unmap_dma_range(self, region.physical, region.pages as u64);
         for page in 0..region.pages {
             self.physical
                 .release(region.physical + page as u64 * 4096)
@@ -98,6 +107,16 @@ impl Memory {
             }
             return Err(error);
         }
+        if crate::arch::iommu::map_dma_range(self, phys_base, pages).is_err() {
+            self.unmap_vmo_pages(space, va_base, pages)
+                .expect("rollback user DMA pages after IOMMU map failure");
+            for page in 0..pages {
+                self.physical
+                    .release(phys_base + page * PAGE_SIZE)
+                    .expect("rollback user DMA physical frame");
+            }
+            return Err(Error::Frames(FrameError::Exhausted));
+        }
         Ok(phys_base)
     }
 
@@ -120,6 +139,7 @@ impl Memory {
         if phys_base.checked_add(byte_len).is_none() {
             return Err(Error::InvalidAddress);
         }
+        crate::arch::iommu::unmap_dma_range(self, phys_base, pages);
         self.unmap_vmo_pages(space, va_base, pages)?;
         for page in 0..pages {
             self.physical

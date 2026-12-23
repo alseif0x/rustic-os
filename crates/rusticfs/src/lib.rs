@@ -17,6 +17,7 @@ pub mod crypto_dev;
 pub mod error;
 pub mod format;
 pub mod fs;
+pub mod gpt;
 pub mod refcount;
 pub mod snapshot;
 

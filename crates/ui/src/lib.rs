@@ -11,6 +11,7 @@ pub mod color;
 pub mod compositor;
 pub mod font;
 pub mod input;
+pub mod ps2;
 pub mod semantic;
 pub mod surface;
 pub mod ttf;
@@ -30,6 +31,7 @@ pub use input::{
     MouseButton, PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor,
     evdev_key_to_kind, translate_key,
 };
+pub use ps2::Ps2Decoder;
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};
 pub use ttf::{RasterizedGlyph, TtfError, TtfFont, build_demo_sfnt_font, draw_ttf_text};

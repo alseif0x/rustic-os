@@ -18,8 +18,11 @@ def pattern(sector):
 
 
 def hardware_device_args(sata_path, usb_path=None):
-    """QEMU Q35 real-hardware device topology: AHCI SATA, Intel e1000e, Realtek RTL8139, USB xHCI+HID+MSC, virtio-gpu 2D, virtio-sound."""
+    """QEMU Q35 real-hardware device topology: Intel VT-d IOMMU, AHCI SATA, Intel e1000e, Realtek RTL8139, USB xHCI+HID+MSC+USB-Net, virtio-gpu 2D, virtio-sound, Intel HDA."""
     args = [
+        # Hardware Intel VT-d IOMMU (ACPI DMAR + 39-bit SLPT hardware DMA isolation)
+        "-device",
+        "intel-iommu,intremap=off,aw-bits=39",
         # ICH9 AHCI SATA port 0 (built-in Q35 AHCI controller at 00:1f.2)
         "-drive",
         f"if=none,id=satadata,format=raw,cache=writeback,file={sata_path}",
@@ -35,21 +38,29 @@ def hardware_device_args(sata_path, usb_path=None):
         "user,id=hw_rtl0",
         "-device",
         "rtl8139,netdev=hw_rtl0,mac=52:54:00:44:55:66",
-        # USB 3.0 xHCI controller with Boot Keyboard, Boot Mouse, and USB Mass Storage (BOT/SCSI)
+        # USB 3.0 xHCI controller (8 USB2 + 8 USB3 direct root ports) with HID Keyboard, HID Mouse, USB-Ethernet (CDC-ECM), and USB Mass Storage (BOT/SCSI)
         "-device",
-        "qemu-xhci,id=xhci0",
+        "qemu-xhci,id=xhci0,p2=8,p3=8",
         "-device",
         "usb-kbd,bus=xhci0.0",
         "-device",
         "usb-mouse,bus=xhci0.0",
+        "-netdev",
+        "user,id=hw_usbnet",
+        "-device",
+        "usb-net,bus=xhci0.0,netdev=hw_usbnet,mac=52:54:00:77:88:99",
         # Modern VirtIO 1.0 2D GPU scanout device
         "-device",
         "virtio-gpu-pci,disable-legacy=on,disable-modern=off",
-        # Modern VirtIO 1.0 Sound PCM device (deterministic headless audio backend)
+        # Modern VirtIO 1.0 Sound PCM device + Intel HDA Audio Controller (deterministic headless audiodev)
         "-audiodev",
         "none,id=snd0",
         "-device",
         "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off",
+        "-device",
+        "intel-hda",
+        "-device",
+        "hda-duplex,audiodev=snd0",
     ]
     if usb_path is not None:
         args += [

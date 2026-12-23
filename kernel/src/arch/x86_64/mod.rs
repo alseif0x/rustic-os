@@ -3,6 +3,7 @@ pub(crate) mod apic;
 pub(crate) mod fpu;
 pub(crate) mod interrupts;
 mod io;
+pub(crate) mod iommu;
 pub(crate) mod memory;
 pub(crate) mod msr;
 pub(crate) mod pci;
