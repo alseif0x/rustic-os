@@ -32,7 +32,7 @@ pub use input::{
     MouseButton, PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor,
     evdev_key_to_kind, translate_key,
 };
-pub use ps2::Ps2Decoder;
+pub use ps2::{Ps2Decoder, Ps2MouseDecoder, Ps2MousePacket};
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};
 pub use ttf::{RasterizedGlyph, TtfError, TtfFont, build_demo_sfnt_font, draw_ttf_text};

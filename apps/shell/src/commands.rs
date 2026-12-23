@@ -969,6 +969,7 @@ fn program_name(program: u64) -> &'static str {
         runtime::RTL8169_DRV => "rtl8169-drv",
         runtime::HDA_DRV => "hda-drv",
         runtime::RAMDISK_DRV => "ramdisk-drv",
+        runtime::PS2_DRV => "ps2-drv",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }

@@ -79,6 +79,7 @@ pub struct ProtectedPids {
     pub shell_pid: u64,
     pub blk_pid: Option<u64>,
     pub fat_blk_pid: Option<u64>,
+    pub usb_blk_pid: Option<u64>,
     pub vfs_pid: Option<u64>,
     pub rbus_pid: Option<u64>,
     pub vsock_pid: Option<u64>,
@@ -88,6 +89,7 @@ pub struct ProtectedPids {
     pub net_srv_pid: Option<u64>,
     pub compositor_pid: Option<u64>,
     pub input_drv_pid: Option<u64>,
+    pub gpu_drv_pid: Option<u64>,
     pub audio_drv_pid: Option<u64>,
     pub llm_drv_pid: Option<u64>,
 }
@@ -133,6 +135,11 @@ pub const fn is_protected_pid(pid: u64, protected: &ProtectedPids) -> bool {
     {
         return true;
     }
+    if let Some(usb_blk) = protected.usb_blk_pid
+        && pid == usb_blk
+    {
+        return true;
+    }
     if let Some(vfs) = protected.vfs_pid
         && pid == vfs
     {
@@ -175,6 +182,11 @@ pub const fn is_protected_pid(pid: u64, protected: &ProtectedPids) -> bool {
     }
     if let Some(input_drv) = protected.input_drv_pid
         && pid == input_drv
+    {
+        return true;
+    }
+    if let Some(gpu_drv) = protected.gpu_drv_pid
+        && pid == gpu_drv
     {
         return true;
     }
@@ -485,6 +497,7 @@ mod tests {
                 shell_pid: 4,
                 blk_pid: Some(2),
                 fat_blk_pid: Some(15),
+                usb_blk_pid: Some(18),
                 vfs_pid: Some(3),
                 rbus_pid: Some(5),
                 mcp_pid: Some(6),
@@ -494,6 +507,7 @@ mod tests {
                 net_srv_pid: Some(10),
                 compositor_pid: Some(13),
                 input_drv_pid: Some(14),
+                gpu_drv_pid: Some(19),
                 audio_drv_pid: Some(16),
                 llm_drv_pid: Some(17),
             }

@@ -50,3 +50,24 @@ pub(crate) fn test_exit(code: u32) -> ! {
     unsafe { io::write_u32(0xf4, code) };
     halt()
 }
+
+/// Reads an 8-bit register strictly from allowlisted legacy PS/2 i8042 ports (`0x60`/`0x64`).
+pub(crate) fn ps2_read_u8(port: u16) -> Option<u8> {
+    if !rustic_abi::hw::is_allowed_io_port(port) {
+        return None;
+    }
+    // SAFETY: Caller is the Ring-0 syscall gate after checking `process.allow_device`
+    // and restricting `port` strictly to i8042 `0x60`/`0x64`.
+    Some(unsafe { io::read_u8(port) })
+}
+
+/// Writes an 8-bit register strictly to allowlisted legacy PS/2 i8042 ports (`0x60`/`0x64`).
+pub(crate) fn ps2_write_u8(port: u16, value: u8) -> bool {
+    if !rustic_abi::hw::is_allowed_io_port(port) {
+        return false;
+    }
+    // SAFETY: Caller is the Ring-0 syscall gate after checking `process.allow_device`
+    // and restricting `port` strictly to i8042 `0x60`/`0x64`.
+    unsafe { io::write_u8(port, value) };
+    true
+}

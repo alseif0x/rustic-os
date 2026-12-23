@@ -9,14 +9,19 @@ use rustic_sdk::{
     hw::{self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MmioBar, PciDevice},
     ipc::{Endpoint, Message},
     runtime as sdk_runtime,
+    vmo::{Vmo, VmoMapping},
 };
 
 use crate::{
+    block_proto::{
+        BLK_STATUS_INVALID, BLK_STATUS_IO, BLK_STATUS_NO_VMO, BlockReply, BlockRequest,
+        validate_io_range,
+    },
     hid::{HidInterfaceConfig, HidKind, KeyboardState, MouseState, parse_hid_boot_config},
     msc::{
         CBW_LEN, CSW_LEN, CSW_STATUS_PASSED, MscInterfaceConfig, decode_csw,
         decode_read_capacity_10, encode_cbw, fnv1a_64, parse_msc_bot_config, scsi_inquiry,
-        scsi_read_10, scsi_read_capacity_10, scsi_request_sense,
+        scsi_read_10, scsi_read_capacity_10, scsi_request_sense, scsi_write_10,
     },
     protocol::{
         CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1, CAP_HCSPARAMS2, CAP_RTSOFF,
@@ -104,6 +109,25 @@ struct HidEndpoint {
     state: HidDeviceState,
 }
 
+const MSC_DMA_PAGES: u64 = 3;
+const MSC_BULK_OUT_RING_OFF: usize = 0x0000;
+const MSC_BULK_IN_RING_OFF: usize = 0x0400;
+const MSC_CBW_OFF: usize = PAGE_BYTES;
+const MSC_CSW_OFF: usize = PAGE_BYTES + 0x0100;
+const MSC_DATA_OFF: usize = 2 * PAGE_BYTES;
+
+struct MscDevice {
+    dma: DmaBuffer,
+    slot_id: u8,
+    port_id: u8,
+    dci_o: u8,
+    dci_i: u8,
+    out_ring: ProducerRing,
+    in_ring: ProducerRing,
+    next_tag: u32,
+    sectors: u64,
+}
+
 pub struct XhciDriver {
     dev: PciDevice,
     bar0: Option<MmioBar>,
@@ -112,12 +136,15 @@ pub struct XhciDriver {
     db_base: usize,
     ir0_base: usize,
     ctx_size: usize,
+    max_ports: u8,
+    probed_ports: u32,
     cmd_ring: ProducerRing,
     ev_deq: usize,
     ev_cycle: bool,
     next_slot_idx: usize,
     devices: Vec<HidEndpoint>,
     queue: VecDeque<VirtioInputEvent>,
+    msc_dev: Option<MscDevice>,
     msc_count: u64,
     msc_sectors: u64,
     msc_lba0_hash: u64,
@@ -126,9 +153,10 @@ pub struct XhciDriver {
 }
 
 impl XhciDriver {
-    /// Claims and initializes the first PCIe xHCI USB controller (`0C:03`) with
-    /// at least one attached USB HID Boot Keyboard or Mouse.
-    pub fn open() -> Result<Self, DriverError> {
+    /// Claims and initializes the first PCIe xHCI USB controller (`0C:03`).
+    /// When `allow_empty` is `false`, requires at least one attached USB HID, MSC, or USB-Net
+    /// device; when `allow_empty` is `true`, keeps the controller open for runtime USB hotplug.
+    pub fn open(allow_empty: bool) -> Result<Self, DriverError> {
         let mut last_err = DriverError::NotFound;
         for index in 0..MAX_PCI_SCAN_INDEX {
             let dev = match PciDevice::find(
@@ -140,7 +168,7 @@ impl XhciDriver {
                 Err(hw::Error::NotFound | hw::Error::Denied) => break,
                 Err(_) => continue,
             };
-            match Self::init_controller(dev) {
+            match Self::init_controller(dev, allow_empty) {
                 Ok(driver) => return Ok(driver),
                 Err(err) => {
                     last_err = err;
@@ -151,7 +179,7 @@ impl XhciDriver {
         Err(last_err)
     }
 
-    fn init_controller(dev: PciDevice) -> Result<Self, DriverError> {
+    fn init_controller(dev: PciDevice, allow_empty: bool) -> Result<Self, DriverError> {
         if dev
             .enable(ENABLE_MEM | ENABLE_BUS_MASTER | DISABLE_INTX)
             .is_err()
@@ -334,12 +362,15 @@ impl XhciDriver {
             db_base,
             ir0_base,
             ctx_size,
+            max_ports,
+            probed_ports: 0,
             cmd_ring: ProducerRing::new(CMD_RING_OFFSET),
             ev_deq: 0,
             ev_cycle: true,
             next_slot_idx: 0,
             devices: Vec::with_capacity(MAX_HID_DEVICES),
             queue: VecDeque::with_capacity(MAX_EVENT_QUEUE),
+            msc_dev: None,
             msc_count: 0,
             msc_sectors: 0,
             msc_lba0_hash: 0,
@@ -352,15 +383,25 @@ impl XhciDriver {
             if driver.next_slot_idx >= MAX_HID_DEVICES {
                 break;
             }
-            if let Err(err) = driver.probe_port(port_id)
-                && first_port_err == DriverError::NotFound
-                && err != DriverError::NotFound
-            {
-                first_port_err = err;
+            match driver.probe_port(port_id) {
+                Ok(()) => {
+                    if port_id <= 32 {
+                        driver.probed_ports |= 1u32 << (port_id - 1);
+                    }
+                }
+                Err(err) => {
+                    if first_port_err == DriverError::NotFound && err != DriverError::NotFound {
+                        first_port_err = err;
+                    }
+                }
             }
         }
 
-        if driver.devices.is_empty() && driver.msc_count == 0 && driver.usb_net_count == 0 {
+        if !allow_empty
+            && driver.devices.is_empty()
+            && driver.msc_count == 0
+            && driver.usb_net_count == 0
+        {
             driver.shutdown();
             return Err(first_port_err);
         }
@@ -397,6 +438,8 @@ impl XhciDriver {
             if !reset_done {
                 return Err(DriverError::Hardware(14));
             }
+        } else if (portsc & PORTSC_CSC) != 0 {
+            let _ = bar0.write32(portsc_off, (portsc & PORTSC_PP) | PORTSC_CSC);
         }
 
         let portsc = bar0
@@ -517,7 +560,13 @@ impl XhciDriver {
             None => {
                 if let Some(msc_cfg) = parse_msc_bot_config(&cfg_bytes) {
                     self.next_slot_idx += 1;
-                    return self.probe_msc_bot(slot_id, out_ctx_off, &mut ep0_ring, msc_cfg);
+                    return self.probe_msc_bot(
+                        slot_id,
+                        port_id,
+                        out_ctx_off,
+                        &mut ep0_ring,
+                        msc_cfg,
+                    );
                 }
                 let mut net_cfg = parse_usb_net_config(&cfg_bytes);
                 if num_configs > 1 && (net_cfg.is_none() || net_cfg.is_some_and(|c| !c.is_ecm)) {
@@ -691,23 +740,17 @@ impl XhciDriver {
     fn probe_msc_bot(
         &mut self,
         slot_id: u8,
+        port_id: u8,
         out_ctx_off: usize,
         ep0_ring: &mut ProducerRing,
         msc: MscInterfaceConfig,
     ) -> Result<(), DriverError> {
-        const MSC_DMA_PAGES: u64 = 3;
-        const BULK_OUT_RING_OFF: usize = 0x0000;
-        const BULK_IN_RING_OFF: usize = 0x0400;
-        const CBW_OFF: usize = PAGE_BYTES;
-        const CSW_OFF: usize = PAGE_BYTES + 0x0100;
-        const DATA_OFF: usize = 2 * PAGE_BYTES;
-
         // 1. SET_CONFIGURATION on EP0.
         let set_cfg = [0x00, 0x09, msc.config_value, 0, 0, 0, 0, 0];
         self.control_transfer(slot_id, ep0_ring, set_cfg, None)
             .map_err(|_| DriverError::Hardware(22))?;
 
-        // 2. Allocate temporary 3-page DMA buffer for Bulk OUT/IN rings + CBW/CSW/Data.
+        // 2. Allocate persistent 3-page DMA buffer for Bulk OUT/IN rings + CBW/CSW/4 KiB Data.
         let msc_dma = DmaBuffer::alloc(MSC_DMA_PAGES).map_err(|_| DriverError::Hardware(23))?;
         let msc_phys = msc_dma.phys();
         for off in (0..PAGE_BYTES).step_by(8) {
@@ -754,7 +797,10 @@ impl XhciDriver {
             )
             .map_err(|_| DriverError::Hardware(23))?;
         self.dma
-            .write64(out_ep_off + 8, (msc_phys + BULK_OUT_RING_OFF as u64) | 1)
+            .write64(
+                out_ep_off + 8,
+                (msc_phys + MSC_BULK_OUT_RING_OFF as u64) | 1,
+            )
             .map_err(|_| DriverError::Hardware(23))?;
         self.dma
             .write32(out_ep_off + 16, 512)
@@ -769,7 +815,7 @@ impl XhciDriver {
             )
             .map_err(|_| DriverError::Hardware(23))?;
         self.dma
-            .write64(in_ep_off + 8, (msc_phys + BULK_IN_RING_OFF as u64) | 1)
+            .write64(in_ep_off + 8, (msc_phys + MSC_BULK_IN_RING_OFF as u64) | 1)
             .map_err(|_| DriverError::Hardware(23))?;
         self.dma
             .write32(in_ep_off + 16, 512)
@@ -783,8 +829,8 @@ impl XhciDriver {
             ))
             .map_err(|_| DriverError::Hardware(24))?;
 
-        let mut out_ring = ProducerRing::new(BULK_OUT_RING_OFF);
-        let mut in_ring = ProducerRing::new(BULK_IN_RING_OFF);
+        let mut out_ring = ProducerRing::new(MSC_BULK_OUT_RING_OFF);
+        let mut in_ring = ProducerRing::new(MSC_BULK_IN_RING_OFF);
         let mut tag = 0x5255_0001u32;
 
         // 4. SCSI INQUIRY (36 bytes) to verify Bulk-Only Transport handshake.
@@ -796,9 +842,9 @@ impl XhciDriver {
             dci_i,
             &mut out_ring,
             &mut in_ring,
-            CBW_OFF,
-            CSW_OFF,
-            DATA_OFF,
+            MSC_CBW_OFF,
+            MSC_CSW_OFF,
+            MSC_DATA_OFF,
             tag,
             &scsi_inquiry(36),
             &mut inq,
@@ -817,9 +863,9 @@ impl XhciDriver {
             dci_i,
             &mut out_ring,
             &mut in_ring,
-            CBW_OFF,
-            CSW_OFF,
-            DATA_OFF,
+            MSC_CBW_OFF,
+            MSC_CSW_OFF,
+            MSC_DATA_OFF,
             tag,
             &scsi_read_capacity_10(),
             &mut cap_buf,
@@ -834,9 +880,9 @@ impl XhciDriver {
                 dci_i,
                 &mut out_ring,
                 &mut in_ring,
-                CBW_OFF,
-                CSW_OFF,
-                DATA_OFF,
+                MSC_CBW_OFF,
+                MSC_CSW_OFF,
+                MSC_DATA_OFF,
                 tag,
                 &scsi_request_sense(18),
                 &mut sense,
@@ -849,9 +895,9 @@ impl XhciDriver {
                 dci_i,
                 &mut out_ring,
                 &mut in_ring,
-                CBW_OFF,
-                CSW_OFF,
-                DATA_OFF,
+                MSC_CBW_OFF,
+                MSC_CSW_OFF,
+                MSC_DATA_OFF,
                 tag,
                 &scsi_read_capacity_10(),
                 &mut cap_buf,
@@ -876,13 +922,14 @@ impl XhciDriver {
             dci_i,
             &mut out_ring,
             &mut in_ring,
-            CBW_OFF,
-            CSW_OFF,
-            DATA_OFF,
+            MSC_CBW_OFF,
+            MSC_CSW_OFF,
+            MSC_DATA_OFF,
             tag,
             &scsi_read_10(0, 1),
             &mut sector0,
         )?;
+        tag = tag.wrapping_add(1);
         if rd_status != CSW_STATUS_PASSED {
             return Err(DriverError::Protocol(6));
         }
@@ -890,6 +937,19 @@ impl XhciDriver {
         self.msc_count += 1;
         self.msc_sectors = sectors;
         self.msc_lba0_hash = fnv1a_64(&sector0);
+        if self.msc_dev.is_none() {
+            self.msc_dev = Some(MscDevice {
+                dma: msc_dma,
+                slot_id,
+                port_id,
+                dci_o,
+                dci_i,
+                out_ring,
+                in_ring,
+                next_tag: tag,
+                sectors,
+            });
+        }
         Ok(())
     }
 
@@ -1000,6 +1060,278 @@ impl XhciDriver {
         Ok(csw.status)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn bot_scsi_out(
+        &mut self,
+        msc_dma: &DmaBuffer,
+        slot_id: u8,
+        dci_o: u8,
+        dci_i: u8,
+        out_ring: &mut ProducerRing,
+        in_ring: &mut ProducerRing,
+        cbw_off: usize,
+        csw_off: usize,
+        data_off: usize,
+        tag: u32,
+        cdb: &[u8],
+        in_data: &[u8],
+    ) -> Result<u8, DriverError> {
+        let cbw =
+            encode_cbw(tag, in_data.len() as u32, false, 0, cdb).ok_or(DriverError::Protocol(4))?;
+        for (i, &b) in cbw.iter().enumerate() {
+            msc_dma
+                .write8(cbw_off + i, b)
+                .map_err(|_| DriverError::Hardware(29))?;
+        }
+        for i in 0..CSW_LEN {
+            msc_dma
+                .write8(csw_off + i, 0)
+                .map_err(|_| DriverError::Hardware(29))?;
+        }
+        for (i, &b) in in_data.iter().enumerate() {
+            msc_dma
+                .write8(data_off + i, b)
+                .map_err(|_| DriverError::Hardware(29))?;
+        }
+        let msc_phys = msc_dma.phys();
+
+        // Phase 1: CBW out on Bulk OUT endpoint.
+        let cbw_trb = Trb::normal_out(msc_phys + cbw_off as u64, CBW_LEN as u32, out_ring.cycle);
+        let cbw_phys = out_ring.push(msc_dma, cbw_trb)?;
+        fence(Ordering::SeqCst);
+        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(29))?;
+        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
+            .map_err(|_| DriverError::Hardware(29))?;
+        let ev1 = self.wait_for_event(|ev| {
+            ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
+                && ev.slot_id() == slot_id
+                && ev.endpoint_id() == dci_o
+                && ev.param == cbw_phys
+        })?;
+        if ev1.completion_code() != CC_SUCCESS {
+            return Err(DriverError::Hardware(29));
+        }
+
+        // Phase 2: Data OUT on Bulk OUT endpoint (when non-empty).
+        if !in_data.is_empty() {
+            let data_trb = Trb::normal_out(
+                msc_phys + data_off as u64,
+                in_data.len() as u32,
+                out_ring.cycle,
+            );
+            let data_phys = out_ring.push(msc_dma, data_trb)?;
+            fence(Ordering::SeqCst);
+            let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(29))?;
+            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
+                .map_err(|_| DriverError::Hardware(29))?;
+            let ev2 = self.wait_for_event(|ev| {
+                ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
+                    && ev.slot_id() == slot_id
+                    && ev.endpoint_id() == dci_o
+                    && ev.param == data_phys
+            })?;
+            let cc = ev2.completion_code();
+            if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+                return Err(DriverError::Hardware(30));
+            }
+        }
+
+        // Phase 3: CSW IN (13 bytes) on Bulk IN endpoint.
+        let csw_trb = Trb::normal_in(msc_phys + csw_off as u64, CSW_LEN as u32, in_ring.cycle);
+        let csw_phys = in_ring.push(msc_dma, csw_trb)?;
+        fence(Ordering::SeqCst);
+        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(30))?;
+        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_i))
+            .map_err(|_| DriverError::Hardware(30))?;
+        let ev3 = self.wait_for_event(|ev| {
+            ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
+                && ev.slot_id() == slot_id
+                && ev.endpoint_id() == dci_i
+                && ev.param == csw_phys
+        })?;
+        let cc3 = ev3.completion_code();
+        if cc3 != CC_SUCCESS && cc3 != CC_SHORT_PACKET {
+            return Err(DriverError::Hardware(30));
+        }
+
+        let mut raw_csw = [0u8; CSW_LEN];
+        for (i, dst) in raw_csw.iter_mut().enumerate() {
+            *dst = msc_dma
+                .read8(csw_off + i)
+                .map_err(|_| DriverError::Hardware(30))?;
+        }
+        let csw = decode_csw(&raw_csw).ok_or(DriverError::Protocol(7))?;
+        if csw.tag != tag {
+            return Err(DriverError::Protocol(7));
+        }
+        Ok(csw.status)
+    }
+
+    /// Scans xHCI root hub ports for hotplugged or detached USB Mass Storage / HID devices.
+    pub fn poll_hotplug(&mut self) {
+        let limit = self.max_ports.min(32);
+        for port_id in 1..=limit {
+            let bit = 1u32 << (port_id - 1);
+            let portsc_off =
+                self.op_base + OP_PORTSC_BASE + usize::from(port_id - 1) * OP_PORT_STRIDE;
+            let Some(portsc) = self
+                .bar0
+                .as_ref()
+                .and_then(|bar| bar.read32(portsc_off).ok())
+            else {
+                break;
+            };
+            let connected = (portsc & PORTSC_CCS) != 0;
+            let was_probed = (self.probed_ports & bit) != 0;
+            if connected && !was_probed && self.next_slot_idx < MAX_HID_DEVICES {
+                if self.probe_port(port_id).is_ok() {
+                    self.probed_ports |= bit;
+                }
+            } else if !connected && was_probed {
+                if let Some(bar0) = self.bar0.as_ref() {
+                    let _ = bar0.write32(portsc_off, (portsc & PORTSC_PP) | PORTSC_CSC);
+                }
+                self.probed_ports &= !bit;
+                if self.msc_dev.as_ref().is_some_and(|m| m.port_id == port_id) {
+                    self.msc_dev = None;
+                    self.msc_count = self.msc_count.saturating_sub(1);
+                    self.msc_sectors = 0;
+                    self.msc_lba0_hash = 0;
+                }
+            }
+        }
+    }
+
+    pub fn msc_sectors_live(&self) -> u64 {
+        self.msc_dev.as_ref().map_or(0, |m| m.sectors)
+    }
+
+    pub fn msc_read_sectors(&mut self, sector: u64, count: u64, out: &mut [u8]) -> Result<(), u64> {
+        let mut msc = self.msc_dev.take().ok_or(BLK_STATUS_IO)?;
+        let lba = sector as u32;
+        let blocks = count as u16;
+        let cdb = scsi_read_10(lba, blocks);
+        let tag = msc.next_tag;
+        msc.next_tag = msc.next_tag.wrapping_add(1);
+        let mut res = self.bot_scsi_in(
+            &msc.dma,
+            msc.slot_id,
+            msc.dci_o,
+            msc.dci_i,
+            &mut msc.out_ring,
+            &mut msc.in_ring,
+            MSC_CBW_OFF,
+            MSC_CSW_OFF,
+            MSC_DATA_OFF,
+            tag,
+            &cdb,
+            out,
+        );
+        if matches!(res, Ok(st) if st != CSW_STATUS_PASSED) {
+            let mut sense = [0u8; 18];
+            let sense_tag = msc.next_tag;
+            msc.next_tag = msc.next_tag.wrapping_add(1);
+            let _ = self.bot_scsi_in(
+                &msc.dma,
+                msc.slot_id,
+                msc.dci_o,
+                msc.dci_i,
+                &mut msc.out_ring,
+                &mut msc.in_ring,
+                MSC_CBW_OFF,
+                MSC_CSW_OFF,
+                MSC_DATA_OFF,
+                sense_tag,
+                &scsi_request_sense(18),
+                &mut sense,
+            );
+            let retry_tag = msc.next_tag;
+            msc.next_tag = msc.next_tag.wrapping_add(1);
+            res = self.bot_scsi_in(
+                &msc.dma,
+                msc.slot_id,
+                msc.dci_o,
+                msc.dci_i,
+                &mut msc.out_ring,
+                &mut msc.in_ring,
+                MSC_CBW_OFF,
+                MSC_CSW_OFF,
+                MSC_DATA_OFF,
+                retry_tag,
+                &cdb,
+                out,
+            );
+        }
+        self.msc_dev = Some(msc);
+        match res {
+            Ok(CSW_STATUS_PASSED) => Ok(()),
+            _ => Err(BLK_STATUS_IO),
+        }
+    }
+
+    pub fn msc_write_sectors(&mut self, sector: u64, count: u64, data: &[u8]) -> Result<(), u64> {
+        let mut msc = self.msc_dev.take().ok_or(BLK_STATUS_IO)?;
+        let lba = sector as u32;
+        let blocks = count as u16;
+        let cdb = scsi_write_10(lba, blocks);
+        let tag = msc.next_tag;
+        msc.next_tag = msc.next_tag.wrapping_add(1);
+        let mut res = self.bot_scsi_out(
+            &msc.dma,
+            msc.slot_id,
+            msc.dci_o,
+            msc.dci_i,
+            &mut msc.out_ring,
+            &mut msc.in_ring,
+            MSC_CBW_OFF,
+            MSC_CSW_OFF,
+            MSC_DATA_OFF,
+            tag,
+            &cdb,
+            data,
+        );
+        if matches!(res, Ok(st) if st != CSW_STATUS_PASSED) {
+            let mut sense = [0u8; 18];
+            let sense_tag = msc.next_tag;
+            msc.next_tag = msc.next_tag.wrapping_add(1);
+            let _ = self.bot_scsi_in(
+                &msc.dma,
+                msc.slot_id,
+                msc.dci_o,
+                msc.dci_i,
+                &mut msc.out_ring,
+                &mut msc.in_ring,
+                MSC_CBW_OFF,
+                MSC_CSW_OFF,
+                MSC_DATA_OFF,
+                sense_tag,
+                &scsi_request_sense(18),
+                &mut sense,
+            );
+            let retry_tag = msc.next_tag;
+            msc.next_tag = msc.next_tag.wrapping_add(1);
+            res = self.bot_scsi_out(
+                &msc.dma,
+                msc.slot_id,
+                msc.dci_o,
+                msc.dci_i,
+                &mut msc.out_ring,
+                &mut msc.in_ring,
+                MSC_CBW_OFF,
+                MSC_CSW_OFF,
+                MSC_DATA_OFF,
+                retry_tag,
+                &cdb,
+                data,
+            );
+        }
+        self.msc_dev = Some(msc);
+        match res {
+            Ok(CSW_STATUS_PASSED) => Ok(()),
+            _ => Err(BLK_STATUS_IO),
+        }
+    }
+
     fn zero_input_context(&self) -> Result<(), DriverError> {
         let bytes = 33 * self.ctx_size;
         for off in (0..bytes).step_by(8) {
@@ -1080,6 +1412,7 @@ impl XhciDriver {
                     }
                     return Err(DriverError::Hardware(29));
                 }
+                self.handle_hid_event(ev);
             } else {
                 core::hint::spin_loop();
             }
@@ -1094,11 +1427,73 @@ impl XhciDriver {
                     }
                     return Err(DriverError::Hardware(29));
                 }
+                self.handle_hid_event(ev);
             } else {
                 core::hint::spin_loop();
             }
         }
         Err(DriverError::Hardware(30))
+    }
+
+    fn handle_hid_event(&mut self, ev: Trb) {
+        if ev.trb_type() != TRB_TYPE_TRANSFER_EVENT {
+            return;
+        }
+        let cc = ev.completion_code();
+        let slot_id = ev.slot_id();
+        let dci = ev.endpoint_id();
+        let Some(dev_pos) = self
+            .devices
+            .iter()
+            .position(|d| d.slot_id == slot_id && d.dci == dci)
+        else {
+            return;
+        };
+
+        if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
+            let report_offset = self.devices[dev_pos].report_offset;
+            let report_len = self.devices[dev_pos].report_len as usize;
+            let mut report = [0u8; 8];
+            let mut ok = true;
+            for (i, byte) in report.iter_mut().take(report_len.min(8)).enumerate() {
+                match self.dma.read8(report_offset + i) {
+                    Ok(b) => *byte = b,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let mut decoded = Vec::new();
+                match &mut self.devices[dev_pos].state {
+                    HidDeviceState::Keyboard(kbd) => {
+                        kbd.process_report(&report[..report_len], &mut decoded);
+                    }
+                    HidDeviceState::Mouse(mouse) => {
+                        mouse.process_report(&report[..report_len], &mut decoded);
+                    }
+                }
+                for item in decoded.drain(..) {
+                    if self.queue.len() >= MAX_EVENT_QUEUE {
+                        let _ = self.queue.pop_front();
+                    }
+                    self.queue.push_back(item);
+                }
+            }
+        }
+
+        // Re-arm the Interrupt IN Normal TRB immediately.
+        let buf_phys = self.dma.phys() + self.devices[dev_pos].report_offset as u64;
+        let report_len = self.devices[dev_pos].report_len;
+        let cycle = self.devices[dev_pos].int_ring.cycle;
+        let trb = Trb::normal_in(buf_phys, report_len, cycle);
+        if self.devices[dev_pos].int_ring.push(&self.dma, trb).is_ok() {
+            fence(Ordering::SeqCst);
+            if let Some(bar0) = self.bar0.as_ref() {
+                let _ = bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci));
+            }
+        }
     }
 
     fn pop_event(&mut self) -> Result<Option<Trb>, DriverError> {
@@ -1121,69 +1516,11 @@ impl XhciDriver {
     }
 
     pub fn poll_all(&mut self) {
-        let mut decoded = Vec::new();
         for _ in 0..64 {
             let Ok(Some(ev)) = self.pop_event() else {
                 break;
             };
-            if ev.trb_type() != TRB_TYPE_TRANSFER_EVENT {
-                continue;
-            }
-            let cc = ev.completion_code();
-            let slot_id = ev.slot_id();
-            let dci = ev.endpoint_id();
-            let Some(dev_pos) = self
-                .devices
-                .iter()
-                .position(|d| d.slot_id == slot_id && d.dci == dci)
-            else {
-                continue;
-            };
-
-            if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
-                let report_offset = self.devices[dev_pos].report_offset;
-                let report_len = self.devices[dev_pos].report_len as usize;
-                let mut report = [0u8; 8];
-                let mut ok = true;
-                for (i, byte) in report.iter_mut().take(report_len.min(8)).enumerate() {
-                    match self.dma.read8(report_offset + i) {
-                        Ok(b) => *byte = b,
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    decoded.clear();
-                    match &mut self.devices[dev_pos].state {
-                        HidDeviceState::Keyboard(kbd) => {
-                            kbd.process_report(&report[..report_len], &mut decoded);
-                        }
-                        HidDeviceState::Mouse(mouse) => {
-                            mouse.process_report(&report[..report_len], &mut decoded);
-                        }
-                    }
-                    for item in decoded.drain(..) {
-                        if self.queue.len() >= MAX_EVENT_QUEUE {
-                            let _ = self.queue.pop_front();
-                        }
-                        self.queue.push_back(item);
-                    }
-                }
-            }
-
-            // Re-arm the Interrupt IN Normal TRB immediately.
-            let buf_phys = self.dma.phys() + self.devices[dev_pos].report_offset as u64;
-            let report_len = self.devices[dev_pos].report_len;
-            let cycle = self.devices[dev_pos].int_ring.cycle;
-            let trb = Trb::normal_in(buf_phys, report_len, cycle);
-            if self.devices[dev_pos].int_ring.push(&self.dma, trb).is_ok() {
-                fence(Ordering::SeqCst);
-                if let Some(bar0) = self.bar0.as_ref() {
-                    let _ = bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci));
-                }
-            }
+            self.handle_hid_event(ev);
         }
     }
 
@@ -1277,85 +1614,313 @@ fn send_reply(
     }
 }
 
-pub fn run(client_channel: u64, client_pid: u64, _reserved: u64) -> u64 {
+struct AttachedBlockVmo {
+    vmo: Vmo,
+    mapping: VmoMapping,
+}
+
+impl AttachedBlockVmo {
+    fn detach(self) {
+        let _ = self.mapping.unmap();
+        let _ = self.vmo.close();
+    }
+}
+
+fn send_block_reply(
+    endpoint: &Endpoint,
+    correlation: u64,
+    reply: BlockReply,
+) -> Result<(), rustic_sdk::Error> {
+    let message = Message::new(correlation, &reply.encode())?;
+    loop {
+        match endpoint.send(&message) {
+            Ok(()) => return Ok(()),
+            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                sdk_runtime::wait_set(&[endpoint.token()], 1)
+                    .map_err(|_| rustic_sdk::Error::Protocol)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub fn run(client_channel: u64, client_pid: u64, block_channel: u64) -> u64 {
     if client_channel == 0 {
+        if block_channel != 0 {
+            let _ = Endpoint::from_bootstrap(block_channel).close();
+        }
         return 1;
     }
-    let endpoint = Endpoint::from_bootstrap(client_channel);
+    let mut input_ep = Some(Endpoint::from_bootstrap(client_channel));
+    let mut block_ep = (block_channel != 0).then(|| Endpoint::from_bootstrap(block_channel));
 
-    let mut driver = match XhciDriver::open() {
+    let allow_empty = block_ep.is_some();
+    let mut driver = match XhciDriver::open(allow_empty) {
         Ok(d) => d,
         Err(err) => {
-            let _ = endpoint.close();
+            if let Some(ep) = input_ep.take() {
+                let _ = ep.close();
+            }
+            if let Some(ep) = block_ep.take() {
+                let _ = ep.close();
+            }
             return err.exit_code();
         }
     };
 
-    let wait_token = endpoint.token();
+    let mut block_vmo: Option<AttachedBlockVmo> = None;
+
     loop {
         driver.poll_all();
 
-        let msg = match endpoint.receive() {
-            Ok(message) => message,
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                if sdk_runtime::wait_set(&[wait_token], IDLE_WAIT_TICKS).is_ok() {
-                    continue;
-                }
-                break;
-            }
-            Err(_) => break,
-        };
+        let mut progressed = false;
 
-        let correlation = msg.correlation();
-        if client_pid != 0 && msg.sender() != client_pid {
-            if send_reply(&endpoint, correlation, Reply::error(STATUS_INVALID)).is_err() {
-                break;
+        if let Some(ep) = input_ep.as_ref() {
+            match ep.receive() {
+                Ok(msg) => {
+                    progressed = true;
+                    let correlation = msg.correlation();
+                    let close_input = if client_pid != 0 && msg.sender() != client_pid {
+                        send_reply(ep, correlation, Reply::error(STATUS_INVALID)).is_err()
+                    } else {
+                        match Request::decode(msg.payload()) {
+                            Err(_) => {
+                                send_reply(ep, correlation, Reply::error(STATUS_INVALID)).is_err()
+                            }
+                            Ok(Request::Info) => {
+                                driver.poll_all();
+                                driver.poll_hotplug();
+                                let reply = Reply::info_full(
+                                    driver.device_count(),
+                                    driver.keyboard_count(),
+                                    driver.pointer_count(),
+                                    driver.msc_count,
+                                    driver.msc_sectors,
+                                    driver.msc_lba0_hash,
+                                    pack_usb_net_word(driver.usb_net_count, driver.usb_net_mac),
+                                );
+                                send_reply(ep, correlation, reply).is_err()
+                            }
+                            Ok(Request::Poll) => {
+                                let (events, count) = driver.drain_events();
+                                send_reply(ep, correlation, Reply::events(&events[..count]))
+                                    .is_err()
+                            }
+                            Ok(Request::Exit) => {
+                                let _ = send_reply(ep, correlation, Reply::ok());
+                                true
+                            }
+                        }
+                    };
+                    if close_input {
+                        if let Some(done) = input_ep.take() {
+                            let _ = done.close();
+                        }
+                        if block_vmo.is_none() {
+                            break;
+                        }
+                    }
+                }
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {}
+                Err(_) => {
+                    if let Some(dead) = input_ep.take() {
+                        let _ = dead.close();
+                    }
+                    if block_vmo.is_none() {
+                        break;
+                    }
+                }
             }
-            continue;
         }
 
-        let request = match Request::decode(msg.payload()) {
-            Ok(req) => req,
-            Err(_) => {
-                if send_reply(&endpoint, correlation, Reply::error(STATUS_INVALID)).is_err() {
-                    break;
+        if let Some(ep) = block_ep.as_ref() {
+            match ep.receive() {
+                Ok(msg) => {
+                    progressed = true;
+                    let correlation = msg.correlation();
+                    let req = match BlockRequest::decode(msg.payload()) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            if send_block_reply(
+                                ep,
+                                correlation,
+                                BlockReply::error(BLK_STATUS_INVALID),
+                            )
+                            .is_err()
+                            {
+                                if let Some(dead) = block_ep.take() {
+                                    let _ = dead.close();
+                                }
+                                if let Some(v) = block_vmo.take() {
+                                    v.detach();
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    let mut close_block = false;
+                    let reply = match req {
+                        BlockRequest::AttachVmo { handle } => {
+                            if let Some(prev) = block_vmo.take() {
+                                prev.detach();
+                            }
+                            let vmo = Vmo::from_handle(handle);
+                            match vmo.map(true) {
+                                Ok(mapping) => {
+                                    block_vmo = Some(AttachedBlockVmo { vmo, mapping });
+                                    BlockReply::ok()
+                                }
+                                Err(_) => {
+                                    let _ = vmo.close();
+                                    BlockReply::error(BLK_STATUS_INVALID)
+                                }
+                            }
+                        }
+                        BlockRequest::Geometry => {
+                            driver.poll_hotplug();
+                            let sectors = driver.msc_sectors_live();
+                            if sectors > 0 {
+                                BlockReply::geometry(sectors, false)
+                            } else {
+                                BlockReply::error(BLK_STATUS_IO)
+                            }
+                        }
+                        BlockRequest::Read {
+                            sector,
+                            count,
+                            vmo_offset,
+                        } => {
+                            let sectors = driver.msc_sectors_live();
+                            if sectors == 0 {
+                                BlockReply::error(BLK_STATUS_IO)
+                            } else if let Some(ref mut attached) = block_vmo {
+                                if let Some(slice) = attached.mapping.as_mut_slice() {
+                                    match validate_io_range(
+                                        sector,
+                                        count,
+                                        vmo_offset,
+                                        sectors,
+                                        slice.len(),
+                                    ) {
+                                        Ok((start, len)) => match driver.msc_read_sectors(
+                                            sector,
+                                            count,
+                                            &mut slice[start..start + len],
+                                        ) {
+                                            Ok(()) => BlockReply::ok(),
+                                            Err(st) => BlockReply::error(st),
+                                        },
+                                        Err(st) => BlockReply::error(st),
+                                    }
+                                } else {
+                                    BlockReply::error(BLK_STATUS_NO_VMO)
+                                }
+                            } else {
+                                BlockReply::error(BLK_STATUS_NO_VMO)
+                            }
+                        }
+                        BlockRequest::Write {
+                            sector,
+                            count,
+                            vmo_offset,
+                        } => {
+                            let sectors = driver.msc_sectors_live();
+                            if sectors == 0 {
+                                BlockReply::error(BLK_STATUS_IO)
+                            } else if let Some(ref attached) = block_vmo {
+                                let slice = attached.mapping.as_slice();
+                                match validate_io_range(
+                                    sector,
+                                    count,
+                                    vmo_offset,
+                                    sectors,
+                                    slice.len(),
+                                ) {
+                                    Ok((start, len)) => match driver.msc_write_sectors(
+                                        sector,
+                                        count,
+                                        &slice[start..start + len],
+                                    ) {
+                                        Ok(()) => BlockReply::ok(),
+                                        Err(st) => BlockReply::error(st),
+                                    },
+                                    Err(st) => BlockReply::error(st),
+                                }
+                            } else {
+                                BlockReply::error(BLK_STATUS_NO_VMO)
+                            }
+                        }
+                        BlockRequest::Flush => {
+                            if driver.msc_sectors_live() > 0 {
+                                BlockReply::ok()
+                            } else {
+                                BlockReply::error(BLK_STATUS_IO)
+                            }
+                        }
+                        BlockRequest::Exit => {
+                            close_block = true;
+                            BlockReply::ok()
+                        }
+                    };
+                    if send_block_reply(ep, correlation, reply).is_err() || close_block {
+                        if let Some(done) = block_ep.take() {
+                            let _ = done.close();
+                        }
+                        if let Some(v) = block_vmo.take() {
+                            v.detach();
+                        }
+                    }
                 }
-                continue;
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {}
+                Err(_) => {
+                    if let Some(dead) = block_ep.take() {
+                        let _ = dead.close();
+                    }
+                    if let Some(v) = block_vmo.take() {
+                        v.detach();
+                    }
+                }
             }
-        };
+        }
 
-        match request {
-            Request::Info => {
-                driver.poll_all();
-                let reply = Reply::info_full(
-                    driver.device_count(),
-                    driver.keyboard_count(),
-                    driver.pointer_count(),
-                    driver.msc_count,
-                    driver.msc_sectors,
-                    driver.msc_lba0_hash,
-                    pack_usb_net_word(driver.usb_net_count, driver.usb_net_mac),
-                );
-                if send_reply(&endpoint, correlation, reply).is_err() {
+        if input_ep.is_none() && (block_ep.is_none() || block_vmo.is_none()) {
+            break;
+        }
+
+        if !progressed {
+            let mut wait_tokens = [0u64; 2];
+            let mut n = 0usize;
+            if let Some(ep) = input_ep.as_ref() {
+                wait_tokens[n] = ep.token();
+                n += 1;
+            }
+            if let Some(ep) = block_ep.as_ref() {
+                wait_tokens[n] = ep.token();
+                n += 1;
+            }
+            if n == 0 {
+                break;
+            }
+            if sdk_runtime::wait_set(&wait_tokens[..n], IDLE_WAIT_TICKS).is_err() {
+                if n == 1 {
                     break;
                 }
-            }
-            Request::Poll => {
-                let (events, count) = driver.drain_events();
-                if send_reply(&endpoint, correlation, Reply::events(&events[..count])).is_err() {
-                    break;
-                }
-            }
-            Request::Exit => {
-                driver.shutdown();
-                let _ = send_reply(&endpoint, correlation, Reply::ok());
-                let _ = endpoint.close();
-                return 0;
+                // When waiting on both endpoints, re-poll receive() so only the closed
+                // endpoint is retired without terminating the surviving channel.
+                continue;
             }
         }
     }
 
+    if let Some(v) = block_vmo.take() {
+        v.detach();
+    }
+    if let Some(ep) = block_ep.take() {
+        let _ = ep.close();
+    }
+    if let Some(ep) = input_ep.take() {
+        let _ = ep.close();
+    }
     driver.shutdown();
-    let _ = endpoint.close();
     0
 }

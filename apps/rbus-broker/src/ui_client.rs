@@ -27,6 +27,7 @@ pub struct UiInfo {
     pub height: u32,
     pub bpp: u8,
     pub gop: bool,
+    pub gpu_accel: bool,
     pub windows: u64,
     pub blits: u64,
 }
@@ -794,7 +795,8 @@ mod guest {
                 width,
                 height,
                 bpp,
-                gop: reply[4] != 0,
+                gop: (reply[4] & 1) != 0,
+                gpu_accel: (reply[4] & 2) != 0,
                 windows: reply[5],
                 blits: reply[6],
             })

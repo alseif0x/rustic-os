@@ -100,6 +100,11 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             );
+            let gpu_accel = resp
+                .payload
+                .get("gpu_accel")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let windows = resp
                 .payload
                 .get("windows")
@@ -110,7 +115,13 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
                 .get("blits")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let line = format!("ui fb={w}x{h}@{bpp} gop={gop} windows={windows} blits={blits}\n");
+            let line = if gpu_accel {
+                format!(
+                    "ui fb={w}x{h}@{bpp} gop={gop} gpu=virtio-gpu windows={windows} blits={blits}\n"
+                )
+            } else {
+                format!("ui fb={w}x{h}@{bpp} gop={gop} windows={windows} blits={blits}\n")
+            };
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }

@@ -35,6 +35,20 @@ pub const FB_INFO: u64 = 42;
 pub const FB_MAP: u64 = 43;
 pub const IRQ_BIND: u64 = 48;
 pub const IRQ_ACK: u64 = 49;
+/// Capability-gated 8-bit x86 I/O port read restricted strictly to allowlisted legacy PS/2 ports (`0x60`/`0x64`).
+pub const PORT_IN8: u64 = 50;
+/// Capability-gated 8-bit x86 I/O port write restricted strictly to allowlisted legacy PS/2 ports (`0x60`/`0x64`).
+pub const PORT_OUT8: u64 = 51;
+
+/// IBM PC / i8042 PS/2 data port (`0x60`).
+pub const PS2_DATA_PORT: u16 = 0x60;
+/// IBM PC / i8042 PS/2 status/command port (`0x64`).
+pub const PS2_STATUS_PORT: u16 = 0x64;
+
+/// Returns `true` only for allowlisted legacy Ring-3 driver I/O ports (`0x60` and `0x64`).
+pub const fn is_allowed_io_port(port: u16) -> bool {
+    matches!(port, PS2_DATA_PORT | PS2_STATUS_PORT)
+}
 
 /// Maximum concurrent MSI-X interrupt vectors allocated to Ring-3 drivers (IDT `64..=95`).
 pub const MAX_MSIX_VECTORS: usize = 32;

@@ -36,6 +36,9 @@ pub const MAX_DESKTOP_HEIGHT: u32 = 800;
 /// (or [`HeadlessSink`] when no GOP framebuffer is exposed) and mocked in host unit tests.
 pub trait BlitSink {
     fn is_gop(&self) -> bool;
+    fn is_gpu_accel(&self) -> bool {
+        false
+    }
     fn bpp(&self) -> u8;
     fn pitch(&self) -> u32;
     fn fb_width(&self) -> u32;
@@ -43,6 +46,13 @@ pub trait BlitSink {
     fn pixel_format(&self) -> PixelFormat;
     fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]);
     fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]);
+    /// Optional 2D hardware-accelerated present path (e.g. `virtio-gpu-drv`).
+    /// Returns `Some(true)` if the dirty rectangle was presented via GPU 2D acceleration,
+    /// `Some(false)` if rejected, or `None` to fall back to row-wise linear framebuffer blitting.
+    fn present_rect(&mut self, _rect: Rect, _surface: &Surface) -> Option<bool> {
+        None
+    }
+    fn shutdown(&mut self) {}
 }
 
 /// Offscreen software-only sink used when no UEFI GOP framebuffer is present.
@@ -257,12 +267,17 @@ impl<S: BlitSink> CompositorService<S> {
         &self.sink
     }
 
-    /// Number of dirty-rect blit passes pushed to the hardware GOP framebuffer.
+    /// Number of dirty-rect blit passes pushed to the hardware GOP or VirtIO-GPU framebuffer.
     pub fn blits(&self) -> u64 {
         self.blits
     }
 
-    /// Renders pending desktop damage and blits dirty rects into the GOP framebuffer when present.
+    /// Gracefully shuts down any attached hardware display driver sink.
+    pub fn shutdown_sink(&mut self) {
+        self.sink.shutdown();
+    }
+
+    /// Renders pending desktop damage and blits dirty rects into the display sink when present.
     pub fn render_and_blit(&mut self) {
         let (surface, dirty) = self.desktop.render();
         if dirty.is_empty() || !self.sink.is_gop() {
@@ -289,6 +304,12 @@ impl<S: BlitSink> CompositorService<S> {
             else {
                 continue;
             };
+            if let Some(presented) = self.sink.present_rect(vis, surface) {
+                if presented {
+                    blitted_any = true;
+                }
+                continue;
+            }
             let cols = vis.w as usize;
             let x0 = vis.x as usize;
 
@@ -343,11 +364,12 @@ impl<S: BlitSink> CompositorService<S> {
     /// against this service and an optional attached shared VMO slice.
     pub fn dispatch(&mut self, request: Request, vmo: Option<&mut [u8]>) -> Reply {
         match request {
-            Request::Info => Reply::info(
+            Request::Info => Reply::info_with_flags(
                 self.desktop.width(),
                 self.desktop.height(),
                 self.sink.bpp(),
                 self.sink.is_gop(),
+                self.sink.is_gpu_accel(),
                 self.desktop.list_windows().len() as u64,
                 self.blits,
             ),
@@ -1071,7 +1093,7 @@ mod guest {
         hw::Framebuffer,
         ipc::{Endpoint, Message},
         runtime as sdk_runtime,
-        vmo::{Vmo, VmoMapping},
+        vmo::{RIGHT_MAP, RIGHT_READ, Vmo, VmoMapping},
     };
 
     const IDLE_WAIT_TICKS: u64 = 50;
@@ -1081,6 +1103,14 @@ mod guest {
     const INPUT_OP_EXIT: u64 = 4;
     const INPUT_STATUS_OK: u64 = 0;
     const INPUT_RPC_TIMEOUT_TICKS: u64 = 100;
+
+    const GPU_OP_ATTACH_VMO: u64 = 1;
+    const GPU_OP_INFO: u64 = 2;
+    const GPU_OP_PRESENT: u64 = 3;
+    const GPU_OP_EXIT: u64 = 4;
+    const GPU_STATUS_OK: u64 = 0;
+    const GPU_STAGING_PAGES: u64 = 64;
+    const GPU_RPC_TIMEOUT_TICKS: u64 = 250;
 
     struct InputClient {
         endpoint: Endpoint,
@@ -1157,18 +1187,232 @@ mod guest {
         }
     }
 
+    struct VirtioGpuClient {
+        endpoint: Option<Endpoint>,
+        vmo: Option<Vmo>,
+        mapping: Option<VmoMapping>,
+        width: u32,
+        height: u32,
+        stride: u32,
+        next_corr: u64,
+    }
+
+    impl VirtioGpuClient {
+        fn open(gpu_ep: u64) -> Option<Self> {
+            let endpoint = Endpoint::from_bootstrap(gpu_ep);
+            let mut client = Self {
+                endpoint: Some(endpoint),
+                vmo: None,
+                mapping: None,
+                width: 0,
+                height: 0,
+                stride: 0,
+                next_corr: 1,
+            };
+            let Ok(info) = client.rpc([GPU_OP_INFO, 0, 0, 0, 0, 0, 0, 0]) else {
+                client.shutdown_inner();
+                return None;
+            };
+            if info[0] != GPU_STATUS_OK {
+                client.shutdown_inner();
+                return None;
+            }
+            let Ok(width) = u32::try_from(info[1]) else {
+                client.shutdown_inner();
+                return None;
+            };
+            let Ok(height) = u32::try_from(info[2]) else {
+                client.shutdown_inner();
+                return None;
+            };
+            let Ok(stride) = u32::try_from(info[3]) else {
+                client.shutdown_inner();
+                return None;
+            };
+            if width == 0 || height == 0 || stride != width.saturating_mul(4) {
+                client.shutdown_inner();
+                return None;
+            }
+            let Ok(vmo) = Vmo::create(GPU_STAGING_PAGES) else {
+                client.shutdown_inner();
+                return None;
+            };
+            let Ok(mapping) = vmo.map(true) else {
+                let _ = vmo.close();
+                client.shutdown_inner();
+                return None;
+            };
+            let peer_handle = {
+                let Some(ep) = client.endpoint.as_ref() else {
+                    let _ = mapping.unmap();
+                    let _ = vmo.close();
+                    return None;
+                };
+                match vmo.share(ep, RIGHT_READ | RIGHT_MAP) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let _ = mapping.unmap();
+                        let _ = vmo.close();
+                        client.shutdown_inner();
+                        return None;
+                    }
+                }
+            };
+            let vmo_bytes = mapping.len() as u64;
+            client.vmo = Some(vmo);
+            client.mapping = Some(mapping);
+            let Ok(attach) = client.rpc([GPU_OP_ATTACH_VMO, peer_handle, vmo_bytes, 0, 0, 0, 0, 0])
+            else {
+                client.shutdown_inner();
+                return None;
+            };
+            if attach[0] != GPU_STATUS_OK {
+                client.shutdown_inner();
+                return None;
+            }
+            client.width = width;
+            client.height = height;
+            client.stride = stride;
+            Some(client)
+        }
+
+        fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], ()> {
+            let endpoint = self.endpoint.as_ref().ok_or(())?;
+            let corr = self.next_corr;
+            self.next_corr = corr.wrapping_add(1).max(1);
+            let encoded = rt_abi::encode(words);
+            let msg = Message::new(corr, &encoded).map_err(|_| ())?;
+            let deadline = sdk_runtime::clock().saturating_add(GPU_RPC_TIMEOUT_TICKS);
+
+            loop {
+                match endpoint.send(&msg) {
+                    Ok(()) => break,
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        if sdk_runtime::clock() >= deadline {
+                            return Err(());
+                        }
+                        sdk_runtime::wait_set(&[endpoint.token()], 2).map_err(|_| ())?;
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+
+            loop {
+                match endpoint.receive() {
+                    Ok(reply) => {
+                        if reply.correlation() != corr {
+                            return Err(());
+                        }
+                        return rt_abi::decode(reply.payload()).map_err(|_| ());
+                    }
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        if sdk_runtime::clock() >= deadline {
+                            return Err(());
+                        }
+                        sdk_runtime::wait_set(&[endpoint.token()], 2).map_err(|_| ())?;
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+
+        fn present_rect(&mut self, rect: Rect, surface: &Surface) -> bool {
+            if rect.w == 0 || rect.h == 0 || self.endpoint.is_none() {
+                return false;
+            }
+            let row_bytes = (rect.w as usize).saturating_mul(4);
+            let vmo_len = self.mapping.as_ref().map_or(0, VmoMapping::len);
+            if row_bytes == 0 || vmo_len < row_bytes {
+                return false;
+            }
+            let max_rows = (vmo_len / row_bytes).max(1);
+            let surf_w = surface.width() as usize;
+            let pixels = surface.pixels();
+            let x0 = rect.x as usize;
+            let cols = rect.w as usize;
+            let mut y_off = 0usize;
+            while y_off < rect.h as usize {
+                let strip_h = (rect.h as usize - y_off).min(max_rows);
+                {
+                    let Some(mapping) = self.mapping.as_mut() else {
+                        return false;
+                    };
+                    let Some(dst) = mapping.as_mut_slice() else {
+                        return false;
+                    };
+                    for row in 0..strip_h {
+                        let y = rect.y as usize + y_off + row;
+                        let src_start = y * surf_w + x0;
+                        let dst_row_start = row * row_bytes;
+                        for (col, &argb) in pixels[src_start..src_start + cols].iter().enumerate() {
+                            let packed = PixelFormat::BGRX32
+                                .pack_u32(Color::from_argb_u32(argb))
+                                .to_le_bytes();
+                            let off = dst_row_start + col * 4;
+                            dst[off..off + 4].copy_from_slice(&packed);
+                        }
+                    }
+                }
+                let Ok(reply) = self.rpc([
+                    GPU_OP_PRESENT,
+                    rect.x as u64,
+                    (rect.y as usize + y_off) as u64,
+                    u64::from(rect.w),
+                    strip_h as u64,
+                    0,
+                    0,
+                    0,
+                ]) else {
+                    return false;
+                };
+                if reply[0] != GPU_STATUS_OK {
+                    return false;
+                }
+                y_off += strip_h;
+            }
+            true
+        }
+
+        fn shutdown_inner(&mut self) {
+            if self.endpoint.is_some() {
+                let _ = self.rpc([GPU_OP_EXIT, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            if let Some(mapping) = self.mapping.take() {
+                let _ = mapping.unmap();
+            }
+            if let Some(vmo) = self.vmo.take() {
+                let _ = vmo.close();
+            }
+            if let Some(endpoint) = self.endpoint.take() {
+                let _ = endpoint.close();
+            }
+        }
+    }
+
+    impl Drop for VirtioGpuClient {
+        fn drop(&mut self) {
+            self.shutdown_inner();
+        }
+    }
+
     enum GuestSink {
+        VirtioGpu(VirtioGpuClient),
         Gop(Framebuffer),
         Headless,
     }
 
     impl BlitSink for GuestSink {
         fn is_gop(&self) -> bool {
-            matches!(self, Self::Gop(_))
+            matches!(self, Self::Gop(_) | Self::VirtioGpu(_))
+        }
+
+        fn is_gpu_accel(&self) -> bool {
+            matches!(self, Self::VirtioGpu(_))
         }
 
         fn bpp(&self) -> u8 {
             match self {
+                Self::VirtioGpu(_) => 32,
                 Self::Gop(fb) => fb.info().bpp,
                 Self::Headless => 32,
             }
@@ -1176,6 +1420,7 @@ mod guest {
 
         fn pitch(&self) -> u32 {
             match self {
+                Self::VirtioGpu(gpu) => gpu.stride,
                 Self::Gop(fb) => fb.info().pitch,
                 Self::Headless => 0,
             }
@@ -1183,6 +1428,7 @@ mod guest {
 
         fn fb_width(&self) -> u32 {
             match self {
+                Self::VirtioGpu(gpu) => gpu.width,
                 Self::Gop(fb) => fb.info().width,
                 Self::Headless => 0,
             }
@@ -1190,6 +1436,7 @@ mod guest {
 
         fn fb_height(&self) -> u32 {
             match self {
+                Self::VirtioGpu(gpu) => gpu.height,
                 Self::Gop(fb) => fb.info().height,
                 Self::Headless => 0,
             }
@@ -1197,6 +1444,7 @@ mod guest {
 
         fn pixel_format(&self) -> PixelFormat {
             match self {
+                Self::VirtioGpu(_) => PixelFormat::BGRX32,
                 Self::Gop(fb) => {
                     let info = fb.info();
                     PixelFormat {
@@ -1219,6 +1467,19 @@ mod guest {
         fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]) {
             if let Self::Gop(fb) = self {
                 let _ = fb.write_row_bytes(byte_offset, bytes);
+            }
+        }
+
+        fn present_rect(&mut self, rect: Rect, surface: &Surface) -> Option<bool> {
+            match self {
+                Self::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface)),
+                Self::Gop(_) | Self::Headless => None,
+            }
+        }
+
+        fn shutdown(&mut self) {
+            if let Self::VirtioGpu(gpu) = self {
+                gpu.shutdown_inner();
             }
         }
     }
@@ -1303,25 +1564,42 @@ mod guest {
     /// Bootstrap arguments:
     /// - `client_ep`: IPC endpoint connected to `rbus-broker`
     /// - `expected_pid`: kernel PID of `rbus-broker` (`0` disables sender pinning)
-    /// - `input_ep`: optional private IPC endpoint connected to `virtio-input-drv` (`0` if absent)
-    pub fn run(client_ep: u64, expected_pid: u64, input_ep: u64) -> u64 {
+    /// - `packed_driver_eps`: low 32 bits = optional private IPC endpoint connected to input driver
+    ///   (`0` if absent); high 32 bits = optional private IPC endpoint connected to `virtio-gpu-drv`
+    ///   (`0` to use UEFI GOP / headless)
+    pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
+        let input_ep = packed_driver_eps & 0xFFFF_FFFF;
+        let gpu_ep = packed_driver_eps >> 32;
         if client_ep == 0 {
             if input_ep != 0 {
                 let _ = Endpoint::from_bootstrap(input_ep).close();
             }
+            if gpu_ep != 0 {
+                let _ = Endpoint::from_bootstrap(gpu_ep).close();
+            }
             return 1;
         }
         let client = Endpoint::from_bootstrap(client_ep);
-        let (width, height, sink) = match Framebuffer::open() {
-            Ok(fb) => {
-                let info = fb.info();
-                (
-                    info.width.min(MAX_DESKTOP_WIDTH),
-                    info.height.min(MAX_DESKTOP_HEIGHT),
-                    GuestSink::Gop(fb),
-                )
+        let (width, height, sink) = if gpu_ep != 0
+            && let Some(gpu) = VirtioGpuClient::open(gpu_ep)
+        {
+            (
+                gpu.width.min(MAX_DESKTOP_WIDTH),
+                gpu.height.min(MAX_DESKTOP_HEIGHT),
+                GuestSink::VirtioGpu(gpu),
+            )
+        } else {
+            match Framebuffer::open() {
+                Ok(fb) => {
+                    let info = fb.info();
+                    (
+                        info.width.min(MAX_DESKTOP_WIDTH),
+                        info.height.min(MAX_DESKTOP_HEIGHT),
+                        GuestSink::Gop(fb),
+                    )
+                }
+                Err(_) => (640, 480, GuestSink::Headless),
             }
-            Err(_) => (640, 480, GuestSink::Headless),
         };
 
         let mut service = CompositorService::new(width, height, sink);
@@ -1417,6 +1695,7 @@ mod guest {
                     if let Some(input) = input_client.take() {
                         input.shutdown();
                     }
+                    service.shutdown_sink();
                     let _ = send_reply(&client, correlation, Reply::ok());
                     break;
                 }
@@ -1433,6 +1712,7 @@ mod guest {
         if let Some(input) = input_client.take() {
             input.shutdown();
         }
+        service.shutdown_sink();
         if let Some(attached) = vmo_state.take() {
             attached.detach();
         }
@@ -2351,5 +2631,101 @@ mod tests {
         assert_eq!(win.tree.focused_node(), Some(11));
         assert_eq!(win.tree.get(10).unwrap().value, "alice");
         assert_eq!(win.tree.get(11).unwrap().value, "a");
+    }
+
+    struct MockVirtioGpuSink {
+        width: u32,
+        height: u32,
+        presented: Vec<Rect>,
+        row_writes: usize,
+        shut_down: bool,
+    }
+
+    impl MockVirtioGpuSink {
+        fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                presented: Vec::new(),
+                row_writes: 0,
+                shut_down: false,
+            }
+        }
+    }
+
+    impl BlitSink for MockVirtioGpuSink {
+        fn is_gop(&self) -> bool {
+            true
+        }
+
+        fn is_gpu_accel(&self) -> bool {
+            true
+        }
+
+        fn bpp(&self) -> u8 {
+            32
+        }
+
+        fn pitch(&self) -> u32 {
+            self.width * 4
+        }
+
+        fn fb_width(&self) -> u32 {
+            self.width
+        }
+
+        fn fb_height(&self) -> u32 {
+            self.height
+        }
+
+        fn pixel_format(&self) -> PixelFormat {
+            PixelFormat::BGRX32
+        }
+
+        fn write_row_u32(&mut self, _byte_offset: usize, _pixels: &[u32]) {
+            self.row_writes += 1;
+        }
+
+        fn write_row_bytes(&mut self, _byte_offset: usize, _bytes: &[u8]) {
+            self.row_writes += 1;
+        }
+
+        fn present_rect(&mut self, rect: Rect, surface: &Surface) -> Option<bool> {
+            assert_eq!(surface.width(), self.width);
+            assert_eq!(surface.height(), self.height);
+            self.presented.push(rect);
+            Some(true)
+        }
+
+        fn shutdown(&mut self) {
+            self.shut_down = true;
+        }
+    }
+
+    #[test]
+    fn virtio_gpu_2d_accelerated_sink_presents_dirty_rects_and_reports_gpu_accel() {
+        let mut svc = CompositorService::new(800, 600, MockVirtioGpuSink::new(800, 600));
+        assert_eq!(svc.blits(), 1);
+        assert_eq!(svc.sink().row_writes, 0);
+        assert_eq!(svc.sink().presented.len(), 1);
+        assert_eq!(svc.sink().presented[0], Rect::new(0, 0, 800, 600));
+
+        // Request::Info reports bit 0 (hardware display) | bit 1 (VirtIO-GPU 2D acceleration) = 3.
+        let info = svc.dispatch(Request::Info, None);
+        assert_eq!(info.status, UI_STATUS_OK);
+        assert_eq!(info.w1, 800);
+        assert_eq!(info.w2, 600);
+        assert_eq!(info.w3, 32);
+        assert_eq!(info.w4, 3);
+        assert_eq!(info.w6, 1);
+
+        // Moving pointer triggers an accelerated dirty-rect present without row-wise GOP writes.
+        svc.handle_raw_evdev(rustic_ui::EV_REL, rustic_ui::REL_X, 24);
+        assert!(svc.blits() >= 2);
+        assert_eq!(svc.sink().row_writes, 0);
+        assert!(svc.sink().presented.len() >= 2);
+
+        svc.shutdown_sink();
+        assert!(svc.sink().shut_down);
     }
 }

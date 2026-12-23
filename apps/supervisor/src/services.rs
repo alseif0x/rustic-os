@@ -29,6 +29,7 @@ use rustic_sdk::{
 const SHUTDOWN_GRACE_TICKS: u64 = 200;
 const VFS_SHUTDOWN_GRACE_TICKS: u64 = 400;
 const PROBE_TIMEOUT_TICKS: u64 = 200;
+const USB_HOTPLUG_POLL_TICKS: u64 = 100;
 const MAX_JOBS: usize = 12;
 
 /// 64-byte IPC wire opcodes used for startup probing of optional drivers.
@@ -40,6 +41,7 @@ const VSOCK_OP_EXIT: u64 = 5;
 const RNG_OP_EXIT: u64 = 4;
 const NET_OP_EXIT: u64 = 5;
 const INPUT_OP_EXIT: u64 = 4;
+const GPU_OP_EXIT: u64 = 4;
 const SND_OP_EXIT: u64 = 4;
 const LLM_VSOCK_PORT: u64 = 11434;
 
@@ -47,6 +49,14 @@ struct InputDriverProbe {
     pid: u64,
     driver_id: u64,
     sup_ep: u64,
+    usb_block_ep: Option<u64>,
+}
+
+struct UsbStorageHandle {
+    pid: u64,
+    ctrl_ep: Option<Endpoint>,
+    block_ep: Option<u64>,
+    last_poll_tick: u64,
 }
 
 struct NetStack {
@@ -60,6 +70,7 @@ struct VfsStack {
     blk_pid: u64,
     root_driver_id: u64,
     fat_blk_pid: Option<u64>,
+    usb_blk_pid: Option<u64>,
     vfs_pid: u64,
     client: VfsClient,
 }
@@ -117,6 +128,8 @@ struct RuntimeControl<'a> {
     rbus: &'a mut Option<RBusStack>,
     net_pids: Option<(u64, u64, u64)>,
     input_drv_pid: Option<u64>,
+    gpu_drv_pid: Option<u64>,
+    usb_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
     llm_drv_pid: Option<u64>,
     services: ServiceEndpoints,
@@ -132,6 +145,11 @@ impl RuntimeControl<'_> {
             shell_pid: self.shell_pid,
             blk_pid: self.vfs.as_ref().map(|v| v.blk_pid),
             fat_blk_pid: self.vfs.as_ref().and_then(|v| v.fat_blk_pid),
+            usb_blk_pid: self
+                .vfs
+                .as_ref()
+                .and_then(|v| v.usb_blk_pid)
+                .or(self.usb_drv_pid),
             vfs_pid: self.vfs.as_ref().map(|v| v.vfs_pid),
             rbus_pid: (self.services.rbus_pid != 0).then_some(self.services.rbus_pid),
             vsock_pid: (self.services.vsock_pid != 0).then_some(self.services.vsock_pid),
@@ -142,6 +160,7 @@ impl RuntimeControl<'_> {
             compositor_pid: (self.services.compositor_pid != 0)
                 .then_some(self.services.compositor_pid),
             input_drv_pid: self.input_drv_pid,
+            gpu_drv_pid: self.gpu_drv_pid,
             audio_drv_pid: self.audio_drv_pid,
             llm_drv_pid: self.llm_drv_pid,
         };
@@ -555,6 +574,8 @@ fn driver_short_name(driver_id: u64) -> &'static str {
         abi::HDA_DRV => "hda-drv",
         abi::VIRTIO_INPUT_DRV => "virtio-input-drv",
         abi::XHCI_DRV => "xhci-drv",
+        abi::PS2_DRV => "ps2-drv",
+        abi::VIRTIO_GPU_DRV => "virtio-gpu-drv",
         _ => "none",
     }
 }
@@ -788,14 +809,45 @@ pub fn run() -> u64 {
     let mut rbus = vfs.as_mut().and_then(|stack| start_rbus_broker(me, stack));
     let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
     let net = rbus.as_mut().and_then(|broker| start_net_stack(me, broker));
+    let mut usb_storage: Option<UsbStorageHandle> = None;
     let comp_stack = rbus.as_mut().and_then(|broker| {
-        let input_drv = start_input_driver(me);
+        let mut input_drv = start_input_driver(me);
         let input_drv_id = input_drv.as_ref().map(|p| p.driver_id);
-        start_compositor(me, broker, input_drv).map(|(c, inp)| (c, inp, input_drv_id))
+        let input_usb_ep = input_drv.as_mut().and_then(|p| p.usb_block_ep.take());
+        let gpu_drv = start_gpu_driver(me);
+        match start_compositor(me, broker, input_drv, gpu_drv) {
+            Some((c, inp, gpu)) => {
+                if let (Some(inp_pid), Some(blk_ep)) = (inp, input_usb_ep) {
+                    usb_storage = Some(UsbStorageHandle {
+                        pid: inp_pid,
+                        ctrl_ep: None,
+                        block_ep: Some(blk_ep),
+                        last_poll_tick: 0,
+                    });
+                } else if let Some(blk_ep) = input_usb_ep {
+                    let ep = Endpoint::from_bootstrap(blk_ep);
+                    send_driver_exit(&ep, BLK_OP_EXIT);
+                    let _ = ep.close();
+                }
+                Some((c, inp, gpu, input_drv_id))
+            }
+            None => {
+                if let Some(blk_ep) = input_usb_ep {
+                    let ep = Endpoint::from_bootstrap(blk_ep);
+                    send_driver_exit(&ep, BLK_OP_EXIT);
+                    let _ = ep.close();
+                }
+                None
+            }
+        }
     });
-    let compositor_pid = comp_stack.map(|(comp, _, _)| comp);
-    let input_drv_pid = comp_stack.and_then(|(_, inp, _)| inp);
-    let input_drv_id = comp_stack.and_then(|(_, _, id)| id);
+    let compositor_pid = comp_stack.map(|(comp, _, _, _)| comp);
+    let input_drv_pid = comp_stack.and_then(|(_, inp, _, _)| inp);
+    let gpu_drv_pid = comp_stack.and_then(|(_, _, gpu, _)| gpu);
+    let input_drv_id = comp_stack.and_then(|(_, _, _, id)| id);
+    if usb_storage.is_none() && vfs.is_some() && rbus.is_some() {
+        usb_storage = start_usb_storage_driver(me);
+    }
     let audio_started = rbus
         .as_mut()
         .and_then(|broker| start_audio_driver(me, broker));
@@ -821,31 +873,35 @@ pub fn run() -> u64 {
     }
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
+        let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
             mcp,
             net,
             compositor_pid,
-            input_drv_pid,
+            input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            gpu_drv_pid,
             audio_drv_pid,
             llm_drv_pid,
         );
-        shutdown_vfs_stack(vfs);
+        shutdown_vfs_stack(vfs, usb_storage);
         return 2;
     };
     let shell_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
+        let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
             mcp,
             net,
             compositor_pid,
-            input_drv_pid,
+            input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            gpu_drv_pid,
             audio_drv_pid,
             llm_drv_pid,
         );
-        shutdown_vfs_stack(vfs);
+        shutdown_vfs_stack(vfs, usb_storage);
         return 3;
     };
     let (supervisor_token, shell_token) = (pair[0], pair[1]);
@@ -889,16 +945,18 @@ pub fn run() -> u64 {
         let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
         let _ = channel.close();
         kill_and_reap(shell_pid);
+        let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
             mcp,
             net,
             compositor_pid,
-            input_drv_pid,
+            input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            gpu_drv_pid,
             audio_drv_pid,
             llm_drv_pid,
         );
-        shutdown_vfs_stack(vfs);
+        shutdown_vfs_stack(vfs, usb_storage);
         return 4;
     }
 
@@ -918,6 +976,16 @@ pub fn run() -> u64 {
             &mut desktop_session,
         );
     }
+    if let Some(vfs_stack) = vfs.as_mut() {
+        poll_usb_hotplug(
+            me,
+            &mut usb_storage,
+            vfs_stack,
+            rbus.as_mut(),
+            compositor_pid.is_some(),
+            true,
+        );
+    }
     let shutdown_action = serve(
         me,
         shell_pid,
@@ -926,6 +994,8 @@ pub fn run() -> u64 {
         &mut rbus,
         net_pids,
         input_drv_pid,
+        gpu_drv_pid,
+        &mut usb_storage,
         audio_drv_pid,
         llm_drv_pid,
         services,
@@ -942,6 +1012,8 @@ pub fn run() -> u64 {
         net,
         compositor_pid,
         input_drv_pid,
+        gpu_drv_pid,
+        usb_storage,
         audio_drv_pid,
         llm_drv_pid,
         vfs,
@@ -1162,6 +1234,7 @@ fn mount_primary_vfs_on_driver(
         blk_pid,
         root_driver_id: driver_id,
         fat_blk_pid: None,
+        usb_blk_pid: None,
         vfs_pid,
         client,
     })
@@ -1296,11 +1369,9 @@ fn start_rbus_broker(me: u64, vfs: &mut VfsStack) -> Option<RBusStack> {
     Some(RBusStack { rbus_pid, client })
 }
 
-fn probe_driver_info(endpoint: &Endpoint, driver_pid: u64) -> bool {
+fn probe_driver_info_words(endpoint: &Endpoint, driver_pid: u64) -> Option<[u64; 8]> {
     let req = abi::encode([DRIVER_OP_INFO, 0, 0, 0, 0, 0, 0, 0]);
-    let Ok(msg) = Message::new(1, &req) else {
-        return false;
-    };
+    let msg = Message::new(1, &req).ok()?;
     let deadline = runtime::clock().saturating_add(PROBE_TIMEOUT_TICKS);
 
     loop {
@@ -1308,13 +1379,13 @@ fn probe_driver_info(endpoint: &Endpoint, driver_pid: u64) -> bool {
             Ok(()) => break,
             Err(Error::Ipc(ipc::Error::WouldBlock)) => {
                 if runtime::clock() >= deadline {
-                    return false;
+                    return None;
                 }
                 if runtime::wait_set(&[endpoint.token()], 10).is_err() {
-                    return false;
+                    return None;
                 }
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
 
@@ -1322,24 +1393,26 @@ fn probe_driver_info(endpoint: &Endpoint, driver_pid: u64) -> bool {
         match endpoint.receive() {
             Ok(reply) => {
                 if reply.correlation() != 1 || reply.sender() != driver_pid {
-                    return false;
+                    return None;
                 }
-                let Ok(words) = abi::decode(reply.payload()) else {
-                    return false;
-                };
-                return words[0] == DRIVER_STATUS_OK;
+                let words = abi::decode(reply.payload()).ok()?;
+                return (words[0] == DRIVER_STATUS_OK).then_some(words);
             }
             Err(Error::Ipc(ipc::Error::WouldBlock)) => {
                 if runtime::clock() >= deadline {
-                    return false;
+                    return None;
                 }
                 if runtime::wait_set(&[endpoint.token()], 10).is_err() {
-                    return false;
+                    return None;
                 }
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
+}
+
+fn probe_driver_info(endpoint: &Endpoint, driver_pid: u64) -> bool {
+    probe_driver_info_words(endpoint, driver_pid).is_some()
 }
 
 fn send_driver_exit(endpoint: &Endpoint, exit_op: u64) {
@@ -1639,7 +1712,7 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
 }
 
 fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
-    for driver_id in [abi::VIRTIO_INPUT_DRV, abi::XHCI_DRV] {
+    for driver_id in [abi::VIRTIO_INPUT_DRV, abi::XHCI_DRV, abi::PS2_DRV] {
         let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
             continue;
         };
@@ -1650,43 +1723,218 @@ fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
         };
         let (sup_ep, drv_ep) = (pair[0], pair[1]);
 
+        let (sup_blk_ep, drv_blk_ep) = if driver_id == abi::XHCI_DRV {
+            match runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) {
+                Ok(bpair) => (Some(bpair[0]), bpair[1]),
+                Err(_) => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+
         // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
         // the private endpoint exclusively to `compositor`.
-        if runtime::control([abi::START, input_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+        if runtime::control([abi::START, input_pid, drv_ep, 0, drv_blk_ep, 0, 0, 0]).is_err() {
             let _ = Endpoint::from_bootstrap(sup_ep).close();
+            if let Some(bep) = sup_blk_ep {
+                let _ = Endpoint::from_bootstrap(bep).close();
+            }
             kill_and_reap(input_pid);
             continue;
         }
 
         let probe_ep = Endpoint::from_bootstrap(sup_ep);
-        if probe_driver_info(&probe_ep, input_pid) {
+        if let Some(words) = probe_driver_info_words(&probe_ep, input_pid)
+            && words[1] > 0
+        {
             return Some(InputDriverProbe {
                 pid: input_pid,
                 driver_id,
                 sup_ep,
+                usb_block_ep: sup_blk_ep,
             });
         }
+        send_driver_exit(&probe_ep, INPUT_OP_EXIT);
         let _ = probe_ep.close();
+        if let Some(bep) = sup_blk_ep {
+            let _ = Endpoint::from_bootstrap(bep).close();
+        }
         reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
     }
     None
+}
+
+fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
+    let Ok(spawned) = runtime::control([abi::SPAWN, abi::XHCI_DRV, 0, 0, 0, 0, 0, 0]) else {
+        return None;
+    };
+    let xhci_pid = spawned[0];
+    let Ok(ctrl_pair) = runtime::control([abi::CONNECT, me, xhci_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(xhci_pid);
+        return None;
+    };
+    let (sup_ctrl_ep, drv_ctrl_ep) = (ctrl_pair[0], ctrl_pair[1]);
+    let Ok(blk_pair) = runtime::control([abi::CONNECT, me, xhci_pid, 0, 0, 0, 0, 0]) else {
+        let _ = Endpoint::from_bootstrap(sup_ctrl_ep).close();
+        kill_and_reap(xhci_pid);
+        return None;
+    };
+    let (sup_blk_ep, drv_blk_ep) = (blk_pair[0], blk_pair[1]);
+
+    if runtime::control([abi::START, xhci_pid, drv_ctrl_ep, 0, drv_blk_ep, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ctrl_ep).close();
+        let _ = Endpoint::from_bootstrap(sup_blk_ep).close();
+        kill_and_reap(xhci_pid);
+        return None;
+    }
+
+    let ctrl_ep = Endpoint::from_bootstrap(sup_ctrl_ep);
+    if probe_driver_info_words(&ctrl_ep, xhci_pid).is_some() {
+        return Some(UsbStorageHandle {
+            pid: xhci_pid,
+            ctrl_ep: Some(ctrl_ep),
+            block_ep: Some(sup_blk_ep),
+            last_poll_tick: 0,
+        });
+    }
+    let _ = ctrl_ep.close();
+    let _ = Endpoint::from_bootstrap(sup_blk_ep).close();
+    reap_with_grace(xhci_pid, SHUTDOWN_GRACE_TICKS);
+    None
+}
+
+fn poll_usb_hotplug(
+    me: u64,
+    usb_storage: &mut Option<UsbStorageHandle>,
+    vfs: &mut VfsStack,
+    rbus: Option<&mut RBusStack>,
+    notify_desktop: bool,
+    force: bool,
+) {
+    let Some(usb) = usb_storage.as_mut() else {
+        return;
+    };
+    let Some(sup_blk_ep) = usb.block_ep else {
+        return;
+    };
+    let now = runtime::clock();
+    if !force && now.saturating_sub(usb.last_poll_tick) < USB_HOTPLUG_POLL_TICKS {
+        return;
+    }
+    usb.last_poll_tick = now;
+
+    let probe_ep = Endpoint::from_bootstrap(sup_blk_ep);
+    let Some(sectors) = probe_blk_geometry(&probe_ep, usb.pid) else {
+        return;
+    };
+
+    let _ = vfs.client.mkdir("/mnt");
+    let _ = vfs.client.mkdir("/mnt/usb");
+
+    let Ok(moved) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_blk_ep,
+        vfs.vfs_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        return;
+    };
+    usb.block_ep = None;
+    let vfs_usb_ep = moved[0];
+
+    if vfs
+        .client
+        .mount_fat32(vfs_usb_ep, usb.pid, "/mnt/usb")
+        .is_ok()
+    {
+        vfs.usb_blk_pid = Some(usb.pid);
+        if notify_desktop && let Some(rbus_stack) = rbus {
+            let kib = sectors / 2;
+            let size_label = if kib >= 1024 {
+                format!("{} MiB", kib / 1024)
+            } else {
+                format!("{kib} KiB")
+            };
+            let req = CallRequest {
+                service: String::from("ui"),
+                action: String::from("notify"),
+                resource: String::from("service:ui"),
+                args: vec![
+                    (
+                        String::from("title"),
+                        Value::Str(String::from("USB Drive Mounted")),
+                    ),
+                    (
+                        String::from("body"),
+                        Value::Str(format!("/mnt/usb ({size_label} FAT32 ready)")),
+                    ),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus_stack.client.call(&req);
+        }
+    }
 }
 
 fn teardown_input_probe(probe: InputDriverProbe) {
     let ep = Endpoint::from_bootstrap(probe.sup_ep);
     send_driver_exit(&ep, INPUT_OP_EXIT);
     let _ = ep.close();
+    if let Some(bep) = probe.usb_block_ep {
+        let _ = Endpoint::from_bootstrap(bep).close();
+    }
     reap_with_grace(probe.pid, SHUTDOWN_GRACE_TICKS);
+}
+
+fn start_gpu_driver(me: u64) -> Option<(u64, u64)> {
+    let Ok(spawned) = runtime::control([abi::SPAWN, abi::VIRTIO_GPU_DRV, 0, 0, 0, 0, 0, 0]) else {
+        return None;
+    };
+    let gpu_pid = spawned[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, gpu_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(gpu_pid);
+        return None;
+    };
+    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+    if runtime::control([abi::START, gpu_pid, drv_ep, 0, 0, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        kill_and_reap(gpu_pid);
+        return None;
+    }
+    let probe_ep = Endpoint::from_bootstrap(sup_ep);
+    if probe_driver_info(&probe_ep, gpu_pid) {
+        return Some((gpu_pid, sup_ep));
+    }
+    let _ = probe_ep.close();
+    reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
+    None
+}
+
+fn teardown_gpu_probe(gpu_pid: u64, sup_ep: u64) {
+    let ep = Endpoint::from_bootstrap(sup_ep);
+    send_driver_exit(&ep, GPU_OP_EXIT);
+    let _ = ep.close();
+    reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
 }
 
 fn start_compositor(
     me: u64,
     rbus: &mut RBusStack,
     input_drv: Option<InputDriverProbe>,
-) -> Option<(u64, Option<u64>)> {
+    gpu_drv: Option<(u64, u64)>,
+) -> Option<(u64, Option<u64>, Option<u64>)> {
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::COMPOSITOR, 0, 0, 0, 0, 0, 0]) else {
         if let Some(probe) = input_drv {
             teardown_input_probe(probe);
+        }
+        if let Some((gpu_pid, sup_ep)) = gpu_drv {
+            teardown_gpu_probe(gpu_pid, sup_ep);
         }
         return None;
     };
@@ -1694,6 +1942,9 @@ fn start_compositor(
     let Ok(pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, comp_pid, 0, 0, 0, 0, 0]) else {
         if let Some(probe) = input_drv {
             teardown_input_probe(probe);
+        }
+        if let Some((gpu_pid, sup_ep)) = gpu_drv {
+            teardown_gpu_probe(gpu_pid, sup_ep);
         }
         kill_and_reap(comp_pid);
         return None;
@@ -1720,12 +1971,34 @@ fn start_compositor(
         None => (0, None),
     };
 
+    let (comp_gpu_ep, gpu_drv_pid) = match gpu_drv {
+        Some((gpu_pid, sup_ep)) => match runtime::control([
+            abi::MOVE_ENDPOINT,
+            me,
+            sup_ep,
+            comp_pid,
+            u64::from(ipc::READ | ipc::WRITE),
+            0,
+            0,
+            0,
+        ]) {
+            Ok(moved) => (moved[0], Some(gpu_pid)),
+            Err(_) => {
+                teardown_gpu_probe(gpu_pid, sup_ep);
+                (0, None)
+            }
+        },
+        None => (0, None),
+    };
+
+    let packed_driver_eps = (comp_gpu_ep << 32) | (comp_input_ep & 0xFFFF_FFFF);
+
     if runtime::control([
         abi::START,
         comp_pid,
         comp_ep,
         rbus.rbus_pid,
-        comp_input_ep,
+        packed_driver_eps,
         0,
         0,
         0,
@@ -1743,6 +2016,9 @@ fn start_compositor(
             0,
         ]);
         kill_and_reap(comp_pid);
+        if let Some(gpu_pid) = gpu_drv_pid {
+            reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
+        }
         if let Some(inp_pid) = input_drv_pid {
             reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
         }
@@ -1777,13 +2053,16 @@ fn start_compositor(
             0,
         ]);
         kill_and_reap(comp_pid);
+        if let Some(gpu_pid) = gpu_drv_pid {
+            reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
+        }
         if let Some(inp_pid) = input_drv_pid {
             reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
         }
         return None;
     }
 
-    Some((comp_pid, input_drv_pid))
+    Some((comp_pid, input_drv_pid, gpu_drv_pid))
 }
 
 fn start_audio_driver(me: u64, rbus: &mut RBusStack) -> Option<(u64, u64)> {
@@ -1985,19 +2264,21 @@ fn start_llm_bridge(me: u64, rbus: &mut RBusStack) -> Option<u64> {
     Some(llm_pid)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shutdown_rbus_mcp_and_net(
     rbus: Option<RBusStack>,
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
     input_drv_pid: Option<u64>,
+    gpu_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
     llm_drv_pid: Option<u64>,
 ) {
     // Drop supervisor's primary admin `RBusClient` first so `rbus-broker` closes every
     // client endpoint (signaling `mcp-adapter` to send `OP_EXIT` to `virtio-vsock-drv`),
     // sends `OP_EXIT` to `net-srv` (cascading to `virtio-net-drv` & `virtio-rng-drv`),
-    // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` to `virtio-input-drv`
+    // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` and `GPU_OP_EXIT`
     // and releasing its GOP framebuffer cleanly), sends `SND_OP_EXIT` to `virtio-snd-drv`,
     // sends `OP_EXIT` to the dedicated `virtio-vsock-drv` LLM bridge,
     // drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
@@ -2013,6 +2294,9 @@ fn shutdown_rbus_mcp_and_net(
     }
     if let Some(comp_pid) = compositor_pid {
         reap_with_grace(comp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(gpu_pid) = gpu_drv_pid {
+        reap_with_grace(gpu_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
     if let Some(inp_pid) = input_drv_pid {
         reap_with_grace(inp_pid, VFS_SHUTDOWN_GRACE_TICKS);
@@ -2034,26 +2318,53 @@ fn shutdown_rbus_mcp_and_net(
     }
 }
 
-fn shutdown_vfs_stack(vfs: Option<VfsStack>) {
-    let Some(VfsStack {
+fn shutdown_vfs_stack(vfs: Option<VfsStack>, usb_storage: Option<UsbStorageHandle>) {
+    let mut usb_pid_to_reap = usb_storage.as_ref().map(|u| u.pid);
+    if let Some(ref usb) = usb_storage
+        && let Some(unmounted_ep) = usb.block_ep
+    {
+        let ep = Endpoint::from_bootstrap(unmounted_ep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
+    }
+    if let Some(VfsStack {
         blk_pid,
         root_driver_id: _,
         fat_blk_pid,
+        usb_blk_pid,
         vfs_pid,
         client,
     }) = vfs
-    else {
-        return;
-    };
-    // Dropping the primary bootstrap VFS client closes its endpoint, triggering `vfs-srv`
-    // to sync all mounts (`/` and optional `/mnt/fat`), send `OP_EXIT` to all attached
-    // block drivers, and exit cleanly.
-    drop(client);
-    reap_with_grace(vfs_pid, VFS_SHUTDOWN_GRACE_TICKS);
-    if let Some(fat_pid) = fat_blk_pid {
-        reap_with_grace(fat_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    {
+        if usb_pid_to_reap.is_none() {
+            usb_pid_to_reap = usb_blk_pid;
+        }
+        // Dropping the primary bootstrap VFS client closes its endpoint, triggering `vfs-srv`
+        // to sync all mounts (`/`, `/mnt/fat`, `/mnt/usb`), send `OP_EXIT` to all attached
+        // block drivers, and exit cleanly.
+        drop(client);
+        reap_with_grace(vfs_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        if let Some(UsbStorageHandle {
+            ctrl_ep: Some(ep), ..
+        }) = usb_storage
+        {
+            send_driver_exit(&ep, INPUT_OP_EXIT);
+            let _ = ep.close();
+        }
+        if let Some(usb_pid) = usb_pid_to_reap {
+            reap_with_grace(usb_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        }
+        if let Some(fat_pid) = fat_blk_pid {
+            reap_with_grace(fat_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        }
+        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    } else if let Some(usb) = usb_storage {
+        if let Some(ep) = usb.ctrl_ep {
+            send_driver_exit(&ep, INPUT_OP_EXIT);
+            let _ = ep.close();
+        }
+        reap_with_grace(usb.pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
-    reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2065,6 +2376,8 @@ fn serve(
     rbus: &mut Option<RBusStack>,
     net_pids: Option<(u64, u64, u64)>,
     input_drv_pid: Option<u64>,
+    gpu_drv_pid: Option<u64>,
+    usb_storage: &mut Option<UsbStorageHandle>,
     audio_drv_pid: Option<u64>,
     llm_drv_pid: Option<u64>,
     services: ServiceEndpoints,
@@ -2105,6 +2418,8 @@ fn serve(
                             rbus,
                             net_pids,
                             input_drv_pid,
+                            gpu_drv_pid,
+                            usb_drv_pid: usb_storage.as_ref().map(|u| u.pid),
                             audio_drv_pid,
                             llm_drv_pid,
                             services,
@@ -2173,6 +2488,16 @@ fn serve(
                         return power_action;
                     }
                     update_taskbar_status(rbus_stack, desktop_session, false);
+                }
+                if let Some(vfs_stack) = vfs.as_mut() {
+                    poll_usb_hotplug(
+                        me,
+                        usb_storage,
+                        vfs_stack,
+                        rbus.as_mut(),
+                        services.compositor_pid != 0,
+                        false,
+                    );
                 }
                 let wait_ticks = if gui_input_live { 10 } else { 20 };
                 if matches!(
@@ -3426,6 +3751,8 @@ fn shutdown(
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
     input_drv_pid: Option<u64>,
+    gpu_drv_pid: Option<u64>,
+    usb_storage: Option<UsbStorageHandle>,
     audio_drv_pid: Option<u64>,
     llm_drv_pid: Option<u64>,
     vfs: Option<VfsStack>,
@@ -3458,16 +3785,18 @@ fn shutdown(
         kill_and_reap(job.pid);
     }
 
+    let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
     shutdown_rbus_mcp_and_net(
         rbus,
         mcp,
         net,
         compositor_pid,
-        input_drv_pid,
+        input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+        gpu_drv_pid,
         audio_drv_pid,
         llm_drv_pid,
     );
-    shutdown_vfs_stack(vfs);
+    shutdown_vfs_stack(vfs, usb_storage);
     reap_remaining(me);
     let control_op = match action {
         ShutdownAction::Exit => abi::SHUTDOWN,
