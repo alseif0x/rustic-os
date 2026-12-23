@@ -28,7 +28,8 @@ pub use crate::dhcp::{
     parse_dhcp_reply,
 };
 pub use crate::dns::{
-    DNS_PORT, build_a_query, build_aaaa_query, parse_a_response, parse_aaaa_response,
+    DNS_PORT, build_a_query, build_aaaa_query, parse_a_response, parse_a_response_with_ttl,
+    parse_aaaa_response,
 };
 pub use crate::error::NetError;
 pub use crate::frame::{

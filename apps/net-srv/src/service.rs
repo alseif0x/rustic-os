@@ -5,6 +5,7 @@
 //! egress-checked redirects, plus the Ring-3 IPC event loop.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -14,7 +15,7 @@ use rustic_net::{
     CookieJar, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER, DHCP_SERVER_PORT, DhcpLease, EgressPolicy,
     EgressRule, HttpMethod, HttpRequest, HttpResponse, NetConfig, NetError, NetStack, NtpResponse,
     NtpTimestamp, Protocol, TcpState, build_a_query, build_dhcp_discover, build_dhcp_request,
-    build_sntp_request, encode_http_request, parse_a_response, parse_dhcp_reply,
+    build_sntp_request, encode_http_request, parse_a_response_with_ttl, parse_dhcp_reply,
     parse_http_response_streaming, parse_sntp_response, resolve_redirect_with_ip,
 };
 
@@ -47,9 +48,18 @@ const TLS_HANDSHAKE_TIMEOUT_TICKS: u64 = 500;
 const HTTP_RESPONSE_TIMEOUT_TICKS: u64 = 500;
 const MAX_REDIRECTS: usize = 5;
 const MAX_DNS_CACHE_ENTRIES: usize = 64;
+const MIN_DNS_TTL_SECS: u32 = 5;
+const MAX_DNS_TTL_SECS: u32 = 3600;
+const TICKS_PER_SEC: u64 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DnsCacheEntry {
+    ip: [u8; 4],
+    expires_tick: u64,
+}
 
 /// Core network service state machine owning `NetStack`, `EgressPolicy`, trust anchors,
-/// DNS cache, and driver transports.
+/// TTL-bounded DNS cache, and driver transports.
 pub struct NetService<N: NicTransport, R: RngTransport, C: ClockSource> {
     nic: N,
     rng: R,
@@ -58,7 +68,8 @@ pub struct NetService<N: NicTransport, R: RngTransport, C: ClockSource> {
     policy: EgressPolicy,
     trust_anchors_der: Vec<Vec<u8>>,
     now_unix_secs: i64,
-    dns_cache: BTreeMap<String, [u8; 4]>,
+    dns_cache: BTreeMap<String, DnsCacheEntry>,
+    dns_cache_hits: u64,
     cookies: CookieJar,
     dns_server: [u8; 4],
     dhcp_acquired: bool,
@@ -83,6 +94,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             trust_anchors_der: Vec::new(),
             now_unix_secs: 0,
             dns_cache: BTreeMap::new(),
+            dns_cache_hits: 0,
             cookies: CookieJar::new(),
             dns_server: GUEST_DNS,
             dhcp_acquired: false,
@@ -393,6 +405,47 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 Ok(resp) => Reply::ntp_ok(resp.unix_secs, resp.unix_nanos, resp.stratum),
                 Err(status) => Reply::error(status),
             },
+            Request::ListEgress {
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(STATUS_NO_VMO);
+                };
+                let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                    Ok(range) => range,
+                    Err(status) => return Reply::error(status),
+                };
+                self.prune_expired_dns();
+                let mut text = String::new();
+                for rule in self.policy.rules() {
+                    let proto = match rule.protocol {
+                        Protocol::Udp => "udp",
+                        Protocol::Tcp => "tcp",
+                        Protocol::Https => "https",
+                    };
+                    let target = match (&rule.host, rule.ip) {
+                        (Some(h), Some(ip)) => {
+                            format!("{h}@{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+                        }
+                        (Some(h), None) => h.clone(),
+                        (None, Some(ip)) => format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+                        (None, None) => continue,
+                    };
+                    let line = format!("{proto}:{} {target}\n", rule.port);
+                    if text.len() + line.len() > cap {
+                        break;
+                    }
+                    text.push_str(&line);
+                }
+                let bytes = text.as_bytes();
+                buf[out_start..out_start + bytes.len()].copy_from_slice(bytes);
+                Reply::egress_list(
+                    bytes.len() as u64,
+                    self.dns_cache.len() as u64,
+                    self.dns_cache_hits,
+                )
+            }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
         }
     }
@@ -413,6 +466,11 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             .is_ok();
         if !server_allowed && !host_allowed {
             return Err(STATUS_EGRESS_DENIED);
+        }
+
+        if let Some(cached_ip) = self.lookup_dns_cache(hostname) {
+            self.dns_cache_hits = self.dns_cache_hits.saturating_add(1);
+            return Ok(cached_ip);
         }
 
         let mut entropy = [0u8; 4];
@@ -448,9 +506,9 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 if payload.len() < 2 || u16::from_be_bytes([payload[0], payload[1]]) != tx_id {
                     continue;
                 }
-                match parse_a_response(tx_id, &payload) {
-                    Ok(ip) => {
-                        self.cache_dns(hostname, ip);
+                match parse_a_response_with_ttl(tx_id, &payload) {
+                    Ok((ip, ttl_secs)) => {
+                        self.cache_dns(hostname, ip, ttl_secs);
                         return Ok(ip);
                     }
                     Err(NetError::DnsNxDomain) => return Err(STATUS_DNS_NXDOMAIN),
@@ -790,26 +848,52 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         Ok(())
     }
 
-    fn select_target_ip(&self, host: &str, explicit_ip: Option<[u8; 4]>) -> [u8; 4] {
+    fn select_target_ip(&mut self, host: &str, explicit_ip: Option<[u8; 4]>) -> [u8; 4] {
         if let Some(ip) = explicit_ip {
             return ip;
         }
         if let Some(ip) = parse_ipv4_literal(host) {
             return ip;
         }
+        let now = self.clock.now_ticks();
         let key = host.to_ascii_lowercase();
         self.dns_cache
             .get(&key)
-            .copied()
+            .filter(|entry| now < entry.expires_tick)
+            .map(|entry| entry.ip)
             .unwrap_or(self.stack.config().gateway)
     }
 
-    fn cache_dns(&mut self, host: &str, ip: [u8; 4]) {
+    fn lookup_dns_cache(&mut self, host: &str) -> Option<[u8; 4]> {
+        let now = self.clock.now_ticks();
         let key = host.to_ascii_lowercase();
+        if let Some(&entry) = self.dns_cache.get(&key) {
+            if now < entry.expires_tick {
+                return Some(entry.ip);
+            }
+            self.dns_cache.remove(&key);
+        }
+        None
+    }
+
+    fn prune_expired_dns(&mut self) {
+        let now = self.clock.now_ticks();
+        self.dns_cache.retain(|_, entry| now < entry.expires_tick);
+    }
+
+    fn cache_dns(&mut self, host: &str, ip: [u8; 4], ttl_secs: u32) {
+        let key = host.to_ascii_lowercase();
+        self.prune_expired_dns();
         if self.dns_cache.len() >= MAX_DNS_CACHE_ENTRIES && !self.dns_cache.contains_key(&key) {
             self.dns_cache.clear();
         }
-        self.dns_cache.insert(key, ip);
+        let clamped_secs = ttl_secs.clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
+        let expires_tick = self
+            .clock
+            .now_ticks()
+            .saturating_add(u64::from(clamped_secs).saturating_mul(TICKS_PER_SEC));
+        self.dns_cache
+            .insert(key, DnsCacheEntry { ip, expires_tick });
     }
 
     fn next_ephemeral_port(&mut self, salt: u16) -> u16 {
@@ -1494,5 +1578,97 @@ mod tests {
                 "ephemeral port {port} collided at iteration {i}"
             );
         }
+    }
+
+    #[test]
+    fn dns_ttl_cache_hits_expires_and_lists_egress_rules() {
+        let mut svc = NetService::new(MockDnsNic::new(), MockRng::new(), MockClock { ticks: 0 });
+        let mut vmo = vec![0u8; 4096];
+
+        // Allow DNS server 10.0.2.2:5353 and HTTPS api.rustic.test:443.
+        let dns_ip_str = b"10.0.2.2";
+        vmo[..dns_ip_str.len()].copy_from_slice(dns_ip_str);
+        assert_eq!(
+            svc.dispatch(
+                Request::AllowEgress {
+                    host_offset: 0,
+                    host_len: dns_ip_str.len() as u64,
+                    protocol: Protocol::Udp,
+                    port: 5353,
+                    ip: None,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            STATUS_OK
+        );
+        let api_host = b"fixture.rustic.test";
+        vmo[..api_host.len()].copy_from_slice(api_host);
+        assert_eq!(
+            svc.dispatch(
+                Request::AllowEgress {
+                    host_offset: 0,
+                    host_len: api_host.len() as u64,
+                    protocol: Protocol::Https,
+                    port: 443,
+                    ip: None,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            STATUS_OK
+        );
+
+        // First DNS query sends UDP packet and caches IP with TTL (60s -> 6000 ticks).
+        let r1 = svc.dispatch(
+            Request::DnsResolve {
+                host_offset: 0,
+                host_len: api_host.len() as u64,
+                dns_ip: [10, 0, 2, 2],
+                dns_port: 5353,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(r1, Reply::dns_resolved([10, 0, 2, 2]));
+        assert_eq!(svc.dns_cache_hits, 0);
+
+        // Second DNS query within TTL hits cache without hitting the network!
+        let r2 = svc.dispatch(
+            Request::DnsResolve {
+                host_offset: 0,
+                host_len: api_host.len() as u64,
+                dns_ip: [10, 0, 2, 2],
+                dns_port: 5353,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(r2, Reply::dns_resolved([10, 0, 2, 2]));
+        assert_eq!(svc.dns_cache_hits, 1);
+
+        // ListEgress returns formatted rules + cache entry count & hit count.
+        let list = svc.dispatch(
+            Request::ListEgress {
+                out_offset: 256,
+                out_cap: 1024,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(list.status, STATUS_OK);
+        assert_eq!(list.w2, 1); // 1 cached entry
+        assert_eq!(list.w3, 1); // 1 cache hit
+        let rules_text = core::str::from_utf8(&vmo[256..256 + list.w1 as usize]).unwrap();
+        assert!(rules_text.contains("udp:5353 10.0.2.2"));
+        assert!(rules_text.contains("https:443 fixture.rustic.test"));
+
+        // Advance clock past TTL (60s = 6000 ticks) -> cache entry expires & prunes!
+        svc.clock.ticks += 10_000;
+        let list_expired = svc.dispatch(
+            Request::ListEgress {
+                out_offset: 256,
+                out_cap: 1024,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(list_expired.w2, 0);
     }
 }

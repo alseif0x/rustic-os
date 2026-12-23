@@ -111,16 +111,22 @@ impl EgressRule {
             return false;
         }
         if let Some(rule_host) = self.host.as_deref() {
-            let Some(req_host) = host else {
-                return false;
-            };
-            let (Some(norm_rule), Some(norm_req)) =
-                (normalize_host(rule_host), normalize_host(req_host))
-            else {
-                return false;
-            };
-            if !norm_rule.eq_ignore_ascii_case(norm_req) {
-                return false;
+            if rule_host == "*" {
+                if host.is_none() && ip.is_none() && ipv6.is_none() {
+                    return false;
+                }
+            } else {
+                let Some(req_host) = host else {
+                    return false;
+                };
+                let (Some(norm_rule), Some(norm_req)) =
+                    (normalize_host(rule_host), normalize_host(req_host))
+                else {
+                    return false;
+                };
+                if !norm_rule.eq_ignore_ascii_case(norm_req) {
+                    return false;
+                }
             }
         }
         if let Some(rule_ip) = self.ip

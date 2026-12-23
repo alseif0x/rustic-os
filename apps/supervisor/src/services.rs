@@ -50,12 +50,14 @@ struct InputDriverProbe {
     driver_id: u64,
     sup_ep: u64,
     usb_block_ep: Option<u64>,
+    usb_net_ep: Option<u64>,
 }
 
 struct UsbStorageHandle {
     pid: u64,
     ctrl_ep: Option<Endpoint>,
     block_ep: Option<u64>,
+    net_ep: Option<u64>,
     last_poll_tick: u64,
 }
 
@@ -808,12 +810,12 @@ pub fn run() -> u64 {
     // `net-srv` (each skipped cleanly with zero leak when its PCIe hardware is absent).
     let mut rbus = vfs.as_mut().and_then(|stack| start_rbus_broker(me, stack));
     let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
-    let net = rbus.as_mut().and_then(|broker| start_net_stack(me, broker));
     let mut usb_storage: Option<UsbStorageHandle> = None;
     let comp_stack = rbus.as_mut().and_then(|broker| {
         let mut input_drv = start_input_driver(me);
         let input_drv_id = input_drv.as_ref().map(|p| p.driver_id);
         let input_usb_ep = input_drv.as_mut().and_then(|p| p.usb_block_ep.take());
+        let input_usb_net_ep = input_drv.as_mut().and_then(|p| p.usb_net_ep.take());
         let gpu_drv = start_gpu_driver(me);
         match start_compositor(me, broker, input_drv, gpu_drv) {
             Some((c, inp, gpu)) => {
@@ -822,12 +824,20 @@ pub fn run() -> u64 {
                         pid: inp_pid,
                         ctrl_ep: None,
                         block_ep: Some(blk_ep),
+                        net_ep: input_usb_net_ep,
                         last_poll_tick: 0,
                     });
-                } else if let Some(blk_ep) = input_usb_ep {
-                    let ep = Endpoint::from_bootstrap(blk_ep);
-                    send_driver_exit(&ep, BLK_OP_EXIT);
-                    let _ = ep.close();
+                } else {
+                    if let Some(blk_ep) = input_usb_ep {
+                        let ep = Endpoint::from_bootstrap(blk_ep);
+                        send_driver_exit(&ep, BLK_OP_EXIT);
+                        let _ = ep.close();
+                    }
+                    if let Some(nep) = input_usb_net_ep {
+                        let ep = Endpoint::from_bootstrap(nep);
+                        send_driver_exit(&ep, NET_OP_EXIT);
+                        let _ = ep.close();
+                    }
                 }
                 Some((c, inp, gpu, input_drv_id))
             }
@@ -835,6 +845,11 @@ pub fn run() -> u64 {
                 if let Some(blk_ep) = input_usb_ep {
                     let ep = Endpoint::from_bootstrap(blk_ep);
                     send_driver_exit(&ep, BLK_OP_EXIT);
+                    let _ = ep.close();
+                }
+                if let Some(nep) = input_usb_net_ep {
+                    let ep = Endpoint::from_bootstrap(nep);
+                    send_driver_exit(&ep, NET_OP_EXIT);
                     let _ = ep.close();
                 }
                 None
@@ -848,6 +863,9 @@ pub fn run() -> u64 {
     if usb_storage.is_none() && vfs.is_some() && rbus.is_some() {
         usb_storage = start_usb_storage_driver(me);
     }
+    let net = rbus
+        .as_mut()
+        .and_then(|broker| start_net_stack(me, broker, &mut usb_storage));
     let audio_started = rbus
         .as_mut()
         .and_then(|broker| start_audio_driver(me, broker));
@@ -880,6 +898,7 @@ pub fn run() -> u64 {
             net,
             compositor_pid,
             input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            shared_usb_pid,
             gpu_drv_pid,
             audio_drv_pid,
             llm_drv_pid,
@@ -897,6 +916,7 @@ pub fn run() -> u64 {
             net,
             compositor_pid,
             input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            shared_usb_pid,
             gpu_drv_pid,
             audio_drv_pid,
             llm_drv_pid,
@@ -952,6 +972,7 @@ pub fn run() -> u64 {
             net,
             compositor_pid,
             input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            shared_usb_pid,
             gpu_drv_pid,
             audio_drv_pid,
             llm_drv_pid,
@@ -1550,34 +1571,77 @@ fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64, u64)> {
     None
 }
 
-fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
+fn close_unused_usb_net(usb_storage: &mut Option<UsbStorageHandle>) {
+    if let Some(usb) = usb_storage.as_mut()
+        && let Some(nep) = usb.net_ep.take()
+    {
+        let ep = Endpoint::from_bootstrap(nep);
+        send_driver_exit(&ep, NET_OP_EXIT);
+        let _ = ep.close();
+    }
+}
+
+fn start_net_stack(
+    me: u64,
+    rbus: &mut RBusStack,
+    usb_storage: &mut Option<UsbStorageHandle>,
+) -> Option<NetStack> {
     // 1. Probe modern VirtIO 1.0 entropy driver (`virtio-rng-drv`, 0x1af4:0x1044).
-    let rng_pid = runtime::control([abi::SPAWN, abi::VIRTIO_RNG_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Some(rng_spawned) =
+        runtime::control([abi::SPAWN, abi::VIRTIO_RNG_DRV, 0, 0, 0, 0, 0, 0]).ok()
+    else {
+        close_unused_usb_net(usb_storage);
+        return None;
+    };
+    let rng_pid = rng_spawned[0];
     let Ok(rng_pair) = runtime::control([abi::CONNECT, me, rng_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(rng_pid);
+        close_unused_usb_net(usb_storage);
         return None;
     };
     let (sup_rng_ep, rng_ep) = (rng_pair[0], rng_pair[1]);
     if runtime::control([abi::START, rng_pid, rng_ep, 0, 0, 0, 0, 0]).is_err() {
         let _ = Endpoint::from_bootstrap(sup_rng_ep).close();
         kill_and_reap(rng_pid);
+        close_unused_usb_net(usb_storage);
         return None;
     }
     let rng_probe = Endpoint::from_bootstrap(sup_rng_ep);
     if !probe_driver_info(&rng_probe, rng_pid) {
         let _ = rng_probe.close();
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        close_unused_usb_net(usb_storage);
         return None;
     }
 
-    // 2. Probe Ethernet NIC driver (`virtio-net-drv` or Intel `e1000e-drv`).
-    let Some((net_drv_pid, sup_net_ep, net_drv_id)) = spawn_and_probe_net_driver(me) else {
+    // 2. Probe Ethernet NIC driver (`virtio-net-drv`, `e1000e-drv`, `rtl8169-drv`,
+    //    or USB-Ethernet CDC-ECM via `xhci-drv`).
+    let nic_found = if let Some(pci_nic) = spawn_and_probe_net_driver(me) {
+        close_unused_usb_net(usb_storage);
+        Some(pci_nic)
+    } else if let Some(usb) = usb_storage.as_mut()
+        && let Some(sup_usb_net_ep) = usb.net_ep.take()
+    {
+        let probe = Endpoint::from_bootstrap(sup_usb_net_ep);
+        if probe_driver_info(&probe, usb.pid) {
+            Some((usb.pid, sup_usb_net_ep, abi::XHCI_DRV))
+        } else {
+            send_driver_exit(&probe, NET_OP_EXIT);
+            let _ = probe.close();
+            None
+        }
+    } else {
+        None
+    };
+
+    let Some((net_drv_pid, sup_net_ep, net_drv_id)) = nic_found else {
         send_driver_exit(&rng_probe, RNG_OP_EXIT);
         let _ = rng_probe.close();
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
     let net_probe = Endpoint::from_bootstrap(sup_net_ep);
+    let net_is_shared_usb = net_drv_id == abi::XHCI_DRV;
 
     // 3. Spawn isolated `net-srv` (no device capability), move both private driver endpoints
     //    exclusively to `net-srv`, and connect `(rbus-broker, net-srv)`.
@@ -1586,7 +1650,9 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
         let _ = net_probe.close();
         send_driver_exit(&rng_probe, RNG_OP_EXIT);
         let _ = rng_probe.close();
-        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        if !net_is_shared_usb {
+            reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        }
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
@@ -1607,7 +1673,9 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
         send_driver_exit(&rng_probe, RNG_OP_EXIT);
         let _ = rng_probe.close();
         kill_and_reap(net_srv_pid);
-        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        if !net_is_shared_usb {
+            reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        }
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
@@ -1626,7 +1694,9 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
         send_driver_exit(&rng_probe, RNG_OP_EXIT);
         let _ = rng_probe.close();
         kill_and_reap(net_srv_pid);
-        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        if !net_is_shared_usb {
+            reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        }
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
@@ -1635,7 +1705,9 @@ fn start_net_stack(me: u64, rbus: &mut RBusStack) -> Option<NetStack> {
     let Ok(rbus_pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, net_srv_pid, 0, 0, 0, 0, 0])
     else {
         kill_and_reap(net_srv_pid);
-        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        if !net_is_shared_usb {
+            reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        }
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
         return None;
     };
@@ -1723,21 +1795,30 @@ fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
         };
         let (sup_ep, drv_ep) = (pair[0], pair[1]);
 
-        let (sup_blk_ep, drv_blk_ep) = if driver_id == abi::XHCI_DRV {
-            match runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) {
+        let (sup_blk_ep, drv_blk_ep, sup_net_ep, drv_net_ep) = if driver_id == abi::XHCI_DRV {
+            let (sb, db) = match runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) {
                 Ok(bpair) => (Some(bpair[0]), bpair[1]),
                 Err(_) => (None, 0),
-            }
+            };
+            let (sn, dn) = match runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) {
+                Ok(npair) => (Some(npair[0]), npair[1]),
+                Err(_) => (None, 0),
+            };
+            (sb, db, sn, dn)
         } else {
-            (None, 0)
+            (None, 0, None, 0)
         };
+        let packed_aux = (drv_net_ep << 32) | (drv_blk_ep & 0xFFFF_FFFF);
 
         // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
         // the private endpoint exclusively to `compositor`.
-        if runtime::control([abi::START, input_pid, drv_ep, 0, drv_blk_ep, 0, 0, 0]).is_err() {
+        if runtime::control([abi::START, input_pid, drv_ep, 0, packed_aux, 0, 0, 0]).is_err() {
             let _ = Endpoint::from_bootstrap(sup_ep).close();
             if let Some(bep) = sup_blk_ep {
                 let _ = Endpoint::from_bootstrap(bep).close();
+            }
+            if let Some(nep) = sup_net_ep {
+                let _ = Endpoint::from_bootstrap(nep).close();
             }
             kill_and_reap(input_pid);
             continue;
@@ -1752,12 +1833,16 @@ fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
                 driver_id,
                 sup_ep,
                 usb_block_ep: sup_blk_ep,
+                usb_net_ep: sup_net_ep,
             });
         }
         send_driver_exit(&probe_ep, INPUT_OP_EXIT);
         let _ = probe_ep.close();
         if let Some(bep) = sup_blk_ep {
             let _ = Endpoint::from_bootstrap(bep).close();
+        }
+        if let Some(nep) = sup_net_ep {
+            let _ = Endpoint::from_bootstrap(nep).close();
         }
         reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
     }
@@ -1780,10 +1865,19 @@ fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
         return None;
     };
     let (sup_blk_ep, drv_blk_ep) = (blk_pair[0], blk_pair[1]);
+    let (sup_net_ep, drv_net_ep) =
+        match runtime::control([abi::CONNECT, me, xhci_pid, 0, 0, 0, 0, 0]) {
+            Ok(npair) => (Some(npair[0]), npair[1]),
+            Err(_) => (None, 0),
+        };
+    let packed_aux = (drv_net_ep << 32) | (drv_blk_ep & 0xFFFF_FFFF);
 
-    if runtime::control([abi::START, xhci_pid, drv_ctrl_ep, 0, drv_blk_ep, 0, 0, 0]).is_err() {
+    if runtime::control([abi::START, xhci_pid, drv_ctrl_ep, 0, packed_aux, 0, 0, 0]).is_err() {
         let _ = Endpoint::from_bootstrap(sup_ctrl_ep).close();
         let _ = Endpoint::from_bootstrap(sup_blk_ep).close();
+        if let Some(nep) = sup_net_ep {
+            let _ = Endpoint::from_bootstrap(nep).close();
+        }
         kill_and_reap(xhci_pid);
         return None;
     }
@@ -1794,11 +1888,15 @@ fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
             pid: xhci_pid,
             ctrl_ep: Some(ctrl_ep),
             block_ep: Some(sup_blk_ep),
+            net_ep: sup_net_ep,
             last_poll_tick: 0,
         });
     }
     let _ = ctrl_ep.close();
     let _ = Endpoint::from_bootstrap(sup_blk_ep).close();
+    if let Some(nep) = sup_net_ep {
+        let _ = Endpoint::from_bootstrap(nep).close();
+    }
     reap_with_grace(xhci_pid, SHUTDOWN_GRACE_TICKS);
     None
 }
@@ -1877,6 +1975,9 @@ fn teardown_input_probe(probe: InputDriverProbe) {
     let _ = ep.close();
     if let Some(bep) = probe.usb_block_ep {
         let _ = Endpoint::from_bootstrap(bep).close();
+    }
+    if let Some(nep) = probe.usb_net_ep {
+        let _ = Endpoint::from_bootstrap(nep).close();
     }
     reap_with_grace(probe.pid, SHUTDOWN_GRACE_TICKS);
 }
@@ -2260,6 +2361,7 @@ fn shutdown_rbus_mcp_and_net(
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
     input_drv_pid: Option<u64>,
+    shared_usb_pid: Option<u64>,
     gpu_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
     llm_drv_pid: Option<u64>,
@@ -2302,19 +2404,26 @@ fn shutdown_rbus_mcp_and_net(
     }) = net
     {
         reap_with_grace(net_srv_pid, VFS_SHUTDOWN_GRACE_TICKS);
-        reap_with_grace(net_drv_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        if Some(net_drv_pid) != shared_usb_pid {
+            reap_with_grace(net_drv_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        }
         reap_with_grace(rng_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
 }
 
 fn shutdown_vfs_stack(vfs: Option<VfsStack>, usb_storage: Option<UsbStorageHandle>) {
     let mut usb_pid_to_reap = usb_storage.as_ref().map(|u| u.pid);
-    if let Some(ref usb) = usb_storage
-        && let Some(unmounted_ep) = usb.block_ep
-    {
-        let ep = Endpoint::from_bootstrap(unmounted_ep);
-        send_driver_exit(&ep, BLK_OP_EXIT);
-        let _ = ep.close();
+    if let Some(ref usb) = usb_storage {
+        if let Some(unmounted_ep) = usb.block_ep {
+            let ep = Endpoint::from_bootstrap(unmounted_ep);
+            send_driver_exit(&ep, BLK_OP_EXIT);
+            let _ = ep.close();
+        }
+        if let Some(unused_net_ep) = usb.net_ep {
+            let ep = Endpoint::from_bootstrap(unused_net_ep);
+            send_driver_exit(&ep, NET_OP_EXIT);
+            let _ = ep.close();
+        }
     }
     if let Some(VfsStack {
         blk_pid,
@@ -3118,6 +3227,11 @@ fn launch_settings_app(
     } else {
         ActionMask::READ | ActionMask::WRITE
     };
+    let net_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN
+    } else {
+        ActionMask::READ
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -3142,6 +3256,11 @@ fn launch_settings_app(
         (
             ResourceScope::Service(String::from("sys")),
             ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            net_mask,
             ConfirmationPolicy::None,
         ),
     ];
@@ -4055,6 +4174,7 @@ fn shutdown(
         net,
         compositor_pid,
         input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+        shared_usb_pid,
         gpu_drv_pid,
         audio_drv_pid,
         llm_drv_pid,

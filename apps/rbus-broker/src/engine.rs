@@ -502,6 +502,27 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 params: Vec::new(),
             },
             ActionDesc {
+                name: String::from("list_egress"),
+                description: String::from(
+                    "List active EgressPolicy firewall rules, profile, and TTL DNS cache stats",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("set_profile"),
+                description: String::from(
+                    "Admin: apply a firewall profile ('offline', 'strict', or 'public_web') and persist /etc/net/config.cfg",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![param(
+                    "profile",
+                    ParamType::Str,
+                    true,
+                    "Firewall profile: 'offline', 'strict', or 'public_web'",
+                )],
+            },
+            ActionDesc {
                 name: String::from("dns"),
                 description: String::from("Resolve a hostname A record via UDP DNS"),
                 required_action: ActionMask::READ,
@@ -943,6 +964,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) theme: String,
     pub(crate) keymap: String,
     pub(crate) audio_volume: u64,
+    pub(crate) net_profile: String,
     pub(crate) sys: SysState,
 }
 
@@ -977,6 +999,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             theme: String::from("dark"),
             keymap: String::from("us"),
             audio_volume: 80,
+            net_profile: String::from("offline"),
             sys: SysState::new(),
         }
     }
@@ -1508,6 +1531,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "load_trust") => self.exec_net_load_trust(req),
             ("net", "allow_egress") => self.exec_net_allow_egress(req),
             ("net", "clear_egress") => self.exec_net_clear_egress(),
+            ("net", "list_egress") => self.exec_net_list_egress(),
+            ("net", "set_profile") => self.exec_net_set_profile(req),
             ("net", "dns") => self.exec_net_dns(req),
             ("net", "https_get") => self.exec_net_https(HttpMethod::Get, req),
             ("net", "https_post") => self.exec_net_https(HttpMethod::Post, req),
@@ -2387,6 +2412,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("rules"), Value::U64(info.rules)),
             (String::from("anchors"), Value::U64(info.anchors)),
             (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
+            (
+                String::from("profile"),
+                Value::Str(self.net_profile.clone()),
+            ),
         ]);
         Ok((None, payload, String::from("service:net")))
     }
@@ -2626,6 +2655,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let rules = net
             .allow_egress(host, protocol, port, ip)
             .map_err(ExecFailure::from_net)?;
+        if self.net_profile == "offline" {
+            self.net_profile = String::from("custom");
+        }
 
         let payload = Value::Map(vec![
             (String::from("allowed"), Value::Bool(true)),
@@ -2640,7 +2672,94 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
         net.clear_egress().map_err(ExecFailure::from_net)?;
+        self.net_profile = String::from("offline");
         let payload = Value::Map(vec![(String::from("cleared"), Value::Bool(true))]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_list_egress(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let listed = net.list_egress().map_err(ExecFailure::from_net)?;
+        let count = listed.rules.len() as u64;
+        let rules_val = Value::List(listed.rules.into_iter().map(Value::Str).collect());
+        let payload = Value::Map(vec![
+            (
+                String::from("profile"),
+                Value::Str(self.net_profile.clone()),
+            ),
+            (String::from("count"), Value::U64(count)),
+            (String::from("rules"), rules_val),
+            (
+                String::from("dns_cache_entries"),
+                Value::U64(listed.dns_cache_entries),
+            ),
+            (
+                String::from("dns_cache_hits"),
+                Value::U64(listed.dns_cache_hits),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_set_profile(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let profile = require_str_arg(req, "profile")?.trim();
+        if !matches!(profile, "offline" | "strict" | "public_web") {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_net_profile",
+            ));
+        }
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let dns_ip = net
+            .info()
+            .map(|i| i.dns_server)
+            .unwrap_or(DEFAULT_DNS_SERVER_IP);
+        net.clear_egress().map_err(ExecFailure::from_net)?;
+        let mut rule_count = 0u64;
+        if matches!(profile, "strict" | "public_web") {
+            if dns_ip != [0, 0, 0, 0] {
+                rule_count = net
+                    .allow_egress(None, Protocol::Udp, 53, Some(dns_ip))
+                    .map_err(ExecFailure::from_net)?;
+            }
+            if dns_ip != DEFAULT_DNS_SERVER_IP {
+                rule_count = net
+                    .allow_egress(None, Protocol::Udp, 53, Some(DEFAULT_DNS_SERVER_IP))
+                    .map_err(ExecFailure::from_net)?;
+            }
+        }
+        if profile == "public_web" {
+            let _ = net
+                .allow_egress(Some("*"), Protocol::Https, 443, None)
+                .map_err(ExecFailure::from_net)?;
+            rule_count = net
+                .allow_egress(Some("*"), Protocol::Udp, 123, None)
+                .map_err(ExecFailure::from_net)?;
+        }
+        self.net_profile = String::from(profile);
+        let _ = self.fs.mkdir("/etc");
+        let _ = self.fs.mkdir("/etc/net");
+        let persisted = format!(
+            "profile={}\n",
+            if profile == "public_web" {
+                "public_dhcp"
+            } else {
+                profile
+            }
+        );
+        let _ = self
+            .fs
+            .write_file("/etc/net/config.cfg", persisted.as_bytes(), false);
+        let payload = Value::Map(vec![
+            (String::from("profile"), Value::Str(String::from(profile))),
+            (String::from("rules"), Value::U64(rule_count)),
+        ]);
         Ok((None, payload, String::from("service:net")))
     }
 
@@ -4522,6 +4641,8 @@ mod tests {
                 "load_trust",
                 "allow_egress",
                 "clear_egress",
+                "list_egress",
+                "set_profile",
                 "dns",
                 "https_get",
                 "https_post",
@@ -6468,5 +6589,161 @@ mod tests {
             engine.handle_call(ADMIN, &bad_unlock, 17).status,
             Err(RBusError::Denied)
         );
+    }
+
+    #[test]
+    fn net_firewall_profiles_and_list_egress_enforce_admin_authority() {
+        use crate::net_client::{EgressListResult, HttpsResult, NetInfo};
+
+        struct StatefulNet {
+            rules: Vec<String>,
+        }
+
+        impl NetBackend for StatefulNet {
+            fn info(&mut self) -> Result<NetInfo, NetCallError> {
+                Ok(NetInfo {
+                    ip: [10, 0, 2, 15],
+                    gateway: [10, 0, 2, 2],
+                    dns_server: [10, 0, 2, 3],
+                    mac: [0x52, 0x54, 0x00, 0xaa, 0xbb, 0x28],
+                    dhcp_acquired: true,
+                    rules: self.rules.len() as u64,
+                    anchors: 1,
+                })
+            }
+
+            fn set_trust(
+                &mut self,
+                ca_der: &[u8],
+                now_unix_secs: u64,
+            ) -> Result<(u64, u64), NetCallError> {
+                Ok((ca_der.len() as u64, now_unix_secs))
+            }
+
+            fn allow_egress(
+                &mut self,
+                host: Option<&str>,
+                protocol: Protocol,
+                port: u16,
+                ip: Option<[u8; 4]>,
+            ) -> Result<u64, NetCallError> {
+                let target = match (host, ip) {
+                    (Some(h), _) => String::from(h),
+                    (None, Some(a)) => format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]),
+                    (None, None) => String::from("*"),
+                };
+                let proto = match protocol {
+                    Protocol::Udp => "udp",
+                    Protocol::Tcp => "tcp",
+                    Protocol::Https => "https",
+                };
+                self.rules.push(format!("{proto} {target}:{port}"));
+                Ok(self.rules.len() as u64)
+            }
+
+            fn clear_egress(&mut self) -> Result<(), NetCallError> {
+                self.rules.clear();
+                Ok(())
+            }
+
+            fn list_egress(&mut self) -> Result<EgressListResult, NetCallError> {
+                Ok(EgressListResult {
+                    rules: self.rules.clone(),
+                    dns_cache_entries: 1,
+                    dns_cache_hits: 3,
+                })
+            }
+
+            fn dns_resolve(
+                &mut self,
+                _host: &str,
+                _dns_ip: [u8; 4],
+                _dns_port: u16,
+            ) -> Result<[u8; 4], NetCallError> {
+                Ok([10, 0, 2, 2])
+            }
+
+            fn https_request(
+                &mut self,
+                _method: HttpMethod,
+                _host: &str,
+                _ip: Option<[u8; 4]>,
+                _port: u16,
+                _path: &str,
+                _body: &[u8],
+            ) -> Result<HttpsResult, NetCallError> {
+                Ok(HttpsResult {
+                    status: 200,
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let mut engine = seeded_engine();
+        engine.attach_net(Box::new(StatefulNet { rules: Vec::new() }));
+
+        // Non-admin with READ-only grant can inspect rules, but cannot change profile.
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::service("net").unwrap(),
+                    actions: ActionMask::READ,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(1_000),
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
+        let list_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("list_egress"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(AGENT, &list_req, 2).status, Ok(()));
+
+        let set_pub = CallRequest {
+            service: String::from("net"),
+            action: String::from("set_profile"),
+            resource: String::from("service:net"),
+            args: vec![(
+                String::from("profile"),
+                Value::Str(String::from("public_web")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(AGENT, &set_pub, 3).status,
+            Err(RBusError::Denied)
+        );
+
+        // Admin applies public_web -> DNS + HTTPS *:443 + NTP *:123 installed and persisted.
+        let applied = engine.handle_call(ADMIN, &set_pub, 4);
+        assert_eq!(applied.status, Ok(()));
+        assert_eq!(
+            applied.payload.get("rules").and_then(Value::as_u64),
+            Some(4)
+        );
+        let listed = engine.handle_call(ADMIN, &list_req, 5);
+        assert_eq!(listed.status, Ok(()));
+        assert_eq!(
+            listed.payload.get("profile").and_then(Value::as_str),
+            Some("public_web")
+        );
+        assert_eq!(
+            listed.payload.get("dns_cache_hits").and_then(Value::as_u64),
+            Some(3)
+        );
+        let persisted = engine.fs.read_file("/etc/net/config.cfg").unwrap();
+        assert_eq!(persisted, b"profile=public_dhcp\n");
     }
 }

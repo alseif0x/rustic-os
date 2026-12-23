@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use rustic_crypto::error::CryptoError;
 use rustic_crypto::tls13::{
-    CIPHER_TLS_AES_128_GCM_SHA256, CIPHER_TLS_CHACHA20_POLY1305_SHA256, Tls13Client,
+    CIPHER_TLS_AES_128_GCM_SHA256, CIPHER_TLS_CHACHA20_POLY1305_SHA256, GROUP_SECP256R1,
+    GROUP_X25519, Tls13Client,
 };
 use rustic_crypto::x509::{X509Cert, verify_chain};
 
@@ -63,6 +64,16 @@ impl ServerGuard {
         response_body: &str,
         ciphersuite: Option<&str>,
     ) -> Self {
+        Self::spawn_with_options(cert_pem, key_pem, response_body, ciphersuite, None)
+    }
+
+    fn spawn_with_options(
+        cert_pem: &Path,
+        key_pem: &Path,
+        response_body: &str,
+        ciphersuite: Option<&str>,
+        groups: Option<&str>,
+    ) -> Self {
         let script = r#"
 import socket, ssl, sys
 
@@ -107,18 +118,28 @@ finally:
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        if let Some(suite) = ciphersuite {
-            let conf_path = cert_pem.with_extension(format!("{suite}.openssl.cnf"));
-            let conf = format!(
+        if ciphersuite.is_some() || groups.is_some() {
+            let tag = format!(
+                "{}-{}",
+                ciphersuite.unwrap_or("any"),
+                groups.unwrap_or("any")
+            );
+            let conf_path = cert_pem.with_extension(format!("{tag}.openssl.cnf"));
+            let mut conf = String::from(
                 "openssl_conf = openssl_init\n\
                  [openssl_init]\n\
                  ssl_conf = ssl_sect\n\
                  [ssl_sect]\n\
                  system_default = system_default_sect\n\
-                 [system_default_sect]\n\
-                 Ciphersuites = {suite}\n"
+                 [system_default_sect]\n",
             );
-            fs::write(&conf_path, conf).expect("failed to write OpenSSL cipher conf");
+            if let Some(suite) = ciphersuite {
+                conf.push_str(&format!("Ciphersuites = {suite}\n"));
+            }
+            if let Some(grp) = groups {
+                conf.push_str(&format!("Groups = {grp}\n"));
+            }
+            fs::write(&conf_path, conf).expect("failed to write OpenSSL conf");
             cmd.env("OPENSSL_CONF", &conf_path);
         }
 
@@ -437,12 +458,12 @@ fn run_https_exchange(
         .map(|(resp, _)| resp)
 }
 
-fn run_https_exchange_with_cipher(
+fn run_https_exchange_with_details(
     port: u16,
     server_name: &str,
     trust_anchors_der: Vec<Vec<u8>>,
     now_unix_secs: i64,
-) -> Result<(String, Option<u16>), CryptoError> {
+) -> Result<(String, Option<u16>, Option<u16>), CryptoError> {
     let mut stream =
         TcpStream::connect(("127.0.0.1", port)).expect("failed to connect to test server");
     stream
@@ -476,6 +497,7 @@ fn run_https_exchange_with_cipher(
         client.feed_bytes(&buf[..n])?;
     }
     let negotiated = client.cipher_suite();
+    let group = client.key_exchange_group();
 
     // Flush Client Finished + HTTP/1.1 GET request
     let req = format!("GET /status HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n");
@@ -506,7 +528,19 @@ fn run_https_exchange_with_cipher(
     Ok((
         String::from_utf8(response).expect("HTTP response should be UTF-8"),
         negotiated,
+        group,
     ))
+}
+
+fn run_https_exchange_with_cipher(
+    port: u16,
+    server_name: &str,
+    trust_anchors_der: Vec<Vec<u8>>,
+    now_unix_secs: i64,
+) -> Result<(String, Option<u16>), CryptoError> {
+    let (resp, cipher, _group) =
+        run_https_exchange_with_details(port, server_name, trust_anchors_der, now_unix_secs)?;
+    Ok((resp, cipher))
 }
 
 #[test]
@@ -978,6 +1012,77 @@ fn live_openssl_tls13_negotiates_aes128_gcm_and_chacha20_poly1305() {
         .expect("forced TLS_CHACHA20_POLY1305_SHA256 handshake must succeed");
         assert_eq!(cipher, Some(CIPHER_TLS_CHACHA20_POLY1305_SHA256));
         assert!(resp.ends_with("\r\n\r\nchacha20-forced-ok"));
+    }
+
+    let _ = pki.dir.path();
+}
+
+#[test]
+fn live_openssl_tls13_negotiates_secp256r1_ecdhe_and_x25519() {
+    let pki = TestPki::generate();
+    let parsed_leaf = X509Cert::parse_der(&pki.valid_leaf_der).unwrap();
+    let now_unix_secs = parsed_leaf.not_before + 30 * 86_400;
+
+    // 1. Force OpenSSL 3.x to ONLY accept P-256 (secp256r1) + TLS_AES_128_GCM_SHA256!
+    {
+        let srv = ServerGuard::spawn_with_options(
+            &pki.valid_leaf_pem,
+            &pki.leaf_key_pem,
+            "p256-aesgcm-ok",
+            Some("TLS_AES_128_GCM_SHA256"),
+            Some("P-256"),
+        );
+        let (resp, cipher, group) = run_https_exchange_with_details(
+            srv.port,
+            "api.rustic.test",
+            vec![pki.trusted_ca_der.clone()],
+            now_unix_secs,
+        )
+        .expect("forced P-256 + AES-128-GCM TLS 1.3 handshake must succeed");
+        assert_eq!(cipher, Some(CIPHER_TLS_AES_128_GCM_SHA256));
+        assert_eq!(group, Some(GROUP_SECP256R1));
+        assert!(resp.ends_with("\r\n\r\np256-aesgcm-ok"));
+    }
+
+    // 2. Force OpenSSL 3.x to ONLY accept P-256 (secp256r1) + TLS_CHACHA20_POLY1305_SHA256!
+    {
+        let srv = ServerGuard::spawn_with_options(
+            &pki.valid_leaf_pem,
+            &pki.leaf_key_pem,
+            "p256-chacha20-ok",
+            Some("TLS_CHACHA20_POLY1305_SHA256"),
+            Some("P-256"),
+        );
+        let (resp, cipher, group) = run_https_exchange_with_details(
+            srv.port,
+            "api.rustic.test",
+            vec![pki.trusted_ca_der.clone()],
+            now_unix_secs,
+        )
+        .expect("forced P-256 + ChaCha20-Poly1305 TLS 1.3 handshake must succeed");
+        assert_eq!(cipher, Some(CIPHER_TLS_CHACHA20_POLY1305_SHA256));
+        assert_eq!(group, Some(GROUP_SECP256R1));
+        assert!(resp.ends_with("\r\n\r\np256-chacha20-ok"));
+    }
+
+    // 3. Force X25519 explicitly and verify GROUP_X25519 continues negotiating in 1-RTT.
+    {
+        let srv = ServerGuard::spawn_with_options(
+            &pki.valid_leaf_pem,
+            &pki.leaf_key_pem,
+            "x25519-forced-ok",
+            Some("TLS_AES_128_GCM_SHA256"),
+            Some("X25519"),
+        );
+        let (resp, _cipher, group) = run_https_exchange_with_details(
+            srv.port,
+            "api.rustic.test",
+            vec![pki.trusted_ca_der.clone()],
+            now_unix_secs,
+        )
+        .expect("forced X25519 TLS 1.3 handshake must succeed");
+        assert_eq!(group, Some(GROUP_X25519));
+        assert!(resp.ends_with("\r\n\r\nx25519-forced-ok"));
     }
 
     let _ = pki.dir.path();

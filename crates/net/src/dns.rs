@@ -77,24 +77,30 @@ fn build_query(tx_id: u16, hostname: &str, qtype: u16) -> Result<Vec<u8>, NetErr
 
 /// Parses an RFC 1035 DNS response matching `tx_id` and returns the first `IN/A` IPv4 address.
 pub fn parse_a_response(tx_id: u16, packet: &[u8]) -> Result<[u8; 4], NetError> {
-    let rdata = parse_answer_rdata(tx_id, packet, DNS_TYPE_A, 4)?;
-    Ok([rdata[0], rdata[1], rdata[2], rdata[3]])
+    parse_a_response_with_ttl(tx_id, packet).map(|(ip, _)| ip)
+}
+
+/// Parses an RFC 1035 DNS response matching `tx_id` and returns `(ipv4, ttl_secs)`
+/// from the first `IN/A` answer record.
+pub fn parse_a_response_with_ttl(tx_id: u16, packet: &[u8]) -> Result<([u8; 4], u32), NetError> {
+    let (rdata, ttl) = parse_answer_rdata_with_ttl(tx_id, packet, DNS_TYPE_A, 4)?;
+    Ok(([rdata[0], rdata[1], rdata[2], rdata[3]], ttl))
 }
 
 /// Parses an RFC 3596 DNS response matching `tx_id` and returns the first `IN/AAAA` IPv6 address.
 pub fn parse_aaaa_response(tx_id: u16, packet: &[u8]) -> Result<[u8; 16], NetError> {
-    let rdata = parse_answer_rdata(tx_id, packet, DNS_TYPE_AAAA, 16)?;
+    let (rdata, _) = parse_answer_rdata_with_ttl(tx_id, packet, DNS_TYPE_AAAA, 16)?;
     let mut out = [0u8; 16];
     out.copy_from_slice(rdata);
     Ok(out)
 }
 
-fn parse_answer_rdata(
+fn parse_answer_rdata_with_ttl(
     tx_id: u16,
     packet: &[u8],
     wanted_type: u16,
     expected_len: usize,
-) -> Result<&[u8], NetError> {
+) -> Result<(&[u8], u32), NetError> {
     if packet.len() < DNS_HEADER_LEN {
         return Err(NetError::DnsFormat);
     }
@@ -132,6 +138,12 @@ fn parse_answer_rdata(
         }
         let rtype = read_u16_be(packet, offset)?;
         let rclass = read_u16_be(packet, offset + 2)?;
+        let rttl = u32::from_be_bytes([
+            packet[offset + 4],
+            packet[offset + 5],
+            packet[offset + 6],
+            packet[offset + 7],
+        ]);
         let rdlength = usize::from(read_u16_be(packet, offset + 8)?);
         let rdata_start = offset + 10;
         let rdata_end = rdata_start
@@ -145,7 +157,7 @@ fn parse_answer_rdata(
             if rdlength != expected_len {
                 return Err(NetError::DnsFormat);
             }
-            return Ok(&packet[rdata_start..rdata_end]);
+            return Ok((&packet[rdata_start..rdata_end], rttl));
         }
 
         if rclass == DNS_CLASS_IN && rtype == DNS_TYPE_CNAME {

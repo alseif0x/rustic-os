@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sans-I/O RFC 8446 TLS 1.3 client supporting `TLS_AES_128_GCM_SHA256` (`0x1301`)
-//! and `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), `X25519`, and Ed25519 / ECDSA P-256 /
+//! and `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), `X25519` (`0x001d`) and
+//! `secp256r1` P-256 (`0x0017`) ECDHE key exchange, and Ed25519 / ECDSA P-256 /
 //! RSA-PSS certificate authentication.
 
 use alloc::string::{String, ToString};
@@ -15,7 +16,9 @@ use crate::error::CryptoError;
 use crate::hmac::{
     SHA256_LEN, derive_secret, hkdf_expand_label, hkdf_extract, hmac_sha256, sha256,
 };
-use crate::p256::ecdsa_p256_verify_der;
+use crate::p256::{
+    ecdsa_p256_verify_der, p256_derive_scalar_bytes, p256_diffie_hellman, p256_public_from_secret,
+};
 use crate::x509::{SubjectPublicKey, X509Cert, verify_chain};
 
 const CT_CHANGE_CIPHER_SPEC: u8 = 20;
@@ -36,7 +39,10 @@ const HS_KEY_UPDATE: u8 = 24;
 pub const CIPHER_TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 /// RFC 8446 `TLS_CHACHA20_POLY1305_SHA256` cipher suite identifier.
 pub const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
-const GROUP_X25519: u16 = 0x001d;
+/// RFC 8446 `secp256r1` (NIST P-256) ECDHE NamedGroup identifier.
+pub const GROUP_SECP256R1: u16 = 0x0017;
+/// RFC 8446 `x25519` ECDHE NamedGroup identifier.
+pub const GROUP_X25519: u16 = 0x001d;
 const SIG_ED25519: u16 = 0x0807;
 const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
@@ -217,8 +223,10 @@ pub struct Tls13Client {
     trust_anchors_der: Vec<Vec<u8>>,
     now_unix_secs: i64,
     x25519_secret: [u8; 32],
+    p256_secret: [u8; 32],
     state: HandshakeState,
     cipher_suite: Option<CipherSuite>,
+    key_exchange_group: Option<u16>,
     transcript: Sha256,
     hs_secrets: Option<HandshakeSecrets>,
     c_ap_secret: Option<[u8; SHA256_LEN]>,
@@ -258,8 +266,15 @@ impl Tls13Client {
         if ct_is_zero(&client_pub) {
             return Err(CryptoError::InvalidKey);
         }
+        // Derive an independent domain-separated P-256 ephemeral scalar so `ClientHello`
+        // offers both X25519 and secp256r1 key shares in 1-RTT without HelloRetryRequest.
+        let p256_raw = hkdf_expand_label(&x25519_secret, b"p256 ecdhe", &client_random, 32)?;
+        let mut p256_seed = [0u8; 32];
+        p256_seed.copy_from_slice(&p256_raw);
+        let p256_secret = p256_derive_scalar_bytes(&p256_seed);
+        let p256_pub = p256_public_from_secret(&p256_secret)?;
 
-        let ch_hs = build_client_hello(server_name, &client_random, &client_pub);
+        let ch_hs = build_client_hello(server_name, &client_random, &client_pub, &p256_pub);
         let mut transcript = Sha256::new();
         transcript.update(&ch_hs);
 
@@ -274,8 +289,10 @@ impl Tls13Client {
             trust_anchors_der,
             now_unix_secs,
             x25519_secret,
+            p256_secret,
             state: HandshakeState::WaitServerHello,
             cipher_suite: None,
+            key_exchange_group: None,
             transcript,
             hs_secrets: None,
             c_ap_secret: None,
@@ -318,6 +335,12 @@ impl Tls13Client {
     /// once `ServerHello` has been processed.
     pub fn cipher_suite(&self) -> Option<u16> {
         self.cipher_suite.map(CipherSuite::wire_id)
+    }
+
+    /// Returns the negotiated RFC 8446 ECDHE NamedGroup (`0x001d` X25519 or `0x0017` secp256r1)
+    /// once `ServerHello` has been processed.
+    pub fn key_exchange_group(&self) -> Option<u16> {
+        self.key_exchange_group
     }
 
     /// Feeds raw incoming transport bytes into the TLS 1.3 record parser and
@@ -554,7 +577,7 @@ impl Tls13Client {
 
         let mut ext_r = SliceReader::new(exts_bytes);
         let mut saw_version = false;
-        let mut server_pub: Option<[u8; 32]> = None;
+        let mut server_share: Option<(u16, Vec<u8>)> = None;
 
         while !ext_r.is_empty() {
             let ext_type = ext_r.read_u16()?;
@@ -569,7 +592,7 @@ impl Tls13Client {
                     saw_version = true;
                 }
                 EXT_KEY_SHARE => {
-                    if server_pub.is_some() {
+                    if server_share.is_some() {
                         return Err(CryptoError::TlsProtocol);
                     }
                     let mut ks = SliceReader::new(ext_val);
@@ -577,12 +600,12 @@ impl Tls13Client {
                     let key_len = usize::from(ks.read_u16()?);
                     let key_bytes = ks.read_bytes(key_len)?;
                     ks.expect_empty()?;
-                    if group != GROUP_X25519 || key_len != 32 {
+                    let valid = (group == GROUP_X25519 && key_len == 32)
+                        || (group == GROUP_SECP256R1 && key_len == 65);
+                    if !valid {
                         return Err(CryptoError::Unsupported);
                     }
-                    let mut pk = [0u8; 32];
-                    pk.copy_from_slice(key_bytes);
-                    server_pub = Some(pk);
+                    server_share = Some((group, key_bytes.to_vec()));
                 }
                 _ => {}
             }
@@ -591,13 +614,21 @@ impl Tls13Client {
         if !saw_version {
             return Err(CryptoError::Unsupported);
         }
-        let server_pub = server_pub.ok_or(CryptoError::TlsProtocol)?;
+        let (kex_group, server_pub) = server_share.ok_or(CryptoError::TlsProtocol)?;
 
         // Update transcript with ServerHello and run RFC 8446 Section 7.1 key schedule.
         self.transcript.update(raw_msg);
         let ch_sh_hash: [u8; SHA256_LEN] = self.transcript.clone().finalize().into();
 
-        let shared_secret = x25519_diffie_hellman(&self.x25519_secret, &server_pub)?;
+        let shared_secret = match kex_group {
+            GROUP_X25519 => {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&server_pub);
+                x25519_diffie_hellman(&self.x25519_secret, &pk)?
+            }
+            GROUP_SECP256R1 => p256_diffie_hellman(&self.p256_secret, &server_pub)?,
+            _ => return Err(CryptoError::Unsupported),
+        };
         let zero_32 = [0u8; SHA256_LEN];
         let empty_hash = sha256(b"");
 
@@ -609,6 +640,7 @@ impl Tls13Client {
         let s_hs_secret = derive_secret(&handshake_secret, b"s hs traffic", &ch_sh_hash)?;
 
         self.cipher_suite = Some(cipher);
+        self.key_exchange_group = Some(kex_group);
         self.rx_traffic = Some(TrafficKeys::from_secret(cipher, &s_hs_secret)?);
         let c_hs_keys = TrafficKeys::from_secret(cipher, &c_hs_secret)?;
         self.hs_secrets = Some(HandshakeSecrets {
@@ -841,10 +873,11 @@ impl Tls13Client {
 fn build_client_hello(
     server_name: &str,
     client_random: &[u8; 32],
-    client_pub: &[u8; 32],
+    x25519_pub: &[u8; 32],
+    p256_pub: &[u8; 65],
 ) -> Vec<u8> {
     let name_bytes = server_name.as_bytes();
-    let mut exts = Vec::with_capacity(96 + name_bytes.len());
+    let mut exts = Vec::with_capacity(192 + name_bytes.len());
 
     // Extension: server_name (SNI, 0x0000).
     let sni_list_len = (3 + name_bytes.len()) as u16;
@@ -862,11 +895,12 @@ fn build_client_hello(
     exts.push(2);
     exts.extend_from_slice(&TLS_VERSION_1_3.to_be_bytes());
 
-    // Extension: supported_groups (0x000a) -> [x25519 (0x001d)].
+    // Extension: supported_groups (0x000a) -> [x25519 (0x001d), secp256r1 (0x0017)].
     exts.extend_from_slice(&EXT_SUPPORTED_GROUPS.to_be_bytes());
+    exts.extend_from_slice(&6u16.to_be_bytes());
     exts.extend_from_slice(&4u16.to_be_bytes());
-    exts.extend_from_slice(&2u16.to_be_bytes());
     exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
+    exts.extend_from_slice(&GROUP_SECP256R1.to_be_bytes());
 
     // Extension: signature_algorithms (0x000d) ->
     // [ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256].
@@ -880,13 +914,18 @@ fn build_client_hello(
     exts.extend_from_slice(&SIG_RSA_PSS_RSAE_SHA256.to_be_bytes());
     exts.extend_from_slice(&SIG_RSA_PKCS1_SHA256.to_be_bytes());
 
-    // Extension: key_share (0x0033) -> [(x25519, client_pub)].
+    // Extension: key_share (0x0033) -> [(x25519, 32B), (secp256r1, 65B)].
+    // Sending both shares allows 1-RTT completion with both X25519 and P-256-only servers.
+    let shares_len: u16 = (2 + 2 + 32) + (2 + 2 + 65);
     exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
-    exts.extend_from_slice(&38u16.to_be_bytes());
-    exts.extend_from_slice(&36u16.to_be_bytes());
+    exts.extend_from_slice(&(shares_len + 2).to_be_bytes());
+    exts.extend_from_slice(&shares_len.to_be_bytes());
     exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
     exts.extend_from_slice(&32u16.to_be_bytes());
-    exts.extend_from_slice(client_pub);
+    exts.extend_from_slice(x25519_pub);
+    exts.extend_from_slice(&GROUP_SECP256R1.to_be_bytes());
+    exts.extend_from_slice(&65u16.to_be_bytes());
+    exts.extend_from_slice(p256_pub);
 
     let body_len = 2 + 32 + 1 + 6 + 2 + 2 + exts.len();
     let mut msg = Vec::with_capacity(4 + body_len);
