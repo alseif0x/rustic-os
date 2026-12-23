@@ -582,22 +582,56 @@ def verify_graphical_wizard_install(
             if "profile=public_dhcp" not in net_cfg:
                 raise RuntimeError(f"net config mismatch:\n{net_cfg}")
             bins_out = shell2.run_command("ls /bin", deadline2)
-            if "browser-tab.elf" not in bins_out or "desktop-term.elf" not in bins_out:
+            if (
+                "browser-tab.elf" not in bins_out
+                or "desktop-term.elf" not in bins_out
+                or "login-gui.elf" not in bins_out
+            ):
                 raise RuntimeError(f"expected selected/core apps missing in /bin:\n{bins_out}")
             if "wasm-run.elf" in bins_out or "install-gui.elf" in bins_out:
                 raise RuntimeError(f"unselected wasm-run.elf or live install-gui.elf should not be in /bin:\n{bins_out}")
 
-            # Verify real ChaCha20-Poly1305 /vault created by installer!
+            # Verify M23 /home/joe personal directory + KDF-hashed /etc/shadow.cfg (zero plaintext!).
+            home_readme = shell2.run_command("cat /home/joe/README.txt", deadline2)
+            if "joe" not in home_readme or "mi-rustic" not in home_readme:
+                raise RuntimeError(f"/home/joe/README.txt missing or invalid:\n{home_readme}")
+            shadow_out = shell2.run_command("cat /etc/shadow.cfg", deadline2)
+            if "v1:joe:" not in shadow_out or "mi-clave-segura!" in shadow_out:
+                raise RuntimeError(f"/etc/shadow.cfg invalid or leaked plaintext:\n{shadow_out}")
+
+            # Verify M23 Graphical Login Display Manager auto-launched & gates desktop apps until auth!
+            login_win, login_wins = _wait_ui_window(shell2, "RusticOS Login", deadline2)
+            if "Terminal" in login_wins or "Files" in login_wins:
+                raise RuntimeError(f"desktop apps launched before login authentication:\n{login_wins}")
+            _wait_tree_contains(shell2, login_win, "name=LoginPass", deadline2)
+            # Wrong password must be rejected!
+            shell2.run_command(f"ui action {login_win} 3 set_value wrong-password", deadline2)
+            shell2.run_command(f"ui action {login_win} 4 click", deadline2)
+            _wait_tree_contains(shell2, login_win, "Credenciales incorrectas", deadline2)
+            # Valid password authenticates, auto-unlocks /vault, and opens deferred desktop apps!
+            shell2.run_command(f"ui action {login_win} 3 set_value mi-clave-segura!", deadline2)
+            shell2.run_command(f"ui action {login_win} 4 click", deadline2)
+            _wait_ui_window(shell2, "Terminal", deadline2)
+
+            whoami_out = shell2.run_command("whoami", deadline2)
+            if "joe" not in whoami_out:
+                raise RuntimeError(f"whoami mismatch after login:\n{whoami_out}")
+            sess_out = shell2.run_command("session status", deadline2)
+            if "user=joe" not in sess_out or "locked=0" not in sess_out or "vault_unlocked=1" not in sess_out:
+                raise RuntimeError(f"session status mismatch after login:\n{sess_out}")
+
+            # Verify real ChaCha20-Poly1305 /vault auto-unlocked on login, persists writes, and rejects wrong pass on relock!
+            shell2.run_command("echo vault-secret-ok > /vault/installed-secret.txt", deadline2)
+            vread = shell2.run_command("cat /vault/installed-secret.txt", deadline2)
+            if "vault-secret-ok" not in vread:
+                raise RuntimeError(f"encrypted vault write/read failed:\n{vread}")
+            shell2.run_command("vault lock", deadline2)
             bad_vault = shell2.run_command("vault unlock wrong-password", deadline2)
             if "unlocked" in bad_vault.lower() and "error" not in bad_vault.lower():
                 raise RuntimeError(f"wrong passphrase unexpectedly unlocked vault:\n{bad_vault}")
             good_vault = shell2.run_command("vault unlock mi-clave-segura!", deadline2)
             if "unlocked" not in good_vault.lower():
                 raise RuntimeError(f"valid passphrase failed to unlock installer-created vault:\n{good_vault}")
-            shell2.run_command("echo vault-secret-ok > /vault/installed-secret.txt", deadline2)
-            vread = shell2.run_command("cat /vault/installed-secret.txt", deadline2)
-            if "vault-secret-ok" not in vread:
-                raise RuntimeError(f"encrypted vault write/read failed:\n{vread}")
             shell2.run_command("vault lock", deadline2)
 
             shell2.send_paced(b"poweroff\n", deadline2)

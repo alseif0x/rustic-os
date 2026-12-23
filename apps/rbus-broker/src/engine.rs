@@ -771,6 +771,14 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     param("body", ParamType::Str, false, "Notification body"),
                 ],
             },
+            ActionDesc {
+                name: String::from("status_bar"),
+                description: String::from(
+                    "Admin: update right-side taskbar clock/user/vault status text",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![param("text", ParamType::Str, true, "Status bar text")],
+            },
         ],
     });
 
@@ -931,6 +939,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) index: WorkspaceIndex,
     pub(crate) workflows: WorkflowManager,
     pub(crate) session_locked: bool,
+    pub(crate) active_user: String,
     pub(crate) theme: String,
     pub(crate) sys: SysState,
 }
@@ -962,6 +971,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             index: WorkspaceIndex::new(),
             workflows: WorkflowManager::new(),
             session_locked: false,
+            active_user: String::new(),
             theme: String::from("dark"),
             sys: SysState::new(),
         }
@@ -1517,6 +1527,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "keymap") => self.exec_ui_keymap(req),
             ("ui", "theme") => self.exec_ui_theme(req),
             ("ui", "notify") => self.exec_ui_notify(req),
+            ("ui", "status_bar") => self.exec_ui_status_bar(req),
             ("keyring", "set") => self.exec_keyring_set(req),
             ("keyring", "get") => self.exec_keyring_get(req),
             ("keyring", "list") => self.exec_keyring_list(req),
@@ -1524,6 +1535,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("session", "status") => self.exec_session_status(),
             ("session", "lock") => self.exec_session_lock(),
             ("session", "unlock") => self.exec_session_unlock(req),
+            ("session", "login") => self.exec_session_login(req),
+            ("session", "logout") => self.exec_session_logout(),
+            ("session", "set_password") => self.exec_session_set_password(req, tick),
+            ("session", "users") => self.exec_session_users(),
             ("sys", "hw_info") => self.exec_sys_hw_info(),
             ("sys", "install_start") => self.exec_sys_install_start(req),
             ("sys", "install_status") => self.exec_sys_install_status(),
@@ -1577,8 +1592,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .is_empty()
+                            && payload
+                                .get("session_event")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
                     }
-                    ("sys", "install_status") => true,
+                    ("sys", "install_status") | ("ui", "status_bar") | ("session", "status") => {
+                        true
+                    }
                     _ => false,
                 };
                 let audit_detail = match consumed_approval_id {
@@ -4502,6 +4524,7 @@ mod tests {
                 "keymap",
                 "theme",
                 "notify",
+                "status_bar",
             ]
         );
 

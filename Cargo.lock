@@ -202,6 +202,7 @@ dependencies = [
 name = "rustic-installer"
 version = "0.1.0"
 dependencies = [
+ "rustic-crypto",
  "rustic-fat32",
  "rustic-rusticfs",
  "rustic-sdk",
@@ -225,6 +226,13 @@ dependencies = [
  "rustic-sdk",
  "rustic-std",
  "rustic-vfs",
+]
+
+[[package]]
+name = "rustic-login-gui"
+version = "0.1.0"
+dependencies = [
+ "rustic-sdk",
 ]
 
 [[package]]
@@ -287,6 +295,7 @@ version = "0.1.0"
 name = "rustic-rbus-broker"
 version = "0.1.0"
 dependencies = [
+ "rustic-crypto",
  "rustic-net",
  "rustic-pkg",
  "rustic-rbus",

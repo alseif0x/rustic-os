@@ -982,10 +982,10 @@ fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, 
         x + 14,
         318,
         sb.pal.muted,
-        tr(lang, "Clave /vault (opc.):", "/vault pass (opt.):"),
+        tr(lang, "Clave login/vault:", "Login & /vault:"),
     ));
     let masked = if state.vault_pass.is_empty() {
-        String::from(tr(lang, "(vacio = sin cifrar)", "(empty = skip)"))
+        String::from(tr(lang, "(vacio = auto-login)", "(empty = auto-login)"))
     } else {
         "*".repeat(state.vault_pass.len().min(24))
     };
@@ -1003,8 +1003,8 @@ fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, 
         sb.pal.muted,
         tr(
             lang,
-            "La clave nunca se guarda en texto claro; crea /var/vault.rfsenc real.",
-            "Passphrase is never saved in plaintext; creates real /var/vault.rfsenc.",
+            "Protege login y /vault (HKDF+ChaCha20; nunca texto claro).",
+            "Protects login & /vault (HKDF+ChaCha20; never plaintext).",
         ),
     ));
 }

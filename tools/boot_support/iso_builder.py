@@ -373,6 +373,7 @@ def _locate_standalone_bins():
         "bin/edit.elf": shell_runner.locate_standalone_elf("edit", ROOT),
         "bin/installer.elf": shell_runner.locate_standalone_elf("installer", ROOT),
         "bin/install-gui.elf": shell_runner.locate_standalone_elf("install-gui", ROOT),
+        "bin/login-gui.elf": shell_runner.locate_standalone_elf("login-gui", ROOT),
     }
 
 

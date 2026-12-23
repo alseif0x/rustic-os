@@ -15,6 +15,7 @@ workspace = true
 native = []
 
 [dependencies]
+rustic-crypto = { path = "../../crates/crypto" }
 rustic-fat32 = { path = "../../crates/fat32" }
 rustic-rusticfs = { path = "../../crates/rusticfs" }
 rustic-sdk = { path = "../../crates/sdk" }

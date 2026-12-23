@@ -79,7 +79,51 @@ impl ThemeMode {
             Self::Light => Color::rgb(0x0F, 0x17, 0x2A),
         }
     }
+
+    pub const fn status_fg(self) -> Color {
+        match self {
+            Self::Dark => Color::TEXT_MUTED,
+            Self::Light => Color::rgb(0x1E, 0x29, 0x3B),
+        }
+    }
 }
+
+/// Clickable desktop system-tray button anchored to the right side of the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayButton {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub right_offset: u32,
+    pub w: u32,
+    pub bg: Color,
+}
+
+/// Built-in right-aligned taskbar system-tray buttons (`[Set]`, `[Lock]`, `[Pwr]`).
+pub const SYSTEM_TRAY_BUTTONS: [TrayButton; 3] = [
+    TrayButton {
+        id: "power",
+        label: "Pwr",
+        right_offset: 4,
+        w: 38,
+        bg: Color::rgb(0xB8, 0x3B, 0x4A),
+    },
+    TrayButton {
+        id: "lock",
+        label: "Lock",
+        right_offset: 46,
+        w: 44,
+        bg: Color::rgb(0x8F, 0x5A, 0x18),
+    },
+    TrayButton {
+        id: "settings",
+        label: "Set",
+        right_offset: 94,
+        w: 38,
+        bg: Color::rgb(0x2D, 0x74, 0xC4),
+    },
+];
+
+const SYSTEM_TRAY_TOTAL_W: u32 = 136;
 
 /// On-screen desktop toast notification rendered in the top-right corner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,6 +410,7 @@ pub struct Desktop {
     theme: ThemeMode,
     notifications: Vec<DesktopNotification>,
     next_notification_id: u64,
+    status_text: String,
 }
 
 impl Desktop {
@@ -390,6 +435,7 @@ impl Desktop {
             theme: ThemeMode::Dark,
             notifications: Vec::new(),
             next_notification_id: 1,
+            status_text: String::new(),
         }
     }
 
@@ -402,6 +448,46 @@ impl Desktop {
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
         self.damage.mark_dirty(self.surface.bounds());
+    }
+
+    /// Updates the right-side desktop status bar text (e.g. `user | V:OK | HH:MM TZ`).
+    pub fn set_status_text(&mut self, text: &str) {
+        let trimmed: String = text
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+            .take(64)
+            .collect();
+        if trimmed != self.status_text {
+            self.status_text = trimmed;
+            let bar = self.status_bar_rect();
+            self.mark_clamped_dirty(bar);
+        }
+    }
+
+    /// Returns the active desktop status bar text.
+    pub fn status_text(&self) -> &str {
+        &self.status_text
+    }
+
+    /// Returns the desktop rectangle of a right-aligned system-tray button (`"settings"`, `"lock"`, `"power"`).
+    pub fn tray_button_rect(&self, id: &str) -> Option<Rect> {
+        let btn = SYSTEM_TRAY_BUTTONS.iter().find(|b| b.id == id)?;
+        let bar = self.status_bar_rect();
+        if bar.is_empty() || bar.h < 4 || bar.w < SYSTEM_TRAY_TOTAL_W + 420 {
+            return None;
+        }
+        let x = bar
+            .right()
+            .saturating_sub((btn.right_offset + btn.w) as i32);
+        if x < bar.x + TASKBAR_PILL_START_X {
+            return None;
+        }
+        Some(Rect::new(
+            x,
+            bar.y.saturating_add(2),
+            btn.w,
+            bar.h.saturating_sub(4),
+        ))
     }
 
     /// Pushes a bounded on-screen toast notification onto the top-right desktop overlay.
@@ -818,10 +904,18 @@ impl Desktop {
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
-                // 1. Check taskbar launcher buttons and open window pills along the status bar.
+                // 1. Check taskbar launcher buttons, right system tray buttons, and window pills.
                 if self.status_bar_rect().contains_point(px, py) {
                     for btn in LAUNCHER_BUTTONS {
                         if let Some(btn_rect) = self.launcher_button_rect(btn.id)
+                            && btn_rect.contains_point(px, py)
+                        {
+                            outcomes.push(DesktopOutcome::LaunchRequested(String::from(btn.id)));
+                            return outcomes;
+                        }
+                    }
+                    for btn in SYSTEM_TRAY_BUTTONS {
+                        if let Some(btn_rect) = self.tray_button_rect(btn.id)
                             && btn_rect.contains_point(px, py)
                         {
                             outcomes.push(DesktopOutcome::LaunchRequested(String::from(btn.id)));
@@ -985,6 +1079,13 @@ impl Desktop {
                     if let Some(next_id) = self.cycle_window_focus() {
                         outcomes.push(DesktopOutcome::WindowActivated(next_id));
                     }
+                    return outcomes;
+                }
+                if matches!(kind, KeyKind::Char('l' | 'L'))
+                    && self.modifiers.ctrl
+                    && self.modifiers.alt
+                {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("lock")));
                     return outcomes;
                 }
                 let Some(win_id) = self.active_window_id() else {
@@ -1699,13 +1800,41 @@ impl Desktop {
             }
         }
 
-        let status_label = if self.windows.is_empty() {
+        let mut tray_left = bar.right();
+        for btn in SYSTEM_TRAY_BUTTONS {
+            let Some(btn_rect) = self.tray_button_rect(btn.id) else {
+                continue;
+            };
+            tray_left = tray_left.min(btn_rect.x);
+            self.surface.fill_rect(btn_rect, btn.bg);
+            self.surface
+                .draw_rect_outline(btn_rect, 1, Color::BORDER_ACTIVE);
+            let (label_w, _) = measure_text(btn.label);
+            let tx = btn_rect
+                .x
+                .saturating_add_unsigned(btn_rect.w.saturating_sub(label_w) / 2);
+            let ty = btn_rect
+                .y
+                .saturating_add_unsigned(btn_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let _ = draw_text(
+                &mut self.surface,
+                tx,
+                ty,
+                Color::WHITE,
+                btn.label,
+                Some(btn_rect),
+            );
+        }
+
+        let status_label = if !self.status_text.is_empty() {
+            self.status_text.as_str()
+        } else if self.windows.is_empty() {
             "RusticOS | Ready"
         } else {
             "RusticOS"
         };
         let (status_w, _) = measure_text(status_label);
-        let status_x = bar.right().saturating_sub(status_w as i32 + 8);
+        let status_x = tray_left.saturating_sub(status_w as i32 + 10);
         if status_x >= last_pill_right.saturating_add(8) {
             let text_y = bar
                 .y
@@ -1714,7 +1843,7 @@ impl Desktop {
                 &mut self.surface,
                 status_x,
                 text_y,
-                Color::TEXT_MUTED,
+                self.theme.status_fg(),
                 status_label,
                 Some(bar),
             );

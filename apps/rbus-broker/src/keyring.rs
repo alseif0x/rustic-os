@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use rustic_crypto::{ShadowEntry, encode_shadow_file, parse_shadow_file};
 use rustic_rbus::{
     ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, SchemaRegistry,
     ServiceDesc, Value,
@@ -23,6 +24,12 @@ use crate::engine::{
 pub const KEYRING_VAULT_PATH: &str = "/vault/keyring.dat";
 /// Persistent desktop settings file on `RusticFS`.
 pub const SETTINGS_CFG_PATH: &str = "/etc/settings.cfg";
+/// Persistent user profile file on `RusticFS`.
+pub const USER_CFG_PATH: &str = "/etc/user.cfg";
+/// Persistent hostname file on `RusticFS`.
+pub const HOSTNAME_PATH: &str = "/etc/hostname";
+/// Constant-time KDF password shadow file on `RusticFS` (never stores plaintext passwords).
+pub const SHADOW_CFG_PATH: &str = "/etc/shadow.cfg";
 /// Maximum total secrets stored in `/vault/keyring.dat`.
 pub const MAX_KEYRING_SECRETS: usize = 128;
 
@@ -123,6 +130,43 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                     true,
                     "User vault passphrase",
                 )],
+            },
+            ActionDesc {
+                name: String::from("login"),
+                description: String::from(
+                    "Authenticate user credentials against /etc/shadow.cfg and activate /home/<user> + /vault",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    p("username", ParamType::Str, true, "Account username"),
+                    p("password", ParamType::Str, true, "User account password"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("logout"),
+                description: String::from(
+                    "Lock active desktop session and /vault, requesting return to login screen",
+                ),
+                required_action: ActionMask::WRITE,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("set_password"),
+                description: String::from(
+                    "Update or create a user's KDF-hashed credential entry in /etc/shadow.cfg",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    p("username", ParamType::Str, true, "Account username"),
+                    p("old_password", ParamType::Str, false, "Current password when updating"),
+                    p("new_password", ParamType::Str, true, "New account password"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("users"),
+                description: String::from("List configured user accounts and shadow status"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
             },
         ],
     });
@@ -320,13 +364,101 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("keyring:{app}/{key}")))
     }
 
+    fn configured_default_user(&mut self) -> String {
+        if let Ok(raw) = self.fs.read_file(USER_CFG_PATH)
+            && let Ok(text) = core::str::from_utf8(&raw)
+        {
+            for line in text.lines() {
+                if let Some(u) = line.trim().strip_prefix("username=") {
+                    let u = u.trim();
+                    if !u.is_empty() && u.len() <= 32 {
+                        return String::from(u);
+                    }
+                }
+            }
+        }
+        String::from("user")
+    }
+
+    fn load_shadow_entries(&mut self) -> Vec<ShadowEntry> {
+        match self.fs.read_file(SHADOW_CFG_PATH) {
+            Ok(raw) => core::str::from_utf8(&raw)
+                .map(parse_shadow_file)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn read_system_meta(&mut self) -> (String, String, String, i64) {
+        let hostname = self
+            .fs
+            .read_file(HOSTNAME_PATH)
+            .ok()
+            .and_then(|b| {
+                core::str::from_utf8(&b)
+                    .ok()
+                    .map(|s| String::from(s.trim()))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("rustic-os"));
+        let mut lang = String::from("en");
+        let mut timezone = String::from("UTC");
+        let mut tz_offset_min = 0i64;
+        if let Ok(raw) = self.fs.read_file(SETTINGS_CFG_PATH)
+            && let Ok(text) = core::str::from_utf8(&raw)
+        {
+            for line in text.lines().map(str::trim) {
+                if let Some(v) = line.strip_prefix("lang=")
+                    && matches!(v, "es" | "en")
+                {
+                    lang = String::from(v);
+                } else if let Some(v) = line.strip_prefix("timezone=")
+                    && !v.is_empty()
+                {
+                    timezone = String::from(v);
+                } else if let Some(v) = line.strip_prefix("tz_offset_min=")
+                    && let Ok(mins) = v.parse::<i64>()
+                {
+                    tz_offset_min = mins.clamp(-720, 840);
+                }
+            }
+        }
+        (hostname, lang, timezone, tz_offset_min)
+    }
+
+    fn ensure_home_dir(&mut self, username: &str) -> String {
+        let home = format!("/home/{username}");
+        let _ = self.fs.mkdir("/home");
+        let _ = self.fs.mkdir(&home);
+        home
+    }
+
     pub(crate) fn exec_session_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
         let (vault_unlocked, vault_exists, _) = self.fs.vault_status().unwrap_or((false, false, 0));
+        let user = if self.active_user.is_empty() {
+            self.configured_default_user()
+        } else {
+            self.active_user.clone()
+        };
+        let home = format!("/home/{user}");
+        let shadow = self.load_shadow_entries();
+        let has_password = shadow.iter().any(|e| e.username == user);
+        let (hostname, lang, timezone, tz_offset_min) = self.read_system_meta();
         let payload = Value::Map(vec![
             (String::from("locked"), Value::Bool(self.session_locked)),
+            (String::from("user"), Value::Str(user)),
+            (String::from("home"), Value::Str(home)),
+            (String::from("has_password"), Value::Bool(has_password)),
             (String::from("vault_unlocked"), Value::Bool(vault_unlocked)),
             (String::from("vault_exists"), Value::Bool(vault_exists)),
             (String::from("theme"), Value::Str(self.theme.clone())),
+            (String::from("lang"), Value::Str(lang)),
+            (String::from("hostname"), Value::Str(hostname)),
+            (String::from("timezone"), Value::Str(timezone)),
+            (
+                String::from("tz_offset_min"),
+                Value::Str(format!("{tz_offset_min}")),
+            ),
         ]);
         Ok((None, payload, String::from("service:session")))
     }
@@ -335,6 +467,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.session_locked = true;
         let _ = self.fs.vault_lock();
         if let Some(ui) = self.ui.as_deref_mut() {
+            let _ = ui.notify("", "");
             let _ = ui.notify("Session Locked", "Encrypted /vault locked");
         }
         let payload = Value::Map(vec![
@@ -358,6 +491,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         match self.fs.vault_unlock(passphrase) {
             Ok((created, _)) => {
                 self.session_locked = false;
+                if self.active_user.is_empty() {
+                    self.active_user = self.configured_default_user();
+                }
                 if let Some(ui) = self.ui.as_deref_mut() {
                     let _ = ui.notify("Session Unlocked", "Encrypted /vault ready");
                 }
@@ -376,6 +512,170 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ))
             }
         }
+    }
+
+    pub(crate) fn exec_session_login(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let username = require_str_arg(req, "username")?.trim();
+        let password = require_str_arg(req, "password")?;
+        if !valid_ident(username) || username.len() > 32 {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_username",
+            ));
+        }
+
+        let shadow = self.load_shadow_entries();
+        if let Some(entry) = shadow.iter().find(|e| e.username == username) {
+            if !entry.verify(password) {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "invalid_credentials",
+                ));
+            }
+        } else if !shadow.is_empty() {
+            // Shadow database exists, so unknown users are strictly denied.
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "invalid_credentials",
+            ));
+        } else {
+            // No `/etc/shadow.cfg` configured: allow only the configured default account.
+            let default_user = self.configured_default_user();
+            if username != default_user {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "invalid_credentials",
+                ));
+            }
+        }
+
+        self.session_locked = false;
+        self.active_user = String::from(username);
+        let home = self.ensure_home_dir(username);
+
+        // Auto-unlock `/vault` when `/var/vault.rfsenc` exists and matches the login password.
+        let (mut vault_unlocked, vault_exists, _) =
+            self.fs.vault_status().unwrap_or((false, false, 0));
+        if vault_exists
+            && !vault_unlocked
+            && !password.is_empty()
+            && self.fs.vault_unlock(password).is_ok()
+        {
+            vault_unlocked = true;
+        }
+        self.sys.pending_session_event = Some(String::from("login_ok"));
+        if let Some(ui) = self.ui.as_deref_mut() {
+            let _ = ui.notify("", "");
+        }
+
+        let payload = Value::Map(vec![
+            (String::from("authenticated"), Value::Bool(true)),
+            (String::from("locked"), Value::Bool(false)),
+            (String::from("user"), Value::Str(String::from(username))),
+            (String::from("home"), Value::Str(home)),
+            (String::from("vault_unlocked"), Value::Bool(vault_unlocked)),
+        ]);
+        Ok((None, payload, String::from("service:session")))
+    }
+
+    pub(crate) fn exec_session_logout(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        self.session_locked = true;
+        let _ = self.fs.vault_lock();
+        self.sys.pending_session_event = Some(String::from("logout"));
+        let payload = Value::Map(vec![
+            (String::from("locked"), Value::Bool(true)),
+            (String::from("vault_unlocked"), Value::Bool(false)),
+        ]);
+        Ok((None, payload, String::from("service:session")))
+    }
+
+    pub(crate) fn exec_session_set_password(
+        &mut self,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let username = require_str_arg(req, "username")?.trim();
+        let old_password = optional_str_arg(req, "old_password")?;
+        let new_password = require_str_arg(req, "new_password")?;
+        if !valid_ident(username) || username.len() > 32 || new_password.is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_password_update",
+            ));
+        }
+        let mut entries = self.load_shadow_entries();
+        if let Some(existing) = entries.iter().find(|e| e.username == username) {
+            let Some(old) = old_password else {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "old_password_required",
+                ));
+            };
+            if !existing.verify(old) {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "invalid_credentials",
+                ));
+            }
+        }
+        let seed = format!("shadow:{username}:{tick}:{}", new_password.len());
+        let Some(new_entry) = ShadowEntry::create(username, new_password, seed.as_bytes()) else {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_password_update",
+            ));
+        };
+        if let Some(slot) = entries.iter_mut().find(|e| e.username == username) {
+            *slot = new_entry;
+        } else {
+            entries.push(new_entry);
+        }
+        let _ = self.fs.mkdir("/etc");
+        let encoded = encode_shadow_file(&entries);
+        self.fs
+            .write_file(SHADOW_CFG_PATH, encoded.as_bytes(), false)
+            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
+        let home = self.ensure_home_dir(username);
+        let payload = Value::Map(vec![
+            (String::from("updated"), Value::Bool(true)),
+            (String::from("user"), Value::Str(String::from(username))),
+            (String::from("home"), Value::Str(home)),
+        ]);
+        Ok((None, payload, String::from("service:session")))
+    }
+
+    pub(crate) fn exec_session_users(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let default_user = self.configured_default_user();
+        let shadow = self.load_shadow_entries();
+        let active_user = if self.active_user.is_empty() {
+            default_user.clone()
+        } else {
+            self.active_user.clone()
+        };
+        let mut names: Vec<String> = shadow.iter().map(|e| e.username.clone()).collect();
+        if !names.iter().any(|n| n == &default_user) {
+            names.push(default_user);
+        }
+        let list: Vec<Value> = names
+            .iter()
+            .map(|u| {
+                let has_pw = shadow.iter().any(|e| &e.username == u);
+                Value::Map(vec![
+                    (String::from("username"), Value::Str(u.clone())),
+                    (String::from("home"), Value::Str(format!("/home/{u}"))),
+                    (String::from("has_password"), Value::Bool(has_pw)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            (String::from("count"), Value::U64(list.len() as u64)),
+            (String::from("active_user"), Value::Str(active_user)),
+            (String::from("users"), Value::List(list)),
+        ]);
+        Ok((None, payload, String::from("service:session")))
     }
 
     pub(crate) fn exec_ui_theme(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
@@ -442,6 +742,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ]);
         Ok((None, payload, String::from("service:ui")))
     }
+
+    pub(crate) fn exec_ui_status_bar(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let text = req.arg("text").and_then(Value::as_str).unwrap_or("");
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let blits = ui.set_status_text(text).map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("text"), Value::Str(String::from(text))),
+            (String::from("blits"), Value::U64(blits)),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
+    }
 }
 
 #[cfg(test)]
@@ -462,5 +779,255 @@ mod tests {
         let raw = encode_keyring_data(&map);
         let decoded = parse_keyring_data(&raw);
         assert_eq!(decoded, map);
+    }
+
+    #[test]
+    fn shadow_login_logout_set_password_and_users_enforce_security() {
+        use crate::engine::{BOOT_GEN, BrokerEngine, CallerContext};
+        use rustic_rbus::{
+            AutonomyMode, ConfirmationPolicy, GrantIssuePayload, ResourceScope, SubjectId,
+        };
+        use rustic_sdk::vfs::{DiffEntry, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
+
+        #[derive(Default)]
+        struct MemFs {
+            files: BTreeMap<String, Vec<u8>>,
+            dirs: Vec<String>,
+            vault_open: bool,
+            vault_pass: String,
+        }
+        impl BrokerFs for MemFs {
+            fn read_file(&mut self, path: &str) -> Result<Vec<u8>, VfsError> {
+                self.files.get(path).cloned().ok_or(VfsError::NotFound)
+            }
+            fn write_file(
+                &mut self,
+                path: &str,
+                data: &[u8],
+                append: bool,
+            ) -> Result<(), VfsError> {
+                if append {
+                    self.files
+                        .entry(String::from(path))
+                        .or_default()
+                        .extend_from_slice(data);
+                } else {
+                    self.files.insert(String::from(path), data.to_vec());
+                }
+                Ok(())
+            }
+            fn mkdir(&mut self, path: &str) -> Result<u64, VfsError> {
+                if !self.dirs.iter().any(|d| d == path) {
+                    self.dirs.push(String::from(path));
+                }
+                Ok(1)
+            }
+            fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
+                self.files.remove(path);
+                Ok(())
+            }
+            fn readdir(&mut self, _path: &str) -> Result<Vec<DirEntry>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
+                let len = self.files.get(path).ok_or(VfsError::NotFound)?.len() as u64;
+                Ok(Stat {
+                    ino: 1,
+                    kind: FileKind::File,
+                    size: len,
+                    blocks: 1,
+                    mode: 0o644,
+                    links: 1,
+                    generation: 1,
+                    created_tick: 0,
+                    modified_tick: 0,
+                })
+            }
+            fn snap_create(&mut self, _p: &str, _n: &str) -> Result<(u64, u64), VfsError> {
+                Ok((1, 1))
+            }
+            fn snap_list(&mut self, _p: &str) -> Result<Vec<SnapshotInfo>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn snap_diff(
+                &mut self,
+                _p: &str,
+                _a: Option<&str>,
+                _b: Option<&str>,
+            ) -> Result<Vec<DiffEntry>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn snap_rollback(&mut self, _p: &str, _n: &str) -> Result<(), VfsError> {
+                Ok(())
+            }
+            fn snap_delete(&mut self, _p: &str, _n: &str) -> Result<(), VfsError> {
+                Ok(())
+            }
+            fn vault_unlock(&mut self, pass: &str) -> Result<(bool, u64), VfsError> {
+                if pass == self.vault_pass {
+                    self.vault_open = true;
+                    Ok((false, 94))
+                } else {
+                    Err(VfsError::Denied)
+                }
+            }
+            fn vault_lock(&mut self) -> Result<u64, VfsError> {
+                self.vault_open = false;
+                Ok(94)
+            }
+            fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError> {
+                Ok((self.vault_open, !self.vault_pass.is_empty(), 94))
+            }
+        }
+
+        let mut fs = MemFs {
+            vault_pass: String::from("LoginPass2026!"),
+            ..MemFs::default()
+        };
+        fs.files
+            .insert(String::from("/etc/user.cfg"), b"username=joe\n".to_vec());
+        let mut engine = BrokerEngine::new(fs);
+        let admin = CallerContext {
+            subject: SubjectId::new(1, BOOT_GEN),
+            is_admin: true,
+        };
+        let login_app = CallerContext {
+            subject: SubjectId::new(30, BOOT_GEN),
+            is_admin: false,
+        };
+        engine
+            .handle_grant_issue(
+                admin,
+                GrantIssuePayload {
+                    subject: login_app.subject,
+                    scope: ResourceScope::Service(String::from("session")),
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: None,
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
+
+        let sreq = |action: &str, args: Vec<(String, Value)>| CallRequest {
+            service: String::from("session"),
+            action: String::from(action),
+            resource: String::from("service:session"),
+            args,
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+
+        // Admin creates shadow entry for `joe`.
+        assert_eq!(
+            engine
+                .handle_call(
+                    admin,
+                    &sreq(
+                        "set_password",
+                        vec![
+                            (String::from("username"), Value::Str(String::from("joe"))),
+                            (
+                                String::from("new_password"),
+                                Value::Str(String::from("LoginPass2026!"))
+                            ),
+                        ]
+                    ),
+                    2
+                )
+                .status,
+            Ok(())
+        );
+        let shadow_raw =
+            core::str::from_utf8(engine.fs().files.get("/etc/shadow.cfg").unwrap()).unwrap();
+        assert!(!shadow_raw.contains("LoginPass2026!"));
+
+        // Lock session, reject wrong password & unknown user, accept valid login & auto-unlock vault!
+        assert_eq!(
+            engine
+                .handle_call(admin, &sreq("lock", Vec::new()), 3)
+                .status,
+            Ok(())
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    login_app,
+                    &sreq(
+                        "login",
+                        vec![
+                            (String::from("username"), Value::Str(String::from("joe"))),
+                            (String::from("password"), Value::Str(String::from("wrong"))),
+                        ]
+                    ),
+                    4
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(
+            engine
+                .handle_call(
+                    login_app,
+                    &sreq(
+                        "login",
+                        vec![
+                            (String::from("username"), Value::Str(String::from("hacker"))),
+                            (
+                                String::from("password"),
+                                Value::Str(String::from("LoginPass2026!"))
+                            ),
+                        ]
+                    ),
+                    5
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+
+        let ok = engine.handle_call(
+            login_app,
+            &sreq(
+                "login",
+                vec![
+                    (String::from("username"), Value::Str(String::from("joe"))),
+                    (
+                        String::from("password"),
+                        Value::Str(String::from("LoginPass2026!")),
+                    ),
+                ],
+            ),
+            6,
+        );
+        assert_eq!(ok.status, Ok(()));
+        assert_eq!(ok.payload.get("user").and_then(Value::as_str), Some("joe"));
+        assert_eq!(
+            ok.payload.get("home").and_then(Value::as_str),
+            Some("/home/joe")
+        );
+        assert_eq!(
+            ok.payload.get("vault_unlocked").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(engine.fs().dirs.iter().any(|d| d == "/home/joe"));
+
+        // Logout locks session + vault and queues `logout` event for supervisor.
+        assert_eq!(
+            engine
+                .handle_call(login_app, &sreq("logout", Vec::new()), 7)
+                .status,
+            Ok(())
+        );
+        assert!(engine.session_locked);
+        assert!(!engine.fs().vault_open);
+
+        // Audit log must NEVER contain plaintext password.
+        if let Some(audit) = engine.fs().files.get("/var/audit.log") {
+            let text = core::str::from_utf8(audit).unwrap();
+            assert!(!text.contains("LoginPass2026!"));
+        }
     }
 }

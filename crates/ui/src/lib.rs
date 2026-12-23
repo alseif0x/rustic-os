@@ -20,7 +20,7 @@ pub use color::{Color, PixelFormat};
 pub use compositor::{
     ActionEvent, Desktop, DesktopNotification, DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton,
     MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS, MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
-    ThemeMode, UiError, Window, WindowChrome, WindowSummary,
+    SYSTEM_TRAY_BUTTONS, ThemeMode, TrayButton, UiError, Window, WindowChrome, WindowSummary,
 };
 pub use font::{
     GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, draw_text_aa, lookup_glyph,
