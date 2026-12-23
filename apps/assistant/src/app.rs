@@ -67,6 +67,7 @@ impl AssistantConfig {
             host: String::from("fixture.rustic.test"),
             port: 443,
             path: String::from("/v1/chat/completions"),
+            use_vsock: false,
         };
         let mut ip: Option<String> = None;
         let mut model = String::from(DEFAULT_MODEL);
@@ -162,10 +163,14 @@ struct AssistantState {
 
 impl AssistantState {
     fn new(client_w: u32, client_h: u32, config: &AssistantConfig) -> Self {
-        let intro = format!(
-            "Connected to https://{}:{}{}",
-            config.endpoint.host, config.endpoint.port, config.endpoint.path
-        );
+        let intro = if config.endpoint.use_vsock {
+            String::from("Connected via zero-TCP vsock://local LLM bridge")
+        } else {
+            format!(
+                "Connected to https://{}:{}{}",
+                config.endpoint.host, config.endpoint.port, config.endpoint.path
+            )
+        };
         Self {
             client_w,
             client_h,
@@ -225,32 +230,44 @@ impl AssistantState {
         self.push_line(format!("You: {prompt_owned}"));
 
         let body = encode_chat_request(&config.model, &prompt_owned, "workspace=/work");
-        let mut args = vec![
-            (
-                String::from("host"),
-                Value::Str(config.endpoint.host.clone()),
-            ),
-            (
-                String::from("port"),
-                Value::U64(u64::from(config.endpoint.port)),
-            ),
-            (
-                String::from("path"),
-                Value::Str(config.endpoint.path.clone()),
-            ),
-            (String::from("body"), Value::Str(body)),
-        ];
-        if let Some(ref ip) = config.ip {
-            args.push((String::from("ip"), Value::Str(ip.clone())));
-        }
-        let req = CallRequest {
-            service: String::from("net"),
-            action: String::from("https_post"),
-            resource: String::from("service:net"),
-            args,
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
+        let req = if config.endpoint.use_vsock {
+            CallRequest {
+                service: String::from("llm"),
+                action: String::from("complete"),
+                resource: String::from("service:llm"),
+                args: vec![(String::from("body"), Value::Str(body))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            }
+        } else {
+            let mut args = vec![
+                (
+                    String::from("host"),
+                    Value::Str(config.endpoint.host.clone()),
+                ),
+                (
+                    String::from("port"),
+                    Value::U64(u64::from(config.endpoint.port)),
+                ),
+                (
+                    String::from("path"),
+                    Value::Str(config.endpoint.path.clone()),
+                ),
+                (String::from("body"), Value::Str(body)),
+            ];
+            if let Some(ref ip) = config.ip {
+                args.push((String::from("ip"), Value::Str(ip.clone())));
+            }
+            CallRequest {
+                service: String::from("net"),
+                action: String::from("https_post"),
+                resource: String::from("service:net"),
+                args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            }
         };
         let resp = match bus.call(&req) {
             Ok(r) => r,
@@ -302,6 +319,12 @@ impl AssistantState {
             Some(ToolCall::UiWindows) => self.inspect_desktop_ui(bus),
             Some(ToolCall::UiTree { window_id }) => self.exec_ui_tree(window_id, bus),
             Some(ToolCall::SnapDiff { from }) => self.exec_snap_diff(&from, bus),
+            Some(ToolCall::IndexSearch { query }) => self.exec_index_search(&query, bus),
+            Some(ToolCall::BranchStage {
+                branch,
+                path,
+                content,
+            }) => self.exec_branch_stage(&branch, &path, &content, bus),
             Some(ToolCall::VfsWrite { path, content }) => {
                 self.exec_transactional_write(&path, &content, bus);
             }
@@ -382,6 +405,91 @@ impl AssistantState {
             }
             _ => {
                 self.status_line = format!("snap.diff {from} failed");
+            }
+        }
+    }
+
+    fn exec_index_search(&mut self, query: &str, bus: &mut impl AssistantBus) {
+        let req = CallRequest {
+            service: String::from("index"),
+            action: String::from("search"),
+            resource: String::from("/work"),
+            args: vec![
+                (String::from("query"), Value::Str(String::from(query))),
+                (String::from("path"), Value::Str(String::from("/work"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let hits = resp
+                    .payload
+                    .get("hits")
+                    .and_then(Value::as_list)
+                    .unwrap_or(&[]);
+                let top = hits
+                    .first()
+                    .and_then(|h| h.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                self.push_line(format!("Index '{query}': {} hits (top={top})", hits.len()));
+                self.status_line = format!("Search '{query}': {} hits", hits.len());
+            }
+            _ => {
+                self.status_line = format!("index.search '{query}' failed");
+            }
+        }
+    }
+
+    fn exec_branch_stage(
+        &mut self,
+        branch: &str,
+        path: &str,
+        content: &str,
+        bus: &mut impl AssistantBus,
+    ) {
+        let create_req = CallRequest {
+            service: String::from("branch"),
+            action: String::from("create"),
+            resource: String::from("/work"),
+            args: vec![
+                (String::from("name"), Value::Str(String::from(branch))),
+                (String::from("scope"), Value::Str(String::from("/work"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let _ = bus.call(&create_req);
+
+        let write_req = CallRequest {
+            service: String::from("branch"),
+            action: String::from("write"),
+            resource: String::from(path),
+            args: vec![
+                (String::from("branch"), Value::Str(String::from(branch))),
+                (String::from("path"), Value::Str(String::from(path))),
+                (String::from("content"), Value::Str(String::from(content))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&write_req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.push_line(format!(
+                    "Staged {path} in branch '{branch}' (review in Agent Guard)"
+                ));
+                self.status_line = format!("Staged in branch {branch}");
+            }
+            Ok(resp) => {
+                let err = resp.status.err().map_or("denied", RBusError::as_str);
+                self.status_line = format!("Branch stage blocked: {err}");
+            }
+            Err(err) => {
+                self.status_line = format!("Branch IPC error: {}", err.as_str());
             }
         }
     }

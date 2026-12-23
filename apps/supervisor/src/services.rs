@@ -41,6 +41,7 @@ const RNG_OP_EXIT: u64 = 4;
 const NET_OP_EXIT: u64 = 5;
 const INPUT_OP_EXIT: u64 = 4;
 const SND_OP_EXIT: u64 = 4;
+const LLM_VSOCK_PORT: u64 = 11434;
 
 struct InputDriverProbe {
     pid: u64,
@@ -98,6 +99,7 @@ struct RuntimeControl<'a> {
     net_pids: Option<(u64, u64, u64)>,
     input_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
+    llm_drv_pid: Option<u64>,
     services: ServiceEndpoints,
     jobs: &'a mut Vec<TrackedJob>,
     pending_rbus: &'a mut Vec<PendingRBusChild>,
@@ -122,6 +124,7 @@ impl RuntimeControl<'_> {
                 .then_some(self.services.compositor_pid),
             input_drv_pid: self.input_drv_pid,
             audio_drv_pid: self.audio_drv_pid,
+            llm_drv_pid: self.llm_drv_pid,
         };
         is_protected_pid(pid, &protected)
     }
@@ -520,16 +523,35 @@ pub fn run() -> u64 {
     let audio_drv_pid = rbus
         .as_mut()
         .and_then(|broker| start_audio_driver(me, broker));
+    let llm_drv_pid = rbus
+        .as_mut()
+        .and_then(|broker| start_llm_bridge(me, broker));
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
-        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid, audio_drv_pid);
+        shutdown_rbus_mcp_and_net(
+            rbus,
+            mcp,
+            net,
+            compositor_pid,
+            input_drv_pid,
+            audio_drv_pid,
+            llm_drv_pid,
+        );
         shutdown_vfs_stack(vfs);
         return 2;
     };
     let shell_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
-        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid, audio_drv_pid);
+        shutdown_rbus_mcp_and_net(
+            rbus,
+            mcp,
+            net,
+            compositor_pid,
+            input_drv_pid,
+            audio_drv_pid,
+            llm_drv_pid,
+        );
         shutdown_vfs_stack(vfs);
         return 3;
     };
@@ -574,7 +596,15 @@ pub fn run() -> u64 {
         let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
         let _ = channel.close();
         kill_and_reap(shell_pid);
-        shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid, audio_drv_pid);
+        shutdown_rbus_mcp_and_net(
+            rbus,
+            mcp,
+            net,
+            compositor_pid,
+            input_drv_pid,
+            audio_drv_pid,
+            llm_drv_pid,
+        );
         shutdown_vfs_stack(vfs);
         return 4;
     }
@@ -590,6 +620,7 @@ pub fn run() -> u64 {
         net_pids,
         input_drv_pid,
         audio_drv_pid,
+        llm_drv_pid,
         services,
         &mut jobs,
         &mut pending_rbus,
@@ -604,6 +635,7 @@ pub fn run() -> u64 {
         compositor_pid,
         input_drv_pid,
         audio_drv_pid,
+        llm_drv_pid,
         vfs,
         jobs,
         pending_rbus,
@@ -1468,6 +1500,81 @@ fn start_audio_driver(me: u64, rbus: &mut RBusStack) -> Option<u64> {
     Some(snd_pid)
 }
 
+fn start_llm_bridge(me: u64, rbus: &mut RBusStack) -> Option<u64> {
+    let Ok(spawned) = runtime::control([abi::SPAWN, abi::VIRTIO_VSOCK_DRV, 0, 0, 0, 0, 0, 0])
+    else {
+        return None;
+    };
+    let llm_pid = spawned[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, llm_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(llm_pid);
+        return None;
+    };
+    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+
+    if runtime::control([abi::START, llm_pid, drv_ep, 0, LLM_VSOCK_PORT, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        kill_and_reap(llm_pid);
+        return None;
+    }
+    let probe_ep = Endpoint::from_bootstrap(sup_ep);
+    if !probe_driver_info(&probe_ep, llm_pid) {
+        let _ = probe_ep.close();
+        reap_with_grace(llm_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    }
+
+    let Ok(moved) = runtime::control([
+        abi::MOVE_ENDPOINT,
+        me,
+        sup_ep,
+        rbus.rbus_pid,
+        u64::from(ipc::READ | ipc::WRITE),
+        0,
+        0,
+        0,
+    ]) else {
+        send_driver_exit(&probe_ep, VSOCK_OP_EXIT);
+        let _ = probe_ep.close();
+        reap_with_grace(llm_pid, SHUTDOWN_GRACE_TICKS);
+        return None;
+    };
+    let rbus_llm_ep = moved[0];
+
+    let attach_req = CallRequest {
+        service: String::from("broker"),
+        action: String::from("attach_llm"),
+        resource: String::from("service:llm"),
+        args: vec![
+            (String::from("endpoint"), Value::U64(rbus_llm_ep)),
+            (String::from("pid"), Value::U64(llm_pid)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let attached = rbus
+        .client
+        .call(&attach_req)
+        .is_ok_and(|resp| resp.status.is_ok());
+    if !attached {
+        let _ = runtime::control([
+            abi::CLOSE_ENDPOINT,
+            rbus.rbus_pid,
+            rbus_llm_ep,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        kill_and_reap(llm_pid);
+        return None;
+    }
+
+    Some(llm_pid)
+}
+
 fn shutdown_rbus_mcp_and_net(
     rbus: Option<RBusStack>,
     mcp: Option<McpStack>,
@@ -1475,16 +1582,21 @@ fn shutdown_rbus_mcp_and_net(
     compositor_pid: Option<u64>,
     input_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
+    llm_drv_pid: Option<u64>,
 ) {
     // Drop supervisor's primary admin `RBusClient` first so `rbus-broker` closes every
     // client endpoint (signaling `mcp-adapter` to send `OP_EXIT` to `virtio-vsock-drv`),
     // sends `OP_EXIT` to `net-srv` (cascading to `virtio-net-drv` & `virtio-rng-drv`),
     // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` to `virtio-input-drv`
     // and releasing its GOP framebuffer cleanly), sends `SND_OP_EXIT` to `virtio-snd-drv`,
+    // sends `OP_EXIT` to the dedicated `virtio-vsock-drv` LLM bridge,
     // drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
     if let Some(RBusStack { rbus_pid, client }) = rbus {
         drop(client);
         reap_with_grace(rbus_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
+    if let Some(llm_pid) = llm_drv_pid {
+        reap_with_grace(llm_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
     if let Some(snd_pid) = audio_drv_pid {
         reap_with_grace(snd_pid, VFS_SHUTDOWN_GRACE_TICKS);
@@ -1542,6 +1654,7 @@ fn serve(
     net_pids: Option<(u64, u64, u64)>,
     input_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
+    llm_drv_pid: Option<u64>,
     services: ServiceEndpoints,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &mut Vec<PendingRBusChild>,
@@ -1580,6 +1693,7 @@ fn serve(
                             net_pids,
                             input_drv_pid,
                             audio_drv_pid,
+                            llm_drv_pid,
                             services,
                             jobs,
                             pending_rbus,
@@ -1843,6 +1957,11 @@ fn launch_assistant_app(
         ),
         (
             ResourceScope::Service(String::from("net")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("llm")),
             ActionMask::READ | ActionMask::WRITE,
             ConfirmationPolicy::None,
         ),
@@ -2131,6 +2250,7 @@ fn shutdown(
     compositor_pid: Option<u64>,
     input_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
+    llm_drv_pid: Option<u64>,
     vfs: Option<VfsStack>,
     mut jobs: Vec<TrackedJob>,
     mut pending_rbus: Vec<PendingRBusChild>,
@@ -2161,7 +2281,15 @@ fn shutdown(
         kill_and_reap(job.pid);
     }
 
-    shutdown_rbus_mcp_and_net(rbus, mcp, net, compositor_pid, input_drv_pid, audio_drv_pid);
+    shutdown_rbus_mcp_and_net(
+        rbus,
+        mcp,
+        net,
+        compositor_pid,
+        input_drv_pid,
+        audio_drv_pid,
+        llm_drv_pid,
+    );
     shutdown_vfs_stack(vfs);
     reap_remaining(me);
     let control_op = match action {

@@ -23,9 +23,14 @@ use rustic_rbus::{
 };
 use rustic_sdk::vfs::{DiffEntry, DiffKind, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
 
+use crate::ai_ops::register_m19_schemas;
 use crate::audio_client::{AudioBackend, AudioCallError};
+use crate::branch::BranchManager;
+use crate::index::WorkspaceIndex;
+use crate::llm_client::LlmBackend;
 use crate::net_client::{NetBackend, NetCallError};
 use crate::ui_client::{UiBackend, UiCallError, UiNode, UiSceneCmd};
+use crate::workflow::WorkflowManager;
 
 /// Monotonic kernel boot generation assigned to all live subjects in this boot.
 pub const BOOT_GEN: u64 = 1;
@@ -827,6 +832,8 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ],
     });
 
+    register_m19_schemas(&mut registry);
+
     registry
 }
 
@@ -878,11 +885,11 @@ struct ApprovalRecord {
 /// Core `RBus` broker state machine owning schemas, authority grants, optimistic
 /// file versions, bounded idempotency cache, human approval queue, and append-only audit persistence.
 pub struct BrokerEngine<F: BrokerFs> {
-    fs: F,
+    pub(crate) fs: F,
     schema: SchemaRegistry,
     authority: AuthorityTable,
     audit: AuditLog,
-    versions: BTreeMap<String, u64>,
+    pub(crate) versions: BTreeMap<String, u64>,
     idempotency: Vec<IdempotencyEntry>,
     approvals: Vec<ApprovalRecord>,
     next_approval_id: u64,
@@ -891,6 +898,10 @@ pub struct BrokerEngine<F: BrokerFs> {
     net: Option<Box<dyn NetBackend>>,
     ui: Option<Box<dyn UiBackend>>,
     audio: Option<Box<dyn AudioBackend>>,
+    pub(crate) llm: Option<Box<dyn LlmBackend>>,
+    pub(crate) branches: BranchManager,
+    pub(crate) index: WorkspaceIndex,
+    pub(crate) workflows: WorkflowManager,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -915,7 +926,36 @@ impl<F: BrokerFs> BrokerEngine<F> {
             net: None,
             ui: None,
             audio: None,
+            llm: None,
+            branches: BranchManager::new(),
+            index: WorkspaceIndex::new(),
+            workflows: WorkflowManager::new(),
         }
+    }
+
+    /// Attaches (or replaces) the isolated Ring-3 `virtio-vsock` local LLM bridge backend.
+    pub fn attach_llm(&mut self, backend: Box<dyn LlmBackend>) {
+        self.llm = Some(backend);
+    }
+
+    /// Records an administrative `broker.attach_llm` attempt in the audit log.
+    pub fn record_llm_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_llm",
+            "service:llm",
+            outcome,
+            detail,
+        )
     }
 
     /// Attaches (or replaces) the isolated Ring-3 `net-srv` backend.
@@ -1393,7 +1433,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         let outcome = match (req.service.as_str(), req.action.as_str()) {
             ("vfs", "read") => self.exec_vfs_read(&raw_path),
-            ("vfs", "write") => self.exec_vfs_write(&raw_path, req),
+            ("vfs", "write") => self.exec_vfs_write(&raw_path, req, tick),
             ("vfs", "list") => self.exec_vfs_list(&raw_path),
             ("vfs", "stat") => self.exec_vfs_stat(&raw_path),
             ("vfs", "mkdir") => self.exec_vfs_mkdir(&raw_path),
@@ -1447,6 +1487,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
+            ("branch", "create") => self.exec_branch_create(caller, &raw_path, req, tick),
+            ("branch", "list") => self.exec_branch_list(),
+            ("branch", "read") => self.exec_branch_read(caller, &raw_path, req),
+            ("branch", "write") => self.exec_branch_write(caller, &raw_path, req),
+            ("branch", "delete") => self.exec_branch_delete(caller, &raw_path, req),
+            ("branch", "diff") => self.exec_branch_diff(req),
+            ("branch", "merge") => self.exec_branch_merge(caller, req, tick),
+            ("branch", "discard") => self.exec_branch_discard(caller, req),
+            ("index", "rebuild") => self.exec_index_rebuild(&raw_path),
+            ("index", "search") => self.exec_index_search(&raw_path, req),
+            ("index", "stats") => self.exec_index_stats(),
+            ("llm", "info") => self.exec_llm_info(),
+            ("llm", "complete") => self.exec_llm_complete(req),
+            ("workflow", "add_rule") => self.exec_workflow_add_rule(caller, &raw_path, req),
+            ("workflow", "del_rule") => self.exec_workflow_del_rule(caller, req),
+            ("workflow", "list") => self.exec_workflow_list(),
+            ("workflow", "events") => self.exec_workflow_events(),
+            ("workflow", "run_plan") => self.exec_workflow_run_plan(caller, &raw_path, req, tick),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
@@ -1532,6 +1590,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &mut self,
         raw_path: &str,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
         let data = match req.arg("content") {
@@ -1578,10 +1637,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let new_version = current_version.saturating_add(1);
         self.versions.insert(norm.clone(), new_version);
+        let written_len = data.len() as u64;
+        let written_copy = data.to_vec();
+        self.on_live_file_written(&norm, &written_copy, append, tick);
 
         let payload = Value::Map(vec![
             (String::from("path"), Value::Str(norm.clone())),
-            (String::from("bytes_written"), Value::U64(data.len() as u64)),
+            (String::from("bytes_written"), Value::U64(written_len)),
             (String::from("version"), Value::U64(new_version)),
         ]);
         Ok((Some(new_version), payload, norm))
@@ -1663,6 +1725,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .unlink(&norm)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         self.versions.remove(&norm);
+        self.index.remove(&norm);
         let payload = Value::Map(vec![
             (String::from("path"), Value::Str(norm.clone())),
             (String::from("unlinked"), Value::Bool(true)),
@@ -1755,6 +1818,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         self.versions.clear();
         self.idempotency.clear();
+        self.index.clear();
         let payload = Value::Map(vec![
             (String::from("name"), Value::Str(String::from(name))),
             (String::from("rolled_back"), Value::Bool(true)),
@@ -1886,6 +1950,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(map_pkg_error)?;
         self.versions.clear();
         self.idempotency.clear();
+        self.index.clear();
 
         let payload = Value::Map(vec![
             (String::from("snapshot"), Value::Str(String::from(snapshot))),
@@ -2179,6 +2244,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let restored = self.load_system_slots()?;
         self.versions.clear();
         self.idempotency.clear();
+        self.index.clear();
         let payload = Value::Map(vec![
             (String::from("rolled_snapshot"), Value::Str(rolled.clone())),
             (
@@ -3243,17 +3309,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 }
 
-type ExecSuccess = (Option<u64>, Value, String);
+pub(crate) type ExecSuccess = (Option<u64>, Value, String);
 
-struct ExecFailure {
-    error: RBusError,
-    detail: &'static str,
-    new_version: Option<u64>,
-    payload: Value,
+pub(crate) struct ExecFailure {
+    pub(crate) error: RBusError,
+    pub(crate) detail: &'static str,
+    pub(crate) new_version: Option<u64>,
+    pub(crate) payload: Value,
 }
 
 impl ExecFailure {
-    fn simple(error: RBusError, detail: &'static str) -> Self {
+    pub(crate) fn simple(error: RBusError, detail: &'static str) -> Self {
         Self {
             error,
             detail,
@@ -3262,7 +3328,7 @@ impl ExecFailure {
         }
     }
 
-    fn with_detail(error: RBusError, detail: &'static str) -> Self {
+    pub(crate) fn with_detail(error: RBusError, detail: &'static str) -> Self {
         Self {
             error,
             detail,
@@ -3290,7 +3356,7 @@ impl ExecFailure {
         Self::from_err(map_vfs_error(err))
     }
 
-    fn from_err(error: RBusError) -> Self {
+    pub(crate) fn from_err(error: RBusError) -> Self {
         Self::simple(error, error.as_str())
     }
 }
@@ -3715,6 +3781,82 @@ fn resolve_scope(
             String::from("service:audio"),
             String::new(),
         )),
+        "branch" => match req.action.as_str() {
+            "merge" => Ok((
+                ResourceScope::Service(String::from("branch")),
+                String::from("service:branch"),
+                String::new(),
+            )),
+            "read" | "write" | "delete" => {
+                let raw = extract_path(req, false, caller.is_admin)?;
+                Ok((ResourceScope::Workspace(raw.clone()), raw.clone(), raw))
+            }
+            "create" => {
+                let scope = match req.arg("scope") {
+                    Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
+                    _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
+                        req.resource.clone()
+                    }
+                    _ => String::from("/work"),
+                };
+                Ok((
+                    ResourceScope::Workspace(scope.clone()),
+                    scope.clone(),
+                    scope,
+                ))
+            }
+            _ => {
+                let scope = if !req.resource.is_empty() && req.resource.starts_with('/') {
+                    req.resource.clone()
+                } else {
+                    String::from("/work")
+                };
+                Ok((
+                    ResourceScope::Workspace(scope.clone()),
+                    scope.clone(),
+                    scope,
+                ))
+            }
+        },
+        "index" => {
+            let scope = match req.arg("path") {
+                Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
+                _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
+                    req.resource.clone()
+                }
+                _ => String::from("/work"),
+            };
+            Ok((
+                ResourceScope::Workspace(scope.clone()),
+                scope.clone(),
+                scope,
+            ))
+        }
+        "llm" => Ok((
+            ResourceScope::Service(String::from("llm")),
+            String::from("service:llm"),
+            String::new(),
+        )),
+        "workflow" => match req.action.as_str() {
+            "add_rule" => {
+                let raw = extract_path(req, false, caller.is_admin)?;
+                Ok((ResourceScope::Workspace(raw.clone()), raw.clone(), raw))
+            }
+            _ => {
+                let scope = match req.arg("path") {
+                    Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
+                    _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
+                        req.resource.clone()
+                    }
+                    _ => String::from("/work"),
+                };
+                Ok((
+                    ResourceScope::Workspace(scope.clone()),
+                    scope.clone(),
+                    scope,
+                ))
+            }
+        },
         _ => Err(RBusError::NotFound),
     }
 }
@@ -3752,14 +3894,17 @@ fn extract_path(
     }
 }
 
-fn require_str_arg<'a>(req: &'a CallRequest, key: &str) -> Result<&'a str, ExecFailure> {
+pub(crate) fn require_str_arg<'a>(req: &'a CallRequest, key: &str) -> Result<&'a str, ExecFailure> {
     match req.arg(key) {
         Some(Value::Str(s)) if !s.is_empty() => Ok(s.as_str()),
         _ => Err(ExecFailure::simple(RBusError::Invalid, "missing_argument")),
     }
 }
 
-fn optional_str_arg<'a>(req: &'a CallRequest, key: &str) -> Result<Option<&'a str>, ExecFailure> {
+pub(crate) fn optional_str_arg<'a>(
+    req: &'a CallRequest,
+    key: &str,
+) -> Result<Option<&'a str>, ExecFailure> {
     match req.arg(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.as_str())),
@@ -4180,7 +4325,8 @@ mod tests {
         assert_eq!(
             reg.list_services(),
             vec![
-                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio"
+                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
+                "llm", "workflow"
             ]
         );
 

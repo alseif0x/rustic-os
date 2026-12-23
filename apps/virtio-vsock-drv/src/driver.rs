@@ -45,6 +45,10 @@ const TX_SLOW_SPIN_BUDGET: usize = 20_000_000;
 const TX_WAIT_TICKS: u64 = 200;
 const CREDIT_WAIT_TICKS: u64 = 200;
 const RX_INITIAL_CAPACITY: usize = 4096;
+/// Dedicated port/channel selector for the M19 zero-TCP local host LLM bridge.
+const LLM_VSOCK_PORT: u32 = 11434;
+/// VirtIO 1.0 §5.3.3 `VIRTIO_CONSOLE_F_MULTIPORT` device feature bit (set when `max_ports > 1`).
+const VIRTIO_CONSOLE_F_MULTIPORT: u32 = 1 << 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverError {
@@ -209,6 +213,13 @@ impl VirtioStreamDriver {
             let feat_lo = common_bar
                 .read32(common_offset + COMMON_DEVICE_FEATURE)
                 .map_err(|_| DriverError::Hardware)?;
+            if kind == TransportKind::Serial {
+                let is_multiport = feat_lo & VIRTIO_CONSOLE_F_MULTIPORT != 0;
+                let want_llm_bridge = listen_port == LLM_VSOCK_PORT;
+                if is_multiport != want_llm_bridge {
+                    return Err(DriverError::NotFound);
+                }
+            }
             common_bar
                 .write32(common_offset + COMMON_DEVICE_FEATURE_SELECT, 1)
                 .map_err(|_| DriverError::Hardware)?;

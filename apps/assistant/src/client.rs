@@ -8,19 +8,28 @@ use alloc::vec::Vec;
 
 use rustic_rbus::{JsonValue, normalize_workspace_path, parse_json, serialize_json};
 
-/// Parsed HTTPS endpoint target for the LLM provider.
+/// Parsed LLM provider endpoint (`https://...` or local zero-TCP `vsock://local`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointSpec {
     pub host: String,
     pub port: u16,
     pub path: String,
+    pub use_vsock: bool,
 }
 
 impl EndpointSpec {
-    /// Parses `https://<host>[:<port>][<path>]` into an [`EndpointSpec`].
+    /// Parses `https://<host>[:<port>][<path>]` or `vsock://local` into an [`EndpointSpec`].
     pub fn parse_https_url(url: &str) -> Result<Self, &'static str> {
-        let rest = url
-            .trim()
+        let trimmed = url.trim();
+        if trimmed == "vsock://local" || trimmed.starts_with("vsock://") {
+            return Ok(Self {
+                host: String::from("local"),
+                port: 11434,
+                path: String::from("/v1/chat/completions"),
+                use_vsock: true,
+            });
+        }
+        let rest = trimmed
             .strip_prefix("https://")
             .ok_or("https_url_required")?;
         let (authority, path) = match rest.find('/') {
@@ -48,6 +57,7 @@ impl EndpointSpec {
             host: String::from(host),
             port,
             path: String::from(path),
+            use_vsock: false,
         })
     }
 }
@@ -55,11 +65,28 @@ impl EndpointSpec {
 /// Structured tool invocation requested by the LLM response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCall {
-    VfsRead { path: String },
-    VfsWrite { path: String, content: String },
+    VfsRead {
+        path: String,
+    },
+    VfsWrite {
+        path: String,
+        content: String,
+    },
     UiWindows,
-    UiTree { window_id: u64 },
-    SnapDiff { from: String },
+    UiTree {
+        window_id: u64,
+    },
+    SnapDiff {
+        from: String,
+    },
+    IndexSearch {
+        query: String,
+    },
+    BranchStage {
+        branch: String,
+        path: String,
+        content: String,
+    },
 }
 
 /// Decoded LLM turn containing a human-readable reply and an optional structured tool call.
@@ -224,6 +251,37 @@ fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall, &'static s
                 .ok_or("missing_from")?;
             Ok(ToolCall::SnapDiff {
                 from: String::from(from),
+            })
+        }
+        "index_search" | "index.search" => {
+            let query = args
+                .get("query")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing_query")?;
+            Ok(ToolCall::IndexSearch {
+                query: String::from(query),
+            })
+        }
+        "branch_write" | "branch.write" => {
+            let branch = args
+                .get("branch")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing_branch")?;
+            let raw = args
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing_path")?;
+            let path = normalize_workspace_path(raw).map_err(|_| "invalid_path")?;
+            let content = args
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing_content")?;
+            Ok(ToolCall::BranchStage {
+                branch: String::from(branch),
+                path,
+                content: String::from(content),
             })
         }
         _ => Err("unsupported_tool"),

@@ -12,7 +12,7 @@ from . import harness_report
 from .image import OUTPUT, build, memory_supported
 from .scenarios import EXPECTED, reached
 
-MODE_FLOOR = {"desktop": 90, "net": 60}
+MODE_FLOOR = {"desktop": 120, "net": 60}
 SMP_CPUS = 2
 
 
