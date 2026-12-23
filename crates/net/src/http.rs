@@ -147,6 +147,22 @@ pub fn encode_http_request(req: &HttpRequest) -> Vec<u8> {
         out.extend_from_slice(b"Connection: close\r\n");
     }
 
+    let has_ua = req
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+    if !has_ua {
+        out.extend_from_slice(b"User-Agent: RusticBrowser/0.1 (RusticOS; x86_64)\r\n");
+    }
+
+    let has_accept = req
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+    if !has_accept {
+        out.extend_from_slice(b"Accept: text/html,application/xhtml+xml,image/*,*/*;q=0.8\r\n");
+    }
+
     let has_accept_enc = req
         .headers
         .iter()

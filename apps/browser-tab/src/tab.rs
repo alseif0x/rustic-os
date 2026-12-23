@@ -48,7 +48,15 @@ pub const NODE_NEW_TAB: u64 = 9005;
 pub const NODE_CLOSE_TAB: u64 = 9006;
 pub const NODE_BOOKMARK: u64 = 9007;
 pub const NODE_DOWNLOAD: u64 = 9008;
+pub const NODE_LIBRARY: u64 = 9009;
 pub const NODE_TAB_BASE: u64 = 9100;
+
+fn is_about_url(url: &str) -> bool {
+    matches!(
+        url.trim(),
+        "about:home" | "about:bookmarks" | "about:history"
+    )
+}
 
 /// Maximum URL entries retained in the back-navigation history stack.
 const MAX_HISTORY_BACK: usize = 32;
@@ -116,9 +124,11 @@ impl TabConfig {
             }
             match key {
                 "url" => {
-                    let parsed = parse_url(value).map_err(|_| "invalid_url")?;
-                    if parsed.scheme != "https" {
-                        return Err("unsupported_scheme");
+                    if !is_about_url(value) {
+                        let parsed = parse_url(value).map_err(|_| "invalid_url")?;
+                        if parsed.scheme != "https" {
+                            return Err("unsupported_scheme");
+                        }
                     }
                     url = Some(String::from(value));
                 }
@@ -364,6 +374,7 @@ pub fn encode_browser_scene(
     child_ids.push(Value::U64(NODE_CLOSE_TAB));
     child_ids.push(Value::U64(NODE_BOOKMARK));
     child_ids.push(Value::U64(NODE_DOWNLOAD));
+    child_ids.push(Value::U64(NODE_LIBRARY));
     child_ids.push(Value::U64(NODE_BACK));
     child_ids.push(Value::U64(NODE_RELOAD));
     child_ids.push(Value::U64(NODE_URL));
@@ -399,7 +410,7 @@ pub fn encode_browser_scene(
     ]));
 
     // Tab strip semantic nodes (`y = 2..22`).
-    let ctrl_reserve = 128u32;
+    let ctrl_reserve = 160u32;
     let avail_tab_w = client_w.saturating_sub(ctrl_reserve).max(48);
     let pill_w = (avail_tab_w / (tab_titles.len().max(1) as u32)).clamp(44, 140);
     let mut tab_x = 4u64;
@@ -418,10 +429,11 @@ pub fn encode_browser_scene(
         ));
         tab_x += u64::from(pill_w) + 4;
     }
-    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(122)));
+    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(156)));
     let close_tab_x = new_tab_x + 26;
     let bookmark_x = close_tab_x + 26;
     let download_x = bookmark_x + 36;
+    let library_x = download_x + 32;
     let bm_label = if bookmark_count > 0 {
         format!("*{bookmark_count}")
     } else {
@@ -465,6 +477,16 @@ pub fn encode_browser_scene(
         "",
         false,
         (download_x, 2, 28, 20),
+        &["focus", "click"],
+    ));
+    nodes.push(toolbar_node(
+        NODE_LIBRARY,
+        "button",
+        "library",
+        "Lib",
+        "",
+        false,
+        (library_x, 2, 32, 20),
         &["focus", "click"],
     ));
 
@@ -619,6 +641,9 @@ pub fn encode_browser_scene(
     cmds.push(cmd_rect("fill_rect", download_x, 2, 28, 20, 0xFFD1_FAE5));
     cmds.push(cmd_rect("border", download_x, 2, 28, 20, 0xFF05_9669));
     cmds.push(cmd_text(download_x + 6, 4, 0xFF06_5F46, "DL"));
+    cmds.push(cmd_rect("fill_rect", library_x, 2, 32, 20, 0xFFDB_EAFE));
+    cmds.push(cmd_rect("border", library_x, 2, 32, 20, 0xFF25_63EB));
+    cmds.push(cmd_text(library_x + 4, 4, 0xFF1E_3A8A, "Lib"));
 
     // Paint the 32px toolbar chrome (`y = 24..56`) on top so it remains crisp across resizes.
     cmds.push(cmd_rect(
@@ -866,14 +891,7 @@ fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32) -> Option<Value
         ])),
         DrawCmd::DrawImage { x, y, src, .. } => {
             let img = page.image(src)?;
-            let byte_len = img.pixels_argb.len().checked_mul(4)?;
-            if byte_len == 0 || byte_len > MAX_INLINE_IMAGE_BYTES {
-                return None;
-            }
-            let mut argb = Vec::with_capacity(byte_len);
-            for &px in &img.pixels_argb {
-                argb.extend_from_slice(&px.to_le_bytes());
-            }
+            let (out_w, out_h, argb) = fit_image_to_inline_budget(img)?;
             Some(Value::Map(vec![
                 (String::from("kind"), Value::Str(String::from("image"))),
                 (String::from("x"), Value::U64(coord_to_u64(*x))),
@@ -881,12 +899,49 @@ fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32) -> Option<Value
                     String::from("y"),
                     Value::U64(coord_to_u64(y.saturating_add(y_offset))),
                 ),
-                (String::from("w"), Value::U64(u64::from(img.width))),
-                (String::from("h"), Value::U64(u64::from(img.height))),
+                (String::from("w"), Value::U64(u64::from(out_w))),
+                (String::from("h"), Value::U64(u64::from(out_h))),
                 (String::from("argb"), Value::Bytes(argb)),
             ]))
         }
     }
+}
+
+/// Scales large decoded images proportionally to fit strictly inside `MAX_INLINE_IMAGE_BYTES`
+/// so real-world Progressive JPEG and PNG photos render smoothly instead of being dropped.
+fn fit_image_to_inline_budget(img: &rustic_web::DecodedImage) -> Option<(u32, u32, Vec<u8>)> {
+    if img.width == 0 || img.height == 0 || img.pixels_argb.is_empty() {
+        return None;
+    }
+    let max_pixels = MAX_INLINE_IMAGE_BYTES / 4;
+    let total = (img.width as usize).checked_mul(img.height as usize)?;
+    if total <= max_pixels {
+        let mut argb = Vec::with_capacity(total * 4);
+        for &px in &img.pixels_argb {
+            argb.extend_from_slice(&px.to_le_bytes());
+        }
+        return Some((img.width, img.height, argb));
+    }
+
+    // Integer shrink preserving aspect ratio until `dst_w * dst_h <= max_pixels`.
+    let mut dst_w = img.width;
+    let mut dst_h = img.height;
+    while (dst_w as usize).saturating_mul(dst_h as usize) > max_pixels && (dst_w > 1 || dst_h > 1) {
+        dst_w = ((u64::from(dst_w) * 9) / 10).max(1) as u32;
+        dst_h = ((u64::from(dst_h) * 9) / 10).max(1) as u32;
+    }
+    let mut argb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
+    let sw = img.width as usize;
+    let sh = img.height as usize;
+    for dy in 0..dst_h as usize {
+        let sy = (dy * sh / dst_h as usize).min(sh - 1);
+        for dx in 0..dst_w as usize {
+            let sx = (dx * sw / dst_w as usize).min(sw - 1);
+            let px = img.pixels_argb[sy * sw + sx];
+            argb.extend_from_slice(&px.to_le_bytes());
+        }
+    }
+    Some((dst_w, dst_h, argb))
 }
 
 const fn coord_to_u64(v: i32) -> u64 {
@@ -1255,6 +1310,7 @@ impl TabSession {
         self.page = resized;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_navigate_url(
         &mut self,
         raw_url: &str,
@@ -1262,8 +1318,24 @@ impl TabSession {
         ip: Option<&str>,
         bus: &mut impl TabBus,
         downloads_saved: &mut usize,
+        bookmarks: &[String],
+        recent_history: &[String],
+        home_dir: Option<&str>,
     ) -> bool {
         let target = raw_url.trim();
+        if is_about_url(target) {
+            let html = render_about_page(target, bookmarks, recent_history, home_dir);
+            let page = WebPage::load(target, &html, self.client_w, self.page_h());
+            self.install_document(
+                LoadedDocument {
+                    page,
+                    html,
+                    cached_images: Vec::new(),
+                },
+                record_history,
+            );
+            return true;
+        }
         let Ok(parsed) = parse_url(target) else {
             return false;
         };
@@ -1295,14 +1367,23 @@ struct BrowserWindow {
     tabs: Vec<TabSession>,
     active: usize,
     bookmarks: Vec<String>,
+    recent_history: Vec<String>,
+    home_dir: Option<String>,
 }
 
 impl BrowserWindow {
-    fn new(first: TabSession) -> Self {
+    fn new(
+        first: TabSession,
+        bookmarks: Vec<String>,
+        recent_history: Vec<String>,
+        home_dir: Option<String>,
+    ) -> Self {
         Self {
             tabs: vec![first],
             active: 0,
-            bookmarks: Vec::new(),
+            bookmarks,
+            recent_history,
+            home_dir,
         }
     }
 
@@ -1327,12 +1408,31 @@ impl BrowserWindow {
         }
     }
 
-    fn toggle_bookmark(&mut self) {
+    fn toggle_bookmark(&mut self, bus: &mut impl TabBus) {
         let url = String::from(self.current().page.base_url());
+        if is_about_url(&url) {
+            return;
+        }
         if let Some(pos) = self.bookmarks.iter().position(|u| u == &url) {
             self.bookmarks.remove(pos);
         } else if self.bookmarks.len() < 32 {
             self.bookmarks.push(url);
+        }
+        if let Some(ref home) = self.home_dir {
+            save_profile_list(home, "bookmarks.txt", &self.bookmarks, bus);
+        }
+    }
+
+    fn record_visit(&mut self, url: &str, bus: &mut impl TabBus) {
+        let u = url.trim();
+        if u.is_empty() || !u.starts_with("https://") {
+            return;
+        }
+        self.recent_history.retain(|item| item != u);
+        self.recent_history.insert(0, String::from(u));
+        self.recent_history.truncate(32);
+        if let Some(ref home) = self.home_dir {
+            save_profile_list(home, "history.txt", &self.recent_history, bus);
         }
     }
 
@@ -1342,6 +1442,154 @@ impl BrowserWindow {
             .map(|t| t.total_images)
             .fold(0usize, usize::saturating_add)
     }
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_about_page(
+    about_url: &str,
+    bookmarks: &[String],
+    recent_history: &[String],
+    home_dir: Option<&str>,
+) -> String {
+    let dl_path = match home_dir {
+        Some(h) => format!("{}/Downloads", h.trim_end_matches('/')),
+        None => String::from("/home/rustic/Downloads"),
+    };
+    let mut html = String::from(
+        "<!DOCTYPE html><html><head><title>RusticBrowser Library</title></head><body>\
+         <h1>RusticBrowser v4</h1>\
+         <p>Isolated Ring-3 Web Engine (TLS 1.3 X25519/P-256, Progressive JPEG, PNG, SVG)</p>",
+    );
+    if about_url != "about:history" {
+        html.push_str(&format!("<h2>Bookmarks ({})</h2><ul>", bookmarks.len()));
+        if bookmarks.is_empty() {
+            html.push_str("<li>No saved bookmarks yet. Click [*] on any HTTPS page.</li>");
+        } else {
+            for (idx, bm) in bookmarks.iter().enumerate() {
+                let esc = html_escape(bm);
+                html.push_str(&format!(
+                    "<li><a id=\"bm_{idx}\" aria-label=\"bm_{idx}\" href=\"{esc}\">{esc}</a></li>"
+                ));
+            }
+        }
+        html.push_str("</ul>");
+    }
+    if about_url != "about:bookmarks" {
+        html.push_str(&format!(
+            "<h2>Recent History ({})</h2><ul>",
+            recent_history.len()
+        ));
+        if recent_history.is_empty() {
+            html.push_str("<li>No recent HTTPS visits yet.</li>");
+        } else {
+            for (idx, hist) in recent_history.iter().take(12).enumerate() {
+                let esc = html_escape(hist);
+                html.push_str(&format!(
+                    "<li><a id=\"hist_{idx}\" aria-label=\"hist_{idx}\" href=\"{esc}\">{esc}</a></li>"
+                ));
+            }
+        }
+        html.push_str("</ul>");
+    }
+    html.push_str(&format!(
+        "<p>Downloads folder: {}</p></body></html>",
+        html_escape(&dl_path)
+    ));
+    html
+}
+
+fn resolve_user_home(bus: &mut impl TabBus) -> Option<String> {
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("status"),
+        resource: String::from("service:session"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    if let Ok(resp) = bus.call(&req)
+        && resp.status.is_ok()
+        && let Some(home) = resp.payload.get("home").and_then(Value::as_str)
+        && home.starts_with("/home/")
+    {
+        return Some(String::from(home.trim_end_matches('/')));
+    }
+    None
+}
+
+fn load_profile_list(home: &str, filename: &str, bus: &mut impl TabBus) -> Vec<String> {
+    let path = format!("{home}/.browser/{filename}");
+    let req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("read"),
+        resource: path.clone(),
+        args: vec![(String::from("path"), Value::Str(path))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let Ok(resp) = bus.call(&req) else {
+        return Vec::new();
+    };
+    if resp.status.is_err() {
+        return Vec::new();
+    }
+    let text = match resp.payload.get("content") {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+        _ => return Vec::new(),
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("https://"))
+        .take(32)
+        .map(String::from)
+        .collect()
+}
+
+fn save_profile_list(home: &str, filename: &str, items: &[String], bus: &mut impl TabBus) {
+    let dir = format!("{home}/.browser");
+    let _ = bus.call(&CallRequest {
+        service: String::from("vfs"),
+        action: String::from("mkdir"),
+        resource: dir.clone(),
+        args: vec![(String::from("path"), Value::Str(dir.clone()))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
+    let path = format!("{dir}/{filename}");
+    let mut body = String::new();
+    for item in items.iter().take(32) {
+        body.push_str(item);
+        body.push('\n');
+    }
+    let _ = bus.call(&CallRequest {
+        service: String::from("vfs"),
+        action: String::from("write"),
+        resource: path.clone(),
+        args: vec![
+            (String::from("path"), Value::Str(path)),
+            (String::from("content"), Value::Str(body)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
 }
 
 fn parse_size_arg(arg: &str) -> Option<(u32, u32)> {
@@ -1475,6 +1723,7 @@ fn is_downloadable_url(url: &str) -> bool {
             | "pdf"
             | "cfg"
             | "log"
+            | "wav"
     )
 }
 
@@ -1691,22 +1940,59 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
     let client_h = client_rect.h.max(64);
     let page_h = client_h.saturating_sub(CHROME_HEIGHT).max(32);
 
-    let initial_html = fetch_html_document(
-        &config.url,
-        config.ip.as_deref(),
-        HttpMethod::Get,
-        None,
-        bus,
-    )?;
-    let initial_doc = load_page_with_assets(
-        &config.url,
-        initial_html,
-        client_w,
-        page_h,
-        config.ip.as_deref(),
-        bus,
-    )?;
-    let mut browser = BrowserWindow::new(TabSession::new(initial_doc, client_w, client_h));
+    let home_dir = if config.mode == TabMode::Interactive && !config.probe_vfs_denied {
+        resolve_user_home(bus)
+    } else {
+        None
+    };
+    let persisted_bookmarks = home_dir
+        .as_deref()
+        .map(|h| load_profile_list(h, "bookmarks.txt", bus))
+        .unwrap_or_default();
+    let persisted_history = home_dir
+        .as_deref()
+        .map(|h| load_profile_list(h, "history.txt", bus))
+        .unwrap_or_default();
+
+    let initial_doc = if is_about_url(&config.url) {
+        let html = render_about_page(
+            &config.url,
+            &persisted_bookmarks,
+            &persisted_history,
+            home_dir.as_deref(),
+        );
+        let page = WebPage::load(&config.url, &html, client_w, page_h);
+        LoadedDocument {
+            page,
+            html,
+            cached_images: Vec::new(),
+        }
+    } else {
+        let initial_html = fetch_html_document(
+            &config.url,
+            config.ip.as_deref(),
+            HttpMethod::Get,
+            None,
+            bus,
+        )?;
+        load_page_with_assets(
+            &config.url,
+            initial_html,
+            client_w,
+            page_h,
+            config.ip.as_deref(),
+            bus,
+        )?
+    };
+    let mut browser = BrowserWindow::new(
+        TabSession::new(initial_doc, client_w, client_h),
+        persisted_bookmarks,
+        persisted_history,
+        home_dir,
+    );
+    if !is_about_url(&config.url) {
+        browser.record_visit(&config.url, bus);
+    }
 
     let title = page_window_title(&browser.current().page);
     let window_id = open_tab_window(&title, config, bus)?;
@@ -1902,20 +2188,41 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             let cw = browser.current().client_w;
                             let ch = browser.current().client_h;
                             let ph = browser.current().page_h();
-                            if let Ok(html) = fetch_html_document(
-                                &target_url,
-                                config.ip.as_deref(),
-                                HttpMethod::Get,
-                                None,
-                                bus,
-                            ) && let Ok(doc) = load_page_with_assets(
-                                &target_url,
-                                html,
-                                cw,
-                                ph,
-                                config.ip.as_deref(),
-                                bus,
-                            ) {
+                            let doc_opt = if is_about_url(&target_url) {
+                                let html = render_about_page(
+                                    &target_url,
+                                    &browser.bookmarks,
+                                    &browser.recent_history,
+                                    browser.home_dir.as_deref(),
+                                );
+                                let page = WebPage::load(&target_url, &html, cw, ph);
+                                Some(LoadedDocument {
+                                    page,
+                                    html,
+                                    cached_images: Vec::new(),
+                                })
+                            } else {
+                                fetch_html_document(
+                                    &target_url,
+                                    config.ip.as_deref(),
+                                    HttpMethod::Get,
+                                    None,
+                                    bus,
+                                )
+                                .ok()
+                                .and_then(|html| {
+                                    load_page_with_assets(
+                                        &target_url,
+                                        html,
+                                        cw,
+                                        ph,
+                                        config.ip.as_deref(),
+                                        bus,
+                                    )
+                                    .ok()
+                                })
+                            };
+                            if let Some(doc) = doc_opt {
                                 browser.tabs.push(TabSession::new(doc, cw, ch));
                                 browser.active = browser.tabs.len() - 1;
                                 true
@@ -1938,8 +2245,23 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         }
                     }
                     NODE_BOOKMARK => {
-                        browser.toggle_bookmark();
+                        browser.toggle_bookmark(bus);
                         true
+                    }
+                    NODE_LIBRARY => {
+                        let bms = browser.bookmarks.clone();
+                        let hist = browser.recent_history.clone();
+                        let home = browser.home_dir.clone();
+                        browser.current_mut().try_navigate_url(
+                            "about:home",
+                            true,
+                            config.ip.as_deref(),
+                            bus,
+                            &mut downloads_saved,
+                            &bms,
+                            &hist,
+                            home.as_deref(),
+                        )
                     }
                     NODE_DOWNLOAD => {
                         let target = {
@@ -1951,7 +2273,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 String::from(trimmed)
                             }
                         };
-                        if download_url_to_home(&target, "", config.ip.as_deref(), bus).is_ok() {
+                        if !is_about_url(&target)
+                            && download_url_to_home(&target, "", config.ip.as_deref(), bus).is_ok()
+                        {
                             downloads_saved = downloads_saved.saturating_add(1);
                             true
                         } else {
@@ -1959,6 +2283,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         }
                     }
                     NODE_BACK => {
+                        let bms = browser.bookmarks.clone();
+                        let hist = browser.recent_history.clone();
+                        let home = browser.home_dir.clone();
                         let cur = browser.current_mut();
                         if let Some(prev_url) = cur.history_back.pop() {
                             if cur.try_navigate_url(
@@ -1967,6 +2294,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 config.ip.as_deref(),
                                 bus,
                                 &mut downloads_saved,
+                                &bms,
+                                &hist,
+                                home.as_deref(),
                             ) {
                                 true
                             } else {
@@ -1978,6 +2308,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         }
                     }
                     NODE_RELOAD => {
+                        let bms = browser.bookmarks.clone();
+                        let hist = browser.recent_history.clone();
+                        let home = browser.home_dir.clone();
                         let cur = browser.current_mut();
                         let current = String::from(cur.page.base_url());
                         cur.try_navigate_url(
@@ -1986,6 +2319,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             config.ip.as_deref(),
                             bus,
                             &mut downloads_saved,
+                            &bms,
+                            &hist,
+                            home.as_deref(),
                         )
                     }
                     NODE_URL => {
@@ -1993,15 +2329,24 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         true
                     }
                     NODE_GO => {
-                        let cur = browser.current_mut();
-                        let target = cur.url_input.clone();
-                        cur.try_navigate_url(
+                        let bms = browser.bookmarks.clone();
+                        let hist = browser.recent_history.clone();
+                        let home = browser.home_dir.clone();
+                        let target = browser.current().url_input.clone();
+                        let ok = browser.current_mut().try_navigate_url(
                             &target,
                             true,
                             config.ip.as_deref(),
                             bus,
                             &mut downloads_saved,
-                        )
+                            &bms,
+                            &hist,
+                            home.as_deref(),
+                        );
+                        if ok {
+                            browser.record_visit(&target, bus);
+                        }
+                        ok
                     }
                     _ => {
                         let cur = browser.current_mut();
@@ -2016,6 +2361,12 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 .click_with_fetcher(node_id as usize, Some(&mut bridge))
                         };
                         if let Ok(outcome) = click_res {
+                            let navigated_url = match &outcome {
+                                ClickOutcome::Navigate(u) if u.starts_with("https://") => {
+                                    Some(u.clone())
+                                }
+                                _ => None,
+                            };
                             if let Err(err) = apply_click_outcome(
                                 outcome,
                                 cur,
@@ -2026,6 +2377,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 close_tab_window(window_id, bus);
                                 return Err(err);
                             }
+                            if let Some(u) = navigated_url {
+                                browser.record_visit(&u, bus);
+                            }
                             true
                         } else {
                             false
@@ -2033,20 +2387,31 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     }
                 },
                 "submit" => {
-                    let cur = browser.current_mut();
                     if node_id == NODE_URL {
+                        let bms = browser.bookmarks.clone();
+                        let hist = browser.recent_history.clone();
+                        let home = browser.home_dir.clone();
+                        let cur = browser.current_mut();
                         if !arg.trim().is_empty() {
                             cur.url_input = String::from(arg.trim());
                         }
                         let target = cur.url_input.clone();
-                        cur.try_navigate_url(
+                        let ok = cur.try_navigate_url(
                             &target,
                             true,
                             config.ip.as_deref(),
                             bus,
                             &mut downloads_saved,
-                        )
+                            &bms,
+                            &hist,
+                            home.as_deref(),
+                        );
+                        if ok {
+                            browser.record_visit(&target, bus);
+                        }
+                        ok
                     } else {
+                        let cur = browser.current_mut();
                         cur.url_focused = false;
                         if let Ok(sub) = cur.page.submit_form(node_id as usize) {
                             match dispatch_submission(
@@ -2937,5 +3302,56 @@ mod tests {
         assert!(bus.written_files.contains_key("/home/joe/Downloads/dl"));
         assert_eq!(bus.notifications.len(), 3);
         assert_eq!(bus.notifications[0].0, "Download Complete");
+    }
+
+    #[test]
+    fn m31_about_library_persistent_bookmarks_history_and_large_image_downscale() {
+        // 1. Large 320x240 image smoothly downscales to fit within MAX_INLINE_IMAGE_BYTES.
+        let big = rustic_web::DecodedImage {
+            width: 320,
+            height: 240,
+            pixels_argb: vec![0xFF12_3456; 320 * 240],
+        };
+        let (dw, dh, argb) = fit_image_to_inline_budget(&big).expect("downscaled image");
+        assert!(dw < 320 && dh < 240 && dw > 60 && dh > 40);
+        assert!(argb.len() <= MAX_INLINE_IMAGE_BYTES);
+        assert_eq!(argb.len(), (dw as usize) * (dh as usize) * 4);
+
+        // 2. Interactive browser persists bookmarks & history in /home/joe/.browser/
+        // and renders clickable links on `about:home` via [Lib].
+        let mut bus = MockTabBus::new();
+        bus.pages.insert(
+            String::from("/news"),
+            Value::Str(String::from(
+                "<html><head><title>News</title></head><body><h1>Rustic News</h1></body></html>",
+            )),
+        );
+        bus.push_event(NODE_BOOKMARK, "click", "");
+        bus.push_event(NODE_LIBRARY, "click", "");
+        bus.push_event(0, "close", "");
+
+        let cfg =
+            TabConfig::parse("url=https://fixture.rustic.test:8443/news mode=interactive").unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.final_url, "about:home");
+        assert_eq!(
+            bus.written_files.get("/home/joe/.browser/bookmarks.txt"),
+            Some(&b"https://fixture.rustic.test:8443/news\n".to_vec())
+        );
+        assert_eq!(
+            bus.written_files.get("/home/joe/.browser/history.txt"),
+            Some(&b"https://fixture.rustic.test:8443/news\n".to_vec())
+        );
+        let news_links = bus
+            .last_scene_nodes
+            .iter()
+            .filter(|n| {
+                n.get("role").and_then(Value::as_str) == Some("link")
+                    && n.get("name").and_then(Value::as_str)
+                        == Some("https://fixture.rustic.test:8443/news")
+            })
+            .count();
+        assert_eq!(news_links, 2); // 1 in Bookmarks, 1 in Recent History!
+        assert!(bus.find_node("button", "library").is_some());
     }
 }

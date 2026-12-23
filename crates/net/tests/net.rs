@@ -430,6 +430,7 @@ fn http_requests_responses_chunked_eof_and_redirect_policy() {
     let get_str = core::str::from_utf8(&get_wire).unwrap();
     assert!(get_str.starts_with("GET /index.json HTTP/1.1\r\n"));
     assert!(get_str.contains("Host: pkg.rustic.local\r\n"));
+    assert!(get_str.contains("User-Agent: RusticBrowser/0.1 (RusticOS; x86_64)\r\n"));
     assert!(get_str.contains("Connection: close\r\n"));
 
     let post_req = HttpRequest::post(
