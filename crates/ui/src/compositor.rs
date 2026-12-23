@@ -156,7 +156,7 @@ pub struct DesktopNotification {
 }
 
 /// Locked desktop taskbar launcher buttons rendered on the left side of the status bar.
-pub const LAUNCHER_BUTTONS: [LauncherButton; 7] = [
+pub const LAUNCHER_BUTTONS: [LauncherButton; 8] = [
     LauncherButton {
         id: "terminal",
         label: "Terminal",
@@ -199,9 +199,15 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 7] = [
         x: 402,
         w: 54,
     },
+    LauncherButton {
+        id: "sysmon",
+        label: "SysMon",
+        x: 460,
+        w: 60,
+    },
 ];
 
-const TASKBAR_PILL_START_X: i32 = 462;
+const TASKBAR_PILL_START_X: i32 = 528;
 const TASKBAR_PILL_WIDTH: u32 = 116;
 const TASKBAR_PILL_GAP: i32 = 4;
 
@@ -1681,12 +1687,15 @@ impl Desktop {
         let mut x = bar.x.saturating_add(TASKBAR_PILL_START_X);
         let mut pills = Vec::with_capacity(ids.len());
         for id in ids {
-            let right = x.saturating_add_unsigned(TASKBAR_PILL_WIDTH);
-            if right > bar.right() {
+            let avail = bar.right().saturating_sub(x).max(0) as u32;
+            let pill_w = TASKBAR_PILL_WIDTH.min(avail);
+            if pill_w < 36 {
                 break;
             }
-            pills.push((id, Rect::new(x, pill_y, TASKBAR_PILL_WIDTH, pill_h)));
-            x = right.saturating_add(TASKBAR_PILL_GAP);
+            pills.push((id, Rect::new(x, pill_y, pill_w, pill_h)));
+            x = x
+                .saturating_add_unsigned(pill_w)
+                .saturating_add(TASKBAR_PILL_GAP);
         }
         pills
     }

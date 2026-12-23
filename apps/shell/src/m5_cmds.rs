@@ -1377,6 +1377,14 @@ pub fn cmd_sysmon(
                 ActionMask::READ,
             ),
             (
+                ResourceScope::service("sys").expect("valid sys scope"),
+                ActionMask::READ | ActionMask::ADMIN,
+            ),
+            (
+                ResourceScope::service("session").expect("valid session scope"),
+                ActionMask::READ,
+            ),
+            (
                 ResourceScope::workspace("/vault").expect("valid vault scope"),
                 ActionMask::READ,
             ),

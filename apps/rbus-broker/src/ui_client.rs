@@ -206,6 +206,7 @@ pub trait UiBackend {
         width: u32,
         height: u32,
         stride_pixels: u32,
+        scale: u32,
         argb_bytes: &[u8],
     ) -> Result<u64, UiCallError>;
     fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError>;
@@ -1218,6 +1219,7 @@ mod guest {
             width: u32,
             height: u32,
             stride_pixels: u32,
+            scale: u32,
             argb_bytes: &[u8],
         ) -> Result<u64, UiCallError> {
             let (off, len) = self.write_in(argb_bytes)?;
@@ -1230,7 +1232,7 @@ mod guest {
                     off,
                     len,
                     pack_u32_pair(width, height),
-                    u64::from(stride_pixels),
+                    pack_u32_pair(stride_pixels, if scale <= 1 { 0 } else { scale.min(4) }),
                 ],
                 RPC_TIMEOUT_TICKS,
             )?;

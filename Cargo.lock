@@ -257,6 +257,7 @@ dependencies = [
  "rustic-crypto",
  "rustic-pkg",
  "rustic-rusticfs",
+ "rustic-wasm",
 ]
 
 [[package]]

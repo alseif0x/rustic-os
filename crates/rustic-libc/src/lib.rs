@@ -268,4 +268,84 @@ mod c_abi {
     pub extern "C" fn rustic_errno() -> c_int {
         errno()
     }
+
+    /// Writes `len` UTF-8/raw bytes from `ptr` to the process console capability.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of `len` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_console_write(ptr: *const u8, len: size_t) -> ssize_t {
+        if ptr.is_null() && len != 0 {
+            set_errno(EFAULT);
+            return -1;
+        }
+        if len == 0 {
+            return 0;
+        }
+        // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        match rustic_sdk::runtime::console_write(bytes) {
+            Ok(()) => len as ssize_t,
+            Err(_) => {
+                set_errno(EACCES);
+                -1
+            }
+        }
+    }
+
+    /// Terminates the current Ring-3 process cleanly with exit status `code`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rustic_exit(code: c_int) -> ! {
+        rustic_sdk::process::exit(code as u64)
+    }
+
+    /// Exposes `rustic_memcpy` under C ABI for freestanding C11 objects.
+    ///
+    /// # Safety
+    /// Follows C11 `memcpy` non-overlapping validity contract.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_c_memcpy(
+        dst: *mut c_void,
+        src: *const c_void,
+        n: size_t,
+    ) -> *mut c_void {
+        // SAFETY: Caller guarantees valid non-overlapping buffers of length `n`.
+        unsafe { rustic_memcpy(dst, src, n) }
+    }
+
+    /// Exposes `rustic_memcmp` under C ABI for freestanding C11 objects.
+    ///
+    /// # Safety
+    /// Follows C11 `memcmp` validity contract.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_c_memcmp(
+        a: *const c_void,
+        b: *const c_void,
+        n: size_t,
+    ) -> c_int {
+        // SAFETY: Caller guarantees valid readable buffers of length `n`.
+        unsafe { rustic_memcmp(a, b, n) }
+    }
+}
+
+#[cfg(all(feature = "c-crt", target_arch = "x86_64", target_os = "none"))]
+mod c_crt {
+    use super::c_int;
+
+    unsafe extern "C" {
+        fn main() -> c_int;
+    }
+
+    rustic_sdk::entry!(run_c_main);
+
+    fn run_c_main(_a: u64, _b: u64, _c: u64) -> u64 {
+        // SAFETY: Linked freestanding C11 object provides `int main(void)`.
+        let rc = unsafe { main() };
+        rc as u64
+    }
+
+    #[panic_handler]
+    fn c_crt_panic(_: &core::panic::PanicInfo<'_>) -> ! {
+        rustic_sdk::process::exit(127)
+    }
 }

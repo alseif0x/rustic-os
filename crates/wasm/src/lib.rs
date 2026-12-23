@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod leb128;
 pub mod module;
+pub mod ui_demo;
 pub mod vm;
 pub mod wasi;
 
@@ -19,6 +20,7 @@ use alloc::{string::String, vec::Vec};
 
 pub use leb128::DecodeError;
 pub use module::{Export, ExportKind, Module, ValType};
+pub use ui_demo::{DEMO_CANVAS_BYTES, DEMO_CANVAS_H, DEMO_CANVAS_W, build_wasi_ui_canvas_demo};
 pub use vm::{DEFAULT_FUEL, HostDispatcher, Instance, NoopHost, Trap, Val};
 pub use wasi::{
     ERRNO_ACCES, ERRNO_BADF, ERRNO_EINVAL, ERRNO_IO, ERRNO_NOENT, ERRNO_NOSYS, ERRNO_PERM,

@@ -22,6 +22,7 @@ Usage:
   rustic-mkfs pkg-verify <in.rpkg> --pubkey <path>
   rustic-mkfs repo-sign <out.index> --seed-hex <64hex> --channel <ch> --entry <name>|<ver>|<url_path>|<host_rpkg>...
   rustic-mkfs install-disk <out.img> --esp <esp.img> --rootfs <rootfs.img>
+  rustic-mkfs wasm-demo <out.wasm>
 ";
 
 /// Parsed `rustic-mkfs` CLI command.
@@ -84,6 +85,9 @@ pub enum Command {
         esp: PathBuf,
         rootfs: PathBuf,
     },
+    WasmDemo {
+        out: PathBuf,
+    },
 }
 
 /// Parses command-line arguments (excluding `argv[0]`).
@@ -132,6 +136,16 @@ where
         "pkg-verify" => parse_pkg_verify(&rest),
         "repo-sign" => parse_repo_sign(&rest),
         "install-disk" => parse_install_disk(&rest),
+        "wasm-demo" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(MkfsError::Usage(String::from(
+                    "wasm-demo expects <out.wasm>",
+                )));
+            }
+            Ok(Command::WasmDemo {
+                out: PathBuf::from(&rest[0]),
+            })
+        }
         other => Err(MkfsError::Usage(format!("unknown subcommand '{other}'"))),
     }
 }
@@ -781,6 +795,22 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
                 path.display(),
                 report.total_bytes,
                 report.entries_crc32
+            )?;
+            Ok(())
+        }
+        Command::WasmDemo { out: path } => {
+            let wasm = rustic_wasm::build_wasi_ui_canvas_demo();
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, &wasm)?;
+            writeln!(
+                out,
+                "wasm-ui demo written: path={} bytes={}",
+                path.display(),
+                wasm.len()
             )?;
             Ok(())
         }

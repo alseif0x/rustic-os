@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` System Monitor state machine and semantic scene renderer.
+//!
+//! Displays live kernel physical memory & RAM bar, Ring-3 hardware driver / GPU /
+//! Network / Audio / Vault telemetry, active Ring-3 processes, and safe admin-gated
+//! termination of non-protected user applications (`sys.kill_app`).
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
@@ -13,14 +17,69 @@ pub const NODE_AUDIO: u64 = 5;
 pub const NODE_VAULT: u64 = 6;
 pub const NODE_BTN_REFRESH: u64 = 7;
 pub const NODE_BTN_CLOSE: u64 = 8;
+pub const NODE_BTN_KILL: u64 = 9;
+pub const NODE_STATUS: u64 = 10;
+pub const NODE_PROC_ROW_BASE: u64 = 20;
+pub const MAX_VISIBLE_PROCS: usize = 7;
 
-const COLOR_BG: u64 = 0xFF10_1822;
-const COLOR_CARD: u64 = 0xFF17_2331;
-const COLOR_BORDER: u64 = 0xFF2D_4660;
-const COLOR_ACCENT: u64 = 0xFF2E_7AD1;
-const COLOR_DANGER: u64 = 0xFFB8_3B4A;
-const COLOR_TEXT: u64 = 0xFFE8_F1FA;
-const COLOR_MUTED: u64 = 0xFF8F_A9C4;
+struct Palette {
+    bg: u64,
+    card: u64,
+    border: u64,
+    accent: u64,
+    green: u64,
+    warn: u64,
+    danger: u64,
+    row_bg: u64,
+    bar_bg: u64,
+    text: u64,
+    muted: u64,
+    btn_text: u64,
+}
+
+fn palette_for(theme: &str) -> Palette {
+    if theme == "light" {
+        Palette {
+            bg: 0xFFF2_F5FA,
+            card: 0xFFFF_FFFF,
+            border: 0xFFB8_C7DC,
+            accent: 0xFF2B_6CB0,
+            green: 0xFF1F_8A5B,
+            warn: 0xFFA6_6A1E,
+            danger: 0xFFC5_3030,
+            row_bg: 0xFFF4_F7FB,
+            bar_bg: 0xFFD8_E2EE,
+            text: 0xFF14_2030,
+            muted: 0xFF4A_607A,
+            btn_text: 0xFFFF_FFFF,
+        }
+    } else {
+        Palette {
+            bg: 0xFF10_1822,
+            card: 0xFF17_2331,
+            border: 0xFF2D_4660,
+            accent: 0xFF2E_7AD1,
+            green: 0xFF25_7A4F,
+            warn: 0xFFA6_6A1E,
+            danger: 0xFFB8_3B4A,
+            row_bg: 0xFF0C_121A,
+            bar_bg: 0xFF0B_131D,
+            text: 0xFFE8_F1FA,
+            muted: 0xFF8F_A9C4,
+            btn_text: 0xFFFF_FFFF,
+        }
+    }
+}
+
+fn fit_line(text: &str, max_px: u64) -> String {
+    let max_chars = (max_px / 8) as usize;
+    if max_chars <= 3 || text.chars().count() <= max_chars {
+        return String::from(text);
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SysMonConfig {
@@ -34,10 +93,10 @@ pub struct SysMonConfig {
 impl Default for SysMonConfig {
     fn default() -> Self {
         Self {
-            x: 72,
-            y: 56,
-            w: 480,
-            h: 340,
+            x: 150,
+            y: 54,
+            w: 580,
+            h: 462,
             max_idle_polls: 0,
         }
     }
@@ -53,8 +112,8 @@ impl SysMonConfig {
                 match k {
                     "win_x" => cfg.x = n,
                     "win_y" => cfg.y = n,
-                    "win_w" => cfg.w = n.clamp(360, 1024),
-                    "win_h" => cfg.h = n.clamp(280, 720),
+                    "win_w" => cfg.w = n.clamp(480, 1024),
+                    "win_h" => cfg.h = n.clamp(380, 740),
                     "max_polls" => cfg.max_idle_polls = n,
                     _ => {}
                 }
@@ -64,13 +123,31 @@ impl SysMonConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcEntry {
+    pub pid: u64,
+    pub name: String,
+    pub role: String,
+    pub killable: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
+    pub theme: String,
+    pub is_admin: bool,
     pub uptime_ticks: u64,
+    pub free_frames: u64,
+    pub total_frames: u64,
+    pub heap_pages: u64,
+    pub ipc_channels: u64,
     pub fb_summary: String,
     pub net_summary: String,
     pub audio_summary: String,
     pub vault_summary: String,
+    pub drivers_summary: String,
+    pub procs: Vec<ProcEntry>,
+    pub selected_pid: u64,
+    pub status_line: String,
     pub refreshes: u64,
 }
 
@@ -97,8 +174,38 @@ fn rbus_req(
     }
 }
 
-pub fn collect_snapshot(bus: &mut impl SysMonBus, refreshes: u64) -> TelemetrySnapshot {
+fn extract_drivers_line(hw_summary: &str) -> String {
+    for line in hw_summary.lines() {
+        if let Some(rest) = line.strip_prefix("drivers=") {
+            return format!("Drivers: {rest}");
+        }
+    }
+    String::from("Drivers: Ring-3 isolated capabilities active")
+}
+
+pub fn collect_snapshot(
+    bus: &mut impl SysMonBus,
+    refreshes: u64,
+    prev_selected_pid: u64,
+    status_line: String,
+) -> TelemetrySnapshot {
     let uptime_ticks = bus.clock_ticks();
+    let mut theme = String::from("dark");
+    let mut is_admin = true;
+    if let Ok(r) = bus.call(&rbus_req(
+        "session",
+        "status",
+        "service:session",
+        Vec::new(),
+    )) && r.status.is_ok()
+    {
+        if let Some(t) = r.payload.get("theme").and_then(Value::as_str) {
+            theme = String::from(t);
+        }
+        if let Some(a) = r.payload.get("is_admin").and_then(Value::as_bool) {
+            is_admin = a;
+        }
+    }
 
     let fb_summary = match bus.call(&rbus_req("ui", "info", "service:ui", Vec::new())) {
         Ok(r) if r.status.is_ok() => {
@@ -109,10 +216,14 @@ pub fn collect_snapshot(bus: &mut impl SysMonBus, refreshes: u64) -> TelemetrySn
                 .get("windows")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let blits = r.payload.get("blits").and_then(Value::as_u64).unwrap_or(0);
-            format!("Desktop: {w}x{h} | windows={wins} | blits={blits}")
+            let backend = r
+                .payload
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or("gop");
+            format!("Display: {w}x{h} ({backend}) | wins={wins}")
         }
-        _ => String::from("Desktop: unavailable"),
+        _ => String::from("Display: unavailable"),
     };
 
     let net_summary = match bus.call(&rbus_req("net", "info", "service:net", Vec::new())) {
@@ -124,26 +235,21 @@ pub fn collect_snapshot(bus: &mut impl SysMonBus, refreshes: u64) -> TelemetrySn
                 .unwrap_or("none");
             let rules = r
                 .payload
-                .get("egress_rules")
+                .get("rules")
+                .or_else(|| r.payload.get("egress_rules"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            format!("Network: IP={ip} | egress_rules={rules}")
+            format!("Net: {ip} (rules={rules})")
         }
-        _ => String::from("Network: offline / unavailable"),
+        _ => String::from("Net: offline"),
     };
 
     let audio_summary = match bus.call(&rbus_req("audio", "info", "service:audio", Vec::new())) {
         Ok(r) if r.status.is_ok() => {
-            let streams = r
-                .payload
-                .get("streams")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
             let vol = r.payload.get("volume").and_then(Value::as_u64).unwrap_or(0);
-            let tones = r.payload.get("tones").and_then(Value::as_u64).unwrap_or(0);
-            format!("Audio: VirtIO-Snd streams={streams} | vol={vol}% | tones={tones}")
+            format!("VirtIO-Snd {vol}%")
         }
-        _ => String::from("Audio: no VirtIO Sound device"),
+        _ => String::from("Audio: N/A"),
     };
 
     let vault_summary = match bus.call(&rbus_req("vfs", "vault_status", "/vault", Vec::new())) {
@@ -153,36 +259,156 @@ pub fn collect_snapshot(bus: &mut impl SysMonBus, refreshes: u64) -> TelemetrySn
                 .get("unlocked")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let blocks = r.payload.get("blocks").and_then(Value::as_u64).unwrap_or(0);
             if unlocked {
-                format!("Vault (/vault): UNLOCKED ({blocks} x 4KiB encrypted blocks)")
+                String::from("Vault: UNLOCKED")
             } else {
-                String::from("Vault (/vault): LOCKED (ChaCha20-Poly1305)")
+                String::from("Vault: LOCKED")
             }
         }
-        _ => String::from("Vault (/vault): status unavailable"),
+        _ => String::from("Vault: N/A"),
+    };
+
+    let mut free_frames = 0u64;
+    let mut total_frames = 0u64;
+    let mut heap_pages = 0u64;
+    let mut ipc_channels = 0u64;
+    let mut drivers_summary = String::from("Drivers: Ring-3 isolated capabilities active");
+    let mut procs = Vec::new();
+
+    if let Ok(r) = bus.call(&rbus_req("sys", "telemetry", "service:sys", Vec::new()))
+        && r.status.is_ok()
+    {
+        free_frames = r
+            .payload
+            .get("free_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        total_frames = r
+            .payload
+            .get("total_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(free_frames);
+        heap_pages = r
+            .payload
+            .get("heap_pages")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        ipc_channels = r
+            .payload
+            .get("ipc_channels")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(hw) = r.payload.get("hw_summary").and_then(Value::as_str)
+            && !hw.is_empty()
+        {
+            drivers_summary = extract_drivers_line(hw);
+        }
+        if let Some(Value::List(items)) = r.payload.get("procs") {
+            for item in items {
+                let pid = item.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                if pid == 0 {
+                    continue;
+                }
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("proc");
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("System");
+                let killable = item
+                    .get("killable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                procs.push(ProcEntry {
+                    pid,
+                    name: String::from(name),
+                    role: String::from(role),
+                    killable,
+                });
+            }
+        }
+        let drv_names: Vec<&str> = procs
+            .iter()
+            .filter(|p| p.name.ends_with("-drv"))
+            .map(|p| p.name.as_str())
+            .collect();
+        if !drv_names.is_empty() {
+            drivers_summary = format!("Drivers: {}", drv_names.join(", "));
+        }
+    }
+
+    let selected_pid = if prev_selected_pid != 0 && procs.iter().any(|p| p.pid == prev_selected_pid)
+    {
+        prev_selected_pid
+    } else {
+        procs
+            .iter()
+            .find(|p| p.killable)
+            .or_else(|| procs.first())
+            .map(|p| p.pid)
+            .unwrap_or(0)
     };
 
     TelemetrySnapshot {
+        theme,
+        is_admin,
         uptime_ticks,
+        free_frames,
+        total_frames,
+        heap_pages,
+        ipc_channels,
         fb_summary,
         net_summary,
         audio_summary,
         vault_summary,
+        drivers_summary,
+        procs,
+        selected_pid,
+        status_line,
         refreshes,
     }
 }
 
 pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4);
-    let ch = h.saturating_sub(28);
+    let cw = w.saturating_sub(4).max(476);
+    let ch = h.saturating_sub(28).max(352);
     let card_w = cw.saturating_sub(28);
-    let uptime_text = format!(
-        "Uptime: {} ticks | Refresh #{}",
-        snap.uptime_ticks, snap.refreshes
-    );
+    let pal = palette_for(&snap.theme);
+    let footer_y = ch.saturating_sub(38);
 
-    let nodes = vec![
+    let free_mib = (snap.free_frames * 4) / 1024;
+    let total_mib = (snap.total_frames.max(snap.free_frames) * 4) / 1024;
+    let used_frames = snap.total_frames.saturating_sub(snap.free_frames);
+    let used_mib = total_mib.saturating_sub(free_mib);
+    let used_pct = used_frames
+        .saturating_mul(100)
+        .checked_div(snap.total_frames)
+        .unwrap_or(0)
+        .min(100);
+    let mem_line = format!(
+        "RAM: {} / {} MiB ({}%) | Free: {} frames | IPC: {}",
+        used_mib, total_mib, used_pct, snap.free_frames, snap.ipc_channels
+    );
+    let sub_line = format!(
+        "{} | {} | {}",
+        snap.net_summary, snap.audio_summary, snap.vault_summary
+    );
+    let hdr_right = format!("Uptime: {}s | #{}", snap.uptime_ticks / 100, snap.refreshes);
+
+    let visible_procs = snap.procs.len().min(MAX_VISIBLE_PROCS);
+    let mut children = vec![
+        NODE_HEADING,
+        NODE_UPTIME,
+        NODE_DESKTOP,
+        NODE_NET,
+        NODE_AUDIO,
+        NODE_VAULT,
+        NODE_BTN_REFRESH,
+        NODE_BTN_KILL,
+        NODE_BTN_CLOSE,
+        NODE_STATUS,
+    ];
+    for idx in 0..visible_procs {
+        children.push(NODE_PROC_ROW_BASE + idx as u64);
+    }
+
+    let mut nodes = vec![
         node(
             NODE_WINDOW,
             "window",
@@ -192,16 +418,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             false,
             (0, 0, cw, ch),
             &[],
-            &[
-                NODE_HEADING,
-                NODE_UPTIME,
-                NODE_DESKTOP,
-                NODE_NET,
-                NODE_AUDIO,
-                NODE_VAULT,
-                NODE_BTN_REFRESH,
-                NODE_BTN_CLOSE,
-            ],
+            &children,
         ),
         node(
             NODE_HEADING,
@@ -210,18 +427,18 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             "RusticOS System Monitor",
             "",
             false,
-            (14, 10, card_w, 24),
+            (14, 10, 260, 22),
             &[],
             &[],
         ),
         node(
             NODE_UPTIME,
             "label",
-            "Uptime",
-            &uptime_text,
+            "Memory",
+            &mem_line,
             "",
             false,
-            (22, 46, card_w.saturating_sub(16), 24),
+            (22, 42, card_w.saturating_sub(16), 20),
             &[],
             &[],
         ),
@@ -232,40 +449,40 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             &snap.fb_summary,
             "",
             false,
-            (22, 82, card_w.saturating_sub(16), 24),
+            (22, 86, card_w.saturating_sub(16), 20),
             &[],
             &[],
         ),
         node(
             NODE_NET,
             "label",
-            "Network",
-            &snap.net_summary,
+            "Subsystems",
+            &sub_line,
             "",
             false,
-            (22, 118, card_w.saturating_sub(16), 24),
+            (22, 108, card_w.saturating_sub(16), 20),
             &[],
             &[],
         ),
         node(
             NODE_AUDIO,
             "label",
-            "Audio",
-            &snap.audio_summary,
+            "Drivers",
+            &snap.drivers_summary,
             "",
             false,
-            (22, 154, card_w.saturating_sub(16), 24),
+            (22, 130, card_w.saturating_sub(16), 20),
             &[],
             &[],
         ),
         node(
             NODE_VAULT,
             "label",
-            "Vault",
-            &snap.vault_summary,
+            "ProcHeader",
+            &format!("Active Ring-3 Processes ({} total):", snap.procs.len()),
             "",
             false,
-            (22, 190, card_w.saturating_sub(16), 24),
+            (22, 168, card_w.saturating_sub(16), 20),
             &[],
             &[],
         ),
@@ -276,8 +493,30 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             "Refresh",
             "",
             false,
-            (14, 240, 110, 32),
+            (14, footer_y, 92, 28),
             &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_KILL,
+            "button",
+            "EndApp",
+            "End User App",
+            "",
+            false,
+            (114, footer_y, 126, 28),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_STATUS,
+            "label",
+            "Status",
+            &snap.status_line,
+            "",
+            false,
+            (248, footer_y + 6, cw.saturating_sub(352), 20),
+            &[],
             &[],
         ),
         node(
@@ -287,27 +526,142 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             "Close",
             "",
             false,
-            (136, 240, 96, 32),
+            (cw.saturating_sub(96), footer_y, 82, 28),
             &["focus", "click"],
             &[],
         ),
     ];
 
-    let cmds = vec![
-        cmd_rect("fill_rect", 0, 0, cw, ch, COLOR_BG),
-        cmd_text(14, 12, COLOR_TEXT, "RusticOS System Monitor"),
-        cmd_rect("fill_rect", 14, 40, card_w, 184, COLOR_CARD),
-        cmd_rect("border", 14, 40, card_w, 184, COLOR_BORDER),
-        cmd_text(22, 50, COLOR_TEXT, &uptime_text),
-        cmd_text(22, 86, COLOR_TEXT, &snap.fb_summary),
-        cmd_text(22, 122, COLOR_MUTED, &snap.net_summary),
-        cmd_text(22, 158, COLOR_TEXT, &snap.audio_summary),
-        cmd_text(22, 194, COLOR_TEXT, &snap.vault_summary),
-        cmd_rect("fill_rect", 14, 240, 110, 32, COLOR_ACCENT),
-        cmd_text(38, 249, COLOR_TEXT, "Refresh"),
-        cmd_rect("fill_rect", 136, 240, 96, 32, COLOR_DANGER),
-        cmd_text(162, 249, COLOR_TEXT, "Close"),
+    let bar_w = card_w.saturating_sub(16);
+    let fill_w = (bar_w.saturating_mul(used_pct.max(3))) / 100;
+    let bar_col = if used_pct >= 80 {
+        pal.danger
+    } else if used_pct >= 60 {
+        pal.warn
+    } else {
+        pal.green
+    };
+
+    let mut cmds = vec![
+        cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg),
+        cmd_text(14, 12, pal.text, "RusticOS System Monitor"),
+        cmd_text(cw.saturating_sub(176), 12, pal.muted, &hdr_right),
+        // Card 1: Memory + Drivers + Subsystems
+        cmd_rect("fill_rect", 14, 36, card_w, 120, pal.card),
+        cmd_rect("border", 14, 36, card_w, 120, pal.border),
+        cmd_text(
+            22,
+            42,
+            pal.text,
+            &fit_line(&mem_line, card_w.saturating_sub(16)),
+        ),
+        cmd_rect("fill_rect", 22, 64, bar_w, 14, pal.bar_bg),
+        cmd_rect("fill_rect", 22, 64, fill_w.min(bar_w), 14, bar_col),
+        cmd_rect("border", 22, 64, bar_w, 14, pal.border),
+        cmd_text(
+            22,
+            86,
+            pal.text,
+            &fit_line(&snap.fb_summary, card_w.saturating_sub(16)),
+        ),
+        cmd_text(
+            22,
+            108,
+            pal.muted,
+            &fit_line(&sub_line, card_w.saturating_sub(16)),
+        ),
+        cmd_text(
+            22,
+            130,
+            pal.muted,
+            &fit_line(&snap.drivers_summary, card_w.saturating_sub(16)),
+        ),
+        // Card 2: Active Ring-3 Processes
+        cmd_rect("fill_rect", 14, 162, card_w, 224, pal.card),
+        cmd_rect("border", 14, 162, card_w, 224, pal.border),
+        cmd_text(
+            22,
+            168,
+            pal.text,
+            &format!(
+                "Active Ring-3 Processes ({} total) — select a User App:",
+                snap.procs.len()
+            ),
+        ),
     ];
+
+    if visible_procs == 0 {
+        cmds.push(cmd_text(
+            22,
+            198,
+            pal.muted,
+            "Telemetry pending — click Refresh.",
+        ));
+    } else {
+        for (idx, p) in snap.procs.iter().take(MAX_VISIBLE_PROCS).enumerate() {
+            let row_y = 194 + (idx as u64) * 26;
+            let row_id = NODE_PROC_ROW_BASE + idx as u64;
+            let is_sel = p.pid == snap.selected_pid;
+            let tag = if p.killable { "[User]" } else { "[Sys] " };
+            let label = format!("PID {:<3}  {tag}  {:<18}  ({})", p.pid, p.name, p.role);
+            nodes.push(node(
+                row_id,
+                "button",
+                &format!("ProcRow{idx}"),
+                &label,
+                &format!("{}", p.pid),
+                false,
+                (22, row_y, card_w.saturating_sub(16), 22),
+                &["focus", "click"],
+                &[],
+            ));
+            let row_bg = if is_sel { pal.accent } else { pal.row_bg };
+            let row_fg = if is_sel {
+                pal.btn_text
+            } else if p.killable {
+                pal.text
+            } else {
+                pal.muted
+            };
+            cmds.push(cmd_rect(
+                "fill_rect",
+                22,
+                row_y,
+                card_w.saturating_sub(16),
+                22,
+                row_bg,
+            ));
+            cmds.push(cmd_text(
+                28,
+                row_y + 4,
+                row_fg,
+                &fit_line(&label, card_w.saturating_sub(28)),
+            ));
+        }
+    }
+
+    // Footer buttons + status
+    cmds.extend(vec![
+        cmd_rect("fill_rect", 14, footer_y, 92, 28, pal.accent),
+        cmd_text(32, footer_y + 6, pal.btn_text, "Refresh"),
+        cmd_rect("fill_rect", 114, footer_y, 126, 28, pal.danger),
+        cmd_text(129, footer_y + 6, pal.btn_text, "End User App"),
+        cmd_text(
+            248,
+            footer_y + 6,
+            pal.muted,
+            &fit_line(&snap.status_line, cw.saturating_sub(352)),
+        ),
+        cmd_rect(
+            "fill_rect",
+            cw.saturating_sub(96),
+            footer_y,
+            82,
+            28,
+            pal.warn,
+        ),
+        cmd_text(cw.saturating_sub(75), footer_y + 6, pal.btn_text, "Close"),
+    ]);
 
     (nodes, cmds)
 }
@@ -342,60 +696,127 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
     let mut w = cfg.w;
     let mut h = cfg.h;
     let mut refreshes = 1u64;
-    let mut snap = collect_snapshot(bus, refreshes);
+    let mut snap = collect_snapshot(bus, refreshes, 0, String::from("Ready"));
     push_scene(bus, window_id, &snap, w, h)?;
 
     let mut idle_polls = 0u64;
     loop {
-        let poll = bus
-            .call(&rbus_req(
-                "ui",
-                "poll_event",
-                "service:ui",
-                vec![(String::from("window_id"), Value::U64(window_id))],
-            ))
-            .map_err(|_| "poll_failed")?;
-        if poll.status.is_err() {
-            break;
-        }
-        let has_event = poll
-            .payload
-            .get("has_event")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !has_event {
-            idle_polls += 1;
-            if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
+        let mut handled_any = false;
+        let mut should_close = false;
+        for _ in 0..32 {
+            let poll = bus
+                .call(&rbus_req(
+                    "ui",
+                    "poll_event",
+                    "service:ui",
+                    vec![(String::from("window_id"), Value::U64(window_id))],
+                ))
+                .map_err(|_| "poll_failed")?;
+            if poll.status.is_err() {
+                should_close = true;
+                break;
+            }
+            let has_event = poll
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
+                break;
+            }
+            handled_any = true;
+            idle_polls = 0;
+
+            let node_id = poll
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let action = poll
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arg = poll
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            if action == "close" || (node_id == NODE_BTN_CLOSE && action == "click") {
                 let _ = bus.call(&rbus_req(
                     "ui",
                     "close",
                     "service:ui",
                     vec![(String::from("window_id"), Value::U64(window_id))],
                 ));
+                should_close = true;
                 break;
+            } else if action == "resize" {
+                if let Some((rw, rh)) = arg.split_once('x')
+                    && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
+                {
+                    w = nw.clamp(480, 1024);
+                    h = nh.clamp(380, 740);
+                }
+            } else if node_id == NODE_BTN_REFRESH && action == "click" {
+                refreshes += 1;
+                snap = collect_snapshot(
+                    bus,
+                    refreshes,
+                    snap.selected_pid,
+                    format!("Refresh #{refreshes}"),
+                );
+            } else if node_id == NODE_BTN_KILL && action == "click" {
+                if snap.selected_pid == 0 {
+                    snap.status_line = String::from("Select a process first");
+                } else {
+                    let target = snap.selected_pid;
+                    let status = match bus.call(&rbus_req(
+                        "sys",
+                        "kill_app",
+                        "service:sys",
+                        vec![(String::from("pid"), Value::U64(target))],
+                    )) {
+                        Ok(r) if r.status.is_ok() => format!("Ended PID {target}"),
+                        Ok(r) => {
+                            let detail = r
+                                .payload
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+                            if detail == "protected_system_process" {
+                                String::from("Refused: protected PID")
+                            } else {
+                                format!("Refused: {detail}")
+                            }
+                        }
+                        Err(_) => String::from("Kill IPC error"),
+                    };
+                    refreshes += 1;
+                    snap = collect_snapshot(bus, refreshes, 0, status);
+                }
+            } else if action == "click"
+                && (NODE_PROC_ROW_BASE..NODE_PROC_ROW_BASE + MAX_VISIBLE_PROCS as u64)
+                    .contains(&node_id)
+            {
+                let idx = (node_id - NODE_PROC_ROW_BASE) as usize;
+                if let Some(p) = snap.procs.get(idx) {
+                    snap.selected_pid = p.pid;
+                    snap.status_line = format!("Selected {} (PID {})", p.name, p.pid);
+                }
             }
-            bus.sleep_briefly();
+        }
+
+        if should_close {
+            break;
+        }
+        if handled_any {
+            push_scene(bus, window_id, &snap, w, h)?;
             continue;
         }
-        idle_polls = 0;
-
-        let node_id = poll
-            .payload
-            .get("node_id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let action = poll
-            .payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let arg = poll
-            .payload
-            .get("arg")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        if action == "close" || (node_id == NODE_BTN_CLOSE && action == "click") {
+        idle_polls += 1;
+        if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(
                 "ui",
                 "close",
@@ -403,19 +824,8 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                 vec![(String::from("window_id"), Value::U64(window_id))],
             ));
             break;
-        } else if action == "resize" {
-            if let Some((rw, rh)) = arg.split_once('x')
-                && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
-            {
-                w = nw.clamp(360, 1024);
-                h = nh.clamp(280, 720);
-            }
-            push_scene(bus, window_id, &snap, w, h)?;
-        } else if node_id == NODE_BTN_REFRESH && action == "click" {
-            refreshes += 1;
-            snap = collect_snapshot(bus, refreshes);
-            push_scene(bus, window_id, &snap, w, h)?;
         }
+        bus.sleep_briefly();
     }
 
     Ok(())
@@ -515,58 +925,131 @@ mod tests {
     struct MockBus {
         ticks: u64,
         events: Vec<(u64, &'static str, &'static str)>,
+        killed_pids: Vec<u64>,
         scenes: usize,
         closed: bool,
     }
 
     impl SysMonBus for MockBus {
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
-            let payload = match (req.service.as_str(), req.action.as_str()) {
-                ("ui", "open") => Value::Map(vec![(String::from("window_id"), Value::U64(4))]),
-                ("ui", "info") => Value::Map(vec![
-                    (String::from("width"), Value::U64(1024)),
-                    (String::from("height"), Value::U64(768)),
-                    (String::from("windows"), Value::U64(2)),
-                    (String::from("blits"), Value::U64(9)),
-                ]),
-                ("net", "info") => Value::Map(vec![
-                    (String::from("ip"), Value::Str(String::from("10.0.2.15"))),
-                    (String::from("egress_rules"), Value::U64(1)),
-                ]),
-                ("audio", "info") => Value::Map(vec![
-                    (String::from("streams"), Value::U64(2)),
-                    (String::from("volume"), Value::U64(80)),
-                    (String::from("tones"), Value::U64(1)),
-                ]),
-                ("vfs", "vault_status") => Value::Map(vec![
-                    (String::from("unlocked"), Value::Bool(true)),
-                    (String::from("blocks"), Value::U64(94)),
-                ]),
+            let (status, payload) = match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => (
+                    Ok(()),
+                    Value::Map(vec![(String::from("window_id"), Value::U64(4))]),
+                ),
+                ("ui", "info") => (
+                    Ok(()),
+                    Value::Map(vec![
+                        (String::from("width"), Value::U64(1280)),
+                        (String::from("height"), Value::U64(800)),
+                        (String::from("windows"), Value::U64(2)),
+                        (
+                            String::from("backend"),
+                            Value::Str(String::from("virtio-gpu")),
+                        ),
+                    ]),
+                ),
+                ("session", "status") => (
+                    Ok(()),
+                    Value::Map(vec![
+                        (String::from("theme"), Value::Str(String::from("dark"))),
+                        (String::from("is_admin"), Value::Bool(true)),
+                    ]),
+                ),
+                ("net", "info") => (
+                    Ok(()),
+                    Value::Map(vec![
+                        (String::from("ip"), Value::Str(String::from("10.0.2.15"))),
+                        (String::from("rules"), Value::U64(2)),
+                    ]),
+                ),
+                ("audio", "info") => (
+                    Ok(()),
+                    Value::Map(vec![(String::from("volume"), Value::U64(80))]),
+                ),
+                ("vfs", "vault_status") => (
+                    Ok(()),
+                    Value::Map(vec![(String::from("unlocked"), Value::Bool(true))]),
+                ),
+                ("sys", "telemetry") => (
+                    Ok(()),
+                    Value::Map(vec![
+                        (String::from("free_frames"), Value::U64(90_000)),
+                        (String::from("total_frames"), Value::U64(120_000)),
+                        (String::from("heap_pages"), Value::U64(128)),
+                        (String::from("ipc_channels"), Value::U64(18)),
+                        (
+                            String::from("hw_summary"),
+                            Value::Str(String::from("drivers=nvme-drv,virtio-gpu-drv,xhci-drv")),
+                        ),
+                        (
+                            String::from("procs"),
+                            Value::List(vec![
+                                Value::Map(vec![
+                                    (String::from("pid"), Value::U64(25)),
+                                    (String::from("name"), Value::Str(String::from("wasm-run"))),
+                                    (String::from("role"), Value::Str(String::from("User App"))),
+                                    (String::from("killable"), Value::Bool(true)),
+                                ]),
+                                Value::Map(vec![
+                                    (String::from("pid"), Value::U64(1)),
+                                    (String::from("name"), Value::Str(String::from("supervisor"))),
+                                    (String::from("role"), Value::Str(String::from("System"))),
+                                    (String::from("killable"), Value::Bool(false)),
+                                ]),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("sys", "kill_app") => {
+                    let pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
+                    if pid == 25 {
+                        self.killed_pids.push(pid);
+                        (
+                            Ok(()),
+                            Value::Map(vec![(String::from("accepted"), Value::Bool(true))]),
+                        )
+                    } else {
+                        (
+                            Err(RBusError::Denied),
+                            Value::Map(vec![(
+                                String::from("error"),
+                                Value::Str(String::from("protected_system_process")),
+                            )]),
+                        )
+                    }
+                }
                 ("ui", "set_scene") => {
                     self.scenes += 1;
-                    Value::Null
+                    (Ok(()), Value::Null)
                 }
                 ("ui", "poll_event") => {
                     if let Some((node_id, action, arg)) = self.events.first().copied() {
                         self.events.remove(0);
-                        Value::Map(vec![
-                            (String::from("has_event"), Value::Bool(true)),
-                            (String::from("node_id"), Value::U64(node_id)),
-                            (String::from("action"), Value::Str(String::from(action))),
-                            (String::from("arg"), Value::Str(String::from(arg))),
-                        ])
+                        (
+                            Ok(()),
+                            Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(node_id)),
+                                (String::from("action"), Value::Str(String::from(action))),
+                                (String::from("arg"), Value::Str(String::from(arg))),
+                            ]),
+                        )
                     } else {
-                        Value::Map(vec![(String::from("has_event"), Value::Bool(false))])
+                        (
+                            Ok(()),
+                            Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        )
                     }
                 }
                 ("ui", "close") => {
                     self.closed = true;
-                    Value::Null
+                    (Ok(()), Value::Null)
                 }
-                _ => Value::Null,
+                _ => (Ok(()), Value::Null),
             };
             Ok(CallResponse {
-                status: Ok(()),
+                status,
                 new_version: None,
                 payload,
                 audit_seq: 1,
@@ -583,18 +1066,37 @@ mod tests {
     }
 
     #[test]
-    fn sysmon_renders_telemetry_refreshes_and_closes() {
+    fn sysmon_renders_telemetry_kills_user_app_and_closes() {
         let mut bus = MockBus {
-            ticks: 120,
+            ticks: 1200,
             events: vec![
+                (NODE_PROC_ROW_BASE + 1, "click", ""), // select protected PID 1
+                (NODE_BTN_KILL, "click", ""),          // refused
+                (NODE_PROC_ROW_BASE, "click", ""),     // select user app PID 25
+                (NODE_BTN_KILL, "click", ""),          // accepted!
                 (NODE_BTN_REFRESH, "click", ""),
                 (NODE_BTN_CLOSE, "click", ""),
             ],
+            killed_pids: Vec::new(),
             scenes: 0,
             closed: false,
         };
+        let snap = collect_snapshot(&mut bus, 2, 0, String::from("Refresh #2"));
+        assert!(snap.audio_summary.contains("VirtIO-Snd"));
+        let (nodes, _) = build_scene(&snap, 580, 462);
+        assert!(nodes.iter().any(|n| {
+            n.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("VirtIO-Snd"))
+        }));
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.get("text").and_then(Value::as_str) == Some("Refresh #2"))
+        );
         execute(&mut bus, &SysMonConfig::default()).unwrap();
-        assert_eq!(bus.scenes, 2);
+        assert_eq!(bus.killed_pids, vec![25]);
+        assert!(bus.scenes >= 1);
         assert!(bus.closed);
     }
 }

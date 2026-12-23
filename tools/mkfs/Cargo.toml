@@ -19,3 +19,4 @@ workspace = true
 rustic-crypto = { path = "../../crates/crypto" }
 rustic-pkg = { path = "../../crates/pkg" }
 rustic-rusticfs = { path = "../../crates/rusticfs" }
+rustic-wasm = { path = "../../crates/wasm" }

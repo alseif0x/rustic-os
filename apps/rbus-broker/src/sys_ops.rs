@@ -38,6 +38,12 @@ pub(crate) struct SysState {
     pub pending_open_path: Option<String>,
     pub usb_mounted: bool,
     pub pending_usb_eject: bool,
+    pub telemetry_free_frames: u64,
+    pub telemetry_total_frames: u64,
+    pub telemetry_heap_pages: u64,
+    pub telemetry_ipc_channels: u64,
+    pub telemetry_procs: Vec<(u64, String, String, bool)>,
+    pub pending_kill_pid: Option<u64>,
 }
 
 impl Default for SysState {
@@ -59,6 +65,12 @@ impl SysState {
             pending_open_path: None,
             usb_mounted: false,
             pending_usb_eject: false,
+            telemetry_free_frames: 0,
+            telemetry_total_frames: 0,
+            telemetry_heap_pages: 0,
+            telemetry_ipc_channels: 0,
+            telemetry_procs: Vec::new(),
+            pending_kill_pid: None,
         }
     }
 }
@@ -185,6 +197,46 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                     ParamType::Bool,
                     true,
                     "Whether /mnt/usb is currently mounted",
+                )],
+            },
+            ActionDesc {
+                name: String::from("telemetry"),
+                description: String::from(
+                    "Read live memory frames, IPC channels, hardware drivers, and Ring-3 process list",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("set_telemetry"),
+                description: String::from(
+                    "Admin: publish live kernel memory stats and active Ring-3 process table",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    p("free_frames", ParamType::U64, true, "Free 4 KiB physical frames"),
+                    p("total_frames", ParamType::U64, true, "Observed baseline physical frames"),
+                    p("heap_pages", ParamType::U64, true, "Active kernel/user heap pages"),
+                    p("ipc_channels", ParamType::U64, true, "Live kernel IPC channels"),
+                    p(
+                        "procs",
+                        ParamType::Str,
+                        true,
+                        "Newline-separated pid|name|role|killable entries",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("kill_app"),
+                description: String::from(
+                    "Admin: request supervisor to safely terminate a non-protected user application PID",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![p(
+                    "pid",
+                    ParamType::U64,
+                    true,
+                    "Target killable user-application process ID",
                 )],
             },
         ],
@@ -321,6 +373,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let session_event = self.sys.pending_session_event.take();
         let open_path = self.sys.pending_open_path.take();
         let eject_usb = core::mem::replace(&mut self.sys.pending_usb_eject, false);
+        let kill_pid = self.sys.pending_kill_pid.take().unwrap_or(0);
         let payload = Value::Map(vec![
             (String::from("has_install"), Value::Bool(plan.is_some())),
             (String::from("plan"), Value::Str(plan.unwrap_or_default())),
@@ -337,6 +390,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Value::Str(open_path.unwrap_or_default()),
             ),
             (String::from("eject_usb"), Value::Bool(eject_usb)),
+            (String::from("kill_pid"), Value::U64(kill_pid)),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }
@@ -499,6 +553,141 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("ok"), Value::Bool(true)),
             (String::from("usb_mounted"), Value::Bool(mounted)),
+        ]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_telemetry(&self) -> Result<ExecSuccess, ExecFailure> {
+        let procs = self
+            .sys
+            .telemetry_procs
+            .iter()
+            .map(|(pid, name, role, killable)| {
+                Value::Map(vec![
+                    (String::from("pid"), Value::U64(*pid)),
+                    (String::from("name"), Value::Str(name.clone())),
+                    (String::from("role"), Value::Str(role.clone())),
+                    (String::from("killable"), Value::Bool(*killable)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            (
+                String::from("free_frames"),
+                Value::U64(self.sys.telemetry_free_frames),
+            ),
+            (
+                String::from("total_frames"),
+                Value::U64(self.sys.telemetry_total_frames),
+            ),
+            (
+                String::from("heap_pages"),
+                Value::U64(self.sys.telemetry_heap_pages),
+            ),
+            (
+                String::from("ipc_channels"),
+                Value::U64(self.sys.telemetry_ipc_channels),
+            ),
+            (
+                String::from("hw_summary"),
+                Value::Str(self.sys.hw_summary.clone()),
+            ),
+            (String::from("procs"), Value::List(procs)),
+        ]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_set_telemetry(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let free_frames = req.arg("free_frames").and_then(Value::as_u64).unwrap_or(0);
+        let total_frames = req
+            .arg("total_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(free_frames)
+            .max(free_frames);
+        let heap_pages = req.arg("heap_pages").and_then(Value::as_u64).unwrap_or(0);
+        let ipc_channels = req.arg("ipc_channels").and_then(Value::as_u64).unwrap_or(0);
+        let raw_procs = require_str_arg(req, "procs")?;
+        if raw_procs.len() > 8192 {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "telemetry_procs_too_large",
+            ));
+        }
+        let mut parsed = Vec::new();
+        for line in raw_procs.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.splitn(4, '|');
+            let Some(pid_s) = parts.next() else {
+                continue;
+            };
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let Some(role) = parts.next() else {
+                continue;
+            };
+            let killable = parts.next() == Some("1");
+            if let Ok(pid) = pid_s.parse::<u64>()
+                && pid > 0
+                && parsed.len() < 48
+            {
+                parsed.push((pid, String::from(name), String::from(role), killable));
+            }
+        }
+        self.sys.telemetry_free_frames = free_frames;
+        self.sys.telemetry_total_frames = total_frames;
+        self.sys.telemetry_heap_pages = heap_pages;
+        self.sys.telemetry_ipc_channels = ipc_channels;
+        self.sys.telemetry_procs = parsed;
+        let payload = Value::Map(vec![(String::from("ok"), Value::Bool(true))]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_kill_app(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let pid = req
+            .arg("pid")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
+        let Some((_, name, _, killable)) = self
+            .sys
+            .telemetry_procs
+            .iter()
+            .find(|(p, _, _, _)| *p == pid)
+            .cloned()
+        else {
+            return Err(ExecFailure::with_detail(
+                RBusError::NotFound,
+                "process_not_found",
+            ));
+        };
+        if !killable {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "protected_system_process",
+            ));
+        }
+        self.sys.pending_kill_pid = Some(pid);
+        let payload = Value::Map(vec![
+            (String::from("accepted"), Value::Bool(true)),
+            (String::from("pid"), Value::U64(pid)),
+            (String::from("name"), Value::Str(name)),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }
@@ -879,5 +1068,122 @@ mod tests {
             Some(false)
         );
         assert_eq!(ctrl2.audit_seq, 0);
+    }
+
+    #[test]
+    fn sys_telemetry_and_kill_app_enforce_admin_and_protect_system_pids() {
+        let mut engine = BrokerEngine::new(TinyFs::default());
+        let admin = CallerContext {
+            subject: SubjectId::new(BOOT_GEN, 2),
+            is_admin: true,
+        };
+        let std_user = CallerContext {
+            subject: SubjectId::new(BOOT_GEN, 9),
+            is_admin: false,
+        };
+        engine
+            .handle_grant_issue(
+                admin,
+                GrantIssuePayload {
+                    subject: std_user.subject,
+                    scope: ResourceScope::service("sys").unwrap(),
+                    actions: ActionMask::READ,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(500),
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
+
+        let set_req = CallRequest {
+            service: String::from("sys"),
+            action: String::from("set_telemetry"),
+            resource: String::from("service:sys"),
+            args: vec![
+                (String::from("free_frames"), Value::U64(48_000)),
+                (String::from("total_frames"), Value::U64(64_000)),
+                (String::from("heap_pages"), Value::U64(96)),
+                (String::from("ipc_channels"), Value::U64(14)),
+                (
+                    String::from("procs"),
+                    Value::Str(String::from(
+                        "27|wasm-run|User App|1\n1|supervisor|System|0\n",
+                    )),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(admin, &set_req, 2).status, Ok(()));
+
+        let read_req = CallRequest {
+            service: String::from("sys"),
+            action: String::from("telemetry"),
+            resource: String::from("service:sys"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let tel = engine.handle_call(std_user, &read_req, 3);
+        assert_eq!(tel.status, Ok(()));
+        assert_eq!(
+            tel.payload.get("free_frames").and_then(Value::as_u64),
+            Some(48_000)
+        );
+
+        let kill_user_app = CallRequest {
+            service: String::from("sys"),
+            action: String::from("kill_app"),
+            resource: String::from("service:sys"),
+            args: vec![(String::from("pid"), Value::U64(27))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(
+            engine.handle_call(std_user, &kill_user_app, 4).status,
+            Err(RBusError::Denied)
+        );
+
+        let kill_sys = CallRequest {
+            service: String::from("sys"),
+            action: String::from("kill_app"),
+            resource: String::from("service:sys"),
+            args: vec![(String::from("pid"), Value::U64(1))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let refused = engine.handle_call(admin, &kill_sys, 5);
+        assert_eq!(refused.status, Err(RBusError::Denied));
+        assert_eq!(
+            refused.payload.get("error").and_then(Value::as_str),
+            Some("protected_system_process")
+        );
+
+        let ok = engine.handle_call(admin, &kill_user_app, 6);
+        assert_eq!(ok.status, Ok(()));
+        let poll = engine.handle_call(
+            admin,
+            &CallRequest {
+                service: String::from("sys"),
+                action: String::from("poll_control"),
+                resource: String::from("service:sys"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            7,
+        );
+        assert_eq!(poll.status, Ok(()));
+        assert_eq!(
+            poll.payload.get("kill_pid").and_then(Value::as_u64),
+            Some(27)
+        );
     }
 }
