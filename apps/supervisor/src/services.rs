@@ -97,6 +97,7 @@ struct PendingRBusChild {
 struct TrackedJob {
     pid: u64,
     auto_reap: bool,
+    name: String,
 }
 
 struct LauncherSpec<'a> {
@@ -114,6 +115,8 @@ struct DesktopSessionState {
     login_gui_pid: Option<u64>,
     last_status_tick: u64,
     last_status_text: String,
+    last_telemetry_tick: u64,
+    baseline_total_frames: u64,
 }
 
 enum LaunchOutcome {
@@ -359,6 +362,7 @@ impl KernelControl for RuntimeControl<'_> {
             self.jobs.push(TrackedJob {
                 pid: child_pid,
                 auto_reap: false,
+                name: String::from("user-job"),
             });
             Ok(ExecOutcome {
                 child_pid,
@@ -473,6 +477,7 @@ impl KernelControl for RuntimeControl<'_> {
             self.jobs.push(TrackedJob {
                 pid: child_pid,
                 auto_reap: false,
+                name: String::from("user-job"),
             });
             Ok(ExecOutcome {
                 child_pid,
@@ -2586,6 +2591,7 @@ fn serve(
                         return power_action;
                     }
                     update_taskbar_status(rbus_stack, desktop_session, false);
+                    publish_live_telemetry(rbus_stack, jobs, desktop_session, false);
                 }
                 if let Some(vfs_stack) = vfs.as_mut() {
                     poll_usb_hotplug(
@@ -2736,9 +2742,16 @@ fn spawn_launcher_elf(
         return None;
     }
 
+    let job_name = spec
+        .elf_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("app")
+        .trim_end_matches(".elf");
     jobs.push(TrackedJob {
         pid: child_pid,
         auto_reap: true,
+        name: String::from(job_name),
     });
     Some(child_pid)
 }
@@ -3279,6 +3292,241 @@ fn launch_settings_app(
     );
 }
 
+fn launch_sysmon_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    desktop_session: &mut DesktopSessionState,
+) {
+    publish_live_telemetry(rbus, jobs, desktop_session, true);
+    let (_, _, is_admin) = query_active_session(rbus);
+    let sys_mask = if is_admin {
+        ActionMask::READ | ActionMask::ADMIN
+    } else {
+        ActionMask::READ
+    };
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            sys_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/vault")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/sysmon.elf",
+            args: "win_x=150 win_y=54 win_w=580 win_h=462",
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn launch_wasm_ui_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    module_path: &str,
+) {
+    let (_, home, _) = query_active_session(rbus);
+    let Ok(mod_scope) = ResourceScope::workspace(module_path) else {
+        return;
+    };
+    let Ok(home_scope) = ResourceScope::workspace(&home) else {
+        return;
+    };
+    let grants = [
+        (mod_scope, ActionMask::READ, ConfirmationPolicy::None),
+        (home_scope, ActionMask::READ, ConfirmationPolicy::None),
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    let args = format!("module={module_path} scope={home} write=0 ui=1");
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/wasm-run.elf",
+            args: &args,
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+fn builtin_program_name(prog: u64) -> &'static str {
+    match prog {
+        abi::SUPERVISOR => "supervisor",
+        abi::SHELL => "shell",
+        abi::VIRTIO_BLK_DRV => "virtio-blk-drv",
+        abi::VFS_SRV => "vfs-srv",
+        abi::VIRTIO_VSOCK_DRV => "virtio-vsock-drv",
+        abi::RBUS_BROKER => "rbus-broker",
+        abi::MCP_ADAPTER => "mcp-adapter",
+        abi::VIRTIO_RNG_DRV => "virtio-rng-drv",
+        abi::VIRTIO_NET_DRV => "virtio-net-drv",
+        abi::NET_SRV => "net-srv",
+        abi::NVME_DRV => "nvme-drv",
+        abi::COMPOSITOR => "compositor",
+        abi::VIRTIO_INPUT_DRV => "virtio-input-drv",
+        abi::AHCI_DRV => "ahci-drv",
+        abi::E1000E_DRV => "e1000e-drv",
+        abi::XHCI_DRV => "xhci-drv",
+        abi::VIRTIO_GPU_DRV => "virtio-gpu-drv",
+        abi::VIRTIO_SND_DRV => "virtio-snd-drv",
+        abi::RTL8169_DRV => "rtl8169-drv",
+        abi::HDA_DRV => "hda-drv",
+        abi::RAMDISK_DRV => "ramdisk-drv",
+        abi::PS2_DRV => "ps2-drv",
+        _ => "user-elf",
+    }
+}
+
+fn publish_live_telemetry(
+    rbus: &mut RBusStack,
+    jobs: &[TrackedJob],
+    desktop_session: &mut DesktopSessionState,
+    force: bool,
+) {
+    let now = runtime::clock();
+    if !force
+        && desktop_session.last_telemetry_tick != 0
+        && now.saturating_sub(desktop_session.last_telemetry_tick) < 150
+    {
+        return;
+    }
+    desktop_session.last_telemetry_tick = now;
+    let Ok(info) = runtime::control([abi::INFO, 0, 0, 0, 0, 0, 0, 0]) else {
+        return;
+    };
+    let free_frames = info[2];
+    let capacity = info[3].min(64);
+    let ipc_channels = info[5];
+    let heap_pages = info[7];
+    if desktop_session.baseline_total_frames < free_frames {
+        desktop_session.baseline_total_frames = free_frames;
+    }
+    // Keep a realistic baseline frame estimate so RAM used percentage is meaningful.
+    let total_frames = desktop_session
+        .baseline_total_frames
+        .max(free_frames.saturating_add(heap_pages).saturating_add(4096));
+
+    let mut user_rows = String::new();
+    let mut sys_rows = String::new();
+    for slot in 0..capacity {
+        let Ok(entry) = runtime::control([abi::PROCESS, slot, 0, 0, 0, 0, 0, 0]) else {
+            continue;
+        };
+        let pid = entry[0];
+        let state = entry[1];
+        if pid == 0 || state == 0 {
+            continue;
+        }
+        if let Some(job) = jobs.iter().find(|j| j.pid == pid) {
+            let killable = !matches!(job.name.as_str(), "login-gui" | "sysmon");
+            let role = if killable { "User App" } else { "Desktop" };
+            user_rows.push_str(&format!(
+                "{pid}|{}|{role}|{}\n",
+                job.name,
+                u8::from(killable)
+            ));
+        } else {
+            let pname = builtin_program_name(entry[6]);
+            sys_rows.push_str(&format!("{pid}|{pname}|System|0\n"));
+        }
+    }
+    let mut procs = user_rows;
+    procs.push_str(&sys_rows);
+
+    let _ = rbus.client.call(&CallRequest {
+        service: String::from("sys"),
+        action: String::from("set_telemetry"),
+        resource: String::from("service:sys"),
+        args: vec![
+            (String::from("free_frames"), Value::U64(free_frames)),
+            (String::from("total_frames"), Value::U64(total_frames)),
+            (String::from("heap_pages"), Value::U64(heap_pages)),
+            (String::from("ipc_channels"), Value::U64(ipc_channels)),
+            (String::from("procs"), Value::Str(procs)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
+}
+
+fn close_windows_for_pid(rbus: &mut RBusStack, target_pid: u64) {
+    let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("ui"),
+        action: String::from("windows"),
+        resource: String::from("service:ui"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) else {
+        return;
+    };
+    let Some(Value::List(items)) = resp.payload.get("windows") else {
+        return;
+    };
+    for item in items {
+        let owner = item.get("owner_pid").and_then(Value::as_u64).unwrap_or(0);
+        let wid = item.get("id").and_then(Value::as_u64).unwrap_or(0);
+        if owner == target_pid && wid > 0 {
+            let _ = rbus.client.call(&CallRequest {
+                service: String::from("ui"),
+                action: String::from("close"),
+                resource: String::from("service:ui"),
+                args: vec![(String::from("window_id"), Value::U64(wid))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            });
+        }
+    }
+}
+
 fn launch_store_app(
     me: u64,
     vfs: &mut VfsStack,
@@ -3760,6 +4008,25 @@ fn poll_sys_control(
     if resp.payload.get("eject_usb").and_then(Value::as_bool) == Some(true) {
         eject_usb_drive(vfs, rbus, desktop_session);
     }
+    if let Some(kill_pid) = resp.payload.get("kill_pid").and_then(Value::as_u64)
+        && kill_pid > 0
+        && let Some(pos) = jobs.iter().position(|j| j.pid == kill_pid)
+        && !matches!(jobs[pos].name.as_str(), "login-gui" | "sysmon")
+    {
+        let killed_name = jobs[pos].name.clone();
+        close_windows_for_pid(rbus, kill_pid);
+        let _ = rbus
+            .client
+            .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, kill_pid));
+        kill_and_reap(kill_pid);
+        jobs.swap_remove(pos);
+        publish_live_telemetry(rbus, jobs, desktop_session, true);
+        notify_desktop_toast(
+            rbus,
+            "Process Terminated",
+            &format!("Ended {killed_name} (PID {kill_pid})"),
+        );
+    }
     if let Some(open_path) = resp.payload.get("open_path").and_then(Value::as_str)
         && !open_path.is_empty()
         && !desktop_session.login_gate_active
@@ -3768,6 +4035,9 @@ fn poll_sys_control(
         if open_path.ends_with(".rpkg") {
             let arg = format!("pkg={open_path}");
             launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
+        } else if open_path.ends_with(".wasm") {
+            launch_wasm_ui_app(me, vfs, rbus, jobs, pending_rbus, open_path);
+            publish_live_telemetry(rbus, jobs, desktop_session, true);
         } else {
             launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, Some(open_path));
         }
@@ -4118,8 +4388,10 @@ fn poll_and_launch_gui_app(
         "ai" => launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
         "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
         "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
+        "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
         _ => {}
     }
+    publish_live_telemetry(rbus, jobs, desktop_session, true);
     LaunchOutcome::Handled
 }
 

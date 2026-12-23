@@ -218,6 +218,7 @@ pub enum Request {
         width: u32,
         height: u32,
         stride_pixels: u32,
+        scale: u32,
     },
     SetKeymap {
         mode: u64,
@@ -390,6 +391,7 @@ impl Request {
                 width,
                 height,
                 stride_pixels,
+                scale,
             } => [
                 UI_OP_PRESENT_SURFACE,
                 u64::from(window_id),
@@ -398,7 +400,7 @@ impl Request {
                 in_offset,
                 in_len,
                 pack_u32_pair(width, height),
-                u64::from(stride_pixels),
+                pack_u32_pair(stride_pixels, if scale <= 1 { 0 } else { scale }),
             ],
             Self::SetKeymap { mode } => [UI_OP_SET_KEYMAP, mode, 0, 0, 0, 0, 0, 0],
             Self::SetTheme { mode } => [UI_OP_SET_THEME, mode, 0, 0, 0, 0, 0, 0],
@@ -556,7 +558,10 @@ impl Request {
                 let window_id = decode_window_id(words[1])?;
                 let is_admin = decode_bool_word(words[3])?;
                 let (width, height) = unpack_u32_pair(words[6]);
-                let stride_pixels = u32::try_from(words[7]).map_err(|_| WireError::Invalid)?;
+                let (stride_pixels, raw_scale) = unpack_u32_pair(words[7]);
+                if raw_scale > 4 {
+                    return Err(WireError::Invalid);
+                }
                 (
                     Self::PresentSurface {
                         window_id,
@@ -567,6 +572,7 @@ impl Request {
                         width,
                         height,
                         stride_pixels,
+                        scale: raw_scale,
                     },
                     8,
                 )
@@ -1280,6 +1286,7 @@ mod tests {
                 width: 64,
                 height: 48,
                 stride_pixels: 64,
+                scale: 3,
             },
             Request::SetKeymap { mode: 2 },
             Request::Exit,

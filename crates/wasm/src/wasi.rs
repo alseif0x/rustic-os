@@ -38,6 +38,11 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// Maximum captured stdout/stderr bytes per sandbox run (64 KiB).
 pub const MAX_STDIO_BYTES: usize = 64 * 1024;
 
+/// Maximum graphical RGBA surface bytes accepted per `rustic_ui_v1::ui_present_rgba` call.
+pub const MAX_UI_SURFACE_BYTES: usize = 256 * 1024;
+/// Maximum `ui_open` window title UTF-8 bytes.
+pub const MAX_UI_TITLE_BYTES: usize = 128;
+
 /// Abstract capability host backing a WASI sandbox (implemented over `RBusClient`
 /// in Ring-3 `/bin/wasm-run.elf` and mocked in host tests).
 pub trait WasiHost {
@@ -46,6 +51,38 @@ pub trait WasiHost {
     fn clock_monotonic_ns(&mut self) -> u64;
     fn clock_realtime_ns(&mut self) -> u64;
     fn fill_random(&mut self, dst: &mut [u8]) -> Result<(), u16>;
+
+    /// Optional `rustic_ui_v1` graphical window open (`service:ui` grant required).
+    fn ui_open(&mut self, _title: &str, _width: u32, _height: u32) -> Result<u32, u16> {
+        Err(ERRNO_NOSYS)
+    }
+
+    /// Optional `rustic_ui_v1` RGBA8888 pixel surface presentation (`[R, G, B, A]` per pixel).
+    fn ui_present_rgba(
+        &mut self,
+        _window_id: u32,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<(), u16> {
+        Err(ERRNO_NOSYS)
+    }
+
+    /// Optional `rustic_ui_v1` non-blocking UI event poll.
+    /// Returns `(kind, code, x, y)` where `kind`: `0` = none, `1` = click/action, `2` = closed.
+    fn ui_poll_event(&mut self, _window_id: u32) -> Result<(u32, u32, u32, u32), u16> {
+        Err(ERRNO_NOSYS)
+    }
+
+    /// Optional `rustic_ui_v1` cooperative sleep/yield between frames.
+    fn ui_sleep_ms(&mut self, _ms: u32) -> Result<(), u16> {
+        Ok(())
+    }
+
+    /// Optional `rustic_ui_v1` window close.
+    fn ui_close(&mut self, _window_id: u32) -> Result<(), u16> {
+        Err(ERRNO_NOSYS)
+    }
 }
 
 struct OpenFile {
@@ -504,6 +541,111 @@ impl<H: WasiHost> WasiContext<H> {
             Err(errno) => Ok(errno),
         }
     }
+
+    fn handle_ui_open(&mut self, args: &[Val], memory: &[u8]) -> Result<i32, Trap> {
+        let title_ptr = args.first().ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        let title_len = args.get(1).ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        let width = args.get(2).ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        let height = args.get(3).ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        if title_len == 0
+            || title_len > MAX_UI_TITLE_BYTES
+            || width == 0
+            || height == 0
+            || width > 640
+            || height > 480
+        {
+            return Ok(-i32::from(ERRNO_EINVAL));
+        }
+        let Some(end) = title_ptr.checked_add(title_len) else {
+            return Ok(-i32::from(ERRNO_FAULT));
+        };
+        let Some(raw) = memory.get(title_ptr..end) else {
+            return Ok(-i32::from(ERRNO_FAULT));
+        };
+        let Ok(title) = core::str::from_utf8(raw) else {
+            return Ok(-i32::from(ERRNO_EINVAL));
+        };
+        match self.host.ui_open(title, width, height) {
+            Ok(win_id) if win_id > 0 && win_id <= i32::MAX as u32 => Ok(win_id as i32),
+            Ok(_) => Ok(-i32::from(ERRNO_IO)),
+            Err(errno) => Ok(-i32::from(errno)),
+        }
+    }
+
+    fn handle_ui_present_rgba(&mut self, args: &[Val], memory: &[u8]) -> Result<i32, Trap> {
+        let win_id = args.first().ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        let width = args.get(1).ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        let height = args.get(2).ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        let buf_ptr = args.get(3).ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        let buf_len = args.get(4).ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Ok(i32::from(ERRNO_EINVAL));
+        };
+        if win_id == 0
+            || width == 0
+            || height == 0
+            || width > 640
+            || height > 480
+            || buf_len != expected
+            || buf_len > MAX_UI_SURFACE_BYTES
+        {
+            return Ok(i32::from(ERRNO_EINVAL));
+        }
+        let Some(end) = buf_ptr.checked_add(buf_len) else {
+            return Ok(i32::from(ERRNO_FAULT));
+        };
+        let Some(rgba) = memory.get(buf_ptr..end) else {
+            return Ok(i32::from(ERRNO_FAULT));
+        };
+        match self.host.ui_present_rgba(win_id, width, height, rgba) {
+            Ok(()) => Ok(i32::from(ERRNO_SUCCESS)),
+            Err(errno) => Ok(i32::from(errno)),
+        }
+    }
+
+    fn handle_ui_poll_event(&mut self, args: &[Val], memory: &mut [u8]) -> Result<i32, Trap> {
+        let win_id = args.first().ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        let out_ptr = args.get(1).ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        if win_id == 0 {
+            return Ok(-i32::from(ERRNO_EINVAL));
+        }
+        match self.host.ui_poll_event(win_id) {
+            Ok((kind, code, x, y)) => {
+                if out_ptr != 0
+                    && (Self::write_u32(memory, out_ptr, kind).is_err()
+                        || Self::write_u32(memory, out_ptr.wrapping_add(4), code).is_err()
+                        || Self::write_u32(memory, out_ptr.wrapping_add(8), x).is_err()
+                        || Self::write_u32(memory, out_ptr.wrapping_add(12), y).is_err())
+                {
+                    return Ok(-i32::from(ERRNO_FAULT));
+                }
+                Ok(kind as i32)
+            }
+            Err(errno) => Ok(-i32::from(errno)),
+        }
+    }
+
+    fn handle_ui_sleep_ms(&mut self, args: &[Val]) -> Result<i32, Trap> {
+        let ms = (args.first().ok_or(Trap::TypeMismatch)?.as_i32()? as u32).clamp(1, 500);
+        match self.host.ui_sleep_ms(ms) {
+            Ok(()) => Ok(i32::from(ERRNO_SUCCESS)),
+            Err(errno) => Ok(i32::from(errno)),
+        }
+    }
+
+    fn handle_ui_close(&mut self, args: &[Val]) -> Result<i32, Trap> {
+        let win_id = args.first().ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        if win_id == 0 {
+            return Ok(i32::from(ERRNO_EINVAL));
+        }
+        match self.host.ui_close(win_id) {
+            Ok(()) => Ok(i32::from(ERRNO_SUCCESS)),
+            Err(errno) => Ok(i32::from(errno)),
+        }
+    }
 }
 
 impl<H: WasiHost> HostDispatcher for WasiContext<H> {
@@ -514,6 +656,17 @@ impl<H: WasiHost> HostDispatcher for WasiContext<H> {
         args: &[Val],
         memory: &mut [u8],
     ) -> Result<Option<Val>, Trap> {
+        if module == "rustic_ui_v1" {
+            let ret = match name {
+                "ui_open" => self.handle_ui_open(args, memory)?,
+                "ui_present_rgba" => self.handle_ui_present_rgba(args, memory)?,
+                "ui_poll_event" => self.handle_ui_poll_event(args, memory)?,
+                "ui_sleep_ms" => self.handle_ui_sleep_ms(args)?,
+                "ui_close" => self.handle_ui_close(args)?,
+                _ => return Err(Trap::UnknownImport),
+            };
+            return Ok(Some(Val::I32(ret)));
+        }
         if module != "wasi_snapshot_preview1" && module != "wasi_unstable" {
             return Err(Trap::UnknownImport);
         }

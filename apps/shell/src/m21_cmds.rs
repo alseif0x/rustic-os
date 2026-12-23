@@ -22,7 +22,7 @@ use crate::{
 const WASM_RUNNER_PATH: &str = "/bin/wasm-run.elf";
 const WASM_GRANT_TTL_TICKS: u64 = 60_000;
 
-/// Executes `wasm run <path.wasm> [--scope <dir>] [--write] [--fuel <n>] [args...]`.
+/// Executes `wasm run <path.wasm> [--ui] [--scope <dir>] [--write] [--fuel <n>] [args...]`.
 pub fn cmd_wasm(
     cwd: &str,
     args: &[String],
@@ -39,7 +39,7 @@ pub fn cmd_wasm(
     }
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: wasm run <path.wasm> [--scope <dir>] [--write] [--fuel <n>] [args...]",
+            "usage: wasm run <path.wasm> [--ui] [--scope <dir>] [--write] [--fuel <n>] [args...]",
         ));
     };
     if sub != "run" {
@@ -48,7 +48,7 @@ pub fn cmd_wasm(
     let rest = &args[1..];
     let Some(raw_module) = rest.first() else {
         return Err(String::from(
-            "usage: wasm run <path.wasm> [--scope <dir>] [--write] [--fuel <n>] [args...]",
+            "usage: wasm run <path.wasm> [--ui] [--scope <dir>] [--write] [--fuel <n>] [args...]",
         ));
     };
     let module_path =
@@ -56,12 +56,17 @@ pub fn cmd_wasm(
 
     let mut scope_dir = String::from("/work");
     let mut allow_write = false;
+    let mut allow_ui = false;
     let mut fuel_opt: Option<u64> = None;
     let mut extra_args: Vec<String> = Vec::new();
 
     let mut i = 1;
     while i < rest.len() {
         match rest[i].as_str() {
+            "--ui" => {
+                allow_ui = true;
+                i += 1;
+            }
             "--scope" => {
                 let raw = rest
                     .get(i + 1)
@@ -91,8 +96,9 @@ pub fn cmd_wasm(
     }
 
     let mut runner_arg = format!(
-        "module={module_path} scope={scope_dir} write={}",
-        u8::from(allow_write)
+        "module={module_path} scope={scope_dir} write={} ui={}",
+        u8::from(allow_write),
+        u8::from(allow_ui),
     );
     if let Some(fuel) = fuel_opt {
         runner_arg.push_str(&format!(" fuel={fuel}"));
@@ -154,6 +160,23 @@ pub fn cmd_wasm(
     if let Err(err) = rbus
         .grant_issue(&mod_grant)
         .and_then(|_| rbus.grant_issue(&dir_grant))
+        .and_then(|_| {
+            if allow_ui {
+                let ui_scope = ResourceScope::service("ui")
+                    .map_err(|_| rustic_sdk::rbus::RBusError::Invalid)?;
+                rbus.grant_issue(&GrantIssuePayload {
+                    subject,
+                    scope: ui_scope,
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: expires,
+                    snapshot_name: None,
+                })
+            } else {
+                Ok(rustic_sdk::rbus::GrantId(0))
+            }
+        })
     {
         let _ = rbus.revoke_subject(subject);
         let _ = sup.kill_child(child_pid);

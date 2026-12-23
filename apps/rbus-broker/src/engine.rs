@@ -748,6 +748,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                         "Optional row stride in pixels (defaults to width)",
                     ),
                     param(
+                        "scale",
+                        ParamType::U64,
+                        false,
+                        "Optional integer pixel scale factor 1..=4 (defaults to 1)",
+                    ),
+                    param(
                         "argb",
                         ParamType::Bytes,
                         true,
@@ -1582,6 +1588,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_timezone") => self.exec_sys_set_timezone(req),
             ("sys", "eject_usb") => self.exec_sys_eject_usb(),
             ("sys", "set_usb_status") => self.exec_sys_set_usb_status(caller, req),
+            ("sys", "telemetry") => self.exec_sys_telemetry(),
+            ("sys", "set_telemetry") => self.exec_sys_set_telemetry(caller, req),
+            ("sys", "kill_app") => self.exec_sys_kill_app(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "tone") => self.exec_audio_tone(req),
@@ -1639,10 +1648,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                                 .unwrap_or("")
                                 .is_empty()
                             && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
+                            && payload.get("kill_pid").and_then(Value::as_u64).unwrap_or(0) == 0
                     }
-                    ("sys", "install_status") | ("ui", "status_bar") | ("session", "status") => {
-                        true
-                    }
+                    ("sys", "install_status")
+                    | ("sys", "telemetry")
+                    | ("sys", "set_telemetry")
+                    | ("ui", "status_bar")
+                    | ("session", "status") => true,
                     _ => false,
                 };
                 let audit_detail = match consumed_approval_id {
@@ -3156,6 +3168,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ));
             }
         };
+        let scale = match req.arg("scale") {
+            None | Some(Value::Null) => 1u32,
+            Some(Value::U64(v)) if (1..=4).contains(v) => *v as u32,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_scale",
+                ));
+            }
+        };
         let argb = match req.arg("argb") {
             Some(Value::Bytes(bytes)) if !bytes.is_empty() => bytes.as_slice(),
             _ => {
@@ -3174,6 +3196,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 width,
                 height,
                 stride,
+                scale,
                 argb,
             )
             .map_err(ExecFailure::from_ui)?;
@@ -5751,6 +5774,7 @@ mod tests {
             width: u32,
             height: u32,
             stride_pixels: u32,
+            _scale: u32,
             argb_bytes: &[u8],
         ) -> Result<u64, UiCallError> {
             let win = self

@@ -566,6 +566,7 @@ impl<S: BlitSink> CompositorService<S> {
                 width,
                 height,
                 stride_pixels,
+                scale,
             } => self.handle_present_surface(
                 window_id,
                 caller_pid,
@@ -575,6 +576,7 @@ impl<S: BlitSink> CompositorService<S> {
                 width,
                 height,
                 stride_pixels,
+                scale,
                 vmo,
             ),
             Request::SetKeymap { mode } => {
@@ -824,6 +826,7 @@ impl<S: BlitSink> CompositorService<S> {
         width: u32,
         height: u32,
         stride_pixels: u32,
+        scale: u32,
         vmo: Option<&mut [u8]>,
     ) -> Reply {
         let Some(win) = self.desktop.window(window_id) else {
@@ -888,7 +891,29 @@ impl<S: BlitSink> CompositorService<S> {
             client_rect.h,
             Color::from_argb_u32(0xFF14_1922),
         );
-        surface.blit_argb_slice(0, 0, width, height, &argb, None);
+        let factor = if scale <= 1 { 1 } else { scale.min(4) };
+        if factor == 1 {
+            surface.blit_argb_slice(0, 0, width, height, &argb, None);
+        } else {
+            let sw = width.saturating_mul(factor);
+            let sh = height.saturating_mul(factor);
+            if sw <= MAX_DESKTOP_WIDTH
+                && sh <= MAX_DESKTOP_HEIGHT
+                && let Some(total) = (sw as usize).checked_mul(sh as usize)
+            {
+                let mut scaled = Vec::with_capacity(total);
+                for sy in 0..sh {
+                    let src_row = ((sy / factor) as usize) * (width as usize);
+                    for sx in 0..sw {
+                        let px = argb[src_row + (sx / factor) as usize];
+                        scaled.push(px);
+                    }
+                }
+                surface.blit_argb_slice(0, 0, sw, sh, &scaled, None);
+            } else {
+                surface.blit_argb_slice(0, 0, width, height, &argb, None);
+            }
+        }
         if self.desktop.set_window_surface(window_id, surface).is_err() {
             return Reply::error(UI_STATUS_NOT_FOUND);
         }
@@ -2360,6 +2385,7 @@ mod tests {
                 width: w,
                 height: h,
                 stride_pixels: w,
+                scale: 0,
             },
             Some(&mut vmo),
         );
@@ -2376,6 +2402,7 @@ mod tests {
                 width: w,
                 height: h,
                 stride_pixels: w,
+                scale: 0,
             },
             Some(&mut vmo),
         );
@@ -2393,6 +2420,7 @@ mod tests {
                 width: w,
                 height: h,
                 stride_pixels: 0,
+                scale: 0,
             },
             Some(&mut vmo),
         );

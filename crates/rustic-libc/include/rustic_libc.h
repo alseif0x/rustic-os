@@ -100,6 +100,12 @@ void *memcpy(void *dst, const void *src, size_t n);
 void *memmove(void *dst, const void *src, size_t n);
 void *memset(void *dst, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
+void *rustic_c_memcpy(void *dst, const void *src, size_t n);
+int rustic_c_memcmp(const void *a, const void *b, size_t n);
+
+/* Console & process exit capabilities for freestanding C11 Ring-3 binaries */
+ssize_t rustic_console_write(const void *ptr, size_t len);
+void rustic_exit(int code) __attribute__((noreturn));
 
 #ifdef __cplusplus
 }
