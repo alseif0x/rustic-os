@@ -1427,3 +1427,201 @@ fn m32_window_snapping_alt_arrows_and_alt_space_launcher() {
         });
     }
 }
+
+#[test]
+fn m35_alt_tab_hud_context_menu_and_universal_shortcuts() {
+    let mut desktop = Desktop::new(1280, 800);
+    let w1 = desktop
+        .open_window(10, String::from("Files"), Rect::new(40, 40, 320, 220))
+        .unwrap();
+    let w2 = desktop
+        .open_window(11, String::from("Editor"), Rect::new(400, 40, 320, 220))
+        .unwrap();
+    let w3 = desktop
+        .open_window(12, String::from("Terminal"), Rect::new(220, 300, 320, 220))
+        .unwrap();
+    assert_eq!(desktop.active_window_id(), Some(w3));
+    assert!(!desktop.alt_tab_active());
+    assert!(!desktop.context_menu_open());
+
+    // Build a TextInput + Button inside w2 so we can test right-click routing and Ctrl+X/Ctrl+S.
+    let client_w2 = desktop.window(w2).unwrap().client_rect();
+    let mut tree_w2 = SemanticTree::for_window("Editor", client_w2);
+    let input_id = tree_w2.add_node(
+        0,
+        SemanticNode {
+            value: String::from("cut-me"),
+            actions: vec![String::from("focus"), String::from("set_value")],
+            ..SemanticNode::new(0, Role::TextInput, "LineInput", Rect::new(12, 12, 200, 28))
+        },
+    );
+    let btn_id = tree_w2.add_node(
+        0,
+        SemanticNode {
+            text: String::from("Row"),
+            actions: vec![String::from("focus"), String::from("click")],
+            ..SemanticNode::new(0, Role::Button, "FileRow", Rect::new(12, 56, 180, 24))
+        },
+    );
+    assert!(tree_w2.set_focus(input_id));
+    desktop.set_window_tree(w2, tree_w2).unwrap();
+
+    // 1. Alt+Tab visual HUD: cycles MRU order (w3 -> w2 -> w1), Shift reverses, Escape cancels.
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTALT,
+        pressed: true,
+    });
+    let step1 = desktop.handle_input(InputEvent::Key {
+        code: KEY_TAB,
+        pressed: true,
+    });
+    assert!(desktop.alt_tab_active());
+    assert_eq!(desktop.active_window_id(), Some(w2));
+    assert!(step1.contains(&DesktopOutcome::WindowActivated(w2)));
+    let (_, dirty_hud) = desktop.render();
+    assert!(!dirty_hud.is_empty());
+
+    let step2 = desktop.handle_input(InputEvent::Key {
+        code: KEY_TAB,
+        pressed: true,
+    });
+    assert_eq!(desktop.active_window_id(), Some(w1));
+    assert!(step2.contains(&DesktopOutcome::WindowActivated(w1)));
+
+    // Shift+Alt+Tab cycles backward to w2.
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: true,
+    });
+    let step_back = desktop.handle_input(InputEvent::Key {
+        code: KEY_TAB,
+        pressed: true,
+    });
+    assert_eq!(desktop.active_window_id(), Some(w2));
+    assert!(step_back.contains(&DesktopOutcome::WindowActivated(w2)));
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_LEFTSHIFT,
+        pressed: false,
+    });
+
+    // Escape cancels Alt+Tab and restores original active window (w3).
+    let cancel = desktop.handle_input(InputEvent::Key {
+        code: KEY_ESC,
+        pressed: true,
+    });
+    assert!(!desktop.alt_tab_active());
+    assert_eq!(desktop.active_window_id(), Some(w3));
+    assert!(cancel.contains(&DesktopOutcome::WindowActivated(w3)));
+
+    // Alt+Tab again and release LeftAlt -> commits w2 and dismisses HUD.
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: KEY_TAB,
+        pressed: true,
+    });
+    assert!(desktop.alt_tab_active());
+    assert_eq!(desktop.active_window_id(), Some(w2));
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTALT,
+        pressed: false,
+    });
+    assert!(!desktop.alt_tab_active());
+    assert_eq!(desktop.active_window_id(), Some(w2));
+
+    // 2. Universal shortcuts on w2 with focused TextInput: Ctrl+S/F/W/R/N emit "shortcut"
+    // without inserting characters into TextInput, and Ctrl+X cuts into clipboard.
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTCTRL,
+        pressed: true,
+    });
+    for (code, expected) in [
+        (rustic_ui::input::KEY_S, "ctrl+s"),
+        (rustic_ui::input::KEY_F, "ctrl+f"),
+        (rustic_ui::input::KEY_W, "ctrl+w"),
+        (rustic_ui::input::KEY_R, "ctrl+r"),
+        (rustic_ui::input::KEY_N, "ctrl+n"),
+    ] {
+        let out = desktop.handle_input(InputEvent::Key {
+            code,
+            pressed: true,
+        });
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                DesktopOutcome::Action(ev)
+                    if ev.window_id == w2 && ev.action == "shortcut" && ev.arg == expected
+            )),
+            "expected shortcut {expected}, got {out:?}"
+        );
+    }
+    assert_eq!(
+        desktop
+            .window(w2)
+            .unwrap()
+            .tree
+            .get(input_id)
+            .unwrap()
+            .value,
+        "cut-me",
+        "Ctrl shortcuts must not leak characters into TextInput"
+    );
+
+    let cut_out = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_X,
+        pressed: true,
+    });
+    assert_eq!(desktop.clipboard(), "cut-me");
+    assert!(cut_out.iter().any(|o| matches!(
+        o,
+        DesktopOutcome::Action(ev)
+            if ev.window_id == w2 && ev.node_id == input_id && ev.action == "set_value" && ev.arg.is_empty()
+    )));
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTCTRL,
+        pressed: false,
+    });
+
+    // 3. Right-click inside w2 routes "context_menu" with node_id and client coordinates.
+    let move_to = |d: &mut Desktop, px: i32, py: i32| {
+        let x_norm = ((px as u64) * u64::from(ABS_MAX) / 1279) as u16;
+        let y_norm = ((py as u64) * u64::from(ABS_MAX) / 799) as u16;
+        let _ = d.handle_input(InputEvent::PointerMoveAbs { x_norm, y_norm });
+    };
+    move_to(&mut desktop, client_w2.x + 30, client_w2.y + 66);
+    let win_rclick = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Right,
+        pressed: true,
+    });
+    assert!(!desktop.context_menu_open());
+    assert!(win_rclick.iter().any(|o| matches!(
+        o,
+        DesktopOutcome::Action(ev)
+            if ev.window_id == w2 && ev.node_id == btn_id && ev.action == "context_menu"
+    )));
+
+    // 4. Right-click empty wallpaper opens native Desktop Context Menu; clicking "Toggle Dark / Light"
+    // emits LaunchRequested("toggle_theme") and closes the menu.
+    move_to(&mut desktop, 900, 420);
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Right,
+        pressed: true,
+    });
+    assert!(desktop.context_menu_open());
+    let menu_rect = desktop.context_menu_rect().expect("context menu rect");
+    let _ = desktop.render();
+    // Item 3 (0-indexed) is "toggle_theme": y = menu_rect.y + 6 + 3*26 + 12
+    move_to(
+        &mut desktop,
+        menu_rect.x + 40,
+        menu_rect.y + 6 + 3 * 26 + 12,
+    );
+    let menu_click = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert!(!desktop.context_menu_open());
+    assert!(
+        menu_click.contains(&DesktopOutcome::LaunchRequested(String::from(
+            "toggle_theme"
+        )))
+    );
+}

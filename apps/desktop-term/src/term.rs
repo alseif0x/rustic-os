@@ -275,6 +275,28 @@ impl TermState {
         self.input_buf.len() != prev_len
     }
 
+    /// Returns text to copy (`input_buf` if non-empty, otherwise the last non-empty output line).
+    pub fn copy_text(&self) -> String {
+        if !self.input_buf.is_empty() {
+            return self.input_buf.clone();
+        }
+        self.output_lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Cuts the current command input buffer, returning the removed text when non-empty.
+    pub fn cut_input(&mut self) -> Option<String> {
+        if self.input_buf.is_empty() {
+            None
+        } else {
+            Some(core::mem::take(&mut self.input_buf))
+        }
+    }
+
     /// Returns all currently visible output lines (honoring scrollback offset, clamped to `4..=40`).
     pub fn visible_lines(&self) -> &[String] {
         let cap = self.max_visible_lines();
@@ -1117,6 +1139,33 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                     break;
                 }
             }
+            "clipboard_copy" => {
+                let text = state.copy_text();
+                if !text.is_empty() {
+                    let _ = bus.call(&ui_request(
+                        "clipboard_set",
+                        vec![(String::from("text"), Value::Str(text))],
+                    ));
+                }
+            }
+            "clipboard_cut" => {
+                if let Some(text) = state.cut_input() {
+                    let _ = bus.call(&ui_request(
+                        "clipboard_set",
+                        vec![(String::from("text"), Value::Str(text))],
+                    ));
+                    if let Ok(ScenePushOutcome::WindowClosed) =
+                        push_term_scene(window_id, &state, bus)
+                    {
+                        close_term_window(window_id, bus);
+                        break;
+                    }
+                }
+            }
+            "shortcut" if arg == "ctrl+w" => {
+                close_term_window(window_id, bus);
+                break;
+            }
             "key" if matches!(arg, "PageUp" | "PageDown") => {
                 let delta = if arg == "PageUp" { 6 } else { -6 };
                 if state.scroll_by(delta)
@@ -1168,6 +1217,7 @@ mod tests {
         events: VecDeque<(&'static str, String)>,
         scenes: Vec<(Vec<Value>, Vec<Value>)>,
         closed_windows: Vec<u64>,
+        clipboard: String,
         poll_not_found_after_empty: bool,
         tick: u64,
     }
@@ -1178,6 +1228,7 @@ mod tests {
                 events: VecDeque::new(),
                 scenes: Vec::new(),
                 closed_windows: Vec::new(),
+                clipboard: String::new(),
                 poll_not_found_after_empty: false,
                 tick: 100,
             }
@@ -1278,6 +1329,16 @@ mod tests {
                         status: Ok(()),
                         new_version: None,
                         payload: Value::Map(vec![(String::from("closed"), Value::Bool(true))]),
+                        audit_seq: 4,
+                    })
+                }
+                ("ui", "clipboard_set") => {
+                    self.clipboard =
+                        String::from(req.arg("text").and_then(Value::as_str).unwrap_or(""));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
                         audit_seq: 4,
                     })
                 }
@@ -1515,5 +1576,22 @@ mod tests {
         let (nodes, _) = bus.scenes.last().unwrap();
         assert_eq!(nodes[0].get("w").and_then(Value::as_u64), Some(780));
         assert_eq!(nodes[0].get("h").and_then(Value::as_u64), Some(540));
+    }
+
+    #[test]
+    fn handles_clipboard_copy_cut_paste_and_ctrl_w() {
+        let mut bus = MockTermBus::new();
+        bus.push_text("echo cut-test");
+        bus.events.push_back(("clipboard_cut", String::new()));
+        bus.events
+            .push_back(("clipboard_paste", String::from("echo pasted")));
+        bus.push_key("Enter");
+        bus.events.push_back(("clipboard_copy", String::new()));
+        bus.events.push_back(("shortcut", String::from("ctrl+w")));
+
+        let report = execute(&TermConfig::default(), &mut bus).unwrap();
+        assert_eq!(report.commands_run, 1);
+        assert_eq!(bus.clipboard, "pasted");
+        assert_eq!(bus.closed_windows, vec![7]);
     }
 }
