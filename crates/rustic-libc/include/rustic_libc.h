@@ -107,6 +107,19 @@ int rustic_c_memcmp(const void *a, const void *b, size_t n);
 ssize_t rustic_console_write(const void *ptr, size_t len);
 void rustic_exit(int code) __attribute__((noreturn));
 
+/* Isolated Ring-3 graphical UI & scoped VFS capabilities over RBus */
+#define RUSTIC_UI_EVENT_NONE 0
+#define RUSTIC_UI_EVENT_CLICK 1
+#define RUSTIC_UI_EVENT_CLOSE 2
+#define RUSTIC_UI_EVENT_KEY 3
+
+int64_t rustic_ui_open(const char *title, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t scale);
+int32_t rustic_ui_present_rgba(uint64_t win_id, const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t scale);
+int32_t rustic_ui_poll_event(uint64_t win_id, char *out_arg, size_t arg_cap);
+int32_t rustic_ui_close(uint64_t win_id);
+void rustic_sleep_ticks(uint64_t ticks);
+ssize_t rustic_vfs_write(const char *path, const void *data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -426,7 +426,22 @@ impl FilesState {
     }
 
     fn load_preview(&mut self, full_path: &str, bus: &mut impl FilesBus) {
-        if let Some(kind_label) = media_file_label(full_path) {
+        let lower = full_path.to_ascii_lowercase();
+        let is_user_elf = lower.ends_with(".elf")
+            && (full_path.starts_with("/apps/")
+                || full_path.starts_with("/opt/")
+                || full_path.starts_with("/work/")
+                || full_path.starts_with("/home/"));
+        let app_kind = if is_user_elf {
+            Some(("Native ELF64 App", "Click [Open] to run application"))
+        } else if lower.ends_with(".wasm") {
+            Some(("WebAssembly App", "Click [Open] to run sandboxed WASM"))
+        } else {
+            None
+        };
+        if let Some((kind_label, hint)) = app_kind.or_else(|| {
+            media_file_label(full_path).map(|k| (k, "Click [Open] to launch Media Viewer"))
+        }) {
             let stat_req = CallRequest {
                 service: String::from("vfs"),
                 action: String::from("stat"),
@@ -443,10 +458,7 @@ impl FilesState {
                 .and_then(|r| r.payload.get("size").and_then(Value::as_u64))
                 .unwrap_or(0);
             self.preview_path = Some(String::from(full_path));
-            self.preview_lines = vec![
-                format!("[{kind_label}: {size} bytes]"),
-                String::from("Click [Open] to launch Media Viewer"),
-            ];
+            self.preview_lines = vec![format!("[{kind_label}: {size} bytes]"), String::from(hint)];
             self.status = format!("Selected {kind_label} ({size} bytes)");
             return;
         }

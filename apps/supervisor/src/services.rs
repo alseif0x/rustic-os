@@ -3529,6 +3529,62 @@ fn launch_wasm_ui_app(
     );
 }
 
+/// Launches an installed user-space native ELF64 GUI application (e.g. freestanding C11
+/// apps installed under `/apps/`, `/opt/`, `/work/`, or `/home/`) with least-privilege
+/// `service:ui` and scoped active-user home grants (never `/bin/` system daemons).
+fn launch_user_elf_ui_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    elf_path: &str,
+) {
+    let allowed_prefix = elf_path.starts_with("/apps/")
+        || elf_path.starts_with("/opt/")
+        || elf_path.starts_with("/work/")
+        || elf_path.starts_with("/home/");
+    if !allowed_prefix || elf_path.contains("..") || vfs.client.stat(elf_path).is_err() {
+        return;
+    }
+    let (_, active_home, _) = query_active_session(rbus);
+    let user_home = if active_home.starts_with("/home/") {
+        active_home
+    } else {
+        String::from("/home/user")
+    };
+    let _ = vfs.client.mkdir("/home");
+    let _ = vfs.client.mkdir(&user_home);
+    let Ok(home_scope) = ResourceScope::workspace(&user_home) else {
+        return;
+    };
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            home_scope,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path,
+            args: "",
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
 fn builtin_program_name(prog: u64) -> &'static str {
     match prog {
         abi::SUPERVISOR => "supervisor",
@@ -4500,6 +4556,9 @@ fn poll_sys_control(
             launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
         } else if open_path.ends_with(".wasm") {
             launch_wasm_ui_app(me, vfs, rbus, jobs, pending_rbus, open_path);
+            publish_live_telemetry(rbus, jobs, desktop_session, true);
+        } else if open_path.ends_with(".elf") {
+            launch_user_elf_ui_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
         } else if is_viewer_media_path(open_path) {
             launch_viewer_app(me, vfs, rbus, jobs, pending_rbus, open_path);
