@@ -15,9 +15,10 @@ use alloc::vec::Vec;
 pub const WINDOW_BASE: u64 = 0x1000_0000;
 /// Size of the window in pages (64 MiB); it bounds the addresses a process may ask for.
 pub const WINDOW_PAGES: u64 = 16_384;
-/// Pages one process may hold mapped at once (16 MiB); below `WINDOW_PAGES` on purpose,
-/// so an address can be refused for lack of a run while budget remains.
-pub const PROCESS_PAGES: u64 = 4_096;
+/// Pages one process may hold mapped at once (32 MiB); below `WINDOW_PAGES` on purpose,
+/// so an address can be refused for lack of a run while budget remains, while
+/// accommodating FullHD (`1920x1080`) compositor backbuffers and desktop apps.
+pub const PROCESS_PAGES: u64 = 8_192;
 /// First address after the window.
 pub const WINDOW_END: u64 = WINDOW_BASE + WINDOW_PAGES * PAGE_SIZE;
 

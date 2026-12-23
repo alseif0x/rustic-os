@@ -34,9 +34,9 @@ pub const MAX_MMIO_MAPPINGS: usize = 128;
 /// Maximum active user MMIO BAR mappings per process.
 pub const MAX_MMIO_PER_OWNER: usize = 32;
 /// Maximum active user DMA buffers across all processes.
-pub const MAX_DMA_BUFFERS: usize = 128;
-/// Maximum active user DMA buffers per process.
-pub const MAX_DMA_PER_OWNER: usize = 32;
+pub const MAX_DMA_BUFFERS: usize = 192;
+/// Maximum active user DMA buffers per process (accommodates FullHD 1920x1200 GPU backing chunks).
+pub const MAX_DMA_PER_OWNER: usize = 64;
 
 const HANDLE_DOMAIN: u8 = 3;
 const RIGHT_DEVICE: u8 = 1;

@@ -237,7 +237,10 @@ fn fb_map(
     }
     let (va_base, phys_base, pages) = hw.prepare_fb_map(owner).map_err(Error::from)?;
     match memory.map_user_mmio(space, va_base, phys_base, pages) {
-        Ok(()) => Ok(va_base),
+        Ok(()) => {
+            crate::drivers::fb_console::release_to_userspace();
+            Ok(va_base)
+        }
         Err(error) => {
             hw.rollback_fb_map(owner, va_base);
             Err(match error {

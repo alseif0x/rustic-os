@@ -39,8 +39,10 @@ use crate::{
         PORTSC_PP, PORTSC_PR, PORTSC_PRC, RING_TRBS, Reply, Request, SCRATCH_ARRAY_OFFSET,
         SCRATCH_PAGES_OFFSET, STATUS_INVALID, TRB_BYTES, TRB_TYPE_CMD_COMPLETION,
         TRB_TYPE_TRANSFER_EVENT, Trb, USB_CLASS_SUBCLASS, USBCMD_HCRST, USBCMD_INTE, USBCMD_RS,
-        USBSTS_CNR, USBSTS_HCH, VirtioInputEvent, dci_in, dci_out, default_ep0_mps, dev_slot_base,
-        encode_xhci_interval,
+        USBLEGCTLSTS_OFFSET, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR, USBSTS_HCH,
+        VirtioInputEvent, XECP_ID_LEGACY_SUPPORT, XECP_MAX_CHAIN, clear_usblegctlsts_smis, dci_in,
+        dci_out, default_ep0_mps, dev_slot_base, encode_xhci_interval, xecp_initial_offset,
+        xecp_step,
     },
     usb_net::{UsbNetConfig, decode_usb_mac_string, pack_usb_net_word, parse_usb_net_config},
 };
@@ -261,6 +263,10 @@ impl XhciDriver {
             {
                 return Err(DriverError::Protocol(2));
             }
+
+            // Bare-metal UEFI BIOS-to-OS ownership handoff (`USBLEGSUP` / `USBLEGCTLSTS`)
+            // before halting or resetting the xHCI host controller.
+            perform_bios_handoff(&bar0, hccparams1)?;
 
             // Halt and reset controller.
             let cmd = bar0
@@ -1898,6 +1904,55 @@ fn read_trb(dma: &DmaBuffer, offset: usize) -> Result<Trb, DriverError> {
         .read32(offset + 8)
         .map_err(|_| DriverError::Hardware(32))?;
     Ok(Trb::new(param, status, control))
+}
+
+fn perform_bios_handoff(bar0: &MmioBar, hccparams1: u32) -> Result<(), DriverError> {
+    let mut next_off = xecp_initial_offset(hccparams1, bar0.len());
+    for _ in 0..XECP_MAX_CHAIN {
+        let Some(off) = next_off else {
+            break;
+        };
+        let leg_sup = bar0.read32(off).map_err(|_| DriverError::Hardware(3))?;
+        let (cap_id, next) = xecp_step(leg_sup, off, bar0.len());
+        if cap_id == XECP_ID_LEGACY_SUPPORT {
+            if (leg_sup & USBLEGSUP_BIOS_OWNED) != 0 {
+                bar0.write32(off, leg_sup | USBLEGSUP_OS_OWNED)
+                    .map_err(|_| DriverError::Hardware(3))?;
+                let deadline = sdk_runtime::clock().saturating_add(100);
+                let mut handed_off = false;
+                for _ in 0..RESET_POLL_BUDGET {
+                    let cur = bar0.read32(off).map_err(|_| DriverError::Hardware(3))?;
+                    if (cur & USBLEGSUP_BIOS_OWNED) == 0 {
+                        handed_off = true;
+                        break;
+                    }
+                    if sdk_runtime::clock() >= deadline {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if !handed_off {
+                    // Firmware quirk fallback: force BIOS bit clear while keeping OS ownership.
+                    let cur = bar0.read32(off).map_err(|_| DriverError::Hardware(3))?;
+                    bar0.write32(off, (cur & !USBLEGSUP_BIOS_OWNED) | USBLEGSUP_OS_OWNED)
+                        .map_err(|_| DriverError::Hardware(3))?;
+                }
+            } else if (leg_sup & USBLEGSUP_OS_OWNED) == 0 {
+                bar0.write32(off, leg_sup | USBLEGSUP_OS_OWNED)
+                    .map_err(|_| DriverError::Hardware(3))?;
+            }
+            if off + USBLEGCTLSTS_OFFSET + 4 <= bar0.len() {
+                let ctl = bar0
+                    .read32(off + USBLEGCTLSTS_OFFSET)
+                    .map_err(|_| DriverError::Hardware(3))?;
+                bar0.write32(off + USBLEGCTLSTS_OFFSET, clear_usblegctlsts_smis(ctl))
+                    .map_err(|_| DriverError::Hardware(3))?;
+            }
+            break;
+        }
+        next_off = next;
+    }
+    Ok(())
 }
 
 fn write_mmio_u64(bar: &MmioBar, offset: usize, value: u64) -> Result<(), DriverError> {

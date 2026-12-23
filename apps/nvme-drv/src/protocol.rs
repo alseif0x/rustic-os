@@ -54,6 +54,11 @@ pub const ADMIN_OP_IDENTIFY: u8 = 0x06;
 /// NVMe 1.4 Identify CNS values.
 pub const IDENTIFY_CNS_NAMESPACE: u32 = 0x00;
 pub const IDENTIFY_CNS_CONTROLLER: u32 = 0x01;
+pub const IDENTIFY_CNS_ACTIVE_NS_LIST: u32 = 0x02;
+/// Maximum namespace IDs probed during multi-namespace discovery.
+pub const MAX_NSID_SCAN: usize = 64;
+/// Native 4Kn logical block size (`LBADS = 12`).
+pub const BLOCK_4K_BYTES: usize = 4096;
 
 /// NVMe 1.4 NVM I/O Command opcodes.
 pub const NVM_OP_FLUSH: u8 = 0x00;
@@ -225,6 +230,13 @@ impl Sqe {
     pub const fn identify_namespace(cid: u16, nsid: u32, prp1: u64) -> Self {
         let mut sqe = Self::base(ADMIN_OP_IDENTIFY, cid, nsid, prp1, 0);
         sqe.dwords[10] = IDENTIFY_CNS_NAMESPACE;
+        sqe
+    }
+
+    /// Builds Admin `Identify Active Namespace ID List` (`opcode = 0x06`, `CNS = 2`, starting after `nsid = 0`).
+    pub const fn identify_active_ns_list(cid: u16, prp1: u64) -> Self {
+        let mut sqe = Self::base(ADMIN_OP_IDENTIFY, cid, 0, prp1, 0);
+        sqe.dwords[10] = IDENTIFY_CNS_ACTIVE_NS_LIST;
         sqe
     }
 
@@ -405,6 +417,59 @@ pub fn decode_identify_namespace(buf: &[u8]) -> Result<NamespaceGeometry, Protoc
         ncap,
         lba_bytes,
     })
+}
+
+/// Decodes `NN` (Number of Namespaces, offset 516..520) from a 4 KiB Identify Controller buffer.
+pub fn decode_identify_controller_nn(buf: &[u8]) -> Result<u32, ProtocolError> {
+    if buf.len() < PAGE_BYTES {
+        return Err(ProtocolError::Size);
+    }
+    let nn = u32::from_le_bytes([buf[516], buf[517], buf[518], buf[519]]);
+    Ok(nn.clamp(1, MAX_NSID_SCAN as u32))
+}
+
+/// Decodes a zero-terminated Active Namespace ID List (`CNS = 2`) into up to [`MAX_NSID_SCAN`] NSIDs.
+pub fn decode_active_ns_list(buf: &[u8]) -> alloc::vec::Vec<u32> {
+    let mut out = alloc::vec::Vec::new();
+    for chunk in buf.as_chunks::<4>().0.iter().take(MAX_NSID_SCAN) {
+        let nsid = u32::from_le_bytes(*chunk);
+        if nsid == 0 {
+            break;
+        }
+        out.push(nsid);
+    }
+    out
+}
+
+/// Converts a validated `512B` or `4096B` (`4Kn`) namespace geometry into its logical
+/// 512-byte sector count exposed on the RusticOS Block IPC ABI.
+pub fn namespace_512_sectors(geom: NamespaceGeometry) -> Result<u64, ProtocolError> {
+    match geom.lba_bytes as usize {
+        SECTOR_BYTES => Ok(geom.nsze),
+        BLOCK_4K_BYTES => geom.nsze.checked_mul(8).ok_or(ProtocolError::Overflow),
+        _ => Err(ProtocolError::Unsupported),
+    }
+}
+
+/// Maps a 512B-sector Block IPC transfer (`count_512` in `1..=8`) onto a native `4Kn`
+/// (`4096B`) NVMe namespace, returning `(first_4k_lba, block_count_4k, byte_offset_in_first_4k, byte_len)`.
+/// Because `count_512 <= 8`, a transfer spans at most 2 consecutive 4 KiB native blocks.
+pub fn translate_4k_range(
+    sector_512: u64,
+    count_512: u64,
+) -> Result<(u64, u16, usize, usize), ProtocolError> {
+    if count_512 == 0 || count_512 > MAX_SECTORS_PER_IO {
+        return Err(ProtocolError::Bounds);
+    }
+    let end_sector = sector_512
+        .checked_add(count_512 - 1)
+        .ok_or(ProtocolError::Overflow)?;
+    let first_lba = sector_512 / 8;
+    let last_lba = end_sector / 8;
+    let lba_count = (last_lba - first_lba + 1) as u16;
+    let byte_off = ((sector_512 % 8) as usize) * SECTOR_BYTES;
+    let byte_len = (count_512 as usize) * SECTOR_BYTES;
+    Ok((first_lba, lba_count, byte_off, byte_len))
 }
 
 /// Decoded 64-byte block IPC client request to `nvme-drv`.
@@ -762,5 +827,40 @@ mod tests {
             validate_io_bounds(131_072, 131_070, 3, 0, 16_384),
             Err(STATUS_RANGE)
         );
+
+        // Multi-namespace (`NN`, `CNS = 2`) & 4Kn sector translation.
+        let mut ctrl = vec![0u8; PAGE_BYTES];
+        ctrl[516..520].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(decode_identify_controller_nn(&ctrl), Ok(4));
+        ctrl[516..520].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_identify_controller_nn(&ctrl), Ok(1));
+
+        let mut ns_list = vec![0u8; PAGE_BYTES];
+        ns_list[0..4].copy_from_slice(&2u32.to_le_bytes());
+        ns_list[4..8].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(decode_active_ns_list(&ns_list), vec![2, 5]);
+
+        let geom_4k = NamespaceGeometry {
+            nsze: 16_384,
+            ncap: 16_384,
+            lba_bytes: 4096,
+        };
+        assert_eq!(namespace_512_sectors(geom_4k), Ok(131_072));
+        let geom_bad = NamespaceGeometry {
+            nsze: 16_384,
+            ncap: 16_384,
+            lba_bytes: 2048,
+        };
+        assert_eq!(
+            namespace_512_sectors(geom_bad),
+            Err(ProtocolError::Unsupported)
+        );
+
+        // Aligned 4 KiB block (8 x 512B sectors at sector 16 -> single 4K LBA 2, off 0).
+        assert_eq!(translate_4k_range(16, 8), Ok((2, 1, 0, 4096)));
+        // Unaligned single-sector write inside 4K LBA 1 (sector 10 -> off 1024, len 512).
+        assert_eq!(translate_4k_range(10, 1), Ok((1, 1, 1024, 512)));
+        // Cross-boundary 4 KiB transfer spanning 4K LBA 0 and LBA 1 (sector 6..14).
+        assert_eq!(translate_4k_range(6, 8), Ok((0, 2, 3072, 4096)));
     }
 }

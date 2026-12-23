@@ -1316,3 +1316,45 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
     });
     assert!(lock_out.contains(&DesktopOutcome::LaunchRequested(String::from("lock"))));
 }
+
+#[test]
+fn fullhd_1920x1080_desktop_taskbar_and_tray_layout() {
+    let mut desktop = Desktop::new(1920, 1080);
+    desktop.set_status_text("joe | US | V80 | V:OK | 16:00");
+    let w1 = desktop
+        .open_window(
+            10,
+            String::from("System Monitor"),
+            Rect::new(80, 60, 580, 462),
+        )
+        .unwrap();
+    let w2 = desktop
+        .open_window(11, String::from("Files"), Rect::new(720, 60, 620, 480))
+        .unwrap();
+    let _ = desktop.render();
+    assert_eq!(desktop.surface().width(), 1920);
+    assert_eq!(desktop.surface().height(), 1080);
+    assert_eq!(desktop.list_windows().len(), 2);
+    assert_eq!(desktop.active_window_id(), Some(w2));
+
+    // Clicking first taskbar pill (starting at x=528) activates w1 on a 1920x1080 screen.
+    let x_norm = (560u64 * u64::from(ABS_MAX) / 1919) as u16;
+    let y_norm = ((1080u64 - 12) * u64::from(ABS_MAX) / 1079) as u16;
+    let _ = desktop.handle_input(InputEvent::PointerMoveAbs { x_norm, y_norm });
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    });
+    assert_eq!(desktop.active_window_id(), Some(w1));
+
+    // All 6 tray buttons sit right-aligned inside 1920px with ample clearance past pills.
+    let kb_rect = desktop.tray_button_rect("keymap").expect("kb tray button");
+    let pwr_rect = desktop.tray_button_rect("power").expect("pwr tray button");
+    assert!(kb_rect.x > 1600);
+    assert!(pwr_rect.right() <= 1920);
+    assert_eq!(pwr_rect.y, 1080 - 22);
+}
