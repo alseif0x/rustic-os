@@ -34,6 +34,10 @@ pub const NODE_OPEN_FILE: u64 = 17;
 pub const NODE_ENTRY_BASE: u64 = 100;
 pub const NODE_PREVIEW_BASE: u64 = 200;
 pub const NODE_SNAP_BASE: u64 = 300;
+pub const NODE_CTX_OPEN: u64 = 900;
+pub const NODE_CTX_COPY_PATH: u64 = 901;
+pub const NODE_CTX_DUPLICATE: u64 = 902;
+pub const NODE_CTX_DELETE: u64 = 903;
 
 /// Maximum preview text lines displayed in the right pane.
 pub const MAX_PREVIEW_LINES: usize = 12;
@@ -55,6 +59,14 @@ pub const TEXT_MUTED_COLOR: u32 = 0xFF94_A3B8;
 pub const TEXT_DIR_COLOR: u32 = 0xFF60_A5FA;
 pub const TEXT_ACCENT_COLOR: u32 = 0xFF38_BDF8;
 pub const TEXT_STATUS_COLOR: u32 = 0xFF4A_DE80;
+pub const CTX_MENU_BG_COLOR: u32 = 0xFF0B_1220;
+pub const CTX_DANGER_BG_COLOR: u32 = 0xFF99_1B1B;
+pub const BADGE_DIR_COLOR: u32 = 0xFFF5_9E0B;
+pub const BADGE_IMG_COLOR: u32 = 0xFFA8_55F7;
+pub const BADGE_AUDIO_COLOR: u32 = 0xFF10_B981;
+pub const BADGE_CODE_COLOR: u32 = 0xFF38_BDF8;
+pub const BADGE_PKG_COLOR: u32 = 0xFFFB_923C;
+pub const BADGE_BIN_COLOR: u32 = 0xFF94_A3B8;
 
 const MIN_WIN_DIM: u64 = 48;
 const TOOLBAR_HEIGHT: u32 = 32;
@@ -230,6 +242,17 @@ pub struct SnapRow {
     pub generation: u64,
 }
 
+/// Active floating right-click context menu over a directory row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FilesContextMenu {
+    entry_idx: usize,
+    x: u64,
+    y: u64,
+}
+
+const CTX_MENU_W: u64 = 140;
+const CTX_MENU_H: u64 = 104;
+
 /// In-memory file manager and CoW snapshot state.
 #[derive(Clone, Debug)]
 pub struct FilesState {
@@ -242,6 +265,7 @@ pub struct FilesState {
     preview_lines: Vec<String>,
     snapshots: Vec<SnapRow>,
     status: String,
+    context_menu: Option<FilesContextMenu>,
 }
 
 impl FilesState {
@@ -258,6 +282,7 @@ impl FilesState {
             preview_lines: Vec::new(),
             snapshots: Vec::new(),
             status: String::from("RusticFS CoW Snapshots Ready"),
+            context_menu: None,
         }
     }
 
@@ -295,6 +320,7 @@ impl FilesState {
     pub fn resize(&mut self, client_w: u32, client_h: u32) {
         self.client_w = client_w.max(160);
         self.client_h = client_h.max(140);
+        self.context_menu = None;
     }
 
     /// Loads both the current directory listing and snapshot list over `bus`.
@@ -650,9 +676,216 @@ impl FilesState {
         self.status = format!("Opened {}", self.cwd);
     }
 
+    fn copy_path_to_clipboard(&mut self, full_path: &str, bus: &mut impl FilesBus) {
+        let req = ui_request(
+            "clipboard_set",
+            vec![(String::from("text"), Value::Str(String::from(full_path)))],
+        );
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.status = format!("Copied path: {full_path}");
+            }
+            Ok(resp) => {
+                let detail =
+                    call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied));
+                self.status = format!("Clipboard error: {detail}");
+            }
+            Err(err) => {
+                self.status = format!("Clipboard error: {err}");
+            }
+        }
+    }
+
+    fn duplicate_entry(&mut self, idx: usize, bus: &mut impl FilesBus) {
+        let Some(entry) = self.entries.get(idx).cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.status = String::from("Cannot duplicate directory");
+            return;
+        }
+        let src_path = join_path(&self.cwd, &entry.name);
+        let read_req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("read"),
+            resource: src_path.clone(),
+            args: vec![(String::from("path"), Value::Str(src_path.clone()))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let read_resp = match bus.call(&read_req) {
+            Ok(resp) if resp.status.is_ok() => resp,
+            Ok(resp) => {
+                let detail =
+                    call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::NotFound));
+                self.status = format!("Duplicate read error: {detail}");
+                return;
+            }
+            Err(err) => {
+                self.status = format!("Duplicate read error: {err}");
+                return;
+            }
+        };
+        let content = read_resp
+            .payload
+            .get("content")
+            .cloned()
+            .unwrap_or_else(|| Value::Str(String::new()));
+        let mut dest_name = format!("{}.copy", entry.name);
+        let mut suffix = 2u32;
+        while self.entries.iter().any(|e| e.name == dest_name) && suffix < 100 {
+            dest_name = format!("{}.copy{suffix}", entry.name);
+            suffix += 1;
+        }
+        let dest_path = join_path(&self.cwd, &dest_name);
+        let write_req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("write"),
+            resource: dest_path.clone(),
+            args: vec![
+                (String::from("path"), Value::Str(dest_path.clone())),
+                (String::from("content"), content),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&write_req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.refresh_dir(bus);
+                self.status = format!("Duplicated -> {dest_name}");
+            }
+            Ok(resp) => {
+                let detail =
+                    call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied));
+                self.status = format!("Duplicate write error: {detail}");
+            }
+            Err(err) => {
+                self.status = format!("Duplicate write error: {err}");
+            }
+        }
+    }
+
+    fn delete_entry(&mut self, idx: usize, bus: &mut impl FilesBus) {
+        let Some(entry) = self.entries.get(idx).cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.status = String::from("Cannot delete directory");
+            return;
+        }
+        let full_path = join_path(&self.cwd, &entry.name);
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("unlink"),
+            resource: full_path.clone(),
+            args: vec![(String::from("path"), Value::Str(full_path.clone()))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                if self.preview_path.as_deref() == Some(full_path.as_str()) {
+                    self.preview_path = None;
+                    self.preview_lines.clear();
+                }
+                self.refresh_dir(bus);
+                self.status = format!("Deleted {}", entry.name);
+            }
+            Ok(resp) => {
+                let detail =
+                    call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied));
+                self.status = format!("Delete error: {detail}");
+            }
+            Err(err) => {
+                self.status = format!("Delete error: {err}");
+            }
+        }
+    }
+
+    /// Handles a right-click `"context_menu"` action routed by the compositor.
+    pub fn handle_context_menu(&mut self, node_id: u64, arg: &str) -> bool {
+        if (NODE_ENTRY_BASE..NODE_PREVIEW_BASE).contains(&node_id) {
+            let idx = (node_id - NODE_ENTRY_BASE) as usize;
+            if idx < self.entries.len() {
+                let (raw_x, raw_y) = arg
+                    .split_once(',')
+                    .and_then(|(xs, ys)| {
+                        Some((
+                            xs.trim().parse::<u64>().ok()?,
+                            ys.trim().parse::<u64>().ok()?,
+                        ))
+                    })
+                    .unwrap_or((36, 68 + (idx as u64) * u64::from(ROW_STRIDE)));
+                let max_x = u64::from(self.client_w)
+                    .saturating_sub(CTX_MENU_W + 4)
+                    .max(4);
+                let max_y = u64::from(self.client_h)
+                    .saturating_sub(CTX_MENU_H + 4)
+                    .max(4);
+                self.context_menu = Some(FilesContextMenu {
+                    entry_idx: idx,
+                    x: raw_x.clamp(4, max_x),
+                    y: raw_y.clamp(4, max_y),
+                });
+                return true;
+            }
+        }
+        self.context_menu.take().is_some()
+    }
+
+    /// Copies the currently selected file path (or working directory) to the desktop clipboard.
+    pub fn handle_copy(&mut self, bus: &mut impl FilesBus) -> bool {
+        let target = self
+            .preview_path
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        self.copy_path_to_clipboard(&target, bus);
+        true
+    }
+
     /// Handles a `"click"` semantic action on `node_id`. Returns `true` when state/scene changed.
     pub fn handle_click(&mut self, node_id: u64, bus: &mut impl FilesBus) -> bool {
-        match node_id {
+        if matches!(
+            node_id,
+            NODE_CTX_OPEN | NODE_CTX_COPY_PATH | NODE_CTX_DUPLICATE | NODE_CTX_DELETE
+        ) {
+            let Some(menu) = self.context_menu.take() else {
+                return false;
+            };
+            let Some(entry) = self.entries.get(menu.entry_idx).cloned() else {
+                return true;
+            };
+            let full_path = join_path(&self.cwd, &entry.name);
+            match node_id {
+                NODE_CTX_OPEN => {
+                    if entry.is_dir {
+                        self.cwd = full_path;
+                        self.preview_path = None;
+                        self.preview_lines.clear();
+                        self.refresh_dir(bus);
+                        self.status = format!("Opened {}", self.cwd);
+                    } else {
+                        self.open_file_in_app(&full_path, bus);
+                    }
+                }
+                NODE_CTX_COPY_PATH => {
+                    self.copy_path_to_clipboard(&full_path, bus);
+                }
+                NODE_CTX_DUPLICATE => {
+                    self.duplicate_entry(menu.entry_idx, bus);
+                }
+                NODE_CTX_DELETE => {
+                    self.delete_entry(menu.entry_idx, bus);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        let dismissed_menu = self.context_menu.take().is_some();
+        let handled = match node_id {
             NODE_UP => {
                 let next = parent_path(&self.cwd);
                 self.cwd = next;
@@ -716,7 +949,8 @@ impl FilesState {
                 true
             }
             _ => false,
-        }
+        };
+        handled || dismissed_menu
     }
 
     /// Encodes the split-pane file manager semantic tree and draw commands for `ui.set_scene`.
@@ -753,6 +987,12 @@ impl FilesState {
         child_ids.push(Value::U64(NODE_STATUS));
         for idx in 0..snaps.len() {
             child_ids.push(Value::U64(NODE_SNAP_BASE + idx as u64));
+        }
+        if self.context_menu.is_some() {
+            child_ids.push(Value::U64(NODE_CTX_OPEN));
+            child_ids.push(Value::U64(NODE_CTX_COPY_PATH));
+            child_ids.push(Value::U64(NODE_CTX_DUPLICATE));
+            child_ids.push(Value::U64(NODE_CTX_DELETE));
         }
 
         let mut nodes = Vec::with_capacity(child_ids.len() + 1);
@@ -872,7 +1112,7 @@ impl FilesState {
         cmds.push(cmd_fill_rect(6, 60, u64::from(left_w), 1, BORDER_COLOR));
 
         let row_w = left_w.saturating_sub(8).max(40);
-        let row_max_chars = (row_w.saturating_sub(10) / CHAR_WIDTH).max(6) as usize;
+        let row_max_chars = (row_w.saturating_sub(22) / CHAR_WIDTH).max(6) as usize;
         if self.entries.is_empty() {
             let empty_dir = truncate_chars("(empty directory)", row_max_chars);
             cmds.push(cmd_text(14, 68, TEXT_MUTED_COLOR, &empty_dir));
@@ -920,8 +1160,17 @@ impl FilesState {
                     u64::from(ROW_HEIGHT),
                     BORDER_COLOR,
                 ));
+                // Crisp vector file-type badge on the left edge of each entry row.
+                let badge = file_badge_color(entry);
+                if entry.is_dir {
+                    cmds.push(cmd_fill_rect(14, row_y + 4, 4, 2, badge));
+                    cmds.push(cmd_fill_rect(14, row_y + 6, 9, 9, badge));
+                } else {
+                    cmds.push(cmd_fill_rect(15, row_y + 4, 8, 11, badge));
+                    cmds.push(cmd_fill_rect(20, row_y + 4, 3, 3, bg));
+                }
                 let drawn = truncate_chars(&label, row_max_chars);
-                cmds.push(cmd_text(16, row_y + 2, fg, &drawn));
+                cmds.push(cmd_text(27, row_y + 2, fg, &drawn));
             }
         }
 
@@ -1094,7 +1343,83 @@ impl FilesState {
             }
         }
 
+        if let Some(menu) = self.context_menu {
+            cmds.push(cmd_fill_rect(
+                menu.x,
+                menu.y,
+                CTX_MENU_W,
+                CTX_MENU_H,
+                CTX_MENU_BG_COLOR,
+            ));
+            cmds.push(cmd_border(
+                menu.x,
+                menu.y,
+                CTX_MENU_W,
+                CTX_MENU_H,
+                TEXT_ACCENT_COLOR,
+            ));
+            let items: [(u64, &str, &str, u32); 4] = [
+                (NODE_CTX_OPEN, "ctx_open", "Open", BTN_PRIMARY_BG_COLOR),
+                (
+                    NODE_CTX_COPY_PATH,
+                    "ctx_copy_path",
+                    "Copy Path",
+                    ROW_BG_COLOR,
+                ),
+                (
+                    NODE_CTX_DUPLICATE,
+                    "ctx_duplicate",
+                    "Duplicate",
+                    ROW_BG_COLOR,
+                ),
+                (NODE_CTX_DELETE, "ctx_delete", "Delete", CTX_DANGER_BG_COLOR),
+            ];
+            for (slot, (id, name, label, bg)) in items.into_iter().enumerate() {
+                let by = menu.y + 4 + (slot as u64) * 24;
+                push_button_widget(
+                    &mut nodes,
+                    &mut cmds,
+                    id,
+                    name,
+                    label,
+                    (menu.x + 4, by, CTX_MENU_W - 8, 22),
+                    bg,
+                    TEXT_PRIMARY_COLOR,
+                );
+            }
+        }
+
         (nodes, cmds)
+    }
+}
+
+fn file_badge_color(entry: &DirRow) -> u32 {
+    if entry.is_dir {
+        return BADGE_DIR_COLOR;
+    }
+    let ext = entry.name.rsplit('.').next().unwrap_or("");
+    if ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("ppm")
+        || ext.eq_ignore_ascii_case("svg")
+    {
+        BADGE_IMG_COLOR
+    } else if ext.eq_ignore_ascii_case("wav") {
+        BADGE_AUDIO_COLOR
+    } else if ext.eq_ignore_ascii_case("wasm") || ext.eq_ignore_ascii_case("rpkg") {
+        BADGE_PKG_COLOR
+    } else if ext.eq_ignore_ascii_case("txt")
+        || ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("rs")
+        || ext.eq_ignore_ascii_case("c")
+        || ext.eq_ignore_ascii_case("cfg")
+        || ext.eq_ignore_ascii_case("json")
+        || ext.eq_ignore_ascii_case("html")
+    {
+        BADGE_CODE_COLOR
+    } else {
+        BADGE_BIN_COLOR
     }
 }
 
@@ -1514,6 +1839,12 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
                 }
             }
             "click" => state.handle_click(node_id, bus),
+            "context_menu" => state.handle_context_menu(node_id, arg),
+            "clipboard_copy" => state.handle_copy(bus),
+            "shortcut" if arg == "ctrl+w" => {
+                close_files_window(window_id, bus);
+                break;
+            }
             _ => false,
         };
 
@@ -1571,6 +1902,7 @@ mod tests {
         steps: VecDeque<MockStep>,
         scenes: Vec<(Vec<Value>, Vec<Value>)>,
         closed_windows: Vec<u64>,
+        clipboard: String,
         poll_not_found_after_empty: bool,
         tick: u64,
     }
@@ -1603,6 +1935,7 @@ mod tests {
                 steps: VecDeque::new(),
                 scenes: Vec::new(),
                 closed_windows: Vec::new(),
+                clipboard: String::new(),
                 poll_not_found_after_empty: false,
                 tick: 50,
             }
@@ -1777,6 +2110,49 @@ mod tests {
                         payload: Value::Map(vec![(String::from("closed"), Value::Bool(true))]),
                         audit_seq: 4,
                     })
+                }
+                ("ui", "clipboard_set") => {
+                    self.clipboard =
+                        String::from(req.arg("text").and_then(Value::as_str).unwrap_or(""));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                        audit_seq: 4,
+                    })
+                }
+                ("vfs", "write") => {
+                    let path = String::from(req.arg("path").and_then(Value::as_str).unwrap_or(""));
+                    let bytes = match req.arg("content") {
+                        Some(Value::Str(s)) => s.as_bytes().to_vec(),
+                        Some(Value::Bytes(b)) => b.clone(),
+                        _ => Vec::new(),
+                    };
+                    self.fs.files.insert(path, bytes);
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                        audit_seq: 6,
+                    })
+                }
+                ("vfs", "unlink") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    if self.fs.files.remove(path).is_some() {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![(String::from("deleted"), Value::Bool(true))]),
+                            audit_seq: 6,
+                        })
+                    } else {
+                        Ok(CallResponse {
+                            status: Err(RBusError::NotFound),
+                            new_version: None,
+                            payload: Value::Null,
+                            audit_seq: 6,
+                        })
+                    }
                 }
                 ("vfs", "list") => {
                     let path = req.arg("path").and_then(Value::as_str).unwrap_or("/");
@@ -2071,5 +2447,46 @@ mod tests {
         let report2 = execute(&FilesConfig::default(), &mut closed_bus).unwrap();
         assert_eq!(report2.events_handled, 0);
         assert_eq!(closed_bus.closed_windows, vec![11]);
+    }
+
+    #[test]
+    fn right_click_context_menu_duplicates_copies_path_and_deletes_file() {
+        let mut bus = MockFilesBus::new();
+        // Enter `/work` -> contains `welcome.txt` at NODE_ENTRY_BASE.
+        bus.push_click(NODE_ENTRY_BASE + 1);
+        // Right-click `welcome.txt` -> click Duplicate -> creates `/work/welcome.txt.copy`.
+        bus.steps.push_back(MockStep::Event {
+            node_id: NODE_ENTRY_BASE,
+            action: "context_menu",
+            arg: String::from("40,70"),
+        });
+        bus.push_click(NODE_CTX_DUPLICATE);
+        // Right-click `welcome.txt.copy` (index 1 sorted after `welcome.txt`) -> Copy Path.
+        bus.steps.push_back(MockStep::Event {
+            node_id: NODE_ENTRY_BASE + 1,
+            action: "context_menu",
+            arg: String::from("40,92"),
+        });
+        bus.push_click(NODE_CTX_COPY_PATH);
+        // Right-click `welcome.txt.copy` -> Delete.
+        bus.steps.push_back(MockStep::Event {
+            node_id: NODE_ENTRY_BASE + 1,
+            action: "context_menu",
+            arg: String::from("40,92"),
+        });
+        bus.push_click(NODE_CTX_DELETE);
+        // Ctrl+W closes cleanly.
+        bus.steps.push_back(MockStep::Event {
+            node_id: 0,
+            action: "shortcut",
+            arg: String::from("ctrl+w"),
+        });
+
+        let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+        assert_eq!(report.cwd, "/work");
+        assert_eq!(bus.clipboard, "/work/welcome.txt.copy");
+        assert!(bus.fs.files.contains_key("/work/welcome.txt"));
+        assert!(!bus.fs.files.contains_key("/work/welcome.txt.copy"));
+        assert_eq!(bus.closed_windows, vec![11]);
     }
 }

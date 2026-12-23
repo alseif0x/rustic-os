@@ -4850,6 +4850,38 @@ fn poll_and_launch_gui_app(
         "eject_usb" => {
             eject_usb_drive(vfs, rbus, desktop_session);
         }
+        "toggle_theme" => {
+            let cur = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("session"),
+                    action: String::from("status"),
+                    resource: String::from("service:session"),
+                    args: Vec::new(),
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .ok()
+                .and_then(|r| {
+                    r.payload
+                        .get("theme")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| String::from("dark"));
+            let next = if cur == "light" { "dark" } else { "light" };
+            let _ = rbus.client.call(&CallRequest {
+                service: String::from("ui"),
+                action: String::from("theme"),
+                resource: String::from("service:ui"),
+                args: vec![(String::from("mode"), Value::Str(String::from(next)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            });
+            update_taskbar_status(rbus, desktop_session, true);
+        }
         other => {
             dispatch_desktop_app_launch(me, vfs, rbus, jobs, pending_rbus, desktop_session, other)
         }

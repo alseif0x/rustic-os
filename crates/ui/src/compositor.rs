@@ -4,6 +4,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -435,6 +436,84 @@ impl Window {
     }
 }
 
+/// Built-in desktop right-click context menu item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopMenuItem {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+/// Native right-click wallpaper context menu items.
+pub const DESKTOP_CONTEXT_ITEMS: [DesktopMenuItem; 5] = [
+    DesktopMenuItem {
+        id: "terminal",
+        label: "New Terminal",
+    },
+    DesktopMenuItem {
+        id: "files",
+        label: "Open Files",
+    },
+    DesktopMenuItem {
+        id: "launcher",
+        label: "Spotlight (Alt+Space)",
+    },
+    DesktopMenuItem {
+        id: "toggle_theme",
+        label: "Toggle Dark / Light",
+    },
+    DesktopMenuItem {
+        id: "settings",
+        label: "Settings",
+    },
+];
+
+const CTX_MENU_W: u32 = 204;
+const CTX_MENU_ROW_H: u32 = 26;
+const CTX_MENU_PAD: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DesktopContextMenu {
+    rect: Rect,
+}
+
+impl DesktopContextMenu {
+    fn at(px: i32, py: i32, desktop_w: u32, desktop_h: u32) -> Self {
+        let total_h = (DESKTOP_CONTEXT_ITEMS.len() as u32) * CTX_MENU_ROW_H + CTX_MENU_PAD * 2;
+        let max_x = desktop_w.saturating_sub(CTX_MENU_W + 4) as i32;
+        let max_y = desktop_h.saturating_sub(WindowChrome::STATUS_BAR_HEIGHT + total_h + 4) as i32;
+        let x = px.clamp(4, max_x.max(4));
+        let y = py.clamp(4, max_y.max(4));
+        Self {
+            rect: Rect::new(x, y, CTX_MENU_W, total_h),
+        }
+    }
+
+    fn item_rect(&self, idx: usize) -> Rect {
+        Rect::new(
+            self.rect.x + CTX_MENU_PAD as i32,
+            self.rect.y + CTX_MENU_PAD as i32 + (idx as i32) * (CTX_MENU_ROW_H as i32),
+            self.rect.w.saturating_sub(CTX_MENU_PAD * 2),
+            CTX_MENU_ROW_H,
+        )
+    }
+
+    fn hit_item(&self, px: i32, py: i32) -> Option<&'static str> {
+        for (idx, item) in DESKTOP_CONTEXT_ITEMS.iter().enumerate() {
+            if self.item_rect(idx).contains_point(px, py) {
+                return Some(item.id);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AltTabState {
+    order: Vec<WindowId>,
+    index: usize,
+    original: Option<WindowId>,
+}
+
 /// Software multi-window desktop compositor with semantic-first rendering and bounded capture.
 #[derive(Clone, Debug)]
 pub struct Desktop {
@@ -454,6 +533,8 @@ pub struct Desktop {
     notifications: Vec<DesktopNotification>,
     next_notification_id: u64,
     status_text: String,
+    alt_tab: Option<AltTabState>,
+    context_menu: Option<DesktopContextMenu>,
 }
 
 impl Desktop {
@@ -479,6 +560,26 @@ impl Desktop {
             notifications: Vec::new(),
             next_notification_id: 1,
             status_text: String::new(),
+            alt_tab: None,
+            context_menu: None,
+        }
+    }
+
+    /// Returns whether the centered `Alt+Tab` window switcher HUD is currently visible.
+    pub const fn alt_tab_active(&self) -> bool {
+        self.alt_tab.is_some()
+    }
+
+    /// Returns whether the native desktop wallpaper right-click menu is currently open.
+    pub const fn context_menu_open(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    /// Returns the bounds of the currently open desktop context menu, if any.
+    pub const fn context_menu_rect(&self) -> Option<Rect> {
+        match self.context_menu {
+            Some(menu) => Some(menu.rect),
+            None => None,
         }
     }
 
@@ -1000,6 +1101,15 @@ impl Desktop {
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
+                // 0. Handle or dismiss active desktop right-click context menu first.
+                if let Some(menu) = self.context_menu.take() {
+                    self.mark_clamped_dirty(menu.rect);
+                    if let Some(action_id) = menu.hit_item(px, py) {
+                        outcomes.push(DesktopOutcome::LaunchRequested(String::from(action_id)));
+                        return outcomes;
+                    }
+                }
+
                 // 1. Check taskbar launcher buttons, right system tray buttons, and window pills.
                 if self.status_bar_rect().contains_point(px, py) {
                     for btn in LAUNCHER_BUTTONS {
@@ -1137,6 +1247,53 @@ impl Desktop {
                     }));
                 }
             }
+            InputEvent::PointerButton {
+                button: MouseButton::Right,
+                pressed: true,
+            } => {
+                self.pointer.visible = true;
+                self.mark_cursor_dirty();
+                let (px, py) = (self.pointer.x, self.pointer.y);
+
+                if let Some(prev) = self.context_menu.take() {
+                    self.mark_clamped_dirty(prev.rect);
+                }
+                if self.status_bar_rect().contains_point(px, py) {
+                    return outcomes;
+                }
+                let hit = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.visible && w.bounds.contains_point(px, py))
+                    .map(|w| (w.id, w.bounds));
+                if let Some((win_id, win_bounds)) = hit {
+                    let was_active = self.active_window_id() == Some(win_id);
+                    if self.activate_window(win_id).is_ok() && !was_active {
+                        outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                    }
+                    let client = WindowChrome::client_rect(win_bounds);
+                    if client.contains_point(px, py) {
+                        let cx = px.saturating_sub(client.x);
+                        let cy = py.saturating_sub(client.y);
+                        let node_id = self
+                            .window(win_id)
+                            .and_then(|w| hit_test_node(&w.tree, cx, cy))
+                            .unwrap_or(0);
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: win_id,
+                            node_id,
+                            action: String::from("context_menu"),
+                            arg: format!("{cx},{cy}"),
+                        }));
+                    }
+                } else {
+                    let menu =
+                        DesktopContextMenu::at(px, py, self.surface.width(), self.surface.height());
+                    self.mark_clamped_dirty(menu.rect);
+                    self.context_menu = Some(menu);
+                }
+            }
             InputEvent::PointerButton { pressed, .. } => {
                 if pressed {
                     self.pointer.visible = true;
@@ -1155,6 +1312,9 @@ impl Desktop {
                     }
                     KEY_LEFTALT => {
                         self.modifiers.alt = pressed;
+                        if !pressed && self.alt_tab.take().is_some() {
+                            self.damage.mark_dirty(self.surface.bounds());
+                        }
                         return outcomes;
                     }
                     KEY_RIGHTALT => {
@@ -1171,8 +1331,23 @@ impl Desktop {
                 else {
                     return outcomes;
                 };
+                if kind == KeyKind::Escape {
+                    if let Some(menu) = self.context_menu.take() {
+                        self.mark_clamped_dirty(menu.rect);
+                        return outcomes;
+                    }
+                    if let Some(switcher) = self.alt_tab.take() {
+                        if let Some(orig) = switcher.original
+                            && self.activate_window(orig).is_ok()
+                        {
+                            outcomes.push(DesktopOutcome::WindowActivated(orig));
+                        }
+                        self.damage.mark_dirty(self.surface.bounds());
+                        return outcomes;
+                    }
+                }
                 if kind == KeyKind::Tab && self.modifiers.alt {
-                    if let Some(next_id) = self.cycle_window_focus() {
+                    if let Some(next_id) = self.step_alt_tab(self.modifiers.shift) {
                         outcomes.push(DesktopOutcome::WindowActivated(next_id));
                     }
                     return outcomes;
@@ -1370,6 +1545,73 @@ impl Desktop {
                         if let Some(ev) = event {
                             outcomes.push(DesktopOutcome::Action(ev));
                         }
+                    }
+                    KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'x' | 'X') => {
+                        let mut dirty_bounds = None;
+                        let mut cut_text: Option<String> = None;
+                        let event =
+                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
+                                let focused = win.tree.focused_node();
+                                if let Some(node_id) = focused
+                                    && let Some(node) = win.tree.get_mut(node_id)
+                                    && node.role == Role::TextInput
+                                {
+                                    cut_text = Some(node.value.clone());
+                                    node.value.clear();
+                                    dirty_bounds = Some(win.bounds);
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("set_value"),
+                                        arg: String::new(),
+                                    })
+                                } else {
+                                    Some(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: focused.unwrap_or(0),
+                                        action: String::from("clipboard_cut"),
+                                        arg: String::new(),
+                                    })
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(text) = cut_text {
+                            self.set_clipboard(&text);
+                        }
+                        if let Some(bounds) = dirty_bounds {
+                            self.mark_clamped_dirty(bounds);
+                        }
+                        if let Some(ev) = event {
+                            outcomes.push(DesktopOutcome::Action(ev));
+                        }
+                    }
+                    KeyKind::Char(ch)
+                        if self.modifiers.ctrl
+                            && !self.modifiers.alt
+                            && !self.modifiers.altgr
+                            && matches!(
+                                ch,
+                                's' | 'S' | 'f' | 'F' | 'w' | 'W' | 'r' | 'R' | 'n' | 'N'
+                            ) =>
+                    {
+                        let focused = self
+                            .window(win_id)
+                            .and_then(|w| w.tree.focused_node())
+                            .unwrap_or(0);
+                        let shortcut = match ch.to_ascii_lowercase() {
+                            's' => "ctrl+s",
+                            'f' => "ctrl+f",
+                            'w' => "ctrl+w",
+                            'r' => "ctrl+r",
+                            _ => "ctrl+n",
+                        };
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: win_id,
+                            node_id: focused,
+                            action: String::from("shortcut"),
+                            arg: String::from(shortcut),
+                        }));
                     }
                     KeyKind::Char(ch) => {
                         let mut dirty_bounds = None;
@@ -1631,6 +1873,8 @@ impl Desktop {
             }
         }
         self.render_notifications();
+        self.render_alt_tab_switcher();
+        self.render_context_menu();
         self.render_status_bar();
         if self.pointer.visible {
             draw_cursor(&mut self.surface, self.pointer.x, self.pointer.y);
@@ -1726,6 +1970,9 @@ impl Desktop {
         self.pointer.y = py;
         self.pointer.visible = true;
         self.mark_clamped_dirty(Rect::new(px, py, CURSOR_W, CURSOR_H));
+        if let Some(menu) = self.context_menu {
+            self.mark_clamped_dirty(menu.rect);
+        }
 
         match self.drag {
             Some(DragMode::Move { id, off_x, off_y }) => {
@@ -1799,6 +2046,162 @@ impl Desktop {
         pills
     }
 
+    fn step_alt_tab(&mut self, reverse: bool) -> Option<WindowId> {
+        let len = self.windows.len();
+        if len == 0 {
+            self.alt_tab = None;
+            return None;
+        }
+        if len == 1 {
+            let id = self.windows[0].id;
+            let _ = self.activate_window(id);
+            self.alt_tab = Some(AltTabState {
+                order: vec![id],
+                index: 0,
+                original: Some(id),
+            });
+            self.damage.mark_dirty(self.surface.bounds());
+            return Some(id);
+        }
+        if self.alt_tab.is_none() {
+            let order: Vec<WindowId> = self.windows.iter().rev().map(|w| w.id).collect();
+            let original = self.active_window_id();
+            self.alt_tab = Some(AltTabState {
+                order,
+                index: 0,
+                original,
+            });
+        }
+        let target_id = {
+            let sw = self.alt_tab.as_mut()?;
+            // Prune any closed windows from the snapshot.
+            sw.order
+                .retain(|id| self.windows.iter().any(|w| w.id == *id));
+            if sw.order.is_empty() {
+                return None;
+            }
+            let n = sw.order.len();
+            sw.index = if reverse {
+                (sw.index + n - 1) % n
+            } else {
+                (sw.index + 1) % n
+            };
+            sw.order[sw.index]
+        };
+        let _ = self.activate_window(target_id);
+        self.damage.mark_dirty(self.surface.bounds());
+        Some(target_id)
+    }
+
+    fn render_alt_tab_switcher(&mut self) {
+        let Some(sw) = self.alt_tab.as_ref() else {
+            return;
+        };
+        if sw.order.is_empty() {
+            return;
+        }
+        let visible_n = sw.order.len().min(8);
+        let hud_w = 420u32.min(self.surface.width().saturating_sub(32));
+        let row_h = 30u32;
+        let hud_h = 38 + (visible_n as u32) * row_h + 10;
+        let hx = (self.surface.width().saturating_sub(hud_w) / 2) as i32;
+        let hy = (self
+            .surface
+            .height()
+            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
+            .saturating_sub(hud_h)
+            / 2) as i32;
+        let rect = Rect::new(hx, hy, hud_w, hud_h);
+        let bg = self.theme.toast_bg();
+        let fg = self.theme.toast_fg();
+        let accent = Color::rgb(0x38, 0xBD, 0xF8);
+
+        self.surface.fill_rect(rect, bg);
+        self.surface
+            .draw_rect_outline(rect, 2, Color::BORDER_ACTIVE);
+        self.surface.fill_rect(
+            Rect::new(hx + 2, hy + 2, hud_w.saturating_sub(4), 26),
+            Color::TITLE_ACTIVE,
+        );
+        let _ = draw_text(
+            &mut self.surface,
+            hx + 12,
+            hy + 7,
+            Color::WHITE,
+            "Switch Window (Alt+Tab)",
+            Some(rect),
+        );
+
+        let selected_id = sw.order.get(sw.index).copied();
+        for (idx, &wid) in sw.order.iter().take(visible_n).enumerate() {
+            let title = self
+                .windows
+                .iter()
+                .find(|w| w.id == wid)
+                .map(|w| w.title.as_str())
+                .unwrap_or("Window");
+            let ry = hy + 34 + (idx as i32) * (row_h as i32);
+            let row_rect = Rect::new(hx + 8, ry, hud_w.saturating_sub(16), row_h - 4);
+            let is_sel = Some(wid) == selected_id;
+            let row_bg = if is_sel {
+                Color::BUTTON_BG
+            } else {
+                Color::TITLE_INACTIVE
+            };
+            self.surface.fill_rect(row_rect, row_bg);
+            if is_sel {
+                self.surface
+                    .fill_rect(Rect::new(row_rect.x, row_rect.y, 4, row_rect.h), accent);
+            }
+            self.surface
+                .draw_rect_outline(row_rect, 1, Color::BORDER_INACTIVE);
+            let label = format!("{}  {}", idx + 1, title);
+            let text_clip = Rect::new(
+                row_rect.x + 10,
+                row_rect.y,
+                row_rect.w.saturating_sub(14),
+                row_rect.h,
+            );
+            let _ = draw_text(
+                &mut self.surface,
+                row_rect.x + 10,
+                row_rect.y + 5,
+                if is_sel { Color::WHITE } else { fg },
+                &label,
+                Some(text_clip),
+            );
+        }
+    }
+
+    fn render_context_menu(&mut self) {
+        let Some(menu) = self.context_menu else {
+            return;
+        };
+        let bg = self.theme.toast_bg();
+        let fg = self.theme.toast_fg();
+        let accent = Color::rgb(0x38, 0xBD, 0xF8);
+        self.surface.fill_rect(menu.rect, bg);
+        self.surface
+            .draw_rect_outline(menu.rect, 1, Color::BORDER_ACTIVE);
+        for (idx, item) in DESKTOP_CONTEXT_ITEMS.iter().enumerate() {
+            let ir = menu.item_rect(idx);
+            let hovered = ir.contains_point(self.pointer.x, self.pointer.y);
+            if hovered {
+                self.surface.fill_rect(ir, Color::BUTTON_BG);
+            }
+            self.surface
+                .fill_rect(Rect::new(ir.x + 3, ir.y + 7, 4, 12), accent);
+            let _ = draw_text(
+                &mut self.surface,
+                ir.x + 12,
+                ir.y + 5,
+                if hovered { Color::WHITE } else { fg },
+                item.label,
+                Some(ir),
+            );
+        }
+    }
+
     fn render_notifications(&mut self) {
         if self.notifications.is_empty() {
             return;
@@ -1848,12 +2251,31 @@ impl Desktop {
         self.surface
             .fill_rect(Rect::new(bar.x, bar.y, bar.w, 1), Color::BORDER_INACTIVE);
 
-        // Render clickable launcher buttons on the left of the status bar.
+        // Render clickable launcher buttons on the left of the status bar with distinct vector accent bars.
         for btn in LAUNCHER_BUTTONS {
             let Some(btn_rect) = self.launcher_button_rect(btn.id) else {
                 continue;
             };
+            let accent = match btn.id {
+                "terminal" => Color::rgb(0x22, 0xC5, 0x5E),
+                "browser" => Color::rgb(0x38, 0xBD, 0xF8),
+                "files" => Color::rgb(0xF5, 0x9E, 0x0B),
+                "notes" => Color::rgb(0xA8, 0x55, 0xF7),
+                "guard" => Color::rgb(0xEF, 0x44, 0x44),
+                "ai" => Color::rgb(0x06, 0xB6, 0xD4),
+                "store" => Color::rgb(0x14, 0xB8, 0xA6),
+                _ => Color::rgb(0x63, 0x66, 0xF1),
+            };
             self.surface.fill_rect(btn_rect, Color::BUTTON_BG);
+            self.surface.fill_rect(
+                Rect::new(
+                    btn_rect.x + 3,
+                    btn_rect.bottom().saturating_sub(3),
+                    btn_rect.w.saturating_sub(6),
+                    2,
+                ),
+                accent,
+            );
             self.surface
                 .draw_rect_outline(btn_rect, 1, Color::BORDER_ACTIVE);
             // Soften outer corner pixels for a distinct rounded-pill look.

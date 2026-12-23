@@ -2147,6 +2147,55 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     let step = (cur.page_h() as i32 / 2).max(64);
                     cur.scroll_by(if arg == "PageUp" { -step } else { step })
                 }
+                "clipboard_copy" => {
+                    if node_id != NODE_URL {
+                        let url = String::from(browser.current().page.base_url());
+                        let _ = bus.call(&CallRequest {
+                            service: String::from("ui"),
+                            action: String::from("clipboard_set"),
+                            resource: String::from("service:ui"),
+                            args: vec![(String::from("text"), Value::Str(url))],
+                            expected_version: None,
+                            idempotency_key: None,
+                            confirmed: false,
+                        });
+                    }
+                    false
+                }
+                "shortcut" if arg == "ctrl+r" => {
+                    let bms = browser.bookmarks.clone();
+                    let hist = browser.recent_history.clone();
+                    let home = browser.home_dir.clone();
+                    let cur = browser.current_mut();
+                    let current = String::from(cur.page.base_url());
+                    cur.try_navigate_url(
+                        &current,
+                        false,
+                        config.ip.as_deref(),
+                        bus,
+                        &mut downloads_saved,
+                        &bms,
+                        &hist,
+                        home.as_deref(),
+                    )
+                }
+                "shortcut" if arg == "ctrl+w" => {
+                    if browser.tabs.len() > 1 {
+                        browser.tabs.remove(browser.active);
+                        if browser.active >= browser.tabs.len() {
+                            browser.active = browser.tabs.len() - 1;
+                        }
+                        true
+                    } else {
+                        close_tab_window(window_id, bus);
+                        closed_cleanly = true;
+                        break;
+                    }
+                }
+                "shortcut" if arg == "ctrl+f" => {
+                    browser.current_mut().url_focused = true;
+                    true
+                }
                 "focus" => {
                     let cur = browser.current_mut();
                     if node_id == NODE_URL {

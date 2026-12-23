@@ -476,6 +476,70 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                         state.sync_edit_buf();
                     }
                 }
+                (_, "shortcut") if arg == "ctrl+s" => {
+                    save_file(bus, &mut state);
+                }
+                (_, "shortcut") if arg == "ctrl+w" => {
+                    let _ = bus.call(&rbus_req(
+                        "ui",
+                        "close",
+                        "service:ui",
+                        vec![(String::from("window_id"), Value::U64(window_id))],
+                    ));
+                    closed = true;
+                    break;
+                }
+                (_, "clipboard_copy") => {
+                    let text = state.edit_buf.clone();
+                    let _ = bus.call(&rbus_req(
+                        "ui",
+                        "clipboard_set",
+                        "service:ui",
+                        vec![(String::from("text"), Value::Str(text))],
+                    ));
+                    state.status_is_error = false;
+                    state.status_line =
+                        format!("Copied line {} to clipboard", state.active_line + 1);
+                }
+                (_, "clipboard_cut") => {
+                    let text = state.edit_buf.clone();
+                    let _ = bus.call(&rbus_req(
+                        "ui",
+                        "clipboard_set",
+                        "service:ui",
+                        vec![(String::from("text"), Value::Str(text))],
+                    ));
+                    state.edit_buf.clear();
+                    if let Some(line) = state.lines.get_mut(state.active_line) {
+                        line.clear();
+                    }
+                    state.dirty = true;
+                    state.status_is_error = false;
+                    state.status_line = format!("Cut line {} to clipboard", state.active_line + 1);
+                }
+                (_, "clipboard_paste") => {
+                    for ch in arg.chars() {
+                        if !ch.is_control() && state.edit_buf.len() < 240 {
+                            state.edit_buf.push(ch);
+                        }
+                    }
+                    if let Some(line) = state.lines.get_mut(state.active_line) {
+                        *line = state.edit_buf.clone();
+                    }
+                    state.dirty = true;
+                    state.status_is_error = false;
+                    state.status_line = format!("Pasted into line {}", state.active_line + 1);
+                }
+                (_, "scroll") => {
+                    if let Ok(delta) = arg.trim().parse::<i32>() {
+                        if delta > 0 {
+                            state.scroll_top = state.scroll_top.saturating_sub(2);
+                        } else if delta < 0 {
+                            let max_top = state.lines.len().saturating_sub(1);
+                            state.scroll_top = (state.scroll_top + 2).min(max_top);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -512,6 +576,8 @@ mod tests {
         content: String,
         version: u64,
         snapped: bool,
+        clipboard: String,
+        closed: bool,
         events: VecDeque<(u64, &'static str, &'static str)>,
     }
 
@@ -563,6 +629,15 @@ mod tests {
                     self.snapped = true;
                     Ok(ok_resp(Value::Null, None))
                 }
+                ("ui", "clipboard_set") => {
+                    self.clipboard =
+                        String::from(req.arg("text").and_then(Value::as_str).unwrap_or(""));
+                    Ok(ok_resp(Value::Null, None))
+                }
+                ("ui", "close") => {
+                    self.closed = true;
+                    Ok(ok_resp(Value::Null, None))
+                }
                 ("ui", "poll_event") => {
                     if let Some((nid, act, arg)) = self.events.pop_front() {
                         Ok(ok_resp(
@@ -593,6 +668,8 @@ mod tests {
             content: String::from("Line one\nLine two\n"),
             version: 3,
             snapped: false,
+            clipboard: String::new(),
+            closed: false,
             events: VecDeque::from(vec![
                 (NODE_BTN_SNAP, "click", ""),
                 (NODE_LINE_ROW_BASE + 1, "click", ""), // Select line 2
@@ -611,5 +688,32 @@ mod tests {
         assert!(bus.snapped);
         assert_eq!(bus.version, 4);
         assert_eq!(bus.content, "Line one\nLine two edited\nLine three\n");
+    }
+
+    #[test]
+    fn editor_handles_ctrl_s_clipboard_shortcuts_and_ctrl_w() {
+        let mut bus = MockEditorBus {
+            content: String::from("Alpha\nBeta\n"),
+            version: 1,
+            snapped: false,
+            clipboard: String::new(),
+            closed: false,
+            events: VecDeque::from(vec![
+                (0, "clipboard_copy", ""),
+                (NODE_LINE_ROW_BASE + 1, "click", ""),
+                (0, "clipboard_paste", " + pasted"),
+                (0, "shortcut", "ctrl+s"),
+                (0, "shortcut", "ctrl+w"),
+            ]),
+        };
+        let cfg = EditorConfig {
+            path: String::from("/work/notes.txt"),
+            ..EditorConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert_eq!(bus.clipboard, "Alpha");
+        assert_eq!(bus.version, 2);
+        assert_eq!(bus.content, "Alpha\nBeta + pasted\n");
+        assert!(bus.closed);
     }
 }
