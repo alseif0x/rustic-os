@@ -548,6 +548,33 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 )],
             },
             ActionDesc {
+                name: String::from("set_static"),
+                description: String::from(
+                    "Admin: configure static IPv4, netmask, gateway, and custom DNS and persist /etc/net/config.cfg",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param("ip", ParamType::Str, true, "Static IPv4 address"),
+                    param("netmask", ParamType::Str, true, "Subnet netmask"),
+                    param("gateway", ParamType::Str, true, "Default gateway IPv4"),
+                    param("dns", ParamType::Str, true, "Custom DNS resolver IPv4"),
+                    param(
+                        "ntp_server",
+                        ParamType::Str,
+                        false,
+                        "Optional SNTP server IPv4 for boot clock sync",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("dhcp"),
+                description: String::from(
+                    "Admin: switch network interface to DHCPv4 and trigger lease acquisition",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: Vec::new(),
+            },
+            ActionDesc {
                 name: String::from("dns"),
                 description: String::from("Resolve a hostname A record via UDP DNS"),
                 required_action: ActionMask::READ,
@@ -592,14 +619,14 @@ pub fn default_schema_registry() -> SchemaRegistry {
             },
             ActionDesc {
                 name: String::from("ntp"),
-                description: String::from("Query UTC wall-clock time via RFC 4330 SNTPv4 UDP"),
+                description: String::from("Query UTC wall-clock time via RFC 4330 SNTPv4 UDP and synchronize clock offset"),
                 required_action: ActionMask::READ,
                 params: vec![
                     param(
                         "server_ip",
                         ParamType::Str,
-                        true,
-                        "NTP server IPv4 address",
+                        false,
+                        "Optional NTP server IPv4 address (defaults to configured ntp_server or gateway)",
                     ),
                     param(
                         "server_port",
@@ -1022,6 +1049,9 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) keymap: String,
     pub(crate) audio_volume: u64,
     pub(crate) net_profile: String,
+    pub(crate) ntp_synced: bool,
+    pub(crate) ntp_offset_secs: i64,
+    pub(crate) ntp_unix_secs: u64,
     pub(crate) sys: SysState,
 }
 
@@ -1057,6 +1087,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             keymap: String::from("us"),
             audio_volume: 80,
             net_profile: String::from("offline"),
+            ntp_synced: false,
+            ntp_offset_secs: 0,
+            ntp_unix_secs: 0,
             sys: SysState::new(),
         }
     }
@@ -1592,6 +1625,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "clear_egress") => self.exec_net_clear_egress(),
             ("net", "list_egress") => self.exec_net_list_egress(),
             ("net", "set_profile") => self.exec_net_set_profile(req),
+            ("net", "set_static") => self.exec_net_set_static(req),
+            ("net", "dhcp") => self.exec_net_dhcp(),
             ("net", "dns") => self.exec_net_dns(req),
             ("net", "https_get") => self.exec_net_https(HttpMethod::Get, req),
             ("net", "https_post") => self.exec_net_https(HttpMethod::Post, req),
@@ -2554,6 +2589,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("mac"), Value::Str(mac_str)),
             (String::from("ip"), Value::Str(fmt_ip(info.ip))),
+            (String::from("netmask"), Value::Str(fmt_ip(info.netmask))),
             (String::from("gateway"), Value::Str(fmt_ip(info.gateway))),
             (String::from("dns"), Value::Str(fmt_ip(info.dns_server))),
             (String::from("rules"), Value::U64(info.rules)),
@@ -2562,6 +2598,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (
                 String::from("profile"),
                 Value::Str(self.net_profile.clone()),
+            ),
+            (String::from("ntp_synced"), Value::Bool(self.ntp_synced)),
+            (
+                String::from("ntp_offset_secs"),
+                Value::Str(format!("{}", self.ntp_offset_secs)),
+            ),
+            (
+                String::from("ntp_unix_secs"),
+                Value::U64(self.ntp_unix_secs),
             ),
         ]);
         Ok((None, payload, String::from("service:net")))
@@ -2851,6 +2896,40 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:net")))
     }
 
+    fn update_net_config_file(&mut self, updates: &[(&str, &str)]) {
+        let _ = self.fs.mkdir("/etc");
+        let _ = self.fs.mkdir("/etc/net");
+        let existing = self
+            .fs
+            .read_file("/etc/net/config.cfg")
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default();
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for line in existing.lines().map(str::trim) {
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    entries.push((String::from(key), String::from(v.trim())));
+                }
+            }
+        }
+        for &(k, v) in updates {
+            if let Some(slot) = entries.iter_mut().find(|(ek, _)| ek == k) {
+                slot.1 = String::from(v);
+            } else {
+                entries.push((String::from(k), String::from(v)));
+            }
+        }
+        let mut out = String::new();
+        for (k, v) in entries {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+        let _ = self
+            .fs
+            .write_file("/etc/net/config.cfg", out.as_bytes(), false);
+    }
+
     fn exec_net_set_profile(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
         let profile = require_str_arg(req, "profile")?.trim();
         if !matches!(profile, "offline" | "strict" | "public_web") {
@@ -2890,22 +2969,102 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 .map_err(ExecFailure::from_net)?;
         }
         self.net_profile = String::from(profile);
-        let _ = self.fs.mkdir("/etc");
-        let _ = self.fs.mkdir("/etc/net");
-        let persisted = format!(
-            "profile={}\n",
-            if profile == "public_web" {
-                "public_dhcp"
-            } else {
-                profile
-            }
-        );
-        let _ = self
-            .fs
-            .write_file("/etc/net/config.cfg", persisted.as_bytes(), false);
+        let persisted_profile = if profile == "public_web" {
+            "public_dhcp"
+        } else {
+            profile
+        };
+        self.update_net_config_file(&[("profile", persisted_profile)]);
         let payload = Value::Map(vec![
             (String::from("profile"), Value::Str(String::from(profile))),
             (String::from("rules"), Value::U64(rule_count)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_set_static(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let ip_raw = require_str_arg(req, "ip")?.trim();
+        let mask_raw = require_str_arg(req, "netmask")?.trim();
+        let gw_raw = require_str_arg(req, "gateway")?.trim();
+        let dns_raw = require_str_arg(req, "dns")?.trim();
+        let ntp_opt = optional_str_arg(req, "ntp_server")?.map(str::trim);
+
+        let ip = parse_ipv4_literal(ip_raw)
+            .filter(|&a| a != [0, 0, 0, 0])
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?;
+        let netmask = parse_ipv4_literal(mask_raw)
+            .filter(|&a| a != [0, 0, 0, 0])
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_netmask"))?;
+        let gateway = parse_ipv4_literal(gw_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_gateway"))?;
+        let dns = parse_ipv4_literal(dns_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_dns"))?;
+        if let Some(ntp_s) = ntp_opt
+            && !ntp_s.is_empty()
+            && parse_ipv4_literal(ntp_s).is_none()
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_ntp_server",
+            ));
+        }
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let info = net
+            .set_static(ip, netmask, gateway, dns)
+            .map_err(ExecFailure::from_net)?;
+        if matches!(self.net_profile.as_str(), "strict" | "public_web") && dns != [0, 0, 0, 0] {
+            let _ = net.allow_egress(None, Protocol::Udp, 53, Some(dns));
+        }
+
+        let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+        let ip_s = fmt_ip(info.ip);
+        let mask_s = fmt_ip(info.netmask);
+        let gw_s = fmt_ip(info.gateway);
+        let dns_s = fmt_ip(info.dns_server);
+        let mut updates: Vec<(&str, &str)> = vec![
+            ("mode", "static"),
+            ("ip", ip_s.as_str()),
+            ("netmask", mask_s.as_str()),
+            ("gateway", gw_s.as_str()),
+            ("dns", dns_s.as_str()),
+        ];
+        if let Some(ntp_s) = ntp_opt
+            && !ntp_s.is_empty()
+        {
+            updates.push(("ntp_server", ntp_s));
+        }
+        self.update_net_config_file(&updates);
+
+        let payload = Value::Map(vec![
+            (String::from("mode"), Value::Str(String::from("static"))),
+            (String::from("ip"), Value::Str(ip_s)),
+            (String::from("netmask"), Value::Str(mask_s)),
+            (String::from("gateway"), Value::Str(gw_s)),
+            (String::from("dns"), Value::Str(dns_s)),
+            (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_dhcp(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let info = net.dhcp_renew().map_err(ExecFailure::from_net)?;
+        self.update_net_config_file(&[("mode", "dhcp")]);
+        let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+        let payload = Value::Map(vec![
+            (String::from("mode"), Value::Str(String::from("dhcp"))),
+            (String::from("ip"), Value::Str(fmt_ip(info.ip))),
+            (String::from("netmask"), Value::Str(fmt_ip(info.netmask))),
+            (String::from("gateway"), Value::Str(fmt_ip(info.gateway))),
+            (String::from("dns"), Value::Str(fmt_ip(info.dns_server))),
+            (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
         ]);
         Ok((None, payload, String::from("service:net")))
     }
@@ -2922,16 +3081,28 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port"));
             }
         };
-        let server_ip = match optional_str_arg(req, "server_ip")? {
-            Some(raw) => parse_ipv4_literal(raw)
-                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
-            None => DEFAULT_DNS_SERVER_IP,
+        let explicit_ip = match optional_str_arg(req, "server_ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
         };
 
         let net = self
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let server_ip = match explicit_ip {
+            Some(ip) => ip,
+            None if server_port != 53 => DEFAULT_DNS_SERVER_IP,
+            None => net
+                .info()
+                .ok()
+                .map(|i| i.dns_server)
+                .filter(|&ip| ip != [0, 0, 0, 0])
+                .unwrap_or(DEFAULT_DNS_SERVER_IP),
+        };
         let ip = net
             .dns_resolve(host, server_ip, server_port)
             .map_err(ExecFailure::from_net)?;
@@ -2988,10 +3159,29 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("https://{host}:{port}{path}")))
     }
 
+    fn configured_ntp_server(&mut self) -> Option<[u8; 4]> {
+        let raw = self.fs.read_file("/etc/net/config.cfg").ok()?;
+        let text = core::str::from_utf8(&raw).ok()?;
+        for line in text.lines().map(str::trim) {
+            if let Some(val) = line.strip_prefix("ntp_server=")
+                && let Some(ip) = parse_ipv4_literal(val.trim())
+                && ip != [0, 0, 0, 0]
+            {
+                return Some(ip);
+            }
+        }
+        None
+    }
+
     fn exec_net_ntp(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
-        let server_str = require_str_arg(req, "server_ip")?;
-        let server_ip = parse_ipv4_literal(server_str)
-            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?;
+        let configured_ntp = self.configured_ntp_server();
+        let explicit_ip = match optional_str_arg(req, "server_ip")? {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                parse_ipv4_literal(raw.trim())
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            _ => None,
+        };
         let server_port = match req.arg("server_port") {
             None | Some(Value::Null) => rustic_net::NTP_PORT,
             Some(Value::U64(p)) => u16::try_from(*p)
@@ -3007,10 +3197,33 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let server_ip = explicit_ip
+            .or(configured_ntp)
+            .or_else(|| {
+                net.info()
+                    .ok()
+                    .map(|i| i.gateway)
+                    .filter(|&g| g != [0, 0, 0, 0])
+            })
+            .unwrap_or(DEFAULT_DNS_SERVER_IP);
         let sample = net
             .ntp_query(server_ip, server_port)
             .map_err(ExecFailure::from_net)?;
 
+        let rtc_secs = current_rtc_unix_secs();
+        let offset_secs = if rtc_secs > 0 {
+            (sample.unix_secs as i64).saturating_sub(rtc_secs as i64)
+        } else {
+            0
+        };
+        self.ntp_synced = true;
+        self.ntp_offset_secs = offset_secs;
+        self.ntp_unix_secs = sample.unix_secs;
+
+        let server_str = format!(
+            "{}.{}.{}.{}",
+            server_ip[0], server_ip[1], server_ip[2], server_ip[3]
+        );
         let payload = Value::Map(vec![
             (String::from("unix_secs"), Value::U64(sample.unix_secs)),
             (
@@ -3021,6 +3234,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("stratum"),
                 Value::U64(u64::from(sample.stratum)),
             ),
+            (
+                String::from("ntp_offset_secs"),
+                Value::Str(format!("{offset_secs}")),
+            ),
+            (String::from("synced"), Value::Bool(true)),
         ]);
         Ok((None, payload, format!("ntp://{server_str}:{server_port}")))
     }
@@ -3957,6 +4175,17 @@ fn parse_protocol(raw: &str) -> Option<Protocol> {
         Some(Protocol::Https)
     } else {
         None
+    }
+}
+
+fn current_rtc_unix_secs() -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        rustic_sdk::runtime::time_wall_ns() / rustic_sdk::time::NANOS_PER_SEC
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        0
     }
 }
 
@@ -4928,6 +5157,8 @@ mod tests {
                 "clear_egress",
                 "list_egress",
                 "set_profile",
+                "set_static",
+                "dhcp",
                 "dns",
                 "https_get",
                 "https_post",
@@ -6899,6 +7130,7 @@ mod tests {
             fn info(&mut self) -> Result<NetInfo, NetCallError> {
                 Ok(NetInfo {
                     ip: [10, 0, 2, 15],
+                    netmask: [255, 255, 255, 0],
                     gateway: [10, 0, 2, 2],
                     dns_server: [10, 0, 2, 3],
                     mac: [0x52, 0x54, 0x00, 0xaa, 0xbb, 0x28],
@@ -7253,5 +7485,216 @@ mod tests {
                 .status
                 .is_err()
         );
+    }
+
+    #[test]
+    fn net_set_static_dhcp_and_sntp_persist_config_without_clobbering_profile() {
+        use crate::net_client::{HttpsResult, NetInfo, NtpTime};
+
+        struct StaticMockNet {
+            info: NetInfo,
+        }
+
+        impl NetBackend for StaticMockNet {
+            fn info(&mut self) -> Result<NetInfo, NetCallError> {
+                Ok(self.info)
+            }
+
+            fn set_static(
+                &mut self,
+                ip: [u8; 4],
+                netmask: [u8; 4],
+                gateway: [u8; 4],
+                dns_server: [u8; 4],
+            ) -> Result<NetInfo, NetCallError> {
+                self.info.ip = ip;
+                self.info.netmask = netmask;
+                self.info.gateway = gateway;
+                self.info.dns_server = dns_server;
+                self.info.dhcp_acquired = false;
+                Ok(self.info)
+            }
+
+            fn dhcp_renew(&mut self) -> Result<NetInfo, NetCallError> {
+                self.info.ip = [10, 0, 2, 15];
+                self.info.netmask = [255, 255, 255, 0];
+                self.info.gateway = [10, 0, 2, 2];
+                self.info.dns_server = [10, 0, 2, 3];
+                self.info.dhcp_acquired = true;
+                Ok(self.info)
+            }
+
+            fn set_trust(
+                &mut self,
+                ca_der: &[u8],
+                now_unix_secs: u64,
+            ) -> Result<(u64, u64), NetCallError> {
+                Ok((ca_der.len() as u64, now_unix_secs))
+            }
+
+            fn allow_egress(
+                &mut self,
+                _host: Option<&str>,
+                _protocol: Protocol,
+                _port: u16,
+                _ip: Option<[u8; 4]>,
+            ) -> Result<u64, NetCallError> {
+                self.info.rules += 1;
+                Ok(self.info.rules)
+            }
+
+            fn clear_egress(&mut self) -> Result<(), NetCallError> {
+                self.info.rules = 0;
+                Ok(())
+            }
+
+            fn dns_resolve(
+                &mut self,
+                _host: &str,
+                _dns_ip: [u8; 4],
+                _dns_port: u16,
+            ) -> Result<[u8; 4], NetCallError> {
+                Ok([93, 184, 216, 34])
+            }
+
+            fn https_request(
+                &mut self,
+                _method: HttpMethod,
+                _host: &str,
+                _ip: Option<[u8; 4]>,
+                _port: u16,
+                _path: &str,
+                _body: &[u8],
+            ) -> Result<HttpsResult, NetCallError> {
+                Ok(HttpsResult {
+                    status: 200,
+                    body: Vec::new(),
+                })
+            }
+
+            fn ntp_query(
+                &mut self,
+                _server_ip: [u8; 4],
+                _server_port: u16,
+            ) -> Result<NtpTime, NetCallError> {
+                Ok(NtpTime {
+                    unix_secs: 1_780_272_000,
+                    unix_nanos: 123_000_000,
+                    stratum: 2,
+                })
+            }
+        }
+
+        let mut engine = seeded_engine();
+        engine.attach_net(Box::new(StaticMockNet {
+            info: NetInfo {
+                mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+                ip: [10, 0, 2, 15],
+                netmask: [255, 255, 255, 0],
+                gateway: [10, 0, 2, 2],
+                dns_server: [10, 0, 2, 3],
+                rules: 0,
+                anchors: 0,
+                dhcp_acquired: true,
+            },
+        }));
+
+        // Apply profile first, then configure static IPv4 + custom DNS.
+        let prof = CallRequest {
+            service: String::from("net"),
+            action: String::from("set_profile"),
+            resource: String::from("service:net"),
+            args: vec![(String::from("profile"), Value::Str(String::from("strict")))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(ADMIN, &prof, 1).status, Ok(()));
+
+        let stat = CallRequest {
+            service: String::from("net"),
+            action: String::from("set_static"),
+            resource: String::from("service:net"),
+            args: vec![
+                (
+                    String::from("ip"),
+                    Value::Str(String::from("192.168.10.42")),
+                ),
+                (
+                    String::from("netmask"),
+                    Value::Str(String::from("255.255.255.0")),
+                ),
+                (
+                    String::from("gateway"),
+                    Value::Str(String::from("192.168.10.1")),
+                ),
+                (String::from("dns"), Value::Str(String::from("1.1.1.1"))),
+                (
+                    String::from("ntp_server"),
+                    Value::Str(String::from("192.168.10.1")),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        // Non-admin caller is denied.
+        assert_eq!(
+            engine.handle_call(AGENT, &stat, 2).status,
+            Err(RBusError::Denied)
+        );
+        let resp = engine.handle_call(ADMIN, &stat, 3);
+        assert_eq!(resp.status, Ok(()));
+        assert_eq!(
+            resp.payload.get("ip").and_then(Value::as_str),
+            Some("192.168.10.42")
+        );
+        assert_eq!(
+            resp.payload.get("dns").and_then(Value::as_str),
+            Some("1.1.1.1")
+        );
+
+        let cfg = String::from_utf8(engine.fs.read_file("/etc/net/config.cfg").unwrap()).unwrap();
+        assert!(cfg.contains("profile=strict"), "{cfg}");
+        assert!(cfg.contains("mode=static"), "{cfg}");
+        assert!(cfg.contains("ip=192.168.10.42"), "{cfg}");
+        assert!(cfg.contains("netmask=255.255.255.0"), "{cfg}");
+        assert!(cfg.contains("gateway=192.168.10.1"), "{cfg}");
+        assert!(cfg.contains("dns=1.1.1.1"), "{cfg}");
+        assert!(cfg.contains("ntp_server=192.168.10.1"), "{cfg}");
+
+        // Optional-server SNTP query defaults to configured ntp_server & updates ntp_synced.
+        let ntp = CallRequest {
+            service: String::from("net"),
+            action: String::from("ntp"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let ntp_resp = engine.handle_call(ADMIN, &ntp, 4);
+        assert_eq!(ntp_resp.status, Ok(()));
+        assert_eq!(
+            ntp_resp.payload.get("synced").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(engine.ntp_synced);
+        assert_eq!(engine.ntp_unix_secs, 1_780_272_000);
+
+        // Switching back to DHCP preserves profile and updates mode=dhcp.
+        let dhcp = CallRequest {
+            service: String::from("net"),
+            action: String::from("dhcp"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(ADMIN, &dhcp, 5).status, Ok(()));
+        let cfg2 = String::from_utf8(engine.fs.read_file("/etc/net/config.cfg").unwrap()).unwrap();
+        assert!(cfg2.contains("profile=strict"), "{cfg2}");
+        assert!(cfg2.contains("mode=dhcp"), "{cfg2}");
     }
 }

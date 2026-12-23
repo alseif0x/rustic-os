@@ -642,3 +642,122 @@ def build_live_image(mode="desktop", output_path=None):
     }
     output_path.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
     return output_path
+
+
+def sha256_file(path):
+    """Stream-hash a release artifact into a lowercase hex SHA-256 digest."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def format_sha256sums(entries):
+    """Format `(filename, sha256_hex)` pairs in standard GNU `sha256sum` format."""
+    return "".join(f"{digest}  {name}\n" for name, digest in entries)
+
+
+def verify_release_checksums(checksums_path):
+    """Independently verify every artifact listed in a `SHA256SUMS` file."""
+    sums_path = Path(checksums_path).resolve()
+    base_dir = sums_path.parent
+    verified = {}
+    for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2 or len(parts[0]) != 64:
+            raise ValueError(f"malformed SHA256SUMS line: {raw_line!r}")
+        expected, filename = parts[0].lower(), parts[1]
+        if "/" in filename or "\\" in filename or filename in (".", ".."):
+            raise ValueError(f"unsafe filename in SHA256SUMS: {filename!r}")
+        target = base_dir / filename
+        if not target.is_file():
+            raise FileNotFoundError(f"missing release artifact: {target}")
+        actual = sha256_file(target)
+        if actual != expected:
+            raise ValueError(
+                f"SHA-256 mismatch for {filename}: expected {expected}, got {actual}"
+            )
+        verified[filename] = actual
+    if not verified:
+        raise ValueError("SHA256SUMS contains no entries")
+    return verified
+
+
+def build_release_kit(version="v1.0", mode="desktop", output_dir=None):
+    """Build and verify the reproducible bare-metal Release Kit (`.iso`, `.img`, `SHA256SUMS`)."""
+    clean_ver = "".join(
+        ch for ch in str(version).strip() if ch.isalnum() or ch in (".", "-", "_")
+    )
+    if not clean_ver:
+        raise ValueError("release version must not be empty")
+
+    out_dir = Path(output_dir).resolve() if output_dir else (ROOT / "artifacts/release")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    iso_path = out_dir / f"rustic-os-{clean_ver}-x86_64.iso"
+    img_path = out_dir / f"rustic-os-{clean_ver}-x86_64.img"
+
+    build_bootable_iso(mode=mode, output_path=iso_path)
+    build_live_image(mode=mode, output_path=img_path)
+
+    iso_info = verify_bootable_iso(iso_path)
+    img_info = verify_gpt_image(img_path)
+
+    iso_sha = sha256_file(iso_path)
+    img_sha = sha256_file(img_path)
+    checksums_path = out_dir / "SHA256SUMS"
+    checksums_path.write_text(
+        format_sha256sums([(iso_path.name, iso_sha), (img_path.name, img_sha)]),
+        encoding="utf-8",
+    )
+    verify_release_checksums(checksums_path)
+
+    git_rev = "unknown"
+    try:
+        git_rev = (
+            subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=ROOT)
+            .decode("utf-8")
+            .strip()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        pass
+
+    manifest = {
+        "version": clean_ver,
+        "arch": "x86_64",
+        "mode": mode,
+        "git_commit": git_rev,
+        "artifacts": {
+            iso_path.name: {
+                "format": "uefi-el-torito-iso",
+                "bytes": iso_path.stat().st_size,
+                "sha256": iso_sha,
+                **iso_info,
+            },
+            img_path.name: {
+                "format": "uefi-gpt-raw-img",
+                "bytes": img_path.stat().st_size,
+                "sha256": img_sha,
+                **img_info,
+            },
+        },
+        "checksums_file": checksums_path.name,
+        "apps": sorted(_locate_standalone_bins().keys()),
+    }
+    manifest_path = out_dir / "release-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return {
+        "output_dir": str(out_dir),
+        "iso": str(iso_path),
+        "img": str(img_path),
+        "checksums": str(checksums_path),
+        "manifest": str(manifest_path),
+        "sha256": {iso_path.name: iso_sha, img_path.name: img_sha},
+    }

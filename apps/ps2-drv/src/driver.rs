@@ -12,16 +12,16 @@ use alloc::collections::VecDeque;
 use rustic_sdk::hw::{PS2_DATA_PORT, PS2_STATUS_PORT};
 use rustic_ui::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, InputEvent, Ps2Decoder,
-    Ps2MouseDecoder, REL_X, REL_Y,
+    Ps2MouseDecoder, REL_WHEEL, REL_X, REL_Y,
 };
 
 use crate::protocol::{
     CFG_IRQ1_ENABLE, CFG_IRQ12_ENABLE, CFG_PORT1_CLOCK_DISABLE, CFG_PORT1_TRANSLATION,
     CFG_PORT2_CLOCK_DISABLE, CMD_DISABLE_PORT1, CMD_DISABLE_PORT2, CMD_ENABLE_PORT1,
     CMD_ENABLE_PORT2, CMD_READ_CONFIG, CMD_TEST_PORT1, CMD_TEST_PORT2, CMD_WRITE_AUX,
-    CMD_WRITE_CONFIG, DEV_CMD_DISABLE_SCANNING, DEV_CMD_ENABLE_SCANNING, DEV_CMD_SET_DEFAULTS,
-    DEV_REPLY_ACK, InputWireEvent, MAX_EVENT_QUEUE, MAX_POLL_EVENTS, STATUS_AUXB, STATUS_IBF,
-    STATUS_OBF,
+    CMD_WRITE_CONFIG, DEV_CMD_DISABLE_SCANNING, DEV_CMD_ENABLE_SCANNING, DEV_CMD_GET_DEVICE_ID,
+    DEV_CMD_SET_DEFAULTS, DEV_CMD_SET_SAMPLE_RATE, DEV_ID_INTELLIMOUSE, DEV_REPLY_ACK,
+    InputWireEvent, MAX_EVENT_QUEUE, MAX_POLL_EVENTS, STATUS_AUXB, STATUS_IBF, STATUS_OBF,
 };
 
 const IO_POLL_BUDGET: usize = 8_192;
@@ -92,12 +92,19 @@ impl<IO: PortIo> Ps2Driver<IO> {
             false
         };
 
-        // Probe & enable Port 2 (PS/2 Auxiliary Mouse / Touchpad).
+        // Probe & enable Port 2 (PS/2 Auxiliary Mouse / Touchpad), attempting the
+        // Microsoft IntelliMouse magic-rate sequence (`200, 100, 80` -> `0xF2 == 0x03`)
+        // to activate 4-byte scroll-wheel packets while preserving 3-byte fallback.
+        let mut mouse = Ps2MouseDecoder::new();
         let has_mouse = if write_cmd(&mut io, CMD_TEST_PORT2).is_ok()
             && read_data_wait(&mut io) == Some(0x00)
         {
             let _ = write_cmd(&mut io, CMD_ENABLE_PORT2);
             let defaults_ok = send_aux_cmd(&mut io, DEV_CMD_SET_DEFAULTS) == Some(DEV_REPLY_ACK);
+            if probe_intellimouse(&mut io) {
+                mouse.set_intellimouse(true);
+                let _ = send_aux_cmd_arg(&mut io, DEV_CMD_SET_SAMPLE_RATE, 100);
+            }
             let enable_ok = send_aux_cmd(&mut io, DEV_CMD_ENABLE_SCANNING) == Some(DEV_REPLY_ACK);
             defaults_ok || enable_ok
         } else {
@@ -115,7 +122,7 @@ impl<IO: PortIo> Ps2Driver<IO> {
             has_keyboard,
             has_mouse,
             kbd: Ps2Decoder::new(),
-            mouse: Ps2MouseDecoder::new(),
+            mouse,
             prev_left: false,
             prev_right: false,
             prev_middle: false,
@@ -166,6 +173,10 @@ impl<IO: PortIo> Ps2Driver<IO> {
                     }
                     if pkt.dy != 0 {
                         self.push_event(InputWireEvent::new(EV_REL, REL_Y, pkt.dy as u32));
+                        emitted = true;
+                    }
+                    if pkt.dz != 0 {
+                        self.push_event(InputWireEvent::new(EV_REL, REL_WHEEL, pkt.dz as u32));
                         emitted = true;
                     }
                     if pkt.left != self.prev_left {
@@ -286,6 +297,23 @@ fn send_aux_cmd<IO: PortIo>(io: &mut IO, cmd: u8) -> Option<u8> {
     write_cmd(io, CMD_WRITE_AUX).ok()?;
     write_data(io, cmd).ok()?;
     read_data_wait(io)
+}
+
+fn send_aux_cmd_arg<IO: PortIo>(io: &mut IO, cmd: u8, arg: u8) -> bool {
+    send_aux_cmd(io, cmd) == Some(DEV_REPLY_ACK) && send_aux_cmd(io, arg) == Some(DEV_REPLY_ACK)
+}
+
+fn probe_intellimouse<IO: PortIo>(io: &mut IO) -> bool {
+    if !send_aux_cmd_arg(io, DEV_CMD_SET_SAMPLE_RATE, 200)
+        || !send_aux_cmd_arg(io, DEV_CMD_SET_SAMPLE_RATE, 100)
+        || !send_aux_cmd_arg(io, DEV_CMD_SET_SAMPLE_RATE, 80)
+    {
+        return false;
+    }
+    if send_aux_cmd(io, DEV_CMD_GET_DEVICE_ID) != Some(DEV_REPLY_ACK) {
+        return false;
+    }
+    read_data_wait(io) == Some(DEV_ID_INTELLIMOUSE)
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -424,6 +452,10 @@ mod tests {
 
     struct MockI8042 {
         floating: bool,
+        supports_intellimouse: bool,
+        intellimouse_active: bool,
+        expect_sample_rate: bool,
+        rate_history: [u8; 3],
         cfg: u8,
         expect_cfg_write: bool,
         expect_aux_write: bool,
@@ -434,11 +466,21 @@ mod tests {
         fn new() -> Self {
             Self {
                 floating: false,
+                supports_intellimouse: false,
+                intellimouse_active: false,
+                expect_sample_rate: false,
+                rate_history: [0; 3],
                 cfg: 0x47,
                 expect_cfg_write: false,
                 expect_aux_write: false,
                 out_fifo: VecDeque::new(),
             }
+        }
+
+        fn with_intellimouse() -> Self {
+            let mut m = Self::new();
+            m.supports_intellimouse = true;
+            m
         }
 
         fn push_kbd(&mut self, byte: u8) {
@@ -489,6 +531,22 @@ mod tests {
                     } else if self.expect_aux_write {
                         self.expect_aux_write = false;
                         self.out_fifo.push_back((DEV_REPLY_ACK, true));
+                        if self.expect_sample_rate {
+                            self.expect_sample_rate = false;
+                            self.rate_history = [self.rate_history[1], self.rate_history[2], value];
+                            if self.supports_intellimouse && self.rate_history == [200, 100, 80] {
+                                self.intellimouse_active = true;
+                            }
+                        } else if value == DEV_CMD_SET_SAMPLE_RATE {
+                            self.expect_sample_rate = true;
+                        } else if value == DEV_CMD_GET_DEVICE_ID {
+                            let id = if self.intellimouse_active {
+                                DEV_ID_INTELLIMOUSE
+                            } else {
+                                0x00
+                            };
+                            self.out_fifo.push_back((id, true));
+                        }
                     } else if value == DEV_CMD_ENABLE_SCANNING {
                         self.out_fifo.push_back((DEV_REPLY_ACK, false));
                     }
@@ -548,6 +606,38 @@ mod tests {
         let (evs, count) = drv.drain_events();
         assert_eq!(count, 2);
         assert_eq!(evs[0], InputWireEvent::new(EV_KEY, BTN_LEFT, 0));
+        assert_eq!(evs[1], InputWireEvent::new(EV_SYN, 0, 0));
+
+        drv.shutdown();
+    }
+
+    #[test]
+    fn enables_intellimouse_4byte_packets_and_emits_rel_wheel() {
+        let mut drv = Ps2Driver::open(MockI8042::with_intellimouse()).expect("open intellimouse");
+        assert!(drv.mouse.is_intellimouse());
+
+        // Scroll down (PS/2 z = +1 -> evdev REL_WHEEL = -1) + horizontal move dx = +4.
+        drv.io.push_mouse(0x08);
+        drv.io.push_mouse(4);
+        drv.io.push_mouse(0);
+        drv.io.push_mouse(1);
+        let (evs, count) = drv.drain_events();
+        assert_eq!(count, 3);
+        assert_eq!(evs[0], InputWireEvent::new(EV_REL, REL_X, 4));
+        assert_eq!(
+            evs[1],
+            InputWireEvent::new(EV_REL, REL_WHEEL, (-1i32) as u32)
+        );
+        assert_eq!(evs[2], InputWireEvent::new(EV_SYN, 0, 0));
+
+        // Scroll up (PS/2 z = -3 = 0xFD -> evdev REL_WHEEL = +3).
+        drv.io.push_mouse(0x08);
+        drv.io.push_mouse(0);
+        drv.io.push_mouse(0);
+        drv.io.push_mouse((-3i8) as u8);
+        let (evs, count) = drv.drain_events();
+        assert_eq!(count, 2);
+        assert_eq!(evs[0], InputWireEvent::new(EV_REL, REL_WHEEL, 3));
         assert_eq!(evs[1], InputWireEvent::new(EV_SYN, 0, 0));
 
         drv.shutdown();

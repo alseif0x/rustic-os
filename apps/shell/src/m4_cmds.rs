@@ -49,7 +49,7 @@ fn parse_port(raw: &str, label: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("{label}: invalid port '{raw}'"))
 }
 
-/// Executes `net <info|rules|profile|load-trust|allow|clear|dns|ntp|get|post> ...` over `RBus`.
+/// Executes `net <info|rules|profile|static|dhcp|load-trust|allow|clear|dns|ntp|get|post> ...` over `RBus`.
 pub fn cmd_net(
     args: &[String],
     rbus: &mut impl ShellRBus,
@@ -58,7 +58,7 @@ pub fn cmd_net(
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: net <info|rules|profile|load-trust|allow|clear|dns|ntp|get|post> ...",
+            "usage: net <info|rules|profile|static|dhcp|load-trust|allow|clear|dns|ntp|get|post> ...",
         ));
     };
     let rest = &args[1..];
@@ -85,6 +85,11 @@ pub fn cmd_net(
                 .get("ip")
                 .and_then(Value::as_str)
                 .unwrap_or("0.0.0.0");
+            let netmask = resp
+                .payload
+                .get("netmask")
+                .and_then(Value::as_str)
+                .unwrap_or("255.255.255.0");
             let gw = resp
                 .payload
                 .get("gateway")
@@ -116,8 +121,14 @@ pub fn cmd_net(
                 .get("anchors")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let ntp_synced = u8::from(
+                resp.payload
+                    .get("ntp_synced")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
             let line = format!(
-                "net ip={ip} gw={gw} dns={dns} mac={mac} dhcp={dhcp} rules={rules} anchors={anchors}\n"
+                "net ip={ip} gw={gw} dns={dns} mac={mac} dhcp={dhcp} rules={rules} anchors={anchors} mask={netmask} ntp={ntp_synced}\n"
             );
             out.extend_from_slice(line.as_bytes());
             Ok(())
@@ -200,6 +211,100 @@ pub fn cmd_net(
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let line = format!("net profile set to {profile} (rules={rules})\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "static" => {
+            if rest.len() < 4 || rest.len() > 5 {
+                return Err(String::from(
+                    "usage: net static <ip> <netmask> <gateway> <dns> [ntp_server]",
+                ));
+            }
+            let mut call_args = vec![
+                (String::from("ip"), Value::Str(rest[0].clone())),
+                (String::from("netmask"), Value::Str(rest[1].clone())),
+                (String::from("gateway"), Value::Str(rest[2].clone())),
+                (String::from("dns"), Value::Str(rest[3].clone())),
+            ];
+            if let Some(ntp) = rest.get(4) {
+                call_args.push((String::from("ntp_server"), Value::Str(ntp.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("set_static"),
+                resource: String::from("service:net"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net static: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net static: {}", call_error_detail(&resp, err)));
+            }
+            let ip = resp
+                .payload
+                .get("ip")
+                .and_then(Value::as_str)
+                .unwrap_or(&rest[0]);
+            let mask = resp
+                .payload
+                .get("netmask")
+                .and_then(Value::as_str)
+                .unwrap_or(&rest[1]);
+            let gw = resp
+                .payload
+                .get("gateway")
+                .and_then(Value::as_str)
+                .unwrap_or(&rest[2]);
+            let dns = resp
+                .payload
+                .get("dns")
+                .and_then(Value::as_str)
+                .unwrap_or(&rest[3]);
+            let line = format!("net static ip={ip} mask={mask} gw={gw} dns={dns} ok\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "dhcp" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: net dhcp"));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("dhcp"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net dhcp: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net dhcp: {}", call_error_detail(&resp, err)));
+            }
+            let ip = resp
+                .payload
+                .get("ip")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0");
+            let gw = resp
+                .payload
+                .get("gateway")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0");
+            let dns = resp
+                .payload
+                .get("dns")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0");
+            let dhcp = u8::from(
+                resp.payload
+                    .get("dhcp")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let line = format!("net dhcp ip={ip} gw={gw} dns={dns} dhcp={dhcp}\n");
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
@@ -1430,7 +1535,7 @@ mod tests {
         cmd_net(&[s("info")], &mut rbus, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "net ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 mac=52:54:00:12:34:56 dhcp=1 rules=2 anchors=3\n"
+            "net ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 mac=52:54:00:12:34:56 dhcp=1 rules=2 anchors=3 mask=255.255.255.0 ntp=0\n"
         );
 
         let mut out = Vec::new();

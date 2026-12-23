@@ -19,6 +19,8 @@ pub const OP_INFO: u64 = 7;
 pub const OP_EXIT: u64 = 8;
 pub const OP_NTP_QUERY: u64 = 9;
 pub const OP_LIST_EGRESS: u64 = 10;
+pub const OP_SET_STATIC: u64 = 11;
+pub const OP_DHCP_RENEW: u64 = 12;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -298,6 +300,13 @@ pub enum Request {
         out_offset: u64,
         out_cap: u64,
     },
+    SetStatic {
+        ip: [u8; 4],
+        netmask: [u8; 4],
+        gateway: [u8; 4],
+        dns: [u8; 4],
+    },
+    DhcpRenew,
 }
 
 impl Request {
@@ -379,6 +388,22 @@ impl Request {
                 out_offset,
                 out_cap,
             } => [OP_LIST_EGRESS, out_offset, out_cap, 0, 0, 0, 0, 0],
+            Self::SetStatic {
+                ip,
+                netmask,
+                gateway,
+                dns,
+            } => [
+                OP_SET_STATIC,
+                pack_ipv4(ip),
+                pack_ipv4(netmask),
+                pack_ipv4(gateway),
+                pack_ipv4(dns),
+                0,
+                0,
+                0,
+            ],
+            Self::DhcpRenew => [OP_DHCP_RENEW, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
     }
@@ -501,6 +526,25 @@ impl Request {
                 },
                 3,
             ),
+            OP_SET_STATIC => {
+                let ip = unpack_ipv4(words[1]).ok_or(WireError::Invalid)?;
+                let netmask = unpack_ipv4(words[2]).ok_or(WireError::Invalid)?;
+                let gateway = unpack_ipv4(words[3]).ok_or(WireError::Invalid)?;
+                let dns = unpack_ipv4(words[4]).ok_or(WireError::Invalid)?;
+                if ip == [0, 0, 0, 0] || netmask == [0, 0, 0, 0] {
+                    return Err(WireError::Invalid);
+                }
+                (
+                    Self::SetStatic {
+                        ip,
+                        netmask,
+                        gateway,
+                        dns,
+                    },
+                    5,
+                )
+            }
+            OP_DHCP_RENEW => (Self::DhcpRenew, 1),
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -631,9 +675,11 @@ impl Reply {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub const fn info(
         mac: [u8; 6],
         ip: [u8; 4],
+        netmask: [u8; 4],
         rules: u64,
         anchors: u64,
         gateway: [u8; 4],
@@ -647,7 +693,7 @@ impl Reply {
             w3: rules,
             w4: anchors,
             w5: pack_ipv4(gateway) | (pack_ipv4(dns_server) << 32),
-            w6: dhcp_acquired as u64,
+            w6: (dhcp_acquired as u64) | (pack_ipv4(netmask) << 32),
         }
     }
 
@@ -744,6 +790,13 @@ mod tests {
                 server_ip: [10, 0, 2, 2],
                 server_port: 123,
             },
+            Request::SetStatic {
+                ip: [192, 168, 1, 50],
+                netmask: [255, 255, 255, 0],
+                gateway: [192, 168, 1, 1],
+                dns: [1, 1, 1, 1],
+            },
+            Request::DhcpRenew,
         ];
 
         for req in cases {
@@ -762,6 +815,7 @@ mod tests {
             Reply::info(
                 [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
                 [10, 0, 2, 15],
+                [255, 255, 255, 0],
                 2,
                 1,
                 [10, 0, 2, 2],

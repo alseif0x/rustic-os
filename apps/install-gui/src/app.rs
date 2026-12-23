@@ -31,6 +31,11 @@ pub const NODE_BTN_TZ_BASE: u64 = 40;
 pub const NODE_BTN_NET_PUBLIC: u64 = 50;
 pub const NODE_BTN_NET_OFFLINE: u64 = 51;
 pub const NODE_BTN_NET_TEST: u64 = 52;
+pub const NODE_BTN_NET_STATIC_MODE: u64 = 53;
+pub const NODE_INPUT_NET_IP: u64 = 54;
+pub const NODE_INPUT_NET_MASK: u64 = 55;
+pub const NODE_INPUT_NET_GW: u64 = 56;
+pub const NODE_INPUT_NET_DNS: u64 = 57;
 
 pub const NODE_BTN_AUDIO_TEST: u64 = 60;
 pub const NODE_BTN_PROFILE_FULL: u64 = 61;
@@ -115,6 +120,11 @@ pub struct WizardState {
     pub theme: String,
     pub tz_index: usize,
     pub net_profile: String,
+    pub net_mode: String,
+    pub static_ip: String,
+    pub static_netmask: String,
+    pub static_gateway: String,
+    pub static_dns: String,
     pub net_status: String,
     pub display_info: String,
     pub net_drv: String,
@@ -148,6 +158,11 @@ impl Default for WizardState {
             theme: String::from("dark"),
             tz_index: 1, // Europe/Madrid by default when Spanish is selected
             net_profile: String::from("public_dhcp"),
+            net_mode: String::from("dhcp"),
+            static_ip: String::from("192.168.1.50"),
+            static_netmask: String::from("255.255.255.0"),
+            static_gateway: String::from("192.168.1.1"),
+            static_dns: String::from("1.1.1.1"),
             net_status: String::from("Checking network..."),
             display_info: String::from("1280x800@32 GOP"),
             net_drv: String::from("none"),
@@ -226,6 +241,11 @@ impl WizardState {
             timezone: String::from(tz.id),
             tz_offset_min: tz.offset_min,
             net_profile: self.net_profile.clone(),
+            net_mode: self.net_mode.clone(),
+            static_ip: self.static_ip.clone(),
+            static_netmask: self.static_netmask.clone(),
+            static_gateway: self.static_gateway.clone(),
+            static_dns: self.static_dns.clone(),
             hostname: self.hostname.clone(),
             username: self.username.clone(),
             profile: self.profile.clone(),
@@ -677,6 +697,49 @@ fn handle_event(
         (NODE_BTN_NET_TEST, "click") => {
             refresh_net_status(bus, state);
             state.status_line = state.net_status.clone();
+        }
+        (NODE_BTN_NET_STATIC_MODE, "click") => {
+            state.net_mode = if state.net_mode == "static" {
+                String::from("dhcp")
+            } else {
+                String::from("static")
+            };
+            state.status_line = String::from(if state.net_mode == "static" {
+                tr(
+                    state.lang,
+                    "Modo IPv4: Estática + DNS personalizado",
+                    "IPv4 mode: Static + Custom DNS",
+                )
+            } else {
+                tr(
+                    state.lang,
+                    "Modo IPv4: DHCP automático",
+                    "IPv4 mode: Automatic DHCP",
+                )
+            });
+        }
+        (NODE_INPUT_NET_IP, "focus" | "click") => state.focused_input = NODE_INPUT_NET_IP,
+        (NODE_INPUT_NET_IP, "set_value") => {
+            state.focused_input = NODE_INPUT_NET_IP;
+            state.static_ip = String::from(arg);
+        }
+        (NODE_INPUT_NET_IP, "submit") => state.focused_input = NODE_INPUT_NET_MASK,
+        (NODE_INPUT_NET_MASK, "focus" | "click") => state.focused_input = NODE_INPUT_NET_MASK,
+        (NODE_INPUT_NET_MASK, "set_value") => {
+            state.focused_input = NODE_INPUT_NET_MASK;
+            state.static_netmask = String::from(arg);
+        }
+        (NODE_INPUT_NET_MASK, "submit") => state.focused_input = NODE_INPUT_NET_GW,
+        (NODE_INPUT_NET_GW, "focus" | "click") => state.focused_input = NODE_INPUT_NET_GW,
+        (NODE_INPUT_NET_GW, "set_value") => {
+            state.focused_input = NODE_INPUT_NET_GW;
+            state.static_gateway = String::from(arg);
+        }
+        (NODE_INPUT_NET_GW, "submit") => state.focused_input = NODE_INPUT_NET_DNS,
+        (NODE_INPUT_NET_DNS, "focus" | "click") => state.focused_input = NODE_INPUT_NET_DNS,
+        (NODE_INPUT_NET_DNS, "set_value") => {
+            state.focused_input = NODE_INPUT_NET_DNS;
+            state.static_dns = String::from(arg);
         }
         (NODE_BTN_AUDIO_TEST, "click") => {
             let res = bus.call(&rbus_req(
