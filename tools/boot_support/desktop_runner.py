@@ -682,6 +682,29 @@ class DesktopFixtureApp:
                 ["Content-Type: application/json"],
                 b'{"engine":"RusticWebV2","vals":[1,2,3]}',
             )
+        if method == "GET" and route == "/m22":
+            html = (
+                "<!DOCTYPE html><html><head><title>Browser v3</title><style>"
+                ":root { --accent: #38bdf8; --card-bg: #1e293b; }"
+                ".grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }"
+                ".card { background: var(--card-bg); color: var(--accent); border-radius: 8px; padding: 4px; }"
+                "</style></head><body>"
+                "<div class=\"grid\">"
+                "<div id=\"g1\" class=\"card\">Col1</div>"
+                "<div id=\"g2\" class=\"card\">Col2</div>"
+                "<div id=\"g3\" class=\"card\">Row2</div>"
+                "</div>"
+                "<p id=\"ls_out\" class=\"init\">pending</p>"
+                "<script>"
+                "localStorage.setItem(\"m22\", \"polish\");"
+                "const el = document.getElementById(\"ls_out\");"
+                "el.classList.add(\"ready\");"
+                "el.classList.toggle(\"init\");"
+                "el.textContent = localStorage.getItem(\"m22\") + \":\" + el.classList.contains(\"ready\") + \":\" + el.className;"
+                "</script>"
+                "</body></html>"
+            )
+            return "200 OK", ["Content-Type: text/html; charset=utf-8"], html.encode("utf-8")
         if method == "GET" and route == "/w1":
             return "200 OK", ["Content-Type: text/html; charset=utf-8"], W1_HTML.encode("utf-8")
         if method == "GET" and route == "/w2":
@@ -2061,6 +2084,93 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         deadline,
     )
     checks["m19_branch_guard_merge_ok"] = True
+
+    # --- M22: Browser v3 (CSS Grid, custom vars, localStorage, classList), Session Lock + /vault Keyring, Theme & Toast Notifications ---
+    m22_start = shell.run_command(
+        f"browse {BROWSER_TAB_GUEST_PATH} bg=1 mode=interactive "
+        f"url=https://fixture.rustic.test:{ports['valid']}/m22 ip=10.0.2.2",
+        deadline,
+    )
+    m22_match = _TAB_START_RE.search(m22_start)
+    if not m22_match:
+        raise RuntimeError(f"M22 browser-tab launch failed:\n{m22_start}")
+    m22_pid = int(m22_match.group("pid"))
+    m22_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["pid"] == m22_pid for w in wins),
+        "M22 Browser v3 window",
+        deadline,
+    )
+    m22_win = next(w for w in m22_wins if w["pid"] == m22_pid)
+    m22_nodes, _ = _wait_for_tree(
+        shell,
+        m22_win["id"],
+        lambda nodes: (
+            any(n["name"] == "g1" for n in nodes)
+            and any(n["name"] == "g2" for n in nodes)
+            and any(n["name"] == "g3" for n in nodes)
+            and any(n["name"] == "ls_out" and "polish:true:ready" in n["text"] for n in nodes)
+        ),
+        "M22 Browser v3 CSS Grid + localStorage + classList",
+        deadline,
+    )
+    g1 = next(n for n in m22_nodes if n["name"] == "g1")
+    g2 = next(n for n in m22_nodes if n["name"] == "g2")
+    g3 = next(n for n in m22_nodes if n["name"] == "g3")
+    if g1["y"] != g2["y"] or g2["x"] <= g1["x"] or g3["y"] <= g1["y"]:
+        raise RuntimeError(f"M22 CSS Grid geometry mismatch: g1={g1} g2={g2} g3={g3}")
+    shell.run_command(f"ui action {m22_win['id']} 0 close", deadline)
+    m22_wait = shell.run_command(f"wait {m22_pid}", deadline)
+    if f"pid={m22_pid} exited (code=0)" not in m22_wait:
+        raise RuntimeError(f"M22 browser-tab did not exit cleanly:\n{m22_wait}")
+    checks["m22_browser_v3_ok"] = True
+
+    # Session lock/unlock bound to /vault + per-app encrypted keyring.
+    s_lock1 = shell.run_command("session lock", deadline)
+    if "session locked=1 vault_unlocked=0" not in s_lock1:
+        raise RuntimeError(f"M22 session lock failed:\n{s_lock1}")
+    kr_denied1 = shell.run_command("keyring set browser api_token tok-42", deadline)
+    if "session_locked" not in kr_denied1 and "denied" not in kr_denied1.lower():
+        raise RuntimeError(f"M22 locked keyring was not refused:\n{kr_denied1}")
+    s_bad = shell.run_command("session unlock wrong-pass", deadline)
+    if "invalid_passphrase" not in s_bad and "denied" not in s_bad.lower():
+        raise RuntimeError(f"M22 wrong session passphrase was not refused:\n{s_bad}")
+    s_open = shell.run_command("session unlock rustic-m15-key!", deadline)
+    if "session locked=0 vault_unlocked=1" not in s_open:
+        raise RuntimeError(f"M22 session unlock failed:\n{s_open}")
+    kr_set = shell.run_command("keyring set browser api_token tok-42", deadline)
+    if "keyring set browser/api_token count=1" not in kr_set:
+        raise RuntimeError(f"M22 keyring set failed:\n{kr_set}")
+    kr_get = shell.run_command("keyring get browser api_token", deadline)
+    if "browser/api_token=tok-42" not in kr_get:
+        raise RuntimeError(f"M22 keyring get mismatch:\n{kr_get}")
+    kr_list = shell.run_command("keyring list browser", deadline)
+    if "browser/api_token" not in kr_list:
+        raise RuntimeError(f"M22 keyring list missing key:\n{kr_list}")
+    shell.run_command("session lock", deadline)
+    kr_denied2 = shell.run_command("keyring get browser api_token", deadline)
+    if "session_locked" not in kr_denied2 and "denied" not in kr_denied2.lower():
+        raise RuntimeError(f"M22 re-locked keyring was not refused:\n{kr_denied2}")
+    checks["m22_keyring_session_ok"] = True
+
+    # Persistent dark/light theme + on-screen desktop toast notifications.
+    th_light = shell.run_command("ui theme light", deadline)
+    if "theme=light blits=" not in th_light:
+        raise RuntimeError(f"M22 ui theme light failed:\n{th_light}")
+    cfg_light = shell.run_command("cat /etc/settings.cfg", deadline)
+    if "theme=light" not in cfg_light:
+        raise RuntimeError(f"M22 /etc/settings.cfg missing light theme:\n{cfg_light}")
+    notif_out = shell.run_command("ui notify RusticOS M22-Polish-Ready", deadline)
+    if "notify id=" not in notif_out or "active=" not in notif_out:
+        raise RuntimeError(f"M22 ui notify failed:\n{notif_out}")
+    th_dark = shell.run_command("ui theme dark", deadline)
+    if "theme=dark blits=" not in th_dark:
+        raise RuntimeError(f"M22 ui theme dark failed:\n{th_dark}")
+    cfg_dark = shell.run_command("cat /etc/settings.cfg", deadline)
+    if "theme=dark" not in cfg_dark:
+        raise RuntimeError(f"M22 /etc/settings.cfg missing dark theme:\n{cfg_dark}")
+    shell.run_command("ui notify", deadline)
+    checks["m22_theme_notify_ok"] = True
 
     shell.run_command("net clear", deadline)
     shell.run_command(

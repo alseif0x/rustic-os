@@ -18,6 +18,7 @@ pub mod ipv6;
 pub mod ntp;
 pub mod policy;
 pub mod stack;
+pub mod ws;
 
 pub use crate::cookie::{Cookie, CookieJar, MAX_COOKIE_FIELD_BYTES, MAX_COOKIES};
 
@@ -63,3 +64,7 @@ pub use crate::ntp::{
 };
 pub use crate::policy::{EgressPolicy, EgressRule, Protocol};
 pub use crate::stack::{NetConfig, NetStack, TcpConnId, TcpState};
+pub use crate::ws::{
+    MAX_WS_PAYLOAD, WS_GUID, WsError, WsFrame, WsOpcode, base64_encode, build_upgrade_request,
+    compute_accept_key, decode_frame, encode_client_frame, sha1_digest, verify_upgrade_response,
+};

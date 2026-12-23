@@ -27,6 +27,7 @@ use crate::ai_ops::register_m19_schemas;
 use crate::audio_client::{AudioBackend, AudioCallError};
 use crate::branch::BranchManager;
 use crate::index::WorkspaceIndex;
+use crate::keyring::register_m22_schemas;
 use crate::llm_client::LlmBackend;
 use crate::net_client::{NetBackend, NetCallError};
 use crate::ui_client::{UiBackend, UiCallError, UiNode, UiSceneCmd};
@@ -745,6 +746,30 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     "Optional layout name: 'us' or 'es' (omit to query active layout)",
                 )],
             },
+            ActionDesc {
+                name: String::from("theme"),
+                description: String::from(
+                    "Switch or query desktop visual theme ('dark' or 'light'), persisted to /etc/settings.cfg",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![param(
+                    "mode",
+                    ParamType::Str,
+                    false,
+                    "Optional theme: 'dark' or 'light' (omit to query)",
+                )],
+            },
+            ActionDesc {
+                name: String::from("notify"),
+                description: String::from(
+                    "Push an on-screen desktop toast notification (empty clears all)",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("title", ParamType::Str, false, "Notification title"),
+                    param("body", ParamType::Str, false, "Notification body"),
+                ],
+            },
         ],
     });
 
@@ -833,6 +858,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     });
 
     register_m19_schemas(&mut registry);
+    register_m22_schemas(&mut registry);
 
     registry
 }
@@ -896,12 +922,14 @@ pub struct BrokerEngine<F: BrokerFs> {
     audit_dir_ready: bool,
     pkg_manager: PkgManager,
     net: Option<Box<dyn NetBackend>>,
-    ui: Option<Box<dyn UiBackend>>,
+    pub(crate) ui: Option<Box<dyn UiBackend>>,
     audio: Option<Box<dyn AudioBackend>>,
     pub(crate) llm: Option<Box<dyn LlmBackend>>,
     pub(crate) branches: BranchManager,
     pub(crate) index: WorkspaceIndex,
     pub(crate) workflows: WorkflowManager,
+    pub(crate) session_locked: bool,
+    pub(crate) theme: String,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -930,6 +958,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             branches: BranchManager::new(),
             index: WorkspaceIndex::new(),
             workflows: WorkflowManager::new(),
+            session_locked: false,
+            theme: String::from("dark"),
         }
     }
 
@@ -1481,6 +1511,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "clipboard_get") => self.exec_ui_clipboard_get(),
             ("ui", "present_surface") => self.exec_ui_present_surface(caller, req),
             ("ui", "keymap") => self.exec_ui_keymap(req),
+            ("ui", "theme") => self.exec_ui_theme(req),
+            ("ui", "notify") => self.exec_ui_notify(req),
+            ("keyring", "set") => self.exec_keyring_set(req),
+            ("keyring", "get") => self.exec_keyring_get(req),
+            ("keyring", "list") => self.exec_keyring_list(req),
+            ("keyring", "delete") => self.exec_keyring_delete(req),
+            ("session", "status") => self.exec_session_status(),
+            ("session", "lock") => self.exec_session_lock(),
+            ("session", "unlock") => self.exec_session_unlock(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "tone") => self.exec_audio_tone(req),
@@ -3344,7 +3383,7 @@ impl ExecFailure {
         Self::with_detail(err.rbus_error, err.detail)
     }
 
-    fn from_ui(err: UiCallError) -> Self {
+    pub(crate) fn from_ui(err: UiCallError) -> Self {
         Self::with_detail(err.rbus_error, err.detail)
     }
 
@@ -3857,6 +3896,16 @@ fn resolve_scope(
                 ))
             }
         },
+        "keyring" => Ok((
+            ResourceScope::Service(String::from("keyring")),
+            String::from("service:keyring"),
+            String::new(),
+        )),
+        "session" => Ok((
+            ResourceScope::Service(String::from("session")),
+            String::from("service:session"),
+            String::new(),
+        )),
         _ => Err(RBusError::NotFound),
     }
 }
@@ -4326,7 +4375,7 @@ mod tests {
             reg.list_services(),
             vec![
                 "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
-                "llm", "workflow"
+                "llm", "workflow", "keyring", "session"
             ]
         );
 
@@ -4419,6 +4468,8 @@ mod tests {
                 "clipboard_get",
                 "present_surface",
                 "keymap",
+                "theme",
+                "notify",
             ]
         );
 

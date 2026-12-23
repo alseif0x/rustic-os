@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CSS color parsing, stylesheet parsing, selector matching, and style cascade.
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -68,8 +69,16 @@ impl Edges {
 pub enum DisplayMode {
     Block,
     Flex,
+    Grid,
     Inline,
     None,
+}
+
+/// Single column track specification parsed from `grid-template-columns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridTrack {
+    Px(u32),
+    Fr(u32),
 }
 
 /// CSS `flex-direction` axis orientation.
@@ -105,6 +114,8 @@ pub struct ComputedStyle {
     pub justify_content: JustifyContent,
     pub align_items: AlignItems,
     pub gap: u32,
+    pub grid_columns: Vec<GridTrack>,
+    pub border_radius: u32,
     pub color: Rgba,
     pub bg_color: Option<Rgba>,
     pub border_color: Option<Rgba>,
@@ -342,6 +353,7 @@ pub fn compute_style(
         return style;
     }
 
+    let custom_vars = collect_custom_properties(dom, node_id, sheet);
     let mut matched: Vec<MatchedRule<'_>> = Vec::new();
     for (order, rule) in sheet.rules.iter().enumerate() {
         let mut best_spec: Option<Specificity> = None;
@@ -365,17 +377,105 @@ pub fn compute_style(
 
     for rule in matched {
         for decl in rule.declarations {
-            apply_declaration(&mut style, decl);
+            apply_declaration(&mut style, decl, &custom_vars);
         }
     }
 
     if let Some(inline_css) = dom.attr(node_id, "style") {
         for decl in parse_declarations(inline_css) {
-            apply_declaration(&mut style, &decl);
+            apply_declaration(&mut style, &decl, &custom_vars);
         }
     }
 
     style
+}
+
+fn collect_custom_properties(
+    dom: &Dom,
+    node_id: NodeId,
+    sheet: &StyleSheet,
+) -> BTreeMap<String, String> {
+    let mut chain = Vec::new();
+    let mut cur = Some(node_id);
+    while let Some(id) = cur {
+        chain.push(id);
+        cur = dom.get(id).and_then(|n| n.parent);
+    }
+    chain.reverse();
+
+    let mut vars = BTreeMap::new();
+    for id in chain {
+        if !matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Element(_))) {
+            continue;
+        }
+        let mut matched: Vec<MatchedRule<'_>> = Vec::new();
+        for (order, rule) in sheet.rules.iter().enumerate() {
+            let mut best_spec: Option<Specificity> = None;
+            for selector in &rule.selectors {
+                if selector.matches(dom, id) {
+                    let spec = selector.specificity();
+                    if best_spec.is_none_or(|prev| spec > prev) {
+                        best_spec = Some(spec);
+                    }
+                }
+            }
+            if let Some(specificity) = best_spec {
+                matched.push(MatchedRule {
+                    specificity,
+                    order,
+                    declarations: &rule.declarations,
+                });
+            }
+        }
+        matched.sort_by_key(|r| (r.specificity, r.order));
+        for rule in matched {
+            for decl in rule.declarations {
+                if decl.property.starts_with("--") {
+                    vars.insert(
+                        decl.property.clone(),
+                        strip_important(&decl.value).to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(inline_css) = dom.attr(id, "style") {
+            for decl in parse_declarations(inline_css) {
+                if decl.property.starts_with("--") {
+                    vars.insert(decl.property, strip_important(&decl.value).to_string());
+                }
+            }
+        }
+    }
+    vars
+}
+
+fn resolve_css_vars(raw: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::from(raw);
+    for _ in 0..4 {
+        let Some(start) = out.find("var(") else {
+            break;
+        };
+        let rest = &out[start + 4..];
+        let Some(rel_end) = rest.find(')') else {
+            break;
+        };
+        let inner = rest[..rel_end].trim();
+        let (var_name, fallback) = match inner.split_once(',') {
+            Some((name, fb)) => (name.trim(), Some(fb.trim())),
+            None => (inner, None),
+        };
+        let replacement = vars
+            .get(var_name)
+            .map(String::as_str)
+            .or(fallback)
+            .unwrap_or("");
+        let mut next = String::with_capacity(out.len());
+        next.push_str(&out[..start]);
+        next.push_str(replacement);
+        next.push_str(&rest[rel_end + 1..]);
+        out = next;
+    }
+    out
 }
 
 type Specificity = (u32, u32, u32);
@@ -393,6 +493,8 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
         justify_content: JustifyContent::FlexStart,
         align_items: AlignItems::Stretch,
         gap: 0,
+        grid_columns: Vec::new(),
+        border_radius: 0,
         color: parent_color,
         bg_color: None,
         border_color: None,
@@ -529,8 +631,16 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
     style
 }
 
-fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration) {
-    let raw_val = strip_important(&decl.value);
+fn apply_declaration(
+    style: &mut ComputedStyle,
+    decl: &Declaration,
+    vars: &BTreeMap<String, String>,
+) {
+    if decl.property.starts_with("--") {
+        return;
+    }
+    let expanded = resolve_css_vars(strip_important(&decl.value), vars);
+    let raw_val = expanded.trim();
     match decl.property.as_str() {
         "color" => {
             if let Some(c) = parse_color(raw_val) {
@@ -638,10 +748,24 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration) {
             let lower = raw_val.to_ascii_lowercase();
             match lower.as_str() {
                 "flex" | "inline-flex" => style.display = DisplayMode::Flex,
-                "block" | "grid" | "list-item" => style.display = DisplayMode::Block,
+                "grid" | "inline-grid" => style.display = DisplayMode::Grid,
+                "block" | "list-item" => style.display = DisplayMode::Block,
                 "inline" | "inline-block" => style.display = DisplayMode::Inline,
                 "none" => style.display = DisplayMode::None,
                 _ => {}
+            }
+        }
+        "grid-template-columns" => {
+            let tracks = parse_grid_template_columns(raw_val);
+            if !tracks.is_empty() {
+                style.grid_columns = tracks;
+            }
+        }
+        "border-radius" => {
+            if let Some(first_tok) = raw_val.split_whitespace().next()
+                && let Some(px) = parse_px_nonneg(first_tok)
+            {
+                style.border_radius = px.min(32);
             }
         }
         "flex-direction" => {
@@ -753,6 +877,13 @@ fn parse_simple_selector(input: &str) -> Option<SimpleSelector> {
     if input == "*" {
         return Some(SimpleSelector {
             tag: None,
+            id: None,
+            classes: Vec::new(),
+        });
+    }
+    if input.eq_ignore_ascii_case(":root") {
+        return Some(SimpleSelector {
+            tag: Some(String::from("html")),
             id: None,
             classes: Vec::new(),
         });
@@ -1024,6 +1155,44 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
     while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
         *pos += 1;
     }
+}
+
+fn parse_grid_template_columns(raw: &str) -> Vec<GridTrack> {
+    let mut tracks = Vec::new();
+    let trimmed = raw.trim();
+    // Handle `repeat(N, <track>)` cleanly.
+    if let Some(rest) = trimmed
+        .strip_prefix("repeat(")
+        .and_then(|s| s.strip_suffix(')'))
+        && let Some((cnt_s, track_s)) = rest.split_once(',')
+        && let Ok(cnt) = cnt_s.trim().parse::<usize>()
+        && let Some(track) = parse_single_grid_track(track_s.trim())
+    {
+        for _ in 0..cnt.clamp(1, 16) {
+            tracks.push(track);
+        }
+        return tracks;
+    }
+    for tok in trimmed.split_whitespace().take(16) {
+        if let Some(t) = parse_single_grid_track(tok) {
+            tracks.push(t);
+        }
+    }
+    tracks
+}
+
+fn parse_single_grid_track(tok: &str) -> Option<GridTrack> {
+    if let Some(num) = strip_suffix_ci(tok, "fr") {
+        let n = num.trim().split('.').next()?.parse::<u32>().ok()?;
+        return Some(GridTrack::Fr(n.max(1)));
+    }
+    if let Some(px) = parse_px_nonneg(tok) {
+        return Some(GridTrack::Px(px.max(1)));
+    }
+    if tok.eq_ignore_ascii_case("auto") {
+        return Some(GridTrack::Fr(1));
+    }
+    None
 }
 
 fn skip_balanced_braces(bytes: &[u8], pos: &mut usize) {

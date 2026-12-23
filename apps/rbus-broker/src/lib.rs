@@ -11,6 +11,7 @@ pub mod audio_client;
 pub mod branch;
 pub mod engine;
 pub mod index;
+pub mod keyring;
 pub mod llm_client;
 pub mod net_client;
 pub mod server;

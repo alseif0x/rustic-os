@@ -555,6 +555,51 @@ impl<S: BlitSink> CompositorService<S> {
                 };
                 Reply::list_ok(code, 0)
             }
+            Request::SetTheme { mode } => {
+                match mode {
+                    0 => {}
+                    1 => {
+                        self.desktop.set_theme(rustic_ui::ThemeMode::Dark);
+                        self.render_and_blit();
+                    }
+                    2 => {
+                        self.desktop.set_theme(rustic_ui::ThemeMode::Light);
+                        self.render_and_blit();
+                    }
+                    _ => return Reply::error(UI_STATUS_INVALID),
+                }
+                let code = match self.desktop.theme() {
+                    rustic_ui::ThemeMode::Dark => 1,
+                    rustic_ui::ThemeMode::Light => 2,
+                };
+                Reply::list_ok(code, self.blits)
+            }
+            Request::Notify { in_offset, in_len } => {
+                if in_len == 0 {
+                    self.desktop.clear_notifications();
+                    self.render_and_blit();
+                    return Reply::list_ok(0, self.blits);
+                }
+                if in_len > 512 {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let Ok(raw) = core::str::from_utf8(&buf[start..start + len]) else {
+                    return Reply::error(UI_STATUS_INVALID);
+                };
+                let (title, body) = raw.split_once('\n').unwrap_or((raw, ""));
+                let id = self
+                    .desktop
+                    .push_notification(String::from(title), String::from(body));
+                self.render_and_blit();
+                Reply::list_ok(id, self.desktop.notifications().len() as u64)
+            }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }

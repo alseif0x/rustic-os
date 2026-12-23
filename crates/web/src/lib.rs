@@ -28,8 +28,8 @@ pub mod svg;
 pub mod url;
 
 pub use crate::css::{
-    AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, JustifyContent, Rgba, StyleSheet,
-    compute_style, parse_color,
+    AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, GridTrack, JustifyContent, Rgba,
+    StyleSheet, compute_style, parse_color,
 };
 pub use crate::dom::{Dom, DomNode, ElementData, NodeId, NodeKind};
 pub use crate::engine::{ClickOutcome, WebPage, WebSemanticNode};

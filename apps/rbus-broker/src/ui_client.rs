@@ -208,6 +208,18 @@ pub trait UiBackend {
         argb_bytes: &[u8],
     ) -> Result<u64, UiCallError>;
     fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError>;
+    fn theme(&mut self, mode: Option<&str>) -> Result<(String, u64), UiCallError> {
+        let name = match mode {
+            None => String::from("dark"),
+            Some(s) if s.eq_ignore_ascii_case("dark") => String::from("dark"),
+            Some(s) if s.eq_ignore_ascii_case("light") => String::from("light"),
+            Some(_) => return Err(UiCallError::new(RBusError::Invalid, "invalid_theme")),
+        };
+        Ok((name, 0))
+    }
+    fn notify(&mut self, _title: &str, _body: &str) -> Result<(u64, u64), UiCallError> {
+        Ok((1, 1))
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -230,6 +242,8 @@ pub const UI_OP_CLIPBOARD_SET: u64 = 16;
 pub const UI_OP_CLIPBOARD_GET: u64 = 17;
 pub const UI_OP_PRESENT_SURFACE: u64 = 18;
 pub const UI_OP_SET_KEYMAP: u64 = 19;
+pub const UI_OP_SET_THEME: u64 = 20;
+pub const UI_OP_NOTIFY: u64 = 21;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -1239,6 +1253,48 @@ mod guest {
                 2 => Ok(String::from("es")),
                 _ => Err(UiCallError::new(RBusError::Io, "ipc_protocol")),
             }
+        }
+
+        fn theme(&mut self, mode: Option<&str>) -> Result<(String, u64), UiCallError> {
+            let code = match mode {
+                None => 0,
+                Some(s) if s.eq_ignore_ascii_case("dark") => 1,
+                Some(s) if s.eq_ignore_ascii_case("light") => 2,
+                Some(_) => return Err(UiCallError::new(RBusError::Invalid, "invalid_theme")),
+            };
+            let reply = self.rpc([UI_OP_SET_THEME, code, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            let name = match reply[1] {
+                1 => String::from("dark"),
+                2 => String::from("light"),
+                _ => return Err(UiCallError::new(RBusError::Io, "ipc_protocol")),
+            };
+            Ok((name, reply[2]))
+        }
+
+        fn notify(&mut self, title: &str, body: &str) -> Result<(u64, u64), UiCallError> {
+            let (in_off, in_len) = if !title.is_empty() || !body.is_empty() {
+                let mut payload = Vec::with_capacity(title.len() + 1 + body.len());
+                payload.extend_from_slice(title.as_bytes());
+                payload.push(b'\n');
+                payload.extend_from_slice(body.as_bytes());
+                if payload.len() > 512 {
+                    return Err(UiCallError::new(RBusError::TooLarge, "notify_too_large"));
+                }
+                self.write_in(&payload)?
+            } else {
+                (0, 0)
+            };
+            let reply = self.rpc(
+                [UI_OP_NOTIFY, in_off, in_len, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            Ok((reply[1], reply[2]))
         }
     }
 

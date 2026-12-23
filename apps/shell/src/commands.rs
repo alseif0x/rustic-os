@@ -8,7 +8,7 @@ use rustic_sdk::abi::{runtime, supervisor};
 use crate::{
     fs_cmds::{self, ExecVmoBundle, ShellVfs, resolve_path},
     jobs::{self, JobTable},
-    m4_cmds, m5_cmds, m19_cmds, m21_cmds,
+    m4_cmds, m5_cmds, m19_cmds, m21_cmds, m22_cmds,
     parser::{self, CommandLine, OutputRedirect, Stage},
     rbus_cmds::{self, ShellRBus},
 };
@@ -630,6 +630,14 @@ fn execute_stage(
         }
         "workflow" => {
             m19_cmds::cmd_workflow(&state.cwd, args, rbus, out)?;
+            Ok(false)
+        }
+        "session" => {
+            m22_cmds::cmd_session(args, rbus, out)?;
+            Ok(false)
+        }
+        "keyring" => {
+            m22_cmds::cmd_keyring(args, rbus, out)?;
             Ok(false)
         }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
