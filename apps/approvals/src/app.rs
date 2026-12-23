@@ -22,8 +22,12 @@ const NODE_APPROVE_BASE: u64 = 100;
 const NODE_DENY_BASE: u64 = 200;
 const NODE_DIFF_BASE: u64 = 300;
 const NODE_ROLLBACK_BASE: u64 = 400;
-const MAX_VISIBLE_ROWS: usize = 5;
-const MAX_VISIBLE_SNAPS: usize = 4;
+const NODE_BR_DIFF_BASE: u64 = 500;
+const NODE_BR_MERGE_BASE: u64 = 600;
+const NODE_BR_DISCARD_BASE: u64 = 700;
+const MAX_VISIBLE_ROWS: usize = 3;
+const MAX_VISIBLE_BRANCHES: usize = 3;
+const MAX_VISIBLE_SNAPS: usize = 3;
 
 const BG_COLOR: u32 = 0xFF14_1923;
 const HEADER_BG: u32 = 0xFF1F_2937;
@@ -123,10 +127,19 @@ struct ApprovalItem {
     resource: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BranchItem {
+    name: String,
+    owner_pid: u64,
+    changes: u64,
+    conflicts: u64,
+}
+
 struct GuardState {
     client_w: u32,
     client_h: u32,
     items: Vec<ApprovalItem>,
+    branches: Vec<BranchItem>,
     snapshots: Vec<String>,
     diff_summary: String,
     status_line: String,
@@ -139,9 +152,12 @@ impl GuardState {
             client_w,
             client_h,
             items: Vec::new(),
+            branches: Vec::new(),
             snapshots: Vec::new(),
-            diff_summary: String::from("Select [Diff] on any snapshot to inspect changes"),
-            status_line: String::from("Monitoring ADR-0002 approval queue"),
+            diff_summary: String::from(
+                "Select [Diff] on any branch or snapshot to inspect changes",
+            ),
+            status_line: String::from("Monitoring ADR-0002 approvals & CoW branches"),
             decisions: 0,
         }
     }
@@ -190,12 +206,157 @@ impl GuardState {
         }
         let pending_count = parsed.iter().filter(|i| i.state == "pending").count();
         self.items = parsed;
+        self.refresh_branches(bus);
         self.refresh_snapshots(bus);
         self.status_line = format!(
-            "{pending_count} pending, {} tickets, {} snapshots",
-            self.items.len(),
+            "{pending_count} pending, {} branches, {} snapshots",
+            self.branches.len(),
             self.snapshots.len()
         );
+    }
+
+    fn refresh_branches(&mut self, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("branch"),
+            action: String::from("list"),
+            resource: String::from("/work"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            return;
+        };
+        if resp.status.is_err() {
+            return;
+        }
+        let mut open = Vec::new();
+        if let Some(list) = resp.payload.get("branches").and_then(Value::as_list) {
+            for item in list {
+                let state = item.get("state").and_then(Value::as_str).unwrap_or("");
+                if state != "open" {
+                    continue;
+                }
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                open.push(BranchItem {
+                    name: String::from(name),
+                    owner_pid: item.get("owner_pid").and_then(Value::as_u64).unwrap_or(0),
+                    changes: item.get("changes").and_then(Value::as_u64).unwrap_or(0),
+                    conflicts: item.get("conflicts").and_then(Value::as_u64).unwrap_or(0),
+                });
+                if open.len() >= MAX_VISIBLE_BRANCHES {
+                    break;
+                }
+            }
+        }
+        self.branches = open;
+    }
+
+    fn inspect_branch_diff(&mut self, branch: &str, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("branch"),
+            action: String::from("diff"),
+            resource: String::from("/work"),
+            args: vec![(String::from("branch"), Value::Str(String::from(branch)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let conflicts = resp
+                    .payload
+                    .get("conflicts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut parts = Vec::new();
+                if let Some(entries) = resp.payload.get("entries").and_then(Value::as_list) {
+                    for entry in entries.iter().take(4) {
+                        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("chg");
+                        let path = entry.get("path").and_then(Value::as_str).unwrap_or("?");
+                        let conf = entry
+                            .get("conflict")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if conf {
+                            parts.push(format!("{kind}!{path}"));
+                        } else {
+                            parts.push(format!("{kind} {path}"));
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    self.diff_summary = format!("branch {branch}: clean (0 changes)");
+                } else {
+                    self.diff_summary = format!(
+                        "branch {branch} (conflicts={conflicts}): {}",
+                        parts.join(", ")
+                    );
+                }
+                self.status_line = format!("Inspected branch {branch} (conflicts={conflicts})");
+            }
+            _ => {
+                self.diff_summary = format!("branch {branch}: diff failed");
+            }
+        }
+    }
+
+    fn merge_branch(&mut self, branch: &str, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("branch"),
+            action: String::from("merge"),
+            resource: String::from("service:branch"),
+            args: vec![(String::from("branch"), Value::Str(String::from(branch)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let applied = resp
+                    .payload
+                    .get("applied")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.decisions += 1;
+                self.refresh(bus);
+                self.diff_summary = format!("Merged branch {branch} ({applied} files applied)");
+                self.status_line = format!("Merged branch {branch}");
+            }
+            Ok(resp) if resp.status == Err(RBusError::Conflict) => {
+                self.diff_summary = format!("Merge blocked: branch {branch} has live conflict");
+                self.status_line = format!("Conflict on branch {branch}");
+            }
+            _ => {
+                self.status_line = format!("Failed to merge branch {branch}");
+            }
+        }
+    }
+
+    fn discard_branch(&mut self, branch: &str, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("branch"),
+            action: String::from("discard"),
+            resource: String::from("/work"),
+            args: vec![(String::from("branch"), Value::Str(String::from(branch)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.decisions += 1;
+                self.refresh(bus);
+                self.diff_summary = format!("Discarded branch {branch} (live /work untouched)");
+                self.status_line = format!("Discarded branch {branch}");
+            }
+            _ => {
+                self.status_line = format!("Failed to discard branch {branch}");
+            }
+        }
     }
 
     fn refresh_snapshots(&mut self, bus: &mut impl GuardBus) {
@@ -326,7 +487,8 @@ impl GuardState {
 
         let refresh_x = w.saturating_sub(86);
         let mut row_nodes = Vec::new();
-        let snap_section_y = h.saturating_sub(176).max(160);
+        let branch_section_y = 136u64;
+        let snap_section_y = h.saturating_sub(148).max(branch_section_y + 106);
 
         if self.items.is_empty() {
             cmds.push(cmd_text(
@@ -337,8 +499,8 @@ impl GuardState {
             ));
         } else {
             for (idx, item) in self.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
-                let y = 42 + (idx as u64) * 32;
-                if y + 28 > snap_section_y.saturating_sub(8) {
+                let y = 42 + (idx as u64) * 30;
+                if y + 26 > branch_section_y.saturating_sub(6) {
                     break;
                 }
                 cmds.push(cmd_rect(
@@ -396,6 +558,86 @@ impl GuardState {
                         Vec::new(),
                     ));
                 }
+            }
+        }
+
+        // Ephemeral CoW Sandbox Branches (1-Click Diff, Merge & Discard)
+        cmds.push(cmd_rect("fill_rect", 0, branch_section_y, w, 22, HEADER_BG));
+        cmds.push(cmd_text(
+            10,
+            branch_section_y + 3,
+            TEXT_PRIMARY,
+            "CoW Sandbox Branches (Diff / Merge / Discard)",
+        ));
+        if self.branches.is_empty() {
+            cmds.push(cmd_text(
+                14,
+                branch_section_y + 28,
+                TEXT_MUTED,
+                "No open agent sandbox branches.",
+            ));
+        } else {
+            for (idx, br) in self.branches.iter().take(MAX_VISIBLE_BRANCHES).enumerate() {
+                let y = branch_section_y + 26 + (idx as u64) * 26;
+                if y + 22 > snap_section_y.saturating_sub(4) {
+                    break;
+                }
+                cmds.push(cmd_rect(
+                    "fill_rect",
+                    8,
+                    y,
+                    w.saturating_sub(16),
+                    22,
+                    ROW_BG,
+                ));
+                let label = format!("{} ({} chg, {} conf)", br.name, br.changes, br.conflicts);
+                let max_ch = (w.saturating_sub(232) / 8).max(10) as usize;
+                let clip: String = label.chars().take(max_ch).collect();
+                cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, &clip));
+
+                let diff_id = NODE_BR_DIFF_BASE + idx as u64;
+                let merge_id = NODE_BR_MERGE_BASE + idx as u64;
+                let disc_id = NODE_BR_DISCARD_BASE + idx as u64;
+                let diff_x = w.saturating_sub(212);
+                let merge_x = w.saturating_sub(152);
+                let disc_x = w.saturating_sub(84);
+                cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 54, 20, REFRESH_BG));
+                cmds.push(cmd_text(diff_x + 10, y + 3, TEXT_PRIMARY, "Diff"));
+                cmds.push(cmd_rect("fill_rect", merge_x, y + 1, 62, 20, APPROVE_BG));
+                cmds.push(cmd_text(merge_x + 10, y + 3, TEXT_PRIMARY, "Merge"));
+                cmds.push(cmd_rect("fill_rect", disc_x, y + 1, 72, 20, DENY_BG));
+                cmds.push(cmd_text(disc_x + 8, y + 3, TEXT_PRIMARY, "Discard"));
+
+                child_ids.push(Value::U64(diff_id));
+                child_ids.push(Value::U64(merge_id));
+                child_ids.push(Value::U64(disc_id));
+                row_nodes.push(make_node(
+                    diff_id,
+                    "button",
+                    &format!("br_diff_{}", br.name),
+                    "Diff",
+                    (diff_x, y + 1, 54, 20),
+                    &["focus", "click"],
+                    Vec::new(),
+                ));
+                row_nodes.push(make_node(
+                    merge_id,
+                    "button",
+                    &format!("br_merge_{}", br.name),
+                    "Merge",
+                    (merge_x, y + 1, 62, 20),
+                    &["focus", "click"],
+                    Vec::new(),
+                ));
+                row_nodes.push(make_node(
+                    disc_id,
+                    "button",
+                    &format!("br_discard_{}", br.name),
+                    "Discard",
+                    (disc_x, y + 1, 72, 20),
+                    &["focus", "click"],
+                    Vec::new(),
+                ));
             }
         }
 
@@ -580,9 +822,12 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             idle_polls += 1;
             if idle_polls.is_multiple_of(15) {
                 let prev_items = state.items.clone();
+                let prev_branches = state.branches.clone();
                 let prev_snaps = state.snapshots.clone();
                 state.refresh(bus);
-                if (state.items != prev_items || state.snapshots != prev_snaps)
+                if (state.items != prev_items
+                    || state.branches != prev_branches
+                    || state.snapshots != prev_snaps)
                     && push_scene(window_id, &state, bus).is_err()
                 {
                     break;
@@ -653,6 +898,27 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                     let idx = (node_id - NODE_ROLLBACK_BASE) as usize;
                     if let Some(snap) = state.snapshots.get(idx).cloned() {
                         state.rollback_snapshot(&snap, bus);
+                    }
+                } else if (NODE_BR_DIFF_BASE..NODE_BR_DIFF_BASE + MAX_VISIBLE_BRANCHES as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_BR_DIFF_BASE) as usize;
+                    if let Some(name) = state.branches.get(idx).map(|b| b.name.clone()) {
+                        state.inspect_branch_diff(&name, bus);
+                    }
+                } else if (NODE_BR_MERGE_BASE..NODE_BR_MERGE_BASE + MAX_VISIBLE_BRANCHES as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_BR_MERGE_BASE) as usize;
+                    if let Some(name) = state.branches.get(idx).map(|b| b.name.clone()) {
+                        state.merge_branch(&name, bus);
+                    }
+                } else if (NODE_BR_DISCARD_BASE..NODE_BR_DISCARD_BASE + MAX_VISIBLE_BRANCHES as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_BR_DISCARD_BASE) as usize;
+                    if let Some(name) = state.branches.get(idx).map(|b| b.name.clone()) {
+                        state.discard_branch(&name, bus);
                     }
                 }
                 let _ = push_scene(window_id, &state, bus);

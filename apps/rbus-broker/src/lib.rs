@@ -6,11 +6,16 @@
 
 extern crate alloc;
 
+pub mod ai_ops;
 pub mod audio_client;
+pub mod branch;
 pub mod engine;
+pub mod index;
+pub mod llm_client;
 pub mod net_client;
 pub mod server;
 pub mod ui_client;
+pub mod workflow;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use server::run;

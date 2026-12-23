@@ -2,13 +2,13 @@
 
 # Current Work State
 
-Updated 2026-12-22. Replace this checkpoint rather than appending historical logs.
+Updated 2026-12-23. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 (`M0`–`M17` Merged on `main`; **`M18` Atomic A/B Self-Updating OS, Ed25519-Signed HTTPS Package Repository & External App SDK Complete — Full M0–M18 Roadmap Complete**)
+## Active Checkpoint — Architecture v2 (`M0`–`M18` Merged on `main`; **`M19` AI-Native Depth — Ephemeral CoW Agent Branches, Zero-TCP `vsock` LLM Bridge, Live Workspace Indexer & Workflows Complete**)
 
-- **Merged baseline:** `main` at `254d48e` (PR #134 merged 2026-12-22, 2/2 green on GitHub Actions CI) containing Architecture v2 `M0`–`M17`.
-- **Active branch:** `feat/m18-ab-updates-sdk`
-- **Active milestone:** **M18 — Atomic A/B CoW Self-Updating OS, Ed25519-Signed HTTPS Package Repository (`pkg repo-list`/`fetch`/`upgrade`/`slots`/`health-confirm`/`slot-rollback`), and Standalone External App SDK (`sdk-template/` + `tools/rustic_sdk_cli.py`)** implemented and verified live in `-smp 2` UEFI QEMU (`mode=net`) and standalone external compilation with **48 original Apache-2.0 workspace packages** and zero new third-party dependencies; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md).
+- **Merged baseline:** `main` at `dae98cd` (PR #135 merged 2026-12-22, 2/2 green on GitHub Actions CI) containing Architecture v2 `M0`–`M18`.
+- **Active branch:** `feat/m19-ai-native-depth`
+- **Active milestone:** **M19 — AI-Native OS Depth** (ephemeral per-agent CoW sandbox branches with live conflict detection & 1-click Agent Guard Diff/Merge/Discard, zero-TCP local host LLM bridge over isolated Ring-3 `virtio-vsock-drv`, live TF-IDF workspace indexer strictly excluding `/vault`, and declarative event triggers + bounded multi-step branch plans) implemented and verified live in `-smp 2` UEFI QEMU (`mode=desktop` + `mode=rbus`) with **48 original Apache-2.0 workspace packages** and zero new third-party dependencies; see [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md).
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -191,7 +191,13 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
 - **Observed local M18 checks — Atomic A/B Self-Updating OS, Signed HTTPS Package Repository & External App SDK (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4, OpenSSL 3.5.5):**
   - **M18.1 (Ed25519-Signed HTTPS Repository & Atomic A/B CoW System Slots):** Added pure `#![no_std]` `#![forbid(unsafe_code)]` `crates/pkg/src/{repo.rs, slots.rs}` (`RUSTREPO1` Ed25519-signed repository index + SHA-256 verification, persistent `/etc/sys/slots.meta` A/B slot state machine with O(1) `RusticFS` CoW rollback snapshots & health confirmation), added `repo-sign` & `pkg-verify` to `tools/mkfs`, wired `pkg.{repo_list, fetch, slots, upgrade, health_confirm, slot_rollback}` in `apps/rbus-broker` and `apps/shell`, and verified live over TLS 1.3 in `-smp 2` UEFI QEMU `mode=net` (`11.2s`: tampered index rejected with `invalid_signature`, signed repo listed, `sys-update 0.2.0` fetched & verified, A -> B upgrade verified, simulated health-failure rollback B -> A verified, re-upgrade + `health-confirm` persisted and verified by host `rustic-mkfs fsck` + `/etc/sys/slots.meta` + `/etc/sys/release.txt` oracle, zero leaked frames).
   - **M18.2 (Standalone External App SDK):** Created `sdk-template/` (`Cargo.toml.tmpl`, `.cargo/config.toml.tmpl`, `rustic-app.ld`, `src/main.rs.tmpl`, `README.md`) and `tools/rustic_sdk_cli.py` (`new`, `build`, `pack`, `verify`), verified end-to-end in `tools/tests/test_sdk_cli.py` scaffolding, compiling (`x86_64-unknown-none` static ELF64), Ed25519-signing, verifying, and tamper-rejecting an external app completely outside the RusticOS monorepo.
+  - Remote GitHub Actions CI on M18 (PR #135): passed 2/2 (`check` 1m57s, `boot` 10m46s on Ubuntu 24.04 `-smp 2`, all 26 scenarios) and merged into `main` (`dae98cd`).
+- **Observed local M19 checks — AI-Native OS Depth (Ubuntu 26.04, QEMU 10.2.1 `-smp 2`, OVMF 2025.11-3ubuntu7.4, OpenSSL 3.5.5):**
+  - **M19.1 (Ephemeral Per-Agent CoW Sandbox Branches & Agent Guard Merge/Discard):** Added pure `#![no_std]` `#![forbid(unsafe_code)]` `apps/rbus-broker/src/{branch.rs, ai_ops.rs}` (`branch.{create, list, read, write, delete, diff, merge, discard}`) capturing O(1) `RusticFS` base snapshots, staging agent writes/deletes in isolated overlays without mutating live `/work`, enforcing optimistic version conflict refusal on concurrent human edits, performing atomic pre-merge-snapshotted admin merges, and exposing 1-click `[Diff]`, `[Merge]`, and `[Discard]` buttons in graphical Agent Guard (`/bin/approvals.elf`).
+  - **M19.2 (Live Workspace Full-Text Indexer with Strict `/vault` Privacy):** Added pure `#![no_std]` `#![forbid(unsafe_code)]` `apps/rbus-broker/src/index.rs` (`index.{rebuild, search, stats}`) with TF-IDF ranking, scope confinement, automatic incremental updates across `vfs.write`/`vfs.unlink`/`branch.merge`/`snap.rollback`, and strict exclusion of `/vault` and `/var/vault.rfsenc` even while unlocked.
+  - **M19.3 (Zero-TCP Local Host LLM Bridge over Ring-3 `virtio-vsock-drv`):** Added `apps/rbus-broker/src/llm_client.rs` (`llm.{info, complete}`, `broker.attach_llm`), multiport channel discrimination in `apps/virtio-vsock-drv/src/driver.rs`, `start_llm_bridge` in `apps/supervisor/src/services.rs`, `vsock://local` + `index.search`/`branch.write` tools in `/bin/assistant.elf`, and `LocalVsockLlmBridge` in `tools/boot_support/{desktop_runner.py, gui_launcher.py}`.
+  - **M19.4 (Declarative Event Triggers & Bounded Multi-Step Branch Plans):** Added pure `#![no_std]` `#![forbid(unsafe_code)]` `apps/rbus-broker/src/workflow.rs` (`workflow.{add_rule, del_rule, list, events, run_plan}`) and shell commands (`apps/shell/src/m19_cmds.rs`: `branch`, `index`, `llm`, `workflow`).
 
 ## Next Phase
 
-- Merge M18 (`feat/m18-ab-updates-sdk`) once remote CI passes — completing the entire **M0–M18** RusticOS Architecture v2 roadmap!
+- Merge M19 (`feat/m19-ai-native-depth`), then proceed in order through **M20** (Real Bare-Metal Hardware & Kernel A/B Watchdog + IOMMU VT-d), **M21** (WASM/WASI-over-RBus Runtime & Third-Party Ecosystem), and **M22** (Browser v3, Login Keyring & Desktop Polish).

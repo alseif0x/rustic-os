@@ -182,6 +182,7 @@ mod guest {
     use super::*;
     use crate::audio_client::AudioDriverClient;
     use crate::engine::BOOT_GEN;
+    use crate::llm_client::VsockLlmClient;
     use crate::net_client::NetSrvClient;
     use crate::ui_client::CompositorClient;
     use alloc::{boxed::Box, string::String, vec, vec::Vec};
@@ -585,6 +586,8 @@ mod guest {
             handle_attach_ui(engine, caller, &call_req, tick)
         } else if call_req.service == "broker" && call_req.action == "attach_audio" {
             handle_attach_audio(engine, caller, &call_req, tick)
+        } else if call_req.service == "broker" && call_req.action == "attach_llm" {
+            handle_attach_llm(engine, caller, &call_req, tick)
         } else {
             engine.handle_call(caller, &call_req, tick)
         };
@@ -800,6 +803,73 @@ mod guest {
             }
         }
     }
+
+    fn handle_attach_llm<F: BrokerFs>(
+        engine: &mut BrokerEngine<F>,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> CallResponse {
+        if !caller.is_admin {
+            let audit_seq =
+                engine.record_llm_attach(caller, AuditOutcome::Denied, "admin_required", tick);
+            return CallResponse {
+                status: Err(RBusError::Denied),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("error"),
+                    Value::Str(String::from("admin_required")),
+                )]),
+                audit_seq,
+            };
+        }
+
+        let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
+            let audit_seq =
+                engine.record_llm_attach(caller, AuditOutcome::Error, "missing_endpoint", tick);
+            return CallResponse {
+                status: Err(RBusError::Invalid),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("error"),
+                    Value::Str(String::from("missing_endpoint")),
+                )]),
+                audit_seq,
+            };
+        };
+        let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
+
+        match VsockLlmClient::connect(endpoint_token, expected_pid) {
+            Ok(client) => {
+                engine.attach_llm(Box::new(client));
+                let audit_seq =
+                    engine.record_llm_attach(caller, AuditOutcome::Allowed, "attached", tick);
+                CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("attached"), Value::Bool(true))]),
+                    audit_seq,
+                }
+            }
+            Err(err) => {
+                let audit_seq = engine.record_llm_attach(
+                    caller,
+                    AuditOutcome::from_error(err.rbus_error),
+                    err.detail,
+                    tick,
+                );
+                CallResponse {
+                    status: Err(err.rbus_error),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("error"),
+                        Value::Str(String::from(err.detail)),
+                    )]),
+                    audit_seq,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -850,13 +920,14 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(list_reply.status, Ok(()));
-        assert_eq!(list_reply.value0, 8);
+        assert_eq!(list_reply.value0, 12);
         let services =
             decode_service_list(&vmo[..list_reply.bytes_written as usize]).expect("decode list");
         assert_eq!(
             services,
             vec![
-                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio"
+                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
+                "llm", "workflow"
             ]
         );
 

@@ -403,6 +403,8 @@ def run(
             extra_storage = (
                 nvme_runner.nvme_storage_args(fat_disk_path) if fat_disk_path is not None else []
             )
+            llm_sock = temp_root / "llm.sock"
+            llm_bridge = desktop_runner.LocalVsockLlmBridge(llm_sock, upstream_url=llm_url)
             command = (
                 [
                     "qemu-system-x86_64",
@@ -440,6 +442,7 @@ def run(
                 + net_runner.virtio_net_and_rng_args()
                 + desktop_runner.virtio_input_args()
                 + desktop_runner.virtio_sound_args()
+                + desktop_runner.virtio_llm_socket_args(llm_sock)
             )
 
             if backend == "vnc":
@@ -515,6 +518,8 @@ def run(
                         process.kill()
                         process.wait()
         finally:
+            if "llm_bridge" in locals():
+                llm_bridge.close()
             valid_srv.close()
 
     return 0

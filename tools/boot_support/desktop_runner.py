@@ -134,6 +134,117 @@ def virtio_sound_args():
     ]
 
 
+def virtio_llm_socket_args(sock_path):
+    """Modern VirtIO 1.0 PCI serial port (`max_ports=2`) bridged to host AF_UNIX LLM socket."""
+    return [
+        "-chardev",
+        f"socket,id=llm0,path={sock_path},server=on,wait=off",
+        "-device",
+        "virtio-serial-pci,max_ports=2,disable-legacy=on,disable-modern=off,vectors=0",
+        "-device",
+        "virtconsole,chardev=llm0",
+    ]
+
+
+class LocalVsockLlmBridge:
+    """Host AF_UNIX bridge answering guest zero-TCP `virtio-vsock` LLM JSON lines."""
+
+    def __init__(self, sock_path, *, upstream_url=None):
+        self.sock_path = str(sock_path)
+        self.upstream_url = upstream_url
+        self.requests = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=1.5)
+
+    def _reply_for(self, raw_line):
+        self.requests.append(raw_line)
+        if self.upstream_url:
+            import urllib.request
+
+            req = urllib.request.Request(
+                self.upstream_url,
+                data=raw_line.encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    body = resp.read().decode("utf-8", errors="replace").replace("\n", " ").strip()
+                    if body:
+                        return body
+            except Exception as err:
+                return json.dumps(
+                    {"choices": [{"message": {"role": "assistant", "content": f"vsock-upstream-err: {err}"}}]},
+                    separators=(",", ":"),
+                )
+        return json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "vsock-m19-ok: local host LLM bridge active",
+                        }
+                    }
+                ]
+            },
+            separators=(",", ":"),
+        )
+
+    def _serve(self):
+        sock = None
+        while not self._stop.is_set():
+            if sock is None:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    s.settimeout(0.2)
+                    s.connect(self.sock_path)
+                    s.setblocking(False)
+                    sock = s
+                    buf = bytearray()
+                except OSError:
+                    s.close()
+                    time.sleep(0.05)
+                    continue
+            try:
+                readable, _, _ = select.select([sock], [], [], 0.05)
+                if not readable:
+                    continue
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sock.close()
+                    sock = None
+                    continue
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    line = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+                    del buf[: nl + 1]
+                    if not line:
+                        continue
+                    reply = self._reply_for(line)
+                    sock.sendall((reply + "\n").encode("utf-8"))
+            except OSError:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 def pixel_to_tablet_abs(px, py, fb_w, fb_h):
     """Convert screen pixel `(px, py)` on `fb_w x fb_h` to virtio-tablet-pci `0..=32767`."""
     abs_x = max(0, min(32767, int(round(px * 32767 / max(1, fb_w - 1)))))
@@ -1809,6 +1920,148 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         raise RuntimeError(f"M17 browser-tab exit failed:\n{m17_wait}")
     checks["m17_browser_v2_ok"] = True
 
+    # M19: Live Workspace Indexer (+ strict /vault exclusion), zero-TCP vsock LLM bridge,
+    # declarative workflow triggers & bounded branch plans, and CoW sandbox branches with
+    # conflict detection + 1-click Agent Guard visual Diff / Merge / Discard!
+    idx_reb = shell.run_command("index rebuild /work", deadline)
+    if "index rebuilt path=/work" not in idx_reb or "vault_excluded=1" not in idx_reb:
+        raise RuntimeError(f"M19 index rebuild failed:\n{idx_reb}")
+    idx_welcome = shell.run_command("index search Welcome /work", deadline)
+    if "/work/welcome.txt" not in idx_welcome:
+        raise RuntimeError(f"M19 index search missed welcome.txt:\n{idx_welcome}")
+    # Unlock /vault, store a unique secret phrase, rebuild /, and verify zero leakage into search index.
+    shell.run_command("vault unlock rustic-m15-key!", deadline)
+    shell.run_command("echo m19vaultsecret777 > /vault/m19.txt", deadline)
+    shell.run_command("index rebuild /", deadline)
+    idx_vault = shell.run_command("index search m19vaultsecret777 /", deadline)
+    if "hits=0" not in idx_vault:
+        raise RuntimeError(f"M19 index leaked /vault secret:\n{idx_vault}")
+    shell.run_command("vault lock", deadline)
+    checks["m19_index_vault_privacy_ok"] = True
+
+    # M19.2: Zero-TCP local host LLM bridge over isolated Ring-3 virtio-vsock-drv.
+    llm_info = shell.run_command("llm info", deadline)
+    if "attached=1 connected=1" not in llm_info:
+        raise RuntimeError(f"M19 vsock LLM bridge not attached/connected:\n{llm_info}")
+    llm_ask = shell.run_command("llm ask hello-m19-vsock", deadline)
+    if "transport=vsock" not in llm_ask or "vsock-m19-ok" not in llm_ask:
+        raise RuntimeError(f"M19 vsock LLM completion failed:\n{llm_ask}")
+    checks["m19_vsock_llm_ok"] = True
+
+    # M19.3: Declarative workflow triggers + bounded multi-step CoW branch plan.
+    shell.run_command("mkdir /work/inbox", deadline)
+    wf_add = shell.run_command("workflow add-rule inbox-watch /work/inbox stage inbox-auto", deadline)
+    if "workflow rule inbox-watch added" not in wf_add:
+        raise RuntimeError(f"M19 workflow add-rule failed:\n{wf_add}")
+    shell.run_command("rbus write /work/inbox/item.txt hello-inbox", deadline)
+    wf_ev = shell.run_command("workflow events", deadline)
+    if "[trigger] inbox-watch /work/inbox/item.txt" not in wf_ev:
+        raise RuntimeError(f"M19 workflow trigger did not fire:\n{wf_ev}")
+    wf_live = shell.run_command("cat /work/.wf-inbox-watch.txt", deadline)
+    if "not found" not in wf_live.lower() and "error" not in wf_live.lower():
+        raise RuntimeError(f"M19 workflow trigger mutated live /work prematurely:\n{wf_live}")
+    shell.run_command("branch discard inbox-auto", deadline)
+    wf_plan = shell.run_command(
+        "workflow run-plan doc-plan plan-br Welcome /work/plan_out.txt planned-note",
+        deadline,
+    )
+    if "plan doc-plan branch=plan-br steps=3 changes=1" not in wf_plan:
+        raise RuntimeError(f"M19 workflow run-plan failed:\n{wf_plan}")
+    shell.run_command("branch discard plan-br", deadline)
+    checks["m19_workflow_ok"] = True
+
+    # M19.4: Ephemeral CoW sandbox branches, live human conflict refusal, and 1-click Agent Guard
+    # Diff + Merge + Discard!
+    shell.run_command("branch create ai-draft /work", deadline)
+    shell.run_command("branch write ai-draft /work/draft_m19.txt nebula-m19-merged", deadline)
+    br_read = shell.run_command("branch read ai-draft /work/draft_m19.txt", deadline)
+    if "source=staged" not in br_read or "nebula-m19-merged" not in br_read:
+        raise RuntimeError(f"M19 branch overlay read failed:\n{br_read}")
+    live_before = shell.run_command("cat /work/draft_m19.txt", deadline)
+    if "nebula-m19-merged" in live_before:
+        raise RuntimeError(f"M19 staged branch leaked into live /work before merge:\n{live_before}")
+
+    # Create a second branch whose file is concurrently modified by a human -> conflict refusal.
+    shell.run_command("rbus write /work/conf.txt v1", deadline)
+    shell.run_command("branch create ai-conflict /work", deadline)
+    shell.run_command("branch write ai-conflict /work/conf.txt agent-stale", deadline)
+    shell.run_command("rbus write /work/conf.txt human-v2", deadline)
+    br_conf_diff = shell.run_command("branch diff ai-conflict", deadline)
+    if "conflicts=1" not in br_conf_diff:
+        raise RuntimeError(f"M19 branch diff missed live human conflict:\n{br_conf_diff}")
+    br_conf_merge = shell.run_command("branch merge ai-conflict", deadline)
+    if "conflict" not in br_conf_merge.lower():
+        raise RuntimeError(f"M19 branch merge did not refuse conflicted branch:\n{br_conf_merge}")
+
+    # Open Agent Guard via taskbar [Guard], inspect diff & 1-click Merge ai-draft, and Discard ai-conflict.
+    qmp.click(324, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    m19_guard_wins, _ = _wait_for_windows(
+        shell,
+        lambda wins: any(w["title"] == "Agent Guard" for w in wins),
+        "M19 Agent Guard spawn for CoW branches",
+        deadline,
+    )
+    m19_guard_win = next(w for w in m19_guard_wins if w["title"] == "Agent Guard")
+    m19_guard_nodes, _ = _wait_for_tree(
+        shell,
+        m19_guard_win["id"],
+        lambda nodes: (
+            any(n["name"] == "br_diff_ai-draft" for n in nodes)
+            and any(n["name"] == "br_merge_ai-draft" for n in nodes)
+            and any(n["name"] == "br_discard_ai-conflict" for n in nodes)
+        ),
+        "M19 Agent Guard CoW branch buttons",
+        deadline,
+    )
+    br_diff_btn = next(n for n in m19_guard_nodes if n["name"] == "br_diff_ai-draft")
+    shell.run_command(f"ui action {m19_guard_win['id']} {br_diff_btn['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        m19_guard_win["id"],
+        lambda nodes: any(
+            n["name"] == "diff_summary" and "/work/draft_m19.txt" in n["text"] for n in nodes
+        ),
+        "M19 Agent Guard branch diff summary",
+        deadline,
+    )
+    br_merge_btn = next(n for n in m19_guard_nodes if n["name"] == "br_merge_ai-draft")
+    shell.run_command(f"ui action {m19_guard_win['id']} {br_merge_btn['id']} click", deadline)
+    m19_after_merge, _ = _wait_for_tree(
+        shell,
+        m19_guard_win["id"],
+        lambda nodes: any(
+            n["name"] == "status" and "Merged branch ai-draft" in n["text"] for n in nodes
+        ),
+        "M19 Agent Guard 1-click Merge ai-draft",
+        deadline,
+    )
+    live_after = shell.run_command("cat /work/draft_m19.txt", deadline)
+    if "nebula-m19-merged" not in live_after:
+        raise RuntimeError(f"M19 merged file missing from live /work:\n{live_after}")
+    idx_after = shell.run_command("index search nebula /work", deadline)
+    if "/work/draft_m19.txt" not in idx_after:
+        raise RuntimeError(f"M19 live index did not incrementally index merged file:\n{idx_after}")
+
+    br_disc_btn = next(n for n in m19_after_merge if n["name"] == "br_discard_ai-conflict")
+    shell.run_command(f"ui action {m19_guard_win['id']} {br_disc_btn['id']} click", deadline)
+    _wait_for_tree(
+        shell,
+        m19_guard_win["id"],
+        lambda nodes: any(
+            n["name"] == "status" and "Discarded branch ai-conflict" in n["text"] for n in nodes
+        ),
+        "M19 Agent Guard 1-click Discard ai-conflict",
+        deadline,
+    )
+    shell.run_command(f"ui action {m19_guard_win['id']} 0 close", deadline)
+    _wait_for_windows(
+        shell,
+        lambda wins: all(w["id"] != m19_guard_win["id"] for w in wins),
+        "M19 Agent Guard clean close",
+        deadline,
+    )
+    checks["m19_branch_guard_merge_ok"] = True
+
     shell.run_command("net clear", deadline)
     shell.run_command(
         f"echo RUSTIC DESKTOP verified=1 gop=1 d1=1 i1=1 m6=1 w1=1 w2=1 w3=1 w4=1 w5=1 "
@@ -1913,6 +2166,8 @@ def run(
             disk = temp_root / "rusticfs-desktop.raw"
             staging = temp_root / "seed"
             qmp_sock = temp_root / "qmp.sock"
+            llm_sock = temp_root / "llm.sock"
+            llm_bridge = LocalVsockLlmBridge(llm_sock)
             prepare_desktop_disk(
                 disk,
                 mkfs_path,
@@ -1967,6 +2222,7 @@ def run(
                 + net_runner.virtio_net_and_rng_args()
                 + virtio_input_args()
                 + virtio_sound_args()
+                + virtio_llm_socket_args(llm_sock)
             )
 
             with (directory / "qemu.log").open("w") as log:
@@ -2025,8 +2281,11 @@ def run(
                 "expired_requests_served": len(expired_srv.requests),
                 "wrongname_requests_served": len(wrongname_srv.requests),
                 "untrusted_requests_served": len(untrusted_srv.requests),
+                "vsock_llm_requests": len(llm_bridge.requests),
             }
         finally:
+            if "llm_bridge" in locals():
+                llm_bridge.close()
             for srv in servers:
                 srv.close()
 

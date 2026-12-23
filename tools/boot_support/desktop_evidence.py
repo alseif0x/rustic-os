@@ -94,6 +94,10 @@ def verify_desktop_evidence(checks, servers):
         "m15_apps_ok",
         "m16_hwdiag_ok",
         "m17_browser_v2_ok",
+        "m19_index_vault_privacy_ok",
+        "m19_vsock_llm_ok",
+        "m19_workflow_ok",
+        "m19_branch_guard_merge_ok",
     )
     if any(checks.get(key) is not True for key in required_true):
         return False

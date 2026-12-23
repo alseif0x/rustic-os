@@ -253,6 +253,10 @@ def _sample_desktop_checks():
         "m15_apps_ok": True,
         "m16_hwdiag_ok": True,
         "m17_browser_v2_ok": True,
+        "m19_index_vault_privacy_ok": True,
+        "m19_vsock_llm_ok": True,
+        "m19_workflow_ok": True,
+        "m19_branch_guard_merge_ok": True,
         "tab_pids": [20, 21, 22, 23, 24],
     }
 
