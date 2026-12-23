@@ -643,6 +643,10 @@ fn execute_stage(
             m5_cmds::cmd_audio(args, rbus, out)?;
             Ok(false)
         }
+        "driver" => {
+            m5_cmds::cmd_driver(args, rbus, out)?;
+            Ok(false)
+        }
         "vault" => {
             m5_cmds::cmd_vault(args, rbus, out)?;
             Ok(false)

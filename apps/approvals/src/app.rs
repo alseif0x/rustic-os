@@ -16,6 +16,8 @@ const DEFAULT_WIN_W: u64 = 600;
 const DEFAULT_WIN_H: u64 = 430;
 
 const NODE_REFRESH: u64 = 1;
+const NODE_TAB_APPROVALS: u64 = 2;
+const NODE_TAB_AUDIT: u64 = 3;
 const NODE_DIFF_LABEL: u64 = 50;
 const NODE_STATUS_LABEL: u64 = 51;
 const NODE_APPROVE_BASE: u64 = 100;
@@ -25,9 +27,17 @@ const NODE_ROLLBACK_BASE: u64 = 400;
 const NODE_BR_DIFF_BASE: u64 = 500;
 const NODE_BR_MERGE_BASE: u64 = 600;
 const NODE_BR_DISCARD_BASE: u64 = 700;
+const NODE_REVOKE_BASE: u64 = 800;
 const MAX_VISIBLE_ROWS: usize = 3;
 const MAX_VISIBLE_BRANCHES: usize = 3;
 const MAX_VISIBLE_SNAPS: usize = 3;
+const MAX_VISIBLE_SUBJECTS: usize = 4;
+const MAX_VISIBLE_AUDIT: usize = 7;
+
+const TAB_INACTIVE_BG: u32 = 0xFF33_4155;
+const WARN_TEXT: u32 = 0xFFF5_9E0B;
+const DENIED_TEXT: u32 = 0xFFF8_7171;
+const ALLOWED_TEXT: u32 = 0xFF4A_DE80;
 
 const BG_COLOR: u32 = 0xFF14_1923;
 const HEADER_BG: u32 = 0xFF1F_2937;
@@ -135,12 +145,38 @@ struct BranchItem {
     conflicts: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardTab {
+    Approvals,
+    Audit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubjectGrants {
+    pid: u64,
+    grant_count: usize,
+    scopes: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuditRow {
+    seq: u64,
+    pid: u64,
+    outcome: String,
+    service: String,
+    action: String,
+    resource: String,
+}
+
 struct GuardState {
     client_w: u32,
     client_h: u32,
+    tab: GuardTab,
     items: Vec<ApprovalItem>,
     branches: Vec<BranchItem>,
     snapshots: Vec<String>,
+    subjects: Vec<SubjectGrants>,
+    audit_rows: Vec<AuditRow>,
     diff_summary: String,
     status_line: String,
     decisions: usize,
@@ -151,9 +187,12 @@ impl GuardState {
         Self {
             client_w,
             client_h,
+            tab: GuardTab::Approvals,
             items: Vec::new(),
             branches: Vec::new(),
             snapshots: Vec::new(),
+            subjects: Vec::new(),
+            audit_rows: Vec::new(),
             diff_summary: String::from(
                 "Select [Diff] on any branch or snapshot to inspect changes",
             ),
@@ -208,11 +247,125 @@ impl GuardState {
         self.items = parsed;
         self.refresh_branches(bus);
         self.refresh_snapshots(bus);
-        self.status_line = format!(
-            "{pending_count} pending, {} branches, {} snapshots",
-            self.branches.len(),
-            self.snapshots.len()
-        );
+        self.refresh_audit_and_grants(bus);
+        self.status_line = match self.tab {
+            GuardTab::Approvals => format!(
+                "{pending_count} pending, {} branches, {} snapshots",
+                self.branches.len(),
+                self.snapshots.len()
+            ),
+            GuardTab::Audit => format!(
+                "{} active PIDs, {} audit entries",
+                self.subjects.len(),
+                self.audit_rows.len()
+            ),
+        };
+    }
+
+    fn refresh_audit_and_grants(&mut self, bus: &mut impl GuardBus) {
+        let grants_req = CallRequest {
+            service: String::from("audit"),
+            action: String::from("grants"),
+            resource: String::from("audit"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        if let Ok(resp) = bus.call(&grants_req)
+            && resp.status.is_ok()
+            && let Some(list) = resp.payload.get("grants").and_then(Value::as_list)
+        {
+            let mut grouped: Vec<(u64, usize, Vec<String>)> = Vec::new();
+            for item in list {
+                if item.get("revoked").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let pid = item.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                if pid == 0 {
+                    continue;
+                }
+                let scope = item.get("scope").and_then(Value::as_str).unwrap_or("?");
+                if let Some(entry) = grouped.iter_mut().find(|(p, _, _)| *p == pid) {
+                    entry.1 += 1;
+                    if !entry.2.iter().any(|s| s == scope) && entry.2.len() < 3 {
+                        entry.2.push(String::from(scope));
+                    }
+                } else {
+                    grouped.push((pid, 1, vec![String::from(scope)]));
+                }
+            }
+            grouped.sort_by_key(|a| core::cmp::Reverse(a.0));
+            self.subjects = grouped
+                .into_iter()
+                .take(MAX_VISIBLE_SUBJECTS)
+                .map(|(pid, grant_count, scopes)| SubjectGrants {
+                    pid,
+                    grant_count,
+                    scopes: scopes.join(", "),
+                })
+                .collect();
+        }
+
+        let tail_req = CallRequest {
+            service: String::from("audit"),
+            action: String::from("tail"),
+            resource: String::from("audit"),
+            args: vec![(String::from("limit"), Value::U64(12))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        if let Ok(resp) = bus.call(&tail_req)
+            && resp.status.is_ok()
+            && let Some(entries) = resp.payload.get("entries").and_then(Value::as_list)
+        {
+            let mut rows = Vec::new();
+            for entry in entries.iter().rev().take(MAX_VISIBLE_AUDIT) {
+                let seq = entry.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                let pid = entry.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                let outcome = entry.get("outcome").and_then(Value::as_str).unwrap_or("?");
+                let service = entry.get("service").and_then(Value::as_str).unwrap_or("?");
+                let action = entry.get("action").and_then(Value::as_str).unwrap_or("?");
+                let resource = entry.get("resource").and_then(Value::as_str).unwrap_or("?");
+                rows.push(AuditRow {
+                    seq,
+                    pid,
+                    outcome: String::from(outcome),
+                    service: String::from(service),
+                    action: String::from(action),
+                    resource: String::from(resource),
+                });
+            }
+            self.audit_rows = rows;
+        }
+    }
+
+    fn revoke_pid(&mut self, pid: u64, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("audit"),
+            action: String::from("revoke_pid"),
+            resource: String::from("audit"),
+            args: vec![(String::from("pid"), Value::U64(pid))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let revoked = resp
+                    .payload
+                    .get("revoked_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.decisions += 1;
+                self.refresh(bus);
+                self.status_line = format!("Revoked {revoked} grants for PID {pid}");
+            }
+            _ => {
+                self.status_line = format!("Failed to revoke PID {pid}");
+            }
+        }
     }
 
     fn refresh_branches(&mut self, bus: &mut impl GuardBus) {
@@ -471,115 +624,309 @@ impl GuardState {
     fn render_scene(&self) -> (Vec<Value>, Vec<Value>) {
         let w = u64::from(self.client_w);
         let h = u64::from(self.client_h);
+        let tab_app_x = w.saturating_sub(292);
+        let tab_aud_x = w.saturating_sub(194);
+        let refresh_x = w.saturating_sub(82);
         let mut child_ids = vec![
+            Value::U64(NODE_TAB_APPROVALS),
+            Value::U64(NODE_TAB_AUDIT),
             Value::U64(NODE_REFRESH),
             Value::U64(NODE_DIFF_LABEL),
             Value::U64(NODE_STATUS_LABEL),
         ];
         let mut nodes = Vec::new();
+        let tab_app_bg = if self.tab == GuardTab::Approvals {
+            REFRESH_BG
+        } else {
+            TAB_INACTIVE_BG
+        };
+        let tab_aud_bg = if self.tab == GuardTab::Audit {
+            REFRESH_BG
+        } else {
+            TAB_INACTIVE_BG
+        };
         let mut cmds = vec![
             cmd_rect("fill_rect", 0, 0, w, h, BG_COLOR),
             cmd_rect("fill_rect", 0, 0, w, 34, HEADER_BG),
-            cmd_text(10, 9, TEXT_PRIMARY, "Agent Guard - Approvals & Snapshots"),
-            cmd_rect("fill_rect", w.saturating_sub(86), 5, 76, 24, REFRESH_BG),
-            cmd_text(w.saturating_sub(76), 9, TEXT_PRIMARY, "Refresh"),
+            cmd_text(10, 9, TEXT_PRIMARY, "Agent Guard"),
+            cmd_rect("fill_rect", tab_app_x, 5, 92, 24, tab_app_bg),
+            cmd_text(tab_app_x + 10, 9, TEXT_PRIMARY, "Approvals"),
+            cmd_rect("fill_rect", tab_aud_x, 5, 106, 24, tab_aud_bg),
+            cmd_text(tab_aud_x + 8, 9, TEXT_PRIMARY, "Audit/Grants"),
+            cmd_rect("fill_rect", refresh_x, 5, 72, 24, REFRESH_BG),
+            cmd_text(refresh_x + 8, 9, TEXT_PRIMARY, "Refresh"),
         ];
 
-        let refresh_x = w.saturating_sub(86);
         let mut row_nodes = Vec::new();
-        let branch_section_y = 136u64;
-        let snap_section_y = h.saturating_sub(148).max(branch_section_y + 106);
+        let diff_y;
 
-        if self.items.is_empty() {
+        if self.tab == GuardTab::Audit {
+            cmds.push(cmd_rect("fill_rect", 0, 38, w, 22, HEADER_BG));
             cmds.push(cmd_text(
-                14,
-                52,
-                TEXT_MUTED,
-                "No pending or recorded agent approval tickets.",
+                10,
+                41,
+                TEXT_PRIMARY,
+                "Active Ring-3 Capabilities (1-Click Revoke)",
             ));
-        } else {
-            for (idx, item) in self.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
-                let y = 42 + (idx as u64) * 30;
-                if y + 26 > branch_section_y.saturating_sub(6) {
-                    break;
-                }
-                cmds.push(cmd_rect(
-                    "fill_rect",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    28,
-                    ROW_BG,
+            if self.subjects.is_empty() {
+                cmds.push(cmd_text(
+                    14,
+                    68,
+                    TEXT_MUTED,
+                    "No active non-admin capability grants.",
                 ));
-                cmds.push(cmd_rect(
-                    "border",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    28,
-                    BORDER_COLOR,
-                ));
-                let summary = format!(
-                    "#{} [{}] pid={} {}.{} {}",
-                    item.id, item.state, item.pid, item.service, item.action, item.resource
-                );
-                let max_chars = ((w.saturating_sub(176)) / 8).max(12) as usize;
-                let clipped: String = summary.chars().take(max_chars).collect();
-                cmds.push(cmd_text(14, y + 6, TEXT_PRIMARY, &clipped));
-
-                if item.state == "pending" {
-                    let approve_id = NODE_APPROVE_BASE + idx as u64;
-                    let deny_id = NODE_DENY_BASE + idx as u64;
-                    let app_x = w.saturating_sub(152);
-                    let den_x = w.saturating_sub(74);
-                    cmds.push(cmd_rect("fill_rect", app_x, y + 3, 72, 22, APPROVE_BG));
-                    cmds.push(cmd_text(app_x + 8, y + 6, TEXT_PRIMARY, "Approve"));
-                    cmds.push(cmd_rect("fill_rect", den_x, y + 3, 60, 22, DENY_BG));
-                    cmds.push(cmd_text(den_x + 12, y + 6, TEXT_PRIMARY, "Deny"));
-
-                    child_ids.push(Value::U64(approve_id));
-                    child_ids.push(Value::U64(deny_id));
-                    row_nodes.push(make_node(
-                        approve_id,
-                        "button",
-                        &format!("approve_{}", item.id),
-                        "Approve",
-                        (app_x, y + 3, 72, 22),
-                        &["focus", "click"],
-                        Vec::new(),
+            } else {
+                for (idx, sub) in self.subjects.iter().take(MAX_VISIBLE_SUBJECTS).enumerate() {
+                    let y = 64 + (idx as u64) * 28;
+                    cmds.push(cmd_rect(
+                        "fill_rect",
+                        8,
+                        y,
+                        w.saturating_sub(16),
+                        24,
+                        ROW_BG,
                     ));
+                    cmds.push(cmd_rect(
+                        "border",
+                        8,
+                        y,
+                        w.saturating_sub(16),
+                        24,
+                        BORDER_COLOR,
+                    ));
+                    let summary = format!(
+                        "PID {:<3} ({} grants): {}",
+                        sub.pid, sub.grant_count, sub.scopes
+                    );
+                    let max_chars = ((w.saturating_sub(106)) / 8).max(12) as usize;
+                    let clipped: String = summary.chars().take(max_chars).collect();
+                    cmds.push(cmd_text(14, y + 4, TEXT_PRIMARY, &clipped));
+
+                    let rev_id = NODE_REVOKE_BASE + idx as u64;
+                    let rev_x = w.saturating_sub(84);
+                    cmds.push(cmd_rect("fill_rect", rev_x, y + 2, 70, 20, DENY_BG));
+                    cmds.push(cmd_text(rev_x + 11, y + 4, TEXT_PRIMARY, "Revoke"));
+                    child_ids.push(Value::U64(rev_id));
                     row_nodes.push(make_node(
-                        deny_id,
+                        rev_id,
                         "button",
-                        &format!("deny_{}", item.id),
-                        "Deny",
-                        (den_x, y + 3, 60, 22),
+                        &format!("revoke_pid_{}", sub.pid),
+                        "Revoke",
+                        (rev_x, y + 2, 70, 20),
                         &["focus", "click"],
                         Vec::new(),
                     ));
                 }
             }
-        }
 
-        // Ephemeral CoW Sandbox Branches (1-Click Diff, Merge & Discard)
-        cmds.push(cmd_rect("fill_rect", 0, branch_section_y, w, 22, HEADER_BG));
-        cmds.push(cmd_text(
-            10,
-            branch_section_y + 3,
-            TEXT_PRIMARY,
-            "CoW Sandbox Branches (Diff / Merge / Discard)",
-        ));
-        if self.branches.is_empty() {
+            let audit_y = 184u64;
+            diff_y = audit_y;
+            cmds.push(cmd_rect("fill_rect", 0, audit_y, w, 22, HEADER_BG));
             cmds.push(cmd_text(
-                14,
-                branch_section_y + 28,
-                TEXT_MUTED,
-                "No open agent sandbox branches.",
+                10,
+                audit_y + 3,
+                TEXT_PRIMARY,
+                "Live Forensic Audit Log (/var/audit.log)",
             ));
+            if self.audit_rows.is_empty() {
+                cmds.push(cmd_text(
+                    14,
+                    audit_y + 28,
+                    TEXT_MUTED,
+                    "No RBus audit entries recorded yet.",
+                ));
+            } else {
+                for (idx, row) in self.audit_rows.iter().take(MAX_VISIBLE_AUDIT).enumerate() {
+                    let y = audit_y + 26 + (idx as u64) * 22;
+                    if y + 18 > h.saturating_sub(26) {
+                        break;
+                    }
+                    let color = match row.outcome.as_str() {
+                        "denied" | "revoked" => DENIED_TEXT,
+                        "confirmation_required" | "expired" => WARN_TEXT,
+                        "allowed" => ALLOWED_TEXT,
+                        _ => TEXT_MUTED,
+                    };
+                    let line = format!(
+                        "#{} [{}] pid={} {}.{} {}",
+                        row.seq, row.outcome, row.pid, row.service, row.action, row.resource
+                    );
+                    let max_chars = ((w.saturating_sub(20)) / 8).max(16) as usize;
+                    let clipped: String = line.chars().take(max_chars).collect();
+                    cmds.push(cmd_text(12, y, color, &clipped));
+                }
+            }
         } else {
-            for (idx, br) in self.branches.iter().take(MAX_VISIBLE_BRANCHES).enumerate() {
-                let y = branch_section_y + 26 + (idx as u64) * 26;
-                if y + 22 > snap_section_y.saturating_sub(4) {
+            let branch_section_y = 136u64;
+            let snap_section_y = h.saturating_sub(148).max(branch_section_y + 106);
+
+            if self.items.is_empty() {
+                cmds.push(cmd_text(
+                    14,
+                    52,
+                    TEXT_MUTED,
+                    "No pending or recorded agent approval tickets.",
+                ));
+            } else {
+                for (idx, item) in self.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
+                    let y = 42 + (idx as u64) * 30;
+                    if y + 26 > branch_section_y.saturating_sub(6) {
+                        break;
+                    }
+                    cmds.push(cmd_rect(
+                        "fill_rect",
+                        8,
+                        y,
+                        w.saturating_sub(16),
+                        28,
+                        ROW_BG,
+                    ));
+                    cmds.push(cmd_rect(
+                        "border",
+                        8,
+                        y,
+                        w.saturating_sub(16),
+                        28,
+                        BORDER_COLOR,
+                    ));
+                    let summary = format!(
+                        "#{} [{}] pid={} {}.{} {}",
+                        item.id, item.state, item.pid, item.service, item.action, item.resource
+                    );
+                    let max_chars = ((w.saturating_sub(176)) / 8).max(12) as usize;
+                    let clipped: String = summary.chars().take(max_chars).collect();
+                    cmds.push(cmd_text(14, y + 6, TEXT_PRIMARY, &clipped));
+
+                    if item.state == "pending" {
+                        let approve_id = NODE_APPROVE_BASE + idx as u64;
+                        let deny_id = NODE_DENY_BASE + idx as u64;
+                        let app_x = w.saturating_sub(152);
+                        let den_x = w.saturating_sub(74);
+                        cmds.push(cmd_rect("fill_rect", app_x, y + 3, 72, 22, APPROVE_BG));
+                        cmds.push(cmd_text(app_x + 8, y + 6, TEXT_PRIMARY, "Approve"));
+                        cmds.push(cmd_rect("fill_rect", den_x, y + 3, 60, 22, DENY_BG));
+                        cmds.push(cmd_text(den_x + 12, y + 6, TEXT_PRIMARY, "Deny"));
+
+                        child_ids.push(Value::U64(approve_id));
+                        child_ids.push(Value::U64(deny_id));
+                        row_nodes.push(make_node(
+                            approve_id,
+                            "button",
+                            &format!("approve_{}", item.id),
+                            "Approve",
+                            (app_x, y + 3, 72, 22),
+                            &["focus", "click"],
+                            Vec::new(),
+                        ));
+                        row_nodes.push(make_node(
+                            deny_id,
+                            "button",
+                            &format!("deny_{}", item.id),
+                            "Deny",
+                            (den_x, y + 3, 60, 22),
+                            &["focus", "click"],
+                            Vec::new(),
+                        ));
+                    }
+                }
+            }
+
+            // Ephemeral CoW Sandbox Branches (1-Click Diff, Merge & Discard)
+            cmds.push(cmd_rect("fill_rect", 0, branch_section_y, w, 22, HEADER_BG));
+            cmds.push(cmd_text(
+                10,
+                branch_section_y + 3,
+                TEXT_PRIMARY,
+                "CoW Sandbox Branches (Diff / Merge / Discard)",
+            ));
+            if self.branches.is_empty() {
+                cmds.push(cmd_text(
+                    14,
+                    branch_section_y + 28,
+                    TEXT_MUTED,
+                    "No open agent sandbox branches.",
+                ));
+            } else {
+                for (idx, br) in self.branches.iter().take(MAX_VISIBLE_BRANCHES).enumerate() {
+                    let y = branch_section_y + 26 + (idx as u64) * 26;
+                    if y + 22 > snap_section_y.saturating_sub(4) {
+                        break;
+                    }
+                    cmds.push(cmd_rect(
+                        "fill_rect",
+                        8,
+                        y,
+                        w.saturating_sub(16),
+                        22,
+                        ROW_BG,
+                    ));
+                    let label = format!("{} ({} chg, {} conf)", br.name, br.changes, br.conflicts);
+                    let max_ch = (w.saturating_sub(232) / 8).max(10) as usize;
+                    let clip: String = label.chars().take(max_ch).collect();
+                    cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, &clip));
+
+                    let diff_id = NODE_BR_DIFF_BASE + idx as u64;
+                    let merge_id = NODE_BR_MERGE_BASE + idx as u64;
+                    let disc_id = NODE_BR_DISCARD_BASE + idx as u64;
+                    let diff_x = w.saturating_sub(212);
+                    let merge_x = w.saturating_sub(152);
+                    let disc_x = w.saturating_sub(84);
+                    cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 54, 20, REFRESH_BG));
+                    cmds.push(cmd_text(diff_x + 10, y + 3, TEXT_PRIMARY, "Diff"));
+                    cmds.push(cmd_rect("fill_rect", merge_x, y + 1, 62, 20, APPROVE_BG));
+                    cmds.push(cmd_text(merge_x + 10, y + 3, TEXT_PRIMARY, "Merge"));
+                    cmds.push(cmd_rect("fill_rect", disc_x, y + 1, 72, 20, DENY_BG));
+                    cmds.push(cmd_text(disc_x + 8, y + 3, TEXT_PRIMARY, "Discard"));
+
+                    child_ids.push(Value::U64(diff_id));
+                    child_ids.push(Value::U64(merge_id));
+                    child_ids.push(Value::U64(disc_id));
+                    row_nodes.push(make_node(
+                        diff_id,
+                        "button",
+                        &format!("br_diff_{}", br.name),
+                        "Diff",
+                        (diff_x, y + 1, 54, 20),
+                        &["focus", "click"],
+                        Vec::new(),
+                    ));
+                    row_nodes.push(make_node(
+                        merge_id,
+                        "button",
+                        &format!("br_merge_{}", br.name),
+                        "Merge",
+                        (merge_x, y + 1, 62, 20),
+                        &["focus", "click"],
+                        Vec::new(),
+                    ));
+                    row_nodes.push(make_node(
+                        disc_id,
+                        "button",
+                        &format!("br_discard_{}", br.name),
+                        "Discard",
+                        (disc_x, y + 1, 72, 20),
+                        &["focus", "click"],
+                        Vec::new(),
+                    ));
+                }
+            }
+
+            // Workspace CoW Snapshots & Visual Diff panel
+            cmds.push(cmd_rect("fill_rect", 0, snap_section_y, w, 24, HEADER_BG));
+            cmds.push(cmd_text(
+                10,
+                snap_section_y + 4,
+                TEXT_PRIMARY,
+                "CoW Snapshots (1-Click Diff & Rollback)",
+            ));
+            diff_y = snap_section_y + 28;
+            let max_diff_chars = (w.saturating_sub(24) / 8).max(16) as usize;
+            let diff_clip: String = self.diff_summary.chars().take(max_diff_chars).collect();
+            cmds.push(cmd_text(12, diff_y, TEXT_MUTED, &diff_clip));
+
+            for (idx, snap) in self.snapshots.iter().take(MAX_VISIBLE_SNAPS).enumerate() {
+                let y = diff_y + 22 + (idx as u64) * 26;
+                if y + 22 > h.saturating_sub(26) {
                     break;
                 }
                 cmds.push(cmd_rect(
@@ -590,114 +937,38 @@ impl GuardState {
                     22,
                     ROW_BG,
                 ));
-                let label = format!("{} ({} chg, {} conf)", br.name, br.changes, br.conflicts);
-                let max_ch = (w.saturating_sub(232) / 8).max(10) as usize;
-                let clip: String = label.chars().take(max_ch).collect();
-                cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, &clip));
+                cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, snap));
 
-                let diff_id = NODE_BR_DIFF_BASE + idx as u64;
-                let merge_id = NODE_BR_MERGE_BASE + idx as u64;
-                let disc_id = NODE_BR_DISCARD_BASE + idx as u64;
-                let diff_x = w.saturating_sub(212);
-                let merge_x = w.saturating_sub(152);
-                let disc_x = w.saturating_sub(84);
-                cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 54, 20, REFRESH_BG));
-                cmds.push(cmd_text(diff_x + 10, y + 3, TEXT_PRIMARY, "Diff"));
-                cmds.push(cmd_rect("fill_rect", merge_x, y + 1, 62, 20, APPROVE_BG));
-                cmds.push(cmd_text(merge_x + 10, y + 3, TEXT_PRIMARY, "Merge"));
-                cmds.push(cmd_rect("fill_rect", disc_x, y + 1, 72, 20, DENY_BG));
-                cmds.push(cmd_text(disc_x + 8, y + 3, TEXT_PRIMARY, "Discard"));
+                let diff_btn_id = NODE_DIFF_BASE + idx as u64;
+                let rb_btn_id = NODE_ROLLBACK_BASE + idx as u64;
+                let diff_x = w.saturating_sub(156);
+                let rb_x = w.saturating_sub(92);
+                cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 56, 20, REFRESH_BG));
+                cmds.push(cmd_text(diff_x + 12, y + 3, TEXT_PRIMARY, "Diff"));
+                cmds.push(cmd_rect("fill_rect", rb_x, y + 1, 80, 20, DENY_BG));
+                cmds.push(cmd_text(rb_x + 8, y + 3, TEXT_PRIMARY, "Rollback"));
 
-                child_ids.push(Value::U64(diff_id));
-                child_ids.push(Value::U64(merge_id));
-                child_ids.push(Value::U64(disc_id));
+                child_ids.push(Value::U64(diff_btn_id));
+                child_ids.push(Value::U64(rb_btn_id));
                 row_nodes.push(make_node(
-                    diff_id,
+                    diff_btn_id,
                     "button",
-                    &format!("br_diff_{}", br.name),
+                    &format!("diff_{snap}"),
                     "Diff",
-                    (diff_x, y + 1, 54, 20),
+                    (diff_x, y + 1, 56, 20),
                     &["focus", "click"],
                     Vec::new(),
                 ));
                 row_nodes.push(make_node(
-                    merge_id,
+                    rb_btn_id,
                     "button",
-                    &format!("br_merge_{}", br.name),
-                    "Merge",
-                    (merge_x, y + 1, 62, 20),
-                    &["focus", "click"],
-                    Vec::new(),
-                ));
-                row_nodes.push(make_node(
-                    disc_id,
-                    "button",
-                    &format!("br_discard_{}", br.name),
-                    "Discard",
-                    (disc_x, y + 1, 72, 20),
+                    &format!("rollback_{snap}"),
+                    "Rollback",
+                    (rb_x, y + 1, 80, 20),
                     &["focus", "click"],
                     Vec::new(),
                 ));
             }
-        }
-
-        // Workspace CoW Snapshots & Visual Diff panel
-        cmds.push(cmd_rect("fill_rect", 0, snap_section_y, w, 24, HEADER_BG));
-        cmds.push(cmd_text(
-            10,
-            snap_section_y + 4,
-            TEXT_PRIMARY,
-            "CoW Snapshots (1-Click Diff & Rollback)",
-        ));
-        let diff_y = snap_section_y + 28;
-        let max_diff_chars = (w.saturating_sub(24) / 8).max(16) as usize;
-        let diff_clip: String = self.diff_summary.chars().take(max_diff_chars).collect();
-        cmds.push(cmd_text(12, diff_y, TEXT_MUTED, &diff_clip));
-
-        for (idx, snap) in self.snapshots.iter().take(MAX_VISIBLE_SNAPS).enumerate() {
-            let y = diff_y + 22 + (idx as u64) * 26;
-            if y + 22 > h.saturating_sub(26) {
-                break;
-            }
-            cmds.push(cmd_rect(
-                "fill_rect",
-                8,
-                y,
-                w.saturating_sub(16),
-                22,
-                ROW_BG,
-            ));
-            cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, snap));
-
-            let diff_btn_id = NODE_DIFF_BASE + idx as u64;
-            let rb_btn_id = NODE_ROLLBACK_BASE + idx as u64;
-            let diff_x = w.saturating_sub(156);
-            let rb_x = w.saturating_sub(92);
-            cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 56, 20, REFRESH_BG));
-            cmds.push(cmd_text(diff_x + 12, y + 3, TEXT_PRIMARY, "Diff"));
-            cmds.push(cmd_rect("fill_rect", rb_x, y + 1, 80, 20, DENY_BG));
-            cmds.push(cmd_text(rb_x + 8, y + 3, TEXT_PRIMARY, "Rollback"));
-
-            child_ids.push(Value::U64(diff_btn_id));
-            child_ids.push(Value::U64(rb_btn_id));
-            row_nodes.push(make_node(
-                diff_btn_id,
-                "button",
-                &format!("diff_{snap}"),
-                "Diff",
-                (diff_x, y + 1, 56, 20),
-                &["focus", "click"],
-                Vec::new(),
-            ));
-            row_nodes.push(make_node(
-                rb_btn_id,
-                "button",
-                &format!("rollback_{snap}"),
-                "Rollback",
-                (rb_x, y + 1, 80, 20),
-                &["focus", "click"],
-                Vec::new(),
-            ));
         }
 
         let status_y = h.saturating_sub(24);
@@ -714,11 +985,29 @@ impl GuardState {
             child_ids,
         ));
         nodes.push(make_node(
+            NODE_TAB_APPROVALS,
+            "button",
+            "tab_approvals",
+            "Approvals",
+            (tab_app_x, 5, 92, 24),
+            &["focus", "click"],
+            Vec::new(),
+        ));
+        nodes.push(make_node(
+            NODE_TAB_AUDIT,
+            "button",
+            "tab_audit",
+            "Audit/Grants",
+            (tab_aud_x, 5, 106, 24),
+            &["focus", "click"],
+            Vec::new(),
+        ));
+        nodes.push(make_node(
             NODE_REFRESH,
             "button",
             "refresh",
             "Refresh",
-            (refresh_x, 5, 76, 24),
+            (refresh_x, 5, 72, 24),
             &["focus", "click"],
             Vec::new(),
         ));
@@ -824,10 +1113,14 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 let prev_items = state.items.clone();
                 let prev_branches = state.branches.clone();
                 let prev_snaps = state.snapshots.clone();
+                let prev_subjects = state.subjects.clone();
+                let prev_audit = state.audit_rows.clone();
                 state.refresh(bus);
                 if (state.items != prev_items
                     || state.branches != prev_branches
-                    || state.snapshots != prev_snaps)
+                    || state.snapshots != prev_snaps
+                    || state.subjects != prev_subjects
+                    || state.audit_rows != prev_audit)
                     && push_scene(window_id, &state, bus).is_err()
                 {
                     break;
@@ -869,8 +1162,21 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 }
             }
             "click" => {
-                if node_id == NODE_REFRESH {
+                if node_id == NODE_TAB_APPROVALS {
+                    state.tab = GuardTab::Approvals;
                     state.refresh(bus);
+                } else if node_id == NODE_TAB_AUDIT {
+                    state.tab = GuardTab::Audit;
+                    state.refresh(bus);
+                } else if node_id == NODE_REFRESH {
+                    state.refresh(bus);
+                } else if (NODE_REVOKE_BASE..NODE_REVOKE_BASE + MAX_VISIBLE_SUBJECTS as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_REVOKE_BASE) as usize;
+                    if let Some(pid) = state.subjects.get(idx).map(|s| s.pid) {
+                        state.revoke_pid(pid, bus);
+                    }
                 } else if (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_ROWS as u64)
                     .contains(&node_id)
                 {
@@ -1157,6 +1463,49 @@ mod tests {
                         audit_seq: 8,
                     })
                 }
+                ("audit", "grants") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("grants"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("id"), Value::U64(1)),
+                            (String::from("pid"), Value::U64(42)),
+                            (String::from("scope"), Value::Str(String::from("/work"))),
+                            (String::from("revoked"), Value::Bool(false)),
+                        ])]),
+                    )]),
+                    audit_seq: 9,
+                }),
+                ("audit", "tail") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("entries"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("seq"), Value::U64(10)),
+                            (String::from("pid"), Value::U64(42)),
+                            (String::from("outcome"), Value::Str(String::from("denied"))),
+                            (String::from("service"), Value::Str(String::from("vfs"))),
+                            (String::from("action"), Value::Str(String::from("read"))),
+                            (String::from("resource"), Value::Str(String::from("/etc"))),
+                        ])]),
+                    )]),
+                    audit_seq: 10,
+                }),
+                ("audit", "revoke_pid") => {
+                    let pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
+                    self.decided.push((pid, "revoke_pid"));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("pid"), Value::U64(pid)),
+                            (String::from("revoked_count"), Value::U64(1)),
+                        ]),
+                        audit_seq: 11,
+                    })
+                }
                 _ => Err(RBusError::NotFound),
             }
         }
@@ -1183,5 +1532,22 @@ mod tests {
         assert_eq!(report.window_id, 7);
         assert_eq!(report.decisions, 2);
         assert_eq!(bus.decided, vec![(1, "approve"), (99, "rollback")]);
+    }
+
+    #[test]
+    fn guard_app_audit_tab_lists_grants_and_revokes_pid() {
+        let mut bus = MockGuardBus {
+            events: VecDeque::from([
+                (NODE_TAB_AUDIT, "click", ""),
+                (NODE_REVOKE_BASE, "click", ""),
+                (0, "close", ""),
+            ]),
+            state: "pending",
+            decided: Vec::new(),
+        };
+        let cfg = GuardConfig::parse("").unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.decisions, 1);
+        assert_eq!(bus.decided, vec![(42, "revoke_pid")]);
     }
 }
