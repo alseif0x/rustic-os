@@ -21,6 +21,8 @@ pub const OP_NTP_QUERY: u64 = 9;
 pub const OP_LIST_EGRESS: u64 = 10;
 pub const OP_SET_STATIC: u64 = 11;
 pub const OP_DHCP_RENEW: u64 = 12;
+pub const OP_WS_EXCHANGE: u64 = 13;
+pub const OP_DNS_AAAA: u64 = 14;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -39,6 +41,7 @@ pub const STATUS_HTTP_ERROR: u64 = 12;
 pub const STATUS_TIMEOUT: u64 = 13;
 pub const STATUS_IO: u64 = 14;
 pub const STATUS_CERT_NOT_YET_VALID: u64 = 15;
+pub const STATUS_WS_ERROR: u64 = 16;
 
 /// Wire protocol discriminants for `OP_ALLOW_EGRESS`.
 pub const PROTO_UDP: u64 = 1;
@@ -87,6 +90,7 @@ pub const fn status_detail(status: u64) -> &'static str {
         STATUS_TIMEOUT => "timeout",
         STATUS_IO => "io",
         STATUS_CERT_NOT_YET_VALID => "cert_not_yet_valid",
+        STATUS_WS_ERROR => "ws_error",
         _ => "unknown",
     }
 }
@@ -102,6 +106,23 @@ pub const fn unpack_ipv4(packed: u64) -> Option<[u8; 4]> {
         return None;
     }
     Some((packed as u32).to_le_bytes())
+}
+
+/// Packs a 16-byte IPv6 address into two little-endian `u64` words.
+pub const fn pack_ipv6(ip: [u8; 16]) -> (u64, u64) {
+    let lo = u64::from_le_bytes([ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]]);
+    let hi = u64::from_le_bytes([ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]]);
+    (lo, hi)
+}
+
+/// Unpacks two little-endian `u64` words into a 16-byte IPv6 address.
+pub const fn unpack_ipv6(lo: u64, hi: u64) -> [u8; 16] {
+    let a = lo.to_le_bytes();
+    let b = hi.to_le_bytes();
+    [
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+        b[7],
+    ]
 }
 
 /// Packs a 6-byte Ethernet MAC address into a little-endian `u64` (`mac[0]` in bits `0..8`).
@@ -307,6 +328,21 @@ pub enum Request {
         dns: [u8; 4],
     },
     DhcpRenew,
+    WsExchange {
+        req_offset: u64,
+        req_len: u64,
+        out_offset: u64,
+        out_cap: u64,
+        ip: Option<[u8; 4]>,
+        port: u16,
+        now_unix_secs: u64,
+    },
+    DnsAaaa {
+        host_offset: u64,
+        host_len: u64,
+        dns_ip: [u8; 4],
+        dns_port: u16,
+    },
 }
 
 impl Request {
@@ -404,6 +440,39 @@ impl Request {
                 0,
             ],
             Self::DhcpRenew => [OP_DHCP_RENEW, 0, 0, 0, 0, 0, 0, 0],
+            Self::WsExchange {
+                req_offset,
+                req_len,
+                out_offset,
+                out_cap,
+                ip,
+                port,
+                now_unix_secs,
+            } => [
+                OP_WS_EXCHANGE,
+                req_offset,
+                req_len,
+                out_offset,
+                out_cap,
+                ip.map_or(0, pack_ipv4),
+                pack_https_meta(port, HttpMethod::Get, ip.is_some()),
+                now_unix_secs,
+            ],
+            Self::DnsAaaa {
+                host_offset,
+                host_len,
+                dns_ip,
+                dns_port,
+            } => [
+                OP_DNS_AAAA,
+                host_offset,
+                host_len,
+                pack_ipv4(dns_ip),
+                u64::from(dns_port),
+                0,
+                0,
+                0,
+            ],
         };
         runtime::encode(words)
     }
@@ -545,6 +614,51 @@ impl Request {
                 )
             }
             OP_DHCP_RENEW => (Self::DhcpRenew, 1),
+            OP_WS_EXCHANGE => {
+                if words[2] == 0 || words[4] == 0 {
+                    return Err(WireError::Invalid);
+                }
+                let (port, _method, has_ip) = unpack_https_meta(words[6])?;
+                let ip = if has_ip {
+                    Some(unpack_ipv4(words[5]).ok_or(WireError::Invalid)?)
+                } else {
+                    if words[5] != 0 {
+                        return Err(WireError::Invalid);
+                    }
+                    None
+                };
+                (
+                    Self::WsExchange {
+                        req_offset: words[1],
+                        req_len: words[2],
+                        out_offset: words[3],
+                        out_cap: words[4],
+                        ip,
+                        port,
+                        now_unix_secs: words[7],
+                    },
+                    8,
+                )
+            }
+            OP_DNS_AAAA => {
+                if words[2] == 0 {
+                    return Err(WireError::Invalid);
+                }
+                let dns_ip = unpack_ipv4(words[3]).ok_or(WireError::Invalid)?;
+                let dns_port = u16::try_from(words[4]).map_err(|_| WireError::Invalid)?;
+                if dns_port == 0 {
+                    return Err(WireError::Invalid);
+                }
+                (
+                    Self::DnsAaaa {
+                        host_offset: words[1],
+                        host_len: words[2],
+                        dns_ip,
+                        dns_port,
+                    },
+                    5,
+                )
+            }
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -632,6 +746,31 @@ impl Reply {
             status: STATUS_OK,
             w1: pack_ipv4(ip),
             w2: 0,
+            w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn dns_aaaa_resolved(ip: [u8; 16]) -> Self {
+        let (lo, hi) = pack_ipv6(ip);
+        Self {
+            status: STATUS_OK,
+            w1: lo,
+            w2: hi,
+            w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn ws_ok(opcode: u64, payload_len: u64) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: opcode,
+            w2: payload_len,
             w3: 0,
             w4: 0,
             w5: 0,

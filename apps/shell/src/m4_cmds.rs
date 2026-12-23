@@ -127,9 +127,45 @@ pub fn cmd_net(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             );
+            let ipv6 = resp
+                .payload
+                .get("ipv6")
+                .and_then(Value::as_str)
+                .unwrap_or("fe80::");
             let line = format!(
-                "net ip={ip} gw={gw} dns={dns} mac={mac} dhcp={dhcp} rules={rules} anchors={anchors} mask={netmask} ntp={ntp_synced}\n"
+                "net ip={ip} gw={gw} dns={dns} mac={mac} dhcp={dhcp} rules={rules} anchors={anchors} mask={netmask} ntp={ntp_synced} ipv6={ipv6}\n"
             );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "ipv6" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: net ipv6"));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("info"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("net ipv6: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net ipv6: {}", call_error_detail(&resp, err)));
+            }
+            let ipv6 = resp
+                .payload
+                .get("ipv6")
+                .and_then(Value::as_str)
+                .unwrap_or("fe80::");
+            let mac = resp
+                .payload
+                .get("mac")
+                .and_then(Value::as_str)
+                .unwrap_or("00:00:00:00:00:00");
+            let line = format!("ipv6 link_local={ipv6} mac={mac}\n");
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
@@ -462,6 +498,88 @@ pub fn cmd_net(
                 .and_then(Value::as_str)
                 .unwrap_or("0.0.0.0");
             let line = format!("{host} -> {ip}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "dns6" => {
+            if rest.is_empty() || rest.len() > 2 {
+                return Err(String::from("usage: net dns6 <host> [dns_port]"));
+            }
+            let host = rest[0].as_str();
+            let dns_port = match rest.get(1) {
+                Some(raw) => parse_port(raw, "net dns6")?,
+                None => 53,
+            };
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("dns_aaaa"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (String::from("host"), Value::Str(String::from(host))),
+                    (String::from("server_port"), Value::U64(u64::from(dns_port))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net dns6: {host}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "net dns6: {host}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let ipv6 = resp
+                .payload
+                .get("ipv6")
+                .and_then(Value::as_str)
+                .unwrap_or("::");
+            let line = format!("{host} -> {ipv6}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "ws" => {
+            if rest.len() < 4 || rest.len() > 5 {
+                return Err(String::from(
+                    "usage: net ws <host> <port> <path> <message> [ip]",
+                ));
+            }
+            let host = rest[0].as_str();
+            let port = parse_port(&rest[1], "net ws")?;
+            let path = rest[2].as_str();
+            let message = rest[3].as_str();
+            let mut call_args = vec![
+                (String::from("host"), Value::Str(String::from(host))),
+                (String::from("port"), Value::U64(u64::from(port))),
+                (String::from("path"), Value::Str(String::from(path))),
+                (String::from("message"), Value::Str(String::from(message))),
+            ];
+            if let Some(ip) = rest.get(4) {
+                call_args.push((String::from("ip"), Value::Str(ip.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("ws_send"),
+                resource: String::from("service:net"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net ws: {host}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("net ws: {host}: {}", call_error_detail(&resp, err)));
+            }
+            let reply = resp
+                .payload
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let line = format!("ws reply ({}B): {reply}\n", reply.len());
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
@@ -1535,7 +1653,7 @@ mod tests {
         cmd_net(&[s("info")], &mut rbus, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "net ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 mac=52:54:00:12:34:56 dhcp=1 rules=2 anchors=3 mask=255.255.255.0 ntp=0\n"
+            "net ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 mac=52:54:00:12:34:56 dhcp=1 rules=2 anchors=3 mask=255.255.255.0 ntp=0 ipv6=fe80::\n"
         );
 
         let mut out = Vec::new();

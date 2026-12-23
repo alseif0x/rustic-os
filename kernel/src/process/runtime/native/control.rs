@@ -142,8 +142,8 @@ impl Manager {
                     handles as u64,
                     rustic_kernel::ipc::HANDLES_PER_OWNER as u64,
                     self.broker.max_owner_handles() as u64,
-                    0,
-                    0,
+                    crate::arch::smp::online_cpus().max(1) as u64,
+                    super::super::smp_sched::cpu_busy_total(),
                 ];
             }
             SPAWN => {
@@ -246,6 +246,7 @@ impl Manager {
                     r[4] = process.preemptions;
                     r[5] = process.parent;
                     r[6] = process.program;
+                    r[7] = process.cpu_ticks;
                     match self.state(p).map_err(|_| Error::NotFound)? {
                         State::Dormant => r[1] = 1,
                         State::Ready => r[1] = 2,

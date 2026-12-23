@@ -636,6 +636,40 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     ),
                 ],
             },
+            ActionDesc {
+                name: String::from("dns_aaaa"),
+                description: String::from("Resolve a hostname IPv6 AAAA record via RFC 3596 UDP DNS"),
+                required_action: ActionMask::READ,
+                params: vec![
+                    param("host", ParamType::Str, true, "Hostname to resolve"),
+                    param(
+                        "server_port",
+                        ParamType::U64,
+                        false,
+                        "UDP DNS server port (defaults to 53)",
+                    ),
+                    param(
+                        "server_ip",
+                        ParamType::Str,
+                        false,
+                        "UDP DNS server IPv4 (defaults to active DNS server)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("ws_send"),
+                description: String::from(
+                    "Perform an RFC 6455 WebSocket (wss://) text message exchange over TLS 1.3",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
+                    param("port", ParamType::U64, true, "Target TCP port"),
+                    param("path", ParamType::Str, true, "WebSocket endpoint path (e.g. /ws)"),
+                    param("message", ParamType::Str, true, "UTF-8 WebSocket text message"),
+                    param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+                ],
+            },
         ],
     });
 
@@ -1631,6 +1665,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "https_get") => self.exec_net_https(HttpMethod::Get, req),
             ("net", "https_post") => self.exec_net_https(HttpMethod::Post, req),
             ("net", "ntp") => self.exec_net_ntp(req),
+            ("net", "dns_aaaa") => self.exec_net_dns_aaaa(req),
+            ("net", "ws_send") => self.exec_net_ws_send(req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),
@@ -2586,12 +2622,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]
         );
         let fmt_ip = |ip: [u8; 4]| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+        let ipv6_ll =
+            rustic_net::ipv6::format_ipv6(rustic_net::ipv6::link_local_from_mac(info.mac));
         let payload = Value::Map(vec![
             (String::from("mac"), Value::Str(mac_str)),
             (String::from("ip"), Value::Str(fmt_ip(info.ip))),
             (String::from("netmask"), Value::Str(fmt_ip(info.netmask))),
             (String::from("gateway"), Value::Str(fmt_ip(info.gateway))),
             (String::from("dns"), Value::Str(fmt_ip(info.dns_server))),
+            (String::from("ipv6"), Value::Str(ipv6_ll)),
             (String::from("rules"), Value::U64(info.rules)),
             (String::from("anchors"), Value::U64(info.anchors)),
             (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
@@ -3112,6 +3151,80 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("ip"), Value::Str(ip_str)),
         ]);
         Ok((None, payload, String::from(host)))
+    }
+
+    fn exec_net_dns_aaaa(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let server_port = match req.arg("server_port") {
+            None | Some(Value::Null) => 53u16,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .ok()
+                .filter(|&v| v != 0)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port"));
+            }
+        };
+        let explicit_ip = match optional_str_arg(req, "server_ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let server_ip = match explicit_ip {
+            Some(ip) => ip,
+            None if server_port != 53 => DEFAULT_DNS_SERVER_IP,
+            None => net
+                .info()
+                .ok()
+                .map(|i| i.dns_server)
+                .filter(|&ip| ip != [0, 0, 0, 0])
+                .unwrap_or(DEFAULT_DNS_SERVER_IP),
+        };
+        let ip6 = net
+            .dns_aaaa(host, server_ip, server_port)
+            .map_err(ExecFailure::from_net)?;
+        let ipv6_str = rustic_net::ipv6::format_ipv6(ip6);
+        let payload = Value::Map(vec![
+            (String::from("host"), Value::Str(String::from(host))),
+            (String::from("ipv6"), Value::Str(ipv6_str)),
+        ]);
+        Ok((None, payload, String::from(host)))
+    }
+
+    fn exec_net_ws_send(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let message = require_str_arg(req, "message")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let res = net
+            .ws_exchange(host, ip, port, path, message.as_bytes())
+            .map_err(ExecFailure::from_net)?;
+        let reply_val = match String::from_utf8(res.payload) {
+            Ok(text) => Value::Str(text),
+            Err(err) => Value::Bytes(err.into_bytes()),
+        };
+        let payload = Value::Map(vec![
+            (String::from("opcode"), Value::U64(u64::from(res.opcode))),
+            (String::from("message"), reply_val),
+        ]);
+        Ok((None, payload, format!("wss://{host}:{port}{path}")))
     }
 
     fn exec_net_https(
@@ -5163,6 +5276,8 @@ mod tests {
                 "https_get",
                 "https_post",
                 "ntp",
+                "dns_aaaa",
+                "ws_send",
             ]
         );
 
@@ -7696,5 +7811,138 @@ mod tests {
         let cfg2 = String::from_utf8(engine.fs.read_file("/etc/net/config.cfg").unwrap()).unwrap();
         assert!(cfg2.contains("profile=strict"), "{cfg2}");
         assert!(cfg2.contains("mode=dhcp"), "{cfg2}");
+    }
+
+    #[test]
+    fn m36_ipv6_dns_aaaa_and_ws_send_work_over_net_backend() {
+        struct M36MockNet;
+        impl NetBackend for M36MockNet {
+            fn set_trust(&mut self, _: &[u8], _: u64) -> Result<(u64, u64), NetCallError> {
+                Ok((1, 1))
+            }
+            fn allow_egress(
+                &mut self,
+                _: Option<&str>,
+                _: Protocol,
+                _: u16,
+                _: Option<[u8; 4]>,
+            ) -> Result<u64, NetCallError> {
+                Ok(1)
+            }
+            fn clear_egress(&mut self) -> Result<(), NetCallError> {
+                Ok(())
+            }
+            fn dns_resolve(
+                &mut self,
+                _: &str,
+                _: [u8; 4],
+                _: u16,
+            ) -> Result<[u8; 4], NetCallError> {
+                Ok([10, 0, 2, 2])
+            }
+            fn https_request(
+                &mut self,
+                _: HttpMethod,
+                _: &str,
+                _: Option<[u8; 4]>,
+                _: u16,
+                _: &str,
+                _: &[u8],
+            ) -> Result<crate::net_client::HttpsResult, NetCallError> {
+                Ok(crate::net_client::HttpsResult {
+                    status: 200,
+                    body: Vec::new(),
+                })
+            }
+            fn dns_aaaa(&mut self, _: &str, _: [u8; 4], _: u16) -> Result<[u8; 16], NetCallError> {
+                Ok([
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42,
+                ])
+            }
+            fn ws_exchange(
+                &mut self,
+                _: &str,
+                _: Option<[u8; 4]>,
+                _: u16,
+                _: &str,
+                msg: &[u8],
+            ) -> Result<crate::net_client::WsResult, NetCallError> {
+                let mut reply = b"echo:".to_vec();
+                reply.extend_from_slice(msg);
+                Ok(crate::net_client::WsResult {
+                    opcode: 1,
+                    payload: reply,
+                })
+            }
+        }
+        let mut engine = seeded_engine();
+        engine.attach_net(Box::new(M36MockNet));
+        let info_resp = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("net"),
+                action: String::from("info"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            1,
+        );
+        assert_eq!(info_resp.status, Ok(()));
+        assert_eq!(
+            info_resp.payload.get("ipv6").and_then(Value::as_str),
+            Some("fe80::5054:ff:fe12:3456")
+        );
+
+        let aaaa_resp = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("net"),
+                action: String::from("dns_aaaa"),
+                resource: String::from("service:net"),
+                args: vec![(
+                    String::from("host"),
+                    Value::Str(String::from("v6.rustic.test")),
+                )],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            2,
+        );
+        assert_eq!(aaaa_resp.status, Ok(()));
+        assert_eq!(
+            aaaa_resp.payload.get("ipv6").and_then(Value::as_str),
+            Some("2001:db8::42")
+        );
+
+        let ws_resp = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("net"),
+                action: String::from("ws_send"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (
+                        String::from("host"),
+                        Value::Str(String::from("ws.rustic.test")),
+                    ),
+                    (String::from("port"), Value::U64(8443)),
+                    (String::from("path"), Value::Str(String::from("/echo"))),
+                    (String::from("message"), Value::Str(String::from("ping"))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            3,
+        );
+        assert_eq!(ws_resp.status, Ok(()));
+        assert_eq!(
+            ws_resp.payload.get("message").and_then(Value::as_str),
+            Some("echo:ping")
+        );
     }
 }

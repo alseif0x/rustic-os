@@ -28,6 +28,13 @@ pub struct HttpsResult {
     pub body: Vec<u8>,
 }
 
+/// Completed RFC 6455 WebSocket (`wss://`) exchange response returned by [`NetBackend::ws_exchange`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WsResult {
+    pub opcode: u8,
+    pub payload: Vec<u8>,
+}
+
 /// Validated RFC 4330 SNTPv4 wall-clock sample returned by [`NetBackend::ntp_query`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NtpTime {
@@ -130,6 +137,27 @@ pub trait NetBackend {
     ) -> Result<NtpTime, NetCallError> {
         Err(NetCallError::new(RBusError::Unsupported, "ntp_unsupported"))
     }
+    fn dns_aaaa(
+        &mut self,
+        _host: &str,
+        _dns_ip: [u8; 4],
+        _dns_port: u16,
+    ) -> Result<[u8; 16], NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "dns_aaaa_unsupported",
+        ))
+    }
+    fn ws_exchange(
+        &mut self,
+        _host: &str,
+        _ip: Option<[u8; 4]>,
+        _port: u16,
+        _path: &str,
+        _message: &[u8],
+    ) -> Result<WsResult, NetCallError> {
+        Err(NetCallError::new(RBusError::Unsupported, "ws_unsupported"))
+    }
 }
 
 /// `net-srv` 64-byte IPC wire opcodes (must stay in lockstep with `apps/net-srv/src/wire.rs`).
@@ -145,6 +173,8 @@ pub const NET_OP_NTP_QUERY: u64 = 9;
 pub const NET_OP_LIST_EGRESS: u64 = 10;
 pub const NET_OP_SET_STATIC: u64 = 11;
 pub const NET_OP_DHCP_RENEW: u64 = 12;
+pub const NET_OP_WS_EXCHANGE: u64 = 13;
+pub const NET_OP_DNS_AAAA: u64 = 14;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -163,6 +193,7 @@ pub const NET_STATUS_HTTP_ERROR: u64 = 12;
 pub const NET_STATUS_TIMEOUT: u64 = 13;
 pub const NET_STATUS_IO: u64 = 14;
 pub const NET_STATUS_CERT_NOT_YET_VALID: u64 = 15;
+pub const NET_STATUS_WS_ERROR: u64 = 16;
 
 const PROTO_UDP: u64 = 1;
 const PROTO_TCP: u64 = 2;
@@ -190,6 +221,7 @@ pub const fn map_net_status(status: u64) -> NetCallError {
         NET_STATUS_TIMEOUT => NetCallError::new(RBusError::Io, "timeout"),
         NET_STATUS_IO => NetCallError::new(RBusError::Io, "io"),
         NET_STATUS_CERT_NOT_YET_VALID => NetCallError::new(RBusError::Denied, "cert_not_yet_valid"),
+        NET_STATUS_WS_ERROR => NetCallError::new(RBusError::Io, "ws_error"),
         _ => NetCallError::new(RBusError::Io, "net_error"),
     }
 }
@@ -693,6 +725,71 @@ mod guest {
                 unix_nanos,
                 stratum,
             })
+        }
+
+        fn dns_aaaa(
+            &mut self,
+            host: &str,
+            dns_ip: [u8; 4],
+            dns_port: u16,
+        ) -> Result<[u8; 16], NetCallError> {
+            let (off, len) = self.write_in(host.as_bytes())?;
+            let reply = self.rpc(
+                [
+                    NET_OP_DNS_AAAA,
+                    off,
+                    len,
+                    pack_ipv4(dns_ip),
+                    u64::from(dns_port),
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let a = reply[1].to_le_bytes();
+            let b = reply[2].to_le_bytes();
+            Ok([
+                a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5],
+                b[6], b[7],
+            ])
+        }
+
+        fn ws_exchange(
+            &mut self,
+            host: &str,
+            ip: Option<[u8; 4]>,
+            port: u16,
+            path: &str,
+            message: &[u8],
+        ) -> Result<WsResult, NetCallError> {
+            let encoded = encode_https_payload(host, path, message)?;
+            let (off, len) = self.write_in(&encoded)?;
+            let reply = self.rpc(
+                [
+                    NET_OP_WS_EXCHANGE,
+                    off,
+                    len,
+                    OUT_OFF as u64,
+                    OUT_CAP as u64,
+                    ip.map_or(0, pack_ipv4),
+                    pack_https_meta(port, HttpMethod::Get, ip.is_some()),
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let opcode =
+                u8::try_from(reply[1]).map_err(|_| NetCallError::new(RBusError::Io, "ws_error"))?;
+            let body_len = usize::try_from(reply[2])
+                .map_err(|_| NetCallError::new(RBusError::TooLarge, "bounds"))?;
+            let payload = self.read_out(body_len)?;
+            Ok(WsResult { opcode, payload })
         }
     }
 
