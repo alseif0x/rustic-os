@@ -60,7 +60,11 @@ class ReleaseKitTest(unittest.TestCase):
             "cargo xtask check",
             "python3 tools/build_c11_gui.py",
             "python3 tools/build_c11_chip8.py",
+            "python3 tools/build_wasm_synth.py",
             'python3 tools/boot.py release --version "$RELEASE_VERSION" --output "$KIT_DIR"',
+            "c11-chip8.rpkg",
+            "wasm-synth.rpkg",
+            "rustic-samples-trusted.pub",
             "sha256sum -c SHA256SUMS",
             "rustic-os-${RELEASE_VERSION}-x86_64.iso",
             "rustic-os-${RELEASE_VERSION}-x86_64.img",
@@ -93,6 +97,22 @@ class ReleaseKitTest(unittest.TestCase):
         hdr_text = header.read_text(encoding="utf-8")
         for sym in ("fopen(", "opendir(", "vsnprintf(", "rustic_audio_tone("):
             self.assertIn(sym, hdr_text, f"rustic_libc.h missing {sym!r}")
+
+    def test_wasm_synth_packager_contract(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        builder = repo_root / "tools/build_wasm_synth.py"
+        synth_src = repo_root / "crates/wasm/src/synth_demo.rs"
+        self.assertTrue(builder.is_file(), f"missing WASM Synth packager: {builder}")
+        self.assertTrue(synth_src.is_file(), f"missing WASM Synth source: {synth_src}")
+        builder_text = builder.read_text(encoding="utf-8")
+        for token in (
+            "wasm-synth",
+            "WASM Synth Studio",
+            "pkg-sign",
+            "pkg-verify",
+            "/apps/wasm-synth.wasm",
+        ):
+            self.assertIn(token, builder_text, f"build_wasm_synth.py missing {token!r}")
 
 
 if __name__ == "__main__":
