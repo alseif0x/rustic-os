@@ -818,8 +818,160 @@ pub fn cmd_net(
             write_http_response(&resp, out);
             Ok(())
         }
+        "app-policy" => {
+            let Some(act) = rest.first().map(String::as_str) else {
+                return Err(String::from(
+                    "usage: net app-policy <list|set <pid|role> <deny|allow_web|allow_host|clear> [host] [port]|bind <pid> <role>>",
+                ));
+            };
+            match act {
+                "list" => {
+                    if rest.len() != 1 {
+                        return Err(String::from("usage: net app-policy list"));
+                    }
+                    let req = CallRequest {
+                        service: String::from("net"),
+                        action: String::from("list_app_policies"),
+                        resource: String::from("service:net"),
+                        args: Vec::new(),
+                        expected_version: None,
+                        idempotency_key: None,
+                        confirmed: false,
+                    };
+                    let resp = rbus
+                        .call(&req)
+                        .map_err(|e| format!("net app-policy list: {e}"))?;
+                    if let Err(err) = resp.status {
+                        return Err(format!(
+                            "net app-policy list: {}",
+                            call_error_detail(&resp, err)
+                        ));
+                    }
+                    let count = resp
+                        .payload
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let allowed = resp
+                        .payload
+                        .get("total_allowed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let blocked = resp
+                        .payload
+                        .get("total_blocked")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let hdr = format!(
+                        "net app-policy count={count} allowed={allowed} blocked={blocked}\n"
+                    );
+                    out.extend_from_slice(hdr.as_bytes());
+                    if let Some(Value::List(items)) = resp.payload.get("policies") {
+                        for item in items {
+                            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("role");
+                            let target = item.get("target").and_then(Value::as_str).unwrap_or("?");
+                            let policy = item.get("policy").and_then(Value::as_str).unwrap_or("?");
+                            let host = item.get("host").and_then(Value::as_str).unwrap_or("");
+                            let port = item.get("port").and_then(Value::as_u64).unwrap_or(0);
+                            let ok = item.get("allowed").and_then(Value::as_u64).unwrap_or(0);
+                            let blk = item.get("blocked").and_then(Value::as_u64).unwrap_or(0);
+                            let line = if host.is_empty() {
+                                format!(
+                                    "  [{kind}] {target} policy={policy} allowed={ok} blocked={blk}\n"
+                                )
+                            } else {
+                                format!(
+                                    "  [{kind}] {target} policy={policy} host={host}:{port} allowed={ok} blocked={blk}\n"
+                                )
+                            };
+                            out.extend_from_slice(line.as_bytes());
+                        }
+                    }
+                    Ok(())
+                }
+                "set" => {
+                    if rest.len() < 3 || rest.len() > 5 {
+                        return Err(String::from(
+                            "usage: net app-policy set <pid|role> <deny|allow_web|allow_host|clear> [host] [port]",
+                        ));
+                    }
+                    let target = rest[1].as_str();
+                    let policy = rest[2].as_str();
+                    let mut call_args = vec![
+                        (String::from("target"), Value::Str(String::from(target))),
+                        (String::from("policy"), Value::Str(String::from(policy))),
+                    ];
+                    if let Some(host) = rest.get(3) {
+                        call_args.push((String::from("host"), Value::Str(host.clone())));
+                    }
+                    if let Some(port_s) = rest.get(4) {
+                        let port = parse_port(port_s, "net app-policy set")?;
+                        call_args.push((String::from("port"), Value::U64(u64::from(port))));
+                    }
+                    let req = CallRequest {
+                        service: String::from("net"),
+                        action: String::from("set_app_policy"),
+                        resource: String::from("service:net"),
+                        args: call_args,
+                        expected_version: None,
+                        idempotency_key: None,
+                        confirmed: false,
+                    };
+                    let resp = rbus
+                        .call(&req)
+                        .map_err(|e| format!("net app-policy set: {e}"))?;
+                    if let Err(err) = resp.status {
+                        return Err(format!(
+                            "net app-policy set: {}",
+                            call_error_detail(&resp, err)
+                        ));
+                    }
+                    let line = format!("app-policy set target={target} policy={policy}\n");
+                    out.extend_from_slice(line.as_bytes());
+                    Ok(())
+                }
+                "bind" => {
+                    if rest.len() != 3 {
+                        return Err(String::from("usage: net app-policy bind <pid> <role>"));
+                    }
+                    let pid = rest[1].as_str();
+                    let role = rest[2].as_str();
+                    let req = CallRequest {
+                        service: String::from("net"),
+                        action: String::from("set_app_policy"),
+                        resource: String::from("service:net"),
+                        args: vec![
+                            (String::from("target"), Value::Str(String::from(pid))),
+                            (
+                                String::from("policy"),
+                                Value::Str(String::from("bind_role")),
+                            ),
+                            (String::from("role"), Value::Str(String::from(role))),
+                        ],
+                        expected_version: None,
+                        idempotency_key: None,
+                        confirmed: false,
+                    };
+                    let resp = rbus
+                        .call(&req)
+                        .map_err(|e| format!("net app-policy bind: {e}"))?;
+                    if let Err(err) = resp.status {
+                        return Err(format!(
+                            "net app-policy bind: {}",
+                            call_error_detail(&resp, err)
+                        ));
+                    }
+                    let line = format!("app-policy bound pid={pid} role={role}\n");
+                    out.extend_from_slice(line.as_bytes());
+                    Ok(())
+                }
+                _ => Err(String::from(
+                    "usage: net app-policy <list|set <pid|role> <deny|allow_web|allow_host|clear> [host] [port]|bind <pid> <role>>",
+                )),
+            }
+        }
         _ => Err(format!(
-            "net: unknown subcommand '{sub}' (use load-trust|allow|clear|dns|get|post)"
+            "net: unknown subcommand '{sub}' (use load-trust|allow|clear|dns|get|post|app-policy)"
         )),
     }
 }
@@ -1302,7 +1454,16 @@ pub fn cmd_agent(
     };
 
     let elf_path = resolve_path(cwd, elf_raw).map_err(|e| format!("agent: {elf_raw}: {e}"))?;
-    let arg_str = agent_args.join(" ");
+    let mut fw_policy_opt: Option<&str> = None;
+    let mut forwarded_args: Vec<&str> = Vec::with_capacity(agent_args.len());
+    for tok in agent_args {
+        if let Some(pol) = tok.strip_prefix("fw_policy=") {
+            fw_policy_opt = Some(pol);
+        } else {
+            forwarded_args.push(tok.as_str());
+        }
+    }
+    let arg_str = forwarded_args.join(" ");
     let arg_bytes = (!arg_str.is_empty()).then_some(arg_str.as_bytes());
     let bundle = vfs
         .prepare_exec_vmos(&elf_path, arg_bytes)
@@ -1351,6 +1512,29 @@ pub fn cmd_agent(
             let _ = rbus.revoke_subject(subject);
             let _ = sup.kill_child(child_pid);
             return Err(format!("agent: failed to issue scoped grants: {err}"));
+        }
+    }
+
+    // Optional zero-race per-app network egress firewall profile before starting the child.
+    if let Some(pol) = fw_policy_opt {
+        let fw_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("set_app_policy"),
+            resource: String::from("service:net"),
+            args: vec![
+                (String::from("target"), Value::Str(format!("{child_pid}"))),
+                (String::from("policy"), Value::Str(String::from(pol))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        if let Ok(resp) = rbus.call(&fw_req)
+            && resp.status.is_err()
+        {
+            let _ = rbus.revoke_subject(subject);
+            let _ = sup.kill_child(child_pid);
+            return Err(format!("agent: invalid fw_policy '{pol}'"));
         }
     }
 

@@ -42,6 +42,7 @@ pub enum Error {
 pub struct Region {
     pages: Vec<u64>,
     used: u64,
+    aslr_hint: u64,
 }
 
 /// Page index of `address` inside the window, rejecting shape errors first.
@@ -64,7 +65,24 @@ impl Region {
         Self {
             pages: Vec::new(),
             used: 0,
+            aslr_hint: 0,
         }
+    }
+
+    /// Creates a heap region whose unhinted allocations start at randomized page offset
+    /// `offset_pages % (WINDOW_PAGES / 4)` inside [`WINDOW_BASE`]..[`WINDOW_END`] (wrapping
+    /// back to page `0` when needed so full [`PROCESS_PAGES`] capacity always remains usable).
+    pub const fn new_with_aslr_offset(offset_pages: u64) -> Self {
+        Self {
+            pages: Vec::new(),
+            used: 0,
+            aslr_hint: offset_pages % (WINDOW_PAGES / 4),
+        }
+    }
+
+    /// Virtual address of this process's ASLR-randomized initial heap allocation cursor.
+    pub const fn aslr_base(&self) -> u64 {
+        WINDOW_BASE + self.aslr_hint * PAGE_SIZE
     }
 
     /// Pages currently reserved by this process.
@@ -149,11 +167,21 @@ impl Region {
     }
 
     fn lowest_fit(&self, pages: u64) -> Option<u64> {
+        if self.aslr_hint != 0 {
+            if let Some(found) = self.lowest_fit_in(self.aslr_hint, WINDOW_PAGES, pages) {
+                return Some(found);
+            }
+            return self.lowest_fit_in(0, self.aslr_hint, pages);
+        }
+        self.lowest_fit_in(0, WINDOW_PAGES, pages)
+    }
+
+    fn lowest_fit_in(&self, start_bound: u64, end_bound: u64, pages: u64) -> Option<u64> {
         let mut run = 0u64;
-        let mut start = 0u64;
-        let mut index = 0u64;
-        while index < WINDOW_PAGES {
-            if index.is_multiple_of(64) && index + 64 <= WINDOW_PAGES {
+        let mut start = start_bound;
+        let mut index = start_bound;
+        while index < end_bound {
+            if index.is_multiple_of(64) && index + 64 <= end_bound {
                 let word = self.pages.get((index / 64) as usize).copied().unwrap_or(0);
                 if word == 0 {
                     if run == 0 {

@@ -60,6 +60,8 @@ pub(super) struct Thread {
     pub(super) stack_slot: Option<StackSlot>,
     /// Logical CPU currently executing this thread in Ring 3, or `None` when parked.
     pub(super) running_on: Option<usize>,
+    /// Last logical CPU that executed this thread (soft cache-affinity hint for SMP v2).
+    pub(super) last_cpu: Option<usize>,
 }
 
 pub(super) struct Process {
@@ -68,6 +70,12 @@ pub(super) struct Process {
     /// Explicit hardware-capability grant permitting PCI/MMIO/DMA syscalls (`36..=41`).
     pub(super) allow_device: bool,
     pub(super) space: UserSpace,
+    /// ASLR load bias applied to `ET_DYN` PIE binaries (`0` for fixed `ET_EXEC`).
+    pub(super) load_bias: u64,
+    /// ASLR-randomized main user stack top virtual address.
+    pub(super) stack_top: u64,
+    /// Whether this process was loaded as an `ET_DYN` PIE binary.
+    pub(super) is_pie: bool,
     /// SHA-256 digest of this process's shared read-only `.text`/`.rodata` cache entry.
     pub(super) text_digest: Option<[u8; 32]>,
     /// Shared read-only `(base_va, pages)` ranges to unmap before `destroy_user`.
@@ -156,6 +164,11 @@ impl Process {
         self.threads[index].state == ThreadState::Active
             && self.threads[index].running_on.is_none()
             && self.thread_pending(index).is_none()
+    }
+
+    pub(super) fn has_ready_thread_on_cpu(&self, cpu_id: usize) -> bool {
+        (0..self.threads.len())
+            .any(|i| self.is_thread_ready(i) && self.threads[i].last_cpu == Some(cpu_id))
     }
 
     pub(super) fn has_ready_thread(&self) -> bool {

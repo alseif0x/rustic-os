@@ -115,7 +115,9 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) -> usize {
         if mode == 5 {
             manager.broker.send(other.0, remote, &packet()).unwrap();
         }
-        manager.bootstrap(actor, [mode, handle, 0x7fffeff0]);
+        let cross_page =
+            manager.process(actor).unwrap().stack_top - rustic_kernel::memory::PAGE_SIZE - 16;
+        manager.bootstrap(actor, [mode, handle, cross_page]);
         called(manager, memory, actor, 1);
         assert_eq!(
             manager.process(actor).unwrap().frame.call().0,
@@ -126,7 +128,7 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) -> usize {
             memory
                 .copy_from_user(
                     &manager.process(actor).unwrap().space,
-                    0x7fffeff0,
+                    cross_page,
                     &mut output,
                 )
                 .unwrap();

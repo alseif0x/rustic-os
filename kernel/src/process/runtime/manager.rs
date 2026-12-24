@@ -107,19 +107,23 @@ impl Manager {
             state: ThreadState::Active,
             stack_slot: None,
             running_on: None,
+            last_cpu: None,
         };
         self.processes[slot] = Some(Process {
             parent: 0,
             program: 0,
             allow_device: false,
             space: loaded.space,
+            load_bias: loaded.load_bias,
+            stack_top: loaded.stack_top,
+            is_pie: loaded.is_pie,
             text_digest: loaded.text_digest,
             shared_ro_ranges: loaded.shared_ro_ranges,
             shared_text_reused: loaded.shared_text_reused,
             demand_faults: 0,
             relocations_applied: loaded.relocations_applied,
             tls_template: loaded.tls_template,
-            heap: Region::new(),
+            heap: Region::new_with_aslr_offset(loaded.heap_offset_pages),
             frame: Frame::user(loaded.entry, loaded.initial_rsp, args),
             pending: None,
             threads: vec![main_thread],
@@ -363,9 +367,9 @@ impl Manager {
         }) {
             return true;
         }
-        let Some(Ok((frame, executable, reused))) = self
-            .text_cache
-            .resolve_demand_page(digest, page_va, fetch, memory)
+        let Some(Ok((frame, executable, reused))) =
+            self.text_cache
+                .resolve_demand_page(digest, process.load_bias, page_va, fetch, memory)
         else {
             return false;
         };

@@ -24,6 +24,7 @@ use rustic_rbus::{
 use rustic_sdk::vfs::{DiffEntry, DiffKind, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
 
 use crate::ai_ops::register_m19_schemas;
+use crate::app_firewall::{AppEgressMode, AppFirewall};
 use crate::audio_client::{AudioBackend, AudioCallError};
 use crate::branch::BranchManager;
 use crate::index::WorkspaceIndex;
@@ -746,6 +747,53 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     param("body", ParamType::Str, false, "Optional request body"),
                 ],
             },
+            ActionDesc {
+                name: String::from("set_app_policy"),
+                description: String::from(
+                    "Admin: configure per-app or per-PID network egress firewall profile (deny|allow_web|allow_host|bind_role|clear)",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param(
+                        "target",
+                        ParamType::Str,
+                        true,
+                        "Numeric PID or named app role (e.g. 'browser', 'store', 'mcp')",
+                    ),
+                    param(
+                        "policy",
+                        ParamType::Str,
+                        true,
+                        "Policy mode: 'deny', 'allow_web', 'allow_host', 'bind_role', or 'clear'",
+                    ),
+                    param(
+                        "role",
+                        ParamType::Str,
+                        false,
+                        "Role name when binding a PID via 'bind_role'",
+                    ),
+                    param(
+                        "host",
+                        ParamType::Str,
+                        false,
+                        "Allowed hostname or '*' for 'allow_host'",
+                    ),
+                    param(
+                        "port",
+                        ParamType::U64,
+                        false,
+                        "Optional allowed destination port for 'allow_host' (0 = any)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("list_app_policies"),
+                description: String::from(
+                    "List registered per-app network egress firewall profiles and live allowed/blocked counters",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
         ],
     });
 
@@ -1181,6 +1229,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) ntp_synced: bool,
     pub(crate) ntp_offset_secs: i64,
     pub(crate) ntp_unix_secs: u64,
+    pub(crate) app_firewall: AppFirewall,
     pub(crate) sys: SysState,
 }
 
@@ -1219,6 +1268,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ntp_synced: false,
             ntp_offset_secs: 0,
             ntp_unix_secs: 0,
+            app_firewall: AppFirewall::new(),
             sys: SysState::new(),
         }
     }
@@ -1759,14 +1809,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "set_profile") => self.exec_net_set_profile(req),
             ("net", "set_static") => self.exec_net_set_static(req),
             ("net", "dhcp") => self.exec_net_dhcp(),
-            ("net", "dns") => self.exec_net_dns(req),
-            ("net", "https_get") => self.exec_net_https(HttpMethod::Get, req),
-            ("net", "https_post") => self.exec_net_https(HttpMethod::Post, req),
+            ("net", "dns") => self.exec_net_dns(caller, req),
+            ("net", "https_get") => self.exec_net_https(caller, HttpMethod::Get, req),
+            ("net", "https_post") => self.exec_net_https(caller, HttpMethod::Post, req),
             ("net", "ntp") => self.exec_net_ntp(req),
-            ("net", "dns_aaaa") => self.exec_net_dns_aaaa(req),
-            ("net", "ws_send") => self.exec_net_ws_send(req),
-            ("net", "ping6") => self.exec_net_ping6(req),
-            ("net", "https6") => self.exec_net_https6(req),
+            ("net", "dns_aaaa") => self.exec_net_dns_aaaa(caller, req),
+            ("net", "ws_send") => self.exec_net_ws_send(caller, req),
+            ("net", "ping6") => self.exec_net_ping6(caller, req),
+            ("net", "https6") => self.exec_net_https6(caller, req),
+            ("net", "set_app_policy") => self.exec_net_set_app_policy(caller, req),
+            ("net", "list_app_policies") => self.exec_net_list_app_policies(),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),
@@ -3220,7 +3272,133 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:net")))
     }
 
-    fn exec_net_dns(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    fn check_app_egress(
+        &mut self,
+        caller: CallerContext,
+        proto: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<(), ExecFailure> {
+        if caller.is_admin {
+            return Ok(());
+        }
+        self.app_firewall
+            .check_egress(caller.subject.pid, proto, host, port)
+            .map_err(|detail| ExecFailure::with_detail(RBusError::Denied, detail))
+    }
+
+    fn exec_net_set_app_policy(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let target = require_str_arg(req, "target")?.trim();
+        let policy = require_str_arg(req, "policy")?.trim();
+        let role_arg = optional_str_arg(req, "role")?.map(str::trim);
+        let host_arg = optional_str_arg(req, "host")?.map(str::trim);
+        let port_arg = match req.arg("port") {
+            None | Some(Value::Null) => 0u16,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port")),
+        };
+
+        let result = match policy {
+            "clear" => self.app_firewall.clear_target(target),
+            "bind_role" => {
+                let pid = target
+                    .parse::<u64>()
+                    .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
+                let role = role_arg
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "missing_role"))?;
+                self.app_firewall.bind_pid_role(pid, role)
+            }
+            "deny" | "allow_web" | "allow_host" => {
+                let mode = match policy {
+                    "deny" => AppEgressMode::Deny,
+                    "allow_web" => AppEgressMode::AllowWeb,
+                    "allow_host" => {
+                        let host = host_arg.filter(|h| !h.is_empty()).ok_or_else(|| {
+                            ExecFailure::with_detail(RBusError::Invalid, "missing_host")
+                        })?;
+                        AppEgressMode::AllowHost {
+                            host: String::from(host),
+                            port: port_arg,
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if let Ok(pid) = target.parse::<u64>() {
+                    if let Some(r) = role_arg.filter(|s| !s.is_empty()) {
+                        let _ = self.app_firewall.bind_pid_role(pid, r);
+                    }
+                    self.app_firewall.set_pid_policy(pid, mode)
+                } else {
+                    self.app_firewall.set_role_policy(target, mode)
+                }
+            }
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_app_policy",
+                ));
+            }
+        };
+        result.map_err(|detail| ExecFailure::with_detail(RBusError::Invalid, detail))?;
+
+        let payload = Value::Map(vec![
+            (String::from("ok"), Value::Bool(true)),
+            (String::from("target"), Value::Str(String::from(target))),
+            (String::from("policy"), Value::Str(String::from(policy))),
+        ]);
+        Ok((None, payload, format!("app_policy:{target}")))
+    }
+
+    fn exec_net_list_app_policies(&self) -> Result<ExecSuccess, ExecFailure> {
+        let items: Vec<Value> = self
+            .app_firewall
+            .snapshot()
+            .into_iter()
+            .map(|row| {
+                Value::Map(vec![
+                    (String::from("target"), Value::Str(row.target)),
+                    (String::from("kind"), Value::Str(String::from(row.kind))),
+                    (String::from("role"), Value::Str(row.role)),
+                    (String::from("policy"), Value::Str(String::from(row.policy))),
+                    (String::from("host"), Value::Str(row.host)),
+                    (String::from("port"), Value::U64(u64::from(row.port))),
+                    (String::from("allowed"), Value::U64(row.allowed)),
+                    (String::from("blocked"), Value::U64(row.blocked)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            (String::from("count"), Value::U64(items.len() as u64)),
+            (
+                String::from("total_allowed"),
+                Value::U64(self.app_firewall.total_allowed()),
+            ),
+            (
+                String::from("total_blocked"),
+                Value::U64(self.app_firewall.total_blocked()),
+            ),
+            (String::from("policies"), Value::List(items)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn exec_net_dns(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let server_port = match req.arg("server_port") {
             None | Some(Value::Null) => 53u16,
@@ -3239,6 +3417,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             None => None,
         };
+        self.check_app_egress(caller, "dns", host, server_port)?;
 
         let net = self
             .net
@@ -3265,7 +3444,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from(host)))
     }
 
-    fn exec_net_dns_aaaa(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    fn exec_net_dns_aaaa(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let server_port = match req.arg("server_port") {
             None | Some(Value::Null) => 53u16,
@@ -3284,6 +3467,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             None => None,
         };
+        self.check_app_egress(caller, "dns", host, server_port)?;
         let net = self
             .net
             .as_deref_mut()
@@ -3309,7 +3493,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from(host)))
     }
 
-    fn exec_net_ws_send(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    fn exec_net_ws_send(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let port = require_port_arg(req, "port")?;
         let path = require_str_arg(req, "path")?;
@@ -3321,6 +3509,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             None => None,
         };
+        self.check_app_egress(caller, "https", host, port)?;
         let net = self
             .net
             .as_deref_mut()
@@ -3339,10 +3528,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("wss://{host}:{port}{path}")))
     }
 
-    fn exec_net_ping6(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    fn exec_net_ping6(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let ip_raw = require_str_arg(req, "ip")?;
         let dst_ip = rustic_net::parse_ipv6_literal(ip_raw)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ipv6"))?;
+        self.check_app_egress(caller, "icmp6", ip_raw, 0)?;
         let net = self
             .net
             .as_deref_mut()
@@ -3357,7 +3551,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, canonical))
     }
 
-    fn exec_net_https6(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    fn exec_net_https6(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let port = require_port_arg(req, "port")?;
         let path = require_str_arg(req, "path")?;
@@ -3375,6 +3573,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         };
         let body = optional_str_arg(req, "body")?.unwrap_or("");
+        self.check_app_egress(caller, "https", host, port)?;
         let net = self
             .net
             .as_deref_mut()
@@ -3395,6 +3594,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     fn exec_net_https(
         &mut self,
+        caller: CallerContext,
         method: HttpMethod,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
@@ -3418,6 +3618,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
             },
         };
+        self.check_app_egress(caller, "https", host, port)?;
 
         let net = self
             .net
@@ -5541,6 +5742,8 @@ mod tests {
                 "ws_send",
                 "ping6",
                 "https6",
+                "set_app_policy",
+                "list_app_policies",
             ]
         );
 
@@ -6372,6 +6575,98 @@ mod tests {
         assert_eq!(
             post_ok.payload.get("status").and_then(Value::as_u64),
             Some(200)
+        );
+
+        // M45: Per-app network egress firewall isolates browser (`allow_web`) from denied app.
+        let browser = CallerContext {
+            subject: SubjectId::new(BOOT_GEN, 31),
+            is_admin: false,
+        };
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: browser.subject,
+                    scope: ResourceScope::service("net").unwrap(),
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(5000),
+                    snapshot_name: None,
+                },
+                18,
+            )
+            .unwrap();
+        let bind_browser = CallRequest {
+            service: String::from("net"),
+            action: String::from("set_app_policy"),
+            resource: String::from("service:net"),
+            args: vec![
+                (String::from("target"), Value::Str(String::from("31"))),
+                (
+                    String::from("policy"),
+                    Value::Str(String::from("bind_role")),
+                ),
+                (String::from("role"), Value::Str(String::from("browser"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(ADMIN, &bind_browser, 19).status, Ok(()));
+
+        // Deny AGENT (PID 7) at the per-app firewall even though it holds a service:net grant
+        // and global egress is enabled.
+        let deny_agent = CallRequest {
+            service: String::from("net"),
+            action: String::from("set_app_policy"),
+            resource: String::from("service:net"),
+            args: vec![
+                (String::from("target"), Value::Str(String::from("7"))),
+                (String::from("policy"), Value::Str(String::from("deny"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        assert_eq!(engine.handle_call(ADMIN, &deny_agent, 20).status, Ok(()));
+
+        let blocked = engine.handle_call(AGENT, &post_req, 21);
+        assert_eq!(blocked.status, Err(RBusError::Denied));
+        assert_eq!(
+            blocked.payload.get("error").and_then(Value::as_str),
+            Some("app_egress_denied")
+        );
+
+        // Browser (PID 31, role `browser` = `allow_web`) succeeds on the exact same endpoint!
+        let browser_ok = engine.handle_call(browser, &get_req, 22);
+        assert_eq!(browser_ok.status, Ok(()));
+        assert_eq!(
+            browser_ok.payload.get("status").and_then(Value::as_u64),
+            Some(200)
+        );
+
+        let listed = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("net"),
+                action: String::from("list_app_policies"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            23,
+        );
+        assert_eq!(listed.status, Ok(()));
+        assert_eq!(
+            listed.payload.get("total_allowed").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            listed.payload.get("total_blocked").and_then(Value::as_u64),
+            Some(1)
         );
     }
 
