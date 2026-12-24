@@ -322,7 +322,7 @@ mod guest {
         vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
     };
 
-    const VMO_PAGES: u64 = 16;
+    const VMO_PAGES: u64 = 64;
     const VMO_BYTES: usize = (VMO_PAGES as usize) * (PAGE_SIZE as usize);
     const IN_OFF: usize = 0;
     const IN_CAP: usize = 32_768;

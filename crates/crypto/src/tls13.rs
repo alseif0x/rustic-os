@@ -879,15 +879,23 @@ fn build_client_hello(
     let name_bytes = server_name.as_bytes();
     let mut exts = Vec::with_capacity(192 + name_bytes.len());
 
-    // Extension: server_name (SNI, 0x0000).
-    let sni_list_len = (3 + name_bytes.len()) as u16;
-    let sni_ext_len = 2 + sni_list_len;
-    exts.extend_from_slice(&EXT_SERVER_NAME.to_be_bytes());
-    exts.extend_from_slice(&sni_ext_len.to_be_bytes());
-    exts.extend_from_slice(&sni_list_len.to_be_bytes());
-    exts.push(0x00); // host_name
-    exts.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
-    exts.extend_from_slice(name_bytes);
+    // Extension: server_name (SNI, 0x0000). Per RFC 6066 Section 3, literal IPv4 and IPv6
+    // addresses are NOT permitted in SNI; omit SNI for IP literals while still enforcing
+    // X.509 `iPAddress` SAN verification on the server certificate.
+    let bare_sni = server_name
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(server_name);
+    if crate::x509::parse_ip_literal_octets(bare_sni).is_none() {
+        let sni_list_len = (3 + name_bytes.len()) as u16;
+        let sni_ext_len = 2 + sni_list_len;
+        exts.extend_from_slice(&EXT_SERVER_NAME.to_be_bytes());
+        exts.extend_from_slice(&sni_ext_len.to_be_bytes());
+        exts.extend_from_slice(&sni_list_len.to_be_bytes());
+        exts.push(0x00); // host_name
+        exts.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        exts.extend_from_slice(name_bytes);
+    }
 
     // Extension: supported_versions (0x002b) -> [TLS 1.3 (0x0304)].
     exts.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());

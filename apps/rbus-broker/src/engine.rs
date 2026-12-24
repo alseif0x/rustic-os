@@ -29,7 +29,7 @@ use crate::branch::BranchManager;
 use crate::index::WorkspaceIndex;
 use crate::keyring::register_m22_schemas;
 use crate::llm_client::LlmBackend;
-use crate::net_client::{NetBackend, NetCallError};
+use crate::net_client::{HttpsResult, NetBackend, NetCallError};
 use crate::sys_ops::{SysState, register_sys_schema};
 use crate::ui_client::{UiBackend, UiCallError, UiNode, UiSceneCmd};
 use crate::workflow::WorkflowManager;
@@ -2401,15 +2401,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         host: &str,
         port: u16,
         path: &str,
-        ip: Option<[u8; 4]>,
+        ip: Option<TargetIp>,
         trusted: &[[u8; 32]],
     ) -> Result<RepoIndex, ExecFailure> {
         let net = self
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let resp = net
-            .https_request(HttpMethod::Get, host, ip, port, path, &[])
+        let (resp, _) = perform_dual_stack_https(net, HttpMethod::Get, host, ip, port, path, &[])
             .map_err(ExecFailure::from_net)?;
         if !(200..300).contains(&resp.status) {
             return Err(ExecFailure::with_detail(
@@ -2426,7 +2425,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let path = require_str_arg(req, "path")?;
         let ip = match optional_str_arg(req, "ip")? {
             Some(raw) => Some(
-                parse_ipv4_literal(raw)
+                parse_target_ip(raw)
                     .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
             ),
             None => None,
@@ -2459,7 +2458,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let pkg_name = require_str_arg(req, "name")?;
         let ip = match optional_str_arg(req, "ip")? {
             Some(raw) => Some(
-                parse_ipv4_literal(raw)
+                parse_target_ip(raw)
                     .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
             ),
             None => None,
@@ -2480,9 +2479,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let resp = net
-            .https_request(HttpMethod::Get, host, ip, port, &entry.path, &[])
-            .map_err(ExecFailure::from_net)?;
+        let (resp, _) =
+            perform_dual_stack_https(net, HttpMethod::Get, host, ip, port, &entry.path, &[])
+                .map_err(ExecFailure::from_net)?;
         if !(200..300).contains(&resp.status) {
             return Err(ExecFailure::with_detail(
                 RBusError::NotFound,
@@ -2898,7 +2897,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     fn exec_net_allow_egress(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
-        let host = optional_str_arg(req, "host")?;
+        let host = optional_str_arg(req, "host")?.map(|h| {
+            h.strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h)
+        });
         let proto_str = require_str_arg(req, "protocol")?;
         let protocol = parse_protocol(proto_str)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_protocol"))?;
@@ -3329,7 +3332,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let path = require_str_arg(req, "path")?;
         let ip = match optional_str_arg(req, "ip")? {
             Some(raw) => Some(
-                parse_ipv4_literal(raw)
+                parse_target_ip(raw)
                     .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
             ),
             None => None,
@@ -3349,8 +3352,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let resp = net
-            .https_request(method, host, ip, port, path, body)
+        let (resp, transport) = perform_dual_stack_https(net, method, host, ip, port, path, body)
             .map_err(ExecFailure::from_net)?;
 
         let body_val = match String::from_utf8(resp.body) {
@@ -3360,8 +3362,21 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("status"), Value::U64(u64::from(resp.status))),
             (String::from("body"), body_val),
+            (
+                String::from("transport"),
+                Value::Str(String::from(transport)),
+            ),
         ]);
-        Ok((None, payload, format!("https://{host}:{port}{path}")))
+        let display_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            String::from(host)
+        };
+        Ok((
+            None,
+            payload,
+            format!("https://{display_host}:{port}{path}"),
+        ))
     }
 
     fn configured_ntp_server(&mut self) -> Option<[u8; 4]> {
@@ -4391,6 +4406,71 @@ fn current_rtc_unix_secs() -> u64 {
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     {
         0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetIp {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+fn parse_target_ip(s: &str) -> Option<TargetIp> {
+    let bare = s
+        .trim()
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(s.trim());
+    if let Some(v4) = parse_ipv4_literal(bare) {
+        return Some(TargetIp::V4(v4));
+    }
+    rustic_net::parse_ipv6_literal(bare).map(TargetIp::V6)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_dual_stack_https(
+    net: &mut dyn NetBackend,
+    method: HttpMethod,
+    host: &str,
+    explicit_ip: Option<TargetIp>,
+    port: u16,
+    path: &str,
+    body: &[u8],
+) -> Result<(HttpsResult, &'static str), NetCallError> {
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Some(TargetIp::V6(ip6)) = explicit_ip {
+        let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
+        return Ok((resp, "ipv6"));
+    }
+    if let Some(TargetIp::V4(ip4)) = explicit_ip {
+        let resp = net.https_request(method, bare_host, Some(ip4), port, path, body)?;
+        return Ok((resp, "ipv4"));
+    }
+    if let Some(ip6) = rustic_net::parse_ipv6_literal(bare_host) {
+        let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
+        return Ok((resp, "ipv6"));
+    }
+    // Domain name without pinned IP: try IPv4 (A record), and if DNS returns NXDOMAIN
+    // fall back transparently to RFC 3596 AAAA + native TCPv6 TLS 1.3!
+    match net.https_request(method, bare_host, None, port, path, body) {
+        Ok(resp) => Ok((resp, "ipv4")),
+        Err(v4_err) if v4_err.detail == "dns_nxdomain" => {
+            let dns_ip = net
+                .info()
+                .ok()
+                .map(|i| i.dns_server)
+                .filter(|&ip| ip != [0, 0, 0, 0])
+                .unwrap_or(DEFAULT_DNS_SERVER_IP);
+            if let Ok(ip6) = net.dns_aaaa(bare_host, dns_ip, 53) {
+                let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
+                return Ok((resp, "ipv6"));
+            }
+            Err(v4_err)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -8053,5 +8133,110 @@ mod tests {
             ws_resp.payload.get("message").and_then(Value::as_str),
             Some("echo:ping")
         );
+    }
+
+    #[test]
+    fn m43_dual_stack_https_supports_ipv6_literals_and_aaaa_fallback() {
+        struct DualStackMockNet {
+            v6_calls: Vec<(String, [u8; 16], u16, String)>,
+        }
+        impl NetBackend for DualStackMockNet {
+            fn set_trust(&mut self, _: &[u8], _: u64) -> Result<(u64, u64), NetCallError> {
+                Ok((1, 0))
+            }
+            fn allow_egress(
+                &mut self,
+                _: Option<&str>,
+                _: Protocol,
+                _: u16,
+                _: Option<[u8; 4]>,
+            ) -> Result<u64, NetCallError> {
+                Ok(1)
+            }
+            fn clear_egress(&mut self) -> Result<(), NetCallError> {
+                Ok(())
+            }
+            fn dns_resolve(
+                &mut self,
+                _: &str,
+                _: [u8; 4],
+                _: u16,
+            ) -> Result<[u8; 4], NetCallError> {
+                Err(NetCallError::new(RBusError::NotFound, "dns_nxdomain"))
+            }
+            fn dns_aaaa(
+                &mut self,
+                host: &str,
+                _: [u8; 4],
+                _: u16,
+            ) -> Result<[u8; 16], NetCallError> {
+                if host == "v6only.rustic.test" {
+                    Ok([0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+                } else {
+                    Err(NetCallError::new(RBusError::NotFound, "dns_nxdomain"))
+                }
+            }
+            fn https_request(
+                &mut self,
+                _: HttpMethod,
+                _: &str,
+                _: Option<[u8; 4]>,
+                _: u16,
+                _: &str,
+                _: &[u8],
+            ) -> Result<HttpsResult, NetCallError> {
+                Err(NetCallError::new(RBusError::NotFound, "dns_nxdomain"))
+            }
+            fn https_v6_request(
+                &mut self,
+                _: HttpMethod,
+                host: &str,
+                ip6: [u8; 16],
+                port: u16,
+                path: &str,
+                _: &[u8],
+            ) -> Result<HttpsResult, NetCallError> {
+                self.v6_calls
+                    .push((String::from(host), ip6, port, String::from(path)));
+                Ok(HttpsResult {
+                    status: 200,
+                    body: alloc::format!("ok-v6:{host}:{path}").into_bytes(),
+                })
+            }
+        }
+
+        let mut net = DualStackMockNet {
+            v6_calls: Vec::new(),
+        };
+        // 1. Direct bracketed IPv6 literal host.
+        let (r1, t1) = perform_dual_stack_https(
+            &mut net,
+            HttpMethod::Get,
+            "[fec0::2]",
+            None,
+            8443,
+            "/v6",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(t1, "ipv6");
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"ok-v6:fec0::2:/v6");
+
+        // 2. Domain with DNS A NXDOMAIN -> automatic AAAA fallback over TCPv6!
+        let (r2, t2) = perform_dual_stack_https(
+            &mut net,
+            HttpMethod::Get,
+            "v6only.rustic.test",
+            None,
+            8443,
+            "/dual",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(t2, "ipv6");
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, b"ok-v6:v6only.rustic.test:/dual");
+        assert_eq!(net.v6_calls.len(), 2);
     }
 }
