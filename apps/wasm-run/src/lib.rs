@@ -26,17 +26,19 @@ pub struct RunnerConfig {
     pub scope_dir: String,
     pub allow_write: bool,
     pub allow_ui: bool,
+    pub allow_audio: bool,
     pub fuel_limit: u64,
     pub wasm_args: Vec<String>,
 }
 
 impl RunnerConfig {
-    /// Parses space-delimited `key=value` tokens (`module=... scope=... write=0|1 ui=0|1 fuel=... arg=...`).
+    /// Parses space-delimited `key=value` tokens (`module=... scope=... write=0|1 ui=0|1 audio=0|1 fuel=... arg=...`).
     pub fn parse(raw: &str) -> Result<Self, &'static str> {
         let mut module_path = None;
         let mut scope_dir = String::from("/work");
         let mut allow_write = false;
         let mut allow_ui = false;
+        let mut audio_override = None;
         let mut fuel_override = None;
         let mut wasm_args = Vec::new();
 
@@ -55,6 +57,8 @@ impl RunnerConfig {
                 allow_write = v == "1" || v == "true";
             } else if let Some(v) = tok.strip_prefix("ui=") {
                 allow_ui = v == "1" || v == "true";
+            } else if let Some(v) = tok.strip_prefix("audio=") {
+                audio_override = Some(v == "1" || v == "true");
             } else if let Some(v) = tok.strip_prefix("fuel=") {
                 fuel_override = Some(
                     v.parse::<u64>()
@@ -67,6 +71,7 @@ impl RunnerConfig {
         }
 
         let module_path = module_path.ok_or("missing_module_path")?;
+        let allow_audio = audio_override.unwrap_or(allow_ui);
         let fuel_limit = fuel_override.unwrap_or(if allow_ui {
             DEFAULT_UI_FUEL
         } else {
@@ -82,6 +87,7 @@ impl RunnerConfig {
             scope_dir,
             allow_write,
             allow_ui,
+            allow_audio,
             fuel_limit,
             wasm_args,
         })
@@ -97,24 +103,132 @@ pub trait RunnerRBus {
     fn sleep_ms(&mut self, _ms: u32) {}
 }
 
-/// WASI + `rustic_ui_v1` host implementation forwarding file and UI operations
-/// strictly over scoped `RBus` calls.
+#[derive(Clone, Debug)]
+struct UiButtonSlot {
+    id: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    label: String,
+}
+
+/// WASI + `rustic_ui_v1` + `rustic_audio_v1` host implementation forwarding file,
+/// UI, and VirtIO-Snd audio operations strictly over scoped `RBus` calls.
 pub struct RBusWasiHost<'a, R: RunnerRBus> {
     rbus: &'a mut R,
     prng_state: u64,
     allow_ui: bool,
+    allow_audio: bool,
     ui_scale: u32,
+    ui_client_w: u32,
+    ui_client_h: u32,
+    ui_title: String,
+    ui_buttons: Vec<UiButtonSlot>,
 }
 
 impl<'a, R: RunnerRBus> RBusWasiHost<'a, R> {
-    pub fn new(rbus: &'a mut R, allow_ui: bool) -> Self {
+    pub fn new(rbus: &'a mut R, allow_ui: bool, allow_audio: bool) -> Self {
         let seed = rbus.monotonic_ns() ^ rbus.wall_ns() ^ 0x5255_5354_4943_5741;
         Self {
             rbus,
             prng_state: if seed == 0 { 1 } else { seed },
             allow_ui,
+            allow_audio,
             ui_scale: 1,
+            ui_client_w: 160,
+            ui_client_h: 100,
+            ui_title: String::new(),
+            ui_buttons: Vec::new(),
         }
+    }
+
+    fn push_ui_semantic_tree(&mut self, wid: u32) {
+        let mut child_ids = Vec::new();
+        let mut nodes = Vec::new();
+        if self.ui_buttons.is_empty() {
+            child_ids.push(Value::U64(1));
+            nodes.push(Value::Map(vec![
+                (String::from("id"), Value::U64(1)),
+                (String::from("role"), Value::Str(String::from("button"))),
+                (String::from("name"), Value::Str(String::from("WasmCanvas"))),
+                (
+                    String::from("text"),
+                    Value::Str(String::from("Click canvas to interact")),
+                ),
+                (String::from("value"), Value::Str(String::new())),
+                (String::from("href"), Value::Str(String::new())),
+                (String::from("focused"), Value::Bool(false)),
+                (String::from("x"), Value::U64(0)),
+                (String::from("y"), Value::U64(0)),
+                (String::from("w"), Value::U64(u64::from(self.ui_client_w))),
+                (String::from("h"), Value::U64(u64::from(self.ui_client_h))),
+                (
+                    String::from("actions"),
+                    Value::List(vec![
+                        Value::Str(String::from("focus")),
+                        Value::Str(String::from("click")),
+                    ]),
+                ),
+                (String::from("children"), Value::List(Vec::new())),
+            ]));
+        } else {
+            let s = u64::from(self.ui_scale.max(1));
+            for b in &self.ui_buttons {
+                child_ids.push(Value::U64(u64::from(b.id)));
+                nodes.push(Value::Map(vec![
+                    (String::from("id"), Value::U64(u64::from(b.id))),
+                    (String::from("role"), Value::Str(String::from("button"))),
+                    (String::from("name"), Value::Str(b.label.clone())),
+                    (String::from("text"), Value::Str(b.label.clone())),
+                    (String::from("value"), Value::Str(String::new())),
+                    (String::from("href"), Value::Str(String::new())),
+                    (String::from("focused"), Value::Bool(false)),
+                    (String::from("x"), Value::U64(u64::from(b.x) * s)),
+                    (String::from("y"), Value::U64(u64::from(b.y) * s)),
+                    (String::from("w"), Value::U64(u64::from(b.w) * s)),
+                    (String::from("h"), Value::U64(u64::from(b.h) * s)),
+                    (
+                        String::from("actions"),
+                        Value::List(vec![
+                            Value::Str(String::from("focus")),
+                            Value::Str(String::from("click")),
+                        ]),
+                    ),
+                    (String::from("children"), Value::List(Vec::new())),
+                ]));
+            }
+        }
+        let mut all_nodes = Vec::with_capacity(nodes.len() + 1);
+        all_nodes.push(Value::Map(vec![
+            (String::from("id"), Value::U64(0)),
+            (String::from("role"), Value::Str(String::from("window"))),
+            (String::from("name"), Value::Str(self.ui_title.clone())),
+            (String::from("text"), Value::Str(String::new())),
+            (String::from("value"), Value::Str(String::new())),
+            (String::from("href"), Value::Str(String::new())),
+            (String::from("focused"), Value::Bool(false)),
+            (String::from("x"), Value::U64(0)),
+            (String::from("y"), Value::U64(0)),
+            (String::from("w"), Value::U64(u64::from(self.ui_client_w))),
+            (String::from("h"), Value::U64(u64::from(self.ui_client_h))),
+            (String::from("actions"), Value::List(Vec::new())),
+            (String::from("children"), Value::List(child_ids)),
+        ]));
+        all_nodes.extend(nodes);
+        let _ = self.rbus.call(&CallRequest {
+            service: String::from("ui"),
+            action: String::from("set_scene"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(u64::from(wid))),
+                (String::from("nodes"), Value::List(all_nodes)),
+                (String::from("cmds"), Value::List(Vec::new())),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        });
     }
 }
 
@@ -192,12 +306,93 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
         Ok(())
     }
 
+    fn stat_file(&mut self, abs_path: &str) -> Result<(u64, bool), u16> {
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("stat"),
+            resource: String::from(abs_path),
+            args: vec![(String::from("path"), Value::Str(String::from(abs_path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        let size = resp
+            .payload
+            .get("size")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let is_dir = resp.payload.get("kind").and_then(Value::as_str) == Some("dir");
+        Ok((size, is_dir))
+    }
+
+    fn mkdir(&mut self, abs_path: &str) -> Result<(), u16> {
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("mkdir"),
+            resource: String::from(abs_path),
+            args: vec![(String::from("path"), Value::Str(String::from(abs_path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        Ok(())
+    }
+
+    fn unlink(&mut self, abs_path: &str) -> Result<(), u16> {
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("unlink"),
+            resource: String::from(abs_path),
+            args: vec![(String::from("path"), Value::Str(String::from(abs_path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        Ok(())
+    }
+
+    fn audio_tone(&mut self, freq_hz: u32, duration_ms: u32) -> Result<(), u16> {
+        if !self.allow_audio {
+            return Err(ERRNO_ACCES);
+        }
+        let req = CallRequest {
+            service: String::from("audio"),
+            action: String::from("tone"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("freq_hz"), Value::U64(u64::from(freq_hz))),
+                (
+                    String::from("duration_ms"),
+                    Value::U64(u64::from(duration_ms)),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        Ok(())
+    }
+
     fn ui_open(&mut self, title: &str, width: u32, height: u32) -> Result<u32, u16> {
         if !self.allow_ui {
             return Err(ERRNO_ACCES);
         }
-        // Choose crisp integer scale (up to 4x) so compact 96x64 WASI canvases fit
-        // the 32 KiB RBus request VMO yet render as a sharp 384x256 desktop window!
         let scale = if width <= 104 && height <= 80 {
             4u32
         } else if width <= 128 && height <= 96 {
@@ -210,6 +405,10 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
         self.ui_scale = scale;
         let client_w = width.saturating_mul(scale).max(160);
         let client_h = height.saturating_mul(scale).max(100);
+        self.ui_client_w = client_w;
+        self.ui_client_h = client_h;
+        self.ui_title = String::from(title);
+        self.ui_buttons.clear();
         let win_w = u64::from(client_w).saturating_add(4);
         let win_h = u64::from(client_h).saturating_add(28);
         let open_req = CallRequest {
@@ -239,63 +438,38 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
             .filter(|&v| v > 0)
             .ok_or(ERRNO_IO)?;
 
-        // Install a clean semantic tree covering the canvas so clicks and accessibility
-        // inspection (`ui tree`) work seamlessly alongside `ui.present_surface`.
-        let nodes = vec![
-            Value::Map(vec![
-                (String::from("id"), Value::U64(0)),
-                (String::from("role"), Value::Str(String::from("window"))),
-                (String::from("name"), Value::Str(String::from(title))),
-                (String::from("text"), Value::Str(String::new())),
-                (String::from("value"), Value::Str(String::new())),
-                (String::from("href"), Value::Str(String::new())),
-                (String::from("focused"), Value::Bool(false)),
-                (String::from("x"), Value::U64(0)),
-                (String::from("y"), Value::U64(0)),
-                (String::from("w"), Value::U64(u64::from(client_w))),
-                (String::from("h"), Value::U64(u64::from(client_h))),
-                (String::from("actions"), Value::List(Vec::new())),
-                (String::from("children"), Value::List(vec![Value::U64(1)])),
-            ]),
-            Value::Map(vec![
-                (String::from("id"), Value::U64(1)),
-                (String::from("role"), Value::Str(String::from("button"))),
-                (String::from("name"), Value::Str(String::from("WasmCanvas"))),
-                (
-                    String::from("text"),
-                    Value::Str(String::from("Click canvas to interact")),
-                ),
-                (String::from("value"), Value::Str(String::new())),
-                (String::from("href"), Value::Str(String::new())),
-                (String::from("focused"), Value::Bool(false)),
-                (String::from("x"), Value::U64(0)),
-                (String::from("y"), Value::U64(0)),
-                (String::from("w"), Value::U64(u64::from(client_w))),
-                (String::from("h"), Value::U64(u64::from(client_h))),
-                (
-                    String::from("actions"),
-                    Value::List(vec![
-                        Value::Str(String::from("focus")),
-                        Value::Str(String::from("click")),
-                    ]),
-                ),
-                (String::from("children"), Value::List(Vec::new())),
-            ]),
-        ];
-        let _ = self.rbus.call(&CallRequest {
-            service: String::from("ui"),
-            action: String::from("set_scene"),
-            resource: String::from("service:ui"),
-            args: vec![
-                (String::from("window_id"), Value::U64(u64::from(wid))),
-                (String::from("nodes"), Value::List(nodes)),
-                (String::from("cmds"), Value::List(Vec::new())),
-            ],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        });
+        self.push_ui_semantic_tree(wid);
         Ok(wid)
+    }
+
+    fn ui_set_button(
+        &mut self,
+        window_id: u32,
+        slot: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        label: &str,
+    ) -> Result<(), u16> {
+        if !self.allow_ui {
+            return Err(ERRNO_ACCES);
+        }
+        let entry = UiButtonSlot {
+            id: slot,
+            x,
+            y,
+            w,
+            h,
+            label: String::from(label),
+        };
+        if let Some(existing) = self.ui_buttons.iter_mut().find(|b| b.id == slot) {
+            *existing = entry;
+        } else {
+            self.ui_buttons.push(entry);
+        }
+        self.push_ui_semantic_tree(window_id);
+        Ok(())
     }
 
     fn ui_present_rgba(
@@ -308,7 +482,7 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
         if !self.allow_ui {
             return Err(ERRNO_ACCES);
         }
-        if rgba.len() > 31_744 || !rgba.len().is_multiple_of(4) {
+        if rgba.len() > 131_072 || !rgba.len().is_multiple_of(4) {
             return Err(ERRNO_EINVAL);
         }
         // Convert WASI-UI RGBA8888 `[R, G, B, A]` bytes into compositor little-endian
@@ -458,7 +632,7 @@ pub fn execute(config: &RunnerConfig, rbus: &mut impl RunnerRBus) -> RunReport {
         }
     };
 
-    let host = RBusWasiHost::new(rbus, config.allow_ui);
+    let host = RBusWasiHost::new(rbus, config.allow_ui, config.allow_audio);
     match run_wasi_module(
         &wasm_bytes,
         config.wasm_args.clone(),
@@ -704,5 +878,103 @@ mod tests {
         assert_eq!(rbus.presented, 2);
         assert!(rbus.closed);
         assert!(report.output_text.contains("WASI_UI palette switched"));
+    }
+
+    #[test]
+    fn executes_wasi_synth_studio_with_ui_buttons_audio_tones_and_wasi_file_io() {
+        use alloc::collections::VecDeque;
+
+        struct MockSynthRBus {
+            wasm: Vec<u8>,
+            tones: Vec<(u64, u64)>,
+            written: Vec<(String, Vec<u8>)>,
+            presented: usize,
+            events: VecDeque<(&'static str, u64)>,
+            closed: bool,
+        }
+
+        impl RunnerRBus for MockSynthRBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                let payload = match (req.service.as_str(), req.action.as_str()) {
+                    ("vfs", "read") => Value::Map(vec![(
+                        String::from("content"),
+                        Value::Bytes(self.wasm.clone()),
+                    )]),
+                    ("vfs", "write") => {
+                        let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                        let bytes = match req.arg("content") {
+                            Some(Value::Bytes(b)) => b.clone(),
+                            Some(Value::Str(s)) => s.as_bytes().to_vec(),
+                            _ => Vec::new(),
+                        };
+                        self.written.push((String::from(path), bytes));
+                        Value::Map(vec![(String::from("ok"), Value::Bool(true))])
+                    }
+                    ("audio", "tone") => {
+                        let hz = req.arg("freq_hz").and_then(Value::as_u64).unwrap_or(0);
+                        let ms = req.arg("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+                        self.tones.push((hz, ms));
+                        Value::Map(vec![(String::from("ok"), Value::Bool(true))])
+                    }
+                    ("ui", "open") => Value::Map(vec![(String::from("window_id"), Value::U64(11))]),
+                    ("ui", "set_scene") => Value::Null,
+                    ("ui", "present_surface") => {
+                        self.presented += 1;
+                        Value::Map(vec![(String::from("ok"), Value::Bool(true))])
+                    }
+                    ("ui", "poll_event") => {
+                        if let Some((act, nid)) = self.events.pop_front() {
+                            Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("action"), Value::Str(String::from(act))),
+                                (String::from("node_id"), Value::U64(nid)),
+                            ])
+                        } else {
+                            Value::Map(vec![(String::from("has_event"), Value::Bool(false))])
+                        }
+                    }
+                    ("ui", "close") => {
+                        self.closed = true;
+                        Value::Null
+                    }
+                    _ => Value::Null,
+                };
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            }
+            fn monotonic_ns(&self) -> u64 {
+                2_000
+            }
+            fn wall_ns(&self) -> u64 {
+                2_000
+            }
+        }
+
+        let mut rbus = MockSynthRBus {
+            wasm: rustic_wasm::build_wasi_synth_studio_demo(),
+            tones: Vec::new(),
+            written: Vec::new(),
+            presented: 0,
+            events: VecDeque::from([("click", 3), ("close", 0)]),
+            closed: false,
+        };
+        let cfg = RunnerConfig::parse(
+            "module=/apps/wasm-synth.wasm scope=/home/user write=1 ui=1 audio=1",
+        )
+        .unwrap();
+        let report = execute(&cfg, &mut rbus);
+        assert_eq!(report.exit_code, 0);
+        assert_eq!(rbus.presented, 2);
+        assert_eq!(rbus.tones, vec![(440, 80), (392, 140)]);
+        assert!(
+            rbus.written
+                .iter()
+                .any(|(p, b)| p == "/home/user/wasm-synth.log" && b == b"wasm-synth-ok\n")
+        );
+        assert!(rbus.closed);
     }
 }
