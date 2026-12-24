@@ -1,0 +1,782 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Freestanding `#![no_std]` POSIX `stdio`/`unistd`/`fcntl`/`dirent` and Audio runtime
+//! backed strictly by scoped Ring-3 `RBus` capabilities (`vfs.*` and `audio.tone`).
+//!
+//! Zero kernel modifications, zero ambient filesystem authority, and `#![forbid(unsafe_code)]`.
+#![forbid(unsafe_code)]
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rustic_rbus::{CallRequest, RBusError, Value};
+
+use crate::fd::{O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET};
+use crate::ui::UiRBus;
+use crate::{EACCES, EBADF, EINVAL, EMFILE, ENOENT, EPERM, c_int, off_t, ssize_t};
+
+/// POSIX `O_APPEND` open flag (Linux x86_64 octal `02000` / `0x400`).
+pub const O_APPEND: c_int = 0o2000;
+/// First POSIX descriptor allocated for `RBus`-backed files (`0/1/2` reserved for stdio).
+pub const POSIX_FD_BASE: c_int = 3;
+/// Maximum simultaneously open POSIX file descriptors in [`PosixState`].
+pub const MAX_POSIX_FDS: usize = 16;
+/// Maximum simultaneously open directory streams in [`PosixState`].
+pub const MAX_POSIX_DIRS: usize = 8;
+/// Maximum in-memory buffer size for a single buffered POSIX file (256 KiB).
+pub const MAX_POSIX_FILE_BYTES: usize = 256 * 1024;
+/// Maximum filename bytes stored in `rustic_dirent::d_name` (excluding NUL).
+pub const DIRENT_NAME_MAX: usize = 127;
+
+/// Directory entry type matching POSIX `DT_UNKNOWN` / `DT_DIR` / `DT_REG`.
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+
+/// C-ABI-compatible directory entry returned by `readdir`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RusticDirent {
+    pub d_ino: u64,
+    pub d_type: u8,
+    pub d_name: [u8; DIRENT_NAME_MAX + 1],
+}
+
+impl Default for RusticDirent {
+    fn default() -> Self {
+        Self {
+            d_ino: 0,
+            d_type: DT_UNKNOWN,
+            d_name: [0u8; DIRENT_NAME_MAX + 1],
+        }
+    }
+}
+
+/// C-ABI-compatible `FILE` stream handle referencing an active slot in [`PosixState`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RusticFile {
+    pub fd: c_int,
+    pub eof: u8,
+    pub error: u8,
+    pub reserved: [u8; 2],
+}
+
+#[derive(Clone, Debug)]
+struct OpenFile {
+    path: String,
+    readable: bool,
+    writable: bool,
+    append: bool,
+    dirty: bool,
+    pos: usize,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct OpenDir {
+    entries: Vec<RusticDirent>,
+    index: usize,
+    current: RusticDirent,
+}
+
+/// Process-local POSIX file/stream/directory table layered strictly over [`UiRBus`].
+#[derive(Default)]
+pub struct PosixState {
+    files: [Option<OpenFile>; MAX_POSIX_FDS],
+    streams: [Option<RusticFile>; MAX_POSIX_FDS],
+    dirs: [Option<OpenDir>; MAX_POSIX_DIRS],
+}
+
+fn map_rbus_err(err: RBusError) -> c_int {
+    match err {
+        RBusError::Denied
+        | RBusError::Revoked
+        | RBusError::Expired
+        | RBusError::ConfirmationRequired => EACCES,
+        RBusError::NotFound => ENOENT,
+        RBusError::Invalid => EINVAL,
+        _ => EPERM,
+    }
+}
+
+/// Plays a synthesized PCM audio tone (`60..=8000 Hz`, `10..=2000 ms`) via `RBus` `audio.tone`.
+pub fn audio_tone(bus: &mut impl UiRBus, freq_hz: u32, duration_ms: u32) -> Result<(), c_int> {
+    let freq = u64::from(freq_hz.clamp(60, 8000));
+    let dur = u64::from(duration_ms.clamp(10, 2000));
+    let req = CallRequest {
+        service: String::from("audio"),
+        action: String::from("tone"),
+        resource: String::from("service:audio"),
+        args: vec![
+            (String::from("freq_hz"), Value::U64(freq)),
+            (String::from("duration_ms"), Value::U64(dur)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_err)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_err(err));
+    }
+    Ok(())
+}
+
+fn rbus_vfs_read(bus: &mut impl UiRBus, path: &str) -> Result<Vec<u8>, c_int> {
+    let req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("read"),
+        resource: String::from(path),
+        args: vec![(String::from("path"), Value::Str(String::from(path)))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_err)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_err(err));
+    }
+    match resp.payload.get("content") {
+        Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
+        Some(Value::Bytes(b)) => Ok(b.clone()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn rbus_vfs_write(bus: &mut impl UiRBus, path: &str, data: &[u8]) -> Result<(), c_int> {
+    let content = match core::str::from_utf8(data) {
+        Ok(s) => Value::Str(String::from(s)),
+        Err(_) => Value::Bytes(data.to_vec()),
+    };
+    let req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("write"),
+        resource: String::from(path),
+        args: vec![
+            (String::from("path"), Value::Str(String::from(path))),
+            (String::from("content"), content),
+            (String::from("append"), Value::Bool(false)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_err)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_err(err));
+    }
+    Ok(())
+}
+
+fn rbus_vfs_list(bus: &mut impl UiRBus, path: &str) -> Result<Vec<RusticDirent>, c_int> {
+    let req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("list"),
+        resource: String::from(path),
+        args: vec![(String::from("path"), Value::Str(String::from(path)))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_err)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_err(err));
+    }
+    let mut out = Vec::new();
+    if let Some(Value::List(items)) = resp.payload.get("entries") {
+        for item in items {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let ino = item.get("ino").and_then(Value::as_u64).unwrap_or(0);
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let d_type = match kind {
+                "dir" | "directory" => DT_DIR,
+                "file" => DT_REG,
+                _ => DT_UNKNOWN,
+            };
+            let mut dirent = RusticDirent {
+                d_ino: ino,
+                d_type,
+                d_name: [0u8; DIRENT_NAME_MAX + 1],
+            };
+            let copy_len = name.len().min(DIRENT_NAME_MAX);
+            dirent.d_name[..copy_len].copy_from_slice(&name.as_bytes()[..copy_len]);
+            out.push(dirent);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a standard C11 `fopen` mode string (`r`, `w`, `a`, optional `b` and `+`) into POSIX flags.
+pub fn parse_fopen_mode(mode: &str) -> Result<c_int, c_int> {
+    let bytes = mode.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Err(EINVAL);
+    };
+    let mut plus = false;
+    for &b in &bytes[1..] {
+        match b {
+            b'b' => {}
+            b'+' => plus = true,
+            _ => return Err(EINVAL),
+        }
+    }
+    match (first, plus) {
+        (b'r', false) => Ok(O_RDONLY),
+        (b'r', true) => Ok(O_RDWR),
+        (b'w', false) => Ok(O_WRONLY | O_CREAT | O_TRUNC),
+        (b'w', true) => Ok(O_RDWR | O_CREAT | O_TRUNC),
+        (b'a', false) => Ok(O_WRONLY | O_CREAT | O_APPEND),
+        (b'a', true) => Ok(O_RDWR | O_CREAT | O_APPEND),
+        _ => Err(EINVAL),
+    }
+}
+
+impl PosixState {
+    pub const fn new() -> Self {
+        Self {
+            files: [const { None }; MAX_POSIX_FDS],
+            streams: [const { None }; MAX_POSIX_FDS],
+            dirs: [const { None }; MAX_POSIX_DIRS],
+        }
+    }
+
+    /// Opens an absolute path under scoped `RBus` VFS capabilities.
+    pub fn open(
+        &mut self,
+        bus: &mut impl UiRBus,
+        path: &str,
+        flags: c_int,
+    ) -> Result<c_int, c_int> {
+        if !path.starts_with('/') {
+            return Err(EINVAL);
+        }
+        let Some(slot) = self.files.iter().position(Option::is_none) else {
+            return Err(EMFILE);
+        };
+        let (readable, writable) = match flags & 0x3 {
+            O_RDONLY => (true, false),
+            O_WRONLY => (false, true),
+            O_RDWR => (true, true),
+            _ => return Err(EINVAL),
+        };
+        let create = (flags & O_CREAT) != 0;
+        let trunc = (flags & O_TRUNC) != 0;
+        let append = (flags & O_APPEND) != 0;
+
+        let (data, dirty) = if writable && trunc {
+            (Vec::new(), true)
+        } else {
+            match rbus_vfs_read(bus, path) {
+                Ok(existing) => (existing, false),
+                Err(ENOENT) if writable && create => (Vec::new(), true),
+                Err(err) => return Err(err),
+            }
+        };
+        let pos = if append { data.len() } else { 0 };
+        self.files[slot] = Some(OpenFile {
+            path: String::from(path),
+            readable,
+            writable,
+            append,
+            dirty,
+            pos,
+            data,
+        });
+        Ok(POSIX_FD_BASE + slot as c_int)
+    }
+
+    /// Reads up to `out.len()` bytes from open descriptor `fd`.
+    pub fn read(&mut self, fd: c_int, out: &mut [u8]) -> Result<usize, c_int> {
+        let file = self.file_mut(fd)?;
+        if !file.readable {
+            return Err(EBADF);
+        }
+        if file.pos >= file.data.len() || out.is_empty() {
+            return Ok(0);
+        }
+        let avail = file.data.len() - file.pos;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&file.data[file.pos..file.pos + n]);
+        file.pos += n;
+        Ok(n)
+    }
+
+    /// Writes `src` bytes into open descriptor `fd` (flushed to `RBus` on `flush`/`close`).
+    pub fn write(&mut self, fd: c_int, src: &[u8]) -> Result<usize, c_int> {
+        let file = self.file_mut(fd)?;
+        if !file.writable {
+            return Err(EBADF);
+        }
+        if file.append {
+            file.pos = file.data.len();
+        }
+        let end = file.pos.checked_add(src.len()).ok_or(EINVAL)?;
+        if end > MAX_POSIX_FILE_BYTES {
+            return Err(EINVAL);
+        }
+        if end > file.data.len() {
+            file.data.resize(end, 0);
+        }
+        file.data[file.pos..end].copy_from_slice(src);
+        file.pos = end;
+        file.dirty = true;
+        Ok(src.len())
+    }
+
+    /// Repositions the read/write cursor of open descriptor `fd`.
+    pub fn lseek(&mut self, fd: c_int, offset: off_t, whence: c_int) -> Result<off_t, c_int> {
+        let file = self.file_mut(fd)?;
+        let base: i64 = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => file.pos as i64,
+            SEEK_END => file.data.len() as i64,
+            _ => return Err(EINVAL),
+        };
+        let next = base.checked_add(offset).ok_or(EINVAL)?;
+        if next < 0 || (next as usize) > MAX_POSIX_FILE_BYTES {
+            return Err(EINVAL);
+        }
+        file.pos = next as usize;
+        Ok(next)
+    }
+
+    /// Persists any pending buffered writes for `fd` via `RBus` `vfs.write`.
+    pub fn flush(&mut self, bus: &mut impl UiRBus, fd: c_int) -> Result<(), c_int> {
+        let file = self.file_mut(fd)?;
+        if file.writable && file.dirty {
+            rbus_vfs_write(bus, &file.path, &file.data)?;
+            file.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Flushes pending writes and releases open descriptor `fd`.
+    pub fn close(&mut self, bus: &mut impl UiRBus, fd: c_int) -> Result<(), c_int> {
+        let idx = fd_slot(fd).ok_or(EBADF)?;
+        let Some(file) = self.files[idx].take() else {
+            return Err(EBADF);
+        };
+        if file.writable && file.dirty {
+            rbus_vfs_write(bus, &file.path, &file.data)?;
+        }
+        Ok(())
+    }
+
+    /// Opens a buffered `FILE` stream handle and returns its slot index (`0..MAX_POSIX_FDS`).
+    pub fn fopen(&mut self, bus: &mut impl UiRBus, path: &str, mode: &str) -> Result<usize, c_int> {
+        let flags = parse_fopen_mode(mode)?;
+        let Some(stream_slot) = self.streams.iter().position(Option::is_none) else {
+            return Err(EMFILE);
+        };
+        let fd = self.open(bus, path, flags)?;
+        self.streams[stream_slot] = Some(RusticFile {
+            fd,
+            eof: 0,
+            error: 0,
+            reserved: [0; 2],
+        });
+        Ok(stream_slot)
+    }
+
+    /// Reads `nmemb` elements of `size` bytes from stream `slot`, returning elements read.
+    pub fn fread(&mut self, slot: usize, size: usize, nmemb: usize, out: &mut [u8]) -> usize {
+        if size == 0 || nmemb == 0 {
+            return 0;
+        }
+        let Some(total) = size.checked_mul(nmemb) else {
+            return 0;
+        };
+        if out.len() < total {
+            return 0;
+        }
+        let Some(fd) = self
+            .streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.fd)
+        else {
+            return 0;
+        };
+        match self.read(fd, &mut out[..total]) {
+            Ok(n) => {
+                if n < total
+                    && let Some(st) = self.streams[slot].as_mut()
+                {
+                    st.eof = 1;
+                }
+                n / size
+            }
+            Err(_) => {
+                if let Some(st) = self.streams[slot].as_mut() {
+                    st.error = 1;
+                }
+                0
+            }
+        }
+    }
+
+    /// Writes `nmemb` elements of `size` bytes to stream `slot`, returning elements written.
+    pub fn fwrite(&mut self, slot: usize, size: usize, nmemb: usize, src: &[u8]) -> usize {
+        if size == 0 || nmemb == 0 {
+            return 0;
+        }
+        let Some(total) = size.checked_mul(nmemb) else {
+            return 0;
+        };
+        if src.len() < total {
+            return 0;
+        }
+        let Some(fd) = self
+            .streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.fd)
+        else {
+            return 0;
+        };
+        match self.write(fd, &src[..total]) {
+            Ok(n) => n / size,
+            Err(_) => {
+                if let Some(st) = self.streams[slot].as_mut() {
+                    st.error = 1;
+                }
+                0
+            }
+        }
+    }
+
+    /// Repositions stream `slot` and clears its EOF flag on success.
+    pub fn fseek(&mut self, slot: usize, offset: off_t, whence: c_int) -> Result<(), c_int> {
+        let Some(fd) = self
+            .streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.fd)
+        else {
+            return Err(EBADF);
+        };
+        self.lseek(fd, offset, whence)?;
+        if let Some(st) = self.streams[slot].as_mut() {
+            st.eof = 0;
+        }
+        Ok(())
+    }
+
+    /// Returns the current byte offset of stream `slot`.
+    pub fn ftell(&mut self, slot: usize) -> Result<off_t, c_int> {
+        let Some(fd) = self
+            .streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.fd)
+        else {
+            return Err(EBADF);
+        };
+        self.lseek(fd, 0, SEEK_CUR)
+    }
+
+    /// Returns non-zero if stream `slot` has reached EOF.
+    pub fn feof(&self, slot: usize) -> c_int {
+        self.streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map_or(0, |s| c_int::from(s.eof))
+    }
+
+    /// Flushes stream `slot` via `RBus` `vfs.write`.
+    pub fn fflush(&mut self, bus: &mut impl UiRBus, slot: usize) -> Result<(), c_int> {
+        let Some(fd) = self
+            .streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.fd)
+        else {
+            return Err(EBADF);
+        };
+        self.flush(bus, fd)
+    }
+
+    /// Flushes and closes stream `slot`.
+    pub fn fclose(&mut self, bus: &mut impl UiRBus, slot: usize) -> Result<(), c_int> {
+        let Some(stream) = self.streams.get_mut(slot).and_then(Option::take) else {
+            return Err(EBADF);
+        };
+        self.close(bus, stream.fd)
+    }
+
+    /// Opens a directory stream backed by `RBus` `vfs.list` and returns its slot index.
+    pub fn opendir(&mut self, bus: &mut impl UiRBus, path: &str) -> Result<usize, c_int> {
+        if !path.starts_with('/') {
+            return Err(EINVAL);
+        }
+        let Some(slot) = self.dirs.iter().position(Option::is_none) else {
+            return Err(EMFILE);
+        };
+        let entries = rbus_vfs_list(bus, path)?;
+        self.dirs[slot] = Some(OpenDir {
+            entries,
+            index: 0,
+            current: RusticDirent::default(),
+        });
+        Ok(slot)
+    }
+
+    /// Advances directory stream `slot` and returns a reference to its current [`RusticDirent`].
+    pub fn readdir(&mut self, slot: usize) -> Option<&RusticDirent> {
+        let dir = self.dirs.get_mut(slot)?.as_mut()?;
+        if dir.index >= dir.entries.len() {
+            return None;
+        }
+        dir.current = dir.entries[dir.index];
+        dir.index += 1;
+        Some(&dir.current)
+    }
+
+    /// Closes directory stream `slot`.
+    pub fn closedir(&mut self, slot: usize) -> Result<(), c_int> {
+        if self.dirs.get_mut(slot).and_then(Option::take).is_some() {
+            Ok(())
+        } else {
+            Err(EBADF)
+        }
+    }
+
+    /// Helper for `write(1|2, ...)` validation vs regular descriptor writes.
+    pub fn write_fd_or_console<F>(
+        &mut self,
+        fd: c_int,
+        src: &[u8],
+        console_write: F,
+    ) -> Result<ssize_t, c_int>
+    where
+        F: FnOnce(&[u8]) -> Result<(), c_int>,
+    {
+        if fd == 1 || fd == 2 {
+            if !src.is_empty() {
+                console_write(src)?;
+            }
+            return Ok(src.len() as ssize_t);
+        }
+        self.write(fd, src).map(|n| n as ssize_t)
+    }
+
+    fn file_mut(&mut self, fd: c_int) -> Result<&mut OpenFile, c_int> {
+        let idx = fd_slot(fd).ok_or(EBADF)?;
+        self.files[idx].as_mut().ok_or(EBADF)
+    }
+}
+
+fn fd_slot(fd: c_int) -> Option<usize> {
+    if fd < POSIX_FD_BASE {
+        return None;
+    }
+    let idx = (fd - POSIX_FD_BASE) as usize;
+    (idx < MAX_POSIX_FDS).then_some(idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use rustic_rbus::CallResponse;
+
+    struct MockPosixBus {
+        files: BTreeMap<String, Vec<u8>>,
+        denied_prefixes: Vec<String>,
+        tones: Vec<(u64, u64)>,
+        deny_audio: bool,
+    }
+
+    impl MockPosixBus {
+        fn new() -> Self {
+            Self {
+                files: BTreeMap::new(),
+                denied_prefixes: vec![String::from("/etc")],
+                tones: Vec::new(),
+                deny_audio: false,
+            }
+        }
+
+        fn is_denied(&self, path: &str) -> bool {
+            self.denied_prefixes.iter().any(|p| path.starts_with(p))
+        }
+    }
+
+    fn ok_resp(payload: Value) -> CallResponse {
+        CallResponse {
+            status: Ok(()),
+            new_version: None,
+            payload,
+            audit_seq: 0,
+        }
+    }
+
+    fn err_resp(err: RBusError) -> CallResponse {
+        CallResponse {
+            status: Err(err),
+            new_version: None,
+            payload: Value::Null,
+            audit_seq: 0,
+        }
+    }
+
+    impl UiRBus for MockPosixBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            match (req.service.as_str(), req.action.as_str()) {
+                ("vfs", "read") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    if self.is_denied(path) {
+                        return Ok(err_resp(RBusError::Denied));
+                    }
+                    match self.files.get(path) {
+                        Some(data) => Ok(ok_resp(Value::Map(vec![(
+                            String::from("content"),
+                            Value::Bytes(data.clone()),
+                        )]))),
+                        None => Ok(err_resp(RBusError::NotFound)),
+                    }
+                }
+                ("vfs", "write") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    if self.is_denied(path) {
+                        return Ok(err_resp(RBusError::Denied));
+                    }
+                    let data = match req.arg("content") {
+                        Some(Value::Str(s)) => s.as_bytes().to_vec(),
+                        Some(Value::Bytes(b)) => b.clone(),
+                        _ => Vec::new(),
+                    };
+                    self.files.insert(String::from(path), data);
+                    Ok(ok_resp(Value::Null))
+                }
+                ("vfs", "list") => {
+                    let dir = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    if self.is_denied(dir) {
+                        return Ok(err_resp(RBusError::Denied));
+                    }
+                    let prefix = if dir.ends_with('/') {
+                        String::from(dir)
+                    } else {
+                        alloc::format!("{dir}/")
+                    };
+                    let mut entries = Vec::new();
+                    for (idx, (path, data)) in self.files.iter().enumerate() {
+                        if let Some(rest) = path.strip_prefix(&prefix)
+                            && !rest.contains('/')
+                        {
+                            entries.push(Value::Map(vec![
+                                (String::from("name"), Value::Str(String::from(rest))),
+                                (String::from("ino"), Value::U64(100 + idx as u64)),
+                                (String::from("kind"), Value::Str(String::from("file"))),
+                                (String::from("size"), Value::U64(data.len() as u64)),
+                            ]));
+                        }
+                    }
+                    Ok(ok_resp(Value::Map(vec![(
+                        String::from("entries"),
+                        Value::List(entries),
+                    )])))
+                }
+                ("audio", "tone") => {
+                    if self.deny_audio {
+                        return Ok(err_resp(RBusError::Denied));
+                    }
+                    let f = req.arg("freq_hz").and_then(Value::as_u64).unwrap_or(0);
+                    let d = req.arg("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+                    self.tones.push((f, d));
+                    Ok(ok_resp(Value::Null))
+                }
+                _ => Ok(err_resp(RBusError::NotFound)),
+            }
+        }
+
+        fn sleep_ticks(&mut self, _ticks: u64) {}
+    }
+
+    #[test]
+    fn posix_open_read_write_lseek_append_and_close_roundtrip() {
+        let mut bus = MockPosixBus::new();
+        let mut st = PosixState::new();
+
+        // Missing file without O_CREAT returns ENOENT.
+        assert_eq!(
+            st.open(&mut bus, "/home/user/hi.txt", O_RDONLY),
+            Err(ENOENT)
+        );
+
+        // Create, write, seek, overwrite part, close -> persisted via RBus.
+        let fd = st
+            .open(&mut bus, "/home/user/hi.txt", O_RDWR | O_CREAT | O_TRUNC)
+            .unwrap();
+        assert_eq!(st.write(fd, b"hello rustic").unwrap(), 12);
+        assert_eq!(st.lseek(fd, 6, SEEK_SET).unwrap(), 6);
+        assert_eq!(st.write(fd, b"C11!!").unwrap(), 5);
+        assert_eq!(st.lseek(fd, 0, SEEK_END).unwrap(), 12);
+        st.close(&mut bus, fd).unwrap();
+        assert_eq!(bus.files.get("/home/user/hi.txt").unwrap(), b"hello C11!!c");
+
+        // Reopen with O_APPEND and append line.
+        let fd2 = st
+            .open(&mut bus, "/home/user/hi.txt", O_WRONLY | O_APPEND)
+            .unwrap();
+        assert_eq!(st.write(fd2, b"\nend").unwrap(), 4);
+        st.close(&mut bus, fd2).unwrap();
+        assert_eq!(
+            bus.files.get("/home/user/hi.txt").unwrap(),
+            b"hello C11!!c\nend"
+        );
+
+        // Scope violation returns EACCES on flush/close or open.
+        assert_eq!(st.open(&mut bus, "/etc/shadow", O_RDONLY), Err(EACCES));
+        let denied_fd = st
+            .open(&mut bus, "/etc/pwn", O_WRONLY | O_CREAT | O_TRUNC)
+            .unwrap();
+        assert_eq!(st.write(denied_fd, b"no").unwrap(), 2);
+        assert_eq!(st.close(&mut bus, denied_fd), Err(EACCES));
+    }
+
+    #[test]
+    fn stdio_fopen_fwrite_fread_fseek_ftell_and_dirent_audio_work() {
+        let mut bus = MockPosixBus::new();
+        let mut st = PosixState::new();
+
+        let w = st.fopen(&mut bus, "/home/user/score.txt", "wb").unwrap();
+        assert_eq!(st.fwrite(w, 1, 14, b"BEST=42 RUN=3\n"), 14);
+        assert_eq!(st.ftell(w).unwrap(), 14);
+        st.fclose(&mut bus, w).unwrap();
+
+        let r = st.fopen(&mut bus, "/home/user/score.txt", "r").unwrap();
+        let mut buf = [0u8; 32];
+        let got = st.fread(r, 1, 32, &mut buf);
+        assert_eq!(got, 14);
+        assert_eq!(&buf[..got], b"BEST=42 RUN=3\n");
+        assert_eq!(st.feof(r), 1);
+        st.fseek(r, 5, SEEK_SET).unwrap();
+        assert_eq!(st.feof(r), 0);
+        let mut two = [0u8; 2];
+        assert_eq!(st.fread(r, 1, 2, &mut two), 2);
+        assert_eq!(&two, b"42");
+        st.fclose(&mut bus, r).unwrap();
+
+        // Directory enumeration via RBus vfs.list.
+        let dir = st.opendir(&mut bus, "/home/user").unwrap();
+        let ent = st.readdir(dir).expect("score.txt entry");
+        let name_len = ent.d_name.iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&ent.d_name[..name_len], b"score.txt");
+        assert_eq!(ent.d_type, DT_REG);
+        assert!(st.readdir(dir).is_none());
+        st.closedir(dir).unwrap();
+        assert_eq!(st.closedir(dir), Err(EBADF));
+
+        // Audio tone clamps safely and surfaces Denied as EACCES.
+        audio_tone(&mut bus, 880, 35).unwrap();
+        audio_tone(&mut bus, 10, 5000).unwrap();
+        assert_eq!(bus.tones, vec![(880, 35), (60, 2000)]);
+        bus.deny_audio = true;
+        assert_eq!(audio_tone(&mut bus, 440, 30), Err(EACCES));
+    }
+}

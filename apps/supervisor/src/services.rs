@@ -3565,6 +3565,11 @@ fn launch_user_elf_ui_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
             home_scope,
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
             ConfirmationPolicy::None,

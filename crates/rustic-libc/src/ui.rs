@@ -22,6 +22,21 @@ pub const UI_EVENT_CLOSE: c_int = 2;
 /// Event code returned by [`poll_event`] on a keyboard or shortcut event.
 pub const UI_EVENT_KEY: c_int = 3;
 
+/// Maximum clickable semantic buttons registered via [`set_buttons`].
+pub const MAX_UI_BUTTONS: usize = 16;
+
+/// Descriptor for an interactive semantic button overlaid on a C11 canvas window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiButton {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub name: String,
+    pub text: String,
+}
+
 /// Maximum raw RGBA8888 payload accepted per `ui.present_surface` request (fits 32 KiB VMO).
 pub const MAX_SURFACE_RGBA_BYTES: usize = 31_744;
 
@@ -199,10 +214,113 @@ pub fn present_rgba(
     Ok(())
 }
 
-/// Polls the next queued input event for `win_id`.
-///
-/// Returns `(event_code, arg_string)` where `event_code` is one of `UI_EVENT_*`.
-pub fn poll_event(bus: &mut impl UiRBus, win_id: u64) -> Result<(c_int, String), c_int> {
+/// Registers clickable semantic buttons on `win_id` (plus the background `C11Canvas` node `1`)
+/// without altering the rendered RGBA pixel surface (`cmds` empty).
+pub fn set_buttons(
+    bus: &mut impl UiRBus,
+    win_id: u64,
+    title: &str,
+    client_w: u32,
+    client_h: u32,
+    buttons: &[UiButton],
+) -> Result<(), c_int> {
+    if win_id == 0 || buttons.len() > MAX_UI_BUTTONS {
+        return Err(EINVAL);
+    }
+    let mut child_ids = Vec::with_capacity(buttons.len() + 1);
+    child_ids.push(Value::U64(1));
+    for btn in buttons {
+        if btn.id <= 1 || btn.w == 0 || btn.h == 0 {
+            return Err(EINVAL);
+        }
+        child_ids.push(Value::U64(u64::from(btn.id)));
+    }
+    let mut nodes = Vec::with_capacity(buttons.len() + 2);
+    nodes.push(Value::Map(vec![
+        (String::from("id"), Value::U64(0)),
+        (String::from("role"), Value::Str(String::from("window"))),
+        (String::from("name"), Value::Str(String::from(title))),
+        (String::from("text"), Value::Str(String::new())),
+        (String::from("value"), Value::Str(String::new())),
+        (String::from("href"), Value::Str(String::new())),
+        (String::from("focused"), Value::Bool(false)),
+        (String::from("x"), Value::U64(0)),
+        (String::from("y"), Value::U64(0)),
+        (String::from("w"), Value::U64(u64::from(client_w.max(64)))),
+        (String::from("h"), Value::U64(u64::from(client_h.max(48)))),
+        (String::from("actions"), Value::List(Vec::new())),
+        (String::from("children"), Value::List(child_ids)),
+    ]));
+    nodes.push(Value::Map(vec![
+        (String::from("id"), Value::U64(1)),
+        (String::from("role"), Value::Str(String::from("button"))),
+        (String::from("name"), Value::Str(String::from("C11Canvas"))),
+        (
+            String::from("text"),
+            Value::Str(String::from("Interactive C11 Canvas")),
+        ),
+        (String::from("value"), Value::Str(String::new())),
+        (String::from("href"), Value::Str(String::new())),
+        (String::from("focused"), Value::Bool(true)),
+        (String::from("x"), Value::U64(0)),
+        (String::from("y"), Value::U64(0)),
+        (String::from("w"), Value::U64(u64::from(client_w.max(64)))),
+        (String::from("h"), Value::U64(u64::from(client_h.max(48)))),
+        (
+            String::from("actions"),
+            Value::List(vec![
+                Value::Str(String::from("focus")),
+                Value::Str(String::from("click")),
+            ]),
+        ),
+        (String::from("children"), Value::List(Vec::new())),
+    ]));
+    for btn in buttons {
+        nodes.push(Value::Map(vec![
+            (String::from("id"), Value::U64(u64::from(btn.id))),
+            (String::from("role"), Value::Str(String::from("button"))),
+            (String::from("name"), Value::Str(btn.name.clone())),
+            (String::from("text"), Value::Str(btn.text.clone())),
+            (String::from("value"), Value::Str(String::new())),
+            (String::from("href"), Value::Str(String::new())),
+            (String::from("focused"), Value::Bool(false)),
+            (String::from("x"), Value::U64(u64::from(btn.x))),
+            (String::from("y"), Value::U64(u64::from(btn.y))),
+            (String::from("w"), Value::U64(u64::from(btn.w))),
+            (String::from("h"), Value::U64(u64::from(btn.h))),
+            (
+                String::from("actions"),
+                Value::List(vec![
+                    Value::Str(String::from("focus")),
+                    Value::Str(String::from("click")),
+                ]),
+            ),
+            (String::from("children"), Value::List(Vec::new())),
+        ]));
+    }
+    let resp = bus
+        .call(&CallRequest {
+            service: String::from("ui"),
+            action: String::from("set_scene"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(win_id)),
+                (String::from("nodes"), Value::List(nodes)),
+                (String::from("cmds"), Value::List(Vec::new())),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        })
+        .map_err(map_rbus_errno)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_errno(err));
+    }
+    Ok(())
+}
+
+/// Polls the next queued input event for `win_id`, returning `(event_code, node_id, arg_string)`.
+pub fn poll_event_ex(bus: &mut impl UiRBus, win_id: u64) -> Result<(c_int, u32, String), c_int> {
     if win_id == 0 {
         return Err(EINVAL);
     }
@@ -218,7 +336,7 @@ pub fn poll_event(bus: &mut impl UiRBus, win_id: u64) -> Result<(c_int, String),
     let resp = bus.call(&req).map_err(map_rbus_errno)?;
     if let Err(err) = resp.status {
         if err == RBusError::NotFound {
-            return Ok((UI_EVENT_CLOSE, String::new()));
+            return Ok((UI_EVENT_CLOSE, 0, String::new()));
         }
         return Err(map_rbus_errno(err));
     }
@@ -228,8 +346,13 @@ pub fn poll_event(bus: &mut impl UiRBus, win_id: u64) -> Result<(c_int, String),
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !has_event {
-        return Ok((UI_EVENT_NONE, String::new()));
+        return Ok((UI_EVENT_NONE, 0, String::new()));
     }
+    let node_id = resp
+        .payload
+        .get("node_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     let action = resp
         .payload
         .get("action")
@@ -246,7 +369,15 @@ pub fn poll_event(bus: &mut impl UiRBus, win_id: u64) -> Result<(c_int, String),
         "key" | "shortcut" => UI_EVENT_KEY,
         _ => UI_EVENT_NONE,
     };
-    Ok((code, String::from(arg)))
+    Ok((code, node_id, String::from(arg)))
+}
+
+/// Polls the next queued input event for `win_id`.
+///
+/// Returns `(event_code, arg_string)` where `event_code` is one of `UI_EVENT_*`.
+pub fn poll_event(bus: &mut impl UiRBus, win_id: u64) -> Result<(c_int, String), c_int> {
+    let (code, _node_id, arg) = poll_event_ex(bus, win_id)?;
+    Ok((code, arg))
 }
 
 /// Closes `win_id` cleanly via `ui.close`.
@@ -317,6 +448,86 @@ mod guest_rt {
     unsafe impl Sync for SyncBusCell {}
 
     static BUS_CLIENT: SyncBusCell = SyncBusCell(UnsafeCell::new(None));
+
+    struct SyncPosixCell(UnsafeCell<crate::posix::PosixState>);
+    // SAFETY: Access to the inner `PosixState` is serialized exclusively by `BUS_LOCK`.
+    unsafe impl Sync for SyncPosixCell {}
+
+    static POSIX_STATE: SyncPosixCell =
+        SyncPosixCell(UnsafeCell::new(crate::posix::PosixState::new()));
+
+    struct SyncDirentCell(UnsafeCell<[crate::posix::RusticDirent; crate::posix::MAX_POSIX_DIRS]>);
+    // SAFETY: Each slot is written only under `BUS_LOCK` during `readdir` on that `DIR*` slot.
+    unsafe impl Sync for SyncDirentCell {}
+
+    static DIRENT_SLOTS: SyncDirentCell = SyncDirentCell(UnsafeCell::new(
+        [crate::posix::RusticDirent {
+            d_ino: 0,
+            d_type: 0,
+            d_name: [0u8; crate::posix::DIRENT_NAME_MAX + 1],
+        }; crate::posix::MAX_POSIX_DIRS],
+    ));
+
+    /// Runs `f` with both the lazily initialized `RBusClient` and process-local `PosixState`.
+    pub fn with_guest_posix<T, F>(f: F) -> Result<T, c_int>
+    where
+        F: FnOnce(&mut LiveGuestBus<'_>, &mut crate::posix::PosixState) -> Result<T, c_int>,
+    {
+        let ep = BOOTSTRAP_RBUS_EP.load(Ordering::Acquire);
+        if ep == 0 {
+            set_errno(ENOSYS);
+            return Err(ENOSYS);
+        }
+        if BUS_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            set_errno(EAGAIN);
+            return Err(EAGAIN);
+        }
+        // SAFETY: `BUS_LOCK` guarantees exclusive mutable access to `BUS_CLIENT` and `POSIX_STATE`.
+        let slot = unsafe { &mut *BUS_CLIENT.0.get() };
+        if slot.is_none() {
+            match RBusClient::connect(ep) {
+                Ok(client) => *slot = Some(client),
+                Err(_) => {
+                    BUS_LOCK.store(false, Ordering::Release);
+                    set_errno(EPERM);
+                    return Err(EPERM);
+                }
+            }
+        }
+        // SAFETY: `BUS_LOCK` guarantees exclusive mutable access to `POSIX_STATE`.
+        let posix = unsafe { &mut *POSIX_STATE.0.get() };
+        let res = match slot.as_mut() {
+            Some(client) => {
+                let mut bus = LiveGuestBus(client);
+                f(&mut bus, posix)
+            }
+            None => Err(EPERM),
+        };
+        BUS_LOCK.store(false, Ordering::Release);
+        if let Err(err) = res {
+            set_errno(err);
+        }
+        res
+    }
+
+    /// Stores `ent` into per-DIR static storage and returns a stable C pointer for `readdir`.
+    pub fn store_dirent_slot(
+        slot: usize,
+        ent: crate::posix::RusticDirent,
+    ) -> *const crate::posix::RusticDirent {
+        if slot >= crate::posix::MAX_POSIX_DIRS {
+            return core::ptr::null();
+        }
+        // SAFETY: Called exclusively while holding `BUS_LOCK`; `slot < MAX_POSIX_DIRS`.
+        unsafe {
+            let slots = &mut *DIRENT_SLOTS.0.get();
+            slots[slot] = ent;
+            (&raw const slots[slot])
+        }
+    }
 
     /// Records the process's bootstrap `RBus` IPC endpoint provided to `_start`.
     pub fn init_bootstrap_rbus_ep(ep: u64) {
@@ -394,7 +605,9 @@ mod guest_rt {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest_rt::{init_bootstrap_rbus_ep, sleep_ticks_now, with_guest_bus};
+pub use guest_rt::{
+    init_bootstrap_rbus_ep, sleep_ticks_now, store_dirent_slot, with_guest_bus, with_guest_posix,
+};
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 pub fn init_bootstrap_rbus_ep(_ep: u64) {}
@@ -550,8 +763,8 @@ mod tests {
             (UI_EVENT_NONE, String::new())
         );
         assert_eq!(
-            poll_event(&mut bus, wid).unwrap(),
-            (UI_EVENT_CLICK, String::new())
+            poll_event_ex(&mut bus, wid).unwrap(),
+            (UI_EVENT_CLICK, 0, String::new())
         );
         assert_eq!(
             poll_event(&mut bus, wid).unwrap(),
@@ -561,6 +774,29 @@ mod tests {
             poll_event(&mut bus, wid).unwrap(),
             (UI_EVENT_CLOSE, String::new())
         );
+
+        let btns = [
+            UiButton {
+                id: 2,
+                x: 16,
+                y: 188,
+                w: 80,
+                h: 52,
+                name: String::from("btn_left"),
+                text: String::from("LEFT"),
+            },
+            UiButton {
+                id: 5,
+                x: 292,
+                y: 188,
+                w: 80,
+                h: 52,
+                name: String::from("btn_save"),
+                text: String::from("SAVE"),
+            },
+        ];
+        set_buttons(&mut bus, wid, "CHIP-8", 384, 256, &btns).unwrap();
+        assert_eq!(bus.calls.last().unwrap().action, "set_scene");
 
         close_window(&mut bus, wid).unwrap();
         // Polling a closed window maps NotFound cleanly to UI_EVENT_CLOSE.
