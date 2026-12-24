@@ -3842,7 +3842,22 @@ fn launch_store_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Workspace(String::from("/packages")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/apps")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/opt")),
             ActionMask::READ,
             ConfirmationPolicy::None,
         ),

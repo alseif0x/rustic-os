@@ -1424,7 +1424,10 @@ fn fetch_https_raw(
     }
 
     let mut args = vec![
-        (String::from("host"), Value::Str(parsed.host)),
+        (
+            String::from("host"),
+            Value::Str(String::from(parsed.host_unbracketed())),
+        ),
         (String::from("port"), Value::U64(u64::from(parsed.port))),
         (String::from("path"), Value::Str(parsed.path_and_query)),
     ];
@@ -1962,8 +1965,8 @@ fn render_about_page(
     };
     let mut html = format!(
         "<!DOCTYPE html><html><head><title>{page_title}</title></head><body>\
-         <h1>RusticBrowser v6</h1>\
-         <p>Isolated Ring-3 Web Engine (TLS 1.3, Gzip, External CSS, Forms, Tables, Find &amp; Downloads)</p>\
+         <h1>RusticBrowser v7</h1>\
+         <p>Isolated Ring-3 Web Engine (Dual-Stack IPv4/IPv6 TLS 1.3, Gzip, External CSS, Forms, Tables, Find &amp; Downloads)</p>\
          <p><a id=\"nav_home\" href=\"about:home\">Library</a> | \
          <a id=\"nav_downloads\" href=\"about:downloads\">Downloads ({})</a></p>",
         downloads.len()
@@ -4490,5 +4493,31 @@ mod tests {
                 && c.get("text").and_then(Value::as_str) == Some("2/2")
         });
         assert!(has_count_2_of_2, "find bar match counter '2/2' missing");
+    }
+
+    #[test]
+    fn m43_browser_v7_navigates_bracketed_ipv6_url_and_relative_links() {
+        let mut bus = MockTabBus::new();
+        bus.pages.insert(
+            String::from("/v6"),
+            Value::Str(String::from(
+                "<html><head><title>IPv6 Home</title></head>\
+                 <body><h1>IPv6 Native</h1><a id=\"next\" href=\"/v6/sub\">Next</a></body></html>",
+            )),
+        );
+        bus.pages.insert(
+            String::from("/v6/sub"),
+            Value::Str(String::from(
+                "<html><head><title>IPv6 Sub</title></head><body><h1>Sub OK</h1></body></html>",
+            )),
+        );
+        bus.push_event(NODE_URL, "submit", "https://[fec0::2]:8443/v6/sub");
+        bus.push_event(0, "close", "");
+
+        let cfg = TabConfig::parse("url=https://[fec0::2]:8443/v6 mode=interactive").unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.final_url, "https://[fec0::2]:8443/v6/sub");
+        assert!(bus.get_paths.iter().any(|p| p == "/v6"));
+        assert!(bus.get_paths.iter().any(|p| p == "/v6/sub"));
     }
 }

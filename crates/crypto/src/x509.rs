@@ -66,6 +66,7 @@ const TAG_CONTEXT_0_CONSTRUCTED: u8 = 0xa0;
 const TAG_CONTEXT_1_PRIMITIVE: u8 = 0x81;
 const TAG_CONTEXT_2_PRIMITIVE: u8 = 0x82;
 const TAG_CONTEXT_3_CONSTRUCTED: u8 = 0xa3;
+const TAG_CONTEXT_7_PRIMITIVE: u8 = 0x87;
 
 const MAX_CHAIN_DEPTH: usize = 8;
 
@@ -111,6 +112,8 @@ pub struct X509Cert {
     pub path_len_constraint: Option<u32>,
     /// `dNSName` (`[2]`) entries extracted from `SubjectAltName`.
     pub san_dns_names: Vec<String>,
+    /// `iPAddress` (`[7]`) raw 4-byte IPv4 or 16-byte IPv6 entries extracted from `SubjectAltName`.
+    pub san_ip_addrs: Vec<Vec<u8>>,
     /// Common Name (`2.5.4.3`) extracted from `subject`, used only when SAN is absent.
     pub subject_cn: Option<String>,
 }
@@ -199,6 +202,7 @@ impl X509Cert {
         let mut is_ca = false;
         let mut path_len_constraint = None;
         let mut san_dns_names = Vec::new();
+        let mut san_ip_addrs = Vec::new();
 
         if tbs.peek_tag() == Some(TAG_CONTEXT_3_CONSTRUCTED) {
             if version < 2 {
@@ -213,6 +217,7 @@ impl X509Cert {
                 &mut is_ca,
                 &mut path_len_constraint,
                 &mut san_dns_names,
+                &mut san_ip_addrs,
             )?;
         }
 
@@ -233,14 +238,26 @@ impl X509Cert {
             is_ca,
             path_len_constraint,
             san_dns_names,
+            san_ip_addrs,
             subject_cn,
         })
     }
 
-    /// Checks whether this certificate matches `hostname` using SAN `dNSName`
-    /// entries when present, or `subject_cn` as RFC 6125 fallback.
+    /// Checks whether this certificate matches `hostname` using SAN `iPAddress` (`[7]`)
+    /// for IPv4/IPv6 literals, SAN `dNSName` (`[2]`) entries when present, or `subject_cn`
+    /// as RFC 6125 fallback when no SAN entries exist.
     pub fn matches_hostname(&self, hostname: &str) -> bool {
-        if !self.san_dns_names.is_empty() {
+        let bare = hostname
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(hostname);
+        if let Some(ip_octets) = parse_ip_literal_octets(bare) {
+            return self
+                .san_ip_addrs
+                .iter()
+                .any(|entry| entry.as_slice() == ip_octets.as_slice());
+        }
+        if !self.san_dns_names.is_empty() || !self.san_ip_addrs.is_empty() {
             return self
                 .san_dns_names
                 .iter()
@@ -932,6 +949,7 @@ fn parse_extensions(
     is_ca: &mut bool,
     path_len_constraint: &mut Option<u32>,
     san_dns_names: &mut Vec<String>,
+    san_ip_addrs: &mut Vec<Vec<u8>>,
 ) -> Result<(), CryptoError> {
     let mut reader = DerReader::new(ext_seq);
     let mut seen_bc = false;
@@ -963,7 +981,7 @@ fn parse_extensions(
                 return Err(CryptoError::InvalidDer);
             }
             seen_san = true;
-            parse_subject_alt_name(extn_value, san_dns_names)?;
+            parse_subject_alt_name(extn_value, san_dns_names, san_ip_addrs)?;
         }
     }
 
@@ -1020,6 +1038,7 @@ fn parse_non_negative_u32(bytes: &[u8]) -> Result<u32, CryptoError> {
 fn parse_subject_alt_name(
     extn_value: &[u8],
     san_dns_names: &mut Vec<String>,
+    san_ip_addrs: &mut Vec<Vec<u8>>,
 ) -> Result<(), CryptoError> {
     let mut outer = DerReader::new(extn_value);
     let seq = outer.read_expected(TAG_SEQUENCE)?;
@@ -1034,7 +1053,136 @@ fn parse_subject_alt_name(
                 return Err(CryptoError::InvalidDer);
             }
             san_dns_names.push(dns.to_string());
+        } else if gn.tag == TAG_CONTEXT_7_PRIMITIVE {
+            if gn.value.len() != 4 && gn.value.len() != 16 {
+                return Err(CryptoError::InvalidDer);
+            }
+            san_ip_addrs.push(gn.value.to_vec());
         }
     }
     Ok(())
+}
+
+/// Parses an ASCII IPv4 (`a.b.c.d`) or IPv6 (`fe80::1`, `fec0::2`) literal into raw network-order octets.
+pub(crate) fn parse_ip_literal_octets(s: &str) -> Option<Vec<u8>> {
+    if let Some(v4) = parse_ipv4_octets(s) {
+        return Some(v4.to_vec());
+    }
+    parse_ipv6_octets(s).map(|v6| v6.to_vec())
+}
+
+fn parse_ipv4_octets(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = p.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_ipv6_octets(s: &str) -> Option<[u8; 16]> {
+    if !s.contains(':') || s.len() < 2 || s.len() > 39 {
+        return None;
+    }
+    let mut groups = [0u16; 8];
+    if let Some((left_s, right_s)) = s.split_once("::") {
+        if right_s.contains("::") {
+            return None;
+        }
+        let mut l_cnt = 0usize;
+        if !left_s.is_empty() {
+            for part in left_s.split(':') {
+                if l_cnt >= 8 || part.is_empty() || part.len() > 4 {
+                    return None;
+                }
+                groups[l_cnt] = u16::from_str_radix(part, 16).ok()?;
+                l_cnt += 1;
+            }
+        }
+        let mut right_vals = [0u16; 8];
+        let mut r_cnt = 0usize;
+        if !right_s.is_empty() {
+            for part in right_s.split(':') {
+                if r_cnt >= 8 || part.is_empty() || part.len() > 4 {
+                    return None;
+                }
+                right_vals[r_cnt] = u16::from_str_radix(part, 16).ok()?;
+                r_cnt += 1;
+            }
+        }
+        if l_cnt + r_cnt >= 8 {
+            return None;
+        }
+        let start = 8 - r_cnt;
+        groups[start..(r_cnt + start)].copy_from_slice(&right_vals[..r_cnt]);
+    } else {
+        let mut count = 0usize;
+        for part in s.split(':') {
+            if count >= 8 || part.is_empty() || part.len() > 4 {
+                return None;
+            }
+            groups[count] = u16::from_str_radix(part, 16).ok()?;
+            count += 1;
+        }
+        if count != 8 {
+            return None;
+        }
+    }
+    let mut out = [0u8; 16];
+    for (i, g) in groups.iter().enumerate() {
+        let b = g.to_be_bytes();
+        out[i * 2] = b[0];
+        out[i * 2 + 1] = b[1];
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod ip_san_tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_and_ipv6_literals_and_matches_san_ip_addrs() {
+        assert_eq!(parse_ip_literal_octets("10.0.2.2"), Some(vec![10, 0, 2, 2]));
+        assert_eq!(
+            parse_ip_literal_octets("fec0::2"),
+            Some(vec![0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+        );
+        assert_eq!(parse_ip_literal_octets("fixture.rustic.test"), None);
+
+        let cert = X509Cert {
+            version: 2,
+            tbs_raw: Vec::new(),
+            sig_alg_oid: Vec::new(),
+            sig_alg_params: None,
+            signature: Vec::new(),
+            issuer_raw: Vec::new(),
+            subject_raw: Vec::new(),
+            not_before: 0,
+            not_after: 100,
+            spki_ed25519_pubkey: None,
+            spki_key: None,
+            is_ca: false,
+            path_len_constraint: None,
+            san_dns_names: vec![String::from("fixture.rustic.test")],
+            san_ip_addrs: vec![
+                vec![10, 0, 2, 2],
+                vec![0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            ],
+            subject_cn: None,
+        };
+        assert!(cert.matches_hostname("fec0::2"));
+        assert!(cert.matches_hostname("[fec0::2]"));
+        assert!(cert.matches_hostname("10.0.2.2"));
+        assert!(cert.matches_hostname("fixture.rustic.test"));
+        assert!(!cert.matches_hostname("fec0::3"));
+        assert!(!cert.matches_hostname("10.0.2.9"));
+    }
 }

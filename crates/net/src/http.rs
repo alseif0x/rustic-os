@@ -135,7 +135,12 @@ pub fn encode_http_request(req: &HttpRequest) -> Vec<u8> {
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("host"));
     if !has_host {
-        let line = format!("Host: {}\r\n", sanitize_line(&req.host));
+        let host_hdr = if req.host.contains(':') && !req.host.starts_with('[') {
+            format!("[{}]", sanitize_line(&req.host))
+        } else {
+            sanitize_line(&req.host)
+        };
+        let line = format!("Host: {host_hdr}\r\n");
         out.extend_from_slice(line.as_bytes());
     }
 
@@ -370,18 +375,46 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, NetError> {
         return Err(NetError::HttpFormat);
     }
 
-    let (host_str, port) = match authority.rsplit_once(':') {
-        Some((h, port_str)) => {
+    let (host_str, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (v6_inner, tail) = after_open.split_once(']').ok_or(NetError::HttpFormat)?;
+        if crate::ipv6::parse_ipv6_literal(v6_inner).is_none() {
+            return Err(NetError::HttpFormat);
+        }
+        let p = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(NetError::HttpFormat);
             }
-            let p = port_str.parse::<u16>().map_err(|_| NetError::HttpFormat)?;
-            if p == 0 {
+            let parsed = port_str.parse::<u16>().map_err(|_| NetError::HttpFormat)?;
+            if parsed == 0 {
                 return Err(NetError::HttpFormat);
             }
-            (h, p)
+            parsed
+        } else {
+            return Err(NetError::HttpFormat);
+        };
+        return Ok(ParsedUrl {
+            protocol,
+            host: v6_inner.to_ascii_lowercase(),
+            ip: None,
+            port: p,
+            path,
+        });
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(NetError::HttpFormat);
+                }
+                let p = port_str.parse::<u16>().map_err(|_| NetError::HttpFormat)?;
+                if p == 0 {
+                    return Err(NetError::HttpFormat);
+                }
+                (h, p)
+            }
+            None => (authority, default_port),
         }
-        None => (authority, default_port),
     };
 
     let norm = normalize_host(host_str).ok_or(NetError::HttpFormat)?;

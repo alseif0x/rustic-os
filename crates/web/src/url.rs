@@ -25,6 +25,19 @@ impl ParsedUrl {
         if self.scheme == "https" { 443 } else { 80 }
     }
 
+    /// Returns the host without RFC 3986 IPv6 brackets (e.g. `fec0::2` for `[fec0::2]`).
+    pub fn host_unbracketed(&self) -> &str {
+        self.host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(self.host.as_str())
+    }
+
+    /// Returns `true` when this URL targets a bracketed RFC 3986 IPv6 literal.
+    pub fn is_ipv6_literal(&self) -> bool {
+        self.host.starts_with('[') && self.host.ends_with(']')
+    }
+
     /// Formats the canonical `scheme://host[:port]` origin string.
     pub fn origin(&self) -> String {
         if self.port == self.default_port() {
@@ -73,20 +86,49 @@ pub fn parse_url(input: &str) -> Result<ParsedUrl, WebError> {
         return Err(WebError::InvalidUrl("userinfo not permitted"));
     }
 
-    let (raw_host, port) = match authority.rsplit_once(':') {
-        Some((h, port_str)) => {
+    let (raw_host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_inner, rest)) = after_open.split_once(']') else {
+            return Err(WebError::InvalidUrl("unclosed IPv6 bracket"));
+        };
+        let parsed_port = if rest.is_empty() {
+            default_port
+        } else if let Some(port_str) = rest.strip_prefix(':') {
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(WebError::InvalidUrl("invalid port"));
             }
-            let parsed_port = port_str
+            let p = port_str
                 .parse::<u16>()
                 .map_err(|_| WebError::InvalidUrl("port out of range"))?;
-            if parsed_port == 0 {
+            if p == 0 {
                 return Err(WebError::InvalidUrl("port must be non-zero"));
             }
-            (h, parsed_port)
+            p
+        } else {
+            return Err(WebError::InvalidUrl("invalid authority after IPv6 literal"));
+        };
+        let norm_v6 = validate_ipv6_host(v6_inner)?;
+        return Ok(ParsedUrl {
+            scheme: scheme.to_string(),
+            host: format!("[{norm_v6}]"),
+            port: parsed_port,
+            path_and_query,
+        });
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(WebError::InvalidUrl("invalid port"));
+                }
+                let parsed_port = port_str
+                    .parse::<u16>()
+                    .map_err(|_| WebError::InvalidUrl("port out of range"))?;
+                if parsed_port == 0 {
+                    return Err(WebError::InvalidUrl("port must be non-zero"));
+                }
+                (h, parsed_port)
+            }
+            None => (authority, default_port),
         }
-        None => (authority, default_port),
     };
 
     let host = validate_host(raw_host)?;
@@ -172,6 +214,16 @@ fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
+fn validate_ipv6_host(raw: &str) -> Result<String, WebError> {
+    if raw.len() < 2 || raw.len() > 39 || !raw.contains(':') {
+        return Err(WebError::InvalidUrl("invalid IPv6 literal"));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+        return Err(WebError::InvalidUrl("invalid IPv6 character"));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
 fn validate_host(raw: &str) -> Result<String, WebError> {
     if raw.is_empty() || raw.len() > MAX_HOST_LEN {
         return Err(WebError::InvalidUrl("invalid host length"));
@@ -224,4 +276,35 @@ fn normalize_dot_segments(path: &str) -> String {
         out.push('/');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_resolves_bracketed_ipv6_urls() {
+        let u = parse_url("https://[FEC0::2]:8443/v6/index.html?ok=1").unwrap();
+        assert_eq!(u.scheme, "https");
+        assert_eq!(u.host, "[fec0::2]");
+        assert_eq!(u.host_unbracketed(), "fec0::2");
+        assert!(u.is_ipv6_literal());
+        assert_eq!(u.port, 8443);
+        assert_eq!(u.path_and_query, "/v6/index.html?ok=1");
+        assert_eq!(u.origin(), "https://[fec0::2]:8443");
+        assert_eq!(
+            resolve_url("https://[fec0::2]:8443/v6/index.html", "/theme.css"),
+            "https://[fec0::2]:8443/theme.css"
+        );
+        assert_eq!(
+            parse_url("https://[fec0::2]").unwrap(),
+            ParsedUrl {
+                scheme: String::from("https"),
+                host: String::from("[fec0::2]"),
+                port: 443,
+                path_and_query: String::from("/"),
+            }
+        );
+        assert!(parse_url("https://[fec0::2/bad").is_err());
+    }
 }

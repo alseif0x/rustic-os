@@ -7,8 +7,8 @@ use rustic_sdk::rbus::Value;
 use crate::app::{
     MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REFRESH,
     NODE_BTN_ROLLBACK_SLOT, NODE_BTN_TAB_APPS, NODE_BTN_TAB_SYSTEM, NODE_HEADING,
-    NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_STATUS, NODE_WINDOW,
-    PkgKind, StoreState, StoreTab,
+    NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE,
+    NODE_STATUS, NODE_WINDOW, PkgKind, StoreState, StoreTab,
 };
 
 struct Palette {
@@ -326,15 +326,46 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
                         PkgKind::RepoAvailable => ("HTTPS Repo", "Install", pal.active),
                         PkgKind::LocalArchive => ("Local .rpkg", "Install", pal.active),
                     };
-                    let info = format!("{} v{}  [{}]", item.name, item.version, tag);
+                    let size_suffix = if item.size_bytes >= 1024 {
+                        format!("  ({} KiB)", item.size_bytes.div_ceil(1024))
+                    } else if item.size_bytes > 0 {
+                        format!("  ({} B)", item.size_bytes)
+                    } else {
+                        String::new()
+                    };
+                    let has_launch = item.kind == PkgKind::Installed && item.launch_exec.is_some();
+                    let reserved_right = if has_launch { 206 } else { 126 };
+                    let info = format!("{} v{}  [{}]{size_suffix}", item.name, item.version, tag);
                     cmds.push(cmd_text(
                         pad + 20,
                         ry + 8,
                         pal.text,
-                        &fit_line(&info, rw.saturating_sub(126)),
+                        &fit_line(&info, rw.saturating_sub(reserved_right)),
                     ));
 
                     let bx = pad + 12 + rw.saturating_sub(104);
+                    if let Some(ref exec_path) = item.launch_exec
+                        && item.kind == PkgKind::Installed
+                    {
+                        let lx = bx.saturating_sub(86);
+                        let launch_id = NODE_ROW_LAUNCH_BASE + idx as u64;
+                        children.push(launch_id);
+                        nodes.push(node(
+                            launch_id,
+                            "button",
+                            &format!("PkgLaunch_{}", item.name),
+                            "Launch",
+                            exec_path,
+                            false,
+                            (lx, ry + 3, 80, 26),
+                            &["focus", "click"],
+                            &[],
+                        ));
+                        cmds.push(cmd_rect("fill_rect", lx, ry + 3, 80, 26, pal.active));
+                        cmds.push(cmd_rect("border", lx, ry + 3, 80, 26, pal.border));
+                        cmds.push(cmd_text(lx + 16, ry + 8, pal.btn_text, "Launch"));
+                    }
+
                     let btn_id = NODE_ROW_ACTION_BASE + idx as u64;
                     children.push(btn_id);
                     nodes.push(node(

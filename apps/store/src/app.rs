@@ -18,6 +18,7 @@ pub const NODE_BTN_CONFIRM_HEALTH: u64 = 8;
 pub const NODE_BTN_ROLLBACK_SLOT: u64 = 9;
 pub const NODE_STATUS: u64 = 10;
 pub const NODE_ROW_ACTION_BASE: u64 = 40;
+pub const NODE_ROW_LAUNCH_BASE: u64 = 80;
 pub const MAX_VISIBLE_ROWS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,10 @@ pub struct StoreItem {
     pub kind: PkgKind,
     /// Snapshot name (when Installed), archive path (when LocalArchive), or repo path.
     pub source: String,
+    /// Package size in bytes (when advertised by remote signed repository index).
+    pub size_bytes: u64,
+    /// Discovered launchable executable path in `/apps/` or `/opt/` (when Installed).
+    pub launch_exec: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,21 +190,91 @@ fn err_detail(resp: &CallResponse, fallback: RBusError) -> &str {
         .unwrap_or_else(|| fallback.as_str())
 }
 
-/// Parses `https://host[:port]/path` into `(host, port, path)`.
+/// Parses `https://host[:port]/path` or `https://[ipv6][:port]/path` into `(host, port, path)`.
 pub fn parse_https_url(url: &str) -> Option<(String, u64, String)> {
     let rest = url.trim().strip_prefix("https://")?;
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/repo/index.sig"),
     };
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, p.parse::<u64>().ok()?),
-        None => (authority, 443),
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (v6, tail) = after_open.split_once(']')?;
+        if v6.is_empty() || !v6.contains(':') {
+            return None;
+        }
+        let p = if tail.is_empty() {
+            443u64
+        } else {
+            let ps = tail.strip_prefix(':')?;
+            ps.parse::<u64>().ok()?
+        };
+        (v6, p)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, p.parse::<u64>().ok()?),
+            None => (authority, 443),
+        }
     };
     if host.is_empty() || !(1..=65535).contains(&port) {
         return None;
     }
     Some((String::from(host), port, String::from(path)))
+}
+
+/// Scans `/apps` and `/opt` (read-only) to map installed package names to launchable executables.
+fn discover_launch_execs(bus: &mut impl StoreBus) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for dir in ["/apps", "/opt"] {
+        let Ok(resp) = bus.call(&rbus_req(
+            "vfs",
+            "list",
+            dir,
+            vec![(String::from("path"), Value::Str(String::from(dir)))],
+        )) else {
+            continue;
+        };
+        if resp.status.is_err() {
+            continue;
+        }
+        let Some(Value::List(entries)) = resp.payload.get("entries") else {
+            continue;
+        };
+        for e in entries {
+            let Some(fname) = e.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(stem) = fname.strip_suffix(".app") {
+                let manifest_path = format!("{dir}/{fname}");
+                if let Ok(mresp) = bus.call(&rbus_req(
+                    "vfs",
+                    "read",
+                    &manifest_path,
+                    vec![(String::from("path"), Value::Str(manifest_path.clone()))],
+                )) && mresp.status.is_ok()
+                    && let Some(content) = mresp.payload.get("content").and_then(Value::as_str)
+                {
+                    let mut exec = String::new();
+                    for line in content.lines() {
+                        if let Some(v) = line.trim().strip_prefix("exec=") {
+                            exec = String::from(v.trim());
+                        }
+                    }
+                    if exec.starts_with('/') && !exec.contains("..") {
+                        found.push((String::from(stem), exec));
+                    }
+                }
+            } else if let Some(stem) = fname
+                .strip_suffix(".elf")
+                .or_else(|| fname.strip_suffix(".wasm"))
+            {
+                let full = format!("{dir}/{fname}");
+                if !found.iter().any(|(k, _)| k == stem) {
+                    found.push((String::from(stem), full));
+                }
+            }
+        }
+    }
+    found
 }
 
 fn refresh_theme(bus: &mut impl StoreBus, state: &mut StoreState) {
@@ -247,6 +322,7 @@ fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
 fn refresh_catalog(bus: &mut impl StoreBus, state: &mut StoreState, query_remote: bool) {
     let mut items = Vec::new();
     let mut installed_names = Vec::new();
+    let launch_execs = discover_launch_execs(bus);
 
     // 1. Installed package receipts (`/var/pkg/*.meta`).
     if let Ok(resp) = bus.call(&rbus_req("pkg", "list", "service:pkg", Vec::new()))
@@ -259,12 +335,18 @@ fn refresh_catalog(bus: &mut impl StoreBus, state: &mut StoreState, query_remote
             };
             let ver = p.get("version").and_then(Value::as_str).unwrap_or("0.1.0");
             let snap = p.get("snapshot").and_then(Value::as_str).unwrap_or("");
+            let launch_exec = launch_execs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, path)| path.clone());
             installed_names.push(String::from(name));
             items.push(StoreItem {
                 name: String::from(name),
                 version: String::from(ver),
                 kind: PkgKind::Installed,
                 source: String::from(snap),
+                size_bytes: 0,
+                launch_exec,
             });
         }
     }
@@ -288,16 +370,19 @@ fn refresh_catalog(bus: &mut impl StoreBus, state: &mut StoreState, query_remote
             if installed_names.iter().any(|n| n == stem) {
                 continue;
             }
+            let size_bytes = e.get("size").and_then(Value::as_u64).unwrap_or(0);
             items.push(StoreItem {
                 name: String::from(stem),
                 version: String::from("local"),
                 kind: PkgKind::LocalArchive,
                 source: format!("/packages/{fname}"),
+                size_bytes,
+                launch_exec: None,
             });
         }
     }
 
-    // 3. Optional Ed25519-signed remote HTTPS repository index.
+    // 3. Optional Ed25519-signed remote HTTPS repository index (IPv4 or IPv6).
     let mut remote_note = String::new();
     if query_remote && let Some((host, port, path)) = parse_https_url(&state.repo_url) {
         let mut args = vec![
@@ -326,11 +411,14 @@ fn refresh_catalog(bus: &mut impl StoreBus, state: &mut StoreState, query_remote
                         }
                         let ver = e.get("version").and_then(Value::as_str).unwrap_or("0.1.0");
                         let rpath = e.get("path").and_then(Value::as_str).unwrap_or("");
+                        let size_bytes = e.get("size").and_then(Value::as_u64).unwrap_or(0);
                         items.push(StoreItem {
                             name: String::from(name),
                             version: String::from(ver),
                             kind: PkgKind::RepoAvailable,
                             source: String::from(rpath),
+                            size_bytes,
+                            launch_exec: None,
                         });
                         added += 1;
                     }
@@ -355,7 +443,48 @@ fn refresh_catalog(bus: &mut impl StoreBus, state: &mut StoreState, query_remote
     );
 }
 
-fn handle_row_action(bus: &mut impl StoreBus, state: &mut StoreState, idx: usize) {
+fn handle_row_launch(bus: &mut impl StoreBus, state: &mut StoreState, idx: usize) {
+    let Some(item) = state.items.get(idx).cloned() else {
+        return;
+    };
+    let Some(exec_path) = item.launch_exec else {
+        state.status_is_error = true;
+        state.status_line = format!("No launchable binary found for {}", item.name);
+        return;
+    };
+    match bus.call(&rbus_req(
+        "sys",
+        "open_file",
+        "service:sys",
+        vec![(String::from("path"), Value::Str(exec_path.clone()))],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.status_is_error = false;
+            state.status_line = format!("Launched {} ({exec_path})", item.name);
+        }
+        Ok(resp) => {
+            state.status_is_error = true;
+            state.status_line = format!(
+                "Launch failed for {}: {}",
+                item.name,
+                err_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied))
+            );
+        }
+        Err(_) => {
+            state.status_is_error = true;
+            state.status_line = String::from("Launch IPC error");
+        }
+    }
+}
+
+fn handle_row_action(
+    bus: &mut impl StoreBus,
+    window_id: u64,
+    w: u64,
+    h: u64,
+    state: &mut StoreState,
+    idx: usize,
+) {
     let Some(item) = state.items.get(idx).cloned() else {
         return;
     };
@@ -392,6 +521,9 @@ fn handle_row_action(bus: &mut impl StoreBus, state: &mut StoreState, idx: usize
             }
         }
         PkgKind::LocalArchive => {
+            state.status_is_error = false;
+            state.status_line = format!("Installing {} (Ed25519 + CoW snapshot)...", item.name);
+            let _ = push_scene(bus, window_id, state, w, h);
             install_local_rpkg(bus, state, &item.source, &item.name);
         }
         PkgKind::RepoAvailable => {
@@ -400,6 +532,13 @@ fn handle_row_action(bus: &mut impl StoreBus, state: &mut StoreState, idx: usize
                 state.status_line = String::from("Invalid HTTPS repository URL");
                 return;
             };
+            state.status_is_error = false;
+            state.status_line = format!(
+                "Downloading {} over TLS 1.3 & verifying Ed25519...",
+                item.name
+            );
+            let _ = push_scene(bus, window_id, state, w, h);
+
             let dest = format!("/packages/{}.rpkg", item.name);
             let mut args = vec![
                 (String::from("host"), Value::Str(host)),
@@ -413,6 +552,8 @@ fn handle_row_action(bus: &mut impl StoreBus, state: &mut StoreState, idx: usize
             }
             match bus.call(&rbus_req("pkg", "fetch", "service:pkg", args)) {
                 Ok(resp) if resp.status.is_ok() => {
+                    state.status_line = format!("Installing {} (CoW snapshot)...", item.name);
+                    let _ = push_scene(bus, window_id, state, w, h);
                     install_local_rpkg(bus, state, &dest, &item.name);
                 }
                 Ok(resp) => {
@@ -714,7 +855,20 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                     if (NODE_ROW_ACTION_BASE..NODE_ROW_ACTION_BASE + MAX_VISIBLE_ROWS as u64)
                         .contains(&id) =>
                 {
-                    handle_row_action(bus, &mut state, (id - NODE_ROW_ACTION_BASE) as usize);
+                    handle_row_action(
+                        bus,
+                        window_id,
+                        w,
+                        h,
+                        &mut state,
+                        (id - NODE_ROW_ACTION_BASE) as usize,
+                    );
+                }
+                (id, "click")
+                    if (NODE_ROW_LAUNCH_BASE..NODE_ROW_LAUNCH_BASE + MAX_VISIBLE_ROWS as u64)
+                        .contains(&id) =>
+                {
+                    handle_row_launch(bus, &mut state, (id - NODE_ROW_LAUNCH_BASE) as usize);
                 }
                 _ => {}
             }
@@ -802,10 +956,22 @@ mod tests {
                         Value::List(pkgs),
                     )])))
                 }
-                ("vfs", "list") => Ok(ok_resp(Value::Map(vec![(
-                    String::from("entries"),
-                    Value::List(Vec::new()),
-                )]))),
+                ("vfs", "list") => {
+                    let entries = if req.arg("path").and_then(Value::as_str) == Some("/apps")
+                        && self.installed
+                    {
+                        vec![Value::Map(vec![(
+                            String::from("name"),
+                            Value::Str(String::from("demo.elf")),
+                        )])]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(ok_resp(Value::Map(vec![(
+                        String::from("entries"),
+                        Value::List(entries),
+                    )])))
+                }
                 ("pkg", "repo_list") => Ok(ok_resp(Value::Map(vec![
                     (String::from("channel"), Value::Str(String::from("stable"))),
                     (
@@ -817,6 +983,7 @@ mod tests {
                                 String::from("path"),
                                 Value::Str(String::from("/repo/demo.rpkg")),
                             ),
+                            (String::from("size"), Value::U64(113_598)),
                         ])]),
                     ),
                 ]))),
@@ -898,11 +1065,20 @@ mod tests {
     }
 
     #[test]
-    fn store_fetches_signed_repo_installs_pkg_and_drives_ab_slots() {
+    fn store_fetches_signed_repo_installs_launches_and_drives_ab_slots() {
+        assert_eq!(
+            parse_https_url("https://[fec0::2]:8443/repo/index.sig"),
+            Some((
+                String::from("fec0::2"),
+                8443,
+                String::from("/repo/index.sig")
+            ))
+        );
         let mut bus = MockStoreBus {
             events: VecDeque::from(vec![
                 (NODE_BTN_REFRESH, "click", ""),
                 (NODE_ROW_ACTION_BASE, "click", ""), // Fetch + Install `demo`
+                (NODE_ROW_LAUNCH_BASE, "click", ""), // Launch `/apps/demo.elf` directly!
                 (NODE_BTN_TAB_SYSTEM, "click", ""),
                 (NODE_BTN_APPLY_UPGRADE, "click", ""),
                 (NODE_BTN_CONFIRM_HEALTH, "click", ""),
@@ -920,6 +1096,7 @@ mod tests {
         assert!(bus.calls.iter().any(|c| c == "pkg.repo_list"));
         assert!(bus.calls.iter().any(|c| c == "pkg.fetch"));
         assert!(bus.calls.iter().any(|c| c == "pkg.install"));
+        assert!(bus.calls.iter().any(|c| c == "sys.open_file"));
         assert!(bus.calls.iter().any(|c| c == "pkg.upgrade"));
         assert!(bus.calls.iter().any(|c| c == "pkg.health_confirm"));
         assert!(bus.calls.iter().any(|c| c == "pkg.slot_rollback"));
