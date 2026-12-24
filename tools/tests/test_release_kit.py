@@ -59,6 +59,7 @@ class ReleaseKitTest(unittest.TestCase):
             "x86_64-unknown-none",
             "cargo xtask check",
             "python3 tools/build_c11_gui.py",
+            "python3 tools/build_c11_chip8.py",
             'python3 tools/boot.py release --version "$RELEASE_VERSION" --output "$KIT_DIR"',
             "sha256sum -c SHA256SUMS",
             "rustic-os-${RELEASE_VERSION}-x86_64.iso",

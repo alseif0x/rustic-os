@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.1)"
+        description: "Release version tag (e.g. v1.2)"
         required: true
-        default: "v1.1"
+        default: "v1.2"
       publish_release:
         description: "Publish GitHub Release on workflow_dispatch"
         required: false
@@ -58,6 +58,7 @@ jobs:
           set -euo pipefail
           python3 tools/build_c11_smoke.py
           python3 tools/build_c11_gui.py
+          python3 tools/build_c11_chip8.py
       - name: Build reproducible UEFI Release Kit (.iso + .img + SHA256SUMS)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
