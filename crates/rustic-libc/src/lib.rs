@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod alloc_shim;
 pub mod fd;
 pub mod mman;
+pub mod posix;
 pub mod pthread;
 pub mod string;
 pub mod time_rand;
@@ -70,6 +71,10 @@ pub use mman::{
     MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
     rustic_mmap, rustic_mprotect, rustic_munmap,
 };
+pub use posix::{
+    DIRENT_NAME_MAX, DT_DIR, DT_REG, DT_UNKNOWN, MAX_POSIX_DIRS, MAX_POSIX_FDS, O_APPEND,
+    POSIX_FD_BASE, PosixState, RusticDirent, RusticFile,
+};
 pub use pthread::{
     PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, pthread_cond_t, pthread_mutex_t,
     rustic_pthread_cond_broadcast, rustic_pthread_cond_destroy, rustic_pthread_cond_init,
@@ -78,7 +83,8 @@ pub use pthread::{
     rustic_pthread_mutex_unlock,
 };
 pub use string::{
-    rustic_memcmp, rustic_memcpy, rustic_memmove, rustic_memset, rustic_strlen, rustic_strnlen,
+    rustic_memcmp, rustic_memcpy, rustic_memmove, rustic_memset, rustic_strcmp, rustic_strlen,
+    rustic_strncmp, rustic_strnlen,
 };
 pub use time_rand::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, EntropyProvider, rustic_clock_gettime, rustic_getrandom,
@@ -262,6 +268,22 @@ mod c_abi {
     pub unsafe extern "C" fn strnlen(s: *const c_char, maxlen: size_t) -> size_t {
         // SAFETY: Caller guarantees `s` is readable up to `maxlen` bytes or NUL.
         unsafe { rustic_strnlen(s, maxlen) }
+    }
+
+    /// # Safety
+    /// Both `a` and `b` must point to valid NUL-terminated C strings.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn strcmp(a: *const c_char, b: *const c_char) -> c_int {
+        // SAFETY: Caller guarantees `a` and `b` are valid NUL-terminated strings.
+        unsafe { rustic_strcmp(a, b) }
+    }
+
+    /// # Safety
+    /// Both `a` and `b` must be readable for up to `n` bytes or until NUL.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn strncmp(a: *const c_char, b: *const c_char, n: size_t) -> c_int {
+        // SAFETY: Caller guarantees `a` and `b` are readable up to `n` bytes or NUL.
+        unsafe { rustic_strncmp(a, b, n) }
     }
 
     /// Returns the last recorded POSIX `errno` value.
@@ -456,6 +478,436 @@ mod c_abi {
         };
         match ui::with_guest_bus(|bus| ui::vfs_write(bus, path_str, bytes)) {
             Ok(written) => written as ssize_t,
+            Err(_) => -1,
+        }
+    }
+
+    /// C-ABI descriptor matching `struct rustic_ui_button` in `rustic_libc.h`.
+    #[repr(C)]
+    pub struct CUiButton {
+        pub id: c_uint,
+        pub x: c_uint,
+        pub y: c_uint,
+        pub w: c_uint,
+        pub h: c_uint,
+        pub name: *const c_char,
+        pub text: *const c_char,
+    }
+
+    /// Registers interactive semantic buttons on `win_id` while preserving RGBA surface blits.
+    ///
+    /// # Safety
+    /// `title` (if non-null) and each button's `name`/`text` must be valid NUL-terminated C strings,
+    /// and `buttons` must be readable for `count` elements.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_ui_set_buttons(
+        win_id: u64,
+        title: *const c_char,
+        client_w: c_uint,
+        client_h: c_uint,
+        buttons: *const CUiButton,
+        count: size_t,
+    ) -> c_int {
+        if count > ui::MAX_UI_BUTTONS || (count > 0 && buttons.is_null()) {
+            return ui::record_err(EINVAL);
+        }
+        let title_str = if title.is_null() {
+            "RusticOS C11 App"
+        } else {
+            // SAFETY: Caller guarantees `title` is a valid NUL-terminated C string.
+            let len = unsafe { rustic_strnlen(title, 128) };
+            // SAFETY: `title` is readable for `len` bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(title.cast::<u8>(), len) };
+            core::str::from_utf8(bytes).unwrap_or("RusticOS C11 App")
+        };
+        let mut list = alloc::vec::Vec::with_capacity(count);
+        for i in 0..count {
+            // SAFETY: `i < count` and `buttons` is valid for `count` readable elements.
+            let b = unsafe { &*buttons.add(i) };
+            let name = if b.name.is_null() {
+                alloc::string::String::from("btn")
+            } else {
+                // SAFETY: Caller guarantees `b.name` is a valid NUL-terminated C string.
+                let l = unsafe { rustic_strnlen(b.name, 64) };
+                // SAFETY: `b.name` is readable for `l` bytes.
+                let s = unsafe { core::slice::from_raw_parts(b.name.cast::<u8>(), l) };
+                alloc::string::String::from(core::str::from_utf8(s).unwrap_or("btn"))
+            };
+            let text = if b.text.is_null() {
+                alloc::string::String::new()
+            } else {
+                // SAFETY: Caller guarantees `b.text` is a valid NUL-terminated C string.
+                let l = unsafe { rustic_strnlen(b.text, 64) };
+                // SAFETY: `b.text` is readable for `l` bytes.
+                let s = unsafe { core::slice::from_raw_parts(b.text.cast::<u8>(), l) };
+                alloc::string::String::from(core::str::from_utf8(s).unwrap_or(""))
+            };
+            list.push(ui::UiButton {
+                id: b.id,
+                x: b.x,
+                y: b.y,
+                w: b.w,
+                h: b.h,
+                name,
+                text,
+            });
+        }
+        match ui::with_guest_bus(|bus| {
+            ui::set_buttons(bus, win_id, title_str, client_w, client_h, &list)
+        }) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// Polls the next queued desktop event for `win_id`, also writing clicked `node_id`.
+    ///
+    /// # Safety
+    /// `out_node_id` (if non-null) must be writable; `out_arg` (if non-null) must be writable for `arg_cap` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_ui_poll_event_ex(
+        win_id: u64,
+        out_node_id: *mut c_uint,
+        out_arg: *mut c_char,
+        arg_cap: size_t,
+    ) -> c_int {
+        match ui::with_guest_bus(|bus| ui::poll_event_ex(bus, win_id)) {
+            Ok((code, node_id, arg)) => {
+                if !out_node_id.is_null() {
+                    // SAFETY: Caller guarantees `out_node_id` is valid for writes.
+                    unsafe { *out_node_id = node_id };
+                }
+                // SAFETY: Caller guarantees `out_arg` is writable for `arg_cap` bytes if non-null.
+                unsafe { ui::write_c_string_buf(out_arg, arg_cap, &arg) };
+                code
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// Plays a synthesized PCM audio tone (`60..=8000 Hz`, `10..=2000 ms`) via `RBus` `audio.tone`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rustic_audio_tone(freq_hz: c_uint, duration_ms: c_uint) -> c_int {
+        match ui::with_guest_bus(|bus| posix::audio_tone(bus, freq_hz, duration_ms)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    // Opaque token arrays whose addresses uniquely identify open `FILE*` and `DIR*` slots.
+    static FILE_TOKENS: [u8; MAX_POSIX_FDS] = [0u8; MAX_POSIX_FDS];
+    static DIR_TOKENS: [u8; MAX_POSIX_DIRS] = [0u8; MAX_POSIX_DIRS];
+
+    fn stream_ptr_from_slot(slot: usize) -> *mut c_void {
+        if slot >= MAX_POSIX_FDS {
+            return core::ptr::null_mut();
+        }
+        (&raw const FILE_TOKENS[slot]).cast_mut().cast::<c_void>()
+    }
+
+    fn slot_from_stream_ptr(ptr: *mut c_void) -> Option<usize> {
+        let base = (&raw const FILE_TOKENS[0]) as usize;
+        let addr = ptr as usize;
+        if addr < base || addr >= base + MAX_POSIX_FDS {
+            return None;
+        }
+        Some(addr - base)
+    }
+
+    fn dir_ptr_from_slot(slot: usize) -> *mut c_void {
+        if slot >= MAX_POSIX_DIRS {
+            return core::ptr::null_mut();
+        }
+        (&raw const DIR_TOKENS[slot]).cast_mut().cast::<c_void>()
+    }
+
+    fn slot_from_dir_ptr(ptr: *mut c_void) -> Option<usize> {
+        let base = (&raw const DIR_TOKENS[0]) as usize;
+        let addr = ptr as usize;
+        if addr < base || addr >= base + MAX_POSIX_DIRS {
+            return None;
+        }
+        Some(addr - base)
+    }
+
+    unsafe fn c_str_bounded<'a>(ptr: *const c_char, max: usize) -> Option<&'a str> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `ptr` is a valid NUL-terminated C string.
+        let len = unsafe { rustic_strnlen(ptr, max) };
+        // SAFETY: `ptr` is readable for `len` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+        core::str::from_utf8(bytes).ok()
+    }
+
+    /// POSIX `open(path, flags)` backed by scoped `RBus` VFS.
+    ///
+    /// # Safety
+    /// `path` must be a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn open(path: *const c_char, flags: c_int) -> c_int {
+        // SAFETY: Caller guarantees `path` is a valid NUL-terminated C string.
+        let Some(path_str) = (unsafe { c_str_bounded(path, 256) }) else {
+            return ui::record_err(EFAULT);
+        };
+        ui::with_guest_posix(|bus, st| st.open(bus, path_str, flags)).unwrap_or(-1)
+    }
+
+    /// POSIX `read(fd, buf, count)` backed by scoped `RBus` VFS.
+    ///
+    /// # Safety
+    /// `buf` must be writable for `count` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t {
+        if buf.is_null() && count != 0 {
+            set_errno(EFAULT);
+            return -1;
+        }
+        let out = if count == 0 {
+            &mut []
+        } else {
+            // SAFETY: Caller guarantees `buf` is writable for `count` bytes.
+            unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), count) }
+        };
+        match ui::with_guest_posix(|_bus, st| st.read(fd, out)) {
+            Ok(n) => n as ssize_t,
+            Err(_) => -1,
+        }
+    }
+
+    /// POSIX `write(fd, buf, count)` (`fd 1|2` -> console, `fd >= 3` -> scoped `RBus` VFS).
+    ///
+    /// # Safety
+    /// `buf` must be readable for `count` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t {
+        if buf.is_null() && count != 0 {
+            set_errno(EFAULT);
+            return -1;
+        }
+        let src = if count == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `buf` is readable for `count` bytes.
+            unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), count) }
+        };
+        if fd == 1 || fd == 2 {
+            if src.is_empty() {
+                return 0;
+            }
+            return match rustic_sdk::runtime::console_write(src) {
+                Ok(()) => count as ssize_t,
+                Err(_) => {
+                    set_errno(EACCES);
+                    -1
+                }
+            };
+        }
+        match ui::with_guest_posix(|_bus, st| st.write(fd, src)) {
+            Ok(n) => n as ssize_t,
+            Err(_) => -1,
+        }
+    }
+
+    /// POSIX `lseek(fd, offset, whence)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t {
+        ui::with_guest_posix(|_bus, st| st.lseek(fd, offset, whence)).unwrap_or(-1)
+    }
+
+    /// POSIX `close(fd)` flushing pending writes via `RBus` `vfs.write`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn close(fd: c_int) -> c_int {
+        match ui::with_guest_posix(|bus, st| st.close(bus, fd)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// C11 `fopen(path, mode)` backed by scoped `RBus` VFS.
+    ///
+    /// # Safety
+    /// `path` and `mode` must be valid NUL-terminated C strings.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
+        // SAFETY: Caller guarantees `path` and `mode` are valid NUL-terminated C strings.
+        let Some(path_str) = (unsafe { c_str_bounded(path, 256) }) else {
+            set_errno(EFAULT);
+            return core::ptr::null_mut();
+        };
+        // SAFETY: Caller guarantees `mode` is a valid NUL-terminated C string.
+        let Some(mode_str) = (unsafe { c_str_bounded(mode, 16) }) else {
+            set_errno(EINVAL);
+            return core::ptr::null_mut();
+        };
+        match ui::with_guest_posix(|bus, st| st.fopen(bus, path_str, mode_str)) {
+            Ok(slot) => stream_ptr_from_slot(slot),
+            Err(_) => core::ptr::null_mut(),
+        }
+    }
+
+    /// C11 `fread(ptr, size, nmemb, stream)`.
+    ///
+    /// # Safety
+    /// `ptr` must be writable for `size * nmemb` bytes and `stream` must come from `fopen`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn fread(
+        ptr: *mut c_void,
+        size: size_t,
+        nmemb: size_t,
+        stream: *mut c_void,
+    ) -> size_t {
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            set_errno(EBADF);
+            return 0;
+        };
+        let Some(total) = size.checked_mul(nmemb) else {
+            set_errno(EINVAL);
+            return 0;
+        };
+        if total == 0 {
+            return 0;
+        }
+        if ptr.is_null() {
+            set_errno(EFAULT);
+            return 0;
+        }
+        // SAFETY: Caller guarantees `ptr` is writable for `total` bytes.
+        let out = unsafe { core::slice::from_raw_parts_mut(ptr.cast::<u8>(), total) };
+        ui::with_guest_posix(|_bus, st| Ok(st.fread(slot, size, nmemb, out))).unwrap_or(0)
+    }
+
+    /// C11 `fwrite(ptr, size, nmemb, stream)`.
+    ///
+    /// # Safety
+    /// `ptr` must be readable for `size * nmemb` bytes and `stream` must come from `fopen`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn fwrite(
+        ptr: *const c_void,
+        size: size_t,
+        nmemb: size_t,
+        stream: *mut c_void,
+    ) -> size_t {
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            set_errno(EBADF);
+            return 0;
+        };
+        let Some(total) = size.checked_mul(nmemb) else {
+            set_errno(EINVAL);
+            return 0;
+        };
+        if total == 0 {
+            return 0;
+        }
+        if ptr.is_null() {
+            set_errno(EFAULT);
+            return 0;
+        }
+        // SAFETY: Caller guarantees `ptr` is readable for `total` bytes.
+        let src = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), total) };
+        ui::with_guest_posix(|_bus, st| Ok(st.fwrite(slot, size, nmemb, src))).unwrap_or(0)
+    }
+
+    /// C11 `fseek(stream, offset, whence)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn fseek(stream: *mut c_void, offset: c_long, whence: c_int) -> c_int {
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            return ui::record_err(EBADF);
+        };
+        match ui::with_guest_posix(|_bus, st| st.fseek(slot, offset, whence)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// C11 `ftell(stream)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ftell(stream: *mut c_void) -> c_long {
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            set_errno(EBADF);
+            return -1;
+        };
+        ui::with_guest_posix(|_bus, st| st.ftell(slot)).unwrap_or(-1)
+    }
+
+    /// C11 `feof(stream)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn feof(stream: *mut c_void) -> c_int {
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            return 0;
+        };
+        ui::with_guest_posix(|_bus, st| Ok(st.feof(slot))).unwrap_or(0)
+    }
+
+    /// C11 `fflush(stream)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn fflush(stream: *mut c_void) -> c_int {
+        if stream.is_null() {
+            return 0;
+        }
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            return ui::record_err(EBADF);
+        };
+        match ui::with_guest_posix(|bus, st| st.fflush(bus, slot)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// C11 `fclose(stream)` flushing pending writes via `RBus` `vfs.write`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn fclose(stream: *mut c_void) -> c_int {
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            return ui::record_err(EBADF);
+        };
+        match ui::with_guest_posix(|bus, st| st.fclose(bus, slot)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// POSIX `opendir(path)` backed by scoped `RBus` `vfs.list`.
+    ///
+    /// # Safety
+    /// `path` must be a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
+        // SAFETY: Caller guarantees `path` is a valid NUL-terminated C string.
+        let Some(path_str) = (unsafe { c_str_bounded(path, 256) }) else {
+            set_errno(EFAULT);
+            return core::ptr::null_mut();
+        };
+        match ui::with_guest_posix(|bus, st| st.opendir(bus, path_str)) {
+            Ok(slot) => dir_ptr_from_slot(slot),
+            Err(_) => core::ptr::null_mut(),
+        }
+    }
+
+    /// POSIX `readdir(dir)` returning the next `RusticDirent` or null at end-of-directory.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn readdir(dir: *mut c_void) -> *const RusticDirent {
+        let Some(slot) = slot_from_dir_ptr(dir) else {
+            set_errno(EBADF);
+            return core::ptr::null();
+        };
+        ui::with_guest_posix(|_bus, st| {
+            Ok(match st.readdir(slot).copied() {
+                Some(ent) => ui::store_dirent_slot(slot, ent),
+                None => core::ptr::null(),
+            })
+        })
+        .unwrap_or(core::ptr::null())
+    }
+
+    /// POSIX `closedir(dir)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn closedir(dir: *mut c_void) -> c_int {
+        let Some(slot) = slot_from_dir_ptr(dir) else {
+            return ui::record_err(EBADF);
+        };
+        match ui::with_guest_posix(|_bus, st| st.closedir(slot)) {
+            Ok(()) => 0,
             Err(_) => -1,
         }
     }

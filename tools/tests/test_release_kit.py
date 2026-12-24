@@ -68,6 +68,31 @@ class ReleaseKitTest(unittest.TestCase):
         ):
             self.assertIn(required, text, f"release.yml missing {required!r}")
 
+    def test_c11_chip8_source_and_packager_contract(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        src = repo_root / "examples/c11-chip8/main.c"
+        builder = repo_root / "tools/build_c11_chip8.py"
+        header = repo_root / "crates/rustic-libc/include/rustic_libc.h"
+        self.assertTrue(src.is_file(), f"missing CHIP-8 C11 source: {src}")
+        self.assertTrue(builder.is_file(), f"missing CHIP-8 packager: {builder}")
+        src_text = src.read_text(encoding="utf-8")
+        for token in (
+            "rustic_libc.h",
+            "rustic_audio_tone",
+            "rustic_ui_set_buttons",
+            "rustic_ui_poll_event_ex",
+            "fopen(",
+            "fwrite(",
+            "fread(",
+            "opendir(",
+            "readdir(",
+            "snprintf(",
+        ):
+            self.assertIn(token, src_text, f"c11-chip8/main.c missing {token!r}")
+        hdr_text = header.read_text(encoding="utf-8")
+        for sym in ("fopen(", "opendir(", "vsnprintf(", "rustic_audio_tone("):
+            self.assertIn(sym, hdr_text, f"rustic_libc.h missing {sym!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

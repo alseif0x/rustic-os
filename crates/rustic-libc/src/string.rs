@@ -96,3 +96,38 @@ pub unsafe fn rustic_memset(dst: *mut c_void, c: c_int, n: size_t) -> *mut c_voi
     }
     dst
 }
+
+/// Lexicographically compares two NUL-terminated C strings.
+///
+/// # Safety
+/// Both `a` and `b` must point to valid NUL-terminated C strings.
+pub unsafe fn rustic_strcmp(a: *const c_char, b: *const c_char) -> c_int {
+    let mut i = 0usize;
+    loop {
+        // SAFETY: Caller guarantees `a` is a valid NUL-terminated string.
+        let ca = unsafe { *a.add(i) } as u8;
+        // SAFETY: Caller guarantees `b` is a valid NUL-terminated string.
+        let cb = unsafe { *b.add(i) } as u8;
+        if ca != cb || ca == 0 {
+            return c_int::from(ca) - c_int::from(cb);
+        }
+        i += 1;
+    }
+}
+
+/// Lexicographically compares at most `n` bytes of two NUL-terminated C strings.
+///
+/// # Safety
+/// Both `a` and `b` must be readable for up to `n` bytes or until NUL.
+pub unsafe fn rustic_strncmp(a: *const c_char, b: *const c_char, n: size_t) -> c_int {
+    for i in 0..n {
+        // SAFETY: Caller guarantees `a` is readable up to `n` bytes or NUL.
+        let ca = unsafe { *a.add(i) } as u8;
+        // SAFETY: Caller guarantees `b` is readable up to `n` bytes or NUL.
+        let cb = unsafe { *b.add(i) } as u8;
+        if ca != cb || ca == 0 {
+            return c_int::from(ca) - c_int::from(cb);
+        }
+    }
+    0
+}
