@@ -444,7 +444,7 @@ pub struct DesktopMenuItem {
 }
 
 /// Native right-click wallpaper context menu items.
-pub const DESKTOP_CONTEXT_ITEMS: [DesktopMenuItem; 5] = [
+pub const DESKTOP_CONTEXT_ITEMS: [DesktopMenuItem; 6] = [
     DesktopMenuItem {
         id: "terminal",
         label: "New Terminal",
@@ -464,6 +464,10 @@ pub const DESKTOP_CONTEXT_ITEMS: [DesktopMenuItem; 5] = [
     DesktopMenuItem {
         id: "settings",
         label: "Settings",
+    },
+    DesktopMenuItem {
+        id: "screenshot",
+        label: "Take Screenshot (PrtSc)",
     },
 ];
 
@@ -514,6 +518,18 @@ struct AltTabState {
     original: Option<WindowId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayPopup {
+    Volume,
+    Calendar,
+}
+
+const VOL_POPUP_W: u32 = 212;
+const VOL_POPUP_H: u32 = 114;
+const CAL_POPUP_W: u32 = 236;
+const CAL_POPUP_H: u32 = 216;
+const CLOCK_PILL_W: u32 = 52;
+
 /// Software multi-window desktop compositor with semantic-first rendering and bounded capture.
 #[derive(Clone, Debug)]
 pub struct Desktop {
@@ -535,6 +551,12 @@ pub struct Desktop {
     status_text: String,
     alt_tab: Option<AltTabState>,
     context_menu: Option<DesktopContextMenu>,
+    tray_popup: Option<TrayPopup>,
+    volume_pct: u8,
+    last_unmuted_volume: u8,
+    cal_year: u16,
+    cal_month: u8,
+    cal_day: u8,
 }
 
 impl Desktop {
@@ -562,6 +584,12 @@ impl Desktop {
             status_text: String::new(),
             alt_tab: None,
             context_menu: None,
+            tray_popup: None,
+            volume_pct: 80,
+            last_unmuted_volume: 80,
+            cal_year: 2026,
+            cal_month: 12,
+            cal_day: 24,
         }
     }
 
@@ -611,6 +639,132 @@ impl Desktop {
     /// Returns the active desktop status bar text.
     pub fn status_text(&self) -> &str {
         &self.status_text
+    }
+
+    /// Updates live volume percentage (`0..=100`) and local calendar `(year, month, day)` used
+    /// by the interactive taskbar Volume and Calendar popups.
+    pub fn set_tray_telemetry(&mut self, volume_pct: Option<u8>, ymd: Option<(u16, u8, u8)>) {
+        let mut changed = false;
+        if let Some(v) = volume_pct {
+            let clamped = v.min(100);
+            if clamped != self.volume_pct {
+                self.volume_pct = clamped;
+                if clamped > 0 {
+                    self.last_unmuted_volume = clamped;
+                }
+                changed = true;
+            }
+        }
+        if let Some((y, m, d)) = ymd
+            && (1970..=2999).contains(&y)
+            && (1..=12).contains(&m)
+            && (1..=days_in_month(y, m)).contains(&d)
+            && (y != self.cal_year || m != self.cal_month || d != self.cal_day)
+        {
+            self.cal_year = y;
+            self.cal_month = m;
+            self.cal_day = d;
+            changed = true;
+        }
+        if changed && let Some(rect) = self.active_tray_popup_rect() {
+            self.mark_clamped_dirty(rect);
+        }
+    }
+
+    /// Returns the name of the currently open taskbar popup (`"volume"` or `"calendar"`).
+    pub const fn active_tray_popup(&self) -> Option<&'static str> {
+        match self.tray_popup {
+            Some(TrayPopup::Volume) => Some("volume"),
+            Some(TrayPopup::Calendar) => Some("calendar"),
+            None => None,
+        }
+    }
+
+    /// Returns the current volume percentage tracked for the Volume tray popup.
+    pub const fn tray_volume_pct(&self) -> u8 {
+        self.volume_pct
+    }
+
+    /// Returns the currently displayed `(year, month, day)` for the Calendar tray popup.
+    pub const fn tray_calendar_date(&self) -> (u16, u8, u8) {
+        (self.cal_year, self.cal_month, self.cal_day)
+    }
+
+    /// Returns the clickable taskbar clock rectangle directly to the left of the system tray.
+    pub fn clock_rect(&self) -> Option<Rect> {
+        let bar = self.status_bar_rect();
+        if bar.is_empty() || bar.h < 4 || bar.w < SYSTEM_TRAY_TOTAL_W + 420 {
+            return None;
+        }
+        let tray_left = bar.right().saturating_sub(SYSTEM_TRAY_TOTAL_W as i32);
+        let x = tray_left.saturating_sub(CLOCK_PILL_W as i32 + 4);
+        if x < bar.x + TASKBAR_PILL_START_X {
+            return None;
+        }
+        Some(Rect::new(
+            x,
+            bar.y.saturating_add(2),
+            CLOCK_PILL_W,
+            bar.h.saturating_sub(4),
+        ))
+    }
+
+    /// Returns the bounding rectangle of the Volume tray popup when open (or its anchored box).
+    pub fn volume_popup_rect(&self) -> Option<Rect> {
+        let bar = self.status_bar_rect();
+        let vol_btn = self.tray_button_rect("volume")?;
+        let center_x = vol_btn.x + (vol_btn.w as i32 / 2);
+        let max_x = self.surface.width().saturating_sub(VOL_POPUP_W + 6) as i32;
+        let x = (center_x - (VOL_POPUP_W as i32 / 2)).clamp(6, max_x.max(6));
+        let y = bar.y.saturating_sub(VOL_POPUP_H as i32 + 6).max(6);
+        Some(Rect::new(x, y, VOL_POPUP_W, VOL_POPUP_H))
+    }
+
+    /// Returns the clickable rectangle of `"vol_down"`, `"vol_mute"`, or `"vol_up"` inside the
+    /// Volume tray popup.
+    pub fn volume_popup_button_rect(&self, id: &str) -> Option<Rect> {
+        let r = self.volume_popup_rect()?;
+        let by = r.y + 72;
+        let bh = 30;
+        match id {
+            "vol_down" => Some(Rect::new(r.x + 12, by, 56, bh)),
+            "vol_mute" => Some(Rect::new(r.x + 74, by, 64, bh)),
+            "vol_up" => Some(Rect::new(r.x + 144, by, 56, bh)),
+            _ => None,
+        }
+    }
+
+    /// Returns the anchored bounding rectangle of the monthly Calendar tray popup.
+    pub fn calendar_popup_rect(&self) -> Option<Rect> {
+        let bar = self.status_bar_rect();
+        let anchor_right = self
+            .clock_rect()
+            .map(|c| c.right())
+            .unwrap_or(bar.right() - 8);
+        let max_x = self.surface.width().saturating_sub(CAL_POPUP_W + 6) as i32;
+        let x = (anchor_right - CAL_POPUP_W as i32).clamp(6, max_x.max(6));
+        let y = bar.y.saturating_sub(CAL_POPUP_H as i32 + 6).max(6);
+        Some(Rect::new(x, y, CAL_POPUP_W, CAL_POPUP_H))
+    }
+
+    fn active_tray_popup_rect(&self) -> Option<Rect> {
+        match self.tray_popup {
+            Some(TrayPopup::Volume) => self.volume_popup_rect(),
+            Some(TrayPopup::Calendar) => self.calendar_popup_rect(),
+            None => None,
+        }
+    }
+
+    fn dismiss_tray_popup(&mut self) -> bool {
+        if let Some(rect) = self.active_tray_popup_rect() {
+            self.tray_popup = None;
+            self.mark_clamped_dirty(rect);
+            self.mark_clamped_dirty(self.status_bar_rect());
+            true
+        } else {
+            self.tray_popup = None;
+            false
+        }
     }
 
     /// Returns the desktop rectangle of a right-aligned system-tray button
@@ -1110,12 +1264,66 @@ impl Desktop {
                     }
                 }
 
-                // 1. Check taskbar launcher buttons, right system tray buttons, and window pills.
+                // 0b. Handle clicks inside an open taskbar Volume or Calendar popup.
+                if let Some(popup) = self.tray_popup {
+                    if let Some(popup_rect) = self.active_tray_popup_rect()
+                        && popup_rect.contains_point(px, py)
+                    {
+                        if popup == TrayPopup::Volume {
+                            for btn_id in ["vol_down", "vol_mute", "vol_up"] {
+                                if let Some(br) = self.volume_popup_button_rect(btn_id)
+                                    && br.contains_point(px, py)
+                                {
+                                    match btn_id {
+                                        "vol_down" => {
+                                            self.volume_pct = self.volume_pct.saturating_sub(10);
+                                            if self.volume_pct > 0 {
+                                                self.last_unmuted_volume = self.volume_pct;
+                                            }
+                                        }
+                                        "vol_up" => {
+                                            self.volume_pct =
+                                                self.volume_pct.saturating_add(10).min(100);
+                                            self.last_unmuted_volume = self.volume_pct;
+                                        }
+                                        _ => {
+                                            if self.volume_pct == 0 {
+                                                self.volume_pct = self.last_unmuted_volume.max(50);
+                                            } else {
+                                                self.last_unmuted_volume = self.volume_pct;
+                                                self.volume_pct = 0;
+                                            }
+                                        }
+                                    }
+                                    self.mark_clamped_dirty(popup_rect);
+                                    self.mark_clamped_dirty(self.status_bar_rect());
+                                    outcomes.push(DesktopOutcome::LaunchRequested(String::from(
+                                        btn_id,
+                                    )));
+                                    return outcomes;
+                                }
+                            }
+                        }
+                        return outcomes;
+                    }
+                    // Dismiss popup when clicking outside (unless toggling the same tray anchor below).
+                    let clicked_vol_anchor = self
+                        .tray_button_rect("volume")
+                        .is_some_and(|r| r.contains_point(px, py));
+                    let clicked_cal_anchor =
+                        self.clock_rect().is_some_and(|r| r.contains_point(px, py));
+                    if !clicked_vol_anchor && !clicked_cal_anchor {
+                        self.dismiss_tray_popup();
+                    }
+                }
+
+                // 1. Check taskbar launcher buttons, right system tray buttons, clock, and window pills.
                 if self.status_bar_rect().contains_point(px, py) {
                     for btn in LAUNCHER_BUTTONS {
                         if let Some(btn_rect) = self.launcher_button_rect(btn.id)
                             && btn_rect.contains_point(px, py)
                         {
+                            self.dismiss_tray_popup();
                             outcomes.push(DesktopOutcome::LaunchRequested(String::from(btn.id)));
                             return outcomes;
                         }
@@ -1124,12 +1332,42 @@ impl Desktop {
                         if let Some(btn_rect) = self.tray_button_rect(btn.id)
                             && btn_rect.contains_point(px, py)
                         {
+                            if btn.id == "volume" {
+                                if self.tray_popup == Some(TrayPopup::Volume) {
+                                    self.dismiss_tray_popup();
+                                } else {
+                                    self.dismiss_tray_popup();
+                                    self.tray_popup = Some(TrayPopup::Volume);
+                                    if let Some(pr) = self.volume_popup_rect() {
+                                        self.mark_clamped_dirty(pr);
+                                    }
+                                    self.mark_clamped_dirty(self.status_bar_rect());
+                                }
+                                return outcomes;
+                            }
+                            self.dismiss_tray_popup();
                             outcomes.push(DesktopOutcome::LaunchRequested(String::from(btn.id)));
                             return outcomes;
                         }
                     }
+                    if let Some(clock_rect) = self.clock_rect()
+                        && clock_rect.contains_point(px, py)
+                    {
+                        if self.tray_popup == Some(TrayPopup::Calendar) {
+                            self.dismiss_tray_popup();
+                        } else {
+                            self.dismiss_tray_popup();
+                            self.tray_popup = Some(TrayPopup::Calendar);
+                            if let Some(pr) = self.calendar_popup_rect() {
+                                self.mark_clamped_dirty(pr);
+                            }
+                            self.mark_clamped_dirty(self.status_bar_rect());
+                        }
+                        return outcomes;
+                    }
                     for (win_id, pill_rect) in self.taskbar_pills() {
                         if pill_rect.contains_point(px, py) {
+                            self.dismiss_tray_popup();
                             if self.activate_window(win_id).is_ok() {
                                 outcomes.push(DesktopOutcome::WindowActivated(win_id));
                             }
@@ -1258,6 +1496,7 @@ impl Desktop {
                 if let Some(prev) = self.context_menu.take() {
                     self.mark_clamped_dirty(prev.rect);
                 }
+                self.dismiss_tray_popup();
                 if self.status_bar_rect().contains_point(px, py) {
                     return outcomes;
                 }
@@ -1336,6 +1575,9 @@ impl Desktop {
                         self.mark_clamped_dirty(menu.rect);
                         return outcomes;
                     }
+                    if self.dismiss_tray_popup() {
+                        return outcomes;
+                    }
                     if let Some(switcher) = self.alt_tab.take() {
                         if let Some(orig) = switcher.original
                             && self.activate_window(orig).is_ok()
@@ -1345,6 +1587,15 @@ impl Desktop {
                         self.damage.mark_dirty(self.surface.bounds());
                         return outcomes;
                     }
+                }
+                if kind == KeyKind::PrintScreen
+                    || (matches!(kind, KeyKind::Char('s' | 'S'))
+                        && self.modifiers.ctrl
+                        && self.modifiers.shift
+                        && !self.modifiers.alt)
+                {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("screenshot")));
+                    return outcomes;
                 }
                 if kind == KeyKind::Tab && self.modifiers.alt {
                     if let Some(next_id) = self.step_alt_tab(self.modifiers.shift) {
@@ -1671,7 +1922,8 @@ impl Desktop {
                     | KeyKind::Left
                     | KeyKind::Right
                     | KeyKind::PageUp
-                    | KeyKind::PageDown => {
+                    | KeyKind::PageDown
+                    | KeyKind::PrintScreen => {
                         let label = match kind {
                             KeyKind::Escape => "Escape",
                             KeyKind::Up => "Up",
@@ -1889,6 +2141,7 @@ impl Desktop {
         self.render_notifications();
         self.render_alt_tab_switcher();
         self.render_context_menu();
+        self.render_tray_popup();
         self.render_status_bar();
         if self.pointer.visible {
             draw_cursor(&mut self.surface, self.pointer.x, self.pointer.y);
@@ -1986,6 +2239,9 @@ impl Desktop {
         self.mark_clamped_dirty(Rect::new(px, py, CURSOR_W, CURSOR_H));
         if let Some(menu) = self.context_menu {
             self.mark_clamped_dirty(menu.rect);
+        }
+        if let Some(popup_rect) = self.active_tray_popup_rect() {
+            self.mark_clamped_dirty(popup_rect);
         }
 
         match self.drag {
@@ -2406,9 +2662,40 @@ impl Desktop {
         } else {
             "RusticOS"
         };
-        let (status_w, _) = measure_text(status_label);
-        let status_x = tray_left.saturating_sub(status_w as i32 + 10);
-        if status_x >= last_pill_right.saturating_add(8) {
+        let (prefix_label, clock_token) = split_status_clock(status_label);
+        let mut status_right_bound = tray_left;
+        if let Some(clock_rect) = self.clock_rect()
+            && clock_rect.x >= last_pill_right.saturating_add(8)
+        {
+            let clock_bg = if self.tray_popup == Some(TrayPopup::Calendar) {
+                Color::TITLE_ACTIVE
+            } else {
+                Color::rgb(0x27, 0x35, 0x4A)
+            };
+            self.surface.fill_rect(clock_rect, clock_bg);
+            self.surface
+                .draw_rect_outline(clock_rect, 1, Color::BORDER_ACTIVE);
+            let clk_str = clock_token.unwrap_or("--:--");
+            let (cw, _) = measure_text(clk_str);
+            let cx = clock_rect
+                .x
+                .saturating_add_unsigned(clock_rect.w.saturating_sub(cw) / 2);
+            let cy = clock_rect
+                .y
+                .saturating_add_unsigned(clock_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let _ = draw_text(
+                &mut self.surface,
+                cx,
+                cy,
+                Color::WHITE,
+                clk_str,
+                Some(clock_rect),
+            );
+            status_right_bound = clock_rect.x;
+        }
+        let (status_w, _) = measure_text(prefix_label);
+        let status_x = status_right_bound.saturating_sub(status_w as i32 + 10);
+        if !prefix_label.is_empty() && status_x >= last_pill_right.saturating_add(8) {
             let text_y = bar
                 .y
                 .saturating_add_unsigned(bar.h.saturating_sub(GLYPH_HEIGHT) / 2);
@@ -2417,11 +2704,272 @@ impl Desktop {
                 status_x,
                 text_y,
                 self.theme.status_fg(),
-                status_label,
+                prefix_label,
                 Some(bar),
             );
         }
     }
+
+    fn render_tray_popup(&mut self) {
+        let Some(popup) = self.tray_popup else {
+            return;
+        };
+        match popup {
+            TrayPopup::Volume => self.render_volume_popup(),
+            TrayPopup::Calendar => self.render_calendar_popup(),
+        }
+    }
+
+    fn render_volume_popup(&mut self) {
+        let Some(rect) = self.volume_popup_rect() else {
+            return;
+        };
+        let bg = self.theme.toast_bg();
+        let fg = self.theme.toast_fg();
+        self.surface.fill_rect(rect, bg);
+        self.surface
+            .draw_rect_outline(rect, 2, Color::BORDER_ACTIVE);
+        self.surface.fill_rect(
+            Rect::new(rect.x + 2, rect.y + 2, rect.w.saturating_sub(4), 26),
+            Color::TITLE_ACTIVE,
+        );
+        let _ = draw_text(
+            &mut self.surface,
+            rect.x + 10,
+            rect.y + 7,
+            Color::WHITE,
+            "Audio Volume",
+            Some(rect),
+        );
+        let pct_str = if self.volume_pct == 0 {
+            String::from("MUTED")
+        } else {
+            format!("{}%", self.volume_pct)
+        };
+        let (pw, _) = measure_text(&pct_str);
+        let _ = draw_text(
+            &mut self.surface,
+            rect.right() - pw as i32 - 10,
+            rect.y + 7,
+            if self.volume_pct == 0 {
+                Color::rgb(0xFB, 0x71, 0x85)
+            } else {
+                Color::rgb(0x4A, 0xDE, 0x80)
+            },
+            &pct_str,
+            Some(rect),
+        );
+
+        let track = Rect::new(rect.x + 12, rect.y + 40, rect.w.saturating_sub(24), 18);
+        self.surface.fill_rect(track, Color::rgb(0x0F, 0x17, 0x2A));
+        self.surface
+            .draw_rect_outline(track, 1, Color::BORDER_INACTIVE);
+        let fill_w = ((track.w.saturating_sub(2)) * u32::from(self.volume_pct)) / 100;
+        if fill_w > 0 {
+            let fill_color = if self.volume_pct >= 70 {
+                Color::rgb(0x22, 0xC5, 0x5E)
+            } else {
+                Color::rgb(0x38, 0xBD, 0xF8)
+            };
+            self.surface.fill_rect(
+                Rect::new(track.x + 1, track.y + 1, fill_w, track.h - 2),
+                fill_color,
+            );
+        }
+
+        let mute_lbl = if self.volume_pct == 0 {
+            "Unmute"
+        } else {
+            "Mute"
+        };
+        for (id, label, base_bg) in [
+            ("vol_down", "-10", Color::BUTTON_BG),
+            (
+                "vol_mute",
+                mute_lbl,
+                if self.volume_pct == 0 {
+                    Color::rgb(0xB8, 0x3B, 0x4A)
+                } else {
+                    Color::rgb(0x33, 0x41, 0x55)
+                },
+            ),
+            ("vol_up", "+10", Color::rgb(0x25, 0x63, 0xEB)),
+        ] {
+            if let Some(br) = self.volume_popup_button_rect(id) {
+                let hovered = br.contains_point(self.pointer.x, self.pointer.y);
+                let fill = if hovered {
+                    Color::TITLE_ACTIVE
+                } else {
+                    base_bg
+                };
+                self.surface.fill_rect(br, fill);
+                self.surface.draw_rect_outline(br, 1, Color::BORDER_ACTIVE);
+                let (lw, _) = measure_text(label);
+                let tx = br.x + ((br.w.saturating_sub(lw)) / 2) as i32;
+                let ty = br.y + ((br.h.saturating_sub(GLYPH_HEIGHT)) / 2) as i32;
+                let _ = draw_text(&mut self.surface, tx, ty, Color::WHITE, label, Some(br));
+            }
+        }
+        let _ = fg;
+    }
+
+    fn render_calendar_popup(&mut self) {
+        let Some(rect) = self.calendar_popup_rect() else {
+            return;
+        };
+        let bg = self.theme.toast_bg();
+        let fg = self.theme.toast_fg();
+        self.surface.fill_rect(rect, bg);
+        self.surface
+            .draw_rect_outline(rect, 2, Color::BORDER_ACTIVE);
+        self.surface.fill_rect(
+            Rect::new(rect.x + 2, rect.y + 2, rect.w.saturating_sub(4), 28),
+            Color::TITLE_ACTIVE,
+        );
+        let header = format!("{} {}", month_name(self.cal_month), self.cal_year);
+        let (hw, _) = measure_text(&header);
+        let _ = draw_text(
+            &mut self.surface,
+            rect.x + ((rect.w.saturating_sub(hw)) / 2) as i32,
+            rect.y + 8,
+            Color::WHITE,
+            &header,
+            Some(rect),
+        );
+
+        let col_w = 30i32;
+        let grid_x = rect.x + 13;
+        let dow_y = rect.y + 36;
+        for (idx, lbl) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+            .iter()
+            .enumerate()
+        {
+            let color = if idx >= 5 {
+                Color::rgb(0xFB, 0x92, 0x3C)
+            } else {
+                Color::rgb(0x38, 0xBD, 0xF8)
+            };
+            let _ = draw_text(
+                &mut self.surface,
+                grid_x + (idx as i32) * col_w + 5,
+                dow_y,
+                color,
+                lbl,
+                Some(rect),
+            );
+        }
+        self.surface.fill_rect(
+            Rect::new(rect.x + 8, rect.y + 54, rect.w.saturating_sub(16), 1),
+            Color::BORDER_INACTIVE,
+        );
+
+        let first_dow = weekday_mon0(self.cal_year, self.cal_month, 1) as i32;
+        let total_days = days_in_month(self.cal_year, self.cal_month);
+        let grid_y = rect.y + 58;
+        let row_h = 22i32;
+        for d in 1..=total_days {
+            let slot = first_dow + i32::from(d - 1);
+            let row = slot / 7;
+            let col = slot % 7;
+            let cell = Rect::new(grid_x + col * col_w, grid_y + row * row_h, 26, 19);
+            let is_today = d == self.cal_day;
+            if is_today {
+                self.surface.fill_rect(cell, Color::rgb(0x25, 0x63, 0xEB));
+                self.surface
+                    .draw_rect_outline(cell, 1, Color::rgb(0x38, 0xBD, 0xF8));
+            }
+            let day_str = format!("{d:2}");
+            let _ = draw_text(
+                &mut self.surface,
+                cell.x + 5,
+                cell.y + 2,
+                if is_today { Color::WHITE } else { fg },
+                &day_str,
+                Some(cell),
+            );
+        }
+
+        let footer_y = rect.bottom() - 24;
+        self.surface.fill_rect(
+            Rect::new(rect.x + 8, footer_y - 4, rect.w.saturating_sub(16), 1),
+            Color::BORDER_INACTIVE,
+        );
+        let (_, clock_token) = split_status_clock(&self.status_text);
+        let clk = clock_token.unwrap_or("--:--");
+        let footer = format!(
+            "{:04}-{:02}-{:02} | {}",
+            self.cal_year, self.cal_month, self.cal_day, clk
+        );
+        let (fw, _) = measure_text(&footer);
+        let _ = draw_text(
+            &mut self.surface,
+            rect.x + ((rect.w.saturating_sub(fw)) / 2) as i32,
+            footer_y,
+            Color::rgb(0x94, 0xA3, 0xB8),
+            &footer,
+            Some(rect),
+        );
+    }
+}
+
+fn split_status_clock(status: &str) -> (&str, Option<&str>) {
+    if let Some((prefix, tail)) = status.rsplit_once(" | ")
+        && tail.len() == 5
+        && tail.as_bytes()[2] == b':'
+    {
+        return (prefix, Some(tail));
+    }
+    (status, None)
+}
+
+const fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+const fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+const fn month_name(month: u8) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "Month",
+    }
+}
+
+/// Tomohiko Sakamoto's algorithm returning weekday as `0 = Monday .. 6 = Sunday`.
+const fn weekday_mon0(year: u16, month: u8, day: u8) -> u8 {
+    const T: [u16; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let m = if month < 1 || month > 12 {
+        1
+    } else {
+        month as usize
+    };
+    let y = if m < 3 { year.saturating_sub(1) } else { year };
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + T[m - 1] + day as u16) % 7;
+    ((sun0 + 6) % 7) as u8
 }
 
 fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {

@@ -39,6 +39,7 @@ pub const NODE_CTX_OPEN: u64 = 900;
 pub const NODE_CTX_COPY_PATH: u64 = 901;
 pub const NODE_CTX_DUPLICATE: u64 = 902;
 pub const NODE_CTX_DELETE: u64 = 903;
+pub const NODE_CTX_ARCHIVE: u64 = 904;
 
 /// Maximum preview text lines displayed in the right pane.
 pub const MAX_PREVIEW_LINES: usize = 12;
@@ -251,8 +252,8 @@ struct FilesContextMenu {
     y: u64,
 }
 
-const CTX_MENU_W: u64 = 140;
-const CTX_MENU_H: u64 = 104;
+const CTX_MENU_W: u64 = 168;
+const CTX_MENU_H: u64 = 128;
 
 /// In-memory file manager and CoW snapshot state.
 #[derive(Clone, Debug)]
@@ -468,6 +469,53 @@ impl FilesState {
             self.preview_path = Some(String::from(full_path));
             self.preview_lines = vec![format!("[{kind_label}: {size} bytes]"), String::from(hint)];
             self.status = format!("Selected {kind_label} ({size} bytes)");
+            return;
+        }
+        if is_tar_gz_path(full_path) {
+            let list_req = CallRequest {
+                service: String::from("vfs"),
+                action: String::from("tar_list"),
+                resource: String::from(full_path),
+                args: vec![(String::from("path"), Value::Str(String::from(full_path)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            self.preview_path = Some(String::from(full_path));
+            match bus.call(&list_req) {
+                Ok(resp) if resp.status.is_ok() => {
+                    let count = resp
+                        .payload
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let mut lines = vec![
+                        format!("[TAR.GZ Archive: {count} entries]"),
+                        String::from("Right-click -> Extract here"),
+                    ];
+                    if let Some(Value::List(items)) = resp.payload.get("entries") {
+                        for item in items.iter().take(MAX_PREVIEW_LINES.saturating_sub(2)) {
+                            let p = item.get("path").and_then(Value::as_str).unwrap_or("");
+                            let k = item.get("kind").and_then(Value::as_str).unwrap_or("file");
+                            let sz = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+                            if k == "dir" {
+                                lines.push(format!("  [D] {p}/"));
+                            } else {
+                                lines.push(format!("  [F] {p} ({sz} B)"));
+                            }
+                        }
+                    }
+                    self.preview_lines = lines;
+                    self.status = format!("Archive preview: {count} entries");
+                }
+                _ => {
+                    self.preview_lines = vec![
+                        String::from("[TAR.GZ Archive]"),
+                        String::from("Right-click -> Extract here"),
+                    ];
+                    self.status = String::from("Selected archive");
+                }
+            }
             return;
         }
         let req = CallRequest {
@@ -787,6 +835,90 @@ impl FilesState {
         }
     }
 
+    fn archive_or_extract_entry(&mut self, idx: usize, bus: &mut impl FilesBus) {
+        let Some(entry) = self.entries.get(idx).cloned() else {
+            return;
+        };
+        let full_path = join_path(&self.cwd, &entry.name);
+        if !entry.is_dir && is_tar_gz_path(&entry.name) {
+            let req = CallRequest {
+                service: String::from("vfs"),
+                action: String::from("tar_extract"),
+                resource: self.cwd.clone(),
+                args: vec![
+                    (String::from("path"), Value::Str(self.cwd.clone())),
+                    (String::from("archive"), Value::Str(full_path)),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            match bus.call(&req) {
+                Ok(resp) if resp.status.is_ok() => {
+                    let files = resp
+                        .payload
+                        .get("files")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let dirs = resp
+                        .payload
+                        .get("dirs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.refresh_dir(bus);
+                    self.status = format!("Extracted {files} files, {dirs} dirs");
+                }
+                Ok(resp) => {
+                    let detail =
+                        call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::Invalid));
+                    self.status = format!("Extract error: {detail}");
+                }
+                Err(err) => {
+                    self.status = format!("Extract error: {err}");
+                }
+            }
+        } else {
+            let mut archive_name = format!("{}.tar.gz", entry.name);
+            let mut suffix = 2u32;
+            while self.entries.iter().any(|e| e.name == archive_name) && suffix < 100 {
+                archive_name = format!("{}-{suffix}.tar.gz", entry.name);
+                suffix += 1;
+            }
+            let archive_path = join_path(&self.cwd, &archive_name);
+            let req = CallRequest {
+                service: String::from("vfs"),
+                action: String::from("tar_create"),
+                resource: archive_path.clone(),
+                args: vec![
+                    (String::from("path"), Value::Str(archive_path)),
+                    (String::from("source"), Value::Str(full_path)),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            match bus.call(&req) {
+                Ok(resp) if resp.status.is_ok() => {
+                    let bytes = resp
+                        .payload
+                        .get("bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.refresh_dir(bus);
+                    self.status = format!("Archived {archive_name} ({bytes} B)");
+                }
+                Ok(resp) => {
+                    let detail =
+                        call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::Invalid));
+                    self.status = format!("Compress error: {detail}");
+                }
+                Err(err) => {
+                    self.status = format!("Compress error: {err}");
+                }
+            }
+        }
+    }
+
     fn delete_entry(&mut self, idx: usize, bus: &mut impl FilesBus) {
         let Some(entry) = self.entries.get(idx).cloned() else {
             return;
@@ -885,7 +1017,11 @@ impl FilesState {
     pub fn handle_click(&mut self, node_id: u64, bus: &mut impl FilesBus) -> bool {
         if matches!(
             node_id,
-            NODE_CTX_OPEN | NODE_CTX_COPY_PATH | NODE_CTX_DUPLICATE | NODE_CTX_DELETE
+            NODE_CTX_OPEN
+                | NODE_CTX_COPY_PATH
+                | NODE_CTX_DUPLICATE
+                | NODE_CTX_ARCHIVE
+                | NODE_CTX_DELETE
         ) {
             let Some(menu) = self.context_menu.take() else {
                 return false;
@@ -911,6 +1047,9 @@ impl FilesState {
                 }
                 NODE_CTX_DUPLICATE => {
                     self.duplicate_entry(menu.entry_idx, bus);
+                }
+                NODE_CTX_ARCHIVE => {
+                    self.archive_or_extract_entry(menu.entry_idx, bus);
                 }
                 NODE_CTX_DELETE => {
                     self.delete_entry(menu.entry_idx, bus);
@@ -1045,6 +1184,7 @@ impl FilesState {
             child_ids.push(Value::U64(NODE_CTX_OPEN));
             child_ids.push(Value::U64(NODE_CTX_COPY_PATH));
             child_ids.push(Value::U64(NODE_CTX_DUPLICATE));
+            child_ids.push(Value::U64(NODE_CTX_ARCHIVE));
             child_ids.push(Value::U64(NODE_CTX_DELETE));
         }
 
@@ -1444,6 +1584,15 @@ impl FilesState {
         }
 
         if let Some(menu) = self.context_menu {
+            let is_archive = self
+                .entries
+                .get(menu.entry_idx)
+                .is_some_and(|e| !e.is_dir && is_tar_gz_path(&e.name));
+            let (arch_name, arch_label) = if is_archive {
+                ("ctx_extract", "Extract here")
+            } else {
+                ("ctx_compress", "Compress (.tar.gz)")
+            };
             cmds.push(cmd_fill_rect(
                 menu.x,
                 menu.y,
@@ -1458,7 +1607,7 @@ impl FilesState {
                 CTX_MENU_H,
                 TEXT_ACCENT_COLOR,
             ));
-            let items: [(u64, &str, &str, u32); 4] = [
+            let items: [(u64, &str, &str, u32); 5] = [
                 (NODE_CTX_OPEN, "ctx_open", "Open", BTN_PRIMARY_BG_COLOR),
                 (
                     NODE_CTX_COPY_PATH,
@@ -1472,6 +1621,7 @@ impl FilesState {
                     "Duplicate",
                     ROW_BG_COLOR,
                 ),
+                (NODE_CTX_ARCHIVE, arch_name, arch_label, BADGE_PKG_COLOR),
                 (NODE_CTX_DELETE, "ctx_delete", "Delete", CTX_DANGER_BG_COLOR),
             ];
             for (slot, (id, name, label, bg)) in items.into_iter().enumerate() {
@@ -1493,6 +1643,11 @@ impl FilesState {
     }
 }
 
+fn is_tar_gz_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
 fn file_badge_color(entry: &DirRow) -> u32 {
     if entry.is_dir {
         return BADGE_DIR_COLOR;
@@ -1507,7 +1662,10 @@ fn file_badge_color(entry: &DirRow) -> u32 {
         BADGE_IMG_COLOR
     } else if ext.eq_ignore_ascii_case("wav") {
         BADGE_AUDIO_COLOR
-    } else if ext.eq_ignore_ascii_case("wasm") || ext.eq_ignore_ascii_case("rpkg") {
+    } else if is_tar_gz_path(&entry.name)
+        || ext.eq_ignore_ascii_case("wasm")
+        || ext.eq_ignore_ascii_case("rpkg")
+    {
         BADGE_PKG_COLOR
     } else if ext.eq_ignore_ascii_case("txt")
         || ext.eq_ignore_ascii_case("md")
@@ -2307,6 +2465,38 @@ mod tests {
                         })
                     }
                 }
+                ("vfs", "tar_create") => {
+                    let archive = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    self.fs
+                        .files
+                        .insert(String::from(archive), b"\x1f\x8b\x08mock-tgz".to_vec());
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(vec![
+                            (String::from("archive"), Value::Str(String::from(archive))),
+                            (String::from("entries"), Value::U64(1)),
+                            (String::from("bytes"), Value::U64(11)),
+                        ]),
+                        audit_seq: 6,
+                    })
+                }
+                ("vfs", "tar_extract") => {
+                    let dest = req.arg("path").and_then(Value::as_str).unwrap_or("/");
+                    let extracted = join_path(dest, "extracted.txt");
+                    self.fs.files.insert(extracted, b"restored".to_vec());
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("dest"), Value::Str(String::from(dest))),
+                            (String::from("files"), Value::U64(1)),
+                            (String::from("dirs"), Value::U64(0)),
+                            (String::from("bytes"), Value::U64(8)),
+                        ]),
+                        audit_seq: 6,
+                    })
+                }
                 ("snap", "list") => {
                     let items: Vec<Value> = self
                         .snaps
@@ -2593,5 +2783,37 @@ mod tests {
         assert!(bus.fs.files.contains_key("/work/welcome.txt"));
         assert!(!bus.fs.files.contains_key("/work/welcome.txt.copy"));
         assert_eq!(bus.closed_windows, vec![11]);
+    }
+
+    #[test]
+    fn right_click_context_menu_compresses_and_extracts_tar_gz() {
+        let mut bus = MockFilesBus::new();
+        // Enter `/work` -> contains `welcome.txt` at NODE_ENTRY_BASE.
+        bus.push_click(NODE_ENTRY_BASE + 1);
+        // Right-click `welcome.txt` -> Compress (.tar.gz) -> creates `/work/welcome.txt.tar.gz`.
+        bus.steps.push_back(MockStep::Event {
+            node_id: NODE_ENTRY_BASE,
+            action: "context_menu",
+            arg: String::from("40,70"),
+        });
+        bus.push_click(NODE_CTX_ARCHIVE);
+        // Right-click `welcome.txt.tar.gz` (index 1 sorted after `welcome.txt`) -> Extract here.
+        bus.steps.push_back(MockStep::Event {
+            node_id: NODE_ENTRY_BASE + 1,
+            action: "context_menu",
+            arg: String::from("40,92"),
+        });
+        bus.push_click(NODE_CTX_ARCHIVE);
+        // Close cleanly.
+        bus.steps.push_back(MockStep::Event {
+            node_id: 0,
+            action: "shortcut",
+            arg: String::from("ctrl+w"),
+        });
+
+        let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+        assert_eq!(report.cwd, "/work");
+        assert!(bus.fs.files.contains_key("/work/welcome.txt.tar.gz"));
+        assert!(bus.fs.files.contains_key("/work/extracted.txt"));
     }
 }

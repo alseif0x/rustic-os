@@ -1291,10 +1291,18 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
             button: MouseButton::Left,
             pressed: true,
         });
-        assert!(
-            out.contains(&DesktopOutcome::LaunchRequested(String::from(expected))),
-            "clicking tray button {expected} must request launch"
-        );
+        if expected == "volume" {
+            assert_eq!(
+                desktop.active_tray_popup(),
+                Some("volume"),
+                "clicking tray button volume must open the interactive Volume popup"
+            );
+        } else {
+            assert!(
+                out.contains(&DesktopOutcome::LaunchRequested(String::from(expected))),
+                "clicking tray button {expected} must request launch"
+            );
+        }
         let _ = desktop.handle_input(InputEvent::PointerButton {
             button: MouseButton::Left,
             pressed: false,
@@ -1624,4 +1632,93 @@ fn m35_alt_tab_hud_context_menu_and_universal_shortcuts() {
             "toggle_theme"
         )))
     );
+}
+
+#[test]
+fn m44_tray_volume_calendar_popups_and_screenshot_shortcuts() {
+    let move_to = |desktop: &mut Desktop, px: i32, py: i32| {
+        let x_norm = ((px as u64) * u64::from(rustic_ui::ABS_MAX) / 1279) as u16;
+        let y_norm = ((py as u64) * u64::from(rustic_ui::ABS_MAX) / 799) as u16;
+        let _ = desktop.handle_input(InputEvent::PointerMoveAbs { x_norm, y_norm });
+    };
+    let mut desktop = Desktop::new(1280, 800);
+    desktop.set_status_text("user | US | V80 | V:LCK | 15:42");
+    desktop.set_tray_telemetry(Some(80), Some((2026, 12, 24)));
+    let _ = desktop.render();
+    assert_eq!(desktop.active_tray_popup(), None);
+
+    // 1. Clicking [Vol] opens the interactive Volume popup; [-10], [Mute], [+10] emit actions.
+    let vol_btn = desktop.tray_button_rect("volume").expect("vol tray btn");
+    move_to(&mut desktop, vol_btn.x + 8, vol_btn.y + 8);
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(desktop.active_tray_popup(), Some("volume"));
+    let _ = desktop.render();
+
+    let down_btn = desktop
+        .volume_popup_button_rect("vol_down")
+        .expect("vol_down");
+    move_to(&mut desktop, down_btn.x + 8, down_btn.y + 8);
+    let out_down = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert!(out_down.contains(&DesktopOutcome::LaunchRequested(String::from("vol_down"))));
+    assert_eq!(desktop.tray_volume_pct(), 70);
+    assert_eq!(desktop.active_tray_popup(), Some("volume"));
+
+    let mute_btn = desktop
+        .volume_popup_button_rect("vol_mute")
+        .expect("vol_mute");
+    move_to(&mut desktop, mute_btn.x + 8, mute_btn.y + 8);
+    let out_mute = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert!(out_mute.contains(&DesktopOutcome::LaunchRequested(String::from("vol_mute"))));
+    assert_eq!(desktop.tray_volume_pct(), 0);
+
+    // 2. Clicking the taskbar clock switches to the monthly Calendar popup; Escape dismisses.
+    let clk = desktop.clock_rect().expect("clock rect");
+    move_to(&mut desktop, clk.x + 12, clk.y + 8);
+    let _ = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(desktop.active_tray_popup(), Some("calendar"));
+    let cal_rect = desktop.calendar_popup_rect().expect("cal popup rect");
+    let (surf, _) = desktop.render();
+    let cap = surf
+        .capture_region(cal_rect, Color::DESKTOP_BG)
+        .expect("calendar capture");
+    assert!(cap.distinct_colors >= 4);
+
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_ESC,
+        pressed: true,
+    });
+    assert_eq!(desktop.active_tray_popup(), None);
+
+    // 3. PrintScreen and Ctrl+Shift+S emit LaunchRequested("screenshot").
+    let prtsc = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::KEY_SYSRQ,
+        pressed: true,
+    });
+    assert!(prtsc.contains(&DesktopOutcome::LaunchRequested(String::from("screenshot"))));
+
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTCTRL,
+        pressed: true,
+    });
+    let _ = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_LEFTSHIFT,
+        pressed: true,
+    });
+    let ctrl_shift_s = desktop.handle_input(InputEvent::Key {
+        code: rustic_ui::input::KEY_S,
+        pressed: true,
+    });
+    assert!(ctrl_shift_s.contains(&DesktopOutcome::LaunchRequested(String::from("screenshot"))));
 }

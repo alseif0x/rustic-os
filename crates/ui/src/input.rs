@@ -85,6 +85,7 @@ pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_SPACE: u16 = 57;
 pub const KEY_KPENTER: u16 = 96;
 pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_SYSRQ: u16 = 99;
 pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_UP: u16 = 103;
 pub const KEY_PAGEUP: u16 = 104;
@@ -204,6 +205,7 @@ pub enum KeyKind {
     Right,
     PageUp,
     PageDown,
+    PrintScreen,
 }
 
 /// Normalized pointer or keyboard event consumed by [`crate::Desktop::handle_input`].
@@ -312,6 +314,7 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
         KEY_PAGEDOWN => Some(KeyKind::PageDown),
         KEY_LEFT => Some(KeyKind::Left),
         KEY_RIGHT => Some(KeyKind::Right),
+        KEY_SYSRQ => Some(KeyKind::PrintScreen),
         KEY_SPACE => Some(KeyKind::Char(' ')),
         KEY_1 => Some(KeyKind::Char(if shift { '!' } else { '1' })),
         KEY_2 => Some(KeyKind::Char(if shift { '@' } else { '2' })),

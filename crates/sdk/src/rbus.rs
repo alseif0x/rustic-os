@@ -13,9 +13,10 @@ pub use rustic_rbus::{
 /// Default kernel boot generation used for [`SubjectId`] registration and grants.
 pub const DEFAULT_BOOT_GEN: u64 = 1;
 
-/// Number of 4 KiB pages allocated for each [`RBusClient`]'s shared transfer VMO (64 KiB).
-pub const TRANSFER_VMO_PAGES: u64 = 16;
-/// Byte size of the shared transfer VMO (`16 * 4096 = 65_536`).
+/// Number of 4 KiB pages allocated for each [`RBusClient`]'s shared transfer VMO (256 KiB,
+/// supporting full-resolution 1280x800 PNG images and `.tar.gz` archives over `RBus`).
+pub const TRANSFER_VMO_PAGES: u64 = 64;
+/// Byte size of the shared transfer VMO (`64 * 4096 = 262_144`).
 pub const TRANSFER_VMO_BYTES: usize =
     (TRANSFER_VMO_PAGES as usize) * (crate::vmo::PAGE_SIZE as usize);
 
@@ -407,7 +408,7 @@ mod tests {
     #[test]
     fn transfer_layout_and_vmo_helpers_enforce_bounds() {
         const {
-            assert!(TRANSFER_VMO_BYTES == 65_536);
+            assert!(TRANSFER_VMO_BYTES == 262_144);
             assert!(IN_OFF + CALL_IN_CAP == CALL_OUT_OFF);
             assert!(CALL_OUT_OFF + CALL_OUT_CAP == TRANSFER_VMO_BYTES);
             assert!(NAME_IN_OFF + NAME_IN_CAP == DESC_OUT_OFF);

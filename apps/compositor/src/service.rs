@@ -637,7 +637,26 @@ impl<S: BlitSink> CompositorService<S> {
                 self.render_and_blit();
                 Reply::list_ok(id, self.desktop.notifications().len() as u64)
             }
-            Request::SetStatus { in_offset, in_len } => {
+            Request::SetStatus {
+                in_offset,
+                in_len,
+                volume_tagged,
+                packed_ymd,
+            } => {
+                let vol_opt = if (volume_tagged & 0x8000_0000) != 0 {
+                    Some((volume_tagged & 0x7F).min(100) as u8)
+                } else {
+                    None
+                };
+                let ymd_opt = if packed_ymd != 0 {
+                    let y = ((packed_ymd >> 16) & 0xFFFF) as u16;
+                    let m = ((packed_ymd >> 8) & 0xFF) as u8;
+                    let d = (packed_ymd & 0xFF) as u8;
+                    Some((y, m, d))
+                } else {
+                    None
+                };
+                self.desktop.set_tray_telemetry(vol_opt, ymd_opt);
                 if in_len == 0 {
                     self.desktop.set_status_text("");
                     self.render_and_blit();
@@ -659,6 +678,26 @@ impl<S: BlitSink> CompositorService<S> {
                 self.desktop.set_status_text(raw);
                 self.render_and_blit();
                 Reply::list_ok(self.desktop.status_text().len() as u64, self.blits)
+            }
+            Request::Screenshot {
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                self.render_and_blit();
+                let Some((w, h, png)) =
+                    rustic_ui::encode_surface_png(self.desktop.surface(), Some(cap))
+                else {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                };
+                buf[start..start + png.len()].copy_from_slice(&png);
+                Reply::screenshot_ok(w, h, png.len() as u64)
             }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }

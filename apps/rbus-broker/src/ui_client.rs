@@ -232,6 +232,17 @@ pub trait UiBackend {
     fn set_status_text(&mut self, _text: &str) -> Result<u64, UiCallError> {
         Ok(0)
     }
+    fn set_status_text_with_telemetry(
+        &mut self,
+        text: &str,
+        _volume: Option<u8>,
+        _ymd: Option<(u16, u8, u8)>,
+    ) -> Result<u64, UiCallError> {
+        self.set_status_text(text)
+    }
+    fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
+        Err(UiCallError::new(RBusError::Unsupported, "ui_unavailable"))
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -257,6 +268,7 @@ pub const UI_OP_SET_KEYMAP: u64 = 19;
 pub const UI_OP_SET_THEME: u64 = 20;
 pub const UI_OP_NOTIFY: u64 = 21;
 pub const UI_OP_SET_STATUS: u64 = 22;
+pub const UI_OP_SCREENSHOT: u64 = 23;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;
@@ -627,8 +639,9 @@ mod guest {
         vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
     };
 
-    /// 32 pages = 128 KiB shared VMO split evenly into 64 KiB IN and 64 KiB OUT regions.
-    const VMO_PAGES: u64 = 32;
+    /// 64 pages = 256 KiB shared VMO split into 64 KiB IN and 192 KiB OUT regions
+    /// (supporting full-desktop 1280x800 PNG screenshots over Ring-3 IPC).
+    const VMO_PAGES: u64 = 64;
     const VMO_BYTES: usize = (VMO_PAGES as usize) * (PAGE_SIZE as usize);
     const IN_OFF: usize = 0;
     const IN_CAP: usize = 65_536;
@@ -1328,6 +1341,15 @@ mod guest {
         }
 
         fn set_status_text(&mut self, text: &str) -> Result<u64, UiCallError> {
+            self.set_status_text_with_telemetry(text, None, None)
+        }
+
+        fn set_status_text_with_telemetry(
+            &mut self,
+            text: &str,
+            volume: Option<u8>,
+            ymd: Option<(u16, u8, u8)>,
+        ) -> Result<u64, UiCallError> {
             let (in_off, in_len) = if !text.is_empty() {
                 if text.len() > 128 {
                     return Err(UiCallError::new(RBusError::TooLarge, "status_too_large"));
@@ -1336,14 +1358,52 @@ mod guest {
             } else {
                 (0, 0)
             };
+            let volume_tagged = volume.map_or(0, |v| 0x8000_0000u64 | u64::from(v.min(100)));
+            let packed_ymd = ymd.map_or(0, |(y, m, d)| {
+                (u64::from(y) << 16) | (u64::from(m) << 8) | u64::from(d)
+            });
             let reply = self.rpc(
-                [UI_OP_SET_STATUS, in_off, in_len, 0, 0, 0, 0, 0],
+                [
+                    UI_OP_SET_STATUS,
+                    in_off,
+                    in_len,
+                    volume_tagged,
+                    packed_ymd,
+                    0,
+                    0,
+                    0,
+                ],
                 RPC_TIMEOUT_TICKS,
             )?;
             if reply[0] != UI_STATUS_OK {
                 return Err(map_ui_status(reply[0]));
             }
             Ok(reply[2])
+        }
+
+        fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
+            let reply = self.rpc(
+                [
+                    UI_OP_SCREENSHOT,
+                    OUT_OFF as u64,
+                    OUT_CAP as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != UI_STATUS_OK {
+                return Err(map_ui_status(reply[0]));
+            }
+            let width = reply[1] as u32;
+            let height = reply[2] as u32;
+            let png_len = usize::try_from(reply[3])
+                .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+            let png = self.read_out(png_len)?;
+            Ok((width, height, png))
         }
     }
 

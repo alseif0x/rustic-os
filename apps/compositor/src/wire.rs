@@ -31,6 +31,7 @@ pub const UI_OP_SET_KEYMAP: u64 = 19;
 pub const UI_OP_SET_THEME: u64 = 20;
 pub const UI_OP_NOTIFY: u64 = 21;
 pub const UI_OP_SET_STATUS: u64 = 22;
+pub const UI_OP_SCREENSHOT: u64 = 23;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -241,6 +242,12 @@ pub enum Request {
     SetStatus {
         in_offset: u64,
         in_len: u64,
+        volume_tagged: u64,
+        packed_ymd: u64,
+    },
+    Screenshot {
+        out_offset: u64,
+        out_cap: u64,
     },
     Exit,
 }
@@ -413,9 +420,25 @@ impl Request {
             Self::SetKeymap { mode } => [UI_OP_SET_KEYMAP, mode, 0, 0, 0, 0, 0, 0],
             Self::SetTheme { mode } => [UI_OP_SET_THEME, mode, 0, 0, 0, 0, 0, 0],
             Self::Notify { in_offset, in_len } => [UI_OP_NOTIFY, in_offset, in_len, 0, 0, 0, 0, 0],
-            Self::SetStatus { in_offset, in_len } => {
-                [UI_OP_SET_STATUS, in_offset, in_len, 0, 0, 0, 0, 0]
-            }
+            Self::SetStatus {
+                in_offset,
+                in_len,
+                volume_tagged,
+                packed_ymd,
+            } => [
+                UI_OP_SET_STATUS,
+                in_offset,
+                in_len,
+                volume_tagged,
+                packed_ymd,
+                0,
+                0,
+                0,
+            ],
+            Self::Screenshot {
+                out_offset,
+                out_cap,
+            } => [UI_OP_SCREENSHOT, out_offset, out_cap, 0, 0, 0, 0, 0],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -598,6 +621,15 @@ impl Request {
                 Self::SetStatus {
                     in_offset: words[1],
                     in_len: words[2],
+                    volume_tagged: words[3],
+                    packed_ymd: words[4],
+                },
+                5,
+            ),
+            UI_OP_SCREENSHOT if words[2] != 0 => (
+                Self::Screenshot {
+                    out_offset: words[1],
+                    out_cap: words[2],
                 },
                 3,
             ),
@@ -704,6 +736,18 @@ impl Reply {
             w1: window_id as u64,
             w2: 0,
             w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn screenshot_ok(width: u32, height: u32, png_len: u64) -> Self {
+        Self {
+            status: UI_STATUS_OK,
+            w1: width as u64,
+            w2: height as u64,
+            w3: png_len,
             w4: 0,
             w5: 0,
             w6: 0,

@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod cookie;
+pub mod deflate;
 pub mod dhcp;
 pub mod dns;
 pub mod error;
@@ -18,10 +19,12 @@ pub mod ipv6;
 pub mod ntp;
 pub mod policy;
 pub mod stack;
+pub mod tar;
 pub mod ws;
 
 pub use crate::cookie::{Cookie, CookieJar, MAX_COOKIE_FIELD_BYTES, MAX_COOKIES};
 
+pub use crate::deflate::{deflate_gzip, deflate_raw};
 pub use crate::dhcp::{
     DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_MAGIC_COOKIE, DHCP_NAK, DHCP_OFFER,
     DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, build_dhcp_discover, build_dhcp_request,
@@ -70,6 +73,9 @@ pub use crate::ntp::{
 };
 pub use crate::policy::{EgressPolicy, EgressRule, Protocol};
 pub use crate::stack::{NetConfig, NetStack, TcpConnId, TcpState};
+pub use crate::tar::{
+    TarEntry, TarError, decode_tar, decode_tar_gz, encode_tar, encode_tar_gz, sanitize_tar_path,
+};
 pub use crate::ws::{
     MAX_WS_PAYLOAD, WS_GUID, WsError, WsFrame, WsOpcode, base64_encode, build_upgrade_request,
     compute_accept_key, decode_frame, encode_client_frame, sha1_digest, verify_upgrade_response,

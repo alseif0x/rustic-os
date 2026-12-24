@@ -950,7 +950,7 @@ mod tests {
         assert_eq!(desc_reply.status, Ok(()));
         let desc = ServiceDesc::decode(&vmo[256..256 + desc_reply.bytes_written as usize]).unwrap();
         assert_eq!(desc.name, "vfs");
-        assert_eq!(desc.actions.len(), 9);
+        assert_eq!(desc.actions.len(), 12);
 
         // GrantIssue by admin.
         let grant_bytes = GrantIssuePayload {
