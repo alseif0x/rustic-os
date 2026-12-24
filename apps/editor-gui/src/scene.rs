@@ -6,8 +6,9 @@ use rustic_sdk::rbus::Value;
 
 use crate::app::{
     EditorState, MAX_VISIBLE_LINES, NODE_BTN_ADD_LINE, NODE_BTN_APPLY, NODE_BTN_DEL_LINE,
-    NODE_BTN_PAGE_DOWN, NODE_BTN_PAGE_UP, NODE_BTN_RELOAD, NODE_BTN_SAVE, NODE_BTN_SNAP,
-    NODE_HEADING, NODE_LINE_INPUT, NODE_LINE_ROW_BASE, NODE_STATUS, NODE_WINDOW,
+    NODE_BTN_FIND, NODE_BTN_FIND_CLOSE, NODE_BTN_FIND_NEXT, NODE_BTN_PAGE_DOWN, NODE_BTN_PAGE_UP,
+    NODE_BTN_RELOAD, NODE_BTN_SAVE, NODE_BTN_SNAP, NODE_FIND_INPUT, NODE_HEADING, NODE_LINE_INPUT,
+    NODE_LINE_ROW_BASE, NODE_STATUS, NODE_WINDOW, find_ascii_ci,
 };
 
 struct Palette {
@@ -240,16 +241,32 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         NODE_BTN_RELOAD,
         "ReloadFile",
         "Reload",
-        (274, 6, 66, 26),
+        (274, 6, 64, 26),
         pal.accent,
+        pal.border,
+        pal.btn_text,
+    );
+    push_btn(
+        &mut nodes,
+        &mut children,
+        &mut cmds,
+        NODE_BTN_FIND,
+        "FindInFile",
+        "Find",
+        (344, 6, 48, 26),
+        if state.find_open {
+            0xFFD9_7706
+        } else {
+            pal.accent
+        },
         pal.border,
         pal.btn_text,
     );
 
     let dirty_mark = if state.dirty { " *" } else { "" };
     let path_hdr = format!("{}{}", state.path, dirty_mark);
-    let hdr_x = 348u64;
-    let hdr_w = cw.saturating_sub(hdr_x + 92).max(80);
+    let hdr_x = 398u64;
+    let hdr_w = cw.saturating_sub(hdr_x + 92).max(64);
     children.push(NODE_HEADING);
     nodes.push(node(
         NODE_HEADING,
@@ -289,28 +306,121 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         pal.btn_text,
     );
 
+    // Optional interactive Ctrl+F Find Bar (`y = 38..68`)
+    let mut doc_y = 46u64;
+    if state.find_open {
+        let fb_y = 38u64;
+        cmds.push(cmd_rect("fill_rect", 0, fb_y, cw, 30, pal.toolbar));
+        cmds.push(cmd_rect("fill_rect", 0, fb_y + 29, cw, 1, pal.border));
+        cmds.push(cmd_text(10, fb_y + 7, pal.text, "Find:"));
+        let find_w = cw.saturating_sub(212).max(120);
+        let count_x = 58 + find_w + 8;
+        let next_x = count_x + 52;
+        let close_x = next_x + 56;
+        let count_lbl = if state.find_matches.is_empty() {
+            String::from("0/0")
+        } else {
+            format!(
+                "{}/{}",
+                state.find_match_idx.min(state.find_matches.len() - 1) + 1,
+                state.find_matches.len()
+            )
+        };
+        children.push(NODE_FIND_INPUT);
+        nodes.push(node(
+            NODE_FIND_INPUT,
+            "text_input",
+            "EditorFindInput",
+            &count_lbl,
+            &state.find_query,
+            state.find_focused,
+            (58, fb_y + 3, find_w, 24),
+            &["focus", "click", "set_value", "submit"],
+            &[],
+        ));
+        cmds.push(cmd_rect("fill_rect", 58, fb_y + 3, find_w, 24, pal.input));
+        cmds.push(cmd_rect(
+            "border",
+            58,
+            fb_y + 3,
+            find_w,
+            24,
+            if state.find_focused {
+                0xFFF5_9E0B
+            } else {
+                pal.border
+            },
+        ));
+        cmds.push(cmd_text(
+            64,
+            fb_y + 7,
+            pal.text,
+            &fit_line(&state.find_query, find_w.saturating_sub(12)),
+        ));
+        cmds.push(cmd_text(count_x, fb_y + 7, pal.muted, &count_lbl));
+        push_btn(
+            &mut nodes,
+            &mut children,
+            &mut cmds,
+            NODE_BTN_FIND_NEXT,
+            "FindNext",
+            "Next",
+            (next_x, fb_y + 3, 50, 24),
+            pal.accent,
+            pal.border,
+            pal.btn_text,
+        );
+        push_btn(
+            &mut nodes,
+            &mut children,
+            &mut cmds,
+            NODE_BTN_FIND_CLOSE,
+            "FindClose",
+            "X",
+            (close_x, fb_y + 3, 28, 24),
+            pal.danger,
+            pal.border,
+            pal.btn_text,
+        );
+        doc_y = 74;
+    }
+
     // Document canvas
-    let doc_y = 46u64;
     let footer_h = 74u64;
-    let doc_h = ch.saturating_sub(doc_y + footer_h + 8).max(160);
+    let doc_h = ch.saturating_sub(doc_y + footer_h + 8).max(140);
     let doc_w = cw.saturating_sub(16);
     cmds.push(cmd_rect("fill_rect", 8, doc_y, doc_w, doc_h, pal.paper));
     cmds.push(cmd_rect("border", 8, doc_y, doc_w, doc_h, pal.border));
 
     let visible_slots = ((doc_h.saturating_sub(8)) / 22).min(MAX_VISIBLE_LINES as u64) as usize;
+    let has_scrollbar = state.lines.len() > visible_slots;
+    let text_area_w = if has_scrollbar {
+        doc_w.saturating_sub(14)
+    } else {
+        doc_w.saturating_sub(4)
+    };
+    let active_match_line = state.find_matches.get(state.find_match_idx).copied();
     let end = (state.scroll_top + visible_slots).min(state.lines.len());
     for (slot, line_idx) in (state.scroll_top..end).enumerate() {
         let ry = doc_y + 4 + (slot as u64) * 22;
         let selected = line_idx == state.active_line;
+        let is_match = state.find_open && state.find_matches.contains(&line_idx);
         if selected {
             cmds.push(cmd_rect(
                 "fill_rect",
                 10,
                 ry,
-                doc_w.saturating_sub(4),
+                text_area_w,
                 20,
                 pal.row_active,
             ));
+        } else if is_match {
+            let tint = if state.theme == "light" {
+                0xFFFE_F9C3
+            } else {
+                0xFF3B_2B12
+            };
+            cmds.push(cmd_rect("fill_rect", 10, ry, text_area_w, 20, tint));
         }
         let row_id = NODE_LINE_ROW_BASE + slot as u64;
         let line_text = &state.lines[line_idx];
@@ -322,7 +432,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             line_text,
             "",
             false,
-            (10, ry, doc_w.saturating_sub(4), 20),
+            (10, ry, text_area_w, 20),
             &["focus", "click"],
             &[],
         ));
@@ -332,11 +442,59 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             pal.gutter,
             &format!("{:02} |", line_idx + 1),
         ));
-        cmds.push(cmd_text(
-            52,
-            ry + 2,
-            pal.text,
-            &fit_line(line_text, doc_w.saturating_sub(52)),
+        let drawn_line = fit_line(line_text, text_area_w.saturating_sub(48));
+        cmds.push(cmd_text(52, ry + 2, pal.text, &drawn_line));
+        if state.find_open
+            && !state.find_query.is_empty()
+            && let Some(byte_off) = find_ascii_ci(&drawn_line, &state.find_query)
+        {
+            let match_end = (byte_off + state.find_query.len()).min(drawn_line.len());
+            let matched = &drawn_line[byte_off..match_end];
+            let col = drawn_line[..byte_off].chars().count() as u64;
+            let q_chars = matched.chars().count().max(1) as u64;
+            let hl_color = if active_match_line == Some(line_idx) {
+                0xFFFB_923C
+            } else {
+                0xFFFE_F08A
+            };
+            cmds.push(cmd_rect(
+                "fill_rect",
+                52 + col * 8,
+                ry + 2,
+                q_chars * 8,
+                16,
+                hl_color,
+            ));
+            cmds.push(cmd_text(52 + col * 8, ry + 2, 0xFF0F_172A, matched));
+        }
+    }
+
+    // Crisp right-edge visual scrollbar inside the document canvas when content exceeds viewport.
+    if has_scrollbar && doc_h > 24 {
+        let track_x = 8 + doc_w.saturating_sub(10);
+        let track_y = doc_y + 2;
+        let track_h = doc_h.saturating_sub(4);
+        cmds.push(cmd_rect(
+            "fill_rect",
+            track_x,
+            track_y,
+            8,
+            track_h,
+            pal.toolbar,
+        ));
+        let max_scroll = state.lines.len().saturating_sub(visible_slots).max(1) as u64;
+        let thumb_h = ((track_h * (visible_slots as u64)) / (state.lines.len() as u64))
+            .max(20)
+            .min(track_h);
+        let top_clamped = (state.scroll_top as u64).min(max_scroll);
+        let thumb_y = track_y + ((track_h.saturating_sub(thumb_h)) * top_clamped) / max_scroll;
+        cmds.push(cmd_rect(
+            "fill_rect",
+            track_x + 1,
+            thumb_y,
+            6,
+            thumb_h,
+            pal.accent,
         ));
     }
 
@@ -357,9 +515,9 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         "LineEditorInput",
         "",
         &state.edit_buf,
-        true,
+        !state.find_focused,
         (input_x, edit_y + 8, input_w, 28),
-        &["focus", "set_value", "submit"],
+        &["focus", "click", "set_value", "submit"],
         &[],
     ));
     cmds.push(cmd_rect(

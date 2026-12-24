@@ -261,6 +261,7 @@ pub struct FilesState {
     client_h: u32,
     cwd: String,
     entries: Vec<DirRow>,
+    dir_scroll: usize,
     preview_path: Option<String>,
     preview_lines: Vec<String>,
     snapshots: Vec<SnapRow>,
@@ -278,6 +279,7 @@ impl FilesState {
             client_h: client_h.max(140),
             cwd,
             entries: Vec::new(),
+            dir_scroll: 0,
             preview_path: None,
             preview_lines: Vec::new(),
             snapshots: Vec::new(),
@@ -378,6 +380,11 @@ impl FilesState {
         }
         parsed.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         self.entries = parsed;
+        let max_off = self
+            .entries
+            .len()
+            .saturating_sub(self.max_visible_entries());
+        self.dir_scroll = self.dir_scroll.min(max_off);
     }
 
     /// Refreshes CoW snapshots on `"/"` via `RBus` `snap.list`.
@@ -848,6 +855,21 @@ impl FilesState {
         self.context_menu.take().is_some()
     }
 
+    /// Adjusts directory listing scroll offset from a mouse-wheel `"scroll"` event.
+    pub fn handle_scroll(&mut self, delta: i32) -> bool {
+        let max_off = self
+            .entries
+            .len()
+            .saturating_sub(self.max_visible_entries());
+        let prev = self.dir_scroll;
+        if delta > 0 {
+            self.dir_scroll = self.dir_scroll.saturating_sub(2);
+        } else if delta < 0 {
+            self.dir_scroll = self.dir_scroll.saturating_add(2).min(max_off);
+        }
+        self.dir_scroll != prev
+    }
+
     /// Copies the currently selected file path (or working directory) to the desktop clipboard.
     pub fn handle_copy(&mut self, bus: &mut impl FilesBus) -> bool {
         let target = self
@@ -976,7 +998,11 @@ impl FilesState {
             .saturating_sub(bottom_y.saturating_add(6))
             .max(48);
 
-        let visible_entries = self.entries.len().min(self.max_visible_entries());
+        let max_vis = self.max_visible_entries();
+        let dir_scroll = self
+            .dir_scroll
+            .min(self.entries.len().saturating_sub(max_vis));
+        let visible_entries = self.entries.len().saturating_sub(dir_scroll).min(max_vis);
         let visible_preview = self.preview_lines.len().min(MAX_PREVIEW_LINES);
         let snaps = self.visible_snapshots();
 
@@ -990,8 +1016,8 @@ impl FilesState {
         if self.preview_path.is_some() {
             child_ids.push(Value::U64(NODE_OPEN_FILE));
         }
-        for idx in 0..visible_entries {
-            child_ids.push(Value::U64(NODE_ENTRY_BASE + idx as u64));
+        for slot in 0..visible_entries {
+            child_ids.push(Value::U64(NODE_ENTRY_BASE + (dir_scroll + slot) as u64));
         }
         for idx in 0..visible_preview {
             child_ids.push(Value::U64(NODE_PREVIEW_BASE + idx as u64));
@@ -1123,14 +1149,26 @@ impl FilesState {
         cmds.push(cmd_text(12, 42, TEXT_MUTED_COLOR, &files_hdr));
         cmds.push(cmd_fill_rect(6, 60, u64::from(left_w), 1, BORDER_COLOR));
 
-        let row_w = left_w.saturating_sub(8).max(40);
+        let has_dir_scrollbar = self.entries.len() > max_vis;
+        let row_w = if has_dir_scrollbar {
+            left_w.saturating_sub(16).max(40)
+        } else {
+            left_w.saturating_sub(8).max(40)
+        };
         let row_max_chars = (row_w.saturating_sub(22) / CHAR_WIDTH).max(6) as usize;
         if self.entries.is_empty() {
             let empty_dir = truncate_chars("(empty directory)", row_max_chars);
             cmds.push(cmd_text(14, 68, TEXT_MUTED_COLOR, &empty_dir));
         } else {
-            for (idx, entry) in self.entries.iter().take(visible_entries).enumerate() {
-                let row_y = 64 + (idx as u64) * u64::from(ROW_STRIDE);
+            for (slot, entry) in self
+                .entries
+                .iter()
+                .skip(dir_scroll)
+                .take(visible_entries)
+                .enumerate()
+            {
+                let idx = dir_scroll + slot;
+                let row_y = 64 + (slot as u64) * u64::from(ROW_STRIDE);
                 let label = if entry.is_dir {
                     format!("[DIR] {}", entry.name)
                 } else {
@@ -1184,6 +1222,31 @@ impl FilesState {
                 let drawn = truncate_chars(&label, row_max_chars);
                 cmds.push(cmd_text(27, row_y + 2, fg, &drawn));
             }
+        }
+        if has_dir_scrollbar && pane_h > 36 {
+            let track_x = 6 + u64::from(left_w.saturating_sub(9));
+            let track_y = 62u64;
+            let track_h = u64::from(pane_h.saturating_sub(26));
+            cmds.push(cmd_fill_rect(
+                track_x,
+                track_y,
+                7,
+                track_h,
+                TOOLBAR_BG_COLOR,
+            ));
+            let max_scroll = self.entries.len().saturating_sub(max_vis).max(1) as u64;
+            let thumb_h = ((track_h * (max_vis as u64)) / (self.entries.len() as u64))
+                .max(18)
+                .min(track_h);
+            let thumb_y =
+                track_y + ((track_h.saturating_sub(thumb_h)) * (dir_scroll as u64)) / max_scroll;
+            cmds.push(cmd_fill_rect(
+                track_x + 1,
+                thumb_y,
+                5,
+                thumb_h,
+                BTN_PRIMARY_BG_COLOR,
+            ));
         }
 
         // Right pane: file preview.
@@ -1853,6 +1916,11 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
             "click" => state.handle_click(node_id, bus),
             "context_menu" => state.handle_context_menu(node_id, arg),
             "clipboard_copy" => state.handle_copy(bus),
+            "scroll" => arg
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .is_some_and(|delta| state.handle_scroll(delta)),
             "shortcut" if arg == "ctrl+w" => {
                 close_files_window(window_id, bus);
                 break;

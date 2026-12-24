@@ -131,6 +131,20 @@ fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
     ])
 }
 
+fn cmd_text_scaled(x: u64, y: u64, color: u64, scale: u64, text: &str) -> Value {
+    Value::Map(vec![
+        (
+            String::from("kind"),
+            Value::Str(String::from("text_scaled")),
+        ),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("color"), Value::U64(color)),
+        (String::from("scale"), Value::U64(scale)),
+        (String::from("text"), Value::Str(String::from(text))),
+    ])
+}
+
 pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
     let cw = w.saturating_sub(4).max(600);
     let ch = h.saturating_sub(28).max(400);
@@ -142,10 +156,10 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
     let mut children = Vec::new();
     let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
 
-    // Top bar: Title + Tabs + Refresh
-    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 44, pal.card));
-    cmds.push(cmd_rect("fill_rect", 0, 43, cw, 1, pal.border));
-    cmds.push(cmd_text(pad, 14, pal.text, "RusticOS App Store"));
+    // Top bar: 2x AA Scaled Title + Tabs + Refresh
+    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 46, pal.card));
+    cmds.push(cmd_rect("fill_rect", 0, 45, cw, 1, pal.border));
+    cmds.push(cmd_text_scaled(pad, 7, pal.text, 2, "App Store"));
     children.push(NODE_HEADING);
     nodes.push(node(
         NODE_HEADING,
@@ -154,7 +168,7 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
         "RusticOS App Store",
         "",
         false,
-        (pad, 10, 170, 24),
+        (pad, 6, 160, 32),
         &[],
         &[],
     ));

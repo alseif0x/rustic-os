@@ -836,6 +836,31 @@ impl TermState {
         let cursor_x = input_x + (self.input_buf.chars().count() as u64) * u64::from(CHAR_WIDTH);
         cmds.push(cmd_text(cursor_x, prompt_y, CURSOR_COLOR, "_"));
 
+        // Crisp right-edge visual scrollbar whenever scrollback exceeds visible rows.
+        let cap = self.max_visible_lines();
+        if self.output_lines.len() > cap && self.client_w > 24 && self.client_h > HEADER_HEIGHT + 24
+        {
+            let track_x = u64::from(self.client_w.saturating_sub(9));
+            let track_y = u64::from(HEADER_HEIGHT + 3);
+            let track_h = u64::from(self.client_h.saturating_sub(HEADER_HEIGHT + 6));
+            cmds.push(cmd_fill_rect(track_x, track_y, 7, track_h, HEADER_BG_COLOR));
+            let max_off = self.output_lines.len().saturating_sub(cap).max(1) as u64;
+            let off = (self.scroll_offset.min(max_off as usize)) as u64;
+            let thumb_h = ((track_h * (cap as u64)) / (self.output_lines.len() as u64))
+                .max(18)
+                .min(track_h);
+            // scroll_offset == 0 means pinned at bottom; max_off means top of history.
+            let pos_from_top = max_off.saturating_sub(off);
+            let thumb_y = track_y + ((track_h.saturating_sub(thumb_h)) * pos_from_top) / max_off;
+            cmds.push(cmd_fill_rect(
+                track_x + 1,
+                thumb_y,
+                5,
+                thumb_h,
+                DIVIDER_COLOR,
+            ));
+        }
+
         (nodes, cmds)
     }
 }

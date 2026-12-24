@@ -18,6 +18,10 @@ pub const NODE_BTN_PAGE_DOWN: u64 = 8;
 pub const NODE_LINE_INPUT: u64 = 9;
 pub const NODE_BTN_APPLY: u64 = 10;
 pub const NODE_STATUS: u64 = 11;
+pub const NODE_BTN_FIND: u64 = 12;
+pub const NODE_FIND_INPUT: u64 = 13;
+pub const NODE_BTN_FIND_NEXT: u64 = 14;
+pub const NODE_BTN_FIND_CLOSE: u64 = 15;
 pub const NODE_LINE_ROW_BASE: u64 = 40;
 pub const MAX_VISIBLE_LINES: usize = 16;
 
@@ -84,6 +88,11 @@ pub struct EditorState {
     pub file_version: Option<u64>,
     pub status_line: String,
     pub status_is_error: bool,
+    pub find_open: bool,
+    pub find_focused: bool,
+    pub find_query: String,
+    pub find_matches: Vec<usize>,
+    pub find_match_idx: usize,
 }
 
 impl EditorState {
@@ -97,9 +106,57 @@ impl EditorState {
             edit_buf: String::new(),
             dirty: false,
             file_version: None,
-            status_line: String::from("Ready — select a line to edit and press Enter or Save"),
+            status_line: String::from(
+                "Ready — select a line to edit | Ctrl+F: Find | Ctrl+S: Save",
+            ),
             status_is_error: false,
+            find_open: false,
+            find_focused: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_match_idx: 0,
         }
+    }
+
+    pub fn recompute_find_matches(&mut self, jump_to_first: bool) {
+        self.find_matches.clear();
+        let q = self.find_query.as_str();
+        if !q.is_empty() {
+            for (idx, line) in self.lines.iter().enumerate() {
+                if find_ascii_ci(line, q).is_some() {
+                    self.find_matches.push(idx);
+                }
+            }
+        }
+        if self.find_matches.is_empty() {
+            self.find_match_idx = 0;
+        } else if jump_to_first || self.find_match_idx >= self.find_matches.len() {
+            self.find_match_idx = 0;
+            self.jump_to_current_match();
+        }
+    }
+
+    pub fn jump_to_current_match(&mut self) {
+        if let Some(&line_idx) = self.find_matches.get(self.find_match_idx) {
+            self.commit_edit_buf();
+            self.active_line = line_idx;
+            let visible = MAX_VISIBLE_LINES.saturating_sub(3).max(4);
+            if line_idx < self.scroll_top {
+                self.scroll_top = line_idx;
+            } else if line_idx >= self.scroll_top + visible {
+                self.scroll_top = line_idx.saturating_sub(visible / 2);
+            }
+            self.sync_edit_buf();
+        }
+    }
+
+    pub fn advance_find_match(&mut self) {
+        if self.find_matches.is_empty() {
+            self.recompute_find_matches(true);
+            return;
+        }
+        self.find_match_idx = (self.find_match_idx + 1) % self.find_matches.len();
+        self.jump_to_current_match();
     }
 
     fn sync_edit_buf(&mut self) {
@@ -128,6 +185,23 @@ impl EditorState {
         }
         out
     }
+}
+
+/// Finds the byte offset of the first ASCII case-insensitive occurrence of `needle` in `haystack`.
+pub fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
 }
 
 fn rbus_req(
@@ -407,13 +481,43 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
             }
 
             match (node_id, action) {
+                (NODE_LINE_INPUT, "focus") | (NODE_LINE_INPUT, "click") => {
+                    state.find_focused = false;
+                }
+                (NODE_FIND_INPUT, "focus") | (NODE_FIND_INPUT, "click") => {
+                    state.find_focused = true;
+                }
+                (NODE_BTN_FIND, "click") => {
+                    state.find_open = !state.find_open;
+                    state.find_focused = state.find_open;
+                    if state.find_open {
+                        state.recompute_find_matches(true);
+                    }
+                }
+                (NODE_FIND_INPUT, "set_value") => {
+                    state.find_open = true;
+                    state.find_focused = true;
+                    state.find_query = String::from(arg);
+                    state.recompute_find_matches(true);
+                }
+                (NODE_FIND_INPUT, "submit") | (NODE_BTN_FIND_NEXT, "click") => {
+                    state.advance_find_match();
+                }
+                (NODE_BTN_FIND_CLOSE, "click") => {
+                    state.find_open = false;
+                    state.find_focused = false;
+                }
                 (NODE_LINE_INPUT, "set_value") => {
+                    state.find_focused = false;
                     state.edit_buf = String::from(arg);
                     if let Some(line) = state.lines.get_mut(state.active_line)
                         && *line != state.edit_buf
                     {
                         *line = state.edit_buf.clone();
                         state.dirty = true;
+                    }
+                    if state.find_open {
+                        state.recompute_find_matches(false);
                     }
                 }
                 (NODE_LINE_INPUT, "submit") | (NODE_BTN_APPLY, "click") => {
@@ -475,6 +579,14 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                         state.active_line = target;
                         state.sync_edit_buf();
                     }
+                }
+                (_, "shortcut") if arg == "ctrl+f" => {
+                    state.find_open = true;
+                    state.find_focused = true;
+                    state.recompute_find_matches(true);
+                    state.status_is_error = false;
+                    state.status_line =
+                        String::from("Find in file — type query and press Enter/Next");
                 }
                 (_, "shortcut") if arg == "ctrl+s" => {
                     save_file(bus, &mut state);
@@ -715,5 +827,35 @@ mod tests {
         assert_eq!(bus.version, 2);
         assert_eq!(bus.content, "Alpha\nBeta + pasted\n");
         assert!(bus.closed);
+    }
+
+    #[test]
+    fn editor_ctrl_f_searches_highlights_jumps_and_closes() {
+        let mut bus = MockEditorBus {
+            content: String::from(
+                "Header\nAlpha target\nFiller 1\nFiller 2\nFiller 3\nFiller 4\nFiller 5\nFiller 6\nFiller 7\nFiller 8\nFiller 9\nFiller 10\nFiller 11\nFiller 12\nFiller 13\nFiller 14\nBottom TARGET line\n",
+            ),
+            version: 1,
+            snapped: false,
+            clipboard: String::new(),
+            closed: false,
+            events: VecDeque::from(vec![
+                (0, "shortcut", "ctrl+f"),
+                (NODE_FIND_INPUT, "set_value", "target"),
+                (NODE_BTN_FIND_NEXT, "click", ""),
+                (NODE_LINE_INPUT, "set_value", "Bottom TARGET edited"),
+                (NODE_BTN_FIND_CLOSE, "click", ""),
+                (0, "shortcut", "ctrl+s"),
+                (0, "close", ""),
+            ]),
+        };
+        let cfg = EditorConfig {
+            path: String::from("/work/long.txt"),
+            ..EditorConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert_eq!(bus.version, 2);
+        assert!(bus.content.contains("Bottom TARGET edited"));
+        assert!(bus.content.contains("Alpha target"));
     }
 }
