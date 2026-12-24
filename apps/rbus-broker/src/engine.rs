@@ -217,6 +217,54 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 required_action: ActionMask::READ,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("tar_create"),
+                description: String::from(
+                    "Compress a file or directory into a POSIX USTAR .tar.gz archive",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param(
+                        "path",
+                        ParamType::Str,
+                        true,
+                        "Destination .tar.gz archive path",
+                    ),
+                    param(
+                        "source",
+                        ParamType::Str,
+                        true,
+                        "Source file or directory path to archive",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("tar_extract"),
+                description: String::from(
+                    "Extract a POSIX USTAR .tar.gz archive safely into a destination directory",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param(
+                        "path",
+                        ParamType::Str,
+                        true,
+                        "Destination extraction directory path",
+                    ),
+                    param(
+                        "archive",
+                        ParamType::Str,
+                        true,
+                        "Source .tar.gz archive path",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("tar_list"),
+                description: String::from("List entries inside a POSIX USTAR .tar.gz archive"),
+                required_action: ActionMask::READ,
+                params: vec![param("path", ParamType::Str, true, "Archive .tar.gz path")],
+            },
         ],
     });
 
@@ -918,7 +966,26 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     "Admin: update right-side taskbar clock/user/vault status text",
                 ),
                 required_action: ActionMask::ADMIN,
-                params: vec![param("text", ParamType::Str, true, "Status bar text")],
+                params: vec![
+                    param("text", ParamType::Str, true, "Status bar text"),
+                    param("volume", ParamType::U64, false, "Optional live volume 0..100"),
+                    param("year", ParamType::U64, false, "Optional local calendar year"),
+                    param("month", ParamType::U64, false, "Optional local calendar month"),
+                    param("day", ParamType::U64, false, "Optional local calendar day"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("screenshot"),
+                description: String::from(
+                    "Capture the live desktop framebuffer to a standard PNG file in VFS",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![param(
+                    "path",
+                    ParamType::Str,
+                    false,
+                    "Optional destination PNG path (defaults to /home/<user>/Pictures/screenshot-N.png)",
+                )],
             },
         ],
     });
@@ -1090,7 +1157,7 @@ struct ApprovalRecord {
 pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) fs: F,
     schema: SchemaRegistry,
-    authority: AuthorityTable,
+    pub(crate) authority: AuthorityTable,
     audit: AuditLog,
     pub(crate) versions: BTreeMap<String, u64>,
     idempotency: Vec<IdempotencyEntry>,
@@ -1664,6 +1731,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
             ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
             ("vfs", "vault_status") => self.exec_vfs_vault_status(),
+            ("vfs", "tar_create") => self.exec_vfs_tar_create(caller, &raw_path, req, tick),
+            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(caller, &raw_path, req, tick),
+            ("vfs", "tar_list") => self.exec_vfs_tar_list(&raw_path),
             ("snap", "create") => self.exec_snap_create(&raw_path, req),
             ("snap", "list") => self.exec_snap_list(&raw_path),
             ("snap", "diff") => self.exec_snap_diff(&raw_path, req),
@@ -1717,6 +1787,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "theme") => self.exec_ui_theme(req),
             ("ui", "notify") => self.exec_ui_notify(req),
             ("ui", "status_bar") => self.exec_ui_status_bar(req),
+            ("ui", "screenshot") => self.exec_ui_screenshot(caller, req, tick),
             ("keyring", "set") => self.exec_keyring_set(req),
             ("keyring", "get") => self.exec_keyring_get(req),
             ("keyring", "list") => self.exec_keyring_list(req),
@@ -5412,6 +5483,9 @@ mod tests {
                 "vault_unlock",
                 "vault_lock",
                 "vault_status",
+                "tar_create",
+                "tar_extract",
+                "tar_list",
             ]
         );
 
@@ -5500,6 +5574,7 @@ mod tests {
                 "theme",
                 "notify",
                 "status_bar",
+                "screenshot",
             ]
         );
 
@@ -6599,6 +6674,10 @@ mod tests {
             }
             self.blits += 1;
             Ok(self.blits)
+        }
+
+        fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
+            Ok((640, 400, b"\x89PNG\r\n\x1a\nmock-png".to_vec()))
         }
 
         fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
@@ -8238,5 +8317,136 @@ mod tests {
         assert_eq!(r2.status, 200);
         assert_eq!(r2.body, b"ok-v6:v6only.rustic.test:/dual");
         assert_eq!(net.v6_calls.len(), 2);
+    }
+
+    #[test]
+    fn m44_tar_gz_roundtrip_scope_denial_and_screenshot_save() {
+        let mut engine = seeded_engine();
+        engine.attach_ui(Box::new(MockUi::new()));
+        engine.fs.mkdir("/work/pkgdir").unwrap();
+        engine
+            .fs
+            .write_file("/work/pkgdir/hello.txt", b"Hello M44 tar.gz!\n", false)
+            .unwrap();
+
+        // 1. Admin creates /work/bundle.tar.gz from /work/pkgdir.
+        let cr = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("vfs"),
+                action: String::from("tar_create"),
+                resource: String::from("/work/bundle.tar.gz"),
+                args: vec![(
+                    String::from("source"),
+                    Value::Str(String::from("/work/pkgdir")),
+                )],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            10,
+        );
+        assert_eq!(cr.status, Ok(()));
+        assert_eq!(cr.payload.get("entries").and_then(Value::as_u64), Some(2));
+
+        // 2. List archive entries.
+        let ls = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("vfs"),
+                action: String::from("tar_list"),
+                resource: String::from("/work/bundle.tar.gz"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            11,
+        );
+        assert_eq!(ls.status, Ok(()));
+        assert_eq!(ls.payload.get("count").and_then(Value::as_u64), Some(2));
+
+        // 3. Extract into /work/out and verify content matches verbatim.
+        let ex = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("vfs"),
+                action: String::from("tar_extract"),
+                resource: String::from("/work/out"),
+                args: vec![(
+                    String::from("archive"),
+                    Value::Str(String::from("/work/bundle.tar.gz")),
+                )],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            12,
+        );
+        assert_eq!(ex.status, Ok(()));
+        assert_eq!(ex.payload.get("files").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            engine.fs.read_file("/work/out/pkgdir/hello.txt").unwrap(),
+            b"Hello M44 tar.gz!\n"
+        );
+
+        // 4. Non-admin with grant ONLY on /work/out cannot archive unauthorized /work/pkgdir.
+        let _ = engine.handle_grant_issue(
+            ADMIN,
+            GrantIssuePayload {
+                subject: AGENT.subject,
+                scope: ResourceScope::workspace("/work/out").unwrap(),
+                actions: ActionMask::READ | ActionMask::WRITE,
+                autonomy: AutonomyMode::Delegated,
+                confirmation: ConfirmationPolicy::None,
+                expires_tick: Some(50_000),
+                snapshot_name: None,
+            },
+            13,
+        );
+        let denied = engine.handle_call(
+            AGENT,
+            &CallRequest {
+                service: String::from("vfs"),
+                action: String::from("tar_create"),
+                resource: String::from("/work/out/stolen.tar.gz"),
+                args: vec![(
+                    String::from("source"),
+                    Value::Str(String::from("/work/pkgdir")),
+                )],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            14,
+        );
+        assert_eq!(denied.status, Err(RBusError::Denied));
+
+        // 5. ui.screenshot saves auto-numbered PNGs under /home/user/Pictures/screenshot-1.png.
+        let shot = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("ui"),
+                action: String::from("screenshot"),
+                resource: String::from("service:ui"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            15,
+        );
+        assert_eq!(shot.status, Ok(()));
+        assert_eq!(
+            shot.payload.get("path").and_then(Value::as_str),
+            Some("/home/user/Pictures/screenshot-1.png")
+        );
+        assert_eq!(
+            engine
+                .fs
+                .read_file("/home/user/Pictures/screenshot-1.png")
+                .unwrap(),
+            b"\x89PNG\r\n\x1a\nmock-png"
+        );
     }
 }

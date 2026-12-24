@@ -7,8 +7,8 @@ use crate::error::WebError;
 use crate::jpeg::{decode_jpeg, is_jpeg};
 use crate::png::{decode_png, is_png};
 
-/// Maximum permitted image width or height in pixels (`512x512`).
-pub const MAX_IMAGE_DIM: u32 = 512;
+/// Maximum permitted image width or height in pixels (`1920x1920`, supporting FullHD screenshots).
+pub const MAX_IMAGE_DIM: u32 = 1920;
 
 /// Decoded image stored as row-major `0xAARRGGBB` pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]

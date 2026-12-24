@@ -11,6 +11,7 @@ pub mod color;
 pub mod compositor;
 pub mod font;
 pub mod input;
+pub mod png_enc;
 pub mod ps2;
 pub mod semantic;
 pub mod surface;
@@ -29,10 +30,11 @@ pub use font::{
 };
 pub use input::{
     ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, DeadKey, EV_ABS,
-    EV_KEY, EV_REL, EV_SYN, InputEvent, KEY_PAGEDOWN, KEY_PAGEUP, KeyKind, Keymap, Modifiers,
-    MouseButton, PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor,
+    EV_KEY, EV_REL, EV_SYN, InputEvent, KEY_PAGEDOWN, KEY_PAGEUP, KEY_SYSRQ, KeyKind, Keymap,
+    Modifiers, MouseButton, PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor,
     evdev_key_to_kind, translate_key,
 };
+pub use png_enc::{encode_rgb_png, encode_surface_png};
 pub use ps2::{Ps2Decoder, Ps2MouseDecoder, Ps2MousePacket};
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};

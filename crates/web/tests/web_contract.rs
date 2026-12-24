@@ -580,7 +580,7 @@ fn safety_js_budget_malformed_images_and_deep_html() {
         Err(WebError::InvalidImage(_))
     ));
     assert_eq!(
-        decode_image(b"P6\n513 1\n255\n"),
+        decode_image(b"P6\n1921 1\n255\n"),
         Err(WebError::ImageTooLarge)
     );
     assert!(matches!(

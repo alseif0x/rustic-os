@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod ai_ops;
+pub mod archive_ops;
 pub mod audio_client;
 pub mod branch;
 pub mod engine;

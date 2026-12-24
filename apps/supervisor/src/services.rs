@@ -126,6 +126,7 @@ struct DesktopSessionState {
     cpu_usage_pct: u64,
     prev_proc_ticks: alloc::collections::BTreeMap<u64, u64>,
     last_proc_cpu_pct: alloc::collections::BTreeMap<u64, u64>,
+    last_unmuted_volume: u64,
 }
 
 enum LaunchOutcome {
@@ -4408,7 +4409,7 @@ fn update_taskbar_status(
         .unwrap_or(0);
 
     let wall_ns = runtime::time_wall_ns();
-    let clock_hhmm = if wall_ns > 0 {
+    let (clock_hhmm, cal_ymd) = if wall_ns > 0 {
         let base_secs = wall_ns / rustic_sdk::time::NANOS_PER_SEC;
         let synced_secs = if ntp_offset_secs >= 0 {
             base_secs.saturating_add(ntp_offset_secs as u64)
@@ -4421,9 +4422,12 @@ fn update_taskbar_status(
             synced_secs.saturating_sub(tz_offset_min.unsigned_abs() * 60)
         };
         let dt = rustic_sdk::time::unix_secs_to_utc(local_secs);
-        format!("{:02}:{:02}", dt.hour, dt.minute)
+        (
+            format!("{:02}:{:02}", dt.hour, dt.minute),
+            Some((u64::from(dt.year), u64::from(dt.month), u64::from(dt.day))),
+        )
     } else {
-        String::from("--:--")
+        (String::from("--:--"), None)
     };
 
     let km_tag = if keymap == "es" { "ES" } else { "US" };
@@ -4445,11 +4449,20 @@ fn update_taskbar_status(
         return;
     }
 
+    let mut status_args = vec![
+        (String::from("text"), Value::Str(status.clone())),
+        (String::from("volume"), Value::U64(volume.min(100))),
+    ];
+    if let Some((y, m, d)) = cal_ymd {
+        status_args.push((String::from("year"), Value::U64(y)));
+        status_args.push((String::from("month"), Value::U64(m)));
+        status_args.push((String::from("day"), Value::U64(d)));
+    }
     let set_req = CallRequest {
         service: String::from("ui"),
         action: String::from("status_bar"),
         resource: String::from("service:ui"),
-        args: vec![(String::from("text"), Value::Str(status.clone()))],
+        args: status_args,
         expected_version: None,
         idempotency_key: None,
         confirmed: false,
@@ -5032,7 +5045,7 @@ fn poll_and_launch_gui_app(
             let _ = rbus.client.call(&set_req);
             update_taskbar_status(rbus, desktop_session, true);
         }
-        "volume" => {
+        "volume" | "vol_up" | "vol_down" | "vol_mute" => {
             let cur_req = CallRequest {
                 service: String::from("audio"),
                 action: String::from("volume"),
@@ -5048,13 +5061,34 @@ fn poll_and_launch_gui_app(
                 .ok()
                 .and_then(|r| r.payload.get("volume").and_then(Value::as_u64))
                 .unwrap_or(80);
-            let next = if cur >= 75 {
-                50
-            } else if cur >= 25 {
-                0
-            } else {
-                100
+            let next = match app {
+                "vol_up" => cur.saturating_add(10).min(100),
+                "vol_down" => cur.saturating_sub(10),
+                "vol_mute" => {
+                    if cur == 0 {
+                        if desktop_session.last_unmuted_volume > 0 {
+                            desktop_session.last_unmuted_volume
+                        } else {
+                            80
+                        }
+                    } else {
+                        desktop_session.last_unmuted_volume = cur;
+                        0
+                    }
+                }
+                _ => {
+                    if cur >= 75 {
+                        50
+                    } else if cur >= 25 {
+                        0
+                    } else {
+                        100
+                    }
+                }
             };
+            if next > 0 {
+                desktop_session.last_unmuted_volume = next;
+            }
             let set_req = CallRequest {
                 service: String::from("audio"),
                 action: String::from("volume"),
@@ -5066,6 +5100,18 @@ fn poll_and_launch_gui_app(
             };
             let _ = rbus.client.call(&set_req);
             update_taskbar_status(rbus, desktop_session, true);
+        }
+        "screenshot" => {
+            let shot_req = CallRequest {
+                service: String::from("ui"),
+                action: String::from("screenshot"),
+                resource: String::from("service:ui"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let _ = rbus.client.call(&shot_req);
         }
         "eject_usb" => {
             eject_usb_drive(vfs, rbus, desktop_session);

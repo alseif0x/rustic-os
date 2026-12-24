@@ -254,6 +254,46 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             out.extend_from_slice(format!("theme={theme} blits={blits}\n").as_bytes());
             Ok(())
         }
+        "screenshot" => {
+            if rest.len() > 1 {
+                return Err(String::from("usage: ui screenshot [path.png]"));
+            }
+            let call_args = if let Some(path) = rest.first() {
+                vec![(String::from("path"), Value::Str(path.clone()))]
+            } else {
+                Vec::new()
+            };
+            let resp = rbus
+                .call(&ui_request("screenshot", call_args))
+                .map_err(|e| format!("ui screenshot: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("ui screenshot: {}", ui_error_detail(&resp, err)));
+            }
+            let path = resp
+                .payload
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let w = resp
+                .payload
+                .get("width")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let h = resp
+                .payload
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let bytes = resp
+                .payload
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.extend_from_slice(
+                format!("screenshot saved path={path} size={w}x{h} bytes={bytes}\n").as_bytes(),
+            );
+            Ok(())
+        }
         "notify" => {
             let (title, body) = match rest.len() {
                 0 => (String::new(), String::new()),
@@ -1338,6 +1378,120 @@ pub fn cmd_driver(
 }
 
 /// Prints live SMP CPU utilization, RAM summary, and per-process CPU% telemetry (`top`).
+/// `tar cfz <archive.tar.gz> <source>` | `tar xfz <archive.tar.gz> [dest]` | `tar tfz <archive.tar.gz>`.
+pub fn cmd_tar(
+    cwd: &str,
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err(String::from(
+            "usage: tar cfz <archive.tar.gz> <source> | tar xfz <archive.tar.gz> [dest] | tar tfz <archive.tar.gz>",
+        ));
+    }
+    require_rbus(rbus)?;
+    let flags = args[0].trim_start_matches('-');
+    let archive = resolve_path(cwd, &args[1]).map_err(|e| format!("tar: {e:?}"))?;
+    if flags.contains('c') {
+        if args.len() != 3 {
+            return Err(String::from("usage: tar cfz <archive.tar.gz> <source>"));
+        }
+        let source = resolve_path(cwd, &args[2]).map_err(|e| format!("tar: {e:?}"))?;
+        let resp = call_service(
+            rbus,
+            "vfs",
+            "tar_create",
+            &archive,
+            vec![
+                (String::from("path"), Value::Str(archive.clone())),
+                (String::from("source"), Value::Str(source)),
+            ],
+        )?;
+        let entries = resp
+            .payload
+            .get("entries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let bytes = resp
+            .payload
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        out.extend_from_slice(
+            format!("tar created archive={archive} entries={entries} bytes={bytes}\n").as_bytes(),
+        );
+        Ok(())
+    } else if flags.contains('x') {
+        if args.len() > 3 {
+            return Err(String::from("usage: tar xfz <archive.tar.gz> [dest]"));
+        }
+        let dest = if args.len() == 3 {
+            resolve_path(cwd, &args[2]).map_err(|e| format!("tar: {e:?}"))?
+        } else {
+            String::from(cwd)
+        };
+        let resp = call_service(
+            rbus,
+            "vfs",
+            "tar_extract",
+            &dest,
+            vec![
+                (String::from("path"), Value::Str(dest.clone())),
+                (String::from("archive"), Value::Str(archive)),
+            ],
+        )?;
+        let files = resp
+            .payload
+            .get("files")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let dirs = resp
+            .payload
+            .get("dirs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let bytes = resp
+            .payload
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        out.extend_from_slice(
+            format!("tar extracted dest={dest} files={files} dirs={dirs} bytes={bytes}\n")
+                .as_bytes(),
+        );
+        Ok(())
+    } else if flags.contains('t') {
+        if args.len() != 2 {
+            return Err(String::from("usage: tar tfz <archive.tar.gz>"));
+        }
+        let resp = call_service(
+            rbus,
+            "vfs",
+            "tar_list",
+            &archive,
+            vec![(String::from("path"), Value::Str(archive.clone()))],
+        )?;
+        if let Some(Value::List(items)) = resp.payload.get("entries") {
+            for item in items {
+                let p = item.get("path").and_then(Value::as_str).unwrap_or("");
+                let k = item.get("kind").and_then(Value::as_str).unwrap_or("file");
+                let sz = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+                if k == "dir" {
+                    out.extend_from_slice(format!("d {p}/\n").as_bytes());
+                } else {
+                    out.extend_from_slice(format!("f {p} ({sz} B)\n").as_bytes());
+                }
+            }
+        }
+        Ok(())
+    } else {
+        Err(String::from(
+            "usage: tar cfz <archive.tar.gz> <source> | tar xfz <archive.tar.gz> [dest] | tar tfz <archive.tar.gz>",
+        ))
+    }
+}
+
 pub fn cmd_top(
     args: &[String],
     rbus: &mut impl ShellRBus,
