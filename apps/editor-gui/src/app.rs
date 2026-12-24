@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure `#![no_std]` state machine and `RBus` controller for `/bin/editor-gui.elf`.
+//! Pure `#![no_std]` IDE multi-tab state machine and `RBus` controller for `/bin/editor-gui.elf`.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 
+use crate::highlight::Language;
 use crate::scene::build_scene;
 
 pub const NODE_WINDOW: u64 = 0;
@@ -22,7 +23,15 @@ pub const NODE_BTN_FIND: u64 = 12;
 pub const NODE_FIND_INPUT: u64 = 13;
 pub const NODE_BTN_FIND_NEXT: u64 = 14;
 pub const NODE_BTN_FIND_CLOSE: u64 = 15;
+pub const NODE_BTN_NEW_TAB: u64 = 16;
+pub const NODE_OPEN_INPUT: u64 = 17;
+pub const NODE_BTN_OPEN_GO: u64 = 18;
+pub const NODE_BTN_OPEN_CANCEL: u64 = 19;
+pub const NODE_IDE_META: u64 = 20;
+pub const NODE_TAB_BASE: u64 = 22;
+pub const NODE_TAB_CLOSE_BASE: u64 = 30;
 pub const NODE_LINE_ROW_BASE: u64 = 40;
+pub const MAX_TABS: usize = 5;
 pub const MAX_VISIBLE_LINES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +41,7 @@ pub struct EditorConfig {
     pub w: u64,
     pub h: u64,
     pub path: String,
+    pub extra_paths: Vec<String>,
     pub max_idle_polls: u64,
 }
 
@@ -43,6 +53,7 @@ impl Default for EditorConfig {
             w: 660,
             h: 460,
             path: String::from("/work/notes.txt"),
+            extra_paths: Vec::new(),
             max_idle_polls: 0,
         }
     }
@@ -55,6 +66,18 @@ impl EditorConfig {
             if let Some((k, v)) = tok.split_once('=') {
                 if k == "path" && v.starts_with('/') && !v.contains("..") {
                     cfg.path = String::from(v);
+                } else if k == "paths" {
+                    let mut first = true;
+                    for p in v.split(',') {
+                        if p.starts_with('/') && !p.contains("..") {
+                            if first {
+                                cfg.path = String::from(p);
+                                first = false;
+                            } else if cfg.extra_paths.len() + 1 < MAX_TABS {
+                                cfg.extra_paths.push(String::from(p));
+                            }
+                        }
+                    }
                 } else if let Ok(n) = v.parse::<u64>() {
                     match k {
                         "win_x" => cfg.x = n,
@@ -76,9 +99,9 @@ pub trait EditorBus {
     fn sleep_briefly(&mut self);
 }
 
+/// One open file buffer inside the multi-tab IDE editor.
 #[derive(Clone, Debug)]
-pub struct EditorState {
-    pub theme: String,
+pub struct EditorTab {
     pub path: String,
     pub lines: Vec<String>,
     pub active_line: usize,
@@ -86,19 +109,11 @@ pub struct EditorState {
     pub edit_buf: String,
     pub dirty: bool,
     pub file_version: Option<u64>,
-    pub status_line: String,
-    pub status_is_error: bool,
-    pub find_open: bool,
-    pub find_focused: bool,
-    pub find_query: String,
-    pub find_matches: Vec<usize>,
-    pub find_match_idx: usize,
 }
 
-impl EditorState {
-    fn new(path: String) -> Self {
+impl EditorTab {
+    pub fn new(path: String) -> Self {
         Self {
-            theme: String::from("dark"),
             path,
             lines: vec![String::new()],
             active_line: 0,
@@ -106,8 +121,71 @@ impl EditorState {
             edit_buf: String::new(),
             dirty: false,
             file_version: None,
+        }
+    }
+
+    pub fn language(&self) -> Language {
+        Language::from_path(&self.path)
+    }
+
+    pub fn file_name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    pub fn sync_edit_buf(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.active_line = self.active_line.min(self.lines.len() - 1);
+        self.edit_buf = self.lines[self.active_line].clone();
+    }
+
+    pub fn commit_edit_buf(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        let idx = self.active_line.min(self.lines.len() - 1);
+        if self.lines[idx] != self.edit_buf {
+            self.lines[idx] = self.edit_buf.clone();
+            self.dirty = true;
+        }
+    }
+
+    pub fn serialize_document(&self) -> String {
+        let mut out = self.lines.join("\n");
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EditorState {
+    pub theme: String,
+    pub tabs: Vec<EditorTab>,
+    pub active_tab: usize,
+    pub status_line: String,
+    pub status_is_error: bool,
+    pub find_open: bool,
+    pub find_focused: bool,
+    pub find_query: String,
+    pub find_matches: Vec<usize>,
+    pub find_match_idx: usize,
+    pub open_bar_open: bool,
+    pub open_bar_focused: bool,
+    pub open_path_buf: String,
+}
+
+impl EditorState {
+    fn new(path: String) -> Self {
+        let parent = parent_dir(&path);
+        Self {
+            theme: String::from("dark"),
+            tabs: vec![EditorTab::new(path)],
+            active_tab: 0,
             status_line: String::from(
-                "Ready — select a line to edit | Ctrl+F: Find | Ctrl+S: Save",
+                "Ready — select a line to edit | Ctrl+T: Open Tab | Ctrl+F: Find | Ctrl+S: Save",
             ),
             status_is_error: false,
             find_open: false,
@@ -115,18 +193,44 @@ impl EditorState {
             find_query: String::new(),
             find_matches: Vec::new(),
             find_match_idx: 0,
+            open_bar_open: false,
+            open_bar_focused: false,
+            open_path_buf: parent,
         }
+    }
+
+    pub fn tab(&self) -> &EditorTab {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &self.tabs[idx]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut EditorTab {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &mut self.tabs[idx]
+    }
+
+    pub fn ide_meta_line(&self) -> String {
+        let t = self.tab();
+        let ln = t.active_line + 1;
+        let col = t.edit_buf.chars().count() + 1;
+        format!(
+            "Ln {ln}, Col {col} | {} | UTF-8",
+            t.language().display_name()
+        )
     }
 
     pub fn recompute_find_matches(&mut self, jump_to_first: bool) {
         self.find_matches.clear();
-        let q = self.find_query.as_str();
+        let q = self.find_query.clone();
         if !q.is_empty() {
-            for (idx, line) in self.lines.iter().enumerate() {
-                if find_ascii_ci(line, q).is_some() {
-                    self.find_matches.push(idx);
-                }
-            }
+            let matches: Vec<usize> = self
+                .tab()
+                .lines
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, line)| find_ascii_ci(line, &q).map(|_| idx))
+                .collect();
+            self.find_matches = matches;
         }
         if self.find_matches.is_empty() {
             self.find_match_idx = 0;
@@ -138,15 +242,16 @@ impl EditorState {
 
     pub fn jump_to_current_match(&mut self) {
         if let Some(&line_idx) = self.find_matches.get(self.find_match_idx) {
-            self.commit_edit_buf();
-            self.active_line = line_idx;
-            let visible = MAX_VISIBLE_LINES.saturating_sub(3).max(4);
-            if line_idx < self.scroll_top {
-                self.scroll_top = line_idx;
-            } else if line_idx >= self.scroll_top + visible {
-                self.scroll_top = line_idx.saturating_sub(visible / 2);
+            let tab = self.tab_mut();
+            tab.commit_edit_buf();
+            tab.active_line = line_idx;
+            let visible = MAX_VISIBLE_LINES.saturating_sub(4).max(4);
+            if line_idx < tab.scroll_top {
+                tab.scroll_top = line_idx;
+            } else if line_idx >= tab.scroll_top + visible {
+                tab.scroll_top = line_idx.saturating_sub(visible / 2);
             }
-            self.sync_edit_buf();
+            tab.sync_edit_buf();
         }
     }
 
@@ -159,31 +264,43 @@ impl EditorState {
         self.jump_to_current_match();
     }
 
-    fn sync_edit_buf(&mut self) {
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        self.active_line = self.active_line.min(self.lines.len() - 1);
-        self.edit_buf = self.lines[self.active_line].clone();
-    }
-
-    fn commit_edit_buf(&mut self) {
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        let idx = self.active_line.min(self.lines.len() - 1);
-        if self.lines[idx] != self.edit_buf {
-            self.lines[idx] = self.edit_buf.clone();
-            self.dirty = true;
+    fn switch_tab(&mut self, target_idx: usize) {
+        if target_idx < self.tabs.len() && target_idx != self.active_tab {
+            self.tab_mut().commit_edit_buf();
+            self.active_tab = target_idx;
+            let path = self.tab().path.clone();
+            let lang = self.tab().language().display_name();
+            if self.find_open {
+                self.recompute_find_matches(false);
+            }
+            self.status_is_error = false;
+            self.status_line = format!("Switched to {path} ({lang})");
         }
     }
 
-    fn serialize_document(&self) -> String {
-        let mut out = self.lines.join("\n");
-        if !out.ends_with('\n') {
-            out.push('\n');
+    fn close_tab(&mut self, idx: usize) {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return;
         }
-        out
+        let closed_name = String::from(self.tabs[idx].file_name());
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        if self.find_open {
+            self.recompute_find_matches(false);
+        }
+        self.status_is_error = false;
+        self.status_line = format!("Closed tab {closed_name}");
+    }
+}
+
+fn parent_dir(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some(("", _)) | None => String::from("/"),
+        Some((dir, _)) => format!("{dir}/"),
     }
 }
 
@@ -234,16 +351,16 @@ fn refresh_theme(bus: &mut impl EditorBus, state: &mut EditorState) {
     }
 }
 
-fn load_file(bus: &mut impl EditorBus, state: &mut EditorState) {
+fn load_tab_from_vfs(bus: &mut impl EditorBus, tab: &mut EditorTab) -> (bool, String) {
     let req = rbus_req(
         "vfs",
         "read",
-        &state.path,
-        vec![(String::from("path"), Value::Str(state.path.clone()))],
+        &tab.path,
+        vec![(String::from("path"), Value::Str(tab.path.clone()))],
     );
     match bus.call(&req) {
         Ok(resp) if resp.status.is_ok() => {
-            state.file_version = resp.payload.get("version").and_then(Value::as_u64);
+            tab.file_version = resp.payload.get("version").and_then(Value::as_u64);
             let content = resp
                 .payload
                 .get("content")
@@ -253,59 +370,110 @@ fn load_file(bus: &mut impl EditorBus, state: &mut EditorState) {
             if lines.is_empty() {
                 lines.push(String::new());
             }
-            state.lines = lines;
-            state.active_line = 0;
-            state.scroll_top = 0;
-            state.dirty = false;
-            state.sync_edit_buf();
-            state.status_is_error = false;
-            state.status_line = format!("Loaded {} ({} lines)", state.path, state.lines.len());
+            tab.lines = lines;
+            tab.active_line = 0;
+            tab.scroll_top = 0;
+            tab.dirty = false;
+            tab.sync_edit_buf();
+            (
+                false,
+                format!(
+                    "Loaded {} ({} lines, {})",
+                    tab.path,
+                    tab.lines.len(),
+                    tab.language().display_name()
+                ),
+            )
         }
         Ok(resp) if resp.status == Err(RBusError::NotFound) => {
-            state.lines = vec![String::new()];
-            state.active_line = 0;
-            state.scroll_top = 0;
-            state.dirty = false;
-            state.file_version = None;
-            state.sync_edit_buf();
-            state.status_is_error = false;
-            state.status_line = format!("New file: {} (click Save to create)", state.path);
+            tab.lines = vec![String::new()];
+            tab.active_line = 0;
+            tab.scroll_top = 0;
+            tab.dirty = false;
+            tab.file_version = None;
+            tab.sync_edit_buf();
+            (
+                false,
+                format!("New file: {} (click Save to create)", tab.path),
+            )
         }
         Ok(resp) => {
-            state.status_is_error = true;
             let err = resp.status.err().map_or("read_failed", |e| e.as_str());
-            state.status_line = format!("Failed to read {}: {err}", state.path);
+            (true, format!("Failed to read {}: {err}", tab.path))
         }
-        Err(_) => {
-            state.status_is_error = true;
-            state.status_line = String::from("IPC error reading file");
-        }
+        Err(_) => (true, String::from("IPC error reading file")),
     }
 }
 
-fn save_file(bus: &mut impl EditorBus, state: &mut EditorState) {
-    state.commit_edit_buf();
-    let body = state.serialize_document();
+fn load_active_file(bus: &mut impl EditorBus, state: &mut EditorState) {
+    let (is_err, msg) = load_tab_from_vfs(bus, state.tab_mut());
+    state.status_is_error = is_err;
+    state.status_line = msg;
+}
+
+fn open_or_switch_tab(bus: &mut impl EditorBus, state: &mut EditorState, raw_path: &str) {
+    let path = raw_path.trim();
+    if !path.starts_with('/') || path.len() < 2 || path.contains("..") {
+        state.status_is_error = true;
+        state.status_line = String::from("Invalid path (must be absolute, e.g. /work/app.rs)");
+        return;
+    }
+    if let Some(existing) = state.tabs.iter().position(|t| t.path == path) {
+        state.open_bar_open = false;
+        state.open_bar_focused = false;
+        state.switch_tab(existing);
+        return;
+    }
+    if state.tabs.len() >= MAX_TABS {
+        state.status_is_error = true;
+        state.status_line = format!("Tab limit reached ({MAX_TABS} max) — close a tab first");
+        return;
+    }
+    state.tab_mut().commit_edit_buf();
+    let mut tab = EditorTab::new(String::from(path));
+    let (is_err, msg) = load_tab_from_vfs(bus, &mut tab);
+    state.tabs.push(tab);
+    state.active_tab = state.tabs.len() - 1;
+    state.open_bar_open = false;
+    state.open_bar_focused = false;
+    if state.find_open {
+        state.recompute_find_matches(false);
+    }
+    state.status_is_error = is_err;
+    state.status_line = msg;
+}
+
+fn save_active_file(bus: &mut impl EditorBus, state: &mut EditorState) {
+    let tab = state.tab_mut();
+    tab.commit_edit_buf();
+    let body = tab.serialize_document();
+    let path = tab.path.clone();
+    let expected_version = tab.file_version;
     let req = CallRequest {
         service: String::from("vfs"),
         action: String::from("write"),
-        resource: state.path.clone(),
+        resource: path.clone(),
         args: vec![
-            (String::from("path"), Value::Str(state.path.clone())),
+            (String::from("path"), Value::Str(path.clone())),
             (String::from("content"), Value::Str(body)),
         ],
-        expected_version: state.file_version,
+        expected_version,
         idempotency_key: None,
         confirmed: false,
     };
     match bus.call(&req) {
         Ok(resp) if resp.status.is_ok() => {
-            state.file_version = resp
+            let new_ver = resp
                 .new_version
                 .or_else(|| resp.payload.get("version").and_then(Value::as_u64));
-            state.dirty = false;
+            let line_count = {
+                let t = state.tab_mut();
+                t.file_version = new_ver;
+                t.dirty = false;
+                t.lines.len()
+            };
             state.status_is_error = false;
-            state.status_line = format!("Saved {} ({} lines)", state.path, state.lines.len());
+            state.status_line = format!("Saved {path} ({line_count} lines)");
         }
         Ok(resp) => {
             state.status_is_error = true;
@@ -327,10 +495,8 @@ fn create_snapshot(bus: &mut impl EditorBus, state: &mut EditorState) {
     let snap_name = format!(
         "edit-{}",
         state
-            .path
-            .rsplit('/')
-            .next()
-            .unwrap_or("doc")
+            .tab()
+            .file_name()
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(18)
@@ -388,13 +554,19 @@ fn push_scene(
     Ok(())
 }
 
-/// Runs the interactive RusticOS Graphical Text Editor loop.
+/// Runs the interactive RusticOS Graphical IDE Editor v2 loop.
 pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'static str> {
     let mut state = EditorState::new(cfg.path.clone());
     refresh_theme(bus, &mut state);
-    load_file(bus, &mut state);
+    load_active_file(bus, &mut state);
+    for extra in &cfg.extra_paths {
+        open_or_switch_tab(bus, &mut state, extra);
+    }
+    if !cfg.extra_paths.is_empty() {
+        state.switch_tab(0);
+    }
 
-    let title = format!("RusticOS Editor — {}", cfg.path);
+    let title = String::from("RusticOS Editor IDE");
     let open = bus
         .call(&rbus_req(
             "ui",
@@ -483,20 +655,63 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
             match (node_id, action) {
                 (NODE_LINE_INPUT, "focus") | (NODE_LINE_INPUT, "click") => {
                     state.find_focused = false;
+                    state.open_bar_focused = false;
                 }
                 (NODE_FIND_INPUT, "focus") | (NODE_FIND_INPUT, "click") => {
                     state.find_focused = true;
+                    state.open_bar_focused = false;
+                }
+                (NODE_OPEN_INPUT, "focus") | (NODE_OPEN_INPUT, "click") => {
+                    state.open_bar_focused = true;
+                    state.find_focused = false;
+                }
+                (NODE_BTN_NEW_TAB, "click") => {
+                    state.open_bar_open = !state.open_bar_open;
+                    state.open_bar_focused = state.open_bar_open;
+                    if state.open_bar_open {
+                        state.find_open = false;
+                        state.find_focused = false;
+                        state.open_path_buf = parent_dir(&state.tab().path);
+                    }
+                }
+                (NODE_OPEN_INPUT, "set_value") => {
+                    state.open_bar_open = true;
+                    state.open_bar_focused = true;
+                    state.find_focused = false;
+                    state.open_path_buf = String::from(arg);
+                }
+                (NODE_OPEN_INPUT, "submit") | (NODE_BTN_OPEN_GO, "click") => {
+                    let target = state.open_path_buf.clone();
+                    open_or_switch_tab(bus, &mut state, &target);
+                }
+                (NODE_BTN_OPEN_CANCEL, "click") => {
+                    state.open_bar_open = false;
+                    state.open_bar_focused = false;
+                }
+                (id, "click") if (NODE_TAB_BASE..NODE_TAB_BASE + MAX_TABS as u64).contains(&id) => {
+                    let idx = (id - NODE_TAB_BASE) as usize;
+                    state.switch_tab(idx);
+                }
+                (id, "click")
+                    if (NODE_TAB_CLOSE_BASE..NODE_TAB_CLOSE_BASE + MAX_TABS as u64)
+                        .contains(&id) =>
+                {
+                    let idx = (id - NODE_TAB_CLOSE_BASE) as usize;
+                    state.close_tab(idx);
                 }
                 (NODE_BTN_FIND, "click") => {
                     state.find_open = !state.find_open;
                     state.find_focused = state.find_open;
                     if state.find_open {
+                        state.open_bar_open = false;
+                        state.open_bar_focused = false;
                         state.recompute_find_matches(true);
                     }
                 }
                 (NODE_FIND_INPUT, "set_value") => {
                     state.find_open = true;
                     state.find_focused = true;
+                    state.open_bar_focused = false;
                     state.find_query = String::from(arg);
                     state.recompute_find_matches(true);
                 }
@@ -509,49 +724,62 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                 }
                 (NODE_LINE_INPUT, "set_value") => {
                     state.find_focused = false;
-                    state.edit_buf = String::from(arg);
-                    if let Some(line) = state.lines.get_mut(state.active_line)
-                        && *line != state.edit_buf
+                    state.open_bar_focused = false;
                     {
-                        *line = state.edit_buf.clone();
-                        state.dirty = true;
+                        let tab = state.tab_mut();
+                        tab.edit_buf = String::from(arg);
+                        let active = tab.active_line;
+                        if let Some(line) = tab.lines.get_mut(active)
+                            && *line != tab.edit_buf
+                        {
+                            *line = tab.edit_buf.clone();
+                            tab.dirty = true;
+                        }
                     }
                     if state.find_open {
                         state.recompute_find_matches(false);
                     }
                 }
                 (NODE_LINE_INPUT, "submit") | (NODE_BTN_APPLY, "click") => {
-                    state.commit_edit_buf();
+                    let active_ln = {
+                        let tab = state.tab_mut();
+                        tab.commit_edit_buf();
+                        tab.active_line + 1
+                    };
                     state.status_is_error = false;
-                    state.status_line = format!(
-                        "Updated line {} (click Save to persist)",
-                        state.active_line + 1
-                    );
+                    state.status_line = format!("Updated line {active_ln} (click Save to persist)");
                 }
                 (NODE_BTN_SAVE, "click") => {
-                    save_file(bus, &mut state);
+                    save_active_file(bus, &mut state);
                 }
                 (NODE_BTN_ADD_LINE, "click") => {
-                    state.commit_edit_buf();
-                    let insert_at = (state.active_line + 1).min(state.lines.len());
-                    state.lines.insert(insert_at, String::new());
-                    state.active_line = insert_at;
-                    state.dirty = true;
-                    state.sync_edit_buf();
+                    let inserted = {
+                        let tab = state.tab_mut();
+                        tab.commit_edit_buf();
+                        let insert_at = (tab.active_line + 1).min(tab.lines.len());
+                        tab.lines.insert(insert_at, String::new());
+                        tab.active_line = insert_at;
+                        tab.dirty = true;
+                        tab.sync_edit_buf();
+                        insert_at + 1
+                    };
                     state.status_is_error = false;
-                    state.status_line = format!("Inserted line {}", insert_at + 1);
+                    state.status_line = format!("Inserted line {inserted}");
                 }
                 (NODE_BTN_DEL_LINE, "click") => {
-                    if state.lines.len() > 1 {
-                        state.lines.remove(state.active_line);
-                        if state.active_line >= state.lines.len() {
-                            state.active_line = state.lines.len() - 1;
+                    {
+                        let tab = state.tab_mut();
+                        if tab.lines.len() > 1 {
+                            tab.lines.remove(tab.active_line);
+                            if tab.active_line >= tab.lines.len() {
+                                tab.active_line = tab.lines.len() - 1;
+                            }
+                        } else {
+                            tab.lines[0].clear();
                         }
-                    } else {
-                        state.lines[0].clear();
+                        tab.dirty = true;
+                        tab.sync_edit_buf();
                     }
-                    state.dirty = true;
-                    state.sync_edit_buf();
                     state.status_is_error = false;
                     state.status_line = String::from("Deleted line");
                 }
@@ -559,50 +787,73 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                     create_snapshot(bus, &mut state);
                 }
                 (NODE_BTN_RELOAD, "click") => {
-                    load_file(bus, &mut state);
+                    load_active_file(bus, &mut state);
                 }
                 (NODE_BTN_PAGE_UP, "click") => {
-                    state.scroll_top = state.scroll_top.saturating_sub(4);
+                    let tab = state.tab_mut();
+                    tab.scroll_top = tab.scroll_top.saturating_sub(4);
                 }
                 (NODE_BTN_PAGE_DOWN, "click") => {
-                    let max_top = state.lines.len().saturating_sub(1);
-                    state.scroll_top = (state.scroll_top + 4).min(max_top);
+                    let tab = state.tab_mut();
+                    let max_top = tab.lines.len().saturating_sub(1);
+                    tab.scroll_top = (tab.scroll_top + 4).min(max_top);
                 }
                 (id, "click")
                     if (NODE_LINE_ROW_BASE..NODE_LINE_ROW_BASE + MAX_VISIBLE_LINES as u64)
                         .contains(&id) =>
                 {
                     let slot = (id - NODE_LINE_ROW_BASE) as usize;
-                    let target = state.scroll_top + slot;
-                    if target < state.lines.len() {
-                        state.commit_edit_buf();
-                        state.active_line = target;
-                        state.sync_edit_buf();
+                    let tab = state.tab_mut();
+                    let target = tab.scroll_top + slot;
+                    if target < tab.lines.len() {
+                        tab.commit_edit_buf();
+                        tab.active_line = target;
+                        tab.sync_edit_buf();
                     }
+                }
+                (_, "shortcut") if arg == "ctrl+t" => {
+                    state.open_bar_open = true;
+                    state.open_bar_focused = true;
+                    state.find_open = false;
+                    state.find_focused = false;
+                    state.open_path_buf = parent_dir(&state.tab().path);
+                    state.status_is_error = false;
+                    state.status_line =
+                        String::from("Open Tab — enter file path and press Enter/Open");
                 }
                 (_, "shortcut") if arg == "ctrl+f" => {
                     state.find_open = true;
                     state.find_focused = true;
+                    state.open_bar_open = false;
+                    state.open_bar_focused = false;
                     state.recompute_find_matches(true);
                     state.status_is_error = false;
                     state.status_line =
                         String::from("Find in file — type query and press Enter/Next");
                 }
                 (_, "shortcut") if arg == "ctrl+s" => {
-                    save_file(bus, &mut state);
+                    save_active_file(bus, &mut state);
                 }
                 (_, "shortcut") if arg == "ctrl+w" => {
-                    let _ = bus.call(&rbus_req(
-                        "ui",
-                        "close",
-                        "service:ui",
-                        vec![(String::from("window_id"), Value::U64(window_id))],
-                    ));
-                    closed = true;
-                    break;
+                    if state.tabs.len() > 1 {
+                        let cur = state.active_tab;
+                        state.close_tab(cur);
+                    } else {
+                        let _ = bus.call(&rbus_req(
+                            "ui",
+                            "close",
+                            "service:ui",
+                            vec![(String::from("window_id"), Value::U64(window_id))],
+                        ));
+                        closed = true;
+                        break;
+                    }
                 }
                 (_, "clipboard_copy") => {
-                    let text = state.edit_buf.clone();
+                    let (text, ln) = {
+                        let t = state.tab();
+                        (t.edit_buf.clone(), t.active_line + 1)
+                    };
                     let _ = bus.call(&rbus_req(
                         "ui",
                         "clipboard_set",
@@ -610,45 +861,55 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                         vec![(String::from("text"), Value::Str(text))],
                     ));
                     state.status_is_error = false;
-                    state.status_line =
-                        format!("Copied line {} to clipboard", state.active_line + 1);
+                    state.status_line = format!("Copied line {ln} to clipboard");
                 }
                 (_, "clipboard_cut") => {
-                    let text = state.edit_buf.clone();
+                    let (text, ln) = {
+                        let t = state.tab_mut();
+                        let txt = t.edit_buf.clone();
+                        t.edit_buf.clear();
+                        let active = t.active_line;
+                        if let Some(line) = t.lines.get_mut(active) {
+                            line.clear();
+                        }
+                        t.dirty = true;
+                        (txt, active + 1)
+                    };
                     let _ = bus.call(&rbus_req(
                         "ui",
                         "clipboard_set",
                         "service:ui",
                         vec![(String::from("text"), Value::Str(text))],
                     ));
-                    state.edit_buf.clear();
-                    if let Some(line) = state.lines.get_mut(state.active_line) {
-                        line.clear();
-                    }
-                    state.dirty = true;
                     state.status_is_error = false;
-                    state.status_line = format!("Cut line {} to clipboard", state.active_line + 1);
+                    state.status_line = format!("Cut line {ln} to clipboard");
                 }
                 (_, "clipboard_paste") => {
-                    for ch in arg.chars() {
-                        if !ch.is_control() && state.edit_buf.len() < 240 {
-                            state.edit_buf.push(ch);
+                    let ln = {
+                        let t = state.tab_mut();
+                        for ch in arg.chars() {
+                            if !ch.is_control() && t.edit_buf.len() < 240 {
+                                t.edit_buf.push(ch);
+                            }
                         }
-                    }
-                    if let Some(line) = state.lines.get_mut(state.active_line) {
-                        *line = state.edit_buf.clone();
-                    }
-                    state.dirty = true;
+                        let active = t.active_line;
+                        if let Some(line) = t.lines.get_mut(active) {
+                            *line = t.edit_buf.clone();
+                        }
+                        t.dirty = true;
+                        active + 1
+                    };
                     state.status_is_error = false;
-                    state.status_line = format!("Pasted into line {}", state.active_line + 1);
+                    state.status_line = format!("Pasted into line {ln}");
                 }
                 (_, "scroll") => {
                     if let Ok(delta) = arg.trim().parse::<i32>() {
+                        let tab = state.tab_mut();
                         if delta > 0 {
-                            state.scroll_top = state.scroll_top.saturating_sub(2);
+                            tab.scroll_top = tab.scroll_top.saturating_sub(2);
                         } else if delta < 0 {
-                            let max_top = state.lines.len().saturating_sub(1);
-                            state.scroll_top = (state.scroll_top + 2).min(max_top);
+                            let max_top = tab.lines.len().saturating_sub(1);
+                            tab.scroll_top = (tab.scroll_top + 2).min(max_top);
                         }
                     }
                 }
@@ -682,15 +943,35 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::collections::VecDeque;
+    use alloc::collections::{BTreeMap, VecDeque};
 
     struct MockEditorBus {
-        content: String,
-        version: u64,
+        files: BTreeMap<String, (String, u64)>,
         snapped: bool,
         clipboard: String,
         closed: bool,
+        last_meta: String,
         events: VecDeque<(u64, &'static str, &'static str)>,
+    }
+
+    impl MockEditorBus {
+        fn single(
+            path: &str,
+            content: &str,
+            version: u64,
+            events: Vec<(u64, &'static str, &'static str)>,
+        ) -> Self {
+            let mut files = BTreeMap::new();
+            files.insert(String::from(path), (String::from(content), version));
+            Self {
+                files,
+                snapped: false,
+                clipboard: String::new(),
+                closed: false,
+                last_meta: String::new(),
+                events: VecDeque::from(events),
+            }
+        }
     }
 
     fn ok_resp(payload: Value, new_version: Option<u64>) -> CallResponse {
@@ -711,6 +992,15 @@ mod tests {
                 )),
                 ("ui", "set_scene") => {
                     assert!(matches!(req.arg("cmds"), Some(Value::List(v)) if !v.is_empty()));
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        for n in nodes {
+                            if n.get("name").and_then(Value::as_str) == Some("EditorIdeMeta")
+                                && let Some(txt) = n.get("text").and_then(Value::as_str)
+                            {
+                                self.last_meta = String::from(txt);
+                            }
+                        }
+                    }
                     Ok(ok_resp(Value::Null, None))
                 }
                 ("session", "status") => Ok(ok_resp(
@@ -720,21 +1010,40 @@ mod tests {
                     )]),
                     None,
                 )),
-                ("vfs", "read") => Ok(ok_resp(
-                    Value::Map(vec![
-                        (String::from("content"), Value::Str(self.content.clone())),
-                        (String::from("version"), Value::U64(self.version)),
-                    ]),
-                    None,
-                )),
+                ("vfs", "read") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    if let Some((content, version)) = self.files.get(path) {
+                        Ok(ok_resp(
+                            Value::Map(vec![
+                                (String::from("content"), Value::Str(content.clone())),
+                                (String::from("version"), Value::U64(*version)),
+                            ]),
+                            None,
+                        ))
+                    } else {
+                        Ok(CallResponse {
+                            status: Err(RBusError::NotFound),
+                            new_version: None,
+                            payload: Value::Null,
+                            audit_seq: 1,
+                        })
+                    }
+                }
                 ("vfs", "write") => {
-                    assert_eq!(req.expected_version, Some(self.version));
-                    self.content =
-                        String::from(req.arg("content").and_then(Value::as_str).unwrap());
-                    self.version += 1;
+                    let path = req.arg("path").and_then(Value::as_str).unwrap();
+                    let body = req.arg("content").and_then(Value::as_str).unwrap();
+                    let entry = self
+                        .files
+                        .entry(String::from(path))
+                        .or_insert_with(|| (String::new(), 0));
+                    if let Some(exp) = req.expected_version {
+                        assert_eq!(exp, entry.1);
+                    }
+                    entry.0 = String::from(body);
+                    entry.1 += 1;
                     Ok(ok_resp(
-                        Value::Map(vec![(String::from("version"), Value::U64(self.version))]),
-                        Some(self.version),
+                        Value::Map(vec![(String::from("version"), Value::U64(entry.1))]),
+                        Some(entry.1),
                     ))
                 }
                 ("snap", "create") => {
@@ -776,70 +1085,65 @@ mod tests {
 
     #[test]
     fn editor_loads_edits_adds_line_snapshots_and_saves_with_optimistic_version() {
-        let mut bus = MockEditorBus {
-            content: String::from("Line one\nLine two\n"),
-            version: 3,
-            snapped: false,
-            clipboard: String::new(),
-            closed: false,
-            events: VecDeque::from(vec![
+        let mut bus = MockEditorBus::single(
+            "/home/joe/README.txt",
+            "Line one\nLine two\n",
+            3,
+            vec![
                 (NODE_BTN_SNAP, "click", ""),
-                (NODE_LINE_ROW_BASE + 1, "click", ""), // Select line 2
+                (NODE_LINE_ROW_BASE + 1, "click", ""),
                 (NODE_LINE_INPUT, "set_value", "Line two edited"),
                 (NODE_BTN_ADD_LINE, "click", ""),
                 (NODE_LINE_INPUT, "set_value", "Line three"),
                 (NODE_BTN_SAVE, "click", ""),
                 (0, "close", ""),
-            ]),
-        };
+            ],
+        );
         let cfg = EditorConfig {
             path: String::from("/home/joe/README.txt"),
             ..EditorConfig::default()
         };
         execute(&mut bus, &cfg).unwrap();
         assert!(bus.snapped);
-        assert_eq!(bus.version, 4);
-        assert_eq!(bus.content, "Line one\nLine two edited\nLine three\n");
+        assert_eq!(bus.files["/home/joe/README.txt"].1, 4);
+        assert_eq!(
+            bus.files["/home/joe/README.txt"].0,
+            "Line one\nLine two edited\nLine three\n"
+        );
     }
 
     #[test]
     fn editor_handles_ctrl_s_clipboard_shortcuts_and_ctrl_w() {
-        let mut bus = MockEditorBus {
-            content: String::from("Alpha\nBeta\n"),
-            version: 1,
-            snapped: false,
-            clipboard: String::new(),
-            closed: false,
-            events: VecDeque::from(vec![
+        let mut bus = MockEditorBus::single(
+            "/work/notes.txt",
+            "Alpha\nBeta\n",
+            1,
+            vec![
                 (0, "clipboard_copy", ""),
                 (NODE_LINE_ROW_BASE + 1, "click", ""),
                 (0, "clipboard_paste", " + pasted"),
                 (0, "shortcut", "ctrl+s"),
                 (0, "shortcut", "ctrl+w"),
-            ]),
-        };
+            ],
+        );
         let cfg = EditorConfig {
             path: String::from("/work/notes.txt"),
             ..EditorConfig::default()
         };
         execute(&mut bus, &cfg).unwrap();
         assert_eq!(bus.clipboard, "Alpha");
-        assert_eq!(bus.version, 2);
-        assert_eq!(bus.content, "Alpha\nBeta + pasted\n");
+        assert_eq!(bus.files["/work/notes.txt"].1, 2);
+        assert_eq!(bus.files["/work/notes.txt"].0, "Alpha\nBeta + pasted\n");
         assert!(bus.closed);
     }
 
     #[test]
     fn editor_ctrl_f_searches_highlights_jumps_and_closes() {
-        let mut bus = MockEditorBus {
-            content: String::from(
-                "Header\nAlpha target\nFiller 1\nFiller 2\nFiller 3\nFiller 4\nFiller 5\nFiller 6\nFiller 7\nFiller 8\nFiller 9\nFiller 10\nFiller 11\nFiller 12\nFiller 13\nFiller 14\nBottom TARGET line\n",
-            ),
-            version: 1,
-            snapped: false,
-            clipboard: String::new(),
-            closed: false,
-            events: VecDeque::from(vec![
+        let mut bus = MockEditorBus::single(
+            "/work/long.txt",
+            "Header\nAlpha target\nFiller 1\nFiller 2\nFiller 3\nFiller 4\nFiller 5\nFiller 6\nFiller 7\nFiller 8\nFiller 9\nFiller 10\nFiller 11\nFiller 12\nFiller 13\nFiller 14\nBottom TARGET line\n",
+            1,
+            vec![
                 (0, "shortcut", "ctrl+f"),
                 (NODE_FIND_INPUT, "set_value", "target"),
                 (NODE_BTN_FIND_NEXT, "click", ""),
@@ -847,15 +1151,49 @@ mod tests {
                 (NODE_BTN_FIND_CLOSE, "click", ""),
                 (0, "shortcut", "ctrl+s"),
                 (0, "close", ""),
-            ]),
-        };
+            ],
+        );
         let cfg = EditorConfig {
             path: String::from("/work/long.txt"),
             ..EditorConfig::default()
         };
         execute(&mut bus, &cfg).unwrap();
-        assert_eq!(bus.version, 2);
-        assert!(bus.content.contains("Bottom TARGET edited"));
-        assert!(bus.content.contains("Alpha target"));
+        assert_eq!(bus.files["/work/long.txt"].1, 2);
+        assert!(
+            bus.files["/work/long.txt"]
+                .0
+                .contains("Bottom TARGET edited")
+        );
+        assert!(bus.files["/work/long.txt"].0.contains("Alpha target"));
+    }
+
+    #[test]
+    fn editor_ide_multi_tab_opens_switches_edits_saves_and_closes_tabs() {
+        let mut bus = MockEditorBus::single(
+            "/work/main.rs",
+            "fn main() {\n    let x: u64 = 42;\n}\n",
+            1,
+            vec![
+                (NODE_BTN_NEW_TAB, "click", ""),
+                (NODE_OPEN_INPUT, "set_value", "/work/config.json"),
+                (NODE_BTN_OPEN_GO, "click", ""),
+                (NODE_LINE_INPUT, "set_value", "{\"ok\": true}"),
+                (NODE_BTN_SAVE, "click", ""),
+                (NODE_TAB_BASE, "click", ""),
+                (NODE_TAB_CLOSE_BASE + 1, "click", ""),
+                (0, "close", ""),
+            ],
+        );
+        bus.files.insert(
+            String::from("/work/config.json"),
+            (String::from("{\"ok\": false}\n"), 1),
+        );
+        let cfg = EditorConfig {
+            path: String::from("/work/main.rs"),
+            ..EditorConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert_eq!(bus.files["/work/config.json"].0, "{\"ok\": true}\n");
+        assert!(bus.last_meta.contains("Rust | UTF-8"), "{}", bus.last_meta);
     }
 }

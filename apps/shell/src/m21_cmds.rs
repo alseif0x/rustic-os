@@ -22,7 +22,7 @@ use crate::{
 const WASM_RUNNER_PATH: &str = "/bin/wasm-run.elf";
 const WASM_GRANT_TTL_TICKS: u64 = 60_000;
 
-/// Executes `wasm run <path.wasm> [--ui] [--scope <dir>] [--write] [--fuel <n>] [args...]`.
+/// Executes `wasm run <path.wasm> [--ui] [--audio] [--scope <dir>] [--write] [--fuel <n>] [args...]`.
 pub fn cmd_wasm(
     cwd: &str,
     args: &[String],
@@ -39,7 +39,7 @@ pub fn cmd_wasm(
     }
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: wasm run <path.wasm> [--ui] [--scope <dir>] [--write] [--fuel <n>] [args...]",
+            "usage: wasm run <path.wasm> [--ui] [--audio] [--scope <dir>] [--write] [--fuel <n>] [args...]",
         ));
     };
     if sub != "run" {
@@ -48,7 +48,7 @@ pub fn cmd_wasm(
     let rest = &args[1..];
     let Some(raw_module) = rest.first() else {
         return Err(String::from(
-            "usage: wasm run <path.wasm> [--ui] [--scope <dir>] [--write] [--fuel <n>] [args...]",
+            "usage: wasm run <path.wasm> [--ui] [--audio] [--scope <dir>] [--write] [--fuel <n>] [args...]",
         ));
     };
     let module_path =
@@ -57,6 +57,7 @@ pub fn cmd_wasm(
     let mut scope_dir = String::from("/work");
     let mut allow_write = false;
     let mut allow_ui = false;
+    let mut allow_audio = false;
     let mut fuel_opt: Option<u64> = None;
     let mut extra_args: Vec<String> = Vec::new();
 
@@ -65,6 +66,10 @@ pub fn cmd_wasm(
         match rest[i].as_str() {
             "--ui" => {
                 allow_ui = true;
+                i += 1;
+            }
+            "--audio" => {
+                allow_audio = true;
                 i += 1;
             }
             "--scope" => {
@@ -96,9 +101,10 @@ pub fn cmd_wasm(
     }
 
     let mut runner_arg = format!(
-        "module={module_path} scope={scope_dir} write={} ui={}",
+        "module={module_path} scope={scope_dir} write={} ui={} audio={}",
         u8::from(allow_write),
         u8::from(allow_ui),
+        u8::from(allow_audio),
     );
     if let Some(fuel) = fuel_opt {
         runner_arg.push_str(&format!(" fuel={fuel}"));
@@ -143,7 +149,7 @@ pub fn cmd_wasm(
         snapshot_name: None,
     };
     let dir_actions = if allow_write {
-        ActionMask::READ | ActionMask::WRITE
+        ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE
     } else {
         ActionMask::READ
     };
@@ -167,6 +173,26 @@ pub fn cmd_wasm(
                 rbus.grant_issue(&GrantIssuePayload {
                     subject,
                     scope: ui_scope,
+                    actions: ActionMask::READ
+                        | ActionMask::WRITE
+                        | ActionMask::CREATE
+                        | ActionMask::DELETE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: expires,
+                    snapshot_name: None,
+                })
+            } else {
+                Ok(rustic_sdk::rbus::GrantId(0))
+            }
+        })
+        .and_then(|_| {
+            if allow_audio {
+                let audio_scope = ResourceScope::service("audio")
+                    .map_err(|_| rustic_sdk::rbus::RBusError::Invalid)?;
+                rbus.grant_issue(&GrantIssuePayload {
+                    subject,
+                    scope: audio_scope,
                     actions: ActionMask::READ | ActionMask::WRITE,
                     autonomy: AutonomyMode::Delegated,
                     confirmation: ConfirmationPolicy::None,

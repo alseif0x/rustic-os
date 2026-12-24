@@ -3526,23 +3526,39 @@ fn launch_wasm_ui_app(
     pending_rbus: &[PendingRBusChild],
     module_path: &str,
 ) {
-    let (_, home, _) = query_active_session(rbus);
+    let (_, active_home, _) = query_active_session(rbus);
+    let user_home = if active_home.starts_with("/home/") {
+        active_home
+    } else {
+        String::from("/home/user")
+    };
+    let _ = vfs.client.mkdir("/home");
+    let _ = vfs.client.mkdir(&user_home);
     let Ok(mod_scope) = ResourceScope::workspace(module_path) else {
         return;
     };
-    let Ok(home_scope) = ResourceScope::workspace(&home) else {
+    let Ok(home_scope) = ResourceScope::workspace(&user_home) else {
         return;
     };
     let grants = [
         (mod_scope, ActionMask::READ, ConfirmationPolicy::None),
-        (home_scope, ActionMask::READ, ConfirmationPolicy::None),
+        (
+            home_scope,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
         (
             ResourceScope::Service(String::from("ui")),
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
             ConfirmationPolicy::None,
         ),
+        (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
     ];
-    let args = format!("module={module_path} scope={home} write=0 ui=1");
+    let args = format!("module={module_path} scope={user_home} write=1 ui=1 audio=1");
     let _ = spawn_launcher_elf(
         me,
         vfs,

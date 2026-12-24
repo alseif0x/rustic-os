@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod leb128;
 pub mod module;
+pub mod synth_demo;
 pub mod ui_demo;
 pub mod vm;
 pub mod wasi;
@@ -20,6 +21,7 @@ use alloc::{string::String, vec::Vec};
 
 pub use leb128::DecodeError;
 pub use module::{Export, ExportKind, Module, ValType};
+pub use synth_demo::build_wasi_synth_studio_demo;
 pub use ui_demo::{DEMO_CANVAS_BYTES, DEMO_CANVAS_H, DEMO_CANVAS_W, build_wasi_ui_canvas_demo};
 pub use vm::{DEFAULT_FUEL, HostDispatcher, Instance, NoopHost, Trap, Val};
 pub use wasi::{

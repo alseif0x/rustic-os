@@ -23,6 +23,7 @@ Usage:
   rustic-mkfs repo-sign <out.index> --seed-hex <64hex> --channel <ch> --entry <name>|<ver>|<url_path>|<host_rpkg>...
   rustic-mkfs install-disk <out.img> --esp <esp.img> --rootfs <rootfs.img>
   rustic-mkfs wasm-demo <out.wasm>
+  rustic-mkfs wasm-synth <out.wasm>
 ";
 
 /// Parsed `rustic-mkfs` CLI command.
@@ -88,6 +89,9 @@ pub enum Command {
     WasmDemo {
         out: PathBuf,
     },
+    WasmSynth {
+        out: PathBuf,
+    },
 }
 
 /// Parses command-line arguments (excluding `argv[0]`).
@@ -143,6 +147,16 @@ where
                 )));
             }
             Ok(Command::WasmDemo {
+                out: PathBuf::from(&rest[0]),
+            })
+        }
+        "wasm-synth" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(MkfsError::Usage(String::from(
+                    "wasm-synth expects <out.wasm>",
+                )));
+            }
+            Ok(Command::WasmSynth {
                 out: PathBuf::from(&rest[0]),
             })
         }
@@ -809,6 +823,22 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
             writeln!(
                 out,
                 "wasm-ui demo written: path={} bytes={}",
+                path.display(),
+                wasm.len()
+            )?;
+            Ok(())
+        }
+        Command::WasmSynth { out: path } => {
+            let wasm = rustic_wasm::build_wasi_synth_studio_demo();
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, &wasm)?;
+            writeln!(
+                out,
+                "wasm-synth studio written: path={} bytes={}",
                 path.display(),
                 wasm.len()
             )?;
