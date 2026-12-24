@@ -68,6 +68,11 @@ const BUILTIN_APPS: &[BuiltinApp] = &[
         title: "Agent Guard",
         keywords: "guard security approvals audit permissions",
     },
+    BuiltinApp {
+        id: "hwdiag",
+        title: "Hardware Diagnostics",
+        keywords: "hwdiag hardware cpu cpuid diagnostics selftest usb",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

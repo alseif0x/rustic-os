@@ -507,6 +507,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 | "store"
                 | "sysmon"
                 | "settings"
+                | "hwdiag"
         ) {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,

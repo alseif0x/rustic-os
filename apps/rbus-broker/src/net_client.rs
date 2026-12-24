@@ -56,6 +56,13 @@ pub struct NetInfo {
     pub dhcp_acquired: bool,
 }
 
+/// Live IPv6 SLAAC status reported by `net-srv` (`OP_IPV6_INFO`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ipv6Info {
+    pub global: Option<[u8; 16]>,
+    pub gateway: Option<[u8; 16]>,
+}
+
 /// Live network egress rules and TTL DNS cache counters reported by `net-srv` (`OP_LIST_EGRESS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EgressListResult {
@@ -158,6 +165,29 @@ pub trait NetBackend {
     ) -> Result<WsResult, NetCallError> {
         Err(NetCallError::new(RBusError::Unsupported, "ws_unsupported"))
     }
+    fn ipv6_info(&mut self) -> Result<Ipv6Info, NetCallError> {
+        Ok(Ipv6Info::default())
+    }
+    fn ping6(&mut self, _dst_ip: [u8; 16]) -> Result<(u64, u64), NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "ping6_unsupported",
+        ))
+    }
+    fn https_v6_request(
+        &mut self,
+        _method: HttpMethod,
+        _host: &str,
+        _ip6: [u8; 16],
+        _port: u16,
+        _path: &str,
+        _body: &[u8],
+    ) -> Result<HttpsResult, NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "https6_unsupported",
+        ))
+    }
 }
 
 /// `net-srv` 64-byte IPC wire opcodes (must stay in lockstep with `apps/net-srv/src/wire.rs`).
@@ -175,6 +205,9 @@ pub const NET_OP_SET_STATIC: u64 = 11;
 pub const NET_OP_DHCP_RENEW: u64 = 12;
 pub const NET_OP_WS_EXCHANGE: u64 = 13;
 pub const NET_OP_DNS_AAAA: u64 = 14;
+pub const NET_OP_IPV6_INFO: u64 = 15;
+pub const NET_OP_PING6: u64 = 16;
+pub const NET_OP_HTTPS_V6: u64 = 17;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -790,6 +823,82 @@ mod guest {
                 .map_err(|_| NetCallError::new(RBusError::TooLarge, "bounds"))?;
             let payload = self.read_out(body_len)?;
             Ok(WsResult { opcode, payload })
+        }
+
+        fn ipv6_info(&mut self) -> Result<Ipv6Info, NetCallError> {
+            let reply = self.rpc([NET_OP_IPV6_INFO, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let unpack16 = |lo: u64, hi: u64| -> [u8; 16] {
+                let a = lo.to_le_bytes();
+                let b = hi.to_le_bytes();
+                [
+                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4],
+                    b[5], b[6], b[7],
+                ]
+            };
+            let flags = reply[5];
+            let global = ((flags & 1) != 0).then(|| unpack16(reply[1], reply[2]));
+            let gateway = ((flags & 2) != 0).then(|| unpack16(reply[3], reply[4]));
+            Ok(Ipv6Info { global, gateway })
+        }
+
+        fn ping6(&mut self, dst_ip: [u8; 16]) -> Result<(u64, u64), NetCallError> {
+            let lo = u64::from_le_bytes([
+                dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], dst_ip[4], dst_ip[5], dst_ip[6],
+                dst_ip[7],
+            ]);
+            let hi = u64::from_le_bytes([
+                dst_ip[8], dst_ip[9], dst_ip[10], dst_ip[11], dst_ip[12], dst_ip[13], dst_ip[14],
+                dst_ip[15],
+            ]);
+            let reply = self.rpc([NET_OP_PING6, lo, hi, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            Ok((reply[1], reply[2]))
+        }
+
+        fn https_v6_request(
+            &mut self,
+            method: HttpMethod,
+            host: &str,
+            ip6: [u8; 16],
+            port: u16,
+            path: &str,
+            body: &[u8],
+        ) -> Result<HttpsResult, NetCallError> {
+            let inner = encode_https_payload(host, path, body)?;
+            let mut framed = Vec::with_capacity(16 + inner.len());
+            framed.extend_from_slice(&ip6);
+            framed.extend_from_slice(&inner);
+            let (off, len) = self.write_in(&framed)?;
+            let reply = self.rpc(
+                [
+                    NET_OP_HTTPS_V6,
+                    off,
+                    len,
+                    OUT_OFF as u64,
+                    OUT_CAP as u64,
+                    pack_https_meta(port, method, true),
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let status = u16::try_from(reply[1])
+                .map_err(|_| NetCallError::new(RBusError::Io, "http_error"))?;
+            let body_len = usize::try_from(reply[2])
+                .map_err(|_| NetCallError::new(RBusError::TooLarge, "bounds"))?;
+            let resp_body = self.read_out(body_len)?;
+            Ok(HttpsResult {
+                status,
+                body: resp_body,
+            })
         }
     }
 

@@ -23,6 +23,9 @@ pub const OP_SET_STATIC: u64 = 11;
 pub const OP_DHCP_RENEW: u64 = 12;
 pub const OP_WS_EXCHANGE: u64 = 13;
 pub const OP_DNS_AAAA: u64 = 14;
+pub const OP_IPV6_INFO: u64 = 15;
+pub const OP_PING6: u64 = 16;
+pub const OP_HTTPS_V6: u64 = 17;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -343,6 +346,19 @@ pub enum Request {
         dns_ip: [u8; 4],
         dns_port: u16,
     },
+    Ipv6Info,
+    Ping6 {
+        dst_ip: [u8; 16],
+    },
+    HttpsV6Request {
+        req_offset: u64,
+        req_len: u64,
+        out_offset: u64,
+        out_cap: u64,
+        port: u16,
+        method: HttpMethod,
+        now_unix_secs: u64,
+    },
 }
 
 impl Request {
@@ -471,6 +487,29 @@ impl Request {
                 u64::from(dns_port),
                 0,
                 0,
+                0,
+            ],
+            Self::Ipv6Info => [OP_IPV6_INFO, 0, 0, 0, 0, 0, 0, 0],
+            Self::Ping6 { dst_ip } => {
+                let (lo, hi) = pack_ipv6(dst_ip);
+                [OP_PING6, lo, hi, 0, 0, 0, 0, 0]
+            }
+            Self::HttpsV6Request {
+                req_offset,
+                req_len,
+                out_offset,
+                out_cap,
+                port,
+                method,
+                now_unix_secs,
+            } => [
+                OP_HTTPS_V6,
+                req_offset,
+                req_len,
+                out_offset,
+                out_cap,
+                pack_https_meta(port, method, true),
+                now_unix_secs,
                 0,
             ],
         };
@@ -659,6 +698,34 @@ impl Request {
                     5,
                 )
             }
+            OP_IPV6_INFO => (Self::Ipv6Info, 1),
+            OP_PING6 => (
+                Self::Ping6 {
+                    dst_ip: unpack_ipv6(words[1], words[2]),
+                },
+                3,
+            ),
+            OP_HTTPS_V6 => {
+                if words[2] == 0 || words[4] == 0 {
+                    return Err(WireError::Invalid);
+                }
+                let (port, method, has_ip) = unpack_https_meta(words[5])?;
+                if !has_ip {
+                    return Err(WireError::Invalid);
+                }
+                (
+                    Self::HttpsV6Request {
+                        req_offset: words[1],
+                        req_len: words[2],
+                        out_offset: words[3],
+                        out_cap: words[4],
+                        port,
+                        method,
+                        now_unix_secs: words[6],
+                    },
+                    7,
+                )
+            }
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -759,6 +826,39 @@ impl Reply {
             status: STATUS_OK,
             w1: lo,
             w2: hi,
+            w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn ipv6_info(global: Option<[u8; 16]>, gateway: Option<[u8; 16]>) -> Self {
+        let (glo, ghi) = match global {
+            Some(ip) => pack_ipv6(ip),
+            None => (0, 0),
+        };
+        let (gwlo, gwhi) = match gateway {
+            Some(ip) => pack_ipv6(ip),
+            None => (0, 0),
+        };
+        let flags = (global.is_some() as u64) | ((gateway.is_some() as u64) << 1);
+        Self {
+            status: STATUS_OK,
+            w1: glo,
+            w2: ghi,
+            w3: gwlo,
+            w4: gwhi,
+            w5: flags,
+            w6: 0,
+        }
+    }
+
+    pub const fn ping6_ok(rtt_ticks: u64, bytes: u64) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: rtt_ticks,
+            w2: bytes,
             w3: 0,
             w4: 0,
             w5: 0,
@@ -936,6 +1036,19 @@ mod tests {
                 dns: [1, 1, 1, 1],
             },
             Request::DhcpRenew,
+            Request::Ipv6Info,
+            Request::Ping6 {
+                dst_ip: [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            },
+            Request::HttpsV6Request {
+                req_offset: 0,
+                req_len: 96,
+                out_offset: 32_768,
+                out_cap: 32_768,
+                port: 8443,
+                method: HttpMethod::Get,
+                now_unix_secs: 1_780_272_000,
+            },
         ];
 
         for req in cases {
@@ -951,6 +1064,11 @@ mod tests {
             Reply::dns_resolved([10, 0, 2, 2]),
             Reply::ntp_ok(1_780_272_000, 500_000_000, 1),
             Reply::https_ok(200, 42),
+            Reply::ipv6_info(
+                Some([0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15]),
+                Some([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            ),
+            Reply::ping6_ok(4, 12),
             Reply::info(
                 [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
                 [10, 0, 2, 15],

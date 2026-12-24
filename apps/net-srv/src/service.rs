@@ -45,6 +45,10 @@ const POLL_STEP_TICKS: u64 = 2;
 
 const DHCP_PHASE_TIMEOUT_TICKS: u64 = 40;
 const DHCP_RETRY_TICKS: u64 = 20;
+const SLAAC_TIMEOUT_TICKS: u64 = 35;
+const SLAAC_RETRY_TICKS: u64 = 15;
+const PING6_TIMEOUT_TICKS: u64 = 200;
+const PING6_RETRY_TICKS: u64 = 40;
 
 const DNS_TIMEOUT_TICKS: u64 = 300;
 const DNS_RETRY_TICKS: u64 = 60;
@@ -155,6 +159,37 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         }
         self.dhcp_acquired = true;
         Some(ack_lease)
+    }
+
+    /// Sends RFC 4861 Router Solicitations (`ff02::2`) and pumps for a bounded startup
+    /// window so SLAAC global/ULA IPv6 address & default gateway autoconfigure when a
+    /// router advertisement is present (e.g., QEMU SLIRP `fec0::/64` or bare-metal LAN).
+    pub fn acquire_ipv6_slaac(&mut self) -> Option<[u8; 16]> {
+        if let Some(existing) = self.stack.ipv6_global() {
+            return Some(existing);
+        }
+        let start = self.clock.now_ticks();
+        let deadline = start.saturating_add(SLAAC_TIMEOUT_TICKS);
+        let mut next_send = start;
+        loop {
+            let now = self.clock.now_ticks();
+            if now >= next_send {
+                let _ = self.stack.send_router_solicit();
+                if self.flush_tx().is_err() {
+                    return self.stack.ipv6_global();
+                }
+                next_send = now.saturating_add(SLAAC_RETRY_TICKS);
+            }
+            if self.pump(POLL_STEP_TICKS).is_err() {
+                return self.stack.ipv6_global();
+            }
+            if let Some(global) = self.stack.ipv6_global() {
+                return Some(global);
+            }
+            if self.clock.now_ticks() >= deadline {
+                return None;
+            }
+        }
     }
 
     fn dhcp_exchange(
@@ -331,6 +366,8 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     (Some(h), None) => {
                         if let Some(parsed_ip) = parse_ipv4_literal(&h) {
                             EgressRule::ip(parsed_ip, protocol, port)
+                        } else if let Some(parsed_ip6) = rustic_net::parse_ipv6_literal(&h) {
+                            EgressRule::ipv6(parsed_ip6, protocol, port)
                         } else {
                             EgressRule::host(h, protocol, port)
                         }
@@ -497,7 +534,76 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             Request::DhcpRenew => {
                 self.dns_cache.clear();
                 let _ = self.acquire_dhcp_lease();
+                let _ = self.acquire_ipv6_slaac();
                 self.build_info_reply()
+            }
+            Request::Ipv6Info => {
+                if self.stack.ipv6_global().is_none() {
+                    let _ = self.acquire_ipv6_slaac();
+                }
+                Reply::ipv6_info(self.stack.ipv6_global(), self.stack.ipv6_gateway())
+            }
+            Request::Ping6 { dst_ip } => match self.ping_v6(dst_ip) {
+                Ok((rtt_ticks, bytes)) => Reply::ping6_ok(rtt_ticks, bytes),
+                Err(status) => Reply::error(status),
+            },
+            Request::HttpsV6Request {
+                req_offset,
+                req_len,
+                out_offset,
+                out_cap,
+                port,
+                method,
+                now_unix_secs,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(STATUS_NO_VMO);
+                };
+                let (req_start, req_count) =
+                    match validate_vmo_range(req_offset, req_len, buf.len()) {
+                        Ok(range) => range,
+                        Err(status) => return Reply::error(status),
+                    };
+                let (out_start, out_len_cap) =
+                    match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                        Ok(range) => range,
+                        Err(status) => return Reply::error(status),
+                    };
+                if req_count <= 16 {
+                    return Reply::error(STATUS_INVALID);
+                }
+                let mut ip6 = [0u8; 16];
+                ip6.copy_from_slice(&buf[req_start..req_start + 16]);
+                let payload =
+                    match decode_https_payload(&buf[req_start + 16..req_start + req_count]) {
+                        Ok(p) => p,
+                        Err(status) => return Reply::error(status),
+                    };
+                let effective_now = if now_unix_secs != 0 {
+                    i64::try_from(now_unix_secs).unwrap_or(i64::MAX)
+                } else if self.now_unix_secs != 0 {
+                    self.now_unix_secs
+                } else {
+                    self.clock.wall_unix_secs()
+                };
+                match self.https_v6_once(
+                    method,
+                    &payload.host,
+                    ip6,
+                    port,
+                    &payload.path,
+                    &payload.body,
+                    effective_now,
+                ) {
+                    Ok(resp) => {
+                        if resp.body.len() > out_len_cap {
+                            return Reply::error(STATUS_BOUNDS);
+                        }
+                        buf[out_start..out_start + resp.body.len()].copy_from_slice(&resp.body);
+                        Reply::https_ok(u64::from(resp.status), resp.body.len() as u64)
+                    }
+                    Err(status) => Reply::error(status),
+                }
             }
             Request::DnsAaaa {
                 host_offset,
@@ -1049,6 +1155,80 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         Err(STATUS_REDIRECT_BLOCKED)
     }
 
+    fn ping_v6(&mut self, dst_ip: [u8; 16]) -> Result<(u64, u64), u64> {
+        let mut entropy = [0u8; 2];
+        self.rng.fill(&mut entropy)?;
+        let id = u16::from_le_bytes(entropy).max(1);
+        let payload = b"rustic-ping6";
+        let start = self.clock.now_ticks();
+        let deadline = start.saturating_add(PING6_TIMEOUT_TICKS);
+        let mut next_send = start;
+        let mut seq = 1u16;
+
+        loop {
+            let now = self.clock.now_ticks();
+            if now >= next_send {
+                self.flush_tx()?;
+                let _ = self.stack.send_icmpv6_echo(dst_ip, id, seq, payload);
+                self.flush_tx()?;
+                seq = seq.wrapping_add(1).max(1);
+                next_send = now.saturating_add(PING6_RETRY_TICKS);
+            }
+            self.pump(POLL_STEP_TICKS)?;
+            while let Some((src_ip, rep_id, _rep_seq, data)) = self.stack.recv_icmpv6_echo_reply() {
+                if src_ip == dst_ip && rep_id == id {
+                    let rtt = self.clock.now_ticks().saturating_sub(start);
+                    return Ok((rtt, data.len() as u64));
+                }
+            }
+            if self.clock.now_ticks() >= deadline {
+                return Err(STATUS_TIMEOUT);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn https_v6_once(
+        &mut self,
+        method: HttpMethod,
+        host: &str,
+        target_ip6: [u8; 16],
+        port: u16,
+        path: &str,
+        body: &[u8],
+        now_unix_secs: i64,
+    ) -> Result<HttpResponse, u64> {
+        self.policy
+            .check_v6(Some(host), Some(target_ip6), Protocol::Https, port)
+            .map_err(|_| STATUS_EGRESS_DENIED)?;
+
+        let mut entropy = [0u8; 70];
+        self.rng.fill(&mut entropy)?;
+        let isn = u32::from_le_bytes([entropy[0], entropy[1], entropy[2], entropy[3]]);
+        let port_salt = u16::from_le_bytes([entropy[4], entropy[5]]);
+        let mut client_random = [0u8; 32];
+        client_random.copy_from_slice(&entropy[6..38]);
+        let mut x25519_secret = [0u8; 32];
+        x25519_secret.copy_from_slice(&entropy[38..70]);
+
+        let local_port = self.next_ephemeral_port(port_salt);
+        let now = self.clock.now_ticks();
+        let conn = self
+            .stack
+            .tcp_connect_v6(target_ip6, port, local_port, isn, now);
+        self.https_over_conn(
+            conn,
+            method,
+            host,
+            path,
+            body,
+            now_unix_secs,
+            now,
+            client_random,
+            x25519_secret,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn https_once(
         &mut self,
@@ -1074,7 +1254,32 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         let conn = self
             .stack
             .tcp_connect(target_ip, port, local_port, isn, now);
+        self.https_over_conn(
+            conn,
+            method,
+            host,
+            path,
+            body,
+            now_unix_secs,
+            now,
+            client_random,
+            x25519_secret,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn https_over_conn(
+        &mut self,
+        conn: rustic_net::TcpConnId,
+        method: HttpMethod,
+        host: &str,
+        path: &str,
+        body: &[u8],
+        now_unix_secs: i64,
+        now: u64,
+        client_random: [u8; 32],
+        x25519_secret: [u8; 32],
+    ) -> Result<HttpResponse, u64> {
         let result = (|| -> Result<HttpResponse, u64> {
             // 1. Wait for TCP 3-way handshake.
             let connect_deadline = now.saturating_add(TCP_CONNECT_TIMEOUT_TICKS);
@@ -1480,6 +1685,7 @@ mod guest {
         // Attempt RFC 2131 DHCPv4 lease discovery on startup; falls back cleanly to static
         // 10.0.2.15/24 gw 10.0.2.2 if no DHCP server responds.
         let _ = service.acquire_dhcp_lease();
+        let _ = service.acquire_ipv6_slaac();
         let mut vmo_state: Option<AttachedVmo> = None;
 
         loop {

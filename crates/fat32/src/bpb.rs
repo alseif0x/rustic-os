@@ -86,12 +86,20 @@ impl Bpb {
         let root_entry_count = u16::from_le_bytes([sector[17], sector[18]]);
         let total_sectors_16 = u16::from_le_bytes([sector[19], sector[20]]);
         let fat_size_16 = u16::from_le_bytes([sector[22], sector[23]]);
-        if root_entry_count != 0 || total_sectors_16 != 0 || fat_size_16 != 0 {
+        if root_entry_count != 0 || fat_size_16 != 0 {
             return Err(Error::Corrupt);
         }
 
         let media_type = sector[21];
-        let total_sectors = u32::from_le_bytes([sector[32], sector[33], sector[34], sector[35]]);
+        let total_sectors_32 = u32::from_le_bytes([sector[32], sector[33], sector[34], sector[35]]);
+        if total_sectors_16 != 0 && total_sectors_32 != 0 {
+            return Err(Error::Corrupt);
+        }
+        let total_sectors = if total_sectors_32 != 0 {
+            total_sectors_32
+        } else {
+            u32::from(total_sectors_16)
+        };
         let fat_size_sectors = u32::from_le_bytes([sector[36], sector[37], sector[38], sector[39]]);
         let ext_flags = u16::from_le_bytes([sector[40], sector[41]]);
         let fs_version = u16::from_le_bytes([sector[42], sector[43]]);
@@ -394,4 +402,51 @@ pub fn format_fat32<D: SectorDevice>(
 
     dev.flush()?;
     Ok((bpb, fs_info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_small_bpb() -> Bpb {
+        Bpb {
+            oem_name: DEFAULT_OEM_NAME,
+            bytes_per_sector: SECTOR_SIZE as u16,
+            sectors_per_cluster: 1,
+            reserved_sectors: DEFAULT_RESERVED_SECTORS,
+            num_fats: 2,
+            media_type: MEDIA_FIXED_DISK,
+            total_sectors: 32_768,
+            fat_size_sectors: 256,
+            ext_flags: 0,
+            fs_version: 0,
+            root_cluster: DEFAULT_ROOT_CLUSTER,
+            fs_info_sector: DEFAULT_FSINFO_SECTOR,
+            backup_boot_sector: DEFAULT_BACKUP_BOOT_SECTOR,
+            volume_id: 0x5255_5354,
+            volume_label: DEFAULT_VOL_LABEL,
+        }
+    }
+
+    #[test]
+    fn parse_accepts_small_fat32_with_total_sectors_16() {
+        let mut sector = sample_small_bpb().encode();
+        // Match Linux `mkfs.vfat -F 32` output on <=32 MiB volumes:
+        // TotSec16 carries the sector count while TotSec32 is zero.
+        sector[19..21].copy_from_slice(&32_768u16.to_le_bytes());
+        sector[32..36].copy_from_slice(&0u32.to_le_bytes());
+
+        let parsed = Bpb::parse(&sector, 32_768).expect("small FAT32 BPB should parse");
+        assert_eq!(parsed.total_sectors, 32_768);
+        assert_eq!(parsed.fat_size_sectors, 256);
+    }
+
+    #[test]
+    fn parse_rejects_conflicting_total_sectors_16_and_32() {
+        let mut sector = sample_small_bpb().encode();
+        sector[19..21].copy_from_slice(&32_768u16.to_le_bytes());
+        sector[32..36].copy_from_slice(&32_768u32.to_le_bytes());
+
+        assert_eq!(Bpb::parse(&sector, 32_768), Err(Error::Corrupt));
+    }
 }

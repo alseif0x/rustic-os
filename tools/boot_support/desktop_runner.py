@@ -1874,8 +1874,11 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     _wait_for_tree(
         shell,
         hd_win["id"],
-        lambda nodes: any("Self-Test PASS (5/5 subsystems)" in n["text"] for n in nodes),
-        "M16 Hardware Diagnostics 5/5 self-test pass",
+        lambda nodes: (
+            any(n["name"] == "CpuDiag" and "[OK] CPU:" in n["text"] for n in nodes)
+            and any("Self-Test PASS (6/6 subsystems)" in n["text"] for n in nodes)
+        ),
+        "M16/M41 Hardware Diagnostics CPUID + 6/6 self-test pass",
         deadline,
     )
     shell.run_command(f"ui action {hd_win['id']} 0 close", deadline)

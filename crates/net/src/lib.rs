@@ -51,15 +51,18 @@ pub use crate::inflate::{
 };
 pub use crate::ipv6::{
     ETH_TYPE_IPV6, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, ICMPV6_NEIGHBOR_ADVERT,
-    ICMPV6_NEIGHBOR_SOLICIT, IP_PROTO_ICMPV6, IPV6_ALL_NODES_MULTICAST, IPV6_DEFAULT_HOP_LIMIT,
-    IPV6_HEADER_LEN, IPV6_UNSPECIFIED, Icmpv6Echo, Ipv6Header, NDP_FLAG_OVERRIDE, NDP_FLAG_ROUTER,
-    NDP_FLAG_SOLICITED, NDP_HOP_LIMIT, NDP_OPT_SRC_LINK_ADDR, NDP_OPT_TGT_LINK_ADDR,
-    NdpNeighborAdvert, NdpNeighborSolicit, encode_icmpv6_echo_reply, encode_icmpv6_echo_request,
-    encode_ipv6, encode_ndp_neighbor_advert, encode_ndp_neighbor_solicit, encode_udp_v6,
-    format_ipv6, ipv6_transport_checksum, is_ipv6_multicast, is_ipv6_multicast_mac,
-    link_local_from_mac, multicast_mac_for_ipv6, parse_icmpv6_echo, parse_ipv6, parse_ipv6_literal,
-    parse_ndp_neighbor_advert, parse_ndp_neighbor_solicit, parse_udp_v6,
-    solicited_node_multicast_ip,
+    ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_ROUTER_ADVERT, ICMPV6_ROUTER_SOLICIT, IP_PROTO_ICMPV6,
+    IPV6_ALL_NODES_MULTICAST, IPV6_ALL_ROUTERS_MULTICAST, IPV6_DEFAULT_HOP_LIMIT, IPV6_HEADER_LEN,
+    IPV6_UNSPECIFIED, Icmpv6Echo, Ipv6Header, NDP_FLAG_OVERRIDE, NDP_FLAG_ROUTER,
+    NDP_FLAG_SOLICITED, NDP_HOP_LIMIT, NDP_OPT_PREFIX_INFO, NDP_OPT_SRC_LINK_ADDR,
+    NDP_OPT_TGT_LINK_ADDR, NDP_PREFIX_FLAG_AUTONOMOUS, NDP_PREFIX_FLAG_ON_LINK, NdpNeighborAdvert,
+    NdpNeighborSolicit, NdpRouterAdvert, encode_icmpv6_echo_reply, encode_icmpv6_echo_request,
+    encode_ipv6, encode_ndp_neighbor_advert, encode_ndp_neighbor_solicit,
+    encode_ndp_router_solicit, encode_tcp_v6, encode_udp_v6, format_ipv6, ipv6_transport_checksum,
+    is_ipv6_multicast, is_ipv6_multicast_mac, link_local_from_mac, multicast_mac_for_ipv6,
+    parse_icmpv6_echo, parse_ipv6, parse_ipv6_literal, parse_ndp_neighbor_advert,
+    parse_ndp_neighbor_solicit, parse_ndp_router_advert, parse_tcp_v6, parse_udp_v6,
+    slaac_address_from_prefix, solicited_node_multicast_ip,
 };
 pub use crate::ntp::{
     NTP_PACKET_LEN, NTP_PORT, NTP_UNIX_EPOCH_DELTA, NtpResponse, NtpTimestamp, build_sntp_request,
