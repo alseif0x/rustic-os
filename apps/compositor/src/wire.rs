@@ -48,6 +48,7 @@ pub const CMD_FILL_RECT: u8 = 1;
 pub const CMD_BORDER: u8 = 2;
 pub const CMD_TEXT: u8 = 3;
 pub const CMD_IMAGE: u8 = 4;
+pub const CMD_TEXT_SCALED: u8 = 5;
 
 /// Window flags bits in `UI_OP_LIST_WINDOWS` binary entries.
 pub const WIN_FLAG_ACTIVE: u8 = 1 << 0;
@@ -124,6 +125,13 @@ pub enum SceneCmd {
         x: i32,
         y: i32,
         color: u32,
+        text: String,
+    },
+    TextScaled {
+        x: i32,
+        y: i32,
+        color: u32,
+        scale: u8,
         text: String,
     },
     Image {
@@ -951,6 +959,20 @@ pub fn encode_scene(nodes: &[SemanticNode], cmds: &[SceneCmd]) -> Result<Vec<u8>
                 out.extend_from_slice(&color.to_le_bytes());
                 write_str(&mut out, text, MAX_STR_BYTES)?;
             }
+            SceneCmd::TextScaled {
+                x,
+                y,
+                color,
+                scale,
+                text,
+            } => {
+                out.push(CMD_TEXT_SCALED);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(&color.to_le_bytes());
+                out.push((*scale).clamp(1, 3));
+                write_str(&mut out, text, MAX_STR_BYTES)?;
+            }
             SceneCmd::Image { x, y, w, h, argb } => {
                 let expected = (*w as usize)
                     .checked_mul(*h as usize)
@@ -1015,6 +1037,13 @@ pub fn decode_scene(bytes: &[u8]) -> Result<(Vec<SemanticNode>, Vec<SceneCmd>), 
                 x: r.read_i32()?,
                 y: r.read_i32()?,
                 color: r.read_u32()?,
+                text: r.read_str(MAX_STR_BYTES)?,
+            },
+            CMD_TEXT_SCALED => SceneCmd::TextScaled {
+                x: r.read_i32()?,
+                y: r.read_i32()?,
+                color: r.read_u32()?,
+                scale: r.read_u8()?.clamp(1, 3),
                 text: r.read_str(MAX_STR_BYTES)?,
             },
             CMD_IMAGE => {
@@ -1340,6 +1369,13 @@ mod tests {
                 y: 44,
                 color: 0xFF00_0000,
                 text: String::from("España Ελληνικά 日本語"),
+            },
+            SceneCmd::TextScaled {
+                x: 14,
+                y: 80,
+                color: 0xFF1D_4ED8,
+                scale: 2,
+                text: String::from("RusticOS Web v6"),
             },
             SceneCmd::Image {
                 x: 100,

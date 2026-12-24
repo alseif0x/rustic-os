@@ -1592,7 +1592,19 @@ impl Desktop {
                             && !self.modifiers.altgr
                             && matches!(
                                 ch,
-                                's' | 'S' | 'f' | 'F' | 'w' | 'W' | 'r' | 'R' | 'n' | 'N'
+                                's' | 'S'
+                                    | 'f'
+                                    | 'F'
+                                    | 'w'
+                                    | 'W'
+                                    | 'r'
+                                    | 'R'
+                                    | 'n'
+                                    | 'N'
+                                    | 't'
+                                    | 'T'
+                                    | 'l'
+                                    | 'L'
                             ) =>
                     {
                         let focused = self
@@ -1604,6 +1616,8 @@ impl Desktop {
                             'f' => "ctrl+f",
                             'w' => "ctrl+w",
                             'r' => "ctrl+r",
+                            't' => "ctrl+t",
+                            'l' => "ctrl+l",
                             _ => "ctrl+n",
                         };
                         outcomes.push(DesktopOutcome::Action(ActionEvent {

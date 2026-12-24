@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, Desktop, DesktopOutcome, EV_ABS, EV_SYN, InputEvent,
     Keymap, PixelFormat, Rect, SemanticTree, Surface, UiError, WindowChrome, WindowId,
-    decode_evdev, draw_text,
+    decode_evdev, draw_text, draw_text_aa,
 };
 
 use crate::wire::{
@@ -794,6 +794,25 @@ impl<S: BlitSink> CompositorService<S> {
                     SceneCmd::Text { x, y, color, text } => {
                         let stats =
                             draw_text(&mut surface, x, y, Color::from_argb_u32(color), &text, None);
+                        replaced_chars =
+                            replaced_chars.saturating_add(u64::from(stats.replaced_count));
+                    }
+                    SceneCmd::TextScaled {
+                        x,
+                        y,
+                        color,
+                        scale,
+                        text,
+                    } => {
+                        let stats = draw_text_aa(
+                            &mut surface,
+                            x,
+                            y,
+                            Color::from_argb_u32(color),
+                            &text,
+                            u32::from(scale.clamp(1, 3)),
+                            None,
+                        );
                         replaced_chars =
                             replaced_chars.saturating_add(u64::from(stats.replaced_count));
                     }
