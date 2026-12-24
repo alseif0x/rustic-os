@@ -4554,19 +4554,34 @@ fn parse_ui_cmd(val: &Value) -> Result<UiSceneCmd, ExecFailure> {
             h: map_req_u32(val, "h")?,
             color: map_req_u32(val, "color")?,
         }),
-        "text" => {
+        "text" | "text_scaled" => {
             let text = match val.get("text") {
                 Some(Value::Str(s)) => s.clone(),
                 _ => {
                     return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_text"));
                 }
             };
-            Ok(UiSceneCmd::Text {
-                x: map_req_i32(val, "x")?,
-                y: map_req_i32(val, "y")?,
-                color: map_req_u32(val, "color")?,
-                text,
-            })
+            let scale = val
+                .get("scale")
+                .and_then(Value::as_u64)
+                .map(|s| s.clamp(1, 3) as u8)
+                .unwrap_or(if kind == "text_scaled" { 2 } else { 1 });
+            if scale > 1 {
+                Ok(UiSceneCmd::TextScaled {
+                    x: map_req_i32(val, "x")?,
+                    y: map_req_i32(val, "y")?,
+                    color: map_req_u32(val, "color")?,
+                    scale,
+                    text,
+                })
+            } else {
+                Ok(UiSceneCmd::Text {
+                    x: map_req_i32(val, "x")?,
+                    y: map_req_i32(val, "y")?,
+                    color: map_req_u32(val, "color")?,
+                    text,
+                })
+            }
         }
         "image" => {
             let x = map_req_i32(val, "x")?;

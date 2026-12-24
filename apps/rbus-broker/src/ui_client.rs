@@ -87,6 +87,13 @@ pub enum UiSceneCmd {
         color: u32,
         text: String,
     },
+    TextScaled {
+        x: i32,
+        y: i32,
+        color: u32,
+        scale: u8,
+        text: String,
+    },
     Image {
         x: i32,
         y: i32,
@@ -266,6 +273,7 @@ const CMD_FILL_RECT: u8 = 1;
 const CMD_BORDER: u8 = 2;
 const CMD_TEXT: u8 = 3;
 const CMD_IMAGE: u8 = 4;
+const CMD_TEXT_SCALED: u8 = 5;
 
 const WIN_FLAG_ACTIVE: u8 = 1 << 0;
 const WIN_FLAG_VISIBLE: u8 = 1 << 1;
@@ -347,6 +355,20 @@ pub fn encode_scene_payload(nodes: &[UiNode], cmds: &[UiSceneCmd]) -> Result<Vec
                 out.extend_from_slice(&x.to_le_bytes());
                 out.extend_from_slice(&y.to_le_bytes());
                 out.extend_from_slice(&color.to_le_bytes());
+                write_str(&mut out, text, MAX_STR_BYTES)?;
+            }
+            UiSceneCmd::TextScaled {
+                x,
+                y,
+                color,
+                scale,
+                text,
+            } => {
+                out.push(CMD_TEXT_SCALED);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(&color.to_le_bytes());
+                out.push((*scale).clamp(1, 3));
                 write_str(&mut out, text, MAX_STR_BYTES)?;
             }
             UiSceneCmd::Image {

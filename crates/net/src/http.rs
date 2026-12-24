@@ -314,20 +314,29 @@ fn decode_content_encoding(raw: &[u8], encoding: Option<&str>) -> Result<Vec<u8>
     let Some(enc_raw) = encoding else {
         return Ok(raw.to_vec());
     };
-    let enc = enc_raw.trim();
-    if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
-        return Ok(raw.to_vec());
+    let mut buf = raw.to_vec();
+    // Per RFC 9110 §8.4, multiple comma-separated content codings are applied in order
+    // and must be decoded in reverse order.
+    let codings: Vec<&str> = enc_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    for enc in codings.into_iter().rev() {
+        if enc.eq_ignore_ascii_case("identity") {
+            continue;
+        } else if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+            buf = inflate_gzip(&buf, MAX_HTTP_BODY_BYTES).map_err(|_| NetError::HttpFormat)?;
+        } else if enc.eq_ignore_ascii_case("deflate") {
+            // Real HTTP servers emit either RFC 1950 zlib or raw RFC 1951 DEFLATE for `deflate`.
+            buf = inflate_zlib(&buf, MAX_HTTP_BODY_BYTES)
+                .or_else(|_| inflate_raw(&buf, MAX_HTTP_BODY_BYTES))
+                .map_err(|_| NetError::HttpFormat)?;
+        } else {
+            return Err(NetError::HttpFormat);
+        }
     }
-    if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
-        return inflate_gzip(raw, MAX_HTTP_BODY_BYTES).map_err(|_| NetError::HttpFormat);
-    }
-    if enc.eq_ignore_ascii_case("deflate") {
-        // Real HTTP servers emit either RFC 1950 zlib or raw RFC 1951 DEFLATE for `deflate`.
-        return inflate_zlib(raw, MAX_HTTP_BODY_BYTES)
-            .or_else(|_| inflate_raw(raw, MAX_HTTP_BODY_BYTES))
-            .map_err(|_| NetError::HttpFormat);
-    }
-    Err(NetError::HttpFormat)
+    Ok(buf)
 }
 
 /// Parses an `http://` or `https://` URL into protocol, host, optional IPv4 literal, port, and path.

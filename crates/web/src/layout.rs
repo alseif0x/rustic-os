@@ -64,6 +64,13 @@ pub enum DrawCmd {
         color: Rgba,
         text: String,
     },
+    DrawTextScaled {
+        x: i32,
+        y: i32,
+        color: Rgba,
+        scale: u8,
+        text: String,
+    },
     DrawImage {
         x: i32,
         y: i32,
@@ -937,6 +944,19 @@ impl<'a> LayoutCtx<'a> {
                     color,
                     text,
                 },
+                DrawCmd::DrawTextScaled {
+                    x,
+                    y,
+                    color,
+                    scale,
+                    text,
+                } => DrawCmd::DrawTextScaled {
+                    x: x + dx,
+                    y: y + dy,
+                    color,
+                    scale,
+                    text,
+                },
                 DrawCmd::DrawImage { x, y, w, h, src } => DrawCmd::DrawImage {
                     x: x + dx,
                     y: y + dy,
@@ -1717,21 +1737,54 @@ impl<'a> LayoutCtx<'a> {
         };
 
         let mut block_y = inner_y;
-        let mut inline = InlineCursor::new(content_x, inner_y, content_w);
-
-        if let Some(node) = self.dom.get(node_id) {
-            for &child in &node.children {
-                self.layout_child_in_flow(
-                    child,
-                    content_x,
-                    content_w,
-                    style.color,
-                    &mut inline,
-                    &mut block_y,
-                );
+        let has_interactive_child = self.dom.get(node_id).is_some_and(|n| {
+            n.children.iter().any(|&cid| {
+                matches!(
+                    self.dom.tag_name(cid),
+                    Some("a" | "button" | "input" | "select" | "textarea" | "img" | "svg")
+                )
+            })
+        });
+        if tag == "h1" && !has_interactive_child {
+            let heading_text = crate::engine::collapse_ws(&self.dom.text_content(node_id));
+            if !heading_text.is_empty() {
+                let scale = 2u8;
+                let char_w = CHAR_WIDTH * u32::from(scale);
+                let line_h = LINE_HEIGHT * u32::from(scale);
+                let cap_chars = (content_w / char_w).max(1) as usize;
+                let mut rest = heading_text.as_str();
+                while !rest.is_empty() {
+                    let (chunk, next_rest) = split_line_chunk(rest, cap_chars, true);
+                    if !chunk.is_empty() {
+                        self.result.display_list.push(DrawCmd::DrawTextScaled {
+                            x: content_x,
+                            y: block_y,
+                            color: style.color,
+                            scale,
+                            text: chunk.to_string(),
+                        });
+                    }
+                    block_y += line_h as i32;
+                    rest = next_rest.trim_start_matches(' ');
+                }
             }
+        } else {
+            let mut inline = InlineCursor::new(content_x, inner_y, content_w);
+
+            if let Some(node) = self.dom.get(node_id) {
+                for &child in &node.children {
+                    self.layout_child_in_flow(
+                        child,
+                        content_x,
+                        content_w,
+                        style.color,
+                        &mut inline,
+                        &mut block_y,
+                    );
+                }
+            }
+            inline.flush(&mut block_y);
         }
-        inline.flush(&mut block_y);
 
         let min_content_h = if tag == "li" { LINE_HEIGHT } else { 0 };
         let content_h = ((block_y - inner_y).max(0) as u32).max(min_content_h);

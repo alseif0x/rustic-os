@@ -138,6 +138,43 @@ impl WebPage {
         sources
     }
 
+    /// Returns deduplicated resolved URLs referenced by `<link rel="stylesheet" href="...">`.
+    pub fn stylesheet_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        for link_id in self.dom.find_by_tag("link") {
+            let is_sheet = self.dom.attr(link_id, "rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("stylesheet"))
+            });
+            if !is_sheet {
+                continue;
+            }
+            if let Some(raw_href) = self.dom.attr(link_id, "href") {
+                let trimmed = raw_href.trim();
+                if !trimmed.is_empty() {
+                    let resolved = resolve_url(&self.base_url, trimmed);
+                    if !urls.contains(&resolved) {
+                        urls.push(resolved);
+                    }
+                }
+            }
+        }
+        urls
+    }
+
+    /// Appends rules parsed from an external CSS stylesheet and recomputes layout & semantics.
+    pub fn add_stylesheet(&mut self, css: &str) {
+        if css.trim().is_empty() {
+            return;
+        }
+        let parsed = StyleSheet::parse(css);
+        if parsed.rules.is_empty() {
+            return;
+        }
+        self.stylesheet.rules.extend(parsed.rules);
+        self.recompute();
+    }
+
     /// Decodes a BMP/PPM image for `src` (raw or resolved URL), caches it, and recomputes layout.
     pub fn attach_image(&mut self, src: &str, bytes: &[u8]) -> Result<(), WebError> {
         let decoded = decode_image(bytes)?;
@@ -833,7 +870,7 @@ fn has_direct_non_ws_text(dom: &Dom, node_id: NodeId) -> bool {
     })
 }
 
-fn collapse_ws(s: &str) -> String {
+pub(crate) fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_ws = true;
     for ch in s.chars() {

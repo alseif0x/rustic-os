@@ -37,6 +37,8 @@ pub const TAB_BAR_HEIGHT: u32 = 24;
 pub const TOOLBAR_HEIGHT: u32 = 32;
 /// Total browser chrome height (`TAB_BAR_HEIGHT + TOOLBAR_HEIGHT = 56`).
 pub const CHROME_HEIGHT: u32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
+/// Height in pixels of the optional in-page Find Bar (`y = 56..84`).
+pub const FIND_BAR_HEIGHT: u32 = 28;
 /// Maximum simultaneous tabs held inside one isolated browser window.
 pub const MAX_TABS: usize = 4;
 /// Fixed semantic node IDs for the browser chrome (disjoint from DOM IDs).
@@ -49,6 +51,11 @@ pub const NODE_CLOSE_TAB: u64 = 9006;
 pub const NODE_BOOKMARK: u64 = 9007;
 pub const NODE_DOWNLOAD: u64 = 9008;
 pub const NODE_LIBRARY: u64 = 9009;
+pub const NODE_FORWARD: u64 = 9010;
+pub const NODE_FIND_TOGGLE: u64 = 9011;
+pub const NODE_FIND_INPUT: u64 = 9012;
+pub const NODE_FIND_NEXT: u64 = 9013;
+pub const NODE_FIND_CLOSE: u64 = 9014;
 pub const NODE_TAB_BASE: u64 = 9100;
 
 fn is_about_url(url: &str) -> bool {
@@ -352,6 +359,41 @@ pub fn encode_page_scene_with_toolbar(
     )
 }
 
+/// Computes case-insensitive match bounding boxes `(x, y, w, h)` in page coordinates
+/// across all `DrawText` and `DrawTextScaled` commands in `page`.
+fn find_text_matches(page: &WebPage, query: &str) -> Vec<(i32, i32, u32, u32)> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_chars = needle.chars().count().max(1) as u32;
+    let mut matches = Vec::new();
+    for cmd in &page.layout().display_list {
+        let (tx, ty, scale, text) = match cmd {
+            DrawCmd::DrawText { x, y, text, .. } => (*x, *y, 1u32, text.as_str()),
+            DrawCmd::DrawTextScaled {
+                x, y, scale, text, ..
+            } => (*x, *y, u32::from((*scale).clamp(1, 3)), text.as_str()),
+            _ => continue,
+        };
+        let hay = text.to_lowercase();
+        let mut search_from = 0usize;
+        while let Some(pos) = hay[search_from..].find(&needle) {
+            let byte_idx = search_from + pos;
+            let char_col = hay[..byte_idx].chars().count() as u32;
+            let mx = tx.saturating_add((char_col.saturating_mul(8).saturating_mul(scale)) as i32);
+            let mw = needle_chars.saturating_mul(8).saturating_mul(scale);
+            let mh = 16u32.saturating_mul(scale);
+            matches.push((mx, ty, mw, mh));
+            if matches.len() >= 128 {
+                return matches;
+            }
+            search_from = byte_idx + needle.len().max(1);
+        }
+    }
+    matches
+}
+
 /// Converts active tab page, multi-tab strip, bookmarks count, and toolbar into `ui.set_scene`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_browser_scene(
@@ -365,8 +407,42 @@ pub fn encode_browser_scene(
     client_h: u32,
     scroll_y: i32,
 ) -> (Vec<Value>, Vec<Value>) {
+    encode_browser_scene_v6(
+        page,
+        tab_titles,
+        active_tab,
+        bookmark_count,
+        url_input,
+        url_focused,
+        false,
+        false,
+        "",
+        0,
+        client_w,
+        client_h,
+        scroll_y,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_browser_scene_v6(
+    page: &WebPage,
+    tab_titles: &[String],
+    active_tab: usize,
+    bookmark_count: usize,
+    url_input: &str,
+    url_focused: bool,
+    find_open: bool,
+    find_focused: bool,
+    find_query: &str,
+    find_index: usize,
+    client_w: u32,
+    client_h: u32,
+    scroll_y: i32,
+) -> (Vec<Value>, Vec<Value>) {
+    let top_chrome = CHROME_HEIGHT + if find_open { FIND_BAR_HEIGHT } else { 0 };
     let sem_nodes = page.semantic_nodes();
-    let mut child_ids = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 8);
+    let mut child_ids = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 14);
     for idx in 0..tab_titles.len() {
         child_ids.push(Value::U64(NODE_TAB_BASE + idx as u64));
     }
@@ -375,21 +451,28 @@ pub fn encode_browser_scene(
     child_ids.push(Value::U64(NODE_BOOKMARK));
     child_ids.push(Value::U64(NODE_DOWNLOAD));
     child_ids.push(Value::U64(NODE_LIBRARY));
+    child_ids.push(Value::U64(NODE_FIND_TOGGLE));
     child_ids.push(Value::U64(NODE_BACK));
+    child_ids.push(Value::U64(NODE_FORWARD));
     child_ids.push(Value::U64(NODE_RELOAD));
     child_ids.push(Value::U64(NODE_URL));
     child_ids.push(Value::U64(NODE_GO));
+    if find_open {
+        child_ids.push(Value::U64(NODE_FIND_INPUT));
+        child_ids.push(Value::U64(NODE_FIND_NEXT));
+        child_ids.push(Value::U64(NODE_FIND_CLOSE));
+    }
     for n in sem_nodes {
         child_ids.push(Value::U64(n.node_id as u64));
     }
 
     let tb_y = u64::from(TAB_BAR_HEIGHT);
-    let url_w = client_w.saturating_sub(116).max(60);
+    let url_w = client_w.saturating_sub(148).max(60);
     let go_x = client_w.saturating_sub(44) as i32;
     let go_x_u64 = coord_to_u64(go_x);
 
     let title = page_window_title(page);
-    let mut nodes = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 9);
+    let mut nodes = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 15);
     nodes.push(Value::Map(vec![
         (String::from("id"), Value::U64(0)),
         (String::from("role"), Value::Str(String::from("document"))),
@@ -410,8 +493,8 @@ pub fn encode_browser_scene(
     ]));
 
     // Tab strip semantic nodes (`y = 2..22`).
-    let has_other_focus = url_focused || page.focused_node().is_some();
-    let ctrl_reserve = 160u32;
+    let has_other_focus = url_focused || find_focused || page.focused_node().is_some();
+    let ctrl_reserve = 188u32;
     let avail_tab_w = client_w.saturating_sub(ctrl_reserve).max(48);
     let pill_w = (avail_tab_w / (tab_titles.len().max(1) as u32)).clamp(44, 140);
     let mut tab_x = 4u64;
@@ -430,11 +513,12 @@ pub fn encode_browser_scene(
         ));
         tab_x += u64::from(pill_w) + 4;
     }
-    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(156)));
+    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(184)));
     let close_tab_x = new_tab_x + 26;
     let bookmark_x = close_tab_x + 26;
     let download_x = bookmark_x + 36;
     let library_x = download_x + 32;
+    let find_btn_x = library_x + 36;
     let bm_label = if bookmark_count > 0 {
         format!("*{bookmark_count}")
     } else {
@@ -490,6 +574,16 @@ pub fn encode_browser_scene(
         (library_x, 2, 32, 20),
         &["focus", "click"],
     ));
+    nodes.push(toolbar_node(
+        NODE_FIND_TOGGLE,
+        "button",
+        "find",
+        "F",
+        "",
+        false,
+        (find_btn_x, 2, 24, 20),
+        &["focus", "click"],
+    ));
 
     // Navigation toolbar semantic nodes (`y = 28..52`).
     nodes.push(toolbar_node(
@@ -503,13 +597,23 @@ pub fn encode_browser_scene(
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
+        NODE_FORWARD,
+        "button",
+        "forward",
+        ">",
+        "",
+        false,
+        (36, tb_y + 4, 28, 24),
+        &["focus", "click"],
+    ));
+    nodes.push(toolbar_node(
         NODE_RELOAD,
         "button",
         "reload",
         "R",
         "",
         false,
-        (36, tb_y + 4, 28, 24),
+        (68, tb_y + 4, 28, 24),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -519,7 +623,7 @@ pub fn encode_browser_scene(
         "",
         url_input,
         url_focused,
-        (68, tb_y + 4, u64::from(url_w), 24),
+        (100, tb_y + 4, u64::from(url_w), 24),
         &["focus", "click", "set_value", "submit"],
     ));
     nodes.push(toolbar_node(
@@ -533,27 +637,117 @@ pub fn encode_browser_scene(
         &["focus", "click"],
     ));
 
-    let y_offset = (CHROME_HEIGHT as i32).saturating_sub(scroll_y);
+    let matches = if find_open {
+        find_text_matches(page, find_query)
+    } else {
+        Vec::new()
+    };
+    let active_match = if matches.is_empty() {
+        0
+    } else {
+        find_index % matches.len()
+    };
+
+    let count_lbl = if matches.is_empty() {
+        String::from("0/0")
+    } else {
+        format!("{}/{}", active_match + 1, matches.len())
+    };
+
+    if find_open {
+        let fb_y = u64::from(CHROME_HEIGHT);
+        let find_w = client_w.saturating_sub(196).max(80);
+        let next_x = 52u64 + u64::from(find_w) + 60;
+        let close_x = next_x + 48;
+        nodes.push(toolbar_node(
+            NODE_FIND_INPUT,
+            "text_input",
+            "find_query",
+            &count_lbl,
+            find_query,
+            find_focused,
+            (52, fb_y + 3, u64::from(find_w), 22),
+            &["focus", "click", "set_value", "submit"],
+        ));
+        nodes.push(toolbar_node(
+            NODE_FIND_NEXT,
+            "button",
+            "find_next",
+            "Next",
+            "",
+            false,
+            (next_x, fb_y + 3, 44, 22),
+            &["focus", "click"],
+        ));
+        nodes.push(toolbar_node(
+            NODE_FIND_CLOSE,
+            "button",
+            "find_close",
+            "X",
+            "",
+            false,
+            (close_x, fb_y + 3, 24, 22),
+            &["focus", "click"],
+        ));
+    }
+
+    let y_offset = (top_chrome as i32).saturating_sub(scroll_y);
     for node in sem_nodes {
-        if let Some(encoded) = encode_semantic_node(node, y_offset, !url_focused) {
+        if let Some(encoded) =
+            encode_semantic_node(node, y_offset, top_chrome, !url_focused && !find_focused)
+        {
             nodes.push(encoded);
         }
     }
 
-    let mut cmds = Vec::with_capacity(page.layout().display_list.len() + tab_titles.len() * 3 + 24);
-    // Render page display list shifted below the 56px tab strip + navigation toolbar.
+    let mut cmds = Vec::with_capacity(
+        page.layout().display_list.len() + matches.len() + tab_titles.len() * 3 + 36,
+    );
+    // Paint page background/box commands first, inject Find highlights right before text commands!
+    let mut emitted_highlights = false;
     for cmd in &page.layout().display_list {
-        if let Some(encoded) = encode_draw_cmd(page, cmd, y_offset) {
+        if !emitted_highlights
+            && !matches.is_empty()
+            && matches!(
+                cmd,
+                DrawCmd::DrawText { .. } | DrawCmd::DrawTextScaled { .. }
+            )
+        {
+            emitted_highlights = true;
+            for (idx, &(mx, my, mw, mh)) in matches.iter().enumerate() {
+                let y0 = my.saturating_add(y_offset);
+                let y1 = y0.saturating_add(mh as i32);
+                if y1 <= top_chrome as i32 {
+                    continue;
+                }
+                let cy0 = y0.max(top_chrome as i32);
+                let ch = y1.saturating_sub(cy0).max(0) as u64;
+                let hl_color = if idx == active_match {
+                    0xFFFB_923C
+                } else {
+                    0xFFFE_F08A
+                };
+                cmds.push(cmd_rect(
+                    "fill_rect",
+                    coord_to_u64(mx),
+                    coord_to_u64(cy0),
+                    u64::from(mw),
+                    ch,
+                    hl_color,
+                ));
+            }
+        }
+        if let Some(encoded) = encode_draw_cmd(page, cmd, y_offset, top_chrome) {
             cmds.push(encoded);
         }
     }
 
     // Crisp right-edge visual scrollbar track & thumb whenever page exceeds viewport height.
-    let page_h = client_h.saturating_sub(CHROME_HEIGHT).max(32);
+    let page_h = client_h.saturating_sub(top_chrome).max(32);
     let content_h = page.layout().content_height;
     if content_h > page_h && client_w > 16 {
         let track_x = u64::from(client_w.saturating_sub(8));
-        let track_y = u64::from(CHROME_HEIGHT);
+        let track_y = u64::from(top_chrome);
         let track_h = u64::from(page_h);
         cmds.push(cmd_rect(
             "fill_rect",
@@ -618,7 +812,7 @@ pub fn encode_browser_scene(
         }
         draw_tx += u64::from(pill_w) + 4;
     }
-    // [+] New tab, [x] Close tab, [*] Bookmark controls
+    // [+] New tab, [x] Close tab, [*] Bookmark, [DL], [Lib], [F] Find controls
     cmds.push(cmd_rect(
         "fill_rect",
         new_tab_x,
@@ -680,6 +874,27 @@ pub fn encode_browser_scene(
     cmds.push(cmd_rect("fill_rect", library_x, 2, 32, 20, 0xFFDB_EAFE));
     cmds.push(cmd_rect("border", library_x, 2, 32, 20, 0xFF25_63EB));
     cmds.push(cmd_text(library_x + 4, 4, 0xFF1E_3A8A, "Lib"));
+    cmds.push(cmd_rect(
+        "fill_rect",
+        find_btn_x,
+        2,
+        24,
+        20,
+        if find_open {
+            0xFFFE_F08A
+        } else {
+            TOOLBAR_BTN_BG_COLOR
+        },
+    ));
+    cmds.push(cmd_rect(
+        "border",
+        find_btn_x,
+        2,
+        24,
+        20,
+        TOOLBAR_BTN_BORDER_COLOR,
+    ));
+    cmds.push(cmd_text(find_btn_x + 8, 4, TOOLBAR_TEXT_COLOR, "F"));
 
     // Paint the 32px toolbar chrome (`y = 24..56`) on top so it remains crisp across resizes.
     cmds.push(cmd_rect(
@@ -716,7 +931,7 @@ pub fn encode_browser_scene(
         TOOLBAR_BTN_BORDER_COLOR,
     ));
     cmds.push(cmd_text(14, tb_y + 8, TOOLBAR_TEXT_COLOR, "<"));
-    // [R] Reload button
+    // [>] Forward button
     cmds.push(cmd_rect(
         "fill_rect",
         36,
@@ -733,11 +948,29 @@ pub fn encode_browser_scene(
         24,
         TOOLBAR_BTN_BORDER_COLOR,
     ));
-    cmds.push(cmd_text(46, tb_y + 8, TOOLBAR_TEXT_COLOR, "R"));
-    // URL text input bar
+    cmds.push(cmd_text(46, tb_y + 8, TOOLBAR_TEXT_COLOR, ">"));
+    // [R] Reload button
     cmds.push(cmd_rect(
         "fill_rect",
         68,
+        tb_y + 4,
+        28,
+        24,
+        TOOLBAR_BTN_BG_COLOR,
+    ));
+    cmds.push(cmd_rect(
+        "border",
+        68,
+        tb_y + 4,
+        28,
+        24,
+        TOOLBAR_BTN_BORDER_COLOR,
+    ));
+    cmds.push(cmd_text(78, tb_y + 8, TOOLBAR_TEXT_COLOR, "R"));
+    // URL text input bar
+    cmds.push(cmd_rect(
+        "fill_rect",
+        100,
         tb_y + 4,
         u64::from(url_w),
         24,
@@ -745,7 +978,7 @@ pub fn encode_browser_scene(
     ));
     cmds.push(cmd_rect(
         "border",
-        68,
+        100,
         tb_y + 4,
         u64::from(url_w),
         24,
@@ -758,7 +991,7 @@ pub fn encode_browser_scene(
     let max_url_chars = (url_w.saturating_sub(12) / 8).max(4) as usize;
     let url_draw = sanitize_and_truncate(url_input, max_url_chars);
     if !url_draw.is_empty() {
-        cmds.push(cmd_text(74, tb_y + 8, TOOLBAR_TEXT_COLOR, &url_draw));
+        cmds.push(cmd_text(106, tb_y + 8, TOOLBAR_TEXT_COLOR, &url_draw));
     }
     // [Go] button
     cmds.push(cmd_rect(
@@ -783,6 +1016,78 @@ pub fn encode_browser_scene(
         TOOLBAR_GO_TEXT_COLOR,
         "Go",
     ));
+
+    // Optional 28px interactive Find Bar (`y = 56..84`) when Ctrl+F or [F] is active.
+    if find_open {
+        let fb_y = u64::from(CHROME_HEIGHT);
+        let find_w = client_w.saturating_sub(196).max(80);
+        let count_x = 52u64 + u64::from(find_w) + 8;
+        let next_x = 52u64 + u64::from(find_w) + 60;
+        let close_x = next_x + 48;
+        cmds.push(cmd_rect(
+            "fill_rect",
+            0,
+            fb_y,
+            u64::from(client_w),
+            u64::from(FIND_BAR_HEIGHT),
+            0xFFF1_F5F9,
+        ));
+        cmds.push(cmd_rect(
+            "fill_rect",
+            0,
+            fb_y + u64::from(FIND_BAR_HEIGHT - 1),
+            u64::from(client_w),
+            1,
+            TOOLBAR_BORDER_COLOR,
+        ));
+        cmds.push(cmd_text(6, fb_y + 6, TOOLBAR_TEXT_COLOR, "Find:"));
+        cmds.push(cmd_rect(
+            "fill_rect",
+            52,
+            fb_y + 3,
+            u64::from(find_w),
+            22,
+            TOOLBAR_INPUT_BG_COLOR,
+        ));
+        cmds.push(cmd_rect(
+            "border",
+            52,
+            fb_y + 3,
+            u64::from(find_w),
+            22,
+            if find_focused {
+                TOOLBAR_INPUT_FOCUS_BORDER
+            } else {
+                TOOLBAR_BORDER_COLOR
+            },
+        ));
+        let max_q = (find_w.saturating_sub(10) / 8).max(4) as usize;
+        let q_draw = sanitize_and_truncate(find_query, max_q);
+        if !q_draw.is_empty() {
+            cmds.push(cmd_text(58, fb_y + 6, TOOLBAR_TEXT_COLOR, &q_draw));
+        }
+        cmds.push(cmd_text(count_x, fb_y + 6, 0xFF33_4155, &count_lbl));
+        cmds.push(cmd_rect(
+            "fill_rect",
+            next_x,
+            fb_y + 3,
+            44,
+            22,
+            TOOLBAR_BTN_BG_COLOR,
+        ));
+        cmds.push(cmd_rect(
+            "border",
+            next_x,
+            fb_y + 3,
+            44,
+            22,
+            TOOLBAR_BTN_BORDER_COLOR,
+        ));
+        cmds.push(cmd_text(next_x + 6, fb_y + 6, TOOLBAR_TEXT_COLOR, "Next"));
+        cmds.push(cmd_rect("fill_rect", close_x, fb_y + 3, 24, 22, 0xFFFEE2E2));
+        cmds.push(cmd_rect("border", close_x, fb_y + 3, 24, 22, 0xFFDC_2626));
+        cmds.push(cmd_text(close_x + 8, fb_y + 6, 0xFF99_1B1B, "X"));
+    }
 
     (nodes, cmds)
 }
@@ -854,10 +1159,15 @@ fn sanitize_and_truncate(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn encode_semantic_node(node: &WebSemanticNode, y_offset: i32, allow_focus: bool) -> Option<Value> {
+fn encode_semantic_node(
+    node: &WebSemanticNode,
+    y_offset: i32,
+    top_chrome: u32,
+    allow_focus: bool,
+) -> Option<Value> {
     let raw_y = node.y.saturating_add(y_offset);
     let raw_bot = raw_y.saturating_add(node.h as i32);
-    let chrome_i32 = CHROME_HEIGHT as i32;
+    let chrome_i32 = top_chrome as i32;
     if raw_bot <= chrome_i32 {
         return None;
     }
@@ -887,8 +1197,8 @@ fn encode_semantic_node(node: &WebSemanticNode, y_offset: i32, allow_focus: bool
     ]))
 }
 
-fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32) -> Option<Value> {
-    let chrome_i32 = CHROME_HEIGHT as i32;
+fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32, top_chrome: u32) -> Option<Value> {
+    let chrome_i32 = top_chrome as i32;
     match cmd {
         DrawCmd::FillRect { x, y, w, h, color } => {
             let y0 = y.saturating_add(y_offset);
@@ -943,6 +1253,33 @@ fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32) -> Option<Value
                     String::from("color"),
                     Value::U64(u64::from(color.to_argb_u32())),
                 ),
+                (String::from("text"), Value::Str(text.clone())),
+            ]))
+        }
+        DrawCmd::DrawTextScaled {
+            x,
+            y,
+            color,
+            scale,
+            text,
+        } => {
+            let eff_scale = (*scale).clamp(1, 3);
+            let y0 = y.saturating_add(y_offset);
+            if y0.saturating_add(16 * i32::from(eff_scale)) <= chrome_i32 {
+                return None;
+            }
+            Some(Value::Map(vec![
+                (
+                    String::from("kind"),
+                    Value::Str(String::from("text_scaled")),
+                ),
+                (String::from("x"), Value::U64(coord_to_u64(*x))),
+                (String::from("y"), Value::U64(coord_to_u64(y0))),
+                (
+                    String::from("color"),
+                    Value::U64(u64::from(color.to_argb_u32())),
+                ),
+                (String::from("scale"), Value::U64(u64::from(eff_scale))),
                 (String::from("text"), Value::Str(text.clone())),
             ]))
         }
@@ -1185,6 +1522,7 @@ impl<B: TabBus> JsFetchHandler for TabFetchBridge<'_, B> {
 struct LoadedDocument {
     page: WebPage,
     html: String,
+    cached_stylesheets: Vec<String>,
     cached_images: Vec<(String, Vec<u8>)>,
 }
 
@@ -1202,6 +1540,16 @@ fn load_page_with_assets(
         bus,
     };
     let mut page = WebPage::load_with_fetcher(url, &html, client_w, page_h, Some(&mut bridge));
+    let mut cached_stylesheets = Vec::new();
+    for css_url in page.stylesheet_urls().into_iter().take(8) {
+        if let Ok((status, bytes)) = fetch_https_raw(&css_url, ip, HttpMethod::Get, None, bus)
+            && (200..300).contains(&status)
+            && let Ok(css_text) = String::from_utf8(bytes)
+        {
+            page.add_stylesheet(&css_text);
+            cached_stylesheets.push(css_text);
+        }
+    }
     let mut cached_images = Vec::new();
 
     for raw_src in page.image_sources() {
@@ -1243,6 +1591,7 @@ fn load_page_with_assets(
     Ok(LoadedDocument {
         page,
         html,
+        cached_stylesheets,
         cached_images,
     })
 }
@@ -1293,10 +1642,16 @@ fn open_tab_window(
 struct TabSession {
     page: WebPage,
     current_html: String,
+    cached_stylesheets: Vec<String>,
     cached_images: Vec<(String, Vec<u8>)>,
     history_back: Vec<String>,
+    history_forward: Vec<String>,
     url_input: String,
     url_focused: bool,
+    find_open: bool,
+    find_focused: bool,
+    find_query: String,
+    find_index: usize,
     client_w: u32,
     client_h: u32,
     scroll_y: i32,
@@ -1310,15 +1665,42 @@ impl TabSession {
         Self {
             page: doc.page,
             current_html: doc.html,
+            cached_stylesheets: doc.cached_stylesheets,
             cached_images: doc.cached_images,
             history_back: Vec::new(),
+            history_forward: Vec::new(),
             url_input,
             url_focused: false,
+            find_open: false,
+            find_focused: false,
+            find_query: String::new(),
+            find_index: 0,
             client_w,
             client_h,
             scroll_y: 0,
             total_images,
         }
+    }
+
+    fn top_chrome(&self) -> u32 {
+        CHROME_HEIGHT + if self.find_open { FIND_BAR_HEIGHT } else { 0 }
+    }
+
+    fn scroll_to_active_match(&mut self) {
+        if !self.find_open || self.find_query.trim().is_empty() {
+            return;
+        }
+        let matches = find_text_matches(&self.page, &self.find_query);
+        if matches.is_empty() {
+            return;
+        }
+        let (_, my, _, _) = matches[self.find_index % matches.len()];
+        let vh = self.page_h() as i32;
+        let max_scroll = (self.page.layout().content_height as i32)
+            .saturating_sub(vh)
+            .max(0);
+        let desired = my.saturating_sub(vh / 3).clamp(0, max_scroll);
+        self.scroll_y = desired;
     }
 
     fn scroll_by(&mut self, dy: i32) -> bool {
@@ -1334,7 +1716,7 @@ impl TabSession {
     }
 
     fn page_h(&self) -> u32 {
-        self.client_h.saturating_sub(CHROME_HEIGHT).max(32)
+        self.client_h.saturating_sub(self.top_chrome()).max(32)
     }
 
     fn push_history(&mut self, url: &str) {
@@ -1347,17 +1729,31 @@ impl TabSession {
         self.history_back.push(String::from(url));
     }
 
+    fn push_forward(&mut self, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if self.history_forward.len() >= MAX_HISTORY_BACK {
+            self.history_forward.remove(0);
+        }
+        self.history_forward.push(String::from(url));
+    }
+
     fn install_document(&mut self, doc: LoadedDocument, record_history: bool) {
         if record_history {
             let prev = String::from(self.page.base_url());
             self.push_history(&prev);
+            self.history_forward.clear();
         }
         self.total_images = self.total_images.saturating_add(doc.cached_images.len());
         self.url_input = String::from(doc.page.base_url());
         self.url_focused = false;
+        self.find_focused = false;
+        self.find_index = 0;
         self.scroll_y = 0;
         self.page = doc.page;
         self.current_html = doc.html;
+        self.cached_stylesheets = doc.cached_stylesheets;
         self.cached_images = doc.cached_images;
     }
 
@@ -1371,6 +1767,9 @@ impl TabSession {
             self.client_w,
             self.page_h(),
         );
+        for css in &self.cached_stylesheets {
+            resized.add_stylesheet(css);
+        }
         for (src, bytes) in &self.cached_images {
             let _ = resized.attach_image(src, bytes);
         }
@@ -1401,6 +1800,7 @@ impl TabSession {
                 LoadedDocument {
                     page,
                     html,
+                    cached_stylesheets: Vec::new(),
                     cached_images: Vec::new(),
                 },
                 record_history,
@@ -1562,8 +1962,8 @@ fn render_about_page(
     };
     let mut html = format!(
         "<!DOCTYPE html><html><head><title>{page_title}</title></head><body>\
-         <h1>RusticBrowser v5</h1>\
-         <p>Isolated Ring-3 Web Engine (TLS 1.3, HTML Forms, Tables, Code Blocks, Downloads)</p>\
+         <h1>RusticBrowser v6</h1>\
+         <p>Isolated Ring-3 Web Engine (TLS 1.3, Gzip, External CSS, Forms, Tables, Find &amp; Downloads)</p>\
          <p><a id=\"nav_home\" href=\"about:home\">Library</a> | \
          <a id=\"nav_downloads\" href=\"about:downloads\">Downloads ({})</a></p>",
         downloads.len()
@@ -1838,13 +2238,17 @@ fn push_scene(
 ) -> Result<u64, TabFailure> {
     let session = browser.current();
     let titles = browser.tab_titles();
-    let (nodes, cmds) = encode_browser_scene(
+    let (nodes, cmds) = encode_browser_scene_v6(
         &session.page,
         &titles,
         browser.active,
         browser.bookmarks.len(),
         &session.url_input,
         session.url_focused,
+        session.find_open,
+        session.find_focused,
+        &session.find_query,
+        session.find_index,
         session.client_w,
         session.client_h,
         session.scroll_y,
@@ -2105,6 +2509,7 @@ fn apply_click_outcome(
                     LoadedDocument {
                         page,
                         html,
+                        cached_stylesheets: Vec::new(),
                         cached_images: Vec::new(),
                     },
                     true,
@@ -2220,6 +2625,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         LoadedDocument {
             page,
             html,
+            cached_stylesheets: Vec::new(),
             cached_images: Vec::new(),
         }
     } else {
@@ -2474,15 +2880,61 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     }
                 }
                 "shortcut" if arg == "ctrl+f" => {
-                    browser.current_mut().url_focused = true;
+                    let cur = browser.current_mut();
+                    cur.find_open = true;
+                    cur.find_focused = true;
+                    cur.url_focused = false;
                     true
+                }
+                "shortcut" if arg == "ctrl+l" => {
+                    let cur = browser.current_mut();
+                    cur.url_focused = true;
+                    cur.find_focused = false;
+                    true
+                }
+                "shortcut" if arg == "ctrl+t" => {
+                    if browser.tabs.len() < MAX_TABS {
+                        let cw = browser.current().client_w;
+                        let ch = browser.current().client_h;
+                        let ph = browser.current().page_h();
+                        let html = render_about_page(
+                            "about:home",
+                            &browser.bookmarks,
+                            &browser.recent_history,
+                            &browser.downloads,
+                            browser.home_dir.as_deref(),
+                        );
+                        let page = WebPage::load("about:home", &html, cw, ph);
+                        let mut session = TabSession::new(
+                            LoadedDocument {
+                                page,
+                                html,
+                                cached_stylesheets: Vec::new(),
+                                cached_images: Vec::new(),
+                            },
+                            cw,
+                            ch,
+                        );
+                        session.url_focused = true;
+                        browser.tabs.push(session);
+                        browser.active = browser.tabs.len() - 1;
+                        true
+                    } else {
+                        false
+                    }
                 }
                 "focus" => {
                     let cur = browser.current_mut();
                     if node_id == NODE_URL {
                         cur.url_focused = true;
+                        cur.find_focused = false;
+                    } else if node_id == NODE_FIND_INPUT {
+                        cur.find_open = true;
+                        cur.find_focused = true;
+                        cur.url_focused = false;
                     } else {
                         cur.url_focused = false;
+                        cur.find_focused = false;
                         let _ = cur.page.focus_node(node_id as usize);
                     }
                     true
@@ -2492,9 +2944,19 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     if node_id == NODE_URL {
                         cur.url_input = String::from(arg);
                         cur.url_focused = true;
+                        cur.find_focused = false;
+                        true
+                    } else if node_id == NODE_FIND_INPUT {
+                        cur.find_open = true;
+                        cur.find_focused = true;
+                        cur.url_focused = false;
+                        cur.find_query = String::from(arg);
+                        cur.find_index = 0;
+                        cur.scroll_to_active_match();
                         true
                     } else {
                         cur.url_focused = false;
+                        cur.find_focused = false;
                         cur.page.set_value(node_id as usize, arg).is_ok()
                     }
                 }
@@ -2530,6 +2992,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 Some(LoadedDocument {
                                     page,
                                     html,
+                                    cached_stylesheets: Vec::new(),
                                     cached_images: Vec::new(),
                                 })
                             } else {
@@ -2645,6 +3108,39 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             false
                         }
                     }
+                    NODE_FIND_TOGGLE => {
+                        let cur = browser.current_mut();
+                        cur.find_open = !cur.find_open;
+                        cur.find_focused = cur.find_open;
+                        cur.url_focused = false;
+                        if cur.find_open {
+                            cur.scroll_to_active_match();
+                        }
+                        true
+                    }
+                    NODE_FIND_INPUT => {
+                        let cur = browser.current_mut();
+                        cur.find_open = true;
+                        cur.find_focused = true;
+                        cur.url_focused = false;
+                        true
+                    }
+                    NODE_FIND_NEXT => {
+                        let cur = browser.current_mut();
+                        if cur.find_open && !cur.find_query.trim().is_empty() {
+                            cur.find_index = cur.find_index.saturating_add(1);
+                            cur.scroll_to_active_match();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    NODE_FIND_CLOSE => {
+                        let cur = browser.current_mut();
+                        cur.find_open = false;
+                        cur.find_focused = false;
+                        true
+                    }
                     NODE_BACK => {
                         let bms = browser.bookmarks.clone();
                         let hist = browser.recent_history.clone();
@@ -2652,6 +3148,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let mut dls = core::mem::take(&mut browser.downloads);
                         let cur = browser.current_mut();
                         let ok = if let Some(prev_url) = cur.history_back.pop() {
+                            let cur_url = String::from(cur.page.base_url());
                             if cur.try_navigate_url(
                                 &prev_url,
                                 false,
@@ -2663,9 +3160,41 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 &mut dls,
                                 home.as_deref(),
                             ) {
+                                cur.push_forward(&cur_url);
                                 true
                             } else {
                                 cur.history_back.push(prev_url);
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        browser.downloads = dls;
+                        ok
+                    }
+                    NODE_FORWARD => {
+                        let bms = browser.bookmarks.clone();
+                        let hist = browser.recent_history.clone();
+                        let home = browser.home_dir.clone();
+                        let mut dls = core::mem::take(&mut browser.downloads);
+                        let cur = browser.current_mut();
+                        let ok = if let Some(next_url) = cur.history_forward.pop() {
+                            let cur_url = String::from(cur.page.base_url());
+                            if cur.try_navigate_url(
+                                &next_url,
+                                false,
+                                config.ip.as_deref(),
+                                bus,
+                                &mut downloads_saved,
+                                &bms,
+                                &hist,
+                                &mut dls,
+                                home.as_deref(),
+                            ) {
+                                cur.push_history(&cur_url);
+                                true
+                            } else {
+                                cur.history_forward.push(next_url);
                                 false
                             }
                         } else {
@@ -2696,7 +3225,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         ok
                     }
                     NODE_URL => {
-                        browser.current_mut().url_focused = true;
+                        let cur = browser.current_mut();
+                        cur.url_focused = true;
+                        cur.find_focused = false;
                         true
                     }
                     NODE_GO => {
@@ -2772,7 +3303,17 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     }
                 },
                 "submit" => {
-                    if node_id == NODE_URL {
+                    if node_id == NODE_FIND_INPUT {
+                        let cur = browser.current_mut();
+                        if !arg.is_empty() {
+                            cur.find_query = String::from(arg);
+                        }
+                        cur.find_open = true;
+                        cur.find_focused = true;
+                        cur.find_index = cur.find_index.saturating_add(1);
+                        cur.scroll_to_active_match();
+                        true
+                    } else if node_id == NODE_URL {
                         let bms = browser.bookmarks.clone();
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
@@ -3542,7 +4083,7 @@ mod tests {
             .iter()
             .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_URL))
             .expect("url node");
-        assert_eq!(url_node.get("w").and_then(Value::as_u64), Some(604));
+        assert_eq!(url_node.get("w").and_then(Value::as_u64), Some(572));
         let go_node = bus
             .last_scene_nodes
             .iter()
@@ -3878,5 +4419,76 @@ mod tests {
             .filter_map(|n| n.get("id").and_then(Value::as_u64))
             .collect();
         assert_eq!(focused_ids, vec![inp_id as u64]);
+    }
+
+    #[test]
+    fn m39_external_css_forward_history_ctrl_t_l_and_in_page_find() {
+        let mut bus = MockTabBus::new();
+        bus.pages.insert(
+            String::from("/p1"),
+            Value::Str(String::from(
+                "<html><head><title>Page One</title>\
+                 <link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
+                 <h1>Web v6 Heading</h1>\
+                 <div class=\"card\"><p>First needle rustic</p><p>Second needle rustic</p></div>\
+                 </body></html>",
+            )),
+        );
+        bus.pages.insert(
+            String::from("/style.css"),
+            Value::Str(String::from(
+                ".card { background-color: #dbeafe; } h1 { color: #b91c1c; }",
+            )),
+        );
+        bus.pages.insert(
+            String::from("/p2"),
+            Value::Str(String::from(
+                "<html><head><title>Page Two</title></head><body><h1>Second</h1></body></html>",
+            )),
+        );
+
+        // 1. Navigate /p1 -> /p2, Back [<] -> /p1, Forward [>] -> /p2, Back [<] -> /p1.
+        bus.push_event(NODE_URL, "submit", "https://fixture.rustic.test:8443/p2");
+        bus.push_event(NODE_BACK, "click", "");
+        bus.push_event(NODE_FORWARD, "click", "");
+        bus.push_event(NODE_BACK, "click", "");
+        // 2. Ctrl+F opens Find Bar, search "rustic" -> 2 matches highlighted, click Next -> 2/2.
+        bus.push_event(0, "shortcut", "ctrl+f");
+        bus.push_event(NODE_FIND_INPUT, "set_value", "rustic");
+        bus.push_event(NODE_FIND_NEXT, "click", "");
+        // 3. Ctrl+T opens a new tab at about:home with URL bar focused, then Ctrl+W closes it back to /p1.
+        bus.push_event(0, "shortcut", "ctrl+t");
+        bus.push_event(0, "shortcut", "ctrl+w");
+        bus.push_event(0, "close", "");
+
+        let cfg =
+            TabConfig::parse("url=https://fixture.rustic.test:8443/p1 mode=interactive").unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.final_url, "https://fixture.rustic.test:8443/p1");
+        assert!(bus.get_paths.iter().any(|p| p == "/style.css"));
+
+        // Verify external CSS applied (.card bg #dbeafe), 2x scaled h1 text_scaled emitted,
+        // Find bar shows "2/2" and orange active highlight rect (0xFFFB_923C)!
+        let has_card_bg = bus.last_scene_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+                && c.get("color").and_then(Value::as_u64) == Some(0xFFDB_EAFE)
+        });
+        assert!(has_card_bg, "external CSS .card background missing");
+        let has_scaled_h1 = bus.last_scene_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("text_scaled")
+                && c.get("scale").and_then(Value::as_u64) == Some(2)
+                && c.get("color").and_then(Value::as_u64) == Some(0xFFB9_1C1C)
+        });
+        assert!(has_scaled_h1, "2x scaled h1 text_scaled command missing");
+        let has_active_find_hl = bus.last_scene_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+                && c.get("color").and_then(Value::as_u64) == Some(0xFFFB_923C)
+        });
+        assert!(has_active_find_hl, "active find match highlight missing");
+        let has_count_2_of_2 = bus.last_scene_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("text")
+                && c.get("text").and_then(Value::as_str) == Some("2/2")
+        });
+        assert!(has_count_2_of_2, "find bar match counter '2/2' missing");
     }
 }

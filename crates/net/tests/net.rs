@@ -822,3 +822,51 @@ fn ipv6_ndp_icmpv6_echo_udpv6_dns_aaaa_and_ipv6_egress_policy() {
         Err(NetError::EgressDenied)
     );
 }
+
+#[test]
+fn http_response_decodes_chunked_plus_multi_content_encoding_gzip() {
+    // Valid RFC 1952 gzip frame wrapping a raw stored DEFLATE block for "<h1>Web v6</h1>".
+    let plain = b"<h1>Web v6</h1>";
+    let mut gz = Vec::new();
+    gz.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03]);
+    // Final stored deflate block: BFINAL=1, BTYPE=00 -> 0x01, LEN, NLEN, data.
+    let len = plain.len() as u16;
+    gz.push(0x01);
+    gz.extend_from_slice(&len.to_le_bytes());
+    gz.extend_from_slice(&(!len).to_le_bytes());
+    gz.extend_from_slice(plain);
+    // Compute IEEE CRC32 for the gzip trailer.
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in plain {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc = !crc;
+    gz.extend_from_slice(&crc.to_le_bytes());
+    gz.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+
+    // Split gzip payload across two HTTP/1.1 chunks with multi-coding Content-Encoding.
+    let split = gz.len() / 2;
+    let mut raw = Vec::new();
+    raw.extend_from_slice(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nContent-Encoding: identity, gzip\r\n\r\n",
+    );
+    raw.extend_from_slice(format!("{:x}\r\n", split).as_bytes());
+    raw.extend_from_slice(&gz[..split]);
+    raw.extend_from_slice(b"\r\n");
+    raw.extend_from_slice(format!("{:x}\r\n", gz.len() - split).as_bytes());
+    raw.extend_from_slice(&gz[split..]);
+    raw.extend_from_slice(b"\r\n0\r\n\r\n");
+
+    let parsed = rustic_net::parse_http_response(&raw)
+        .expect("parse_http_response must succeed")
+        .expect("complete chunked response must be returned");
+    assert_eq!(parsed.status, 200);
+    assert_eq!(parsed.body.as_slice(), plain);
+}
