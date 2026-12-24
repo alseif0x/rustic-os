@@ -464,6 +464,12 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
         children.push(NODE_PROC_ROW_BASE + idx as u64);
     }
 
+    let cpu_brand = rustic_sdk::cpuid::detect().brand;
+    let desktop_line = if cpu_brand.is_empty() {
+        snap.fb_summary.clone()
+    } else {
+        format!("{} | {}", snap.fb_summary, cpu_brand)
+    };
     let mut nodes = vec![
         node(
             NODE_WINDOW,
@@ -502,7 +508,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             NODE_DESKTOP,
             "label",
             "Desktop",
-            &snap.fb_summary,
+            &desktop_line,
             "",
             false,
             (22, 86, card_w.saturating_sub(16), 20),
@@ -644,7 +650,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             22,
             86,
             pal.text,
-            &fit_line(&snap.fb_summary, card_w.saturating_sub(16)),
+            &fit_line(&desktop_line, card_w.saturating_sub(16)),
         ),
         cmd_text(
             22,

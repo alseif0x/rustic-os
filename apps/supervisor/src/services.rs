@@ -4083,6 +4083,53 @@ fn launch_spotlight_app(
     );
 }
 
+fn launch_hwdiag_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) {
+    if vfs.client.stat("/bin/hwdiag.elf").is_err() {
+        return;
+    }
+    let grants = [
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/vault")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+    ];
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/hwdiag.elf",
+            args: "win_x=110 win_y=62 win_w=580 win_h=396",
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_desktop_app_launch(
     me: u64,
@@ -4136,6 +4183,7 @@ fn dispatch_desktop_app_launch(
         "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
         "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
         "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
+        "hwdiag" => launch_hwdiag_app(me, vfs, rbus, jobs, pending_rbus),
         "launcher" => launch_spotlight_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
         _ => {}
     }

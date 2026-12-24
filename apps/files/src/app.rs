@@ -31,6 +31,7 @@ pub const NODE_STATUS: u64 = 14;
 pub const NODE_PREVIEW_TITLE: u64 = 15;
 pub const NODE_HOME: u64 = 16;
 pub const NODE_OPEN_FILE: u64 = 17;
+pub const NODE_USB: u64 = 18;
 pub const NODE_ENTRY_BASE: u64 = 100;
 pub const NODE_PREVIEW_BASE: u64 = 200;
 pub const NODE_SNAP_BASE: u64 = 300;
@@ -942,6 +943,19 @@ impl FilesState {
                 self.navigate_home(bus);
                 true
             }
+            NODE_USB => {
+                self.cwd = String::from("/mnt/usb");
+                self.dir_scroll = 0;
+                self.preview_path = None;
+                self.preview_lines.clear();
+                self.refresh_dir(bus);
+                if self.entries.is_empty() && self.status.starts_with("List error:") {
+                    self.status = String::from("No USB drive mounted at /mnt/usb");
+                } else {
+                    self.status = String::from("Opened /mnt/usb (FAT32 USB Drive)");
+                }
+                true
+            }
             NODE_OPEN_FILE => {
                 if let Some(path) = self.preview_path.clone() {
                     self.open_file_in_app(&path, bus);
@@ -1011,6 +1025,7 @@ impl FilesState {
         child_ids.push(Value::U64(NODE_REFRESH));
         child_ids.push(Value::U64(NODE_SNAP_CREATE));
         child_ids.push(Value::U64(NODE_HOME));
+        child_ids.push(Value::U64(NODE_USB));
         child_ids.push(Value::U64(NODE_PATH));
         child_ids.push(Value::U64(NODE_PREVIEW_TITLE));
         if self.preview_path.is_some() {
@@ -1112,20 +1127,30 @@ impl FilesState {
             BTN_BG_COLOR,
             TEXT_PRIMARY_COLOR,
         );
+        push_button_widget(
+            &mut nodes,
+            &mut cmds,
+            NODE_USB,
+            "usb",
+            "USB",
+            (264, 4, 44, 24),
+            0xFF0D_9488,
+            TEXT_PRIMARY_COLOR,
+        );
 
-        let path_w = self.client_w.saturating_sub(274).max(40);
+        let path_w = self.client_w.saturating_sub(322).max(40);
         let path_text = format!("Path: {}", self.cwd);
         nodes.push(semantic_node(
             NODE_PATH,
             "heading",
             "path",
             &path_text,
-            (266, 8, u64::from(path_w), u64::from(LINE_HEIGHT)),
+            (314, 8, u64::from(path_w), u64::from(LINE_HEIGHT)),
             &[],
             Vec::new(),
         ));
         let path_draw = truncate_chars(&path_text, (path_w / CHAR_WIDTH).max(4) as usize);
-        cmds.push(cmd_text(266, 8, TEXT_ACCENT_COLOR, &path_draw));
+        cmds.push(cmd_text(314, 8, TEXT_ACCENT_COLOR, &path_draw));
 
         // Left pane: directory listing.
         cmds.push(cmd_fill_rect(

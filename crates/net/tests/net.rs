@@ -870,3 +870,137 @@ fn http_response_decodes_chunked_plus_multi_content_encoding_gzip() {
     assert_eq!(parsed.status, 200);
     assert_eq!(parsed.body.as_slice(), plain);
 }
+
+#[test]
+fn ipv6_slaac_ndp_queue_and_tcpv6_handshake_data_and_close() {
+    use rustic_net::{
+        ETH_TYPE_IPV6, ICMPV6_ROUTER_ADVERT, IP_PROTO_ICMPV6, IPV6_ALL_NODES_MULTICAST,
+        NDP_HOP_LIMIT, NDP_OPT_PREFIX_INFO, NDP_OPT_SRC_LINK_ADDR, NDP_PREFIX_FLAG_AUTONOMOUS,
+        NDP_PREFIX_FLAG_ON_LINK, NetConfig, NetStack, TcpState, encode_ethernet, encode_ipv6,
+        format_ipv6, ipv6_transport_checksum, multicast_mac_for_ipv6, parse_ipv6_literal,
+    };
+
+    let mac_a = [0x52, 0x54, 0x00, 0x00, 0x00, 0x1a];
+    let mac_b = [0x52, 0x54, 0x00, 0x00, 0x00, 0x1b];
+    let mut client = NetStack::new(NetConfig {
+        mac: mac_a,
+        ip: [10, 0, 2, 15],
+        netmask: [255, 255, 255, 0],
+        gateway: [10, 0, 2, 2],
+    });
+    let mut server = NetStack::new(NetConfig {
+        mac: mac_b,
+        ip: [10, 0, 2, 16],
+        netmask: [255, 255, 255, 0],
+        gateway: [10, 0, 2, 2],
+    });
+
+    // 1. Client emits Router Solicitation and receives SLAAC Router Advertisement (`fec0::/64`).
+    client.send_router_solicit().unwrap();
+    let rs_frames = client.poll_tx_frames(1);
+    assert_eq!(rs_frames.len(), 1);
+
+    let router_ll = server.ipv6_link_local();
+    let mut ra = Vec::new();
+    ra.extend_from_slice(&[ICMPV6_ROUTER_ADVERT, 0, 0, 0, 64, 0, 0x07, 0x08]);
+    ra.extend_from_slice(&[0u8; 8]);
+    ra.push(NDP_OPT_SRC_LINK_ADDR);
+    ra.push(1);
+    ra.extend_from_slice(&mac_b);
+    ra.push(NDP_OPT_PREFIX_INFO);
+    ra.push(4);
+    ra.push(64);
+    ra.push(NDP_PREFIX_FLAG_ON_LINK | NDP_PREFIX_FLAG_AUTONOMOUS);
+    ra.extend_from_slice(&86_400u32.to_be_bytes());
+    ra.extend_from_slice(&14_400u32.to_be_bytes());
+    ra.extend_from_slice(&[0u8; 4]);
+    ra.extend_from_slice(&[0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let csum = ipv6_transport_checksum(router_ll, IPV6_ALL_NODES_MULTICAST, IP_PROTO_ICMPV6, &ra);
+    ra[2..4].copy_from_slice(&csum.to_be_bytes());
+    let ra_pkt = encode_ipv6(
+        router_ll,
+        IPV6_ALL_NODES_MULTICAST,
+        IP_PROTO_ICMPV6,
+        NDP_HOP_LIMIT,
+        &ra,
+    )
+    .unwrap();
+    let ra_frame = encode_ethernet(
+        multicast_mac_for_ipv6(IPV6_ALL_NODES_MULTICAST),
+        mac_b,
+        ETH_TYPE_IPV6,
+        &ra_pkt,
+    );
+    client.on_rx_frame(&ra_frame, 2);
+
+    let client_global = client.ipv6_global().expect("SLAAC global IPv6 must be set");
+    assert_eq!(format_ipv6(client_global), "fec0::5054:ff:fe00:1a");
+    assert_eq!(client.ipv6_gateway(), Some(router_ll));
+
+    // Configure matching global address on server and listen on port 8443.
+    let server_global = parse_ipv6_literal("fec0::2").unwrap();
+    server.configure_ipv6(Some(server_global), None);
+    server.tcp_listen(8443, 50_000);
+
+    // 2. Client initiates TCPv6 connect WITHOUT pre-populated NDP entry -> NDP queues SYN & completes 3-way handshake!
+    let cid = client.tcp_connect_v6(server_global, 8443, 45_000, 10_000, 3);
+    let mut tick = 4u64;
+    for _ in 0..8 {
+        for f in client.poll_tx_frames(tick) {
+            server.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+        for f in server.poll_tx_frames(tick) {
+            client.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+    }
+    assert_eq!(client.tcp_state(cid), TcpState::Established);
+    let sid = server.tcp_accept(8443).expect("server must accept TCPv6");
+    assert_eq!(server.tcp_state(sid), TcpState::Established);
+
+    // 3. Bidirectional TCPv6 data transfer + clean FIN close.
+    client
+        .tcp_send(cid, b"GET /v6 HTTP/1.1\r\n\r\n", tick)
+        .unwrap();
+    for _ in 0..4 {
+        for f in client.poll_tx_frames(tick) {
+            server.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+        for f in server.poll_tx_frames(tick) {
+            client.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+    }
+    assert_eq!(server.tcp_recv(sid), b"GET /v6 HTTP/1.1\r\n\r\n");
+
+    server
+        .tcp_send(sid, b"HTTP/1.1 200 OK\r\n\r\nv6-ok", tick)
+        .unwrap();
+    server.tcp_close(sid, tick).unwrap();
+    for _ in 0..4 {
+        for f in server.poll_tx_frames(tick) {
+            client.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+        for f in client.poll_tx_frames(tick) {
+            server.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+    }
+    assert_eq!(client.tcp_recv(cid), b"HTTP/1.1 200 OK\r\n\r\nv6-ok");
+    client.tcp_close(cid, tick).unwrap();
+    for _ in 0..4 {
+        for f in client.poll_tx_frames(tick) {
+            server.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+        for f in server.poll_tx_frames(tick) {
+            client.on_rx_frame(&f, tick);
+        }
+        tick += 1;
+    }
+    assert_eq!(client.tcp_state(cid), TcpState::Closed);
+    assert_eq!(server.tcp_state(sid), TcpState::Closed);
+}

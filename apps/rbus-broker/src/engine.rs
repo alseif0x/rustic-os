@@ -670,6 +670,34 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     param("ip", ParamType::Str, false, "Optional target IPv4 address"),
                 ],
             },
+            ActionDesc {
+                name: String::from("ping6"),
+                description: String::from(
+                    "Send an ICMPv6 Echo Request (RFC 4443) over NDP to an IPv6 target",
+                ),
+                required_action: ActionMask::READ,
+                params: vec![param("ip", ParamType::Str, true, "Target IPv6 address")],
+            },
+            ActionDesc {
+                name: String::from("https6"),
+                description: String::from(
+                    "Perform an HTTP/1.1 GET/POST request over native TCPv6 + TLS 1.3",
+                ),
+                required_action: ActionMask::READ,
+                params: vec![
+                    param("host", ParamType::Str, true, "TLS SNI and HTTP Host name"),
+                    param("port", ParamType::U64, true, "Target TCPv6 port"),
+                    param("path", ParamType::Str, true, "HTTP request path (e.g. /)"),
+                    param("ip6", ParamType::Str, true, "Target IPv6 address"),
+                    param(
+                        "method",
+                        ParamType::Str,
+                        false,
+                        "HTTP method: 'GET' (default) or 'POST'",
+                    ),
+                    param("body", ParamType::Str, false, "Optional request body"),
+                ],
+            },
         ],
     });
 
@@ -1667,6 +1695,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "ntp") => self.exec_net_ntp(req),
             ("net", "dns_aaaa") => self.exec_net_dns_aaaa(req),
             ("net", "ws_send") => self.exec_net_ws_send(req),
+            ("net", "ping6") => self.exec_net_ping6(req),
+            ("net", "https6") => self.exec_net_https6(req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),
@@ -2617,6 +2647,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
         let info = net.info().map_err(ExecFailure::from_net)?;
+        let v6_info = net.ipv6_info().unwrap_or_default();
+        let (v6_global, v6_gw) = (v6_info.global, v6_info.gateway);
         let mac_str = format!(
             "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
             info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]
@@ -2624,6 +2656,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let fmt_ip = |ip: [u8; 4]| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
         let ipv6_ll =
             rustic_net::ipv6::format_ipv6(rustic_net::ipv6::link_local_from_mac(info.mac));
+        let ipv6_global_str = v6_global
+            .map(rustic_net::ipv6::format_ipv6)
+            .unwrap_or_default();
+        let ipv6_gw_str = v6_gw.map(rustic_net::ipv6::format_ipv6).unwrap_or_default();
         let payload = Value::Map(vec![
             (String::from("mac"), Value::Str(mac_str)),
             (String::from("ip"), Value::Str(fmt_ip(info.ip))),
@@ -2631,6 +2667,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("gateway"), Value::Str(fmt_ip(info.gateway))),
             (String::from("dns"), Value::Str(fmt_ip(info.dns_server))),
             (String::from("ipv6"), Value::Str(ipv6_ll)),
+            (String::from("ipv6_global"), Value::Str(ipv6_global_str)),
+            (String::from("ipv6_gateway"), Value::Str(ipv6_gw_str)),
             (String::from("rules"), Value::U64(info.rules)),
             (String::from("anchors"), Value::U64(info.anchors)),
             (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
@@ -3225,6 +3263,60 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("message"), reply_val),
         ]);
         Ok((None, payload, format!("wss://{host}:{port}{path}")))
+    }
+
+    fn exec_net_ping6(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let ip_raw = require_str_arg(req, "ip")?;
+        let dst_ip = rustic_net::parse_ipv6_literal(ip_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ipv6"))?;
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let (rtt_ticks, bytes) = net.ping6(dst_ip).map_err(ExecFailure::from_net)?;
+        let canonical = rustic_net::format_ipv6(dst_ip);
+        let payload = Value::Map(vec![
+            (String::from("ip"), Value::Str(canonical.clone())),
+            (String::from("rtt_ticks"), Value::U64(rtt_ticks)),
+            (String::from("bytes"), Value::U64(bytes)),
+        ]);
+        Ok((None, payload, canonical))
+    }
+
+    fn exec_net_https6(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let ip6_raw = require_str_arg(req, "ip6")?;
+        let ip6 = rustic_net::parse_ipv6_literal(ip6_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ipv6"))?;
+        let method = match optional_str_arg(req, "method")? {
+            None | Some("GET") | Some("get") => HttpMethod::Get,
+            Some("POST") | Some("post") => HttpMethod::Post,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_method",
+                ));
+            }
+        };
+        let body = optional_str_arg(req, "body")?.unwrap_or("");
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let res = net
+            .https_v6_request(method, host, ip6, port, path, body.as_bytes())
+            .map_err(ExecFailure::from_net)?;
+        let body_val = match String::from_utf8(res.body) {
+            Ok(text) => Value::Str(text),
+            Err(err) => Value::Bytes(err.into_bytes()),
+        };
+        let payload = Value::Map(vec![
+            (String::from("status"), Value::U64(u64::from(res.status))),
+            (String::from("body"), body_val),
+        ]);
+        Ok((None, payload, format!("https://[{ip6_raw}]:{port}{path}")))
     }
 
     fn exec_net_https(
@@ -5293,6 +5385,8 @@ mod tests {
                 "ntp",
                 "dns_aaaa",
                 "ws_send",
+                "ping6",
+                "https6",
             ]
         );
 

@@ -14,6 +14,7 @@ pub const NODE_STORAGE: u64 = 6;
 pub const NODE_SELFTEST_STATUS: u64 = 7;
 pub const NODE_BTN_SELFTEST: u64 = 8;
 pub const NODE_BTN_CLOSE: u64 = 9;
+pub const NODE_CPU: u64 = 10;
 
 const COLOR_BG: u64 = 0xFF0E_1620;
 const COLOR_CARD: u64 = 0xFF16_2230;
@@ -37,8 +38,8 @@ impl Default for HwDiagConfig {
         Self {
             x: 96,
             y: 62,
-            w: 520,
-            h: 360,
+            w: 580,
+            h: 396,
             max_idle_polls: 0,
         }
     }
@@ -73,6 +74,7 @@ pub trait HwDiagBus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagReport {
+    pub cpu_line: String,
     pub display_line: String,
     pub input_line: String,
     pub audio_line: String,
@@ -101,6 +103,12 @@ fn rbus_req(
 
 pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
     let mut passed = 0u32;
+
+    let cpu_id = rustic_sdk::cpuid::detect();
+    let cpu_line = {
+        passed += 1;
+        format!("[OK] CPU: {}", cpu_id.summary_line())
+    };
 
     let display_line = match bus.call(&rbus_req("ui", "info", "service:ui", Vec::new())) {
         Ok(r) if r.status.is_ok() => {
@@ -211,12 +219,13 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
 
     let ticks = bus.clock_ticks();
     let status_line = if run_tone {
-        format!("Self-Test PASS ({passed}/5 subsystems) @ tick={ticks}")
+        format!("Self-Test PASS ({passed}/6 subsystems) @ tick={ticks}")
     } else {
-        format!("Diagnostics ready ({passed}/5 subsystems online) @ tick={ticks}")
+        format!("Diagnostics ready ({passed}/6 subsystems online) @ tick={ticks}")
     };
 
     DiagReport {
+        cpu_line,
         display_line,
         input_line,
         audio_line,
@@ -244,6 +253,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &[],
             &[
                 NODE_HEADING,
+                NODE_CPU,
                 NODE_DISPLAY,
                 NODE_INPUT,
                 NODE_AUDIO,
@@ -266,13 +276,24 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &[],
         ),
         node(
+            NODE_CPU,
+            "label",
+            "CpuDiag",
+            &rep.cpu_line,
+            "",
+            false,
+            (22, 46, card_w.saturating_sub(16), 22),
+            &[],
+            &[],
+        ),
+        node(
             NODE_DISPLAY,
             "label",
             "DisplayDiag",
             &rep.display_line,
             "",
             false,
-            (22, 46, card_w.saturating_sub(16), 22),
+            (22, 76, card_w.saturating_sub(16), 22),
             &[],
             &[],
         ),
@@ -283,7 +304,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &rep.input_line,
             "",
             false,
-            (22, 78, card_w.saturating_sub(16), 22),
+            (22, 106, card_w.saturating_sub(16), 22),
             &[],
             &[],
         ),
@@ -294,7 +315,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &rep.audio_line,
             "",
             false,
-            (22, 110, card_w.saturating_sub(16), 22),
+            (22, 136, card_w.saturating_sub(16), 22),
             &[],
             &[],
         ),
@@ -305,7 +326,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &rep.net_line,
             "",
             false,
-            (22, 142, card_w.saturating_sub(16), 22),
+            (22, 166, card_w.saturating_sub(16), 22),
             &[],
             &[],
         ),
@@ -316,7 +337,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &rep.storage_line,
             "",
             false,
-            (22, 174, card_w.saturating_sub(16), 22),
+            (22, 196, card_w.saturating_sub(16), 22),
             &[],
             &[],
         ),
@@ -327,7 +348,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &rep.status_line,
             "",
             false,
-            (14, 218, card_w, 22),
+            (14, 240, card_w, 22),
             &[],
             &[],
         ),
@@ -338,7 +359,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Run Self-Test",
             "",
             false,
-            (14, 254, 136, 32),
+            (14, 276, 136, 32),
             &["focus", "click"],
             &[],
         ),
@@ -349,27 +370,39 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Close",
             "",
             false,
-            (162, 254, 96, 32),
+            (162, 276, 96, 32),
             &["focus", "click"],
             &[],
         ),
     ];
 
+    let max_chars = ((card_w.saturating_sub(16)) / 8).max(20) as usize;
+    let fit = |s: &str| -> String {
+        if s.chars().count() <= max_chars {
+            String::from(s)
+        } else {
+            let mut o: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+            o.push_str("...");
+            o
+        }
+    };
+
     let cmds = vec![
         cmd_rect("fill_rect", 0, 0, cw, ch, COLOR_BG),
         cmd_text(14, 12, COLOR_TEXT, "RusticOS Hardware Diagnostics"),
-        cmd_rect("fill_rect", 14, 40, card_w, 166, COLOR_CARD),
-        cmd_rect("border", 14, 40, card_w, 166, COLOR_BORDER),
-        cmd_text(22, 48, COLOR_TEXT, &rep.display_line),
-        cmd_text(22, 80, COLOR_TEXT, &rep.input_line),
-        cmd_text(22, 112, COLOR_TEXT, &rep.audio_line),
-        cmd_text(22, 144, COLOR_TEXT, &rep.net_line),
-        cmd_text(22, 176, COLOR_TEXT, &rep.storage_line),
-        cmd_text(14, 220, COLOR_OK_TEXT, &rep.status_line),
-        cmd_rect("fill_rect", 14, 254, 136, 32, COLOR_GREEN),
-        cmd_text(28, 263, COLOR_TEXT, "Run Self-Test"),
-        cmd_rect("fill_rect", 162, 254, 96, 32, COLOR_DANGER),
-        cmd_text(188, 263, COLOR_TEXT, "Close"),
+        cmd_rect("fill_rect", 14, 40, card_w, 188, COLOR_CARD),
+        cmd_rect("border", 14, 40, card_w, 188, COLOR_BORDER),
+        cmd_text(22, 48, COLOR_OK_TEXT, &fit(&rep.cpu_line)),
+        cmd_text(22, 78, COLOR_TEXT, &fit(&rep.display_line)),
+        cmd_text(22, 108, COLOR_TEXT, &fit(&rep.input_line)),
+        cmd_text(22, 138, COLOR_TEXT, &fit(&rep.audio_line)),
+        cmd_text(22, 168, COLOR_TEXT, &fit(&rep.net_line)),
+        cmd_text(22, 198, COLOR_TEXT, &fit(&rep.storage_line)),
+        cmd_text(14, 242, COLOR_OK_TEXT, &rep.status_line),
+        cmd_rect("fill_rect", 14, 276, 136, 32, COLOR_GREEN),
+        cmd_text(28, 285, COLOR_TEXT, "Run Self-Test"),
+        cmd_rect("fill_rect", 162, 276, 96, 32, COLOR_DANGER),
+        cmd_text(188, 285, COLOR_TEXT, "Close"),
     ];
 
     (nodes, cmds)

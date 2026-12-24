@@ -8,7 +8,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::NetError;
-use crate::frame::{IP_PROTO_UDP, UDP_HEADER_LEN, UdpHeader, accumulate_checksum, finish_checksum};
+use crate::frame::{
+    IP_PROTO_TCP, IP_PROTO_UDP, TCP_MIN_HEADER_LEN, TcpHeader, UDP_HEADER_LEN, UdpHeader,
+    accumulate_checksum, finish_checksum,
+};
 
 /// EtherType for IPv6 packets.
 pub const ETH_TYPE_IPV6: u16 = 0x86DD;
@@ -25,6 +28,10 @@ pub const IP_PROTO_ICMPV6: u8 = 58;
 pub const ICMPV6_ECHO_REQUEST: u8 = 128;
 /// ICMPv6 Echo Reply type.
 pub const ICMPV6_ECHO_REPLY: u8 = 129;
+/// ICMPv6 Router Solicitation type (RFC 4861 §4.1).
+pub const ICMPV6_ROUTER_SOLICIT: u8 = 133;
+/// ICMPv6 Router Advertisement type (RFC 4861 §4.2).
+pub const ICMPV6_ROUTER_ADVERT: u8 = 134;
 /// ICMPv6 Neighbor Solicitation type (RFC 4861 §4.3).
 pub const ICMPV6_NEIGHBOR_SOLICIT: u8 = 135;
 /// ICMPv6 Neighbor Advertisement type (RFC 4861 §4.4).
@@ -34,6 +41,12 @@ pub const ICMPV6_NEIGHBOR_ADVERT: u8 = 136;
 pub const NDP_OPT_SRC_LINK_ADDR: u8 = 1;
 /// NDP Option Type: Target Link-Layer Address.
 pub const NDP_OPT_TGT_LINK_ADDR: u8 = 2;
+/// NDP Option Type: Prefix Information (RFC 4861 §4.6.2).
+pub const NDP_OPT_PREFIX_INFO: u8 = 3;
+/// Prefix Information Flag: On-Link (`L`).
+pub const NDP_PREFIX_FLAG_ON_LINK: u8 = 0x80;
+/// Prefix Information Flag: Autonomous address-configuration (`A`, SLAAC RFC 4862).
+pub const NDP_PREFIX_FLAG_AUTONOMOUS: u8 = 0x40;
 
 /// NDP Neighbor Advertisement Router flag (`R`).
 pub const NDP_FLAG_ROUTER: u32 = 0x8000_0000;
@@ -47,6 +60,9 @@ pub const IPV6_UNSPECIFIED: [u8; 16] = [0u8; 16];
 /// IPv6 all-nodes link-local multicast (`ff02::1`).
 pub const IPV6_ALL_NODES_MULTICAST: [u8; 16] =
     [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+/// IPv6 all-routers link-local multicast (`ff02::2`).
+pub const IPV6_ALL_ROUTERS_MULTICAST: [u8; 16] =
+    [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02];
 
 /// Decoded IPv6 40-byte base header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,17 +101,32 @@ pub struct NdpNeighborAdvert {
     pub tgt_mac: Option<[u8; 6]>,
 }
 
+/// Decoded RFC 4861 Router Advertisement message (with optional SLAAC `/64` prefix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NdpRouterAdvert {
+    pub cur_hop_limit: u8,
+    pub flags: u8,
+    pub router_lifetime: u16,
+    pub src_mac: Option<[u8; 6]>,
+    pub slaac_prefix64: Option<[u8; 8]>,
+}
+
 /// Derives an RFC 4291 EUI-64 link-local IPv6 address (`fe80::/64`) from a 6-byte Ethernet MAC.
 pub const fn link_local_from_mac(mac: [u8; 6]) -> [u8; 16] {
+    slaac_address_from_prefix([0xfe, 0x80, 0, 0, 0, 0, 0, 0], mac)
+}
+
+/// Derives an RFC 4862 SLAAC unicast IPv6 address from a `/64` prefix and 6-byte Ethernet MAC.
+pub const fn slaac_address_from_prefix(prefix64: [u8; 8], mac: [u8; 6]) -> [u8; 16] {
     [
-        0xfe,
-        0x80,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
+        prefix64[0],
+        prefix64[1],
+        prefix64[2],
+        prefix64[3],
+        prefix64[4],
+        prefix64[5],
+        prefix64[6],
+        prefix64[7],
         mac[0] ^ 0x02,
         mac[1],
         mac[2],
@@ -381,6 +412,166 @@ pub fn parse_udp_v6(
         },
         &bytes[UDP_HEADER_LEN..len_usize],
     ))
+}
+
+/// Encodes a 20-byte-header TCP segment with its RFC 8200 §8.1 IPv6 pseudo-header checksum.
+pub fn encode_tcp_v6(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    header: &TcpHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, NetError> {
+    let total_usize = TCP_MIN_HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or(NetError::Invalid)?;
+    if total_usize > usize::from(u16::MAX) {
+        return Err(NetError::Invalid);
+    }
+    let mut out = Vec::with_capacity(total_usize);
+    out.extend_from_slice(&header.src_port.to_be_bytes());
+    out.extend_from_slice(&header.dst_port.to_be_bytes());
+    out.extend_from_slice(&header.seq.to_be_bytes());
+    out.extend_from_slice(&header.ack.to_be_bytes());
+    out.push(5 << 4);
+    out.push(header.flags);
+    out.extend_from_slice(&header.window.to_be_bytes());
+    out.extend_from_slice(&[0u8, 0u8]);
+    out.extend_from_slice(&header.urgent_ptr.to_be_bytes());
+    out.extend_from_slice(payload);
+    let csum = ipv6_transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, &out);
+    out[16..18].copy_from_slice(&csum.to_be_bytes());
+    Ok(out)
+}
+
+/// Parses and validates a TCP segment over IPv6 (header length, options skip, and IPv6 checksum).
+pub fn parse_tcp_v6(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    bytes: &[u8],
+) -> Result<(TcpHeader, &[u8]), NetError> {
+    if bytes.len() < TCP_MIN_HEADER_LEN {
+        return Err(NetError::Invalid);
+    }
+    let data_offset = usize::from(bytes[12] >> 4) * 4;
+    if data_offset < TCP_MIN_HEADER_LEN || data_offset > bytes.len() {
+        return Err(NetError::Invalid);
+    }
+    if ipv6_transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, bytes) != 0 {
+        return Err(NetError::Invalid);
+    }
+    let src_port = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let dst_port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let seq = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let ack = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let flags = bytes[13];
+    let window = u16::from_be_bytes([bytes[14], bytes[15]]);
+    let checksum = u16::from_be_bytes([bytes[16], bytes[17]]);
+    let urgent_ptr = u16::from_be_bytes([bytes[18], bytes[19]]);
+    Ok((
+        TcpHeader {
+            src_port,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            window,
+            checksum,
+            urgent_ptr,
+        },
+        &bytes[data_offset..],
+    ))
+}
+
+/// Encodes an RFC 4861 Router Solicitation (`type = 133`) addressed to `ff02::2`.
+pub fn encode_ndp_router_solicit(src_ip: [u8; 16], src_mac: Option<[u8; 6]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(if src_mac.is_some() { 16 } else { 8 });
+    out.push(ICMPV6_ROUTER_SOLICIT);
+    out.push(0); // code
+    out.extend_from_slice(&[0u8, 0u8]); // checksum placeholder
+    out.extend_from_slice(&[0u8; 4]); // reserved
+    if let Some(mac) = src_mac
+        && src_ip != IPV6_UNSPECIFIED
+    {
+        out.push(NDP_OPT_SRC_LINK_ADDR);
+        out.push(1);
+        out.extend_from_slice(&mac);
+    }
+    let csum = ipv6_transport_checksum(src_ip, IPV6_ALL_ROUTERS_MULTICAST, IP_PROTO_ICMPV6, &out);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    out
+}
+
+/// Parses and validates an RFC 4861 Router Advertisement (`type = 134`, `hop_limit == 255`,
+/// link-local source, valid checksum, optional Source Link-Layer Address & `/64` SLAAC Prefix).
+pub fn parse_ndp_router_advert(
+    hdr: &Ipv6Header,
+    bytes: &[u8],
+) -> Result<NdpRouterAdvert, NetError> {
+    if hdr.hop_limit != NDP_HOP_LIMIT || bytes.len() < 16 {
+        return Err(NetError::Invalid);
+    }
+    if hdr.src_ip[0] != 0xfe || (hdr.src_ip[1] & 0xc0) != 0x80 {
+        // RFC 4861 §6.1.2: Router Advertisements MUST originate from a link-local address.
+        return Err(NetError::Invalid);
+    }
+    if bytes[0] != ICMPV6_ROUTER_ADVERT || bytes[1] != 0 {
+        return Err(NetError::Invalid);
+    }
+    if ipv6_transport_checksum(hdr.src_ip, hdr.dst_ip, IP_PROTO_ICMPV6, bytes) != 0 {
+        return Err(NetError::Invalid);
+    }
+    let cur_hop_limit = bytes[4];
+    let flags = bytes[5];
+    let router_lifetime = u16::from_be_bytes([bytes[6], bytes[7]]);
+
+    let options = &bytes[16..];
+    let mut pos = 0usize;
+    let mut src_mac = None;
+    let mut slaac_prefix64 = None;
+    while pos < options.len() {
+        if pos + 2 > options.len() {
+            return Err(NetError::Invalid);
+        }
+        let opt_type = options[pos];
+        let opt_units = usize::from(options[pos + 1]);
+        if opt_units == 0 {
+            return Err(NetError::Invalid);
+        }
+        let opt_len = opt_units.checked_mul(8).ok_or(NetError::Invalid)?;
+        let opt_end = pos.checked_add(opt_len).ok_or(NetError::Invalid)?;
+        if opt_end > options.len() {
+            return Err(NetError::Invalid);
+        }
+        match opt_type {
+            NDP_OPT_SRC_LINK_ADDR if opt_len >= 8 => {
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(&options[pos + 2..pos + 8]);
+                src_mac = Some(mac);
+            }
+            NDP_OPT_PREFIX_INFO if opt_len >= 32 => {
+                let prefix_len = options[pos + 2];
+                let pflags = options[pos + 3];
+                if prefix_len == 64 && (pflags & NDP_PREFIX_FLAG_AUTONOMOUS) != 0 {
+                    let mut p = [0u8; 8];
+                    p.copy_from_slice(&options[pos + 16..pos + 24]);
+                    // Ignore link-local fe80::/64 or multicast prefixes for global SLAAC.
+                    if p[0] != 0xff && !(p[0] == 0xfe && (p[1] & 0xc0) == 0x80) {
+                        slaac_prefix64.get_or_insert(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = opt_end;
+    }
+
+    Ok(NdpRouterAdvert {
+        cur_hop_limit,
+        flags,
+        router_lifetime,
+        src_mac,
+        slaac_prefix64,
+    })
 }
 
 fn encode_icmpv6_echo(
@@ -699,5 +890,71 @@ mod tests {
         let parsed_na = parse_ndp_neighbor_advert(&na_hdr, na_body).unwrap();
         assert_eq!(parsed_na.target, dst);
         assert_eq!(parsed_na.tgt_mac, Some(mac));
+
+        // TCPv6 round-trip & bad-checksum rejection
+        let tcp_hdr = TcpHeader {
+            src_port: 49152,
+            dst_port: 443,
+            seq: 1001,
+            ack: 2002,
+            flags: crate::frame::TCP_FLAG_ACK | crate::frame::TCP_FLAG_PSH,
+            window: 32_768,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let seg = encode_tcp_v6(src, dst, &tcp_hdr, b"tls-v6").unwrap();
+        let (parsed_tcp, tcp_body) = parse_tcp_v6(src, dst, &seg).unwrap();
+        assert_eq!(
+            (parsed_tcp.src_port, parsed_tcp.dst_port, parsed_tcp.seq),
+            (49152, 443, 1001)
+        );
+        assert_eq!(tcp_body, b"tls-v6");
+        let mut corrupt = seg.clone();
+        corrupt[20] ^= 0xff;
+        assert_eq!(parse_tcp_v6(src, dst, &corrupt), Err(NetError::Invalid));
+
+        // Router Solicitation + Router Advertisement SLAAC `/64` parsing
+        let rs = encode_ndp_router_solicit(src, Some(mac));
+        assert_eq!(rs[0], ICMPV6_ROUTER_SOLICIT);
+        assert_eq!(rs.len(), 16);
+
+        let router_ll = parse_ipv6_literal("fe80::2").unwrap();
+        let mut ra = Vec::new();
+        ra.extend_from_slice(&[ICMPV6_ROUTER_ADVERT, 0, 0, 0, 64, 0, 0x07, 0x08]);
+        ra.extend_from_slice(&[0u8; 8]); // reachable + retrans timers
+        // Option 1: Source Link-Layer Address
+        ra.push(NDP_OPT_SRC_LINK_ADDR);
+        ra.push(1);
+        ra.extend_from_slice(&mac);
+        // Option 3: Prefix Information (`fec0::/64`, Autonomous + On-Link)
+        ra.push(NDP_OPT_PREFIX_INFO);
+        ra.push(4);
+        ra.push(64);
+        ra.push(NDP_PREFIX_FLAG_ON_LINK | NDP_PREFIX_FLAG_AUTONOMOUS);
+        ra.extend_from_slice(&86_400u32.to_be_bytes());
+        ra.extend_from_slice(&14_400u32.to_be_bytes());
+        ra.extend_from_slice(&[0u8; 4]);
+        ra.extend_from_slice(&[0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let ra_csum =
+            ipv6_transport_checksum(router_ll, IPV6_ALL_NODES_MULTICAST, IP_PROTO_ICMPV6, &ra);
+        ra[2..4].copy_from_slice(&ra_csum.to_be_bytes());
+        let ra_pkt = encode_ipv6(
+            router_ll,
+            IPV6_ALL_NODES_MULTICAST,
+            IP_PROTO_ICMPV6,
+            NDP_HOP_LIMIT,
+            &ra,
+        )
+        .unwrap();
+        let (ra_hdr, ra_body) = parse_ipv6(&ra_pkt).unwrap();
+        let parsed_ra = parse_ndp_router_advert(&ra_hdr, ra_body).unwrap();
+        assert_eq!(parsed_ra.router_lifetime, 1800);
+        assert_eq!(parsed_ra.src_mac, Some(mac));
+        assert_eq!(
+            parsed_ra.slaac_prefix64,
+            Some([0xfe, 0xc0, 0, 0, 0, 0, 0, 0])
+        );
+        let slaac = slaac_address_from_prefix(parsed_ra.slaac_prefix64.unwrap(), mac);
+        assert_eq!(format_ipv6(slaac), "fec0::5054:ff:feaa:bbcc");
     }
 }

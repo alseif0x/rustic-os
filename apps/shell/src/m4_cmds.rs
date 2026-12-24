@@ -160,12 +160,119 @@ pub fn cmd_net(
                 .get("ipv6")
                 .and_then(Value::as_str)
                 .unwrap_or("fe80::");
+            let ipv6_global = resp
+                .payload
+                .get("ipv6_global")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ipv6_gw = resp
+                .payload
+                .get("ipv6_gateway")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let mac = resp
                 .payload
                 .get("mac")
                 .and_then(Value::as_str)
                 .unwrap_or("00:00:00:00:00:00");
-            let line = format!("ipv6 link_local={ipv6} mac={mac}\n");
+            let line = format!(
+                "ipv6 link_local={ipv6} global={} gw={} mac={mac}\n",
+                if ipv6_global.is_empty() {
+                    "none"
+                } else {
+                    ipv6_global
+                },
+                if ipv6_gw.is_empty() { "none" } else { ipv6_gw },
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "ping6" => {
+            if rest.len() != 1 {
+                return Err(String::from("usage: net ping6 <ipv6>"));
+            }
+            let target = rest[0].as_str();
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("ping6"),
+                resource: String::from("service:net"),
+                args: vec![(String::from("ip"), Value::Str(String::from(target)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net ping6: {target}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "net ping6: {target}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let ip = resp
+                .payload
+                .get("ip")
+                .and_then(Value::as_str)
+                .unwrap_or(target);
+            let rtt = resp
+                .payload
+                .get("rtt_ticks")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let bytes = resp
+                .payload
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = format!("pong6 from {ip} bytes={bytes} rtt_ticks={rtt}\n");
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "https6" => {
+            if rest.len() != 4 {
+                return Err(String::from(
+                    "usage: net https6 <host> <port> <path> <ipv6>",
+                ));
+            }
+            let host = rest[0].as_str();
+            let port = parse_port(&rest[1], "net https6")?;
+            let path = rest[2].as_str();
+            let ip6 = rest[3].as_str();
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("https6"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (String::from("host"), Value::Str(String::from(host))),
+                    (String::from("port"), Value::U64(u64::from(port))),
+                    (String::from("path"), Value::Str(String::from(path))),
+                    (String::from("ip6"), Value::Str(String::from(ip6))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("net https6: {host}: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "net https6: {host}: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            let status = resp
+                .payload
+                .get("status")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let body = resp
+                .payload
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let line = format!("https6 {status} ({}B): {body}\n", body.len());
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
