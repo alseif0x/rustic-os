@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.2)"
+        description: "Release version tag (e.g. v1.3)"
         required: true
-        default: "v1.2"
+        default: "v1.3"
       publish_release:
         description: "Publish GitHub Release on workflow_dispatch"
         required: false
@@ -53,24 +53,38 @@ jobs:
           cargo xtask check
           python3 -m unittest discover -s tools/tests -v
           bash tools/check-failure.sh
-      - name: Build freestanding C11 Ring-3 sample apps
+      - name: Build freestanding C11 and portable WASI sample apps
         run: |
           set -euo pipefail
           python3 tools/build_c11_smoke.py
           python3 tools/build_c11_gui.py
           python3 tools/build_c11_chip8.py
-      - name: Build reproducible UEFI Release Kit (.iso + .img + SHA256SUMS)
+          python3 tools/build_wasm_synth.py
+      - name: Build reproducible UEFI Release Kit (.iso + .img + signed .rpkg + SHA256SUMS)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           KIT_DIR="artifacts/release/${RELEASE_VERSION}"
+          SAMPLE_SEED="1313131313131313131313131313131313131313131313131313131313131313"
           python3 tools/boot.py release --version "$RELEASE_VERSION" --output "$KIT_DIR"
+          python3 tools/build_c11_chip8.py \
+            --sign-rpkg "${KIT_DIR}/c11-chip8.rpkg" \
+            --seed-hex "$SAMPLE_SEED" \
+            --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
+          python3 tools/build_wasm_synth.py \
+            --sign-rpkg "${KIT_DIR}/wasm-synth.rpkg" \
+            --seed-hex "$SAMPLE_SEED" \
+            --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
           (
             cd "$KIT_DIR"
+            sha256sum c11-chip8.rpkg wasm-synth.rpkg rustic-samples-trusted.pub >> SHA256SUMS
             sha256sum -c SHA256SUMS
             ls -lh "rustic-os-${RELEASE_VERSION}-x86_64.iso" \
                    "rustic-os-${RELEASE_VERSION}-x86_64.img" \
+                   c11-chip8.rpkg \
+                   wasm-synth.rpkg \
+                   rustic-samples-trusted.pub \
                    SHA256SUMS \
                    release-manifest.json
           )
@@ -91,14 +105,19 @@ jobs:
           KIT_DIR="artifacts/release/${RELEASE_VERSION}"
           ISO_PATH="${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.iso"
           IMG_PATH="${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.img"
+          CHIP8_PKG="${KIT_DIR}/c11-chip8.rpkg"
+          SYNTH_PKG="${KIT_DIR}/wasm-synth.rpkg"
+          PUBKEY_PATH="${KIT_DIR}/rustic-samples-trusted.pub"
           SUMS_PATH="${KIT_DIR}/SHA256SUMS"
           MANIFEST_PATH="${KIT_DIR}/release-manifest.json"
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
             gh release upload "$RELEASE_VERSION" \
-              "$ISO_PATH" "$IMG_PATH" "$SUMS_PATH" "$MANIFEST_PATH" --clobber
+              "$ISO_PATH" "$IMG_PATH" "$CHIP8_PKG" "$SYNTH_PKG" "$PUBKEY_PATH" \
+              "$SUMS_PATH" "$MANIFEST_PATH" --clobber
           else
             gh release create "$RELEASE_VERSION" \
-              "$ISO_PATH" "$IMG_PATH" "$SUMS_PATH" "$MANIFEST_PATH" \
+              "$ISO_PATH" "$IMG_PATH" "$CHIP8_PKG" "$SYNTH_PKG" "$PUBKEY_PATH" \
+              "$SUMS_PATH" "$MANIFEST_PATH" \
               --title "RusticOS ${RELEASE_VERSION}" \
               --generate-notes
           fi
