@@ -4027,7 +4027,7 @@ fn launch_spotlight_app(
     } else {
         home.clone()
     };
-    let args = format!("win_x=340 win_y=110 win_w=600 win_h=360 scope={scope}");
+    let args = format!("win_x=340 win_y=104 win_w=620 win_h=396 scope={scope}");
     let mut grants = vec![
         (
             ResourceScope::Service(String::from("ui")),
@@ -4054,6 +4054,16 @@ fn launch_spotlight_app(
     } else {
         grants.push((
             ResourceScope::Workspace(home),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ));
+        grants.push((
+            ResourceScope::Workspace(String::from("/apps")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ));
+        grants.push((
+            ResourceScope::Workspace(String::from("/opt")),
             ActionMask::READ,
             ConfirmationPolicy::None,
         ));

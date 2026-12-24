@@ -135,12 +135,21 @@ pub struct SearchResult {
     pub target: ResultTarget,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub name: String,
+    pub exec: String,
+    pub desc: String,
+    pub keywords: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct LauncherState {
     pub theme: String,
     pub query: String,
     pub scope: String,
     pub user_home: String,
+    pub installed_apps: Vec<InstalledApp>,
     pub cached_files: Vec<String>,
     pub results: Vec<SearchResult>,
     pub selected: usize,
@@ -154,10 +163,13 @@ impl LauncherState {
             query: String::new(),
             scope,
             user_home: String::from("/home/rustic"),
+            installed_apps: Vec::new(),
             cached_files: Vec::new(),
             results: Vec::new(),
             selected: 0,
-            status_line: String::from("Type to search apps & files | Enter: Launch | Esc: Close"),
+            status_line: String::from(
+                "Type to search apps, packages & files | Enter: Launch | Esc: Close",
+            ),
         }
     }
 }
@@ -227,6 +239,136 @@ fn collect_dir_files(bus: &mut impl LauncherBus, dir: &str, out: &mut Vec<String
     }
 }
 
+fn pretty_app_name(stem: &str) -> String {
+    let mut out = String::new();
+    for word in stem.split(['-', '_']) {
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            for ch in chars {
+                out.push(ch);
+            }
+        }
+    }
+    if out.is_empty() {
+        String::from(stem)
+    } else {
+        out
+    }
+}
+
+/// Parses a key=value `.app` desktop entry installed under `/apps` or `/opt`.
+pub fn parse_app_manifest(raw: &str, fallback_stem: &str) -> Option<InstalledApp> {
+    let mut name = String::new();
+    let mut exec = String::new();
+    let mut desc = String::new();
+    let mut keywords = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let val = v.trim();
+            match k.trim() {
+                "name" if !val.is_empty() => name = String::from(val),
+                "exec" if !val.is_empty() => exec = String::from(val),
+                "desc" | "description" if !val.is_empty() => desc = String::from(val),
+                "keywords" if !val.is_empty() => keywords = String::from(val),
+                _ => {}
+            }
+        }
+    }
+    let allowed_exec = (exec.starts_with("/apps/") || exec.starts_with("/opt/"))
+        && !exec.contains("..")
+        && (exec.ends_with(".elf") || exec.ends_with(".wasm"));
+    if !allowed_exec {
+        return None;
+    }
+    if name.is_empty() {
+        name = pretty_app_name(fallback_stem);
+    }
+    if desc.is_empty() {
+        desc = exec.clone();
+    }
+    if !keywords.is_empty() {
+        keywords.push(' ');
+    }
+    keywords.push_str(fallback_stem);
+    keywords.push(' ');
+    keywords.push_str(&exec);
+    Some(InstalledApp {
+        name,
+        exec,
+        desc,
+        keywords,
+    })
+}
+
+fn discover_installed_apps(bus: &mut impl LauncherBus, state: &mut LauncherState) {
+    let mut app_files = Vec::new();
+    collect_dir_files(bus, "/apps", &mut app_files);
+    collect_dir_files(bus, "/opt", &mut app_files);
+    app_files.sort();
+
+    let mut discovered: Vec<InstalledApp> = Vec::new();
+    // 1. Parse explicit `.app` metadata manifests first.
+    for path in &app_files {
+        let Some(stem) = path.rsplit('/').next().and_then(|f| f.strip_suffix(".app")) else {
+            continue;
+        };
+        let Ok(resp) = bus.call(&rbus_req(
+            "vfs",
+            "read",
+            path,
+            vec![(String::from("path"), Value::Str(path.clone()))],
+        )) else {
+            continue;
+        };
+        if resp.status.is_err() {
+            continue;
+        }
+        let Some(content) = resp.payload.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(app) = parse_app_manifest(content, stem)
+            && !discovered.iter().any(|existing| existing.exec == app.exec)
+        {
+            discovered.push(app);
+        }
+    }
+
+    // 2. Auto-discover standalone `.elf` and `.wasm` binaries installed in `/apps` or `/opt`.
+    for path in &app_files {
+        let fname = path.rsplit('/').next().unwrap_or("");
+        let (stem, kind_lbl) = if let Some(s) = fname.strip_suffix(".elf") {
+            (s, "Native ELF App")
+        } else if let Some(s) = fname.strip_suffix(".wasm") {
+            (s, "WASM Sandbox App")
+        } else {
+            continue;
+        };
+        if discovered.iter().any(|existing| existing.exec == *path) {
+            continue;
+        }
+        discovered.push(InstalledApp {
+            name: pretty_app_name(stem),
+            exec: path.clone(),
+            desc: format!("{kind_lbl} ({path})"),
+            keywords: format!("{stem} {fname} {path} package rpkg installed"),
+        });
+    }
+
+    discovered.sort_by(|a, b| a.name.cmp(&b.name));
+    state.installed_apps = discovered;
+}
+
 fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     if let Ok(resp) = bus.call(&rbus_req(
         "session",
@@ -244,6 +386,7 @@ fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState)
             state.user_home = String::from(h);
         }
     }
+    discover_installed_apps(bus, state);
     let mut files = Vec::new();
     collect_dir_files(bus, &state.user_home, &mut files);
     let dl_dir = format!("{}/Downloads", state.user_home.trim_end_matches('/'));
@@ -259,6 +402,23 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     let q = state.query.trim();
     let mut results = Vec::new();
 
+    // 1. Installed `.rpkg` applications discovered under `/apps` and `/opt` (high visibility).
+    for app in &state.installed_apps {
+        if q.is_empty()
+            || contains_ascii_ci(&app.name, q)
+            || contains_ascii_ci(&app.desc, q)
+            || contains_ascii_ci(&app.keywords, q)
+        {
+            results.push(SearchResult {
+                badge: "PKG",
+                label: app.name.clone(),
+                detail: app.desc.clone(),
+                target: ResultTarget::File(app.exec.clone()),
+            });
+        }
+    }
+
+    // 2. Built-in first-party desktop applications.
     for app in BUILTIN_APPS {
         if q.is_empty()
             || contains_ascii_ci(app.title, q)
@@ -602,6 +762,28 @@ mod tests {
                             (String::from("kind"), Value::Str(String::from("file"))),
                             (String::from("name"), Value::Str(String::from("photo.jpg"))),
                         ])]
+                    } else if path == "/apps" {
+                        vec![
+                            Value::Map(vec![
+                                (String::from("kind"), Value::Str(String::from("file"))),
+                                (
+                                    String::from("name"),
+                                    Value::Str(String::from("c11-gui-demo.app")),
+                                ),
+                            ]),
+                            Value::Map(vec![
+                                (String::from("kind"), Value::Str(String::from("file"))),
+                                (
+                                    String::from("name"),
+                                    Value::Str(String::from("c11-gui-demo.elf")),
+                                ),
+                            ]),
+                        ]
+                    } else if path == "/opt" {
+                        vec![Value::Map(vec![
+                            (String::from("kind"), Value::Str(String::from("file"))),
+                            (String::from("name"), Value::Str(String::from("synth.wasm"))),
+                        ])]
                     } else {
                         Vec::new()
                     };
@@ -609,6 +791,19 @@ mod tests {
                         String::from("entries"),
                         Value::List(entries),
                     )]))
+                }
+                ("vfs", "read") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    if path == "/apps/c11-gui-demo.app" {
+                        ok(Value::Map(vec![(
+                            String::from("content"),
+                            Value::Str(String::from(
+                                "name=C11 Native Studio\nexec=/apps/c11-gui-demo.elf\ndesc=Freestanding C11 RGBA Studio\nkeywords=c11 studio graphics\n",
+                            )),
+                        )]))
+                    } else {
+                        ok(Value::Map(Vec::new()))
+                    }
                 }
                 ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))])),
                 ("ui", "set_scene") | ("ui", "close") => ok(Value::Map(Vec::new())),
@@ -678,5 +873,33 @@ mod tests {
         };
         execute(&mut bus, &LauncherConfig::default()).unwrap();
         assert_eq!(bus.opened_files, vec![String::from("/home/joe/photo.jpg")]);
+    }
+
+    #[test]
+    fn spotlight_discovers_installed_rpkg_manifest_and_raw_binaries() {
+        let mut bus = MockLauncherBus {
+            events: VecDeque::from([
+                ("set_value", NODE_QUERY, "c11"),
+                ("submit", NODE_QUERY, "c11"),
+            ]),
+            launched_apps: Vec::new(),
+            opened_files: Vec::new(),
+        };
+        execute(&mut bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            bus.opened_files,
+            vec![String::from("/apps/c11-gui-demo.elf")]
+        );
+
+        let mut bus_wasm = MockLauncherBus {
+            events: VecDeque::from([
+                ("set_value", NODE_QUERY, "synth"),
+                ("submit", NODE_QUERY, "synth"),
+            ]),
+            launched_apps: Vec::new(),
+            opened_files: Vec::new(),
+        };
+        execute(&mut bus_wasm, &LauncherConfig::default()).unwrap();
+        assert_eq!(bus_wasm.opened_files, vec![String::from("/opt/synth.wasm")]);
     }
 }

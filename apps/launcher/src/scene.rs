@@ -18,6 +18,7 @@ struct Palette {
     border: u64,
     accent: u64,
     badge_app: u64,
+    badge_pkg: u64,
     badge_file: u64,
     text: u64,
     muted: u64,
@@ -35,6 +36,7 @@ fn palette_for(theme: &str) -> Palette {
             border: 0xFFB8_C7DC,
             accent: 0xFF25_63EB,
             badge_app: 0xFF1D_4ED8,
+            badge_pkg: 0xFF04_7857,
             badge_file: 0xFF0F_766E,
             text: 0xFF0F_172A,
             muted: 0xFF47_5569,
@@ -50,6 +52,7 @@ fn palette_for(theme: &str) -> Palette {
             border: 0xFF33_4155,
             accent: 0xFF25_63EB,
             badge_app: 0xFF25_63EB,
+            badge_pkg: 0xFF05_9669,
             badge_file: 0xFF0D_9488,
             text: 0xFFF8_FAFC,
             muted: 0xFF94_A3B8,
@@ -129,6 +132,20 @@ fn cmd_text(x: u64, y: u64, text: &str, color: u64) -> Value {
     ])
 }
 
+fn cmd_text_scaled(x: u64, y: u64, text: &str, color: u64, scale: u64) -> Value {
+    Value::Map(vec![
+        (
+            String::from("kind"),
+            Value::Str(String::from("text_scaled")),
+        ),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("text"), Value::Str(String::from(text))),
+        (String::from("color"), Value::U64(color)),
+        (String::from("scale"), Value::U64(scale)),
+    ])
+}
+
 pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>, Vec<Value>) {
     let pal = palette_for(&state.theme);
     let cw = win_w.saturating_sub(4).max(360);
@@ -139,23 +156,24 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
     let mut children = Vec::new();
 
     cmds.push(cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg));
-    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 58, pal.panel));
-    cmds.push(cmd_rect("border", 0, 57, cw, 1, pal.border));
+    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 78, pal.panel));
+    cmds.push(cmd_rect("border", 0, 77, cw, 1, pal.border));
 
+    cmds.push(cmd_text_scaled(14, 5, "Spotlight", pal.text, 2));
     cmds.push(cmd_text(
-        14,
-        6,
-        "Quick Spotlight Launcher (Alt+Space)",
+        172,
+        15,
+        &fit_line("Alt+Space | Apps, Packages & Files", cw.saturating_sub(186)),
         pal.muted,
     ));
     nodes.push(node(
         NODE_HEADING,
         "heading",
         "SpotlightHeading",
-        "Quick Spotlight Launcher (Alt+Space)",
+        "Spotlight — Apps, Packages & Files",
         "",
         false,
-        (14, 4, cw.saturating_sub(28), 16),
+        (14, 4, cw.saturating_sub(28), 32),
         &[],
         &[],
     ));
@@ -166,10 +184,10 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
     let launch_x = close_x.saturating_sub(78);
     let query_w = launch_x.saturating_sub(22).max(160);
 
-    cmds.push(cmd_rect("fill_rect", 14, 24, query_w, 28, pal.input));
-    cmds.push(cmd_rect("border", 14, 24, query_w, 28, pal.accent));
+    cmds.push(cmd_rect("fill_rect", 14, 42, query_w, 28, pal.input));
+    cmds.push(cmd_rect("border", 14, 42, query_w, 28, pal.accent));
     let display_q = if state.query.is_empty() {
-        String::from("Search apps or files...")
+        String::from("Search apps, installed packages or files...")
     } else {
         fit_line(&state.query, query_w.saturating_sub(16))
     };
@@ -178,7 +196,7 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
     } else {
         pal.text
     };
-    cmds.push(cmd_text(22, 31, &display_q, q_color));
+    cmds.push(cmd_text(22, 49, &display_q, q_color));
     nodes.push(node(
         NODE_QUERY,
         "text_input",
@@ -186,14 +204,14 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         "",
         &state.query,
         true,
-        (14, 24, query_w, 28),
+        (14, 42, query_w, 28),
         &["focus", "set_value", "submit"],
         &[],
     ));
     children.push(NODE_QUERY);
 
-    cmds.push(cmd_rect("fill_rect", launch_x, 24, 70, 28, pal.accent));
-    cmds.push(cmd_text(launch_x + 12, 31, "Open", pal.btn_text));
+    cmds.push(cmd_rect("fill_rect", launch_x, 42, 70, 28, pal.accent));
+    cmds.push(cmd_text(launch_x + 12, 49, "Open", pal.btn_text));
     nodes.push(node(
         NODE_BTN_LAUNCH,
         "button",
@@ -201,14 +219,14 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         "Open",
         "",
         false,
-        (launch_x, 24, 70, 28),
+        (launch_x, 42, 70, 28),
         &["focus", "click"],
         &[],
     ));
     children.push(NODE_BTN_LAUNCH);
 
-    cmds.push(cmd_rect("fill_rect", close_x, 24, 54, 28, pal.border));
-    cmds.push(cmd_text(close_x + 12, 31, "Esc", pal.text));
+    cmds.push(cmd_rect("fill_rect", close_x, 42, 54, 28, pal.border));
+    cmds.push(cmd_text(close_x + 12, 49, "Esc", pal.text));
     nodes.push(node(
         NODE_BTN_CLOSE,
         "button",
@@ -216,18 +234,18 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         "Esc",
         "",
         false,
-        (close_x, 24, 54, 28),
+        (close_x, 42, 54, 28),
         &["focus", "click"],
         &[],
     ));
     children.push(NODE_BTN_CLOSE);
 
     // Filtered result rows
-    let row_y0 = 66u64;
+    let row_y0 = 86u64;
     let row_h = 28u64;
     let row_stride = 30u64;
     let row_w = cw.saturating_sub(28);
-    let max_rows = ((ch.saturating_sub(96)) / row_stride) as usize;
+    let max_rows = ((ch.saturating_sub(116)) / row_stride) as usize;
 
     for (idx, item) in state.results.iter().take(max_rows).enumerate() {
         let ry = row_y0 + (idx as u64) * row_stride;
@@ -243,10 +261,10 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         if is_sel {
             cmds.push(cmd_rect("border", 14, ry, row_w, row_h, pal.accent));
         }
-        let badge_bg = if item.badge == "APP" {
-            pal.badge_app
-        } else {
-            pal.badge_file
+        let badge_bg = match item.badge {
+            "APP" => pal.badge_app,
+            "PKG" => pal.badge_pkg,
+            _ => pal.badge_file,
         };
         cmds.push(cmd_rect("fill_rect", 20, ry + 5, 42, 18, badge_bg));
         cmds.push(cmd_text(25, ry + 6, item.badge, pal.btn_text));

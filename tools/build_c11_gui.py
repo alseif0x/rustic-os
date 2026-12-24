@@ -127,23 +127,37 @@ def sign_c11_gui_rpkg(
     )
     mkfs = ROOT / "target/debug/rustic-mkfs"
     out_rpkg.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            str(mkfs),
-            "pkg-sign",
-            str(out_rpkg),
-            "--seed-hex",
-            seed_hex,
-            "--name",
-            "c11-gui-demo",
-            "--version",
-            version,
-            "--exec-file",
-            f"{dest_path}={elf_path}",
-        ],
-        cwd=ROOT,
-        check=True,
-    )
+    app_manifest_dest = dest_path.rsplit(".", 1)[0] + ".app"
+    with tempfile.NamedTemporaryFile("w", suffix=".app", delete=False, encoding="utf-8") as mf:
+        mf.write(
+            "name=C11 Native Studio\n"
+            f"exec={dest_path}\n"
+            "desc=Freestanding C11 Interactive RGBA Studio\n"
+            "keywords=c11 native studio graphics demo\n"
+        )
+        manifest_host = Path(mf.name)
+    try:
+        subprocess.run(
+            [
+                str(mkfs),
+                "pkg-sign",
+                str(out_rpkg),
+                "--seed-hex",
+                seed_hex,
+                "--name",
+                "c11-gui-demo",
+                "--version",
+                version,
+                "--exec-file",
+                f"{dest_path}={elf_path}",
+                "--file",
+                f"{app_manifest_dest}={manifest_host}",
+            ],
+            cwd=ROOT,
+            check=True,
+        )
+    finally:
+        manifest_host.unlink(missing_ok=True)
     if pubkey_out is not None:
         pubkey_out.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
