@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use rustic_kernel::process::elf::{STACK_GUARD, STACK_TOP};
+use rustic_kernel::{
+    memory::PAGE_SIZE,
+    process::elf::{STACK_GUARD, STACK_PAGES, STACK_TOP},
+};
 
 static SENTINEL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x1234);
 
@@ -28,6 +31,16 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) -> usize {
         let attacker = manager
             .create(memory, image(false), [mode, target, 999])
             .unwrap();
+        let actual_target = match name {
+            "stack-execute" => manager.process(attacker).unwrap().stack_top - PAGE_SIZE,
+            "stack-guard" => {
+                manager.process(attacker).unwrap().stack_top - (STACK_PAGES + 1) * PAGE_SIZE
+            }
+            _ => target,
+        };
+        if actual_target != target {
+            manager.bootstrap(attacker, [mode, actual_target, 999]);
+        }
         let victim = manager.create(memory, image(true), [1, 0, 222]).unwrap();
         drive(manager, memory, attacker);
         assert_eq!(
@@ -35,7 +48,7 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) -> usize {
             Some(Exit::Fault {
                 vector,
                 error,
-                address: if vector == 14 { target } else { 0 }
+                address: if vector == 14 { actual_target } else { 0 }
             }),
             "{name}"
         );
@@ -64,7 +77,7 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) -> usize {
         assert_eq!(manager.wait(memory, victim).unwrap(), Some(Exit::Killed));
         assert_eq!(memory.free_frames(), before);
         let mut serial = Serial::take().unwrap();
-        writeln!(serial, "RUSTIC PROCESS_FAULT case={name} ring=3 vector={vector} error={error:#x} address={:#x} survivor=1 reclaimed=1", if vector == 14 { target } else { 0 }).unwrap();
+        writeln!(serial, "RUSTIC PROCESS_FAULT case={name} ring=3 vector={vector} error={error:#x} address={:#x} survivor=1 reclaimed=1", if vector == 14 { actual_target } else { 0 }).unwrap();
         serial.flush();
     }
     cases.len()

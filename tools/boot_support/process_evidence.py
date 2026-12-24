@@ -8,6 +8,10 @@ FAULTS = {
     "invalid-opcode": (6, 0, 0), "kernel-gate": (13, 0x40a, 0),
     "invalid-return": (13, 0, 0), "port-io": (13, 0, 0), "privileged-halt": (13, 0, 0),
 }
+STACK_ASLR_RANGES = {
+    "stack-execute": (0x7FFC0000 - 0x1000, 0x7FFFF000),
+    "stack-guard": (0x7FFB0000 - 0x1000, 0x7FFEF000),
+}
 
 
 def verified(serial, records):
@@ -45,6 +49,10 @@ def verified(serial, records):
                 if not 0xffff800000000000 <= actual <= 0xffffffffffffffff:
                     return False
                 kernel_addresses.add(actual)
+            elif fault["case"] in STACK_ASLR_RANGES:
+                lo, hi = STACK_ASLR_RANGES[fault["case"]]
+                if not (lo <= actual <= hi and (actual & 0xFFF) == 0):
+                    return False
             elif actual != address:
                 return False
         return len(kernel_addresses) == 1

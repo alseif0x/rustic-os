@@ -25,6 +25,19 @@ fn p(name: &str, kind: ParamType, required: bool, description: &str) -> ParamDes
     }
 }
 
+/// One active Ring-3 process telemetry row including ASLR virtual layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TelemetryProcEntry {
+    pub pid: u64,
+    pub name: String,
+    pub role: String,
+    pub killable: bool,
+    pub cpu_pct: u64,
+    pub stack_top: u64,
+    pub heap_base: u64,
+    pub load_bias: u64,
+}
+
 /// In-memory installation & hardware inventory state held strictly in RAM inside `rbus-broker`.
 #[derive(Clone, Debug)]
 pub(crate) struct SysState {
@@ -45,7 +58,10 @@ pub(crate) struct SysState {
     pub telemetry_ipc_channels: u64,
     pub telemetry_cpu_pct: u64,
     pub telemetry_cpu_cores: u64,
-    pub telemetry_procs: Vec<(u64, String, String, bool, u64)>,
+    pub telemetry_core_pcts: Vec<u64>,
+    pub telemetry_aslr_source: String,
+    pub telemetry_smp_migrations: u64,
+    pub telemetry_procs: Vec<TelemetryProcEntry>,
     pub pending_kill_pid: Option<u64>,
     pub pending_restart_driver: Option<String>,
     pub driver_recoveries: u64,
@@ -78,6 +94,9 @@ impl SysState {
             telemetry_ipc_channels: 0,
             telemetry_cpu_pct: 0,
             telemetry_cpu_cores: 1,
+            telemetry_core_pcts: Vec::new(),
+            telemetry_aslr_source: String::from("TSC+SplitMix64"),
+            telemetry_smp_migrations: 0,
             telemetry_procs: Vec::new(),
             pending_kill_pid: None,
             pending_restart_driver: None,
@@ -272,6 +291,24 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                         ParamType::U64,
                         false,
                         "Online SMP CPU core count",
+                    ),
+                    p(
+                        "cpu_core_pcts",
+                        ParamType::Str,
+                        false,
+                        "Comma-separated per-core SMP CPU utilization percentages (CPU0..CPU5)",
+                    ),
+                    p(
+                        "aslr_source",
+                        ParamType::Str,
+                        false,
+                        "Kernel Ring-0 ASLR hardware entropy source label",
+                    ),
+                    p(
+                        "smp_migrations",
+                        ParamType::U64,
+                        false,
+                        "Cumulative SMP load-balancing thread migrations",
                     ),
                 ],
             },
@@ -665,15 +702,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .sys
             .telemetry_procs
             .iter()
-            .map(|(pid, name, role, killable, cpu_pct)| {
+            .map(|p| {
                 Value::Map(vec![
-                    (String::from("pid"), Value::U64(*pid)),
-                    (String::from("name"), Value::Str(name.clone())),
-                    (String::from("role"), Value::Str(role.clone())),
-                    (String::from("killable"), Value::Bool(*killable)),
-                    (String::from("cpu_pct"), Value::U64(*cpu_pct)),
+                    (String::from("pid"), Value::U64(p.pid)),
+                    (String::from("name"), Value::Str(p.name.clone())),
+                    (String::from("role"), Value::Str(p.role.clone())),
+                    (String::from("killable"), Value::Bool(p.killable)),
+                    (String::from("cpu_pct"), Value::U64(p.cpu_pct)),
+                    (String::from("stack_top"), Value::U64(p.stack_top)),
+                    (String::from("heap_base"), Value::U64(p.heap_base)),
+                    (String::from("load_bias"), Value::U64(p.load_bias)),
                 ])
             })
+            .collect();
+        let core_pcts = self
+            .sys
+            .telemetry_core_pcts
+            .iter()
+            .map(|&v| Value::U64(v))
             .collect();
         let payload = Value::Map(vec![
             (
@@ -699,6 +745,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (
                 String::from("cpu_cores"),
                 Value::U64(self.sys.telemetry_cpu_cores.max(1)),
+            ),
+            (String::from("cpu_core_pcts"), Value::List(core_pcts)),
+            (
+                String::from("aslr_source"),
+                Value::Str(self.sys.telemetry_aslr_source.clone()),
+            ),
+            (
+                String::from("smp_migrations"),
+                Value::U64(self.sys.telemetry_smp_migrations),
             ),
             (
                 String::from("hw_summary"),
@@ -749,7 +804,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             if trimmed.is_empty() {
                 continue;
             }
-            let mut parts = trimmed.splitn(5, '|');
+            let mut parts = trimmed.splitn(8, '|');
             let Some(pid_s) = parts.next() else {
                 continue;
             };
@@ -765,17 +820,32 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0)
                 .min(100);
+            let stack_top = parts
+                .next()
+                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0);
+            let heap_base = parts
+                .next()
+                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0);
+            let load_bias = parts
+                .next()
+                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0);
             if let Ok(pid) = pid_s.parse::<u64>()
                 && pid > 0
                 && parsed.len() < 48
             {
-                parsed.push((
+                parsed.push(TelemetryProcEntry {
                     pid,
-                    String::from(name),
-                    String::from(role),
+                    name: String::from(name),
+                    role: String::from(role),
                     killable,
                     cpu_pct,
-                ));
+                    stack_top,
+                    heap_base,
+                    load_bias,
+                });
             }
         }
         self.sys.telemetry_free_frames = free_frames;
@@ -788,6 +858,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         if let Some(cores) = req.arg("cpu_cores").and_then(Value::as_u64) {
             self.sys.telemetry_cpu_cores = cores.max(1);
+        }
+        if let Some(csv) = req.arg("cpu_core_pcts").and_then(Value::as_str) {
+            let mut pcts = Vec::new();
+            for part in csv.split(',').take(6) {
+                if let Ok(v) = part.trim().parse::<u64>() {
+                    pcts.push(v.min(100));
+                }
+            }
+            self.sys.telemetry_core_pcts = pcts;
+        }
+        if let Some(src) = req.arg("aslr_source").and_then(Value::as_str)
+            && !src.is_empty()
+            && src.len() <= 32
+        {
+            self.sys.telemetry_aslr_source = String::from(src);
+        }
+        if let Some(mig) = req.arg("smp_migrations").and_then(Value::as_u64) {
+            self.sys.telemetry_smp_migrations = mig;
         }
         if let Some(rec) = req.arg("driver_recoveries").and_then(Value::as_u64) {
             self.sys.driver_recoveries = rec;
@@ -829,11 +917,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .and_then(Value::as_u64)
             .filter(|&p| p > 0)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
-        let Some((_, name, _, killable, _)) = self
+        let Some(entry) = self
             .sys
             .telemetry_procs
             .iter()
-            .find(|(p, _, _, _, _)| *p == pid)
+            .find(|p| p.pid == pid)
             .cloned()
         else {
             return Err(ExecFailure::with_detail(
@@ -841,7 +929,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "process_not_found",
             ));
         };
-        if !killable {
+        if !entry.killable {
             return Err(ExecFailure::with_detail(
                 RBusError::Denied,
                 "protected_system_process",
@@ -851,7 +939,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("accepted"), Value::Bool(true)),
             (String::from("pid"), Value::U64(pid)),
-            (String::from("name"), Value::Str(name)),
+            (String::from("name"), Value::Str(entry.name)),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }

@@ -134,3 +134,20 @@ fn the_window_stays_between_the_image_and_the_stack_guard() {
     const { assert!(WINDOW_BASE > 0x40_0000 && WINDOW_END < STACK_GUARD) };
     const { assert!(STACK_GUARD < STACK_TOP) };
 }
+
+#[test]
+fn aslr_offset_randomizes_initial_heap_address_and_preserves_full_capacity() {
+    let mut r1 = Region::new_with_aslr_offset(137);
+    let mut r2 = Region::new_with_aslr_offset(911);
+    assert_eq!(r1.aslr_base(), WINDOW_BASE + 137 * PAGE_SIZE);
+    assert_eq!(r2.aslr_base(), WINDOW_BASE + 911 * PAGE_SIZE);
+    assert_ne!(r1.aslr_base(), r2.aslr_base());
+
+    let a1 = r1.reserve(None, 4).unwrap();
+    let a2 = r2.reserve(None, 4).unwrap();
+    assert_eq!(a1, r1.aslr_base());
+    assert_eq!(a2, r2.aslr_base());
+    assert_eq!(r1.release(a1, 4), Ok(()));
+    // Full PROCESS_PAGES run still succeeds even with non-zero ASLR hint.
+    assert!(r1.reserve(None, PROCESS_PAGES).is_ok());
+}

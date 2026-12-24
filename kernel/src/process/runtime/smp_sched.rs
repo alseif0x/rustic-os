@@ -80,6 +80,7 @@ static MAX_CONCURRENT_USER: AtomicUsize = AtomicUsize::new(0);
 const MAX_TRACKED_CPUS: usize = 16;
 static PER_CPU_BUSY_TICKS: [AtomicU64; MAX_TRACKED_CPUS] =
     [const { AtomicU64::new(0) }; MAX_TRACKED_CPUS];
+static SMP_MIGRATIONS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn cpu_busy_total() -> u64 {
     let mut sum = 0u64;
@@ -87,6 +88,16 @@ pub(super) fn cpu_busy_total() -> u64 {
         sum = sum.saturating_add(slot.load(Ordering::Relaxed));
     }
     sum
+}
+
+pub(super) fn cpu_busy_for(cpu_id: usize) -> u64 {
+    PER_CPU_BUSY_TICKS
+        .get(cpu_id)
+        .map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
+
+pub(super) fn load_balance_migrations() -> u64 {
+    SMP_MIGRATIONS.load(Ordering::Relaxed)
 }
 
 struct SharedContext {
@@ -267,12 +278,42 @@ fn checkout_slice(
     }
 
     let processes = &manager.processes;
-    let (slot, pid) = manager.table.schedule_smp(|slot, _pid, _state| {
-        processes
-            .get(slot)
-            .and_then(Option::as_ref)
-            .is_some_and(|p| !p.quiescing && p.has_ready_thread())
-    })?;
+    let my_busy = cpu_busy_for(cpu_id);
+    let online = smp::online_cpus().max(1);
+    let min_other_busy = (0..online)
+        .filter(|&c| c != cpu_id)
+        .map(cpu_busy_for)
+        .min()
+        .unwrap_or(my_busy);
+    // SMP v2 load-aware dispatch: prefer cache-warm threads that last ran on `cpu_id`
+    // unless this core is significantly busier than an underloaded sibling core.
+    let prefer_local = my_busy <= min_other_busy.saturating_add(8);
+    let picked = if prefer_local {
+        manager
+            .table
+            .schedule_smp(|slot, _pid, _state| {
+                processes
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|p| !p.quiescing && p.has_ready_thread_on_cpu(cpu_id))
+            })
+            .or_else(|| {
+                manager.table.schedule_smp(|slot, _pid, _state| {
+                    processes
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| !p.quiescing && p.has_ready_thread())
+                })
+            })
+    } else {
+        manager.table.schedule_smp(|slot, _pid, _state| {
+            processes
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| !p.quiescing && p.has_ready_thread())
+        })
+    };
+    let (slot, pid) = picked?;
 
     let process = manager.processes[slot]
         .as_mut()
@@ -287,6 +328,12 @@ fn checkout_slice(
     let fs_base = process.threads[thread_idx].fs_base;
     let tid = process.threads[thread_idx].tid;
     let user_root = process.space.root();
+    if let Some(prev_cpu) = process.threads[thread_idx].last_cpu
+        && prev_cpu != cpu_id
+    {
+        SMP_MIGRATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    process.threads[thread_idx].last_cpu = Some(cpu_id);
     process.threads[thread_idx].running_on = Some(cpu_id);
     process.running_threads += 1;
 

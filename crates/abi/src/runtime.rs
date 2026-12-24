@@ -30,6 +30,10 @@ pub const SPAWN_ELF_VMO: u64 = 14;
 pub const POWER_OFF: u64 = 15;
 /// Trigger ACPI / 8042 hardware reboot after clean supervisor/kernel teardown.
 pub const REBOOT: u64 = 16;
+/// Query SMP per-core CPU busy ticks (`CPU0..CPU5`) and kernel ASLR entropy source.
+pub const CPU_INFO: u64 = 17;
+/// Query per-process ASLR memory layout (`load_base`, `stack_top`, `heap_base`, `heap_pages`).
+pub const PROC_MEM: u64 = 18;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
@@ -102,8 +106,8 @@ impl Error {
 /// Strict shape validation is shared with host contract tests.
 pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     let end = match w[0] {
-        INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT => 1,
-        SPAWN | CONSOLE_GRANT | PROCESS | KILL | REAP => 2,
+        INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT | CPU_INFO => 1,
+        SPAWN | CONSOLE_GRANT | PROCESS | PROC_MEM | KILL | REAP => 2,
         CONNECT | CLOSE_ENDPOINT => 3,
         SPAWN_ELF_VMO => {
             if w[1] == 0 || w[2] == 0 || w[3] != 0 {

@@ -18,10 +18,14 @@ pub const STACK_TOP: u64 = 0x8000_0000;
 pub const STACK_PAGES: u64 = 16;
 pub const STACK_GUARD: u64 = STACK_TOP - (STACK_PAGES + 1) * PAGE_SIZE;
 
-/// Canonical fixed load bias applied to `ET_DYN` PIE executables (32 MiB,
-/// strictly above the null guard and below `heap::WINDOW_BASE` at `0x1000_0000`,
-/// providing 224 MiB of contiguous image address space).
+/// Canonical base of the `ET_DYN` PIE ASLR band (32 MiB, strictly above the null guard
+/// and well below `heap::WINDOW_BASE` at `0x1000_0000`).
 pub const PIE_LOAD_BASE: u64 = 0x0200_0000;
+/// Number of 4 KiB page slots randomized for `ET_DYN` PIE ASLR (`16_384` pages = 64 MiB band
+/// `0x0200_0000..0x0600_0000`, leaving 160 MiB below `heap::WINDOW_BASE` for large PIEs).
+pub const PIE_ASLR_SLOTS: u64 = 16_384;
+/// Maximum downward 4 KiB page jitter applied to the main user stack for ASLR (`64` pages = 256 KiB).
+pub const STACK_ASLR_MAX_PAGES: u64 = 64;
 /// Maximum `PT_TLS` per-thread memory template size (16 KiB, fits cleanly at
 /// the top of a 64 KiB thread stack alongside its 16-byte Variant-II TCB).
 pub const MAX_TLS_BYTES: usize = 16 * 1024;
@@ -259,11 +263,23 @@ impl<'a> Image<'a> {
         Self::parse_with_limits(bytes, MAX_BYTES, MAX_PAGES)
     }
 
-    /// Parses and validates an ELF64 executable against caller-specified byte and page caps.
+    /// Parses and validates an ELF64 executable against caller-specified byte and page caps
+    /// using the canonical [`PIE_LOAD_BASE`] for `ET_DYN` images.
     pub fn parse_with_limits(
         bytes: &'a [u8],
         max_bytes: usize,
         max_pages: u64,
+    ) -> Result<Self, Error> {
+        Self::parse_with_bias(bytes, max_bytes, max_pages, PIE_LOAD_BASE)
+    }
+
+    /// Parses and validates an ELF64 executable using an explicit page-aligned `pie_bias`
+    /// for `ET_DYN` PIE ASLR (ignored for fixed-address `ET_EXEC` binaries).
+    pub fn parse_with_bias(
+        bytes: &'a [u8],
+        max_bytes: usize,
+        max_pages: u64,
+        pie_bias: u64,
     ) -> Result<Self, Error> {
         if bytes.len() < 64
             || bytes.len() > max_bytes.min(MAX_BYTES)
@@ -280,7 +296,15 @@ impl<'a> Image<'a> {
         let e_type = number(bytes, 16, 2)?;
         let (is_pie, load_bias) = match e_type {
             ET_EXEC => (false, 0u64),
-            ET_DYN => (true, PIE_LOAD_BASE),
+            ET_DYN => {
+                if !pie_bias.is_multiple_of(PAGE_SIZE)
+                    || !(PIE_LOAD_BASE..PIE_LOAD_BASE + PIE_ASLR_SLOTS * PAGE_SIZE)
+                        .contains(&pie_bias)
+                {
+                    return Err(Error::Segment);
+                }
+                (true, pie_bias)
+            }
             _ => return Err(Error::Header),
         };
         let offset = usize::try_from(number(bytes, 32, 8)?).map_err(|_| Error::Bounds)?;

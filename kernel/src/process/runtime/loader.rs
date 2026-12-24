@@ -2,11 +2,20 @@
 //! ELF64 process image loader with shared read-only `.text` caching, `ET_DYN`
 //! PIE `R_X86_64_RELATIVE` relocation patching, and x86_64 Variant-II `PT_TLS`.
 use super::{Error, text_cache::SharedTextCache};
-use crate::arch::memory::{Error as MemoryError, Memory, UserSpace};
+use crate::arch::{
+    entropy,
+    memory::{Error as MemoryError, Memory, UserSpace},
+};
 use alloc::vec::Vec;
 use rustic_kernel::{
     memory::{PAGE_SIZE, PagePermissions},
-    process::elf::{Image, STACK_PAGES, STACK_TOP},
+    process::{
+        elf::{
+            Image, MAX_BYTES, MAX_PAGES, PIE_ASLR_SLOTS, PIE_LOAD_BASE, STACK_ASLR_MAX_PAGES,
+            STACK_PAGES, STACK_TOP,
+        },
+        heap,
+    },
 };
 
 /// Immutable per-process `PT_TLS` template retained for spawning worker threads.
@@ -56,6 +65,10 @@ pub(super) fn init_tls_on_stack(
 pub(super) struct Loaded {
     pub(super) space: UserSpace,
     pub(super) entry: u64,
+    pub(super) load_bias: u64,
+    pub(super) stack_top: u64,
+    pub(super) heap_offset_pages: u64,
+    pub(super) is_pie: bool,
     pub(super) initial_rsp: u64,
     pub(super) initial_fs_base: u64,
     pub(super) tls_template: Option<TlsTemplate>,
@@ -70,8 +83,18 @@ pub(super) fn load(
     text_cache: &mut SharedTextCache,
     bytes: &[u8],
 ) -> Result<Loaded, Error> {
+    // Sample hardware entropy (RDRAND + RDTSC + SplitMix64) for per-process ASLR layout.
+    let pie_slot = entropy::next_u64() % PIE_ASLR_SLOTS;
+    let pie_bias = PIE_LOAD_BASE + pie_slot * PAGE_SIZE;
+    let stack_jitter = entropy::next_u64() % STACK_ASLR_MAX_PAGES;
+    let stack_top = STACK_TOP - stack_jitter * PAGE_SIZE;
+    let heap_offset_pages = entropy::next_u64() % (heap::WINDOW_PAGES / 4);
+
     // Validate every segment, relocation, and TLS header before acquiring frames.
-    let image = Image::parse(bytes).map_err(Error::Elf)?;
+    let image =
+        Image::parse_with_bias(bytes, MAX_BYTES, MAX_PAGES, pie_bias).map_err(Error::Elf)?;
+    let is_pie = image.is_pie();
+    let load_bias = image.load_bias();
     let mut space = memory.create_user().map_err(Error::Memory)?;
     let acquired_text = match text_cache.acquire(memory, &mut space, bytes, &image) {
         Ok(acquired) => acquired,
@@ -128,8 +151,8 @@ pub(super) fn load(
         for reloc in image.relocations() {
             memory.copy_to_user(&space, reloc.target_vaddr, &reloc.value.to_le_bytes())?;
         }
-        // Map main thread's stack pages.
-        for page in (STACK_TOP - STACK_PAGES * PAGE_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
+        // Map main thread's stack pages at the ASLR-randomized `stack_top`.
+        for page in (stack_top - STACK_PAGES * PAGE_SIZE..stack_top).step_by(PAGE_SIZE as usize) {
             memory.load_page(
                 &mut space,
                 page,
@@ -143,9 +166,9 @@ pub(super) fn load(
         }
         // Initialize Variant-II `PT_TLS` on main stack if present.
         if let Some(ref tpl) = tls_template {
-            init_tls_on_stack(memory, &space, STACK_TOP, tpl)
+            init_tls_on_stack(memory, &space, stack_top, tpl)
         } else {
-            Ok((STACK_TOP, 0))
+            Ok((stack_top, 0))
         }
     })();
 
@@ -170,6 +193,10 @@ pub(super) fn load(
     Ok(Loaded {
         space,
         entry: image.entry(),
+        load_bias,
+        stack_top,
+        heap_offset_pages,
+        is_pie,
         initial_rsp,
         initial_fs_base,
         tls_template,

@@ -112,6 +112,7 @@ fn spawn(
         state: ThreadState::Active,
         stack_slot: Some(slot),
         running_on: None,
+        last_cpu: None,
     });
     Action::Return(tid)
 }

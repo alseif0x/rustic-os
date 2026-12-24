@@ -131,6 +131,8 @@ pub struct ProcEntry {
     pub role: String,
     pub killable: bool,
     pub cpu_pct: u64,
+    pub stack_top: u64,
+    pub heap_base: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,6 +146,9 @@ pub struct TelemetrySnapshot {
     pub ipc_channels: u64,
     pub cpu_usage_pct: u64,
     pub cpu_cores: u64,
+    pub cpu_core_pcts: Vec<u64>,
+    pub aslr_source: String,
+    pub smp_migrations: u64,
     pub fb_summary: String,
     pub net_summary: String,
     pub audio_summary: String,
@@ -280,6 +285,9 @@ pub fn collect_snapshot(
     let mut ipc_channels = 0u64;
     let mut cpu_usage_pct = 0u64;
     let mut cpu_cores = 1u64;
+    let mut cpu_core_pcts = Vec::new();
+    let mut aslr_source = String::from("TSC+SplitMix64");
+    let mut smp_migrations = 0u64;
     let mut driver_recoveries = 0u64;
     let mut last_recovery = String::new();
     let mut drivers_summary = String::from("Drivers: Ring-3 isolated capabilities active");
@@ -320,6 +328,21 @@ pub fn collect_snapshot(
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1);
+        if let Some(Value::List(core_vals)) = r.payload.get("cpu_core_pcts") {
+            for v in core_vals.iter().take(6) {
+                cpu_core_pcts.push(v.as_u64().unwrap_or(0).min(100));
+            }
+        }
+        if let Some(src) = r.payload.get("aslr_source").and_then(Value::as_str)
+            && !src.is_empty()
+        {
+            aslr_source = String::from(src);
+        }
+        smp_migrations = r
+            .payload
+            .get("smp_migrations")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         if let Some(hw) = r.payload.get("hw_summary").and_then(Value::as_str)
             && !hw.is_empty()
         {
@@ -350,12 +373,16 @@ pub fn collect_snapshot(
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
                     .min(100);
+                let stack_top = item.get("stack_top").and_then(Value::as_u64).unwrap_or(0);
+                let heap_base = item.get("heap_base").and_then(Value::as_u64).unwrap_or(0);
                 procs.push(ProcEntry {
                     pid,
                     name: String::from(name),
                     role: String::from(role),
                     killable,
                     cpu_pct,
+                    stack_top,
+                    heap_base,
                 });
             }
         }
@@ -404,6 +431,9 @@ pub fn collect_snapshot(
         ipc_channels,
         cpu_usage_pct,
         cpu_cores,
+        cpu_core_pcts,
+        aslr_source,
+        smp_migrations,
         fb_summary,
         net_summary,
         audio_summary,
@@ -436,15 +466,37 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
         .min(100);
     let cpu_pct = snap.cpu_usage_pct.min(100);
     let cores = snap.cpu_cores.max(1);
+    let core_display: Vec<u64> = if !snap.cpu_core_pcts.is_empty() {
+        snap.cpu_core_pcts.clone()
+    } else {
+        vec![cpu_pct; cores.min(4) as usize]
+    };
+    let core_summary = if core_display.len() >= 2 {
+        let mut s = String::new();
+        for (i, pct) in core_display.iter().take(4).enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            s.push_str(&format!("C{i}:{pct}%"));
+        }
+        s
+    } else {
+        format!("CPU ({cores}c): {cpu_pct}%")
+    };
     let mem_line = format!(
-        "CPU ({cores}c): {cpu_pct}%  |  RAM: {used_mib}/{total_mib} MiB ({used_pct}%)  |  IPC: {}",
-        snap.ipc_channels
+        "{core_summary} | RAM: {used_mib}/{total_mib}MiB ({used_pct}%) | IPC: {} | mig:{}",
+        snap.ipc_channels, snap.smp_migrations
     );
     let sub_line = format!(
         "{} | {} | {}",
         snap.net_summary, snap.audio_summary, snap.vault_summary
     );
     let hdr_right = format!("Uptime: {}s | #{}", snap.uptime_ticks / 100, snap.refreshes);
+    let aslr_badge = if snap.aslr_source.contains("RDRAND") {
+        String::from("ASLR: ON (RDRAND)")
+    } else {
+        String::from("ASLR: ON (TSC)")
+    };
 
     let visible_procs = snap.procs.len().min(MAX_VISIBLE_PROCS);
     let mut children = vec![
@@ -607,14 +659,6 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
 
     let bar_w = card_w.saturating_sub(16);
     let half_w = bar_w.saturating_sub(12) / 2;
-    let cpu_fill_w = (half_w.saturating_mul(cpu_pct.max(2))) / 100;
-    let cpu_col = if cpu_pct >= 80 {
-        pal.danger
-    } else if cpu_pct >= 55 {
-        pal.warn
-    } else {
-        pal.accent
-    };
     let ram_x = 22 + half_w + 12;
     let fill_w = (half_w.saturating_mul(used_pct.max(3))) / 100;
     let bar_col = if used_pct >= 80 {
@@ -628,8 +672,10 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
     let mut cmds = vec![
         cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg),
         cmd_text(14, 12, pal.text, "RusticOS System Monitor"),
-        cmd_text(cw.saturating_sub(176), 12, pal.muted, &hdr_right),
-        // Card 1: SMP CPU + Memory Bars + Drivers + Subsystems
+        cmd_rect("fill_rect", 214, 8, 152, 20, pal.green),
+        cmd_text(222, 11, pal.btn_text, &fit_line(&aslr_badge, 140)),
+        cmd_text(cw.saturating_sub(156), 12, pal.muted, &hdr_right),
+        // Card 1: Per-Core SMP CPU Bars + Physical RAM Bar + Drivers + Subsystems
         cmd_rect("fill_rect", 14, 36, card_w, 120, pal.card),
         cmd_rect("border", 14, 36, card_w, 120, pal.border),
         cmd_text(
@@ -638,11 +684,28 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
             pal.text,
             &fit_line(&mem_line, card_w.saturating_sub(16)),
         ),
-        // Left bar: SMP CPU %
-        cmd_rect("fill_rect", 22, 64, half_w, 14, pal.bar_bg),
-        cmd_rect("fill_rect", 22, 64, cpu_fill_w.min(half_w), 14, cpu_col),
-        cmd_rect("border", 22, 64, half_w, 14, pal.border),
-        // Right bar: Physical RAM %
+    ];
+    // Left half: Individual per-core SMP utilization bars (CPU0..CPU3)
+    let visible_cores = core_display.len().clamp(1, 4) as u64;
+    let core_gap = 6u64;
+    let each_w = half_w.saturating_sub(core_gap.saturating_mul(visible_cores.saturating_sub(1)))
+        / visible_cores;
+    for (idx, &cpct) in core_display.iter().take(4).enumerate() {
+        let bx = 22 + (idx as u64) * (each_w + core_gap);
+        let fill = (each_w.saturating_mul(cpct.max(2))) / 100;
+        let col = if cpct >= 80 {
+            pal.danger
+        } else if cpct >= 55 {
+            pal.warn
+        } else {
+            pal.accent
+        };
+        cmds.push(cmd_rect("fill_rect", bx, 64, each_w, 14, pal.bar_bg));
+        cmds.push(cmd_rect("fill_rect", bx, 64, fill.min(each_w), 14, col));
+        cmds.push(cmd_rect("border", bx, 64, each_w, 14, pal.border));
+    }
+    cmds.extend(vec![
+        // Right half: Physical RAM %
         cmd_rect("fill_rect", ram_x, 64, half_w, 14, pal.bar_bg),
         cmd_rect("fill_rect", ram_x, 64, fill_w.min(half_w), 14, bar_col),
         cmd_rect("border", ram_x, 64, half_w, 14, pal.border),
@@ -676,7 +739,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
                 snap.procs.len()
             ),
         ),
-    ];
+    ]);
 
     if visible_procs == 0 {
         cmds.push(cmd_text(

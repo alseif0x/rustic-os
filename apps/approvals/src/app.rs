@@ -18,6 +18,7 @@ const DEFAULT_WIN_H: u64 = 430;
 const NODE_REFRESH: u64 = 1;
 const NODE_TAB_APPROVALS: u64 = 2;
 const NODE_TAB_AUDIT: u64 = 3;
+const NODE_TAB_FIREWALL: u64 = 4;
 const NODE_DIFF_LABEL: u64 = 50;
 const NODE_STATUS_LABEL: u64 = 51;
 const NODE_APPROVE_BASE: u64 = 100;
@@ -28,11 +29,14 @@ const NODE_BR_DIFF_BASE: u64 = 500;
 const NODE_BR_MERGE_BASE: u64 = 600;
 const NODE_BR_DISCARD_BASE: u64 = 700;
 const NODE_REVOKE_BASE: u64 = 800;
+const NODE_FW_ALLOW_BASE: u64 = 900;
+const NODE_FW_DENY_BASE: u64 = 950;
 const MAX_VISIBLE_ROWS: usize = 3;
 const MAX_VISIBLE_BRANCHES: usize = 3;
 const MAX_VISIBLE_SNAPS: usize = 3;
 const MAX_VISIBLE_SUBJECTS: usize = 4;
 const MAX_VISIBLE_AUDIT: usize = 7;
+const MAX_VISIBLE_FW: usize = 8;
 
 const TAB_INACTIVE_BG: u32 = 0xFF33_4155;
 const WARN_TEXT: u32 = 0xFFF5_9E0B;
@@ -149,6 +153,18 @@ struct BranchItem {
 enum GuardTab {
     Approvals,
     Audit,
+    Firewall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppFirewallRow {
+    target: String,
+    kind: String,
+    policy: String,
+    host: String,
+    port: u64,
+    allowed: u64,
+    blocked: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +193,9 @@ struct GuardState {
     snapshots: Vec<String>,
     subjects: Vec<SubjectGrants>,
     audit_rows: Vec<AuditRow>,
+    fw_rows: Vec<AppFirewallRow>,
+    fw_total_allowed: u64,
+    fw_total_blocked: u64,
     diff_summary: String,
     status_line: String,
     decisions: usize,
@@ -193,6 +212,9 @@ impl GuardState {
             snapshots: Vec::new(),
             subjects: Vec::new(),
             audit_rows: Vec::new(),
+            fw_rows: Vec::new(),
+            fw_total_allowed: 0,
+            fw_total_blocked: 0,
             diff_summary: String::from(
                 "Select [Diff] on any branch or snapshot to inspect changes",
             ),
@@ -248,6 +270,7 @@ impl GuardState {
         self.refresh_branches(bus);
         self.refresh_snapshots(bus);
         self.refresh_audit_and_grants(bus);
+        self.refresh_app_firewall(bus);
         self.status_line = match self.tab {
             GuardTab::Approvals => format!(
                 "{pending_count} pending, {} branches, {} snapshots",
@@ -259,7 +282,88 @@ impl GuardState {
                 self.subjects.len(),
                 self.audit_rows.len()
             ),
+            GuardTab::Firewall => format!(
+                "App Firewall: {} profiles, {} allowed, {} blocked",
+                self.fw_rows.len(),
+                self.fw_total_allowed,
+                self.fw_total_blocked
+            ),
         };
+    }
+
+    fn refresh_app_firewall(&mut self, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("net"),
+            action: String::from("list_app_policies"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            return;
+        };
+        if resp.status.is_err() {
+            return;
+        }
+        self.fw_total_allowed = resp
+            .payload
+            .get("total_allowed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.fw_total_blocked = resp
+            .payload
+            .get("total_blocked")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut rows = Vec::new();
+        if let Some(list) = resp.payload.get("policies").and_then(Value::as_list) {
+            for item in list.iter().take(MAX_VISIBLE_FW) {
+                let target = item.get("target").and_then(Value::as_str).unwrap_or("?");
+                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("role");
+                let policy = item.get("policy").and_then(Value::as_str).unwrap_or("deny");
+                let host = item.get("host").and_then(Value::as_str).unwrap_or("");
+                let port = item.get("port").and_then(Value::as_u64).unwrap_or(0);
+                let allowed = item.get("allowed").and_then(Value::as_u64).unwrap_or(0);
+                let blocked = item.get("blocked").and_then(Value::as_u64).unwrap_or(0);
+                rows.push(AppFirewallRow {
+                    target: String::from(target),
+                    kind: String::from(kind),
+                    policy: String::from(policy),
+                    host: String::from(host),
+                    port,
+                    allowed,
+                    blocked,
+                });
+            }
+        }
+        self.fw_rows = rows;
+    }
+
+    fn set_app_firewall_policy(&mut self, target: &str, policy: &str, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("net"),
+            action: String::from("set_app_policy"),
+            resource: String::from("service:net"),
+            args: vec![
+                (String::from("target"), Value::Str(String::from(target))),
+                (String::from("policy"), Value::Str(String::from(policy))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.decisions += 1;
+                self.refresh(bus);
+                self.status_line = format!("Firewall: {target} -> {policy}");
+            }
+            _ => {
+                self.status_line = format!("Failed to update firewall for {target}");
+            }
+        }
     }
 
     fn refresh_audit_and_grants(&mut self, bus: &mut impl GuardBus) {
@@ -624,12 +728,14 @@ impl GuardState {
     fn render_scene(&self) -> (Vec<Value>, Vec<Value>) {
         let w = u64::from(self.client_w);
         let h = u64::from(self.client_h);
-        let tab_app_x = w.saturating_sub(292);
-        let tab_aud_x = w.saturating_sub(194);
+        let tab_app_x = w.saturating_sub(384);
+        let tab_aud_x = w.saturating_sub(292);
+        let tab_fw_x = w.saturating_sub(180);
         let refresh_x = w.saturating_sub(82);
         let mut child_ids = vec![
             Value::U64(NODE_TAB_APPROVALS),
             Value::U64(NODE_TAB_AUDIT),
+            Value::U64(NODE_TAB_FIREWALL),
             Value::U64(NODE_REFRESH),
             Value::U64(NODE_DIFF_LABEL),
             Value::U64(NODE_STATUS_LABEL),
@@ -645,14 +751,21 @@ impl GuardState {
         } else {
             TAB_INACTIVE_BG
         };
+        let tab_fw_bg = if self.tab == GuardTab::Firewall {
+            REFRESH_BG
+        } else {
+            TAB_INACTIVE_BG
+        };
         let mut cmds = vec![
             cmd_rect("fill_rect", 0, 0, w, h, BG_COLOR),
             cmd_rect("fill_rect", 0, 0, w, 34, HEADER_BG),
             cmd_text(10, 9, TEXT_PRIMARY, "Agent Guard"),
-            cmd_rect("fill_rect", tab_app_x, 5, 92, 24, tab_app_bg),
-            cmd_text(tab_app_x + 10, 9, TEXT_PRIMARY, "Approvals"),
+            cmd_rect("fill_rect", tab_app_x, 5, 86, 24, tab_app_bg),
+            cmd_text(tab_app_x + 7, 9, TEXT_PRIMARY, "Approvals"),
             cmd_rect("fill_rect", tab_aud_x, 5, 106, 24, tab_aud_bg),
-            cmd_text(tab_aud_x + 8, 9, TEXT_PRIMARY, "Audit/Grants"),
+            cmd_text(tab_aud_x + 6, 9, TEXT_PRIMARY, "Audit/Grants"),
+            cmd_rect("fill_rect", tab_fw_x, 5, 92, 24, tab_fw_bg),
+            cmd_text(tab_fw_x + 14, 9, TEXT_PRIMARY, "Firewall"),
             cmd_rect("fill_rect", refresh_x, 5, 72, 24, REFRESH_BG),
             cmd_text(refresh_x + 8, 9, TEXT_PRIMARY, "Refresh"),
         ];
@@ -660,7 +773,98 @@ impl GuardState {
         let mut row_nodes = Vec::new();
         let diff_y;
 
-        if self.tab == GuardTab::Audit {
+        if self.tab == GuardTab::Firewall {
+            diff_y = 38;
+            let hdr = format!(
+                "Per-App Network Egress Firewall (allowed={}, blocked={})",
+                self.fw_total_allowed, self.fw_total_blocked
+            );
+            cmds.push(cmd_rect("fill_rect", 0, 38, w, 24, HEADER_BG));
+            cmds.push(cmd_text(10, 42, TEXT_PRIMARY, &hdr));
+            if self.fw_rows.is_empty() {
+                cmds.push(cmd_text(
+                    14,
+                    72,
+                    TEXT_MUTED,
+                    "No per-app network egress policies configured.",
+                ));
+            } else {
+                for (idx, row) in self.fw_rows.iter().take(MAX_VISIBLE_FW).enumerate() {
+                    let y = 68 + (idx as u64) * 34;
+                    if y + 30 > h.saturating_sub(28) {
+                        break;
+                    }
+                    cmds.push(cmd_rect(
+                        "fill_rect",
+                        8,
+                        y,
+                        w.saturating_sub(16),
+                        28,
+                        ROW_BG,
+                    ));
+                    cmds.push(cmd_rect(
+                        "border",
+                        8,
+                        y,
+                        w.saturating_sub(16),
+                        28,
+                        BORDER_COLOR,
+                    ));
+                    let pol_col = if row.policy == "deny" {
+                        DENIED_TEXT
+                    } else if row.policy == "allow_host" {
+                        WARN_TEXT
+                    } else {
+                        ALLOWED_TEXT
+                    };
+                    let host_part = if !row.host.is_empty() {
+                        if row.port > 0 {
+                            format!("({}:{})", row.host, row.port)
+                        } else {
+                            format!("({})", row.host)
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let label = format!(
+                        "[{}] {:<10} {:<10}{} ok={} blk={}",
+                        row.kind, row.target, row.policy, host_part, row.allowed, row.blocked
+                    );
+                    let max_chars = ((w.saturating_sub(164)) / 8).max(12) as usize;
+                    let clipped: String = label.chars().take(max_chars).collect();
+                    cmds.push(cmd_text(14, y + 6, pol_col, &clipped));
+
+                    let allow_id = NODE_FW_ALLOW_BASE + idx as u64;
+                    let deny_id = NODE_FW_DENY_BASE + idx as u64;
+                    let allow_x = w.saturating_sub(148);
+                    let deny_x = w.saturating_sub(74);
+                    cmds.push(cmd_rect("fill_rect", allow_x, y + 4, 68, 20, APPROVE_BG));
+                    cmds.push(cmd_text(allow_x + 12, y + 6, TEXT_PRIMARY, "Allow"));
+                    cmds.push(cmd_rect("fill_rect", deny_x, y + 4, 60, 20, DENY_BG));
+                    cmds.push(cmd_text(deny_x + 12, y + 6, TEXT_PRIMARY, "Deny"));
+                    child_ids.push(Value::U64(allow_id));
+                    child_ids.push(Value::U64(deny_id));
+                    row_nodes.push(make_node(
+                        allow_id,
+                        "button",
+                        &format!("fw_allow_{}", row.target),
+                        "Allow",
+                        (allow_x, y + 4, 68, 20),
+                        &["focus", "click"],
+                        Vec::new(),
+                    ));
+                    row_nodes.push(make_node(
+                        deny_id,
+                        "button",
+                        &format!("fw_deny_{}", row.target),
+                        "Deny",
+                        (deny_x, y + 4, 60, 20),
+                        &["focus", "click"],
+                        Vec::new(),
+                    ));
+                }
+            }
+        } else if self.tab == GuardTab::Audit {
             cmds.push(cmd_rect("fill_rect", 0, 38, w, 22, HEADER_BG));
             cmds.push(cmd_text(
                 10,
@@ -989,7 +1193,7 @@ impl GuardState {
             "button",
             "tab_approvals",
             "Approvals",
-            (tab_app_x, 5, 92, 24),
+            (tab_app_x, 5, 86, 24),
             &["focus", "click"],
             Vec::new(),
         ));
@@ -999,6 +1203,15 @@ impl GuardState {
             "tab_audit",
             "Audit/Grants",
             (tab_aud_x, 5, 106, 24),
+            &["focus", "click"],
+            Vec::new(),
+        ));
+        nodes.push(make_node(
+            NODE_TAB_FIREWALL,
+            "button",
+            "tab_firewall",
+            "Firewall",
+            (tab_fw_x, 5, 92, 24),
             &["focus", "click"],
             Vec::new(),
         ));
@@ -1115,12 +1328,14 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 let prev_snaps = state.snapshots.clone();
                 let prev_subjects = state.subjects.clone();
                 let prev_audit = state.audit_rows.clone();
+                let prev_fw = state.fw_rows.clone();
                 state.refresh(bus);
                 if (state.items != prev_items
                     || state.branches != prev_branches
                     || state.snapshots != prev_snaps
                     || state.subjects != prev_subjects
-                    || state.audit_rows != prev_audit)
+                    || state.audit_rows != prev_audit
+                    || state.fw_rows != prev_fw)
                     && push_scene(window_id, &state, bus).is_err()
                 {
                     break;
@@ -1168,8 +1383,25 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 } else if node_id == NODE_TAB_AUDIT {
                     state.tab = GuardTab::Audit;
                     state.refresh(bus);
+                } else if node_id == NODE_TAB_FIREWALL {
+                    state.tab = GuardTab::Firewall;
+                    state.refresh(bus);
                 } else if node_id == NODE_REFRESH {
                     state.refresh(bus);
+                } else if (NODE_FW_ALLOW_BASE..NODE_FW_ALLOW_BASE + MAX_VISIBLE_FW as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_FW_ALLOW_BASE) as usize;
+                    if let Some(target) = state.fw_rows.get(idx).map(|r| r.target.clone()) {
+                        state.set_app_firewall_policy(&target, "allow_web", bus);
+                    }
+                } else if (NODE_FW_DENY_BASE..NODE_FW_DENY_BASE + MAX_VISIBLE_FW as u64)
+                    .contains(&node_id)
+                {
+                    let idx = (node_id - NODE_FW_DENY_BASE) as usize;
+                    if let Some(target) = state.fw_rows.get(idx).map(|r| r.target.clone()) {
+                        state.set_app_firewall_policy(&target, "deny", bus);
+                    }
                 } else if (NODE_REVOKE_BASE..NODE_REVOKE_BASE + MAX_VISIBLE_SUBJECTS as u64)
                     .contains(&node_id)
                 {
@@ -1506,6 +1738,54 @@ mod tests {
                         audit_seq: 11,
                     })
                 }
+                ("net", "list_app_policies") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("total_allowed"), Value::U64(3)),
+                        (String::from("total_blocked"), Value::U64(1)),
+                        (
+                            String::from("policies"),
+                            Value::List(vec![
+                                Value::Map(vec![
+                                    (String::from("target"), Value::Str(String::from("browser"))),
+                                    (String::from("kind"), Value::Str(String::from("role"))),
+                                    (String::from("role"), Value::Str(String::from("browser"))),
+                                    (
+                                        String::from("policy"),
+                                        Value::Str(String::from("allow_web")),
+                                    ),
+                                    (String::from("host"), Value::Str(String::new())),
+                                    (String::from("port"), Value::U64(0)),
+                                    (String::from("allowed"), Value::U64(3)),
+                                    (String::from("blocked"), Value::U64(0)),
+                                ]),
+                                Value::Map(vec![
+                                    (String::from("target"), Value::Str(String::from("mcp"))),
+                                    (String::from("kind"), Value::Str(String::from("role"))),
+                                    (String::from("role"), Value::Str(String::from("mcp"))),
+                                    (String::from("policy"), Value::Str(String::from("deny"))),
+                                    (String::from("host"), Value::Str(String::new())),
+                                    (String::from("port"), Value::U64(0)),
+                                    (String::from("allowed"), Value::U64(0)),
+                                    (String::from("blocked"), Value::U64(1)),
+                                ]),
+                            ]),
+                        ),
+                    ]),
+                    audit_seq: 12,
+                }),
+                ("net", "set_app_policy") => {
+                    let pol = req.arg("policy").and_then(Value::as_str).unwrap_or("deny");
+                    self.decided
+                        .push((if pol == "allow_web" { 1 } else { 0 }, "fw_policy"));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                        audit_seq: 13,
+                    })
+                }
                 _ => Err(RBusError::NotFound),
             }
         }
@@ -1549,5 +1829,23 @@ mod tests {
         let report = execute(&cfg, &mut bus).unwrap();
         assert_eq!(report.decisions, 1);
         assert_eq!(bus.decided, vec![(42, "revoke_pid")]);
+    }
+
+    #[test]
+    fn guard_app_firewall_tab_lists_and_toggles_per_app_policies() {
+        let mut bus = MockGuardBus {
+            events: VecDeque::from([
+                (NODE_TAB_FIREWALL, "click", ""),
+                (NODE_FW_DENY_BASE, "click", ""),
+                (NODE_FW_ALLOW_BASE + 1, "click", ""),
+                (0, "close", ""),
+            ]),
+            state: "pending",
+            decided: Vec::new(),
+        };
+        let cfg = GuardConfig::parse("").unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.decisions, 2);
+        assert_eq!(bus.decided, vec![(0, "fw_policy"), (1, "fw_policy")]);
     }
 }

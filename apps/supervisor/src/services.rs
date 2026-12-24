@@ -122,8 +122,12 @@ struct DesktopSessionState {
     last_recovery: String,
     prev_cpu_wall_tick: u64,
     prev_cpu_busy: u64,
+    prev_core_busy: [u64; 6],
     cpu_cores: u64,
     cpu_usage_pct: u64,
+    cpu_core_pcts: [u64; 6],
+    aslr_source: &'static str,
+    smp_migrations: u64,
     prev_proc_ticks: alloc::collections::BTreeMap<u64, u64>,
     last_proc_cpu_pct: alloc::collections::BTreeMap<u64, u64>,
     last_unmuted_volume: u64,
@@ -1555,6 +1559,8 @@ fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack> {
         return None;
     }
 
+    bind_app_firewall_role(rbus, mcp_pid, "mcp");
+
     Some(McpStack { vsock_pid, mcp_pid })
 }
 
@@ -2876,6 +2882,26 @@ fn spawn_launcher_elf(
     Some(child_pid)
 }
 
+fn bind_app_firewall_role(rbus: &mut RBusStack, pid: u64, role: &str) {
+    let req = CallRequest {
+        service: String::from("net"),
+        action: String::from("set_app_policy"),
+        resource: String::from("service:net"),
+        args: vec![
+            (String::from("target"), Value::Str(format!("{pid}"))),
+            (
+                String::from("policy"),
+                Value::Str(String::from("bind_role")),
+            ),
+            (String::from("role"), Value::Str(String::from(role))),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = rbus.client.call(&req);
+}
+
 fn launch_browser_app(
     me: u64,
     vfs: &mut VfsStack,
@@ -2933,7 +2959,7 @@ fn launch_browser_app(
             ConfirmationPolicy::None,
         ),
     ];
-    spawn_launcher_elf(
+    if let Some(pid) = spawn_launcher_elf(
         me,
         vfs,
         rbus,
@@ -2945,7 +2971,9 @@ fn launch_browser_app(
             grants: &grants,
             admin_rbus: false,
         },
-    );
+    ) {
+        bind_app_firewall_role(rbus, pid, "browser");
+    }
 }
 
 fn launch_assistant_app(
@@ -3657,7 +3685,23 @@ fn publish_live_telemetry(
     };
     desktop_session.cpu_cores = cpu_cores;
 
-    let mut raw_entries: Vec<(u64, u64, u64)> = Vec::new();
+    let mut cur_core_busy = desktop_session.prev_core_busy;
+    if let Ok(cpu_info) = runtime::control([abi::CPU_INFO, 0, 0, 0, 0, 0, 0, 0]) {
+        let src_code = cpu_info[1] & 0xFF;
+        desktop_session.aslr_source = if src_code == 2 {
+            "RDRAND+TSC"
+        } else {
+            "TSC+SplitMix64"
+        };
+        desktop_session.smp_migrations = cpu_info[1] >> 8;
+        for (idx, slot) in cur_core_busy.iter_mut().enumerate() {
+            *slot = cpu_info[2 + idx];
+        }
+    } else if desktop_session.aslr_source.is_empty() {
+        desktop_session.aslr_source = "TSC+SplitMix64";
+    }
+
+    let mut raw_entries: Vec<(u64, u64, u64, u64, u64, u64)> = Vec::new();
     for slot in 0..capacity {
         let Ok(entry) = runtime::control([abi::PROCESS, slot, 0, 0, 0, 0, 0, 0]) else {
             continue;
@@ -3667,7 +3711,12 @@ fn publish_live_telemetry(
         if pid == 0 || state == 0 {
             continue;
         }
-        raw_entries.push((pid, entry[6], entry[7]));
+        let (load_bias, stack_top, heap_base) =
+            match runtime::control([abi::PROC_MEM, slot, 0, 0, 0, 0, 0, 0]) {
+                Ok(mem) if mem[0] == pid => (mem[1], mem[2], mem[3]),
+                _ => (0, 0, 0),
+            };
+        raw_entries.push((pid, entry[6], entry[7], stack_top, heap_base, load_bias));
     }
 
     let dt = now.saturating_sub(desktop_session.prev_cpu_wall_tick);
@@ -3677,7 +3726,7 @@ fn publish_live_telemetry(
         let mut proc_sum_pct = 0u64;
         let mut next_prev = alloc::collections::BTreeMap::new();
         let mut next_pcts = alloc::collections::BTreeMap::new();
-        for &(pid, _, cpu_ticks) in &raw_entries {
+        for &(pid, _, cpu_ticks, _, _, _) in &raw_entries {
             let prev = desktop_session
                 .prev_proc_ticks
                 .get(&pid)
@@ -3701,6 +3750,20 @@ fn publish_live_telemetry(
             next_prev.insert(pid, cpu_ticks);
             next_pcts.insert(pid, pct);
         }
+        let core_denom = if desktop_session.prev_cpu_wall_tick == 0 {
+            now.max(1)
+        } else {
+            dt.max(1)
+        };
+        let core_count = cpu_cores.min(6) as usize;
+        for (idx, &cur_busy) in cur_core_busy.iter().enumerate().take(core_count) {
+            let d_core = cur_busy.saturating_sub(desktop_session.prev_core_busy[idx]);
+            desktop_session.cpu_core_pcts[idx] = d_core
+                .saturating_mul(100)
+                .checked_div(core_denom)
+                .unwrap_or(0)
+                .min(100);
+        }
         let total_from_busy = if desktop_session.prev_cpu_wall_tick == 0 {
             cpu_busy
                 .saturating_mul(100)
@@ -3717,13 +3780,22 @@ fn publish_live_telemetry(
         desktop_session.cpu_usage_pct = total_from_busy.max(proc_sum_pct.min(100));
         desktop_session.prev_cpu_wall_tick = now;
         desktop_session.prev_cpu_busy = cpu_busy;
+        desktop_session.prev_core_busy = cur_core_busy;
         desktop_session.prev_proc_ticks = next_prev;
         desktop_session.last_proc_cpu_pct = next_pcts;
     }
 
+    let mut core_csv = String::new();
+    for idx in 0..(cpu_cores.min(6) as usize) {
+        if idx > 0 {
+            core_csv.push(',');
+        }
+        core_csv.push_str(&format!("{}", desktop_session.cpu_core_pcts[idx]));
+    }
+
     let mut user_rows = String::new();
     let mut sys_rows = String::new();
-    for (pid, prog, _) in raw_entries {
+    for (pid, prog, _, stack_top, heap_base, load_bias) in raw_entries {
         let cpu_pct = desktop_session
             .last_proc_cpu_pct
             .get(&pid)
@@ -3733,13 +3805,15 @@ fn publish_live_telemetry(
             let killable = !matches!(job.name.as_str(), "login-gui" | "sysmon");
             let role = if killable { "User App" } else { "Desktop" };
             user_rows.push_str(&format!(
-                "{pid}|{}|{role}|{}|{cpu_pct}\n",
+                "{pid}|{}|{role}|{}|{cpu_pct}|{stack_top:x}|{heap_base:x}|{load_bias:x}\n",
                 job.name,
                 u8::from(killable)
             ));
         } else {
             let pname = builtin_program_name(prog);
-            sys_rows.push_str(&format!("{pid}|{pname}|System|0|{cpu_pct}\n"));
+            sys_rows.push_str(&format!(
+                "{pid}|{pname}|System|0|{cpu_pct}|{stack_top:x}|{heap_base:x}|{load_bias:x}\n"
+            ));
         }
     }
     let mut procs = user_rows;
@@ -3768,6 +3842,19 @@ fn publish_live_telemetry(
                 Value::U64(desktop_session.cpu_usage_pct),
             ),
             (String::from("cpu_cores"), Value::U64(cpu_cores)),
+            (String::from("cpu_core_pcts"), Value::Str(core_csv)),
+            (
+                String::from("aslr_source"),
+                Value::Str(String::from(if desktop_session.aslr_source.is_empty() {
+                    "TSC+SplitMix64"
+                } else {
+                    desktop_session.aslr_source
+                })),
+            ),
+            (
+                String::from("smp_migrations"),
+                Value::U64(desktop_session.smp_migrations),
+            ),
         ],
         expected_version: None,
         idempotency_key: None,
@@ -3868,7 +3955,7 @@ fn launch_store_app(
             ConfirmationPolicy::None,
         ),
     ];
-    let _ = spawn_launcher_elf(
+    if let Some(pid) = spawn_launcher_elf(
         me,
         vfs,
         rbus,
@@ -3880,7 +3967,9 @@ fn launch_store_app(
             grants: &grants,
             admin_rbus: false,
         },
-    );
+    ) {
+        bind_app_firewall_role(rbus, pid, "store");
+    }
 }
 
 fn launch_editor_gui_app(

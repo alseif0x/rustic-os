@@ -334,11 +334,17 @@ rustic_pie_tls_elf:
     .zero 0x1000 - (. - rustic_pie_tls_elf)
 
 .Lpie_code:
-    // Compute PIE load base via RIP-relative LEA and verify == PIE_LOAD_BASE (0x02000000).
+    // Compute PIE load base via RIP-relative LEA and verify it lies in the page-aligned
+    // Ring-0 ASLR PIE band [0x02000000, 0x06000000).
     lea r12, [rip + .Lpie_code]
+    test r12, 0xfff
+    jnz .Lpie_fail
     mov rax, 0x02000000
     cmp r12, rax
-    jne .Lpie_fail
+    jb .Lpie_fail
+    mov rax, 0x06000000
+    cmp r12, rax
+    jae .Lpie_fail
     // Verify R_X86_64_RELATIVE patched [base + 0x1000] to (base + 0x1008) pointing to sentinel.
     lea rbx, [r12 + 0x1000]
     mov r8, qword ptr [rbx]

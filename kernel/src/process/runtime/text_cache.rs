@@ -104,15 +104,18 @@ impl SharedTextCache {
         }
 
         if demand_paged {
+            let bias = image.load_bias();
             let mut built = Vec::new();
             for segment in image.segments() {
                 if segment.writable {
                     continue;
                 }
                 let page_count = ((segment.end_page() - segment.start_page()) / PAGE_SIZE) as usize;
+                // Store PIE-relative offsets so two instances at distinct ASLR virtual bases
+                // share the exact same physical `.text`/`.rodata` frames on demand `#PF`.
                 built.push(CachedRoSegment {
-                    base_va: segment.start_page(),
-                    seg_vaddr: segment.address,
+                    base_va: segment.start_page() - bias,
+                    seg_vaddr: segment.address - bias,
                     file_size: segment.file_size,
                     executable: segment.executable,
                     raw_bytes: image.data(segment).to_vec(),
@@ -214,26 +217,28 @@ impl SharedTextCache {
     pub(super) fn resolve_demand_page(
         &mut self,
         digest: [u8; 32],
+        load_bias: u64,
         page_va: u64,
         is_fetch: bool,
         memory: &mut Memory,
     ) -> Option<Result<(u64, bool, bool), MemoryError>> {
+        let rel_page = page_va.checked_sub(load_bias)?;
         let entry = self
             .entries
             .iter_mut()
             .find(|e| e.digest == digest && e.demand_paged)?;
         let seg = entry.segments.iter_mut().find(|s| {
             let end_va = s.base_va + (s.frames.len() as u64) * PAGE_SIZE;
-            page_va >= s.base_va && page_va < end_va
+            rel_page >= s.base_va && rel_page < end_va
         })?;
         if is_fetch && !seg.executable {
             return None;
         }
-        let page_idx = ((page_va - seg.base_va) / PAGE_SIZE) as usize;
+        let page_idx = ((rel_page - seg.base_va) / PAGE_SIZE) as usize;
         if let Some(frame) = seg.frames[page_idx] {
             return Some(Ok((frame, seg.executable, true)));
         }
-        let (offset, data) = page_slice(page_va, seg.seg_vaddr, seg.file_size, &seg.raw_bytes);
+        let (offset, data) = page_slice(rel_page, seg.seg_vaddr, seg.file_size, &seg.raw_bytes);
         match memory.alloc_and_init_ro_frame(offset, data) {
             Ok(frame) => {
                 seg.frames[page_idx] = Some(frame);

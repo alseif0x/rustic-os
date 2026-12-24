@@ -23,7 +23,7 @@ rustic_ipc_elf:
     mov ebx,0x600100
     cmp r12,18
     jne .Lpacket
-    mov ebx,0x7fffeff0
+    mov rbx,r14
 .Lpacket:
     mov word ptr [rbx],1
     mov word ptr [rbx+2],1

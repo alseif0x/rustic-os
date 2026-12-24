@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pub(crate) mod apic;
+pub(crate) mod entropy;
 pub(crate) mod fpu;
 pub(crate) mod interrupts;
 mod io;

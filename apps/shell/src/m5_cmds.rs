@@ -1533,11 +1533,35 @@ pub fn cmd_top(
     let free_mib = (free_frames * 4) / 1024;
     let total_mib = (total_frames * 4) / 1024;
     let used_mib = total_mib.saturating_sub(free_mib);
+    let aslr_src = resp
+        .payload
+        .get("aslr_source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TSC+SplitMix64");
+    let smp_mig = resp
+        .payload
+        .get("smp_migrations")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut cores_str = String::new();
+    if let Some(Value::List(core_vals)) = resp.payload.get("cpu_core_pcts")
+        && !core_vals.is_empty()
+    {
+        cores_str.push_str(" [");
+        for (idx, val) in core_vals.iter().enumerate() {
+            if idx > 0 {
+                cores_str.push(' ');
+            }
+            let _ = write!(cores_str, "cpu{idx}={}%", val.as_u64().unwrap_or(0));
+        }
+        cores_str.push(']');
+    }
 
     let mut text = format!(
-        "top cpus={cores} cpu={cpu_pct}% ram={used_mib}/{total_mib}MiB ipc={ipc}\nPID  CPU%  ROLE       NAME\n"
+        "top cpus={cores} cpu={cpu_pct}%{cores_str} ram={used_mib}/{total_mib}MiB ipc={ipc} aslr=ON({aslr_src}) mig={smp_mig}\nPID  CPU%  STACK       HEAP        ROLE       NAME\n"
     );
-    let mut rows: Vec<(u64, u64, &str, &str)> = Vec::new();
+    let mut rows: Vec<(u64, u64, u64, u64, &str, &str)> = Vec::new();
     if let Some(Value::List(items)) = resp.payload.get("procs") {
         for item in items {
             let pid = item.get("pid").and_then(Value::as_u64).unwrap_or(0);
@@ -1545,14 +1569,19 @@ pub fn cmd_top(
                 continue;
             }
             let cpu = item.get("cpu_pct").and_then(Value::as_u64).unwrap_or(0);
+            let stack_top = item.get("stack_top").and_then(Value::as_u64).unwrap_or(0);
+            let heap_base = item.get("heap_base").and_then(Value::as_u64).unwrap_or(0);
             let role = item.get("role").and_then(Value::as_str).unwrap_or("System");
             let name = item.get("name").and_then(Value::as_str).unwrap_or("proc");
-            rows.push((pid, cpu, role, name));
+            rows.push((pid, cpu, stack_top, heap_base, role, name));
         }
     }
     rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for (pid, cpu, role, name) in rows {
-        let _ = writeln!(text, "{pid:<4} {cpu:>3}%  {role:<10} {name}");
+    for (pid, cpu, stack_top, heap_base, role, name) in rows {
+        let _ = writeln!(
+            text,
+            "{pid:<4} {cpu:>3}%  0x{stack_top:08x}  0x{heap_base:08x}  {role:<10} {name}"
+        );
     }
     out.extend_from_slice(text.as_bytes());
     Ok(())

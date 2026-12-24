@@ -292,6 +292,39 @@ impl Manager {
                 r[0] = g.sectors;
                 r[1] = g.read_only as u64;
             }
+            CPU_INFO => {
+                let online = crate::arch::smp::online_cpus().max(1) as u64;
+                let entropy_src = crate::arch::entropy::source_code();
+                let migrations = super::super::smp_sched::load_balance_migrations();
+                r = [
+                    online,
+                    (entropy_src & 0xFF) | (migrations << 8),
+                    super::super::smp_sched::cpu_busy_for(0),
+                    super::super::smp_sched::cpu_busy_for(1),
+                    super::super::smp_sched::cpu_busy_for(2),
+                    super::super::smp_sched::cpu_busy_for(3),
+                    super::super::smp_sched::cpu_busy_for(4),
+                    super::super::smp_sched::cpu_busy_for(5),
+                ];
+            }
+            PROC_MEM => {
+                if w[1] >= CAPACITY as u64 {
+                    return Err(Error::Invalid);
+                }
+                if let Some(p) = self.table.pid_at(w[1] as usize) {
+                    let process = self.process(p).map_err(|_| Error::NotFound)?;
+                    r = [
+                        p.0,
+                        process.load_bias,
+                        process.stack_top,
+                        process.heap.aslr_base(),
+                        process.heap.used(),
+                        process.demand_faults as u64,
+                        process.shared_text_reused as u64,
+                        u64::from(process.is_pie),
+                    ];
+                }
+            }
             _ => return Err(Error::Invalid),
         }
         Ok(r)
