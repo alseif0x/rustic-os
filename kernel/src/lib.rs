@@ -14,4 +14,5 @@ pub mod ipc;
 pub mod memory;
 pub mod pci;
 pub mod process;
+pub mod sync;
 pub mod time;

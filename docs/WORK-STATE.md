@@ -4,11 +4,11 @@
 
 Updated 2026-12-24. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — `v1.4` (`M47` Complete: Modular Monolith Refactor & File-Size Ceiling Guard)
+## Active Checkpoint — `v1.4` (`M48` Complete: Fine-Grained Ordered SMP Kernel Locking & Per-CPU Idle `HLT`)
 
-- **Merged baseline:** `main` at `098a12a` (PR #169 `docs/ROADMAP-V2.md` merged on 2/2 CI; Release **`v1.3`** published at `d5f8e20`).
-- **Active branch:** `refactor/m47-modular-monoliths`
-- **Active feature:** **M47 — Modular Monolith Refactor & File-Size Ceiling Guard** — Decomposed all 6 largest single-file monoliths (`28,118` combined LOC) into 34 cohesive `#![no_std]` submodules all strictly `<= 1,500` LOC with zero behavioral regression (`apps/rbus-broker/src/engine/` 11 files max `1,430` LOC, `apps/supervisor/src/services/` 5 files max `1,359` LOC, `apps/browser-tab/src/tab/` 5 files max `1,153` LOC, `crates/ui/src/compositor/` 4 files max `1,071` LOC, `apps/settings/src/app/` 5 files max `972` LOC, `apps/files/src/app/` 4 files max `1,337` LOC) and added automated workspace modularity file-size ceiling ratchet `tools/tests/test_modularity_guard.py`.
+- **Merged baseline:** `main` at `e73bb5c` (PR #170 M47 merged on 2/2 CI: `check` 2m30s, `boot` 7m1s; Release **`v1.3`** published at `d5f8e20`).
+- **Active branch:** `feat/m48-fine-grained-smp-locks-idle-hlt`
+- **Active feature:** **M48 — Fine-Grained SMP Kernel Locking & Core Idle `HLT`** — Eliminated the global big kernel lock (`KERNEL_LOCK`) in `kernel/src/process/runtime/smp_sched.rs` in favor of five ordered IRQ-masked subsystem locks (`Sched=1 < Ipc=2 < Vmo=3 < Hw=4 < Mem=5`) verified on every acquisition via pure `#![no_std]` `#![forbid(unsafe_code)]` `kernel/src/sync.rs` + `CpuLocal::lock_order`; added lock-free fast-path dispatch for stateless syscalls (`QUERY`, `GET_PID`, `CLOCK`, `THREAD_ID`, `MONOTONIC_NS`, `WALL_NS`); added zero-lost-wakeup Dekker `RUNQUEUE_EPOCH` + all-CPU `CPU_IDLE_MASK` idle `HLT` parking with AP LAPIC timer stop-while-idle and targeted `VECTOR_RESCHED` wake IPIs (`kernel/src/arch/x86_64/smp.rs`), verified live in `-smp 2` UEFI QEMU (`fine_locks=1 lock_order_ok=1 lock_checks=1547 fast_syscalls=20 idle_halts=74 idle_wakes=76 max_concurrent_user=2 free_before=49137 free_after=49137`).
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -393,9 +393,15 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - Added `tools/tests/test_modularity_guard.py` enforcing `<= 1,500` LOC on all M47 modules and all newly added Rust source files plus strict non-regression ratchets on legacy files.
   - Verified full pre-PR suite (`cargo fmt --check`, `cargo xtask check`, `check-failure.sh`, `tools/tests`, 26/26 UEFI boot scenarios, and `vm-install --wizard`).
 
+  - Remote GitHub Actions CI on M47 (PR #170): passed 2/2 (`check` 2m30s, `boot` 7m1s on Ubuntu 24.04 `-smp 2`, all 26 scenarios) and merged into `main` (`e73bb5c`).
+- **Observed local M48 checks — Fine-Grained SMP Kernel Locking & Core Idle `HLT` (`feat/m48-fine-grained-smp-locks-idle-hlt`):**
+  - Added pure `#![no_std]` `#![forbid(unsafe_code)]` `kernel/src/sync.rs` (`LockLevel::Sched..Mem`, per-CPU `LockOrderState`, `LockTelemetry`, host unit tests rejecting inversions and re-entry).
+  - Replaced global `KERNEL_LOCK` in `kernel/src/process/runtime/smp_sched.rs` with 5 ordered fine-grained locks (`SCHED_LOCK=1`, `IPC_LOCK=2`, `VMO_LOCK=3`, `HW_LOCK=4`, `MEM_LOCK=5`), disjoint subsystem helpers (`manager.rs`, `waiters.rs`, `block/service.rs`), and lock-free fast-path syscalls (`QUERY`/`GET_PID`/`CLOCK`/`THREAD_ID`/`MONOTONIC_NS`/`WALL_NS`).
+  - Added all-CPU `CPU_IDLE_MASK` + targeted `wake_idle_cpus` (`kernel/src/arch/x86_64/smp.rs`), Dekker `RUNQUEUE_EPOCH` zero-lost-wakeup `HLT` parking on BSP and APs, and AP LAPIC timer stop-while-idle (`lapic_ticks=4` vs 200Hz idle storms).
+  - Verified live `-smp 2` UEFI QEMU `mode=ok` (`RUSTIC SMP_SCHED verified=1 cpus=2 bsp_slices=153 ap_slices=143 max_concurrent_user=2 lapic_ticks=4 resched_ipis=82 fine_locks=1 lock_order_ok=1 lock_checks=1547 fast_syscalls=20 idle_halts=74 idle_wakes=76 reclaimed=1 free_before=49137 free_after=49137`), `tools/boot_support/scenarios.py` + `tools/tests/test_boot_runner.py` negative checks, and full pre-PR suite (`cargo xtask check`, `check-failure.sh`, `tools/tests`, 26/26 boot scenarios, `vm-install --wizard`).
+
 ## Next Phase
 
-- Merging PR #170 (`M47`), then continuing **`v1.4` — Architectural Hygiene & Pro Substrates** per [ROADMAP-V2.md](ROADMAP-V2.md):
-  1. **M48:** Fine-grained SMP kernel locking (eliminate global `KERNEL_LOCK`) + per-CPU idle `HLT` + wake-on-IPI.
-  2. **M49:** Ring-3 multi-channel 48 kHz PCM audio mixer + pure `#![no_std]` `.wav` playback + `rustic-libc`/WASI PCM streams.
-  3. **M50:** Ring-3 VMO PTY + full ANSI/VT100/256-color terminal emulation in `apps/desktop-term`.
+- Merging PR #171 (`M48`), then continuing **`v1.4` — Architectural Hygiene & Pro Substrates** per [ROADMAP-V2.md](ROADMAP-V2.md):
+  1. **M49:** Ring-3 multi-channel 48 kHz PCM audio mixer + pure `#![no_std]` `.wav` playback + `rustic-libc`/WASI PCM streams.
+  2. **M50:** Ring-3 VMO PTY + full ANSI/VT100/256-color terminal emulation in `apps/desktop-term`.

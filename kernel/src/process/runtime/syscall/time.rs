@@ -4,7 +4,7 @@ use super::{super::record::Process, Action};
 use crate::arch::{apic, rtc};
 use rustic_abi::time::{self as abi, Error};
 
-pub(super) fn dispatch(number: u64, process: &Process) -> Action {
+pub(in super::super) fn dispatch(number: u64, process: &Process) -> Action {
     if process.frame.arguments() != [0; 3] {
         return Action::Return(Error::Invalid.code());
     }

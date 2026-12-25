@@ -29,7 +29,8 @@ static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
 static SHOOTDOWN_ADDR: AtomicU64 = AtomicU64::new(TLB_FLUSH_ALL);
 static AP_WORKER_FN: AtomicU64 = AtomicU64::new(0);
 static AP_ACTIVE_MASK: AtomicU64 = AtomicU64::new(0);
-static AP_IDLE_MASK: AtomicU64 = AtomicU64::new(0);
+static CPU_IDLE_MASK: AtomicU64 = AtomicU64::new(0);
+static IDLE_WAKES: AtomicU64 = AtomicU64::new(0);
 
 /// Return the number of online logical CPUs (1 before SMP bring-up).
 pub(crate) fn online_cpus() -> usize {
@@ -49,7 +50,7 @@ pub(crate) fn start_ap_workers(worker: fn(usize)) {
     if online_cpus() <= 1 {
         return;
     }
-    AP_IDLE_MASK.store(0, Ordering::Release);
+    CPU_IDLE_MASK.store(0, Ordering::Release);
     AP_WORKER_FN.store(worker as usize as u64, Ordering::Release);
     apic::broadcast_ipi_others(VECTOR_RESCHED);
 }
@@ -70,26 +71,55 @@ pub(crate) fn stop_ap_workers() {
         }
         core::hint::spin_loop();
     }
-    AP_IDLE_MASK.store(0, Ordering::Release);
+    CPU_IDLE_MASK.store(0, Ordering::Release);
 }
 
-/// Record whether AP `cpu_index` is parked in `hlt` waiting for runnable work.
-pub(crate) fn mark_ap_idle(cpu_index: usize, idle: bool) {
-    if (1..MAX_CPUS).contains(&cpu_index) {
+/// Record whether logical CPU `cpu_index` (`0..MAX_CPUS`) is parked in `hlt`.
+pub(crate) fn mark_cpu_idle(cpu_index: usize, idle: bool) {
+    if cpu_index < MAX_CPUS {
         let bit = 1u64 << cpu_index;
         if idle {
-            AP_IDLE_MASK.fetch_or(bit, Ordering::AcqRel);
+            CPU_IDLE_MASK.fetch_or(bit, Ordering::AcqRel);
         } else {
-            AP_IDLE_MASK.fetch_and(!bit, Ordering::AcqRel);
+            CPU_IDLE_MASK.fetch_and(!bit, Ordering::AcqRel);
         }
     }
 }
 
-/// Send a reschedule IPI to wake any APs currently halted idle.
-pub(crate) fn wake_idle_aps() {
-    if online_cpus() > 1 && AP_IDLE_MASK.load(Ordering::Acquire) != 0 {
-        apic::broadcast_ipi_others(VECTOR_RESCHED);
+/// Send targeted `VECTOR_RESCHED` IPIs only to sibling CPUs currently halted in `hlt`.
+/// Returns the number of idle CPUs signaled.
+pub(crate) fn wake_idle_cpus(sender_cpu: usize) -> u64 {
+    let online = online_cpus();
+    if online <= 1 {
+        return 0;
     }
+    let self_bit = if sender_cpu < MAX_CPUS {
+        1u64 << sender_cpu
+    } else {
+        0
+    };
+    let targets = CPU_IDLE_MASK.load(Ordering::Acquire) & !self_bit;
+    if targets == 0 {
+        return 0;
+    }
+    let mut sent = 0u64;
+    for cpu_idx in 0..online.min(MAX_CPUS) {
+        if (targets & (1u64 << cpu_idx)) != 0
+            && let Some(slot) = percpu::cpu(cpu_idx)
+        {
+            apic::send_ipi(slot.apic_id.load(Ordering::Acquire), VECTOR_RESCHED);
+            sent += 1;
+        }
+    }
+    if sent > 0 {
+        IDLE_WAKES.fetch_add(sent, Ordering::Relaxed);
+    }
+    sent
+}
+
+/// Cumulative count of directed `VECTOR_RESCHED` wakeups sent to halted CPUs.
+pub(crate) fn idle_wakes() -> u64 {
+    IDLE_WAKES.load(Ordering::Relaxed)
 }
 
 /// Broadcast a reschedule IPI to all other online CPUs unconditionally.
@@ -367,7 +397,7 @@ unsafe extern "C" fn ap_entry(cpu: &Cpu) -> ! {
                 unsafe { core::arch::asm!("sti", options(nostack)) };
                 worker(cpu_index);
             }
-            AP_IDLE_MASK.fetch_and(!bit, Ordering::AcqRel);
+            CPU_IDLE_MASK.fetch_and(!bit, Ordering::AcqRel);
             AP_ACTIVE_MASK.fetch_and(!bit, Ordering::AcqRel);
             continue;
         }

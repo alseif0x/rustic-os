@@ -17,6 +17,8 @@ pub(crate) struct CpuLocal {
     pub work_done: AtomicU64,
     pub active_exchange: AtomicU64,
     pub user_slices: AtomicU64,
+    pub idle_halts: AtomicU64,
+    pub lock_order: rustic_kernel::sync::LockOrderState,
 }
 
 impl CpuLocal {
@@ -32,6 +34,8 @@ impl CpuLocal {
             work_done: AtomicU64::new(0),
             active_exchange: AtomicU64::new(0),
             user_slices: AtomicU64::new(0),
+            idle_halts: AtomicU64::new(0),
+            lock_order: rustic_kernel::sync::LockOrderState::new(),
         }
     }
 }

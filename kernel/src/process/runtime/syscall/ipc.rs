@@ -4,7 +4,7 @@ use crate::arch::memory::Memory;
 use rustic_abi::ipc::*;
 use rustic_kernel::ipc::Broker;
 
-pub(super) fn dispatch(
+pub(in super::super) fn dispatch(
     number: u64,
     process: &mut Process,
     broker: &mut Broker,

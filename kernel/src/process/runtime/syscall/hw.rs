@@ -21,7 +21,7 @@ const PCI_CMD_MEMORY_SPACE: u16 = 0x0002;
 const PCI_CMD_BUS_MASTER: u16 = 0x0004;
 const PCI_CMD_INTX_DISABLE: u16 = 0x0400;
 
-pub(super) fn dispatch(
+pub(in super::super) fn dispatch(
     number: u64,
     process: &mut Process,
     owner: u64,

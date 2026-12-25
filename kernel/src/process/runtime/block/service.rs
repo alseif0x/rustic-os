@@ -44,6 +44,10 @@ impl Service {
         self.ramdisk.is_some() && self.device.is_none()
     }
 
+    pub(in super::super) fn has_pending(&self) -> bool {
+        self.broker.counts().1 > 0
+    }
+
     pub(in super::super) fn geometry(&self) -> Result<Geometry, Error> {
         if self.device.is_none() && self.ramdisk.is_none() {
             return Err(Error::Unavailable);

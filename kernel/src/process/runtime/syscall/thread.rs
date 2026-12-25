@@ -18,7 +18,11 @@ use rustic_abi::{
 };
 use rustic_kernel::process::threads::{canonical_user, valid_entry};
 
-pub(super) fn dispatch(number: u64, process: &mut Process, memory: &mut Memory) -> Action {
+pub(in super::super) fn dispatch(
+    number: u64,
+    process: &mut Process,
+    memory: &mut Memory,
+) -> Action {
     let [first, second, third] = process.frame.arguments();
     match number {
         abi::SPAWN => spawn(process, memory, first, second, third),

@@ -4,7 +4,7 @@ use super::{Action, Process};
 use crate::arch::memory::Memory;
 use rustic_abi::block::*;
 
-pub(super) fn dispatch(
+pub(in super::super) fn dispatch(
     number: u64,
     process: &mut Process,
     service: &mut Service,

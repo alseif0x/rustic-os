@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-mod block;
-mod hw;
-mod ipc;
-mod memory;
-mod thread;
-mod time;
-mod vmo;
+pub(super) mod block;
+pub(super) mod hw;
+pub(super) mod ipc;
+pub(super) mod memory;
+pub(super) mod thread;
+pub(super) mod time;
+pub(super) mod vmo;
 use super::record::Process;
 use crate::arch::memory::Memory;
 use rustic_kernel::{
