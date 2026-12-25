@@ -28,7 +28,6 @@ LEGACY_FILE_CEILINGS = {
     "apps/shell/src/commands.rs": 2080,
     "crates/web/src/layout.rs": 1950,
     "crates/rusticfs/src/fs.rs": 1914,
-    "apps/approvals/src/app.rs": 1851,
     "crates/net/src/stack.rs": 1792,
     "crates/rusticfs/src/btree.rs": 1779,
     "crates/ui/tests/ui_compositor.rs": 1724,
@@ -44,6 +43,7 @@ M47_REFACTORED_DIRS = (
     "crates/ui/src/compositor",
     "apps/settings/src/app",
     "apps/files/src/app",
+    "apps/approvals/src/app",
 )
 
 

@@ -43,6 +43,7 @@ use crate::branch::BranchManager;
 use crate::index::WorkspaceIndex;
 use crate::js_ops::JsJobQueue;
 use crate::llm_client::LlmBackend;
+use crate::mission::MissionManager;
 use crate::mixer::AudioMixer;
 use crate::net_client::{NetBackend, NetCallError};
 use crate::power_ops::PowerTelemetry;
@@ -207,6 +208,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) power: PowerTelemetry,
     pub(crate) pty: PtyManager,
     pub(crate) js: JsJobQueue,
+    pub(crate) missions: MissionManager,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -251,6 +253,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             power: PowerTelemetry::new(),
             pty: PtyManager::new(),
             js: JsJobQueue::new(),
+            missions: MissionManager::new(),
         }
     }
 
@@ -902,6 +905,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("workflow", "list") => self.exec_workflow_list(),
             ("workflow", "events") => self.exec_workflow_events(),
             ("workflow", "run_plan") => self.exec_workflow_run_plan(caller, &raw_path, req, tick),
+            ("mission", "create") => self.exec_mission_create(caller, req, tick),
+            ("mission", "list") => self.exec_mission_list(),
+            ("mission", "step") => self.exec_mission_step(caller, req, tick),
+            ("mission", "diff") => self.exec_mission_diff(req),
+            ("mission", "merge") => self.exec_mission_merge(caller, req, tick),
+            ("mission", "rollback") => self.exec_mission_rollback(caller, req, tick),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
@@ -1188,6 +1197,11 @@ pub(super) fn resolve_scope(
         "js" => Ok((
             ResourceScope::Service(String::from("js")),
             String::from("service:js"),
+            String::new(),
+        )),
+        "mission" => Ok((
+            ResourceScope::Service(String::from("mission")),
+            String::from("service:mission"),
             String::new(),
         )),
         "approval" => Ok((

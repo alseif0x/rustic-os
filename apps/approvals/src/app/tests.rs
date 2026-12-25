@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unit tests for Agent Guard (`/bin/approvals.elf`) across Approvals, Missions Side-by-Side
+//! Diff, Audit/Grants, and App Firewall tabs.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+
+use super::*;
+
+struct MockGuardBus {
+    events: VecDeque<(u64, &'static str, &'static str)>,
+    state: &'static str,
+    mission_state: &'static str,
+    decided: Vec<(u64, &'static str)>,
+    last_scene_nodes: Vec<Value>,
+}
+
+impl MockGuardBus {
+    fn new(events: impl Into<VecDeque<(u64, &'static str, &'static str)>>) -> Self {
+        Self {
+            events: events.into(),
+            state: "pending",
+            mission_state: "open",
+            decided: Vec::new(),
+            last_scene_nodes: Vec::new(),
+        }
+    }
+}
+
+impl GuardBus for MockGuardBus {
+    fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+        match (req.service.as_str(), req.action.as_str()) {
+            ("ui", "open") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("window_id"), Value::U64(7))]),
+                audit_seq: 1,
+            }),
+            ("ui", "set_scene") => {
+                if let Some(nodes) = req.arg("nodes").and_then(Value::as_list) {
+                    self.last_scene_nodes = nodes.to_vec();
+                }
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Null,
+                    audit_seq: 2,
+                })
+            }
+            ("ui", "close") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Null,
+                audit_seq: 2,
+            }),
+            ("ui", "poll_event") => {
+                if let Some((node_id, action, arg)) = self.events.pop_front() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(node_id)),
+                            (String::from("action"), Value::Str(String::from(action))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]),
+                        audit_seq: 3,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        audit_seq: 3,
+                    })
+                }
+            }
+            ("approval", "list") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("entries"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("id"), Value::U64(1)),
+                        (String::from("pid"), Value::U64(6)),
+                        (String::from("state"), Value::Str(String::from(self.state))),
+                        (String::from("service"), Value::Str(String::from("vfs"))),
+                        (String::from("action"), Value::Str(String::from("write"))),
+                        (
+                            String::from("resource"),
+                            Value::Str(String::from("/work/doc.txt")),
+                        ),
+                    ])]),
+                )]),
+                audit_seq: 4,
+            }),
+            ("approval", "approve") => {
+                let id = req.arg("id").and_then(Value::as_u64).unwrap_or(0);
+                self.state = "approved";
+                self.decided.push((id, "approve"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("state"),
+                        Value::Str(String::from("approved")),
+                    )]),
+                    audit_seq: 5,
+                })
+            }
+            ("mission", "list") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("missions"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("mission_id"), Value::U64(1)),
+                        (
+                            String::from("title"),
+                            Value::Str(String::from("Fix parser")),
+                        ),
+                        (
+                            String::from("display_branch"),
+                            Value::Str(String::from("mission/1")),
+                        ),
+                        (String::from("subject_pid"), Value::U64(22)),
+                        (
+                            String::from("state"),
+                            Value::Str(String::from(self.mission_state)),
+                        ),
+                        (String::from("steps_used"), Value::U64(2)),
+                        (String::from("max_steps"), Value::U64(4)),
+                        (String::from("changes"), Value::U64(2)),
+                        (String::from("conflicts"), Value::U64(0)),
+                        (
+                            String::from("egress_policy"),
+                            Value::Str(String::from("deny")),
+                        ),
+                        (String::from("active_grants"), Value::U64(3)),
+                    ])]),
+                )]),
+                audit_seq: 14,
+            }),
+            ("mission", "diff") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("mission_id"), Value::U64(1)),
+                    (
+                        String::from("display_branch"),
+                        Value::Str(String::from("mission/1")),
+                    ),
+                    (
+                        String::from("title"),
+                        Value::Str(String::from("Fix parser")),
+                    ),
+                    (
+                        String::from("state"),
+                        Value::Str(String::from(self.mission_state)),
+                    ),
+                    (String::from("conflicts"), Value::U64(0)),
+                    (
+                        String::from("files"),
+                        Value::List(vec![
+                            Value::Map(vec![
+                                (
+                                    String::from("path"),
+                                    Value::Str(String::from("/work/app.rs")),
+                                ),
+                                (String::from("kind"), Value::Str(String::from("modified"))),
+                                (String::from("conflict"), Value::Bool(false)),
+                                (String::from("added_lines"), Value::U64(1)),
+                                (String::from("removed_lines"), Value::U64(1)),
+                                (
+                                    String::from("rows"),
+                                    Value::List(vec![Value::Map(vec![
+                                        (String::from("kind"), Value::Str(String::from("chg"))),
+                                        (String::from("left_no"), Value::U64(2)),
+                                        (
+                                            String::from("left"),
+                                            Value::Str(String::from("let v = 1;")),
+                                        ),
+                                        (String::from("right_no"), Value::U64(2)),
+                                        (
+                                            String::from("right"),
+                                            Value::Str(String::from("let v = 2;")),
+                                        ),
+                                    ])]),
+                                ),
+                            ]),
+                            Value::Map(vec![
+                                (
+                                    String::from("path"),
+                                    Value::Str(String::from("/work/notes.txt")),
+                                ),
+                                (String::from("kind"), Value::Str(String::from("added"))),
+                                (String::from("conflict"), Value::Bool(false)),
+                                (String::from("added_lines"), Value::U64(1)),
+                                (String::from("removed_lines"), Value::U64(0)),
+                                (
+                                    String::from("rows"),
+                                    Value::List(vec![Value::Map(vec![
+                                        (String::from("kind"), Value::Str(String::from("add"))),
+                                        (String::from("left_no"), Value::U64(0)),
+                                        (String::from("left"), Value::Str(String::new())),
+                                        (String::from("right_no"), Value::U64(1)),
+                                        (
+                                            String::from("right"),
+                                            Value::Str(String::from("verified")),
+                                        ),
+                                    ])]),
+                                ),
+                            ]),
+                        ]),
+                    ),
+                ]),
+                audit_seq: 15,
+            }),
+            ("mission", "merge") => {
+                let mid = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
+                self.mission_state = "merged";
+                self.decided.push((mid, "mission_merge"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("applied"), Value::U64(2)),
+                        (String::from("revoked_grants"), Value::U64(3)),
+                    ]),
+                    audit_seq: 16,
+                })
+            }
+            ("mission", "rollback") => {
+                let mid = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
+                self.mission_state = "rolled_back";
+                self.decided.push((mid, "mission_rollback"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("mode"),
+                        Value::Str(String::from("cow_rollback")),
+                    )]),
+                    audit_seq: 17,
+                })
+            }
+            ("snap", "list") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("snapshots"),
+                    Value::List(vec![Value::Map(vec![(
+                        String::from("name"),
+                        Value::Str(String::from("ai-pre-1")),
+                    )])]),
+                )]),
+                audit_seq: 6,
+            }),
+            ("snap", "diff") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("entries"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("kind"), Value::Str(String::from("modified"))),
+                        (
+                            String::from("path"),
+                            Value::Str(String::from("/work/doc.txt")),
+                        ),
+                    ])]),
+                )]),
+                audit_seq: 7,
+            }),
+            ("snap", "rollback") => {
+                self.decided.push((99, "rollback"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("rolled_back"), Value::Bool(true))]),
+                    audit_seq: 8,
+                })
+            }
+            ("audit", "grants") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("grants"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("id"), Value::U64(1)),
+                        (String::from("pid"), Value::U64(42)),
+                        (String::from("scope"), Value::Str(String::from("/work"))),
+                        (String::from("revoked"), Value::Bool(false)),
+                    ])]),
+                )]),
+                audit_seq: 9,
+            }),
+            ("audit", "tail") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("entries"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("seq"), Value::U64(10)),
+                        (String::from("pid"), Value::U64(42)),
+                        (String::from("outcome"), Value::Str(String::from("denied"))),
+                        (String::from("service"), Value::Str(String::from("vfs"))),
+                        (String::from("action"), Value::Str(String::from("read"))),
+                        (String::from("resource"), Value::Str(String::from("/etc"))),
+                    ])]),
+                )]),
+                audit_seq: 10,
+            }),
+            ("audit", "revoke_pid") => {
+                let pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
+                self.decided.push((pid, "revoke_pid"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("pid"), Value::U64(pid)),
+                        (String::from("revoked_count"), Value::U64(1)),
+                    ]),
+                    audit_seq: 11,
+                })
+            }
+            ("net", "list_app_policies") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("total_allowed"), Value::U64(3)),
+                    (String::from("total_blocked"), Value::U64(1)),
+                    (
+                        String::from("policies"),
+                        Value::List(vec![
+                            Value::Map(vec![
+                                (String::from("target"), Value::Str(String::from("browser"))),
+                                (String::from("kind"), Value::Str(String::from("role"))),
+                                (
+                                    String::from("policy"),
+                                    Value::Str(String::from("allow_web")),
+                                ),
+                                (String::from("host"), Value::Str(String::new())),
+                                (String::from("port"), Value::U64(0)),
+                                (String::from("allowed"), Value::U64(3)),
+                                (String::from("blocked"), Value::U64(0)),
+                            ]),
+                            Value::Map(vec![
+                                (String::from("target"), Value::Str(String::from("mcp"))),
+                                (String::from("kind"), Value::Str(String::from("role"))),
+                                (String::from("policy"), Value::Str(String::from("deny"))),
+                                (String::from("host"), Value::Str(String::new())),
+                                (String::from("port"), Value::U64(0)),
+                                (String::from("allowed"), Value::U64(0)),
+                                (String::from("blocked"), Value::U64(1)),
+                            ]),
+                        ]),
+                    ),
+                ]),
+                audit_seq: 12,
+            }),
+            ("net", "set_app_policy") => {
+                let pol = req.arg("policy").and_then(Value::as_str).unwrap_or("deny");
+                self.decided
+                    .push((if pol == "allow_web" { 1 } else { 0 }, "fw_policy"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 13,
+                })
+            }
+            _ => Err(RBusError::NotFound),
+        }
+    }
+
+    fn clock_ticks(&self) -> u64 {
+        100
+    }
+
+    fn sleep_briefly(&mut self) {}
+}
+
+#[test]
+fn guard_app_lists_approves_ticket_and_exits_on_close() {
+    let mut bus = MockGuardBus::new([
+        (NODE_APPROVE_BASE, "click", ""),
+        (NODE_DIFF_BASE, "click", ""),
+        (NODE_ROLLBACK_BASE, "click", ""),
+        (0, "close", ""),
+    ]);
+    let cfg = GuardConfig::parse("").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.window_id, 7);
+    assert_eq!(report.decisions, 2);
+    assert_eq!(bus.decided, vec![(1, "approve"), (99, "rollback")]);
+}
+
+#[test]
+fn guard_app_audit_tab_lists_grants_and_revokes_pid() {
+    let mut bus = MockGuardBus::new([
+        (NODE_TAB_AUDIT, "click", ""),
+        (NODE_REVOKE_BASE, "click", ""),
+        (0, "close", ""),
+    ]);
+    let cfg = GuardConfig::parse("").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.decisions, 1);
+    assert_eq!(bus.decided, vec![(42, "revoke_pid")]);
+}
+
+#[test]
+fn guard_app_firewall_tab_lists_and_toggles_per_app_policies() {
+    let mut bus = MockGuardBus::new([
+        (NODE_TAB_FIREWALL, "click", ""),
+        (NODE_FW_DENY_BASE, "click", ""),
+        (NODE_FW_ALLOW_BASE + 1, "click", ""),
+        (0, "close", ""),
+    ]);
+    let cfg = GuardConfig::parse("").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.decisions, 2);
+    assert_eq!(bus.decided, vec![(0, "fw_policy"), (1, "fw_policy")]);
+}
+
+#[test]
+fn guard_app_missions_tab_inspects_side_by_side_diff_merges_and_rolls_back() {
+    let mut bus = MockGuardBus::new([
+        (NODE_TAB_MISSIONS, "click", ""),
+        (NODE_MISSION_DIFF_BASE, "click", ""),
+        (NODE_DIFF_NEXT_FILE, "click", ""),
+        (NODE_DIFF_MERGE_ACTIVE, "click", ""),
+        (NODE_DIFF_ROLLBACK_ACTIVE, "click", ""),
+        (0, "close", ""),
+    ]);
+    let cfg = GuardConfig::parse("").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.decisions, 2);
+    assert_eq!(
+        bus.decided,
+        vec![(1, "mission_merge"), (1, "mission_rollback")]
+    );
+    let diff_label = bus
+        .last_scene_nodes
+        .iter()
+        .find(|n| n.get("name").and_then(Value::as_str) == Some("diff_view_summary"))
+        .and_then(|n| n.get("text").and_then(Value::as_str))
+        .unwrap_or("");
+    assert!(
+        diff_label.contains("/work/notes.txt"),
+        "expected switched file in diff_view_summary, got: {diff_label}"
+    );
+}
