@@ -10,58 +10,55 @@ Guidance for Claude Code when working in this repository.
 
 [AGENTS.md](AGENTS.md) is the authoritative set of engineering rules (modularity,
 dependency direction, visibility, `unsafe` boundaries, validation and scope). It
-applies to every change here; this file only adds the practical context Claude
-needs to act on it.
+applies to every change here; this file adds the practical context Claude needs
+to act on it.
 
 Also required reading before non-trivial work:
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — change criteria, evidence and licensing.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — environment and every runnable check.
-- [docs/requirements-v0.1.md](docs/requirements-v0.1.md) and
-  [docs/architecture/ADR-0001-kernel-and-boot.md](docs/architecture/ADR-0001-kernel-and-boot.md) — plan and scope.
+- [docs/ARCHITECTURE-V2.md](docs/ARCHITECTURE-V2.md), [docs/ROADMAP-V2.md](docs/ROADMAP-V2.md), and [docs/WORK-STATE.md](docs/WORK-STATE.md) — shipped `RusticOS v2.0` (`M0`–`M64`) architecture, ADRs (`ADR-0002`–`ADR-0006`), and active work state.
 
 ## What this project is
 
-RusticOS is an independent `no_std` Rust operating system for x86_64 UEFI, booted
-with Limine under QEMU. The kernel is monolithic but modular; the supervisor,
-file server, shell and utilities are separate user-mode ELF applications that
-talk over versioned IPC.
+RusticOS `v2.0` is an independent `#![no_std]` Rust operating system for `x86_64` UEFI
+(booted with Limine `12.8.0` on QEMU or bare-metal UEFI hardware). The SMP capability
+microkernel enforces memory, handles, VMOs, futexes, and hardware capabilities; all
+drivers, filesystems (`RusticFS` CoW + `FAT32` + `tmpfs`), networking (`TLS 1.3`, `HTTP/2`,
+`IPv6`, `SSE`), `RBus` broker + `MCP` adapter, semantic UEFI GOP compositor, browser, and
+desktop apps run as isolated Ring-3 ELF64 processes.
 
-## Layout
+## Layout (`61` workspace packages)
 
 | Path | Contents |
 | --- | --- |
-| `kernel/` | `no_std` kernel: `arch`, `boot`, `memory`, `process`, `ipc`, `handles`, `block`, `drivers`, `time`. `lib.rs` is pure logic, `main.rs` the executable. |
-| `crates/abi` | Shared ABI and message types. No implementations. |
-| `crates/sdk` | Native user-mode SDK (typed IPC clients). |
-| `crates/fs`, `crates/file-service` | Volume format and file-service logic. |
-| `apps/` | Guest ELFs: `supervisor`, `file-server`, `shell`, `utility`, `sdk-probe`, `block-probe`. |
-| `contracts/services` | Logical service-v1 schemas and descriptors. |
-| `tools/` | Host Python harnesses (`boot.py`, `terminal.py`, `application.py`, `sandbox.py`, `measure.py`, `contracts/`) and `xtask`. |
-| `docs/` | One guide per subsystem; each states what is actually verified and its limits. |
-| `artifacts/` | Recorded evidence from runs. Do not hand-edit. |
+| `kernel/` | `#![no_std]` SMP capability kernel (`arch`, `acpi`, `boot`, `memory`, `process`, `ipc`, `handles`, `hw`, `time`). `lib.rs` is `#![forbid(unsafe_code)]`; `main.rs` is the boot entry. |
+| `crates/` | Shared `#![no_std]` libraries: `abi`, `sdk`, `rustic-std`, `rustic-std-pal`, `rustic-libc` (v3 C11/POSIX shim), `rusticfs`, `fat32`, `vfs`, `rbus`, `crypto`, `pkg`, `net`, `ui`, `web`, `wasm`. |
+| `apps/` | 23 bootstrap Ring-3 drivers/daemons (`supervisor`, `shell`, `vfs-srv`, `rbus-broker`, `mcp-adapter`, `net-srv`, `compositor`, VirtIO 1.0 + NVMe/AHCI/xHCI/e1000e/RTL8169/HDA/PS2 drivers) and 20 standalone `/bin/*.elf` apps (`browser-tab`, `desktop-term`, `files`, `approvals`, `assistant`, `rbus-inspector`, `editor-gui`, `store`, `settings`, `sysmon`, `hwdiag`, `installer`, `install-gui`, `login-gui`, `launcher`, `viewer`, `wasm-run`, `edit`, `guest-agent`, `disk-probe`). |
+| `tools/` | `xtask`, `mkfs` (`rustic-mkfs`), pinned environment manager (`environment.py`), ELF packager (`application.py`), QEMU/ISO/release runner (`boot.py`), C11/WASI `.rpkg` builders (`build_*.py`), External App SDK v2 (`rustic-pkg-sdk`), and `tools/tests/` (107 unit + modularity guard tests). |
+| `sdk-template/`, `examples/` | External app templates and sample C11/WASI apps. |
+| `docs/` | Architecture v2, ADRs (`ADR-0001`–`ADR-0006`), Bare-Metal Guide, External SDK v2, Servo readiness gate, and subsystem specs. |
+| `artifacts/` | Recorded evidence and release kits (`artifacts/release/v2.0/`). Do not hand-edit. |
 
-Dependency direction is one-way: the kernel never depends on the SDK, apps,
-tools or host code.
+Dependency direction is strictly acyclic: the kernel never depends on the SDK, VFS,
+`RBus`, networking, UI, apps, or host tools. New and refactored Rust files must stay
+`<= 1,500` LOC under `tools/tests/test_modularity_guard.py`.
 
 ## Commands
 
-The verified baseline is Ubuntu 24.04 (WSL2 on Windows) with Rust 1.98.1 pinned
-by `rust-toolchain.toml`. Run these from the repository root inside Ubuntu:
+Verified baselines are Ubuntu 24.04 (CI) and Ubuntu 26.04 (local/WSL2) with Rust `1.98.1`
+pinned by `rust-toolchain.toml` (`x86_64-unknown-none` + `wasm32-wasip1`):
 
 ```sh
-cargo xtask check          # fmt, clippy -D warnings, host tests, no_std build + kernel-target clippy
-cargo fmt --all            # apply formatting
-python3 tools/application.py                      # build guest ELFs and manifests
-python3 tools/boot.py run --mode recovery-test --timeout 60
-python3 tools/boot.py run --mode block-user --timeout 45
-python3 tools/terminal_test.py                    # native terminal scenarios
-python3 tools/sandbox.py prepare                  # rebuild isolated executor infrastructure
+cargo xtask check                                   # fmt, clippy -D warnings (host + guest), unit tests, ELF builds
+cargo fmt --all                                     # apply formatting
+bash tools/check-failure.sh                         # verify failure propagation
+python3 -m unittest discover -s tools/tests -v      # 107 host tooling + modularity guard tests
+python3 tools/boot.py test --timeout 60             # all 26 live -smp 2 UEFI QEMU boot scenarios
+python3 tools/boot.py vm-install --wizard --timeout 90  # 7-phase bare-metal graphical installer wizard
+python3 tools/boot.py gui                           # launch interactive graphical desktop (GTK/SDL/VNC)
+python3 tools/boot.py release --version v2.0        # build reproducible UEFI .iso + GPT .img release kit
 ```
-
-Host-only contract checks need the pinned validator environment in
-`.cache/contracts-venv`; see [docs/SERVICE-CONTRACTS.md](docs/SERVICE-CONTRACTS.md).
-`cargo xtask check` needs Python 3.11+ but not QEMU.
 
 ## Working rules for Claude
 
@@ -71,6 +68,7 @@ Host-only contract checks need the pinned validator environment in
   See [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md).
 - Never report a check as passing without running it. Host tests and host
   fixtures do not demonstrate guest behavior — say which one you ran.
+- Every visual GUI change requires live VNC screenshot inspection before merge.
 - Do not tick checkboxes, mark an issue done or claim a capability exists
   because documentation mentions it. Evidence first.
 - Keep every new file's `SPDX-License-Identifier: Apache-2.0` header in the
@@ -80,5 +78,4 @@ Host-only contract checks need the pinned validator environment in
 - Add behavior and failure tests in the layer that owns the contract; a test
   that restates the implementation is not useful here.
 - Every new `unsafe` block needs a documented safety comment (`clippy::undocumented_unsafe_blocks` is denied).
-- `artifacts/` and `docs/evidence/` record real runs; regenerate them with the
-  harness instead of editing them.
+- `artifacts/` records real runs; regenerate with the harness instead of hand-editing.

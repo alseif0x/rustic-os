@@ -77,18 +77,18 @@ dependencies = [
 
 [[package]]
 name = "rustic-abi"
-version = "0.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "rustic-ahci-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-approvals"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-ui",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-assistant"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-net",
  "rustic-rbus",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-browser-tab"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-ui",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-compositor"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-ui",
@@ -123,14 +123,14 @@ dependencies = [
 
 [[package]]
 name = "rustic-crypto"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "rustic-desktop-term"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-ui",
@@ -138,39 +138,39 @@ dependencies = [
 
 [[package]]
 name = "rustic-disk-probe"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-e1000e-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-edit"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-editor-gui"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-fat32"
-version = "0.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "rustic-files"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-ui",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-guest-agent"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-rbus",
  "rustic-sdk",
@@ -186,21 +186,21 @@ dependencies = [
 
 [[package]]
 name = "rustic-hda-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-hwdiag"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-install-gui"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-installer",
  "rustic-sdk",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-installer"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-crypto",
  "rustic-fat32",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-kernel"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "limine",
  "rustic-abi",
@@ -228,14 +228,14 @@ dependencies = [
 
 [[package]]
 name = "rustic-launcher"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-libc"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-rbus",
  "rustic-rusticfs",
@@ -246,14 +246,14 @@ dependencies = [
 
 [[package]]
 name = "rustic-login-gui"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-mcp-adapter"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-rbus",
  "rustic-sdk",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-mkfs"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-crypto",
  "rustic-pkg",
@@ -271,11 +271,11 @@ dependencies = [
 
 [[package]]
 name = "rustic-net"
-version = "0.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "rustic-net-srv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-crypto",
  "rustic-net",
@@ -284,14 +284,14 @@ dependencies = [
 
 [[package]]
 name = "rustic-nvme-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-pkg"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-crypto",
  "sha2",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-ps2-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-ui",
@@ -307,18 +307,18 @@ dependencies = [
 
 [[package]]
 name = "rustic-ramdisk-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-rbus"
-version = "0.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "rustic-rbus-broker"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-crypto",
  "rustic-net",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-rbus-inspector"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-ui",
@@ -337,21 +337,21 @@ dependencies = [
 
 [[package]]
 name = "rustic-rtl8169-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-rusticfs"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-crypto",
 ]
 
 [[package]]
 name = "rustic-sdk"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-abi",
  "rustic-rbus",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-sdk-probe"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-libc",
  "rustic-sdk",
@@ -369,21 +369,21 @@ dependencies = [
 
 [[package]]
 name = "rustic-settings"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-shell"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-std"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-rusticfs",
  "rustic-sdk",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-std-pal"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-abi",
  "rustic-libc",
@@ -402,32 +402,32 @@ dependencies = [
 
 [[package]]
 name = "rustic-store"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-supervisor"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-sysmon"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-ui"
-version = "0.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "rustic-vfs"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-fat32",
  "rustic-rusticfs",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-vfs-srv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-fat32",
  "rustic-rusticfs",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "rustic-viewer"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
  "rustic-web",
@@ -453,60 +453,60 @@ dependencies = [
 
 [[package]]
 name = "rustic-virtio-blk-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-virtio-gpu-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-virtio-input-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-virtio-net-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-virtio-rng-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-virtio-snd-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-virtio-vsock-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
 
 [[package]]
 name = "rustic-wasm"
-version = "0.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "rustic-wasm-run"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-rbus",
  "rustic-sdk",
@@ -515,11 +515,11 @@ dependencies = [
 
 [[package]]
 name = "rustic-web"
-version = "0.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "rustic-xhci-drv"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rustic-sdk",
 ]
@@ -543,4 +543,4 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "2.0.0"

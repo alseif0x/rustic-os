@@ -19,7 +19,7 @@ Affected modules, responsibilities, interfaces and authority.
 ## Acceptance
 
 - [ ] Positive case and relevant failure case.
-- [ ] Review of modularity, data/unsafe boundaries and provenance.
-- [ ] Commands, configuration and evidence; state the limits.
+- [ ] Review of modularity (`<= 1,500` LOC per file under `tools/tests/test_modularity_guard.py`), data/unsafe boundaries and provenance.
+- [ ] Live guest QEMU/VNC verification (and visual screenshot inspection for GUI changes); state any limits.
 
 ## Out of scope

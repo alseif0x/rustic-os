@@ -26,7 +26,7 @@ Run configured formatting, lints and tests appropriate to the change. Use the co
 
 ## Plan and scope
 
-Consult `docs/requirements-v0.1.md`, `docs/architecture/ADR-0001-kernel-and-boot.md` and the active issue. Preserve traceability when revising decisions. Do not claim capabilities are implemented or close tests merely because documentation exists. Follow `CONTRIBUTING.md` and `docs/LICENSING.md` for provenance and notices.
+Consult `docs/ARCHITECTURE-V2.md`, `docs/ROADMAP-V2.md`, `docs/architecture/ADR-0002-authority-and-delegation.md` through `ADR-0006`, `docs/requirements-v0.1.md`, and the active issue. Keep newly added or refactored Rust files `<= 1,500` LOC per `tools/tests/test_modularity_guard.py`. Preserve traceability when revising decisions. Do not claim capabilities are implemented or close tests merely because documentation exists. Follow `CONTRIBUTING.md` and `docs/LICENSING.md` for provenance and notices.
 
 Write maintained documentation and contribution templates in English. Preserve protocol identifiers, commands, source references and historical evidence when translating.
 
