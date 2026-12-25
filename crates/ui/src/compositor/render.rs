@@ -38,6 +38,94 @@ fn measure_ui_text(typography: &TypographyEngine, text: &str) -> (u32, u32) {
 }
 
 impl Desktop {
+    pub(super) fn render_snap_preview(&mut self) {
+        let Some(snap) = self.snap_preview else {
+            return;
+        };
+        let target = self.snap_bounds(snap);
+        let fill = Color::rgba(0x38, 0xBD, 0xF8, 56);
+        let border = Color::rgb(0x38, 0xBD, 0xF8);
+        self.surface.fill_rect(target, fill);
+        self.surface.draw_rect_outline(target, 2, border);
+        let label = snap.label();
+        let (lw, lh) = measure_ui_text(&self.typography, label);
+        let pill_w = lw.saturating_add(24).min(target.w.saturating_sub(8));
+        let pill_h = lh.saturating_add(12);
+        let pill = Rect::new(
+            target.x + (target.w.saturating_sub(pill_w) / 2) as i32,
+            target.y + (target.h.saturating_sub(pill_h) / 2) as i32,
+            pill_w,
+            pill_h,
+        );
+        self.surface
+            .fill_rect(pill, Color::rgba(0x0F, 0x17, 0x2A, 220));
+        self.surface.draw_rect_outline(pill, 1, border);
+        let _ = draw_ui_text(
+            &mut self.surface,
+            &mut self.typography,
+            pill.x + 12,
+            pill.y + 6,
+            Color::WHITE,
+            label,
+            Some(pill),
+        );
+    }
+
+    pub(super) fn render_file_drag_ghost(&mut self) {
+        let Some(DragMode::FileDrop {
+            source_win,
+            path,
+            active: true,
+            ..
+        }) = self.drag.clone()
+        else {
+            return;
+        };
+        let (px, py) = (self.pointer.x, self.pointer.y);
+        let accent = Color::rgb(0x38, 0xBD, 0xF8);
+        if let Some(target_bounds) = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| {
+                w.visible
+                    && w.workspace == self.active_workspace
+                    && w.id != source_win
+                    && w.bounds.contains_point(px, py)
+            })
+            .map(|w| w.bounds)
+        {
+            self.surface.draw_rect_outline(target_bounds, 3, accent);
+        }
+        let fname = path.rsplit('/').next().unwrap_or(&path);
+        let label = format!("Drop: {fname}");
+        let (lw, _) = measure_ui_text(&self.typography, &label);
+        let badge_w = (lw + 18).clamp(80, 260);
+        let badge_h = 24u32;
+        let max_x = self.surface.width().saturating_sub(badge_w + 4) as i32;
+        let max_y =
+            self.surface
+                .height()
+                .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT + badge_h + 4) as i32;
+        let bx = (px + 14).clamp(4, max_x.max(4));
+        let by = (py + 12).clamp(4, max_y.max(4));
+        let rect = Rect::new(bx, by, badge_w, badge_h);
+        self.surface
+            .fill_rect(rect, Color::rgba(0x0F, 0x17, 0x2A, 232));
+        self.surface
+            .fill_rect(Rect::new(bx, by, 4, badge_h), accent);
+        self.surface.draw_rect_outline(rect, 1, accent);
+        let _ = draw_ui_text(
+            &mut self.surface,
+            &mut self.typography,
+            bx + 10,
+            by + 4,
+            Color::WHITE,
+            &label,
+            Some(rect),
+        );
+    }
+
     pub(super) fn render_alt_tab_switcher(&mut self) {
         let Some(sw) = self.alt_tab.as_ref() else {
             return;
@@ -46,8 +134,8 @@ impl Desktop {
             return;
         }
         let visible_n = sw.order.len().min(8);
-        let hud_w = 420u32.min(self.surface.width().saturating_sub(32));
-        let row_h = 30u32;
+        let hud_w = 468u32.min(self.surface.width().saturating_sub(32));
+        let row_h = 38u32;
         let hud_h = 38 + (visible_n as u32) * row_h + 10;
         let hx = (self.surface.width().saturating_sub(hud_w) / 2) as i32;
         let hy = (self
@@ -72,20 +160,21 @@ impl Desktop {
             &mut self.surface,
             &mut self.typography,
             hx + 12,
-            hy + 7,
+            hy + 6,
             Color::WHITE,
             "Switch Window (Alt+Tab)",
             Some(rect),
         );
 
         let selected_id = sw.order.get(sw.index).copied();
-        for (idx, &wid) in sw.order.iter().take(visible_n).enumerate() {
-            let title = self
-                .windows
-                .iter()
-                .find(|w| w.id == wid)
-                .map(|w| w.title.as_str())
-                .unwrap_or("Window");
+        let order_copy: Vec<WindowId> = sw.order.iter().take(visible_n).copied().collect();
+        for (idx, wid) in order_copy.into_iter().enumerate() {
+            let Some(win_pos) = self.windows.iter().position(|w| w.id == wid) else {
+                continue;
+            };
+            let title = self.windows[win_pos].title.clone();
+            let ws = self.windows[win_pos].workspace;
+            let bounds = self.windows[win_pos].bounds;
             let ry = hy + 34 + (idx as i32) * (row_h as i32);
             let row_rect = Rect::new(hx + 8, ry, hud_w.saturating_sub(16), row_h - 4);
             let is_sel = Some(wid) == selected_id;
@@ -101,18 +190,64 @@ impl Desktop {
             }
             self.surface
                 .draw_rect_outline(row_rect, 1, Color::BORDER_INACTIVE);
-            let label = format!("{}  {}", idx + 1, title);
+
+            // Live miniature client thumbnail preview (44x26) sampled from the window surface.
+            let thumb = Rect::new(row_rect.x + 8, row_rect.y + 4, 44, 26);
+            self.surface.fill_rect(thumb, Color::WINDOW_BG);
+            if let Some(ref client_surf) = self.windows[win_pos].client_surface {
+                let sw_px = client_surf.width().max(1);
+                let sh_px = client_surf.height().max(1);
+                for ty in 0..thumb.h {
+                    let sy = (ty * sh_px) / thumb.h;
+                    for tx in 0..thumb.w {
+                        let sx = (tx * sw_px) / thumb.w;
+                        if let Some(c) = client_surf.get_pixel(sx as i32, sy as i32) {
+                            self.surface
+                                .set_pixel(thumb.x + tx as i32, thumb.y + ty as i32, c);
+                        }
+                    }
+                }
+            }
+            self.surface.draw_rect_outline(
+                thumb,
+                1,
+                if is_sel { accent } else { Color::BORDER_ACTIVE },
+            );
+
+            // Workspace badge pill (`W1`..`W4`)
+            let ws_badge = Rect::new(thumb.right() + 8, row_rect.y + 8, 26, 18);
+            self.surface.fill_rect(
+                ws_badge,
+                if ws == self.active_workspace {
+                    Color::rgb(0x25, 0x63, 0xEB)
+                } else {
+                    Color::rgb(0x33, 0x41, 0x55)
+                },
+            );
+            let ws_lbl = format!("W{}", ws + 1);
+            let _ = draw_ui_text(
+                &mut self.surface,
+                &mut self.typography,
+                ws_badge.x + 4,
+                ws_badge.y + 1,
+                Color::WHITE,
+                &ws_lbl,
+                Some(ws_badge),
+            );
+
+            let label = format!("{}  ({}x{})", title, bounds.w, bounds.h);
+            let text_x = ws_badge.right() + 8;
             let text_clip = Rect::new(
-                row_rect.x + 10,
+                text_x,
                 row_rect.y,
-                row_rect.w.saturating_sub(14),
+                (row_rect.right() - text_x).saturating_sub(6).max(0) as u32,
                 row_rect.h,
             );
             let _ = draw_ui_text(
                 &mut self.surface,
                 &mut self.typography,
-                row_rect.x + 10,
-                row_rect.y + 5,
+                text_x,
+                row_rect.y + 9,
                 if is_sel { Color::WHITE } else { fg },
                 &label,
                 Some(text_clip),
@@ -376,6 +511,58 @@ impl Desktop {
                 Some(clock_rect),
             );
             status_right_bound = clock_rect.x;
+        }
+        // Render clickable Virtual Desktop switcher pills `[1][2][3][4]` directly left of clock.
+        for ws in 0..WORKSPACE_COUNT {
+            let Some(ws_rect) = self.workspace_button_rect(ws) else {
+                continue;
+            };
+            if ws == 0 {
+                status_right_bound = ws_rect.x;
+            }
+            let is_cur = ws == self.active_workspace;
+            let has_windows = self.windows.iter().any(|w| w.workspace == ws);
+            let ws_bg = if is_cur {
+                Color::rgb(0x25, 0x63, 0xEB)
+            } else if has_windows {
+                Color::rgb(0x27, 0x35, 0x4A)
+            } else {
+                Color::TITLE_INACTIVE
+            };
+            let ws_border = if is_cur {
+                Color::rgb(0x38, 0xBD, 0xF8)
+            } else {
+                Color::BORDER_INACTIVE
+            };
+            self.surface.fill_rect(ws_rect, ws_bg);
+            self.surface.draw_rect_outline(ws_rect, 1, ws_border);
+            if !is_cur && has_windows {
+                self.surface.fill_rect(
+                    Rect::new(ws_rect.right() - 4, ws_rect.y + 2, 2, 2),
+                    Color::rgb(0x38, 0xBD, 0xF8),
+                );
+            }
+            let lbl = format!("{}", ws + 1);
+            let (lw, _) = measure_ui_text(&self.typography, &lbl);
+            let lx = ws_rect
+                .x
+                .saturating_add_unsigned(ws_rect.w.saturating_sub(lw) / 2);
+            let ly = ws_rect
+                .y
+                .saturating_add_unsigned(ws_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let _ = draw_ui_text(
+                &mut self.surface,
+                &mut self.typography,
+                lx,
+                ly,
+                if is_cur || has_windows {
+                    Color::WHITE
+                } else {
+                    Color::TEXT_MUTED
+                },
+                &lbl,
+                Some(ws_rect),
+            );
         }
         let (status_w, _) = measure_ui_text(&self.typography, prefix_label);
         let status_x = status_right_bound.saturating_sub(status_w as i32 + 10);

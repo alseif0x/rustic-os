@@ -49,6 +49,8 @@ pub struct Desktop {
     cal_year: u16,
     cal_month: u8,
     cal_day: u8,
+    active_workspace: u8,
+    snap_preview: Option<WindowSnap>,
 }
 
 impl Desktop {
@@ -83,6 +85,8 @@ impl Desktop {
             cal_year: 2026,
             cal_month: 12,
             cal_day: 24,
+            active_workspace: 0,
+            snap_preview: None,
         }
     }
 
@@ -411,12 +415,127 @@ impl Desktop {
         )
     }
 
-    /// Returns the currently active visible window ID, if any.
+    /// Returns the active virtual desktop index (`0..WORKSPACE_COUNT`).
+    pub const fn active_workspace(&self) -> u8 {
+        self.active_workspace
+    }
+
+    /// Returns the active edge-drag snap preview zone, if dragging a window against a screen edge.
+    pub const fn snap_preview(&self) -> Option<WindowSnap> {
+        self.snap_preview
+    }
+
+    /// Returns the file path currently being dragged across windows, if an active file drag is underway.
+    pub fn file_drag_active(&self) -> Option<&str> {
+        match &self.drag {
+            Some(DragMode::FileDrop {
+                path, active: true, ..
+            }) => Some(path.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the clickable taskbar rectangle for virtual desktop pill `ws` (`0..WORKSPACE_COUNT`),
+    /// positioned cleanly to the left of the taskbar clock on wide desktops (`>= 800px`).
+    pub fn workspace_button_rect(&self, ws: u8) -> Option<Rect> {
+        if ws >= WORKSPACE_COUNT {
+            return None;
+        }
+        let clock = self.clock_rect()?;
+        let strip_x = clock.x.saturating_sub(WORKSPACE_STRIP_W as i32 + 6);
+        if strip_x < self.status_bar_rect().x + TASKBAR_PILL_START_X + 60 {
+            return None;
+        }
+        let x = strip_x + (ws as i32) * (WORKSPACE_BTN_W as i32 + WORKSPACE_BTN_GAP);
+        Some(Rect::new(x, clock.y, WORKSPACE_BTN_W, clock.h))
+    }
+
+    /// Switches the active virtual desktop (`0..WORKSPACE_COUNT`), hiding windows on other
+    /// workspaces and promoting the top-most visible window on the target workspace to active.
+    pub fn switch_workspace(&mut self, ws: u8) -> bool {
+        if ws >= WORKSPACE_COUNT || ws == self.active_workspace {
+            return false;
+        }
+        self.active_workspace = ws;
+        self.drag = None;
+        self.snap_preview = None;
+        self.alt_tab = None;
+        for w in &mut self.windows {
+            w.active = false;
+        }
+        if let Some(top) = self
+            .windows
+            .iter_mut()
+            .rev()
+            .find(|w| w.visible && w.workspace == ws)
+        {
+            top.active = true;
+        }
+        self.damage.mark_dirty(self.surface.bounds());
+        true
+    }
+
+    /// Moves window `id` onto virtual desktop `ws` (`0..WORKSPACE_COUNT`).
+    pub fn move_window_to_workspace(&mut self, id: WindowId, ws: u8) -> Result<(), UiError> {
+        if ws >= WORKSPACE_COUNT {
+            return Err(UiError::InvalidGeometry);
+        }
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let old_ws = self.windows[pos].workspace;
+        if old_ws == ws {
+            return Ok(());
+        }
+        self.windows[pos].workspace = ws;
+        if ws != self.active_workspace {
+            self.windows[pos].active = false;
+            if let Some(next) = self
+                .windows
+                .iter_mut()
+                .rev()
+                .find(|w| w.visible && w.workspace == self.active_workspace)
+            {
+                next.active = true;
+            }
+        }
+        self.damage.mark_dirty(self.surface.bounds());
+        Ok(())
+    }
+
+    /// Computes exact target desktop bounds for any [`WindowSnap`] tiling zone.
+    pub fn snap_bounds(&self, snap: WindowSnap) -> Rect {
+        let desk_w = self.surface.width().max(MIN_WINDOW_WIDTH);
+        let work_h = self
+            .surface
+            .height()
+            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
+            .max(MIN_WINDOW_HEIGHT);
+        let half_w = (desk_w / 2).max(MIN_WINDOW_WIDTH);
+        let right_w = desk_w.saturating_sub(half_w).max(MIN_WINDOW_WIDTH);
+        let right_x = desk_w.saturating_sub(right_w) as i32;
+        let half_h = (work_h / 2).max(MIN_WINDOW_HEIGHT);
+        let bot_h = work_h.saturating_sub(half_h).max(MIN_WINDOW_HEIGHT);
+        let bot_y = work_h.saturating_sub(bot_h) as i32;
+        match snap {
+            WindowSnap::Left => Rect::new(0, 0, half_w, work_h),
+            WindowSnap::Right => Rect::new(right_x, 0, right_w, work_h),
+            WindowSnap::Maximize | WindowSnap::Restore => Rect::new(0, 0, desk_w, work_h),
+            WindowSnap::TopLeft => Rect::new(0, 0, half_w, half_h),
+            WindowSnap::TopRight => Rect::new(right_x, 0, right_w, half_h),
+            WindowSnap::BottomLeft => Rect::new(0, bot_y, half_w, bot_h),
+            WindowSnap::BottomRight => Rect::new(right_x, bot_y, right_w, bot_h),
+        }
+    }
+
+    /// Returns the currently active visible window ID on the active workspace, if any.
     pub fn active_window_id(&self) -> Option<WindowId> {
         self.windows
             .iter()
             .rev()
-            .find(|w| w.visible && w.active)
+            .find(|w| w.visible && w.active && w.workspace == self.active_workspace)
             .map(|w| w.id)
     }
 
@@ -456,6 +575,7 @@ impl Desktop {
             bounds,
             visible: true,
             active: true,
+            workspace: self.active_workspace,
             restore_bounds: None,
             tree,
             client_surface: None,
@@ -485,13 +605,22 @@ impl Desktop {
         }
 
         let mut win = self.windows.remove(pos);
+        let target_ws = win.workspace;
+        let switched_ws = target_ws != self.active_workspace;
+        if switched_ws {
+            self.active_workspace = target_ws;
+        }
         win.visible = true;
         win.active = true;
         let bounds = win.bounds;
         self.windows.push(win);
 
-        self.mark_clamped_dirty(bounds);
-        self.mark_clamped_dirty(self.status_bar_rect());
+        if switched_ws {
+            self.damage.mark_dirty(self.surface.bounds());
+        } else {
+            self.mark_clamped_dirty(bounds);
+            self.mark_clamped_dirty(self.status_bar_rect());
+        }
         Ok(())
     }
 
@@ -504,7 +633,12 @@ impl Desktop {
         self.windows[pos].visible = false;
         self.windows[pos].active = false;
         self.mark_clamped_dirty(old_bounds);
-        if let Some(next) = self.windows.iter_mut().rev().find(|w| w.visible) {
+        if let Some(next) = self
+            .windows
+            .iter_mut()
+            .rev()
+            .find(|w| w.visible && w.workspace == self.active_workspace)
+        {
             next.active = true;
             let nb = next.bounds;
             self.mark_clamped_dirty(nb);
@@ -538,47 +672,25 @@ impl Desktop {
         Ok(new_bounds)
     }
 
-    /// Snaps window `id` to the left half, right half, full workspace, or restores pre-snap bounds.
+    /// Snaps window `id` to half-screen, quadrant, maximized workspace, or restores pre-snap bounds.
     pub fn snap_window(&mut self, id: WindowId, snap: WindowSnap) -> Result<Rect, UiError> {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return Err(UiError::WindowNotFound);
         };
         let old_bounds = self.windows[pos].bounds;
-        let desk_w = self.surface.width().max(MIN_WINDOW_WIDTH);
-        let work_h = self
-            .surface
-            .height()
-            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
-            .max(MIN_WINDOW_HEIGHT);
-        let half_w = (desk_w / 2).max(MIN_WINDOW_WIDTH);
-
         let new_bounds = match snap {
-            WindowSnap::Left => {
-                if self.windows[pos].restore_bounds.is_none() {
-                    self.windows[pos].restore_bounds = Some(old_bounds);
-                }
-                Rect::new(0, 0, half_w, work_h)
-            }
-            WindowSnap::Right => {
-                if self.windows[pos].restore_bounds.is_none() {
-                    self.windows[pos].restore_bounds = Some(old_bounds);
-                }
-                let right_w = desk_w.saturating_sub(half_w).max(MIN_WINDOW_WIDTH);
-                let right_x = desk_w.saturating_sub(right_w) as i32;
-                Rect::new(right_x, 0, right_w, work_h)
-            }
-            WindowSnap::Maximize => {
-                if self.windows[pos].restore_bounds.is_none() {
-                    self.windows[pos].restore_bounds = Some(old_bounds);
-                }
-                Rect::new(0, 0, desk_w, work_h)
-            }
             WindowSnap::Restore => {
                 if let Some(saved) = self.windows[pos].restore_bounds.take() {
                     saved
                 } else {
                     old_bounds
                 }
+            }
+            other => {
+                if self.windows[pos].restore_bounds.is_none() {
+                    self.windows[pos].restore_bounds = Some(old_bounds);
+                }
+                self.snap_bounds(other)
             }
         };
 
@@ -615,11 +727,19 @@ impl Desktop {
             .ok_or(UiError::WindowNotFound)?;
         let removed = self.windows.remove(pos);
         if matches!(
-            self.drag,
-            Some(DragMode::Move { id: drag_id, .. } | DragMode::Resize { id: drag_id, .. })
-                if drag_id == id
+            &self.drag,
+            Some(
+                DragMode::Move { id: drag_id, .. }
+                    | DragMode::Resize { id: drag_id, .. }
+                    | DragMode::CanvasSelect { id: drag_id, .. }
+                    | DragMode::FileDrop {
+                        source_win: drag_id,
+                        ..
+                    }
+            ) if *drag_id == id
         ) {
             self.drag = None;
+            self.snap_preview = None;
         }
         self.mark_clamped_dirty(removed.bounds);
 
@@ -627,7 +747,7 @@ impl Desktop {
             self.windows
                 .iter_mut()
                 .rev()
-                .find(|w| w.visible)
+                .find(|w| w.visible && w.workspace == self.active_workspace)
                 .map(|next_active| {
                     next_active.active = true;
                     next_active.bounds
@@ -745,7 +865,7 @@ impl Desktop {
                 self.windows
                     .iter_mut()
                     .rev()
-                    .find(|w| w.visible)
+                    .find(|w| w.visible && w.workspace == self.active_workspace)
                     .map(|next_active| {
                         next_active.active = true;
                         next_active.bounds
@@ -774,8 +894,9 @@ impl Desktop {
                 owner_pid: w.owner_pid,
                 title: w.title.clone(),
                 bounds: w.bounds,
-                visible: w.visible,
-                active: w.active,
+                visible: w.visible && w.workspace == self.active_workspace,
+                active: w.active && w.workspace == self.active_workspace,
+                workspace: w.workspace,
                 z_order,
             })
             .collect()
@@ -912,15 +1033,17 @@ impl Desktop {
 
         self.surface.clear(self.theme.desktop_bg());
         for win in &self.windows {
-            if win.visible {
+            if win.visible && win.workspace == self.active_workspace {
                 render_window_into(&mut self.surface, &mut self.typography, win, 0, 0);
             }
         }
+        self.render_snap_preview();
         self.render_notifications();
         self.render_alt_tab_switcher();
         self.render_context_menu();
         self.render_tray_popup();
         self.render_status_bar();
+        self.render_file_drag_ghost();
         if self.pointer.visible {
             draw_cursor(&mut self.surface, self.pointer.x, self.pointer.y);
             self.cursor_prev_rect = Some(Rect::new(
@@ -1013,16 +1136,27 @@ impl Desktop {
         if bar.is_empty() || bar.h < 4 {
             return Vec::new();
         }
-        let mut ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
+        let mut ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|w| w.workspace == self.active_workspace)
+            .map(|w| w.id)
+            .collect();
         ids.sort_unstable();
         let pill_h = bar.h.saturating_sub(4);
         let pill_y = bar.y.saturating_add(2);
-        let tray_reserve = if bar.w >= SYSTEM_TRAY_TOTAL_W + 420 {
-            SYSTEM_TRAY_TOTAL_W as i32 + 4
-        } else {
-            0
-        };
-        let pill_limit_x = bar.right().saturating_sub(tray_reserve);
+        let pill_limit_x = self
+            .workspace_button_rect(0)
+            .map(|r| r.x.saturating_sub(4))
+            .or_else(|| self.clock_rect().map(|r| r.x.saturating_sub(4)))
+            .unwrap_or_else(|| {
+                let tray_reserve = if bar.w >= SYSTEM_TRAY_TOTAL_W + 420 {
+                    SYSTEM_TRAY_TOTAL_W as i32 + 4
+                } else {
+                    0
+                };
+                bar.right().saturating_sub(tray_reserve)
+            });
         let mut x = bar.x.saturating_add(TASKBAR_PILL_START_X);
         let mut pills = Vec::with_capacity(ids.len());
         for id in ids {

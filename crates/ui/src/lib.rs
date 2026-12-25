@@ -23,7 +23,7 @@ pub use compositor::{
     ActionEvent, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem, DesktopNotification,
     DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS,
     MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SYSTEM_TRAY_BUTTONS, ThemeMode, TrayButton,
-    UiError, Window, WindowChrome, WindowSnap, WindowSummary,
+    UiError, WORKSPACE_COUNT, Window, WindowChrome, WindowSnap, WindowSummary,
 };
 pub use font::{
     GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, draw_text_aa, lookup_glyph,
@@ -35,9 +35,9 @@ pub use glyph_atlas::{
 };
 pub use input::{
     ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, DeadKey, EV_ABS,
-    EV_KEY, EV_REL, EV_SYN, InputEvent, KEY_DELETE, KEY_END, KEY_HOME, KEY_PAGEDOWN, KEY_PAGEUP,
-    KEY_SYSRQ, KeyKind, Keymap, Modifiers, MouseButton, PointerState, REL_WHEEL, REL_X, REL_Y,
-    decode_evdev, draw_cursor, evdev_key_to_kind, translate_key,
+    EV_KEY, EV_REL, EV_SYN, InputEvent, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFTMETA, KEY_PAGEDOWN,
+    KEY_PAGEUP, KEY_RIGHTMETA, KEY_SYSRQ, KeyKind, Keymap, Modifiers, MouseButton, PointerState,
+    REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor, evdev_key_to_kind, translate_key,
 };
 pub use png_enc::{encode_rgb_png, encode_surface_png};
 pub use ps2::{Ps2Decoder, Ps2MouseDecoder, Ps2MousePacket};
