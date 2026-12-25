@@ -546,6 +546,19 @@ mod guest_rt {
         }
     }
 
+    /// Flushes all open writable POSIX file descriptors on clean process exit.
+    pub fn flush_all_guest_posix() {
+        let _ = with_guest_posix(|bus, st| {
+            st.flush_all(bus);
+            Ok(())
+        });
+    }
+
+    /// Yields/sleeps for `ticks` kernel scheduler ticks.
+    pub fn guest_sleep_ticks(ticks: u64) {
+        sleep_ticks_now(ticks);
+    }
+
     /// Blocks/yields for `ticks` kernel scheduler ticks (~10 ms each) without busy-spinning.
     pub fn sleep_ticks_now(ticks: u64) {
         let ep = BOOTSTRAP_RBUS_EP.load(Ordering::Acquire);
@@ -606,7 +619,8 @@ mod guest_rt {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use guest_rt::{
-    init_bootstrap_rbus_ep, sleep_ticks_now, store_dirent_slot, with_guest_bus, with_guest_posix,
+    flush_all_guest_posix, guest_sleep_ticks, init_bootstrap_rbus_ep, sleep_ticks_now,
+    store_dirent_slot, with_guest_bus, with_guest_posix,
 };
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
