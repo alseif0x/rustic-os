@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` inline `<svg>` vector rasterizer producing ARGB8888 [`DecodedImage`]s.
 //!
-//! Supports `<svg width height viewBox>` with `<rect>`, `<circle>`, `<line>`,
-//! `<polygon>`, `<polyline>`, and `<path d="M/m L/l H/h V/v Z/z">`.
+//! Supports `<svg width height viewBox>` with `<defs><linearGradient>`, `<g transform>`,
+//! `<rect rx ry>`, `<circle>`, `<ellipse>`, `<line>`, `<polygon>`, `<polyline>`,
+//! `<path d="M/m L/l H/h V/v C/c S/s Q/q T/t Z/z">`, `opacity`/`fill-opacity`/`stroke-opacity`,
+//! and `fill="url(#id)"`.
 
+use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -55,6 +59,139 @@ pub fn svg_node_src(node_id: NodeId) -> alloc::string::String {
     alloc::format!("svg://node/{node_id}")
 }
 
+#[derive(Clone, Debug)]
+struct LinearGradient {
+    stops: Vec<(f32, Rgba)>,
+    vertical: bool,
+}
+
+impl LinearGradient {
+    fn sample(&self, t: f32) -> Rgba {
+        if self.stops.is_empty() {
+            return Rgba::rgb(0, 0, 0);
+        }
+        let t = t.clamp(0.0, 1.0);
+        if t <= self.stops[0].0 {
+            return self.stops[0].1;
+        }
+        for pair in self.stops.windows(2) {
+            let (t0, c0) = pair[0];
+            let (t1, c1) = pair[1];
+            if t <= t1 && t1 > t0 {
+                let f = (t - t0) / (t1 - t0);
+                let lerp = |a: u8, b: u8| -> u8 {
+                    round_i32(f32::from(a) + (f32::from(b) - f32::from(a)) * f).clamp(0, 255) as u8
+                };
+                return Rgba {
+                    r: lerp(c0.r, c1.r),
+                    g: lerp(c0.g, c1.g),
+                    b: lerp(c0.b, c1.b),
+                    a: lerp(c0.a, c1.a),
+                };
+            }
+        }
+        self.stops.last().unwrap().1
+    }
+}
+
+fn collect_gradients(dom: &Dom, root_id: NodeId) -> BTreeMap<String, LinearGradient> {
+    let mut grads = BTreeMap::new();
+    let mut stack = vec![root_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = dom.get(id) else {
+            continue;
+        };
+        if let NodeKind::Element(el) = &node.kind
+            && el.tag.eq_ignore_ascii_case("lineargradient")
+            && let Some(gid) = dom.attr(id, "id")
+        {
+            let x1 = dom.attr(id, "x1").and_then(parse_pct_or_f32).unwrap_or(0.0);
+            let y1 = dom.attr(id, "y1").and_then(parse_pct_or_f32).unwrap_or(0.0);
+            let x2 = dom.attr(id, "x2").and_then(parse_pct_or_f32).unwrap_or(1.0);
+            let y2 = dom.attr(id, "y2").and_then(parse_pct_or_f32).unwrap_or(0.0);
+            let vertical = (y2 - y1).abs() > (x2 - x1).abs();
+            let mut stops = Vec::new();
+            for &cid in &node.children {
+                if dom.tag_name(cid) == Some("stop") {
+                    let off = dom
+                        .attr(cid, "offset")
+                        .and_then(parse_pct_or_f32)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let col = dom
+                        .attr(cid, "stop-color")
+                        .and_then(parse_color)
+                        .unwrap_or(Rgba::rgb(0, 0, 0));
+                    let op = dom
+                        .attr(cid, "stop-opacity")
+                        .and_then(parse_f32_px)
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0);
+                    stops.push((off, apply_opacity(col, op)));
+                }
+            }
+            if !stops.is_empty() {
+                grads.insert(String::from(gid), LinearGradient { stops, vertical });
+            }
+        }
+        for &cid in &node.children {
+            stack.push(cid);
+        }
+    }
+    grads
+}
+
+fn parse_pct_or_f32(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        parse_f32_px(pct).map(|v| v / 100.0)
+    } else {
+        parse_f32_px(s)
+    }
+}
+
+fn apply_opacity(mut c: Rgba, op: f32) -> Rgba {
+    c.a = round_i32(f32::from(c.a) * op.clamp(0.0, 1.0)).clamp(0, 255) as u8;
+    c
+}
+
+fn compose_group_transform(dom: &Dom, node_id: NodeId, parent: Transform) -> Transform {
+    let Some(raw) = dom.attr(node_id, "transform") else {
+        return parent;
+    };
+    let mut tx = 0.0f32;
+    let mut ty = 0.0f32;
+    let mut sx = 1.0f32;
+    let mut sy = 1.0f32;
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.split("translate(").nth(1)
+        && let Some(inner) = rest.split(')').next()
+    {
+        let nums = parse_number_list(inner);
+        if let Some(&x) = nums.first() {
+            tx = x;
+        }
+        if let Some(&y) = nums.get(1) {
+            ty = y;
+        }
+    }
+    if let Some(rest) = lower.split("scale(").nth(1)
+        && let Some(inner) = rest.split(')').next()
+    {
+        let nums = parse_number_list(inner);
+        if let Some(&x) = nums.first() {
+            sx = x;
+            sy = nums.get(1).copied().unwrap_or(x);
+        }
+    }
+    Transform {
+        scale_x: parent.scale_x * sx,
+        scale_y: parent.scale_y * sy,
+        off_x: parent.off_x - tx / sx.max(0.001),
+        off_y: parent.off_y - ty / sy.max(0.001),
+    }
+}
+
 /// Rasterizes an `<svg>` element subtree from `dom` into a bounded ARGB8888 [`DecodedImage`].
 pub fn rasterize_svg_node(dom: &Dom, svg_id: NodeId) -> Option<DecodedImage> {
     if dom.tag_name(svg_id) != Some("svg") {
@@ -93,6 +230,7 @@ pub fn rasterize_svg_node(dom: &Dom, svg_id: NodeId) -> Option<DecodedImage> {
 
     // Transparent canvas (background comes from the page or an explicit `<rect>`).
     let mut canvas = SvgCanvas::new(width, height);
+    let grads = collect_gradients(dom, svg_id);
     if let Some(bg) = dom
         .attr(svg_id, "fill")
         .filter(|s| !s.eq_ignore_ascii_case("none"))
@@ -101,7 +239,7 @@ pub fn rasterize_svg_node(dom: &Dom, svg_id: NodeId) -> Option<DecodedImage> {
         canvas.fill_rect(0, 0, width as i32, height as i32, bg);
     }
 
-    rasterize_children(dom, svg_id, tf, &mut canvas, 0);
+    rasterize_children(dom, svg_id, tf, &grads, 1.0, &mut canvas, 0);
 
     Some(DecodedImage {
         width,
@@ -114,6 +252,8 @@ fn rasterize_children(
     dom: &Dom,
     parent_id: NodeId,
     tf: Transform,
+    grads: &BTreeMap<String, LinearGradient>,
+    parent_opacity: f32,
     canvas: &mut SvgCanvas,
     depth: usize,
 ) {
@@ -130,17 +270,56 @@ fn rasterize_children(
         let NodeKind::Element(el) = &child.kind else {
             continue;
         };
+        let node_op = parent_opacity
+            * dom
+                .attr(child_id, "opacity")
+                .and_then(parse_f32_px)
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
         match el.tag.as_str() {
-            "g" => rasterize_children(dom, child_id, tf, canvas, depth + 1),
-            "rect" => draw_rect(dom, child_id, tf, canvas),
-            "circle" => draw_circle(dom, child_id, tf, canvas),
-            "line" => draw_line_elem(dom, child_id, tf, canvas),
-            "polygon" => draw_poly(dom, child_id, tf, canvas, true),
-            "polyline" => draw_poly(dom, child_id, tf, canvas, false),
-            "path" => draw_path(dom, child_id, tf, canvas),
+            "defs" | "lineargradient" | "stop" => {}
+            "g" => {
+                let gtf = compose_group_transform(dom, child_id, tf);
+                rasterize_children(dom, child_id, gtf, grads, node_op, canvas, depth + 1);
+            }
+            "rect" => draw_rect(dom, child_id, tf, grads, node_op, canvas),
+            "circle" => draw_circle(dom, child_id, tf, node_op, canvas),
+            "ellipse" => draw_ellipse(dom, child_id, tf, node_op, canvas),
+            "line" => draw_line_elem(dom, child_id, tf, node_op, canvas),
+            "polygon" => draw_poly(dom, child_id, tf, node_op, canvas, true),
+            "polyline" => draw_poly(dom, child_id, tf, node_op, canvas, false),
+            "path" => draw_path(dom, child_id, tf, node_op, canvas),
             _ => {}
         }
     }
+}
+
+fn resolve_gradient<'a>(
+    dom: &Dom,
+    node_id: NodeId,
+    attr: &str,
+    grads: &'a BTreeMap<String, LinearGradient>,
+) -> Option<&'a LinearGradient> {
+    let raw = dom.attr(node_id, attr)?.trim();
+    let inner = raw.strip_prefix("url(#")?.strip_suffix(')')?;
+    grads.get(inner)
+}
+
+fn resolve_paint_op(
+    dom: &Dom,
+    node_id: NodeId,
+    attr: &str,
+    op_attr: &str,
+    parent_op: f32,
+    default_fill: Option<Rgba>,
+) -> Option<Rgba> {
+    let base = resolve_paint(dom, node_id, attr, default_fill)?;
+    let local_op = dom
+        .attr(node_id, op_attr)
+        .and_then(parse_f32_px)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    Some(apply_opacity(base, parent_op * local_op))
 }
 
 fn resolve_paint(
@@ -162,7 +341,14 @@ fn resolve_paint(
     }
 }
 
-fn draw_rect(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas) {
+fn draw_rect(
+    dom: &Dom,
+    node_id: NodeId,
+    tf: Transform,
+    grads: &BTreeMap<String, LinearGradient>,
+    parent_op: f32,
+    canvas: &mut SvgCanvas,
+) {
     let x = dom.attr(node_id, "x").and_then(parse_f32_px).unwrap_or(0.0);
     let y = dom.attr(node_id, "y").and_then(parse_f32_px).unwrap_or(0.0);
     let w = dom
@@ -176,21 +362,40 @@ fn draw_rect(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas) 
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    let rx_raw = dom.attr(node_id, "rx").and_then(parse_f32_px);
+    let ry_raw = dom.attr(node_id, "ry").and_then(parse_f32_px);
+    let rx = tf.map_w(rx_raw.or(ry_raw).unwrap_or(0.0)).max(0.0);
+    let ry = tf.map_h(ry_raw.or(rx_raw).unwrap_or(0.0)).max(0.0);
 
     let x0 = round_i32(tf.map_x(x));
     let y0 = round_i32(tf.map_y(y));
     let x1 = round_i32(tf.map_x(x + w));
     let y1 = round_i32(tf.map_y(y + h));
 
-    if let Some(fill) = resolve_paint(dom, node_id, "fill", Some(Rgba::rgb(0, 0, 0))) {
-        canvas.fill_rect(x0, y0, x1, y1, fill);
+    if let Some(grad) = resolve_gradient(dom, node_id, "fill", grads) {
+        canvas.fill_round_rect_grad(x0, y0, x1, y1, rx, ry, grad, parent_op);
+    } else if let Some(fill) = resolve_paint_op(
+        dom,
+        node_id,
+        "fill",
+        "fill-opacity",
+        parent_op,
+        Some(Rgba::rgb(0, 0, 0)),
+    ) {
+        if rx > 0.5 || ry > 0.5 {
+            canvas.fill_round_rect(x0, y0, x1, y1, rx, ry, fill);
+        } else {
+            canvas.fill_rect(x0, y0, x1, y1, fill);
+        }
     }
-    if let Some(stroke) = resolve_paint(dom, node_id, "stroke", None) {
+    if let Some(stroke) =
+        resolve_paint_op(dom, node_id, "stroke", "stroke-opacity", parent_op, None)
+    {
         canvas.stroke_rect(x0, y0, x1, y1, stroke);
     }
 }
 
-fn draw_circle(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas) {
+fn draw_circle(dom: &Dom, node_id: NodeId, tf: Transform, parent_op: f32, canvas: &mut SvgCanvas) {
     let cx = dom
         .attr(node_id, "cx")
         .and_then(parse_f32_px)
@@ -209,10 +414,19 @@ fn draw_circle(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas
     let rx = tf.map_w(r).max(0.5);
     let ry = tf.map_h(r).max(0.5);
 
-    if let Some(fill) = resolve_paint(dom, node_id, "fill", Some(Rgba::rgb(0, 0, 0))) {
+    if let Some(fill) = resolve_paint_op(
+        dom,
+        node_id,
+        "fill",
+        "fill-opacity",
+        parent_op,
+        Some(Rgba::rgb(0, 0, 0)),
+    ) {
         canvas.fill_ellipse(mcx, mcy, rx, ry, fill);
     }
-    if let Some(stroke) = resolve_paint(dom, node_id, "stroke", None) {
+    if let Some(stroke) =
+        resolve_paint_op(dom, node_id, "stroke", "stroke-opacity", parent_op, None)
+    {
         let sw = dom
             .attr(node_id, "stroke-width")
             .and_then(parse_f32_px)
@@ -222,7 +436,59 @@ fn draw_circle(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas
     }
 }
 
-fn draw_line_elem(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas) {
+fn draw_ellipse(dom: &Dom, node_id: NodeId, tf: Transform, parent_op: f32, canvas: &mut SvgCanvas) {
+    let cx = dom
+        .attr(node_id, "cx")
+        .and_then(parse_f32_px)
+        .unwrap_or(0.0);
+    let cy = dom
+        .attr(node_id, "cy")
+        .and_then(parse_f32_px)
+        .unwrap_or(0.0);
+    let rx_v = dom
+        .attr(node_id, "rx")
+        .and_then(parse_f32_px)
+        .unwrap_or(0.0);
+    let ry_v = dom
+        .attr(node_id, "ry")
+        .and_then(parse_f32_px)
+        .unwrap_or(0.0);
+    if rx_v <= 0.0 || ry_v <= 0.0 {
+        return;
+    }
+    let mcx = tf.map_x(cx);
+    let mcy = tf.map_y(cy);
+    let rx = tf.map_w(rx_v).max(0.5);
+    let ry = tf.map_h(ry_v).max(0.5);
+    if let Some(fill) = resolve_paint_op(
+        dom,
+        node_id,
+        "fill",
+        "fill-opacity",
+        parent_op,
+        Some(Rgba::rgb(0, 0, 0)),
+    ) {
+        canvas.fill_ellipse(mcx, mcy, rx, ry, fill);
+    }
+    if let Some(stroke) =
+        resolve_paint_op(dom, node_id, "stroke", "stroke-opacity", parent_op, None)
+    {
+        let sw = dom
+            .attr(node_id, "stroke-width")
+            .and_then(parse_f32_px)
+            .unwrap_or(1.0)
+            .max(1.0);
+        canvas.stroke_ellipse(mcx, mcy, rx, ry, sw, stroke);
+    }
+}
+
+fn draw_line_elem(
+    dom: &Dom,
+    node_id: NodeId,
+    tf: Transform,
+    parent_op: f32,
+    canvas: &mut SvgCanvas,
+) {
     let x1 = dom
         .attr(node_id, "x1")
         .and_then(parse_f32_px)
@@ -239,7 +505,14 @@ fn draw_line_elem(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCan
         .attr(node_id, "y2")
         .and_then(parse_f32_px)
         .unwrap_or(0.0);
-    let Some(stroke) = resolve_paint(dom, node_id, "stroke", Some(Rgba::rgb(0, 0, 0))) else {
+    let Some(stroke) = resolve_paint_op(
+        dom,
+        node_id,
+        "stroke",
+        "stroke-opacity",
+        parent_op,
+        Some(Rgba::rgb(0, 0, 0)),
+    ) else {
         return;
     };
     let sw = dom
@@ -258,7 +531,14 @@ fn draw_line_elem(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCan
     );
 }
 
-fn draw_poly(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas, closed: bool) {
+fn draw_poly(
+    dom: &Dom,
+    node_id: NodeId,
+    tf: Transform,
+    parent_op: f32,
+    canvas: &mut SvgCanvas,
+    closed: bool,
+) {
     let Some(raw) = dom.attr(node_id, "points") else {
         return;
     };
@@ -277,12 +557,20 @@ fn draw_poly(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas, 
     } else {
         None
     };
-    if let Some(fill) = resolve_paint(dom, node_id, "fill", default_fill)
-        && pts.len() >= 3
+    if let Some(fill) = resolve_paint_op(
+        dom,
+        node_id,
+        "fill",
+        "fill-opacity",
+        parent_op,
+        default_fill,
+    ) && pts.len() >= 3
     {
         canvas.fill_polygon(&pts, fill);
     }
-    if let Some(stroke) = resolve_paint(dom, node_id, "stroke", None) {
+    if let Some(stroke) =
+        resolve_paint_op(dom, node_id, "stroke", "stroke-opacity", parent_op, None)
+    {
         let sw = dom
             .attr(node_id, "stroke-width")
             .and_then(parse_f32_px)
@@ -293,13 +581,20 @@ fn draw_poly(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas, 
     }
 }
 
-fn draw_path(dom: &Dom, node_id: NodeId, tf: Transform, canvas: &mut SvgCanvas) {
+fn draw_path(dom: &Dom, node_id: NodeId, tf: Transform, parent_op: f32, canvas: &mut SvgCanvas) {
     let Some(d) = dom.attr(node_id, "d") else {
         return;
     };
     let subpaths = parse_svg_path(d, tf);
-    let fill = resolve_paint(dom, node_id, "fill", Some(Rgba::rgb(0, 0, 0)));
-    let stroke = resolve_paint(dom, node_id, "stroke", None);
+    let fill = resolve_paint_op(
+        dom,
+        node_id,
+        "fill",
+        "fill-opacity",
+        parent_op,
+        Some(Rgba::rgb(0, 0, 0)),
+    );
+    let stroke = resolve_paint_op(dom, node_id, "stroke", "stroke-opacity", parent_op, None);
     let sw = dom
         .attr(node_id, "stroke-width")
         .and_then(parse_f32_px)
@@ -400,6 +695,64 @@ fn parse_svg_path(d: &str, tf: Transform) -> Vec<(Vec<(f32, f32)>, bool)> {
                 cur_y = if cmd == b'v' { cur_y + y } else { y };
                 cur_pts.push((tf.map_x(cur_x), tf.map_y(cur_y)));
             }
+            b'C' | b'c' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                ) else {
+                    break;
+                };
+                let (p0x, p0y) = (cur_x, cur_y);
+                let (p1x, p1y, p2x, p2y, p3x, p3y) = if cmd == b'c' {
+                    (p0x + x1, p0y + y1, p0x + x2, p0y + y2, p0x + x, p0y + y)
+                } else {
+                    (x1, y1, x2, y2, x, y)
+                };
+                for step in 1..=12 {
+                    let t = (step as f32) / 12.0;
+                    let mt = 1.0 - t;
+                    let bx = mt * mt * mt * p0x
+                        + 3.0 * mt * mt * t * p1x
+                        + 3.0 * mt * t * t * p2x
+                        + t * t * t * p3x;
+                    let by = mt * mt * mt * p0y
+                        + 3.0 * mt * mt * t * p1y
+                        + 3.0 * mt * t * t * p2y
+                        + t * t * t * p3y;
+                    cur_pts.push((tf.map_x(bx), tf.map_y(by)));
+                }
+                cur_x = p3x;
+                cur_y = p3y;
+            }
+            b'Q' | b'q' => {
+                let (Some(x1), Some(y1), Some(x), Some(y)) = (
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                    next_f32(d, &mut pos),
+                ) else {
+                    break;
+                };
+                let (p0x, p0y) = (cur_x, cur_y);
+                let (p1x, p1y, p2x, p2y) = if cmd == b'q' {
+                    (p0x + x1, p0y + y1, p0x + x, p0y + y)
+                } else {
+                    (x1, y1, x, y)
+                };
+                for step in 1..=10 {
+                    let t = (step as f32) / 10.0;
+                    let mt = 1.0 - t;
+                    let bx = mt * mt * p0x + 2.0 * mt * t * p1x + t * t * p2x;
+                    let by = mt * mt * p0y + 2.0 * mt * t * p1y + t * t * p2y;
+                    cur_pts.push((tf.map_x(bx), tf.map_y(by)));
+                }
+                cur_x = p2x;
+                cur_y = p2y;
+            }
             _ => {
                 // Gracefully skip unsupported curve command tokens without failing.
                 if next_f32(d, &mut pos).is_none() {
@@ -460,6 +813,104 @@ impl SvgCanvas {
         for y in sy..ey {
             for x in sx..ex {
                 self.blend_pixel(x, y, color);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn point_in_round_rect(
+        x: i32,
+        y: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        rx: f32,
+        ry: f32,
+    ) -> bool {
+        let w = (x1 - x0).max(1) as f32;
+        let h = (y1 - y0).max(1) as f32;
+        let rxx = rx.min(w * 0.5);
+        let ryy = ry.min(h * 0.5);
+        if rxx <= 0.5 || ryy <= 0.5 {
+            return true;
+        }
+        let px = (x as f32 + 0.5) - (x0 as f32);
+        let py = (y as f32 + 0.5) - (y0 as f32);
+        let dx = if px < rxx {
+            rxx - px
+        } else if px > w - rxx {
+            px - (w - rxx)
+        } else {
+            0.0
+        };
+        let dy = if py < ryy {
+            ryy - py
+        } else if py > h - ryy {
+            py - (h - ryy)
+        } else {
+            0.0
+        };
+        if dx == 0.0 || dy == 0.0 {
+            true
+        } else {
+            (dx * dx) / (rxx * rxx) + (dy * dy) / (ryy * ryy) <= 1.0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_round_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        rx: f32,
+        ry: f32,
+        color: Rgba,
+    ) {
+        let sx = x0.max(0);
+        let sy = y0.max(0);
+        let ex = x1.min(self.width as i32);
+        let ey = y1.min(self.height as i32);
+        for y in sy..ey {
+            for x in sx..ex {
+                if Self::point_in_round_rect(x, y, x0, y0, x1, y1, rx, ry) {
+                    self.blend_pixel(x, y, color);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_round_rect_grad(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        rx: f32,
+        ry: f32,
+        grad: &LinearGradient,
+        parent_op: f32,
+    ) {
+        let sx = x0.max(0);
+        let sy = y0.max(0);
+        let ex = x1.min(self.width as i32);
+        let ey = y1.min(self.height as i32);
+        let span_x = (x1 - x0).max(1) as f32;
+        let span_y = (y1 - y0).max(1) as f32;
+        for y in sy..ey {
+            for x in sx..ex {
+                if Self::point_in_round_rect(x, y, x0, y0, x1, y1, rx, ry) {
+                    let t = if grad.vertical {
+                        (y - y0) as f32 / span_y
+                    } else {
+                        (x - x0) as f32 / span_x
+                    };
+                    let col = apply_opacity(grad.sample(t), parent_op);
+                    self.blend_pixel(x, y, col);
+                }
             }
         }
     }

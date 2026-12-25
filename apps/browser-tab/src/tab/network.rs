@@ -12,6 +12,7 @@ use rustic_web::{
 };
 
 use super::profile::*;
+use super::quickjs::{OriginStorageStore, run_page_scripts};
 use super::scene::{encode_browser_scene_v6, find_text_matches, page_window_title};
 use super::*;
 
@@ -74,11 +75,12 @@ pub(super) fn fetch_https_raw(
         return Err((RBusError::Invalid, String::from("unsupported_scheme")));
     }
 
+    let host_unb = String::from(parsed.host_unbracketed());
+    let host_is_ip_literal = host_unb.contains(':')
+        || (host_unb.split('.').count() == 4
+            && host_unb.split('.').all(|p| p.parse::<u8>().is_ok()));
     let mut args = vec![
-        (
-            String::from("host"),
-            Value::Str(String::from(parsed.host_unbracketed())),
-        ),
+        (String::from("host"), Value::Str(host_unb)),
         (String::from("port"), Value::U64(u64::from(parsed.port))),
         (String::from("path"), Value::Str(parsed.path_and_query)),
     ];
@@ -90,7 +92,9 @@ pub(super) fn fetch_https_raw(
             "https_post"
         }
     };
-    if let Some(pinned_ip) = ip {
+    if let Some(pinned_ip) = ip
+        && !host_is_ip_literal
+    {
         args.push((String::from("ip"), Value::Str(String::from(pinned_ip))));
     }
 
@@ -186,14 +190,10 @@ pub(super) fn load_page_with_assets(
     client_w: u32,
     page_h: u32,
     ip: Option<&str>,
+    storage: &mut OriginStorageStore,
     bus: &mut impl TabBus,
 ) -> Result<LoadedDocument, TabFailure> {
-    let mut bridge = TabFetchBridge {
-        base_url: String::from(url),
-        ip: ip.map(String::from),
-        bus,
-    };
-    let mut page = WebPage::load_with_fetcher(url, &html, client_w, page_h, Some(&mut bridge));
+    let mut page = WebPage::load_deferred_scripts(url, &html, client_w, page_h);
     let mut cached_stylesheets = Vec::new();
     for css_url in page.stylesheet_urls().into_iter().take(8) {
         if let Ok((status, bytes)) = fetch_https_raw(&css_url, ip, HttpMethod::Get, None, bus)
@@ -204,6 +204,7 @@ pub(super) fn load_page_with_assets(
             cached_stylesheets.push(css_text);
         }
     }
+    run_page_scripts(&mut page, ip, storage, bus);
     let mut cached_images = Vec::new();
 
     for raw_src in page.image_sources() {
@@ -439,6 +440,7 @@ impl TabSession {
         raw_url: &str,
         record_history: bool,
         ip: Option<&str>,
+        storage: &mut OriginStorageStore,
         bus: &mut impl TabBus,
         downloads_saved: &mut usize,
         bookmarks: &[String],
@@ -482,7 +484,8 @@ impl TabSession {
         let Ok(html) = fetch_html_document(target, ip, HttpMethod::Get, None, bus) else {
             return false;
         };
-        let Ok(doc) = load_page_with_assets(target, html, self.client_w, self.page_h(), ip, bus)
+        let Ok(doc) =
+            load_page_with_assets(target, html, self.client_w, self.page_h(), ip, storage, bus)
         else {
             return false;
         };
@@ -507,6 +510,7 @@ pub(super) struct BrowserWindow {
     pub(super) recent_history: Vec<String>,
     pub(super) downloads: Vec<DownloadEntry>,
     pub(super) home_dir: Option<String>,
+    pub(super) origin_storage: OriginStorageStore,
 }
 
 impl BrowserWindow {
@@ -516,6 +520,7 @@ impl BrowserWindow {
         recent_history: Vec<String>,
         downloads: Vec<DownloadEntry>,
         home_dir: Option<String>,
+        origin_storage: OriginStorageStore,
     ) -> Self {
         Self {
             tabs: vec![first],
@@ -524,6 +529,7 @@ impl BrowserWindow {
             recent_history,
             downloads,
             home_dir,
+            origin_storage,
         }
     }
 
@@ -674,6 +680,7 @@ pub(super) fn dispatch_submission(
     client_w: u32,
     page_h: u32,
     ip: Option<&str>,
+    storage: &mut OriginStorageStore,
     bus: &mut impl TabBus,
 ) -> Result<LoadedDocument, TabFailure> {
     let post_body = match sub.method {
@@ -688,7 +695,7 @@ pub(super) fn dispatch_submission(
         }
     };
     let html = fetch_html_document(&sub.url, ip, sub.method, post_body, bus)?;
-    load_page_with_assets(&sub.url, html, client_w, page_h, ip, bus)
+    load_page_with_assets(&sub.url, html, client_w, page_h, ip, storage, bus)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -696,6 +703,7 @@ pub(super) fn apply_click_outcome(
     outcome: ClickOutcome,
     session: &mut TabSession,
     ip: Option<&str>,
+    storage: &mut OriginStorageStore,
     bus: &mut impl TabBus,
     downloads_saved: &mut usize,
     bookmarks: &[String],
@@ -745,13 +753,15 @@ pub(super) fn apply_click_outcome(
                 session.client_w,
                 session.page_h(),
                 ip,
+                storage,
                 bus,
             )?;
             session.install_document(doc, true);
             Ok(true)
         }
         ClickOutcome::Submit(sub) => {
-            let doc = dispatch_submission(&sub, session.client_w, session.page_h(), ip, bus)?;
+            let doc =
+                dispatch_submission(&sub, session.client_w, session.page_h(), ip, storage, bus)?;
             session.install_document(doc, true);
             Ok(true)
         }

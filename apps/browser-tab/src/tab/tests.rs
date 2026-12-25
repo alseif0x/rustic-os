@@ -30,6 +30,9 @@ struct MockTabBus {
     written_files: BTreeMap<String, Vec<u8>>,
     notifications: Vec<(String, String)>,
     session_home: Option<String>,
+    js_responses: VecDeque<String>,
+    js_submitted: Vec<String>,
+    next_js_job_id: u64,
     ticks: u64,
 }
 
@@ -52,6 +55,9 @@ impl MockTabBus {
             written_files: BTreeMap::new(),
             notifications: Vec::new(),
             session_home: Some(String::from("/home/joe")),
+            js_responses: VecDeque::new(),
+            js_submitted: Vec::new(),
+            next_js_job_id: 1,
             ticks: 100,
         }
     }
@@ -291,6 +297,42 @@ impl TabBus for MockTabBus {
                     new_version: None,
                     payload: Value::Map(vec![(String::from("closed"), Value::Bool(true))]),
                     audit_seq: 7,
+                })
+            }
+            ("js", "submit_job") => {
+                if self.js_responses.is_empty() {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Unsupported),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("quickjs_unavailable")),
+                        )]),
+                        audit_seq: 8,
+                    });
+                }
+                if let Some(Value::Str(payload)) = req.arg("payload") {
+                    self.js_submitted.push(payload.clone());
+                }
+                let id = self.next_js_job_id;
+                self.next_js_job_id += 1;
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("job_id"), Value::U64(id))]),
+                    audit_seq: 8,
+                })
+            }
+            ("js", "poll_result") => {
+                let result = self.js_responses.pop_front().unwrap_or_default();
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("ready"), Value::Bool(true)),
+                        (String::from("result"), Value::Str(result)),
+                    ]),
+                    audit_seq: 9,
                 })
             }
             _ => Err(RBusError::NotFound),
@@ -1113,4 +1155,71 @@ fn m43_browser_v7_navigates_bracketed_ipv6_url_and_relative_links() {
     assert_eq!(report.final_url, "https://[fec0::2]:8443/v6/sub");
     assert!(bus.get_paths.iter().any(|p| p == "/v6"));
     assert!(bus.get_paths.iter().any(|p| p == "/v6/sub"));
+}
+
+#[test]
+fn m59_quickjs_two_phase_fetch_origin_storage_click_and_truetype_typography() {
+    let mut bus = MockTabBus::new();
+    let html = concat!(
+        "<html><head><title>M59 App</title></head><body>",
+        "<h1 style=\"font-size:32px\">Hero Title</h1>",
+        "<p id=\"out\">loading</p>",
+        "<button id=\"btn\">Run</button>",
+        "<pre>const x = 42;</pre>",
+        "<script>async function init(){ await fetch('/api/msg'); }</script>",
+        "</body></html>"
+    );
+    bus.pages
+        .insert(String::from("/app"), Value::Str(String::from(html)));
+    bus.pages.insert(
+        String::from("/api/msg"),
+        Value::Str(String::from("{\"msg\":\"from-h2\"}")),
+    );
+    // Find DOM node IDs of `#out` and `#btn` deterministically by loading a mirror DOM.
+    let mirror = WebPage::load_deferred_scripts("https://a.test:8443/app", html, 500, 300);
+    let out_id = mirror.dom().get_element_by_id("out").unwrap();
+    let btn_id = mirror.dom().get_element_by_id("btn").unwrap();
+
+    // Pass 1 asks browser-tab to prefetch `/api/msg`.
+    bus.js_responses.push_back(String::from(
+        "{\"ok\":true,\"engine\":\"quickjs-2026-06-04\",\"dom_ops\":[],\"storage\":{},\"need_fetch\":[\"/api/msg\"],\"listeners\":[],\"console\":[],\"error\":null}",
+    ));
+    // Pass 2 mutates `#out`, persists origin localStorage, and registers `#btn` click listener.
+    bus.js_responses.push_back(format!(
+        "{{\"ok\":true,\"engine\":\"quickjs-2026-06-04\",\"dom_ops\":[{{\"op\":\"set_text\",\"id\":{out_id},\"text\":\"h2-ok\"}}],\"storage\":{{\"tok\":\"alpha\"}},\"need_fetch\":[],\"listeners\":[{btn_id}],\"console\":[],\"error\":null}}"
+    ));
+    // Click pass on `#btn` updates `#out` to `clicked-alpha`.
+    bus.js_responses.push_back(format!(
+        "{{\"ok\":true,\"engine\":\"quickjs-2026-06-04\",\"dom_ops\":[{{\"op\":\"set_text\",\"id\":{out_id},\"text\":\"clicked-alpha\"}}],\"storage\":{{\"tok\":\"alpha\",\"clicks\":\"1\"}},\"need_fetch\":[],\"listeners\":[{btn_id}],\"console\":[],\"error\":null}}"
+    ));
+
+    let cfg = TabConfig::parse(
+        "url=https://a.test:8443/app mode=once probe_vfs_denied=1 user_click_id=btn",
+    )
+    .unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert!(report.vfs_denied_ok);
+    assert!(report.user_click_ok);
+    assert_eq!(report.js_engine, "quickjs-2026-06-04");
+    assert!(report.format_line().contains("js=quickjs-2026-06-04"));
+    assert!(bus.get_paths.iter().any(|p| p == "/api/msg"));
+    assert_eq!(bus.js_submitted.len(), 3);
+    assert!(bus.js_submitted[1].contains("from-h2"));
+    assert!(bus.js_submitted[2].contains("\"tok\":\"alpha\""));
+    assert!(bus.js_submitted[2].contains("\"elem_id\":\"btn\""));
+
+    // Verify rendered scene carries 3x TrueType scaled hero heading, TrueType mono `<pre>`,
+    // and QuickJS click-updated DOM text `clicked-alpha`.
+    assert!(bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("text_scaled")
+            && c.get("scale").and_then(Value::as_u64) == Some(3)
+    }));
+    assert!(bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("text_mono")
+            && c.get("text").and_then(Value::as_str) == Some("const x = 42;")
+    }));
+    assert!(bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("text")
+            && c.get("text").and_then(Value::as_str) == Some("clicked-alpha")
+    }));
 }

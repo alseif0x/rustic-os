@@ -71,6 +71,9 @@ int32_t rustic_audio_pcm_write_ch(
     int32_t flush
 );
 
+ssize_t rustic_js_claim_job(uint64_t job_id, char *out_buf, size_t cap);
+int32_t rustic_js_complete_job(uint64_t job_id, const char *result_json, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

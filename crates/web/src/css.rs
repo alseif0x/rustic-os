@@ -124,6 +124,7 @@ pub struct ComputedStyle {
     pub margin: Edges,
     pub padding: Edges,
     pub font_scale: u32,
+    pub font_mono: bool,
 }
 
 /// Compound simple CSS selector (`tag`, `.class`, `#id`, `tag.class`, `tag#id`, `*`).
@@ -503,6 +504,7 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
         margin: Edges::default(),
         padding: Edges::default(),
         font_scale: 1,
+        font_mono: false,
     };
 
     let Some(tag) = dom.tag_name(node_id) else {
@@ -666,11 +668,13 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
             style.border_color = Some(Rgba::rgb(71, 85, 105));
             style.padding = Edges::all(8);
             style.margin = Edges::symmetric(6, 0);
+            style.font_mono = true;
         }
-        "code" => {
+        "code" | "kbd" | "tt" => {
             style.display = DisplayMode::Inline;
             style.color = Rgba::rgb(180, 35, 24);
             style.bg_color = Some(Rgba::rgb(226, 232, 240));
+            style.font_mono = true;
         }
         "blockquote" => {
             style.display = DisplayMode::Block;
@@ -868,14 +872,17 @@ fn apply_declaration(
         }
         "font-size" => {
             if let Some(px) = parse_px_nonneg(raw_val) {
-                style.font_scale = if px >= 36 {
+                style.font_scale = if px >= 30 {
                     3
-                } else if px >= 24 {
+                } else if px >= 20 {
                     2
                 } else {
                     1
                 };
             }
+        }
+        "font-family" => {
+            style.font_mono = crate::typography::is_monospace_font_family(raw_val);
         }
         _ => {}
     }

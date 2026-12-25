@@ -528,6 +528,60 @@ pub(crate) mod c_abi {
         }
     }
 
+    /// Claims a QuickJS DOM worker job (`js.claim_job`) into caller buffer `out_buf`.
+    /// Returns payload byte length (excluding trailing NUL) on success, or `-1` on error.
+    ///
+    /// # Safety
+    /// `out_buf` must be writable for `cap` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_js_claim_job(
+        job_id: u64,
+        out_buf: *mut c_char,
+        cap: size_t,
+    ) -> ssize_t {
+        if out_buf.is_null() || cap < 2 {
+            set_errno(EINVAL);
+            return -1;
+        }
+        match ui::with_guest_bus(|bus| ui::js_claim_job(bus, job_id)) {
+            Ok(payload) => {
+                if payload.len() >= cap {
+                    set_errno(ENOMEM);
+                    return -1;
+                }
+                // SAFETY: Caller guarantees `out_buf` is writable for `cap > payload.len()` bytes.
+                unsafe { ui::write_c_string_buf(out_buf, cap, &payload) };
+                payload.len() as ssize_t
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// Completes a QuickJS DOM worker job (`js.complete_job`) with UTF-8 JSON `result_json`.
+    /// Returns `0` on success or `-1` on error.
+    ///
+    /// # Safety
+    /// `result_json` must be readable for `len` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_js_complete_job(
+        job_id: u64,
+        result_json: *const c_char,
+        len: size_t,
+    ) -> c_int {
+        if result_json.is_null() || len == 0 || len > 49_152 {
+            return ui::record_err(EINVAL);
+        }
+        // SAFETY: Caller guarantees `result_json` is readable for `len` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(result_json.cast::<u8>(), len) };
+        let Ok(text) = core::str::from_utf8(bytes) else {
+            return ui::record_err(EINVAL);
+        };
+        match ui::with_guest_bus(|bus| ui::js_complete_job(bus, job_id, text)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
     /// C-ABI descriptor matching `struct rustic_ui_button` in `rustic_libc.h`.
     #[repr(C)]
     pub struct CUiButton {

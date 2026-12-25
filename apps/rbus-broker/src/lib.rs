@@ -13,6 +13,7 @@ pub mod audio_client;
 pub mod branch;
 pub mod engine;
 pub mod index;
+pub mod js_ops;
 pub mod keyring;
 pub mod llm_client;
 pub mod mixer;

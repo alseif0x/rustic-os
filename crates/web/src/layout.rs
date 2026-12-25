@@ -13,6 +13,10 @@ use crate::css::{
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::image::DecodedImage;
 use crate::svg::svg_node_src;
+use crate::typography::{
+    collapse_inline_text, collect_table_cells, effective_block_text_scale, list_item_marker,
+    nonneg_u32, parse_u32_attr, split_line_chunk,
+};
 use crate::url::resolve_url;
 
 /// Character cell width in pixels (matching `crates/ui::font::GLYPH_WIDTH`).
@@ -69,6 +73,12 @@ pub enum DrawCmd {
         y: i32,
         color: Rgba,
         scale: u8,
+        text: String,
+    },
+    DrawTextMono {
+        x: i32,
+        y: i32,
+        color: Rgba,
         text: String,
     },
     DrawImage {
@@ -236,7 +246,7 @@ impl<'a> LayoutCtx<'a> {
             NodeKind::Text(raw_text) => {
                 let text = collapse_inline_text(raw_text, !inline.has_content);
                 if !text.is_empty() {
-                    self.emit_wrapped_text(&text, parent_color, inline);
+                    self.emit_wrapped_text(&text, parent_color, false, inline);
                 }
             }
             NodeKind::Element(el) => {
@@ -347,7 +357,7 @@ impl<'a> LayoutCtx<'a> {
                 NodeKind::Text(raw_text) => {
                     let text = collapse_inline_text(raw_text, !inline.has_content);
                     if !text.is_empty() {
-                        self.emit_wrapped_text(&text, style.color, inline);
+                        self.emit_wrapped_text(&text, style.color, style.font_mono, inline);
                     }
                 }
                 NodeKind::Element(el) => {
@@ -957,6 +967,12 @@ impl<'a> LayoutCtx<'a> {
                     scale,
                     text,
                 },
+                DrawCmd::DrawTextMono { x, y, color, text } => DrawCmd::DrawTextMono {
+                    x: x + dx,
+                    y: y + dy,
+                    color,
+                    text,
+                },
                 DrawCmd::DrawImage { x, y, w, h, src } => DrawCmd::DrawImage {
                     x: x + dx,
                     y: y + dy,
@@ -1500,7 +1516,7 @@ impl<'a> LayoutCtx<'a> {
         let text_y0 = box_y + style.padding.top;
         for (idx, line) in lines.into_iter().enumerate() {
             if !line.is_empty() {
-                self.result.display_list.push(DrawCmd::DrawText {
+                self.result.display_list.push(DrawCmd::DrawTextMono {
                     x: text_x,
                     y: text_y0 + (idx as i32) * (LINE_HEIGHT as i32),
                     color: style.color,
@@ -1745,10 +1761,11 @@ impl<'a> LayoutCtx<'a> {
                 )
             })
         });
-        if tag == "h1" && !has_interactive_child {
+        let text_scale = effective_block_text_scale(tag, style);
+        if text_scale > 1 && !has_interactive_child {
             let heading_text = crate::engine::collapse_ws(&self.dom.text_content(node_id));
             if !heading_text.is_empty() {
-                let scale = 2u8;
+                let scale = text_scale;
                 let char_w = CHAR_WIDTH * u32::from(scale);
                 let line_h = LINE_HEIGHT * u32::from(scale);
                 let cap_chars = (content_w / char_w).max(1) as usize;
@@ -1819,7 +1836,13 @@ impl<'a> LayoutCtx<'a> {
         next_y
     }
 
-    fn emit_wrapped_text(&mut self, text: &str, color: Rgba, inline: &mut InlineCursor) {
+    fn emit_wrapped_text(
+        &mut self,
+        text: &str,
+        color: Rgba,
+        mono: bool,
+        inline: &mut InlineCursor,
+    ) {
         let right_edge = inline.left_x + inline.avail_w as i32;
         let mut rest = text;
 
@@ -1845,12 +1868,22 @@ impl<'a> LayoutCtx<'a> {
             }
 
             let char_count = chunk.chars().count() as u32;
-            self.result.display_list.push(DrawCmd::DrawText {
-                x: inline.x,
-                y: inline.y,
-                color,
-                text: chunk.to_string(),
-            });
+            let cmd = if mono {
+                DrawCmd::DrawTextMono {
+                    x: inline.x,
+                    y: inline.y,
+                    color,
+                    text: chunk.to_string(),
+                }
+            } else {
+                DrawCmd::DrawText {
+                    x: inline.x,
+                    y: inline.y,
+                    color,
+                    text: chunk.to_string(),
+                }
+            };
+            self.result.display_list.push(cmd);
             inline.x += (char_count * CHAR_WIDTH) as i32;
             inline.has_content = true;
 
@@ -1864,87 +1897,4 @@ impl<'a> LayoutCtx<'a> {
             }
         }
     }
-}
-
-fn split_line_chunk(text: &str, max_chars: usize, at_line_start: bool) -> (&str, &str) {
-    let mut last_fit_byte = 0usize;
-    let mut last_space_byte = None;
-
-    for (count, (idx, ch)) in text.char_indices().enumerate() {
-        if count == max_chars {
-            if let Some(space_idx) = last_space_byte
-                && space_idx > 0
-            {
-                return (&text[..space_idx], &text[space_idx + 1..]);
-            }
-            if !at_line_start && text.chars().next().is_some_and(|c| c != ' ') {
-                return ("", text);
-            }
-            return (&text[..last_fit_byte], &text[last_fit_byte..]);
-        }
-        if ch == ' ' {
-            last_space_byte = Some(idx);
-        }
-        last_fit_byte = idx + ch.len_utf8();
-    }
-
-    (text, "")
-}
-
-fn collapse_inline_text(raw: &str, strip_leading_space: bool) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = strip_leading_space;
-    for ch in raw.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    out
-}
-
-fn list_item_marker(dom: &Dom, li_id: NodeId) -> String {
-    let Some(parent_id) = dom.get(li_id).and_then(|n| n.parent) else {
-        return String::from("• ");
-    };
-    if dom.tag_name(parent_id) == Some("ol")
-        && let Some(parent) = dom.get(parent_id)
-    {
-        let mut index = 1usize;
-        for &sibling in &parent.children {
-            if sibling == li_id {
-                return format!("{index}. ");
-            }
-            if dom.tag_name(sibling) == Some("li") {
-                index += 1;
-            }
-        }
-    }
-    String::from("• ")
-}
-
-fn parse_u32_attr(dom: &Dom, node_id: NodeId, name: &str) -> Option<u32> {
-    let val = dom.attr(node_id, name)?.trim();
-    let num = val.strip_suffix("px").unwrap_or(val).trim();
-    num.parse::<u32>().ok()
-}
-
-fn nonneg_u32(v: i32) -> u32 {
-    v.max(0) as u32
-}
-
-fn collect_table_cells(dom: &Dom, tr_id: NodeId) -> Vec<NodeId> {
-    let Some(tr) = dom.get(tr_id) else {
-        return Vec::new();
-    };
-    tr.children
-        .iter()
-        .copied()
-        .filter(|&cid| matches!(dom.tag_name(cid), Some("td" | "th")))
-        .collect()
 }

@@ -85,7 +85,7 @@ fn html_table_pre_code_and_blockquote_layout_cleanly() {
         .display_list
         .iter()
         .filter_map(|cmd| match cmd {
-            DrawCmd::DrawText { y, text, .. }
+            DrawCmd::DrawText { y, text, .. } | DrawCmd::DrawTextMono { y, text, .. }
                 if text.contains("fn main()") || text.contains("let x = 42;") =>
             {
                 Some((*y, text.as_str()))

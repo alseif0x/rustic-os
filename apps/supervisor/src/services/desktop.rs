@@ -65,6 +65,99 @@ pub(super) fn set_usb_mounted_status(rbus: &mut RBusStack, mounted: bool) {
     let _ = rbus.client.call(&req);
 }
 
+/// Synchronizes `/apps/qjs.elf` availability with `rbus-broker` and spawns any pending
+/// single-job QuickJS DOM bridge workers with ONLY `service:js` (`READ | WRITE`) authority.
+pub(super) fn poll_and_spawn_js_workers(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    desktop_session: Option<&mut DesktopSessionState>,
+) {
+    const QJS_ELF_PATH: &str = "/apps/qjs.elf";
+    let now = runtime::clock();
+    let should_probe = match desktop_session.as_deref() {
+        Some(ds) => match ds.js_worker_available {
+            None => true,
+            Some(false) => now.saturating_sub(ds.last_js_probe_tick) >= 100,
+            Some(true) => false,
+        },
+        None => true,
+    };
+    let available = if should_probe {
+        let present = vfs.client.stat(QJS_ELF_PATH).is_ok();
+        let prev = desktop_session
+            .as_deref()
+            .and_then(|ds| ds.js_worker_available);
+        if let Some(ds) = desktop_session {
+            ds.js_worker_available = Some(present);
+            ds.last_js_probe_tick = now;
+        }
+        if prev != Some(present) {
+            let _ = rbus.client.call(&CallRequest {
+                service: String::from("js"),
+                action: String::from("set_worker_available"),
+                resource: String::from("service:js"),
+                args: vec![(String::from("available"), Value::Bool(present))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            });
+        }
+        present
+    } else {
+        desktop_session
+            .as_deref()
+            .and_then(|ds| ds.js_worker_available)
+            .unwrap_or(false)
+    };
+    if !available {
+        return;
+    }
+
+    let js_grants = [(
+        ResourceScope::Service(String::from("js")),
+        ActionMask::READ | ActionMask::WRITE,
+        ConfirmationPolicy::None,
+    )];
+    for _ in 0..4 {
+        let Ok(resp) = rbus.client.call(&CallRequest {
+            service: String::from("js"),
+            action: String::from("poll_spawn"),
+            resource: String::from("service:js"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        }) else {
+            break;
+        };
+        let job_id = resp
+            .payload
+            .get("job_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if job_id == 0 {
+            break;
+        }
+        let child_args = format!("qjs --dom-bridge {job_id}");
+        let _ = spawn_launcher_elf(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            LauncherSpec {
+                elf_path: QJS_ELF_PATH,
+                args: &child_args,
+                grants: &js_grants,
+                admin_rbus: false,
+            },
+        );
+    }
+}
+
 pub(super) fn notify_desktop_toast(rbus: &mut RBusStack, title: &str, body: &str) {
     let req = CallRequest {
         service: String::from("ui"),
@@ -225,6 +318,7 @@ pub(super) fn poll_sys_control(
     let Ok(resp) = rbus.client.call(&req) else {
         return None;
     };
+    poll_and_spawn_js_workers(me, vfs, rbus, jobs, pending_rbus, Some(desktop_session));
     if resp.status.is_err() {
         return None;
     }

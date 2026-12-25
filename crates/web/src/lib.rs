@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod css;
 pub mod dom;
+pub mod dom_bridge;
 pub mod engine;
 pub mod error;
 pub mod forms;
@@ -25,13 +26,18 @@ mod js_json;
 pub mod layout;
 mod png;
 pub mod svg;
+pub mod typography;
 pub mod url;
+pub mod webp;
 
 pub use crate::css::{
     AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, GridTrack, JustifyContent, Rgba,
     StyleSheet, compute_style, parse_color,
 };
 pub use crate::dom::{Dom, DomNode, ElementData, NodeId, NodeKind};
+pub use crate::dom_bridge::{
+    DomBridgeResult, DomOp, apply_dom_ops, origin_key, parse_dom_bridge_result, serialize_dom_job,
+};
 pub use crate::engine::{ClickOutcome, WebPage, WebSemanticNode};
 pub use crate::error::WebError;
 pub use crate::forms::{FormSubmission, HttpMethod, accessible_label, build_form_submission};
@@ -43,3 +49,4 @@ pub use crate::layout::{
 };
 pub use crate::svg::{MAX_SVG_DIM, rasterize_svg_node, svg_node_src};
 pub use crate::url::{ParsedUrl, parse_url, percent_encode_form, resolve_url};
+pub use crate::webp::{decode_webp, is_webp};

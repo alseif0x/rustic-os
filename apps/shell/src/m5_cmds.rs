@@ -846,51 +846,46 @@ pub fn cmd_browse(
         .map_err(|_| format!("browse: supervisor refused to spawn {elf_path}"))?;
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
 
-    // 2. Grant strictly minimal `service:net` + `service:ui` scopes (zero VFS/snap/pkg/audit).
+    // 2. Grant strictly minimal `service:net`, `service:ui`, and `service:js` scopes (zero VFS/snap/pkg/audit).
     let expires = Some(rbus.clock_ticks().saturating_add(TAB_GRANT_TTL_TICKS));
-    let net_grant = GrantIssuePayload {
+    let mk_grant = |scope: ResourceScope, actions: ActionMask| GrantIssuePayload {
         subject,
-        scope: ResourceScope::service("net").expect("valid net service scope"),
-        actions: ActionMask::READ | ActionMask::WRITE,
-        autonomy: AutonomyMode::Delegated,
-        confirmation: ConfirmationPolicy::None,
-        expires_tick: expires,
-        snapshot_name: None,
-    };
-    let ui_grant = GrantIssuePayload {
-        subject,
-        scope: ResourceScope::service("ui").expect("valid ui service scope"),
-        actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+        scope,
+        actions,
         autonomy: AutonomyMode::Delegated,
         confirmation: ConfirmationPolicy::None,
         expires_tick: expires,
         snapshot_name: None,
     };
     let mut grants_res = rbus
-        .grant_issue(&net_grant)
-        .and_then(|_| rbus.grant_issue(&ui_grant));
+        .grant_issue(&mk_grant(
+            ResourceScope::service("net").expect("valid net service scope"),
+            ActionMask::READ | ActionMask::WRITE,
+        ))
+        .and_then(|_| {
+            rbus.grant_issue(&mk_grant(
+                ResourceScope::service("ui").expect("valid ui service scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ))
+        })
+        .and_then(|_| {
+            rbus.grant_issue(&mk_grant(
+                ResourceScope::service("js").expect("valid js service scope"),
+                ActionMask::READ | ActionMask::WRITE,
+            ))
+        });
     if grants_res.is_ok() && allow_downloads {
-        let session_grant = GrantIssuePayload {
-            subject,
-            scope: ResourceScope::service("session").expect("valid session service scope"),
-            actions: ActionMask::READ,
-            autonomy: AutonomyMode::Delegated,
-            confirmation: ConfirmationPolicy::None,
-            expires_tick: expires,
-            snapshot_name: None,
-        };
-        let home_grant = GrantIssuePayload {
-            subject,
-            scope: ResourceScope::workspace("/home").expect("valid /home workspace scope"),
-            actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
-            autonomy: AutonomyMode::Delegated,
-            confirmation: ConfirmationPolicy::None,
-            expires_tick: expires,
-            snapshot_name: None,
-        };
         grants_res = rbus
-            .grant_issue(&session_grant)
-            .and_then(|_| rbus.grant_issue(&home_grant));
+            .grant_issue(&mk_grant(
+                ResourceScope::service("session").expect("valid session service scope"),
+                ActionMask::READ,
+            ))
+            .and_then(|_| {
+                rbus.grant_issue(&mk_grant(
+                    ResourceScope::workspace("/home").expect("valid /home workspace scope"),
+                    ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+                ))
+            });
     }
     if let Err(err) = grants_res {
         let _ = rbus.revoke_subject(subject);
@@ -2393,8 +2388,8 @@ mod tests {
         assert_eq!(jobs.entries()[0].pid, 30);
         assert!(rbus.revoked.is_empty());
 
-        // Verify strictly minimal grants: ONLY service:net (READ|WRITE) and service:ui (R|W|C|D).
-        assert_eq!(rbus.issued.len(), 2);
+        // Verify strictly minimal grants: ONLY service:net, service:ui, and service:js.
+        assert_eq!(rbus.issued.len(), 3);
         assert_eq!(
             rbus.issued[0].scope,
             ResourceScope::Service(String::from("net"))
@@ -2408,6 +2403,11 @@ mod tests {
             rbus.issued[1].actions,
             ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE
         );
+        assert_eq!(
+            rbus.issued[2].scope,
+            ResourceScope::Service(String::from("js"))
+        );
+        assert_eq!(rbus.issued[2].actions, ActionMask::READ | ActionMask::WRITE);
 
         // Foreground mode runs with FOREGROUND|CONSOLE and immediately revokes subject grants.
         let mut out = Vec::new();
