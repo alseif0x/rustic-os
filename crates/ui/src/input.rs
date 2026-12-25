@@ -87,12 +87,15 @@ pub const KEY_KPENTER: u16 = 96;
 pub const KEY_RIGHTCTRL: u16 = 97;
 pub const KEY_SYSRQ: u16 = 99;
 pub const KEY_RIGHTALT: u16 = 100;
+pub const KEY_HOME: u16 = 102;
 pub const KEY_UP: u16 = 103;
 pub const KEY_PAGEUP: u16 = 104;
 pub const KEY_LEFT: u16 = 105;
 pub const KEY_RIGHT: u16 = 106;
+pub const KEY_END: u16 = 107;
 pub const KEY_DOWN: u16 = 108;
 pub const KEY_PAGEDOWN: u16 = 109;
+pub const KEY_DELETE: u16 = 111;
 
 /// Software pointer arrow sprite width in pixels.
 pub const CURSOR_W: u32 = 12;
@@ -197,8 +200,11 @@ pub enum KeyKind {
     Char(char),
     Enter,
     Backspace,
+    Delete,
     Tab,
     Escape,
+    Home,
+    End,
     Up,
     Down,
     Left,
@@ -306,8 +312,11 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
     match code {
         KEY_ESC => Some(KeyKind::Escape),
         KEY_BACKSPACE => Some(KeyKind::Backspace),
+        KEY_DELETE => Some(KeyKind::Delete),
         KEY_TAB => Some(KeyKind::Tab),
         KEY_ENTER | KEY_KPENTER => Some(KeyKind::Enter),
+        KEY_HOME => Some(KeyKind::Home),
+        KEY_END => Some(KeyKind::End),
         KEY_UP => Some(KeyKind::Up),
         KEY_PAGEUP => Some(KeyKind::PageUp),
         KEY_DOWN => Some(KeyKind::Down),

@@ -259,6 +259,13 @@ impl Desktop {
                                 .window(win_id)
                                 .and_then(|w| hit_test_node(&w.tree, cx, cy));
                             if let Some(node_id) = hit_node {
+                                let is_canvas_doc = self
+                                    .window(win_id)
+                                    .and_then(|w| w.tree.get(node_id))
+                                    .is_some_and(|n| {
+                                        n.role == Role::Document
+                                            && n.actions.iter().any(|a| a == "drag")
+                                    });
                                 let mut focus_updated = false;
                                 if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id)
                                     && win.tree.set_focus(node_id)
@@ -268,11 +275,26 @@ impl Desktop {
                                 if focus_updated {
                                     self.mark_clamped_dirty(win_bounds);
                                 }
+                                let click_arg = if is_canvas_doc {
+                                    self.drag = Some(DragMode::CanvasSelect {
+                                        id: win_id,
+                                        node_id,
+                                        last_cx: cx,
+                                        last_cy: cy,
+                                    });
+                                    if self.modifiers.shift {
+                                        format!("{cx},{cy},shift")
+                                    } else {
+                                        format!("{cx},{cy}")
+                                    }
+                                } else {
+                                    String::new()
+                                };
                                 outcomes.push(DesktopOutcome::Action(ActionEvent {
                                     window_id: win_id,
                                     node_id,
                                     action: String::from("click"),
-                                    arg: String::new(),
+                                    arg: click_arg,
                                 }));
                             }
                         }
@@ -458,7 +480,24 @@ impl Desktop {
                 };
                 match kind {
                     KeyKind::Tab => {
-                        if let Ok(Some(focused_id)) = self.focus_next(win_id) {
+                        let focused_doc_wants_tab = self
+                            .window(win_id)
+                            .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
+                            .is_some_and(|n| {
+                                n.role == Role::Document && n.actions.iter().any(|a| a == "key")
+                            });
+                        if focused_doc_wants_tab {
+                            let node_id = self
+                                .window(win_id)
+                                .and_then(|w| w.tree.focused_node())
+                                .unwrap_or(0);
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: win_id,
+                                node_id,
+                                action: String::from("key"),
+                                arg: String::from("Tab"),
+                            }));
+                        } else if let Ok(Some(focused_id)) = self.focus_next(win_id) {
                             outcomes.push(DesktopOutcome::Action(ActionEvent {
                                 window_id: win_id,
                                 node_id: focused_id,
@@ -654,7 +693,9 @@ impl Desktop {
                             && !self.modifiers.altgr
                             && matches!(
                                 ch,
-                                's' | 'S'
+                                'a' | 'A'
+                                    | 's'
+                                    | 'S'
                                     | 'f'
                                     | 'F'
                                     | 'w'
@@ -673,6 +714,8 @@ impl Desktop {
                                     | 'D'
                                     | 'z'
                                     | 'Z'
+                                    | 'y'
+                                    | 'Y'
                             ) =>
                     {
                         let focused = self
@@ -680,6 +723,7 @@ impl Desktop {
                             .and_then(|w| w.tree.focused_node())
                             .unwrap_or(0);
                         let shortcut = match ch.to_ascii_lowercase() {
+                            'a' => "ctrl+a",
                             's' => "ctrl+s",
                             'f' => "ctrl+f",
                             'w' => "ctrl+w",
@@ -689,6 +733,7 @@ impl Desktop {
                             'q' => "ctrl+q",
                             'd' => "ctrl+d",
                             'z' => "ctrl+z",
+                            'y' => "ctrl+y",
                             _ => "ctrl+n",
                         };
                         outcomes.push(DesktopOutcome::Action(ActionEvent {
@@ -737,6 +782,9 @@ impl Desktop {
                         }
                     }
                     KeyKind::Escape
+                    | KeyKind::Delete
+                    | KeyKind::Home
+                    | KeyKind::End
                     | KeyKind::Up
                     | KeyKind::Down
                     | KeyKind::Left
@@ -744,8 +792,11 @@ impl Desktop {
                     | KeyKind::PageUp
                     | KeyKind::PageDown
                     | KeyKind::PrintScreen => {
-                        let label = match kind {
+                        let base = match kind {
                             KeyKind::Escape => "Escape",
+                            KeyKind::Delete => "Delete",
+                            KeyKind::Home => "Home",
+                            KeyKind::End => "End",
                             KeyKind::Up => "Up",
                             KeyKind::Down => "Down",
                             KeyKind::Left => "Left",
@@ -753,6 +804,22 @@ impl Desktop {
                             KeyKind::PageUp => "PageUp",
                             KeyKind::PageDown => "PageDown",
                             _ => "",
+                        };
+                        let arg = if self.modifiers.shift
+                            && matches!(
+                                kind,
+                                KeyKind::Home
+                                    | KeyKind::End
+                                    | KeyKind::Up
+                                    | KeyKind::Down
+                                    | KeyKind::Left
+                                    | KeyKind::Right
+                                    | KeyKind::PageUp
+                                    | KeyKind::PageDown
+                            ) {
+                            format!("Shift+{base}")
+                        } else {
+                            String::from(base)
                         };
                         let node_id = self
                             .window(win_id)
@@ -762,7 +829,7 @@ impl Desktop {
                             window_id: win_id,
                             node_id,
                             action: String::from("key"),
-                            arg: String::from(label),
+                            arg,
                         }));
                     }
                 }
@@ -821,6 +888,32 @@ impl Desktop {
                         w: actual.w,
                         h: actual.h,
                     });
+                }
+            }
+            Some(DragMode::CanvasSelect {
+                id,
+                node_id,
+                last_cx,
+                last_cy,
+            }) => {
+                if let Some(win) = self.window(id) {
+                    let client = win.client_rect();
+                    let cx = px.saturating_sub(client.x).clamp(0, client.w as i32);
+                    let cy = py.saturating_sub(client.y).clamp(0, client.h as i32);
+                    if (cx - last_cx).abs() >= 4 || (cy - last_cy).abs() >= 6 {
+                        self.drag = Some(DragMode::CanvasSelect {
+                            id,
+                            node_id,
+                            last_cx: cx,
+                            last_cy: cy,
+                        });
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: id,
+                            node_id,
+                            action: String::from("drag"),
+                            arg: format!("{cx},{cy}"),
+                        }));
+                    }
                 }
             }
             None => {}
