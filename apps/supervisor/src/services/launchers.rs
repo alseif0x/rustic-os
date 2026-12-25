@@ -472,6 +472,11 @@ pub(super) fn launch_terminal_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("pty")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Workspace(String::from("/")),
             ActionMask::READ,
             ConfirmationPolicy::None,

@@ -44,6 +44,7 @@ use crate::index::WorkspaceIndex;
 use crate::llm_client::LlmBackend;
 use crate::mixer::AudioMixer;
 use crate::net_client::{NetBackend, NetCallError};
+use crate::pty::PtyManager;
 use crate::sys_ops::SysState;
 use crate::ui_client::{UiBackend, UiCallError};
 use crate::workflow::WorkflowManager;
@@ -194,6 +195,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) ntp_unix_secs: u64,
     pub(crate) app_firewall: AppFirewall,
     pub(crate) sys: SysState,
+    pub(crate) pty: PtyManager,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -234,6 +236,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ntp_unix_secs: 0,
             app_firewall: AppFirewall::new(),
             sys: SysState::new(),
+            pty: PtyManager::new(),
         }
     }
 
@@ -845,6 +848,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("audio", "play_wav") => self.exec_audio_play_wav(caller, req, tick),
             ("audio", "mix_wav") => self.exec_audio_mix_wav(caller, req, tick),
             ("audio", "wav_info") => self.exec_audio_wav_info(caller, req, tick),
+            ("pty", "open") => self.exec_pty_open(caller, req),
+            ("pty", "spawn") => self.exec_pty_spawn(caller, req),
+            ("pty", "write") => self.exec_pty_write(caller, req),
+            ("pty", "read") => self.exec_pty_read(caller, req),
+            ("pty", "resize") => self.exec_pty_resize(caller, req),
+            ("pty", "close") => self.exec_pty_close(caller, req),
+            ("pty", "info") => self.exec_pty_info(req),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
@@ -881,6 +891,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     ("ui", "poll_event") => {
                         payload.get("has_event").and_then(Value::as_bool) == Some(false)
                     }
+                    ("pty", "read") => match payload.get("data") {
+                        Some(Value::Bytes(b)) => b.is_empty(),
+                        _ => true,
+                    },
                     ("sys", "poll_control") => {
                         payload.get("has_install").and_then(Value::as_bool) == Some(false)
                             && payload
@@ -900,6 +914,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                                 .is_empty()
                             && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
                             && payload.get("kill_pid").and_then(Value::as_u64).unwrap_or(0) == 0
+                            && payload
+                                .get("pty_spawn_id")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                == 0
                     }
                     ("sys", "install_status")
                     | ("sys", "telemetry")
@@ -1125,6 +1144,11 @@ pub(super) fn resolve_scope(
         "ui" => Ok((
             ResourceScope::Service(String::from("ui")),
             String::from("service:ui"),
+            String::new(),
+        )),
+        "pty" => Ok((
+            ResourceScope::Service(String::from("pty")),
+            String::from("service:pty"),
             String::new(),
         )),
         "approval" => Ok((

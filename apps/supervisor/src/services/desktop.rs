@@ -348,6 +348,62 @@ pub(super) fn poll_sys_control(
         );
         publish_live_telemetry(rbus, jobs, desktop_session, true);
     }
+    if let Some(pty_id) = resp.payload.get("pty_spawn_id").and_then(Value::as_u64)
+        && pty_id > 0
+        && let Some(pty_elf) = resp.payload.get("pty_spawn_elf").and_then(Value::as_str)
+        && pty_elf == "/bin/edit.elf"
+        && !desktop_session.login_gate_active
+        && !query_session_locked(rbus)
+    {
+        let pty_args = resp
+            .payload
+            .get("pty_spawn_args")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cols = resp
+            .payload
+            .get("pty_spawn_cols")
+            .and_then(Value::as_u64)
+            .unwrap_or(80);
+        let rows = resp
+            .payload
+            .get("pty_spawn_rows")
+            .and_then(Value::as_u64)
+            .unwrap_or(24);
+        let (_, home, is_admin) = query_active_session(rbus);
+        let ws_scope = if is_admin { String::from("/") } else { home };
+        let child_args = if pty_args.is_empty() {
+            format!("pty={pty_id} cols={cols} rows={rows} path=/work/untitled.txt")
+        } else {
+            format!("pty={pty_id} cols={cols} rows={rows} path={pty_args}")
+        };
+        let grants = [
+            (
+                ResourceScope::Service(String::from("pty")),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::DELETE,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Workspace(ws_scope),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+                ConfirmationPolicy::None,
+            ),
+        ];
+        spawn_launcher_elf(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            LauncherSpec {
+                elf_path: "/bin/edit.elf",
+                args: &child_args,
+                grants: &grants,
+                admin_rbus: false,
+            },
+        );
+        publish_live_telemetry(rbus, jobs, desktop_session, true);
+    }
     if resp.payload.get("has_install").and_then(Value::as_bool) == Some(true)
         && let Some(plan) = resp.payload.get("plan").and_then(Value::as_str)
     {
