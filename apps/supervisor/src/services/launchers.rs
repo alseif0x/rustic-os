@@ -197,7 +197,7 @@ pub(super) fn launch_browser_app(
                 .map(String::from)
         })
         .unwrap_or_else(|| String::from("about:home"));
-    let ip_part = if url.contains("fixture.rustic.test") || url.contains("10.0.2.2") {
+    let ip_part = if url.contains(".rustic.test") || url.contains("10.0.2.2") {
         " ip=10.0.2.2"
     } else {
         ""
@@ -276,12 +276,12 @@ pub(super) fn launch_assistant_app(
                 .map(String::from)
         })
         .unwrap_or_else(|| String::from("https://fixture.rustic.test:443/v1/chat/completions"));
-    let ip_part = if url.contains("fixture.rustic.test") || url.contains("10.0.2.2") {
+    let ip_part = if url.contains(".rustic.test") || url.contains("10.0.2.2") {
         " ip=10.0.2.2"
     } else {
         ""
     };
-    let args = format!("win_x=64 win_y=52 win_w=600 win_h=430{ip_part} url={url}");
+    let args = format!("win_x=64 win_y=52 win_w=680 win_h=460{ip_part} url={url}");
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -296,6 +296,26 @@ pub(super) fn launch_assistant_app(
         (
             ResourceScope::Service(String::from("llm")),
             ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("mission")),
+            ActionMask::READ | ActionMask::SNAPSHOT,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("pkg")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("keyring")),
+            ActionMask::READ,
             ConfirmationPolicy::None,
         ),
         (

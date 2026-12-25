@@ -102,6 +102,17 @@ impl StreamState {
     }
 }
 
+/// Incremental response chunk drained from an active HTTP/2 stream (M62 SSE streaming).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H2StreamChunk {
+    /// Decoded HTTP status code once response `HEADERS` have completed.
+    pub status: Option<u16>,
+    /// Newly arrived raw `DATA` payload bytes (drained from the stream buffer).
+    pub data: Vec<u8>,
+    /// `true` once `END_STREAM` has been received for this stream.
+    pub done: bool,
+}
+
 /// Pure sans-I/O RFC 9113 HTTP/2 client session supporting concurrent multiplexed
 /// streams and persistent connection reuse over TLS 1.3 ALPN `h2`.
 #[derive(Clone, Debug)]
@@ -323,6 +334,28 @@ impl H2Client {
     /// Takes the completed response (or stream error) for `stream_id`, if ready.
     pub fn take_completed(&mut self, stream_id: u32) -> Option<Result<HttpResponse, NetError>> {
         self.completed.remove(&stream_id)
+    }
+
+    /// Drains any incrementally received response status and `DATA` chunk for `stream_id`
+    /// without waiting for `END_STREAM` (enabling real-time SSE over HTTP/2).
+    pub fn poll_stream_chunk(&mut self, stream_id: u32) -> Result<H2StreamChunk, NetError> {
+        if let Some(done_res) = self.completed.remove(&stream_id) {
+            let resp = done_res?;
+            return Ok(H2StreamChunk {
+                status: Some(resp.status),
+                data: resp.body,
+                done: true,
+            });
+        }
+        let Some(st) = self.streams.get_mut(&stream_id) else {
+            return Err(NetError::TcpClosed);
+        };
+        let data = core::mem::take(&mut st.body);
+        Ok(H2StreamChunk {
+            status: st.status,
+            data,
+            done: st.end_stream_rx,
+        })
     }
 
     /// Sends a graceful RFC 9113 `GOAWAY` (`NO_ERROR`) frame.

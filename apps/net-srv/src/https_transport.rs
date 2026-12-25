@@ -305,7 +305,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_http_request(
+    pub(crate) fn build_http_request(
         &mut self,
         method: HttpMethod,
         host: &str,
@@ -353,7 +353,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         req
     }
 
-    fn dial_tls_slot(
+    pub(crate) fn dial_tls_slot(
         &mut self,
         key: PoolKey,
         host: &str,

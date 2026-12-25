@@ -951,6 +951,106 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ]);
         Ok((None, payload, String::from("service:net")))
     }
+
+    pub(super) fn exec_net_https_stream_start(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let headers = optional_str_arg(req, "headers")?.unwrap_or("");
+        let body_bytes: Vec<u8> = match req.arg("body") {
+            Some(Value::Str(s)) => s.as_bytes().to_vec(),
+            Some(Value::Bytes(b)) => b.clone(),
+            None => Vec::new(),
+            _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_body")),
+        };
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                parse_ipv4_literal(raw.trim())
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            _ => None,
+        };
+        if !caller.is_admin
+            && let Err(reason) =
+                self.app_firewall
+                    .check_egress(caller.subject.pid, "https", host, port)
+        {
+            return Err(ExecFailure::with_detail(RBusError::Denied, reason));
+        }
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let started = net
+            .https_stream_start(HttpMethod::Post, host, ip, port, path, headers, &body_bytes)
+            .map_err(ExecFailure::from_net)?;
+        self.net_stream_owners
+            .insert(started.stream_id, caller.subject);
+
+        let payload = Value::Map(vec![
+            (
+                String::from("status"),
+                Value::U64(u64::from(started.status)),
+            ),
+            (String::from("stream_id"), Value::U64(started.stream_id)),
+            (
+                String::from("proto"),
+                Value::Str(String::from(if started.is_h2 { "h2" } else { "http/1.1" })),
+            ),
+        ]);
+        Ok((None, payload, format!("https://{host}:{port}{path}")))
+    }
+
+    pub(super) fn exec_net_https_stream_poll(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let stream_id = req
+            .arg("stream_id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "missing_stream_id"))?;
+        let Some(&owner) = self.net_stream_owners.get(&stream_id) else {
+            return Err(ExecFailure::with_detail(
+                RBusError::NotFound,
+                "unknown_stream_id",
+            ));
+        };
+        if !caller.is_admin && owner != caller.subject {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "stream_owner_mismatch",
+            ));
+        }
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let chunk = match net.https_stream_poll(stream_id) {
+            Ok(ch) => ch,
+            Err(err) => {
+                self.net_stream_owners.remove(&stream_id);
+                return Err(ExecFailure::from_net(err));
+            }
+        };
+        if chunk.done {
+            self.net_stream_owners.remove(&stream_id);
+        }
+        let chunk_str = String::from_utf8_lossy(&chunk.data).into_owned();
+        let payload = Value::Map(vec![
+            (String::from("stream_id"), Value::U64(stream_id)),
+            (String::from("bytes"), Value::U64(chunk.data.len() as u64)),
+            (String::from("chunk"), Value::Str(chunk_str)),
+            (String::from("done"), Value::Bool(chunk.done)),
+        ]);
+        Ok((None, payload, format!("stream:{stream_id}")))
+    }
 }
 
 pub(super) fn parse_protocol(raw: &str) -> Option<Protocol> {

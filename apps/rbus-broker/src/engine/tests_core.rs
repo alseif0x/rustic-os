@@ -143,6 +143,8 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "list_app_policies",
             "set_doh",
             "stats",
+            "https_stream_start",
+            "https_stream_poll",
         ]
     );
 

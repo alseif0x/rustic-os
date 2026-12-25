@@ -209,6 +209,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) pty: PtyManager,
     pub(crate) js: JsJobQueue,
     pub(crate) missions: MissionManager,
+    pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -254,6 +255,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             pty: PtyManager::new(),
             js: JsJobQueue::new(),
             missions: MissionManager::new(),
+            net_stream_owners: BTreeMap::new(),
         }
     }
 
@@ -807,6 +809,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "list_app_policies") => self.exec_net_list_app_policies(),
             ("net", "set_doh") => self.exec_net_set_doh(req),
             ("net", "stats") => self.exec_net_stats(),
+            ("net", "https_stream_start") => self.exec_net_https_stream_start(caller, req),
+            ("net", "https_stream_poll") => self.exec_net_https_stream_poll(caller, req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),
@@ -935,6 +939,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     }
                     ("js", "poll_result") => {
                         payload.get("ready").and_then(Value::as_bool) != Some(true)
+                    }
+                    ("net", "https_stream_poll") => {
+                        payload
+                            .get("chunk")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                            && payload.get("done").and_then(Value::as_bool) != Some(true)
                     }
                     ("sys", "poll_control") => {
                         payload.get("has_install").and_then(Value::as_bool) == Some(false)

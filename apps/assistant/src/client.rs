@@ -62,9 +62,12 @@ impl EndpointSpec {
     }
 }
 
-/// Structured tool invocation requested by the LLM response.
+/// Structured tool invocation requested by the LLM response across OS subsystems.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCall {
+    VfsList {
+        path: String,
+    },
     VfsRead {
         path: String,
     },
@@ -72,9 +75,29 @@ pub enum ToolCall {
         path: String,
         content: String,
     },
+    MissionStage {
+        path: String,
+        content: String,
+    },
+    MissionDelete {
+        path: String,
+    },
     UiWindows,
     UiTree {
         window_id: u64,
+    },
+    UiAction {
+        window_id: u64,
+        node_id: u64,
+        action: String,
+        arg: String,
+    },
+    SysTelemetry,
+    SysPowerInfo,
+    PkgList,
+    PkgSlots,
+    EditorOpen {
+        path: String,
     },
     SnapDiff {
         from: String,
@@ -209,8 +232,16 @@ fn parse_compact_reply(obj: &JsonValue) -> Result<AssistantReply, &'static str> 
     })
 }
 
-fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall, &'static str> {
+pub(crate) fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall, &'static str> {
     match name {
+        "vfs_list" | "vfs.list" => {
+            let raw = args
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("/work");
+            let path = normalize_workspace_path(raw).map_err(|_| "invalid_path")?;
+            Ok(ToolCall::VfsList { path })
+        }
         "vfs_read" | "vfs.read" => {
             let raw = args
                 .get("path")
@@ -234,6 +265,36 @@ fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall, &'static s
                 content: String::from(content),
             })
         }
+        "mission_stage" | "mission.step" | "mission_write" | "mission.write" => {
+            let raw = args
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing_path")?;
+            let path = normalize_workspace_path(raw).map_err(|_| "invalid_path")?;
+            let op = args
+                .get("op")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("write");
+            if op == "delete" {
+                return Ok(ToolCall::MissionDelete { path });
+            }
+            let content = args
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing_content")?;
+            Ok(ToolCall::MissionStage {
+                path,
+                content: String::from(content),
+            })
+        }
+        "mission_delete" | "mission.delete" => {
+            let raw = args
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing_path")?;
+            let path = normalize_workspace_path(raw).map_err(|_| "invalid_path")?;
+            Ok(ToolCall::MissionDelete { path })
+        }
         "ui_windows" | "ui.windows" => Ok(ToolCall::UiWindows),
         "ui_tree" | "ui.tree" => {
             let window_id = args
@@ -242,6 +303,41 @@ fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall, &'static s
                 .filter(|&id| id > 0)
                 .ok_or("missing_window_id")?;
             Ok(ToolCall::UiTree { window_id })
+        }
+        "ui_action" | "ui.action" => {
+            let window_id = args
+                .get("window_id")
+                .and_then(JsonValue::as_u64)
+                .filter(|&id| id > 0)
+                .ok_or("missing_window_id")?;
+            let node_id = args
+                .get("node_id")
+                .and_then(JsonValue::as_u64)
+                .ok_or("missing_node_id")?;
+            let action = args
+                .get("action")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing_action")?;
+            let arg = args.get("arg").and_then(JsonValue::as_str).unwrap_or("");
+            Ok(ToolCall::UiAction {
+                window_id,
+                node_id,
+                action: String::from(action),
+                arg: String::from(arg),
+            })
+        }
+        "sys_telemetry" | "sys.telemetry" => Ok(ToolCall::SysTelemetry),
+        "sys_power_info" | "sys.power_info" | "sys_power" => Ok(ToolCall::SysPowerInfo),
+        "pkg_list" | "pkg.list" => Ok(ToolCall::PkgList),
+        "pkg_slots" | "pkg.slots" => Ok(ToolCall::PkgSlots),
+        "editor_open" | "sys.open_file" => {
+            let raw = args
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing_path")?;
+            let path = normalize_workspace_path(raw).map_err(|_| "invalid_path")?;
+            Ok(ToolCall::EditorOpen { path })
         }
         "snap_diff" | "snap.diff" => {
             let from = args
