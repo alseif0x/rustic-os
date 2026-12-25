@@ -1,0 +1,810 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure `#![no_std]` RusticOS Settings GUI state machine and semantic scene renderer.
+//!
+//! Controls keyboard layout (`ui.keymap`), live Dark/Light theme (`ui.theme`),
+//! persisted timezone (`sys.set_timezone`), VirtIO/HDA audio mixer (`audio.*`),
+//! ChaCha20-Poly1305 `/vault` unlock/lock (`vfs.vault_*`), KDF account
+//! management (`session.*`), and Network & Egress Firewall policies (`net.*`)
+//! over scoped `RBus`.
+
+use alloc::{format, string::String, vec, vec::Vec};
+use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+
+pub const NODE_WINDOW: u64 = 0;
+pub const NODE_HEADING: u64 = 1;
+pub const NODE_KEYMAP_LABEL: u64 = 2;
+pub const NODE_BTN_US: u64 = 3;
+pub const NODE_BTN_ES: u64 = 4;
+pub const NODE_AUDIO_LABEL: u64 = 5;
+pub const NODE_BTN_VOL_DOWN: u64 = 6;
+pub const NODE_BTN_VOL_UP: u64 = 7;
+pub const NODE_BTN_TONE: u64 = 8;
+pub const NODE_VAULT_LABEL: u64 = 9;
+pub const NODE_VAULT_INPUT: u64 = 10;
+pub const NODE_BTN_VAULT_UNLOCK: u64 = 11;
+pub const NODE_BTN_VAULT_LOCK: u64 = 12;
+pub const NODE_STATUS: u64 = 13;
+pub const NODE_BTN_CLOSE: u64 = 14;
+pub const NODE_BTN_THEME_DARK: u64 = 15;
+pub const NODE_BTN_THEME_LIGHT: u64 = 16;
+pub const NODE_BTN_TZ_UTC: u64 = 17;
+pub const NODE_BTN_TZ_MADRID: u64 = 18;
+pub const NODE_BTN_TZ_NY: u64 = 19;
+pub const NODE_BTN_TZ_TOKYO: u64 = 20;
+pub const NODE_OLD_PASS_INPUT: u64 = 21;
+pub const NODE_NEW_PASS_INPUT: u64 = 22;
+pub const NODE_BTN_PASSWD: u64 = 23;
+pub const NODE_TAB_GENERAL: u64 = 24;
+pub const NODE_TAB_USERS: u64 = 25;
+pub const NODE_BTN_SWITCH_USER: u64 = 26;
+pub const NODE_NEW_USER_INPUT: u64 = 27;
+pub const NODE_NEW_USER_PASS_INPUT: u64 = 28;
+pub const NODE_BTN_ROLE_TOGGLE: u64 = 29;
+pub const NODE_BTN_CREATE_USER: u64 = 30;
+pub const NODE_BTN_DELETE_USER: u64 = 31;
+pub const NODE_BTN_REFRESH_USERS: u64 = 32;
+pub const NODE_BTN_LOGOUT: u64 = 33;
+pub const NODE_BTN_EJECT_USB: u64 = 34;
+pub const NODE_TAB_NETWORK: u64 = 35;
+pub const NODE_USER_ROW_BASE: u64 = 40;
+pub const MAX_VISIBLE_USERS: usize = 5;
+pub const NODE_BTN_NET_OFFLINE: u64 = 50;
+pub const NODE_BTN_NET_STRICT: u64 = 51;
+pub const NODE_BTN_NET_PUBLIC: u64 = 52;
+pub const NODE_BTN_NET_REFRESH: u64 = 53;
+pub const NODE_NET_HOST_INPUT: u64 = 54;
+pub const NODE_NET_PORT_INPUT: u64 = 55;
+pub const NODE_BTN_NET_PROTO: u64 = 56;
+pub const NODE_BTN_NET_ADD_RULE: u64 = 57;
+pub const NODE_BTN_NET_CLEAR: u64 = 58;
+pub const NODE_NET_IP_INPUT: u64 = 59;
+pub const NODE_NET_MASK_INPUT: u64 = 60;
+pub const NODE_NET_GW_INPUT: u64 = 61;
+pub const NODE_NET_DNS_INPUT: u64 = 62;
+pub const NODE_BTN_NET_APPLY_STATIC: u64 = 63;
+pub const NODE_BTN_NET_DHCP: u64 = 64;
+pub const NODE_BTN_NET_SYNC_NTP: u64 = 65;
+pub const MAX_VISIBLE_NET_RULES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Users,
+    Network,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserAccount {
+    pub username: String,
+    pub role: String,
+    pub home: String,
+}
+
+mod actions;
+mod scene;
+mod scene_tabs;
+#[cfg(test)]
+mod tests;
+
+use actions::{
+    add_net_rule, apply_static_net, clear_net_rules, create_user, delete_selected_user, eject_usb,
+    lock_vault, logout_session, play_test_tone, renew_dhcp_net, set_keymap, set_net_profile,
+    set_theme, set_timezone, set_volume, sync_ntp_clock, unlock_vault, update_password,
+};
+pub use scene::build_scene;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsConfig {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub max_idle_polls: u64,
+}
+
+impl Default for SettingsConfig {
+    fn default() -> Self {
+        Self {
+            x: 112,
+            y: 44,
+            w: 600,
+            h: 548,
+            max_idle_polls: 0,
+        }
+    }
+}
+
+impl SettingsConfig {
+    pub fn parse(raw: &str) -> Self {
+        let mut cfg = Self::default();
+        for tok in raw.split_whitespace() {
+            if let Some((k, v)) = tok.split_once('=')
+                && let Ok(n) = v.parse::<u64>()
+            {
+                match k {
+                    "win_x" => cfg.x = n,
+                    "win_y" => cfg.y = n,
+                    "win_w" => cfg.w = n.clamp(500, 1024),
+                    "win_h" => cfg.h = n.clamp(440, 740),
+                    "max_polls" => cfg.max_idle_polls = n,
+                    _ => {}
+                }
+            }
+        }
+        cfg
+    }
+}
+
+pub trait SettingsBus {
+    fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
+    fn sleep_briefly(&mut self);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsState {
+    pub active_tab: SettingsTab,
+    pub keymap: String,
+    pub theme: String,
+    pub timezone: String,
+    pub username: String,
+    pub role: String,
+    pub is_admin: bool,
+    pub home: String,
+    pub usb_mounted: bool,
+    pub audio_available: bool,
+    pub volume: u64,
+    pub tones: u64,
+    pub vault_unlocked: bool,
+    pub passphrase: String,
+    pub old_pass: String,
+    pub new_pass: String,
+    pub users: Vec<UserAccount>,
+    pub selected_user: String,
+    pub new_user_name: String,
+    pub new_user_pass: String,
+    pub new_user_role: String,
+    pub net_available: bool,
+    pub net_ip: String,
+    pub net_netmask: String,
+    pub net_gateway: String,
+    pub net_dns: String,
+    pub net_mac: String,
+    pub net_ipv6: String,
+    pub net_ipv6_global: String,
+    pub net_dhcp: bool,
+    pub net_ntp_synced: bool,
+    pub net_profile: String,
+    pub net_anchors: u64,
+    pub net_rules: Vec<String>,
+    pub net_dns_entries: u64,
+    pub net_dns_hits: u64,
+    pub net_ip_input: String,
+    pub net_mask_input: String,
+    pub net_gw_input: String,
+    pub net_dns_input: String,
+    pub net_host_input: String,
+    pub net_port_input: String,
+    pub net_proto: String,
+    pub focused_input: u64,
+    pub status_line: String,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            active_tab: SettingsTab::General,
+            keymap: String::from("us"),
+            theme: String::from("dark"),
+            timezone: String::from("UTC"),
+            username: String::from("user"),
+            role: String::from("admin"),
+            is_admin: true,
+            home: String::from("/home/user"),
+            usb_mounted: false,
+            audio_available: false,
+            volume: 80,
+            tones: 0,
+            vault_unlocked: false,
+            passphrase: String::new(),
+            old_pass: String::new(),
+            new_pass: String::new(),
+            users: Vec::new(),
+            selected_user: String::new(),
+            new_user_name: String::new(),
+            new_user_pass: String::new(),
+            new_user_role: String::from("standard"),
+            net_available: false,
+            net_ip: String::from("0.0.0.0"),
+            net_netmask: String::from("255.255.255.0"),
+            net_gateway: String::from("0.0.0.0"),
+            net_dns: String::from("0.0.0.0"),
+            net_mac: String::from("00:00:00:00:00:00"),
+            net_ipv6: String::from("fe80::"),
+            net_ipv6_global: String::new(),
+            net_dhcp: false,
+            net_ntp_synced: false,
+            net_profile: String::from("offline"),
+            net_anchors: 0,
+            net_rules: Vec::new(),
+            net_dns_entries: 0,
+            net_dns_hits: 0,
+            net_ip_input: String::new(),
+            net_mask_input: String::new(),
+            net_gw_input: String::new(),
+            net_dns_input: String::new(),
+            net_host_input: String::new(),
+            net_port_input: String::from("443"),
+            net_proto: String::from("https"),
+            focused_input: NODE_VAULT_INPUT,
+            status_line: String::from("Ready"),
+        }
+    }
+}
+
+pub(super) fn rbus_req(
+    service: &str,
+    action: &str,
+    resource: &str,
+    args: Vec<(String, Value)>,
+) -> CallRequest {
+    CallRequest {
+        service: String::from(service),
+        action: String::from(action),
+        resource: String::from(resource),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }
+}
+
+pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if let Ok(resp) = bus.call(&rbus_req("ui", "keymap", "service:ui", Vec::new()))
+        && resp.status.is_ok()
+        && let Some(km) = resp.payload.get("keymap").and_then(Value::as_str)
+    {
+        state.keymap = String::from(km);
+    }
+    if let Ok(resp) = bus.call(&rbus_req(
+        "session",
+        "status",
+        "service:session",
+        Vec::new(),
+    )) && resp.status.is_ok()
+    {
+        if let Some(t) = resp.payload.get("theme").and_then(Value::as_str) {
+            state.theme = String::from(t);
+        }
+        if let Some(tz) = resp.payload.get("timezone").and_then(Value::as_str) {
+            state.timezone = String::from(tz);
+        }
+        if let Some(u) = resp.payload.get("user").and_then(Value::as_str) {
+            state.username = String::from(u);
+        }
+        if let Some(r) = resp.payload.get("role").and_then(Value::as_str) {
+            state.role = String::from(r);
+        }
+        if let Some(a) = resp.payload.get("is_admin").and_then(Value::as_bool) {
+            state.is_admin = a;
+        }
+        if let Some(h) = resp.payload.get("home").and_then(Value::as_str) {
+            state.home = String::from(h);
+        }
+        if let Some(u) = resp.payload.get("usb_mounted").and_then(Value::as_bool) {
+            state.usb_mounted = u;
+        }
+    }
+    refresh_users(bus, state);
+    if let Ok(resp) = bus.call(&rbus_req("audio", "info", "service:audio", Vec::new()))
+        && resp.status.is_ok()
+    {
+        state.audio_available = true;
+        state.volume = resp
+            .payload
+            .get("volume")
+            .and_then(Value::as_u64)
+            .unwrap_or(80);
+        state.tones = resp
+            .payload
+            .get("tones")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+    } else {
+        state.audio_available = false;
+    }
+    if let Ok(resp) = bus.call(&rbus_req("vfs", "vault_status", "/vault", Vec::new()))
+        && resp.status.is_ok()
+    {
+        state.vault_unlocked = resp
+            .payload
+            .get("unlocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    refresh_network(bus, state);
+}
+
+pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if let Ok(resp) = bus.call(&rbus_req("net", "info", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        state.net_available = true;
+        if let Some(ip) = resp.payload.get("ip").and_then(Value::as_str) {
+            state.net_ip = String::from(ip);
+            if state.net_ip_input.is_empty() {
+                state.net_ip_input = String::from(ip);
+            }
+        }
+        if let Some(mask) = resp.payload.get("netmask").and_then(Value::as_str) {
+            state.net_netmask = String::from(mask);
+            if state.net_mask_input.is_empty() {
+                state.net_mask_input = String::from(mask);
+            }
+        } else if state.net_mask_input.is_empty() {
+            state.net_mask_input = String::from("255.255.255.0");
+        }
+        if let Some(gw) = resp.payload.get("gateway").and_then(Value::as_str) {
+            state.net_gateway = String::from(gw);
+            if state.net_gw_input.is_empty() {
+                state.net_gw_input = String::from(gw);
+            }
+        }
+        if let Some(dns) = resp.payload.get("dns").and_then(Value::as_str) {
+            state.net_dns = String::from(dns);
+            if state.net_dns_input.is_empty() {
+                state.net_dns_input = String::from(dns);
+            }
+        }
+        if let Some(mac) = resp.payload.get("mac").and_then(Value::as_str) {
+            state.net_mac = String::from(mac);
+        }
+        if let Some(ipv6) = resp.payload.get("ipv6").and_then(Value::as_str) {
+            state.net_ipv6 = String::from(ipv6);
+        }
+        state.net_ipv6_global = resp
+            .payload
+            .get("ipv6_global")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_default();
+        state.net_dhcp = resp
+            .payload
+            .get("dhcp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.net_ntp_synced = resp
+            .payload
+            .get("ntp_synced")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(p) = resp.payload.get("profile").and_then(Value::as_str) {
+            state.net_profile = String::from(p);
+        }
+        state.net_anchors = resp
+            .payload
+            .get("anchors")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+    } else {
+        state.net_available = false;
+        state.net_rules.clear();
+        state.net_dns_entries = 0;
+        state.net_dns_hits = 0;
+        return;
+    }
+
+    if let Ok(resp) = bus.call(&rbus_req("net", "list_egress", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        if let Some(p) = resp.payload.get("profile").and_then(Value::as_str) {
+            state.net_profile = String::from(p);
+        }
+        state.net_dns_entries = resp
+            .payload
+            .get("dns_cache_entries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.net_dns_hits = resp
+            .payload
+            .get("dns_cache_hits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut parsed = Vec::new();
+        if let Some(Value::List(items)) = resp.payload.get("rules") {
+            for item in items {
+                if let Some(line) = item.as_str() {
+                    parsed.push(String::from(line));
+                }
+            }
+        }
+        state.net_rules = parsed;
+    }
+}
+
+pub fn refresh_users(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let Ok(resp) = bus.call(&rbus_req("session", "users", "service:session", Vec::new())) else {
+        return;
+    };
+    if resp.status.is_err() {
+        return;
+    }
+    let mut parsed = Vec::new();
+    if let Some(Value::List(items)) = resp.payload.get("users") {
+        for item in items {
+            if let Some(u) = item.get("username").and_then(Value::as_str) {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("admin");
+                let home = item
+                    .get("home")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/home/user");
+                parsed.push(UserAccount {
+                    username: String::from(u),
+                    role: String::from(role),
+                    home: String::from(home),
+                });
+            }
+        }
+    }
+    if !parsed.is_empty() {
+        state.users = parsed;
+        if state.selected_user.is_empty()
+            || !state
+                .users
+                .iter()
+                .any(|u| u.username == state.selected_user)
+        {
+            state.selected_user = state
+                .users
+                .iter()
+                .find(|u| u.username != state.username)
+                .or_else(|| state.users.first())
+                .map(|u| u.username.clone())
+                .unwrap_or_default();
+        }
+    }
+}
+
+pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &'static str> {
+    let open = bus
+        .call(&rbus_req(
+            "ui",
+            "open",
+            "service:ui",
+            vec![
+                (
+                    String::from("title"),
+                    Value::Str(String::from("RusticOS Settings")),
+                ),
+                (String::from("x"), Value::U64(cfg.x)),
+                (String::from("y"), Value::U64(cfg.y)),
+                (String::from("w"), Value::U64(cfg.w)),
+                (String::from("h"), Value::U64(cfg.h)),
+            ],
+        ))
+        .map_err(|_| "open_failed")?;
+    if open.status.is_err() {
+        return Err("open_denied");
+    }
+    let window_id = open
+        .payload
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .ok_or("missing_window_id")?;
+
+    let mut w = cfg.w;
+    let mut h = cfg.h;
+    let mut state = SettingsState::default();
+    refresh_state(bus, &mut state);
+    push_scene(bus, window_id, &state, w, h)?;
+
+    let mut idle_polls = 0u64;
+    loop {
+        let mut handled_any = false;
+        let mut should_close = false;
+        for _ in 0..32 {
+            let poll = bus
+                .call(&rbus_req(
+                    "ui",
+                    "poll_event",
+                    "service:ui",
+                    vec![(String::from("window_id"), Value::U64(window_id))],
+                ))
+                .map_err(|_| "poll_failed")?;
+            if poll.status.is_err() {
+                should_close = true;
+                break;
+            }
+            let has_event = poll
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
+                break;
+            }
+            handled_any = true;
+            idle_polls = 0;
+
+            let node_id = poll
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let action = poll
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arg = poll
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            if action == "close" || (node_id == NODE_BTN_CLOSE && action == "click") {
+                let _ = bus.call(&rbus_req(
+                    "ui",
+                    "close",
+                    "service:ui",
+                    vec![(String::from("window_id"), Value::U64(window_id))],
+                ));
+                should_close = true;
+                break;
+            }
+
+            match (node_id, action) {
+                (_, "resize") => {
+                    if let Some((rw, rh)) = arg.split_once('x')
+                        && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
+                    {
+                        w = nw.clamp(500, 1024);
+                        h = nh.clamp(440, 740);
+                    }
+                }
+                (NODE_BTN_US, "click") => set_keymap(bus, &mut state, "us"),
+                (NODE_BTN_ES, "click") => set_keymap(bus, &mut state, "es"),
+                (NODE_BTN_THEME_DARK, "click") => set_theme(bus, &mut state, "dark"),
+                (NODE_BTN_THEME_LIGHT, "click") => set_theme(bus, &mut state, "light"),
+                (NODE_BTN_TZ_UTC, "click") => set_timezone(bus, &mut state, "UTC", "0"),
+                (NODE_BTN_TZ_MADRID, "click") => {
+                    set_timezone(bus, &mut state, "Europe/Madrid", "60")
+                }
+                (NODE_BTN_TZ_NY, "click") => {
+                    set_timezone(bus, &mut state, "America/New_York", "-300")
+                }
+                (NODE_BTN_TZ_TOKYO, "click") => set_timezone(bus, &mut state, "Asia/Tokyo", "540"),
+                (NODE_BTN_VOL_DOWN, "click") => {
+                    let next = state.volume.saturating_sub(10);
+                    set_volume(bus, &mut state, next);
+                }
+                (NODE_BTN_VOL_UP, "click") => {
+                    let next = (state.volume + 10).min(100);
+                    set_volume(bus, &mut state, next);
+                }
+                (NODE_BTN_TONE, "click") => play_test_tone(bus, &mut state),
+                (NODE_VAULT_INPUT, "focus" | "click") => state.focused_input = NODE_VAULT_INPUT,
+                (NODE_VAULT_INPUT, "set_value") => {
+                    state.focused_input = NODE_VAULT_INPUT;
+                    state.passphrase = String::from(arg);
+                }
+                (NODE_VAULT_INPUT, "submit") | (NODE_BTN_VAULT_UNLOCK, "click") => {
+                    unlock_vault(bus, &mut state);
+                }
+                (NODE_BTN_VAULT_LOCK, "click") => lock_vault(bus, &mut state),
+                (NODE_OLD_PASS_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_OLD_PASS_INPUT
+                }
+                (NODE_OLD_PASS_INPUT, "set_value") => {
+                    state.focused_input = NODE_OLD_PASS_INPUT;
+                    state.old_pass = String::from(arg);
+                }
+                (NODE_OLD_PASS_INPUT, "submit") => state.focused_input = NODE_NEW_PASS_INPUT,
+                (NODE_NEW_PASS_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NEW_PASS_INPUT
+                }
+                (NODE_NEW_PASS_INPUT, "set_value") => {
+                    state.focused_input = NODE_NEW_PASS_INPUT;
+                    state.new_pass = String::from(arg);
+                }
+                (NODE_NEW_PASS_INPUT, "submit") | (NODE_BTN_PASSWD, "click") => {
+                    update_password(bus, &mut state);
+                }
+                (NODE_TAB_GENERAL, "click") => {
+                    state.active_tab = SettingsTab::General;
+                }
+                (NODE_TAB_USERS, "click") => {
+                    state.active_tab = SettingsTab::Users;
+                    state.focused_input = NODE_NEW_USER_INPUT;
+                    refresh_state(bus, &mut state);
+                }
+                (NODE_TAB_NETWORK, "click") => {
+                    state.active_tab = SettingsTab::Network;
+                    state.focused_input = NODE_NET_HOST_INPUT;
+                    refresh_network(bus, &mut state);
+                }
+                (NODE_BTN_NET_OFFLINE, "click") => set_net_profile(bus, &mut state, "offline"),
+                (NODE_BTN_NET_STRICT, "click") => set_net_profile(bus, &mut state, "strict"),
+                (NODE_BTN_NET_PUBLIC, "click") => set_net_profile(bus, &mut state, "public_web"),
+                (NODE_BTN_NET_REFRESH, "click") => {
+                    refresh_network(bus, &mut state);
+                    state.status_line =
+                        String::from("Refreshed network interface and firewall rules");
+                }
+                (NODE_NET_HOST_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NET_HOST_INPUT;
+                }
+                (NODE_NET_HOST_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_HOST_INPUT;
+                    state.net_host_input = String::from(arg);
+                }
+                (NODE_NET_HOST_INPUT, "submit") => {
+                    state.focused_input = NODE_NET_PORT_INPUT;
+                }
+                (NODE_NET_PORT_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NET_PORT_INPUT;
+                }
+                (NODE_NET_PORT_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_PORT_INPUT;
+                    state.net_port_input = String::from(arg);
+                }
+                (NODE_BTN_NET_PROTO, "click") => {
+                    state.net_proto = match state.net_proto.as_str() {
+                        "https" => String::from("tcp"),
+                        "tcp" => String::from("udp"),
+                        _ => String::from("https"),
+                    };
+                    state.status_line = format!("Rule protocol set to {}", state.net_proto);
+                }
+                (NODE_NET_PORT_INPUT, "submit") | (NODE_BTN_NET_ADD_RULE, "click") => {
+                    add_net_rule(bus, &mut state);
+                }
+                (NODE_BTN_NET_CLEAR, "click") => {
+                    clear_net_rules(bus, &mut state);
+                }
+                (NODE_NET_IP_INPUT, "focus" | "click") => state.focused_input = NODE_NET_IP_INPUT,
+                (NODE_NET_IP_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_IP_INPUT;
+                    state.net_ip_input = String::from(arg);
+                }
+                (NODE_NET_IP_INPUT, "submit") => state.focused_input = NODE_NET_MASK_INPUT,
+                (NODE_NET_MASK_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NET_MASK_INPUT
+                }
+                (NODE_NET_MASK_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_MASK_INPUT;
+                    state.net_mask_input = String::from(arg);
+                }
+                (NODE_NET_MASK_INPUT, "submit") => state.focused_input = NODE_NET_GW_INPUT,
+                (NODE_NET_GW_INPUT, "focus" | "click") => state.focused_input = NODE_NET_GW_INPUT,
+                (NODE_NET_GW_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_GW_INPUT;
+                    state.net_gw_input = String::from(arg);
+                }
+                (NODE_NET_GW_INPUT, "submit") => state.focused_input = NODE_NET_DNS_INPUT,
+                (NODE_NET_DNS_INPUT, "focus" | "click") => state.focused_input = NODE_NET_DNS_INPUT,
+                (NODE_NET_DNS_INPUT, "set_value") => {
+                    state.focused_input = NODE_NET_DNS_INPUT;
+                    state.net_dns_input = String::from(arg);
+                }
+                (NODE_NET_DNS_INPUT, "submit") | (NODE_BTN_NET_APPLY_STATIC, "click") => {
+                    apply_static_net(bus, &mut state);
+                }
+                (NODE_BTN_NET_DHCP, "click") => {
+                    renew_dhcp_net(bus, &mut state);
+                }
+                (NODE_BTN_NET_SYNC_NTP, "click") => {
+                    sync_ntp_clock(bus, &mut state);
+                }
+                (NODE_BTN_SWITCH_USER, "click") | (NODE_BTN_LOGOUT, "click") => {
+                    if logout_session(bus, &mut state) {
+                        let _ = bus.call(&rbus_req(
+                            "ui",
+                            "close",
+                            "service:ui",
+                            vec![(String::from("window_id"), Value::U64(window_id))],
+                        ));
+                        should_close = true;
+                        break;
+                    }
+                }
+                (NODE_NEW_USER_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NEW_USER_INPUT;
+                }
+                (NODE_NEW_USER_INPUT, "set_value") => {
+                    state.focused_input = NODE_NEW_USER_INPUT;
+                    state.new_user_name = String::from(arg);
+                }
+                (NODE_NEW_USER_INPUT, "submit") => {
+                    state.focused_input = NODE_NEW_USER_PASS_INPUT;
+                }
+                (NODE_NEW_USER_PASS_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_NEW_USER_PASS_INPUT;
+                }
+                (NODE_NEW_USER_PASS_INPUT, "set_value") => {
+                    state.focused_input = NODE_NEW_USER_PASS_INPUT;
+                    state.new_user_pass = String::from(arg);
+                }
+                (NODE_BTN_ROLE_TOGGLE, "click") => {
+                    state.new_user_role = if state.new_user_role == "admin" {
+                        String::from("standard")
+                    } else {
+                        String::from("admin")
+                    };
+                    state.status_line = format!("New user role set to {}", state.new_user_role);
+                }
+                (NODE_NEW_USER_PASS_INPUT, "submit") | (NODE_BTN_CREATE_USER, "click") => {
+                    create_user(bus, &mut state);
+                }
+                (NODE_BTN_DELETE_USER, "click") => {
+                    delete_selected_user(bus, &mut state);
+                }
+                (NODE_BTN_REFRESH_USERS, "click") => {
+                    refresh_state(bus, &mut state);
+                    state.status_line = String::from("Refreshed users and device state");
+                }
+                (NODE_BTN_EJECT_USB, "click") => {
+                    eject_usb(bus, &mut state);
+                }
+                (id, "click")
+                    if (NODE_USER_ROW_BASE..NODE_USER_ROW_BASE + MAX_VISIBLE_USERS as u64)
+                        .contains(&id) =>
+                {
+                    let idx = (id - NODE_USER_ROW_BASE) as usize;
+                    if let Some(acct) = state.users.get(idx) {
+                        state.selected_user = acct.username.clone();
+                        state.status_line = format!("Selected {} ({})", acct.username, acct.role);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if should_close {
+            break;
+        }
+        if handled_any {
+            push_scene(bus, window_id, &state, w, h)?;
+            continue;
+        }
+
+        idle_polls += 1;
+        if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
+            let _ = bus.call(&rbus_req(
+                "ui",
+                "close",
+                "service:ui",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            ));
+            break;
+        }
+        bus.sleep_briefly();
+    }
+
+    Ok(())
+}
+
+fn push_scene(
+    bus: &mut impl SettingsBus,
+    window_id: u64,
+    state: &SettingsState,
+    w: u64,
+    h: u64,
+) -> Result<(), &'static str> {
+    let (nodes, cmds) = build_scene(state, w, h);
+    let resp = bus
+        .call(&rbus_req(
+            "ui",
+            "set_scene",
+            "service:ui",
+            vec![
+                (String::from("window_id"), Value::U64(window_id)),
+                (String::from("nodes"), Value::List(nodes)),
+                (String::from("cmds"), Value::List(cmds)),
+            ],
+        ))
+        .map_err(|_| "scene_failed")?;
+    if resp.status.is_err() {
+        return Err("scene_denied");
+    }
+    Ok(())
+}

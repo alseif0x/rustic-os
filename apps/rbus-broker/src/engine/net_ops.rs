@@ -1,0 +1,979 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `net.*` DNS, dual-stack IPv4/IPv6 HTTPS, WebSocket, SNTP, and per-app egress firewall handlers.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rustic_net::{HttpMethod, Protocol};
+use rustic_rbus::{CallRequest, RBusError, Value};
+
+use crate::app_firewall::AppEgressMode;
+use crate::net_client::{HttpsResult, NetBackend};
+
+use super::*;
+
+impl<F: BrokerFs> BrokerEngine<F> {
+    pub(super) fn exec_net_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let info = net.info().map_err(ExecFailure::from_net)?;
+        let v6_info = net.ipv6_info().unwrap_or_default();
+        let (v6_global, v6_gw) = (v6_info.global, v6_info.gateway);
+        let mac_str = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]
+        );
+        let fmt_ip = |ip: [u8; 4]| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+        let ipv6_ll =
+            rustic_net::ipv6::format_ipv6(rustic_net::ipv6::link_local_from_mac(info.mac));
+        let ipv6_global_str = v6_global
+            .map(rustic_net::ipv6::format_ipv6)
+            .unwrap_or_default();
+        let ipv6_gw_str = v6_gw.map(rustic_net::ipv6::format_ipv6).unwrap_or_default();
+        let payload = Value::Map(vec![
+            (String::from("mac"), Value::Str(mac_str)),
+            (String::from("ip"), Value::Str(fmt_ip(info.ip))),
+            (String::from("netmask"), Value::Str(fmt_ip(info.netmask))),
+            (String::from("gateway"), Value::Str(fmt_ip(info.gateway))),
+            (String::from("dns"), Value::Str(fmt_ip(info.dns_server))),
+            (String::from("ipv6"), Value::Str(ipv6_ll)),
+            (String::from("ipv6_global"), Value::Str(ipv6_global_str)),
+            (String::from("ipv6_gateway"), Value::Str(ipv6_gw_str)),
+            (String::from("rules"), Value::U64(info.rules)),
+            (String::from("anchors"), Value::U64(info.anchors)),
+            (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
+            (
+                String::from("profile"),
+                Value::Str(self.net_profile.clone()),
+            ),
+            (String::from("ntp_synced"), Value::Bool(self.ntp_synced)),
+            (
+                String::from("ntp_offset_secs"),
+                Value::Str(format!("{}", self.ntp_offset_secs)),
+            ),
+            (
+                String::from("ntp_unix_secs"),
+                Value::U64(self.ntp_unix_secs),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn exec_net_load_trust(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let ca_raw = optional_str_arg(req, "ca_path")?.unwrap_or(DEFAULT_SSL_CA_PATH);
+        let epoch_opt = optional_str_arg(req, "epoch_path")?;
+        let ca_path = normalize_workspace_path(ca_raw)
+            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+
+        let ca_der = self
+            .fs
+            .read_file(&ca_path)
+            .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "missing_ca_der"))?;
+
+        // When `epoch_path == "rtc"`, pass `epoch = 0` so `net-srv` validates X.509
+        // timestamps directly against the live hardware CMOS/RTC wall-clock (`WALL_NS`).
+        // When `epoch_path` is omitted, read `/etc/ssl/epoch.txt` if present, or fall back
+        // to live hardware CMOS/RTC (`0`) if no static epoch file exists.
+        let epoch = match epoch_opt {
+            Some("rtc") => 0u64,
+            Some(explicit) => {
+                let epoch_path = normalize_workspace_path(explicit)
+                    .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
+                let epoch_bytes = self
+                    .fs
+                    .read_file(&epoch_path)
+                    .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "missing_epoch"))?;
+                let epoch_str = core::str::from_utf8(&epoch_bytes)
+                    .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
+                    .trim();
+                epoch_str
+                    .parse::<u64>()
+                    .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
+            }
+            None => match self.fs.read_file(DEFAULT_SSL_EPOCH_PATH) {
+                Ok(epoch_bytes) => {
+                    let epoch_str = core::str::from_utf8(&epoch_bytes)
+                        .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch"))?
+                        .trim();
+                    epoch_str.parse::<u64>().map_err(|_| {
+                        ExecFailure::with_detail(RBusError::Invalid, "invalid_epoch")
+                    })?
+                }
+                Err(VfsError::NotFound) => 0u64,
+                Err(err) => {
+                    return Err(ExecFailure::with_detail(
+                        map_vfs_error(err),
+                        "missing_epoch",
+                    ));
+                }
+            },
+        };
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let (ca_bytes, installed_epoch) = net
+            .set_trust(&ca_der, epoch)
+            .map_err(ExecFailure::from_net)?;
+
+        let payload = Value::Map(vec![
+            (String::from("epoch"), Value::U64(installed_epoch)),
+            (String::from("ca_bytes"), Value::U64(ca_bytes)),
+            (String::from("rtc"), Value::Bool(epoch == 0)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn exec_net_allow_egress(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = optional_str_arg(req, "host")?.map(|h| {
+            h.strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h)
+        });
+        let proto_str = require_str_arg(req, "protocol")?;
+        let protocol = parse_protocol(proto_str)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_protocol"))?;
+        let port = require_port_arg(req, "port")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        if host.is_none() && ip.is_none() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "missing_target",
+            ));
+        }
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let rules = net
+            .allow_egress(host, protocol, port, ip)
+            .map_err(ExecFailure::from_net)?;
+        if self.net_profile == "offline" {
+            self.net_profile = String::from("custom");
+        }
+
+        let payload = Value::Map(vec![
+            (String::from("allowed"), Value::Bool(true)),
+            (String::from("rules"), Value::U64(rules)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn exec_net_clear_egress(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        net.clear_egress().map_err(ExecFailure::from_net)?;
+        self.net_profile = String::from("offline");
+        let payload = Value::Map(vec![(String::from("cleared"), Value::Bool(true))]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn exec_net_list_egress(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let listed = net.list_egress().map_err(ExecFailure::from_net)?;
+        let count = listed.rules.len() as u64;
+        let rules_val = Value::List(listed.rules.into_iter().map(Value::Str).collect());
+        let payload = Value::Map(vec![
+            (
+                String::from("profile"),
+                Value::Str(self.net_profile.clone()),
+            ),
+            (String::from("count"), Value::U64(count)),
+            (String::from("rules"), rules_val),
+            (
+                String::from("dns_cache_entries"),
+                Value::U64(listed.dns_cache_entries),
+            ),
+            (
+                String::from("dns_cache_hits"),
+                Value::U64(listed.dns_cache_hits),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn update_net_config_file(&mut self, updates: &[(&str, &str)]) {
+        let _ = self.fs.mkdir("/etc");
+        let _ = self.fs.mkdir("/etc/net");
+        let existing = self
+            .fs
+            .read_file("/etc/net/config.cfg")
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default();
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for line in existing.lines().map(str::trim) {
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    entries.push((String::from(key), String::from(v.trim())));
+                }
+            }
+        }
+        for &(k, v) in updates {
+            if let Some(slot) = entries.iter_mut().find(|(ek, _)| ek == k) {
+                slot.1 = String::from(v);
+            } else {
+                entries.push((String::from(k), String::from(v)));
+            }
+        }
+        let mut out = String::new();
+        for (k, v) in entries {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+        let _ = self
+            .fs
+            .write_file("/etc/net/config.cfg", out.as_bytes(), false);
+    }
+
+    pub(super) fn exec_net_set_profile(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let profile = require_str_arg(req, "profile")?.trim();
+        if !matches!(profile, "offline" | "strict" | "public_web") {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_net_profile",
+            ));
+        }
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let dns_ip = net
+            .info()
+            .map(|i| i.dns_server)
+            .unwrap_or(DEFAULT_DNS_SERVER_IP);
+        net.clear_egress().map_err(ExecFailure::from_net)?;
+        let mut rule_count = 0u64;
+        if matches!(profile, "strict" | "public_web") {
+            if dns_ip != [0, 0, 0, 0] {
+                rule_count = net
+                    .allow_egress(None, Protocol::Udp, 53, Some(dns_ip))
+                    .map_err(ExecFailure::from_net)?;
+            }
+            if dns_ip != DEFAULT_DNS_SERVER_IP {
+                rule_count = net
+                    .allow_egress(None, Protocol::Udp, 53, Some(DEFAULT_DNS_SERVER_IP))
+                    .map_err(ExecFailure::from_net)?;
+            }
+        }
+        if profile == "public_web" {
+            let _ = net
+                .allow_egress(Some("*"), Protocol::Https, 443, None)
+                .map_err(ExecFailure::from_net)?;
+            rule_count = net
+                .allow_egress(Some("*"), Protocol::Udp, 123, None)
+                .map_err(ExecFailure::from_net)?;
+        }
+        self.net_profile = String::from(profile);
+        let persisted_profile = if profile == "public_web" {
+            "public_dhcp"
+        } else {
+            profile
+        };
+        self.update_net_config_file(&[("profile", persisted_profile)]);
+        let payload = Value::Map(vec![
+            (String::from("profile"), Value::Str(String::from(profile))),
+            (String::from("rules"), Value::U64(rule_count)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn exec_net_set_static(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let ip_raw = require_str_arg(req, "ip")?.trim();
+        let mask_raw = require_str_arg(req, "netmask")?.trim();
+        let gw_raw = require_str_arg(req, "gateway")?.trim();
+        let dns_raw = require_str_arg(req, "dns")?.trim();
+        let ntp_opt = optional_str_arg(req, "ntp_server")?.map(str::trim);
+
+        let ip = parse_ipv4_literal(ip_raw)
+            .filter(|&a| a != [0, 0, 0, 0])
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?;
+        let netmask = parse_ipv4_literal(mask_raw)
+            .filter(|&a| a != [0, 0, 0, 0])
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_netmask"))?;
+        let gateway = parse_ipv4_literal(gw_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_gateway"))?;
+        let dns = parse_ipv4_literal(dns_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_dns"))?;
+        if let Some(ntp_s) = ntp_opt
+            && !ntp_s.is_empty()
+            && parse_ipv4_literal(ntp_s).is_none()
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_ntp_server",
+            ));
+        }
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let info = net
+            .set_static(ip, netmask, gateway, dns)
+            .map_err(ExecFailure::from_net)?;
+        if matches!(self.net_profile.as_str(), "strict" | "public_web") && dns != [0, 0, 0, 0] {
+            let _ = net.allow_egress(None, Protocol::Udp, 53, Some(dns));
+        }
+
+        let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+        let ip_s = fmt_ip(info.ip);
+        let mask_s = fmt_ip(info.netmask);
+        let gw_s = fmt_ip(info.gateway);
+        let dns_s = fmt_ip(info.dns_server);
+        let mut updates: Vec<(&str, &str)> = vec![
+            ("mode", "static"),
+            ("ip", ip_s.as_str()),
+            ("netmask", mask_s.as_str()),
+            ("gateway", gw_s.as_str()),
+            ("dns", dns_s.as_str()),
+        ];
+        if let Some(ntp_s) = ntp_opt
+            && !ntp_s.is_empty()
+        {
+            updates.push(("ntp_server", ntp_s));
+        }
+        self.update_net_config_file(&updates);
+
+        let payload = Value::Map(vec![
+            (String::from("mode"), Value::Str(String::from("static"))),
+            (String::from("ip"), Value::Str(ip_s)),
+            (String::from("netmask"), Value::Str(mask_s)),
+            (String::from("gateway"), Value::Str(gw_s)),
+            (String::from("dns"), Value::Str(dns_s)),
+            (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn exec_net_dhcp(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let info = net.dhcp_renew().map_err(ExecFailure::from_net)?;
+        self.update_net_config_file(&[("mode", "dhcp")]);
+        let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+        let payload = Value::Map(vec![
+            (String::from("mode"), Value::Str(String::from("dhcp"))),
+            (String::from("ip"), Value::Str(fmt_ip(info.ip))),
+            (String::from("netmask"), Value::Str(fmt_ip(info.netmask))),
+            (String::from("gateway"), Value::Str(fmt_ip(info.gateway))),
+            (String::from("dns"), Value::Str(fmt_ip(info.dns_server))),
+            (String::from("dhcp"), Value::Bool(info.dhcp_acquired)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn check_app_egress(
+        &mut self,
+        caller: CallerContext,
+        proto: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<(), ExecFailure> {
+        if caller.is_admin {
+            return Ok(());
+        }
+        self.app_firewall
+            .check_egress(caller.subject.pid, proto, host, port)
+            .map_err(|detail| ExecFailure::with_detail(RBusError::Denied, detail))
+    }
+
+    pub(super) fn exec_net_set_app_policy(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let target = require_str_arg(req, "target")?.trim();
+        let policy = require_str_arg(req, "policy")?.trim();
+        let role_arg = optional_str_arg(req, "role")?.map(str::trim);
+        let host_arg = optional_str_arg(req, "host")?.map(str::trim);
+        let port_arg = match req.arg("port") {
+            None | Some(Value::Null) => 0u16,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port")),
+        };
+
+        let result = match policy {
+            "clear" => self.app_firewall.clear_target(target),
+            "bind_role" => {
+                let pid = target
+                    .parse::<u64>()
+                    .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
+                let role = role_arg
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "missing_role"))?;
+                self.app_firewall.bind_pid_role(pid, role)
+            }
+            "deny" | "allow_web" | "allow_host" => {
+                let mode = match policy {
+                    "deny" => AppEgressMode::Deny,
+                    "allow_web" => AppEgressMode::AllowWeb,
+                    "allow_host" => {
+                        let host = host_arg.filter(|h| !h.is_empty()).ok_or_else(|| {
+                            ExecFailure::with_detail(RBusError::Invalid, "missing_host")
+                        })?;
+                        AppEgressMode::AllowHost {
+                            host: String::from(host),
+                            port: port_arg,
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if let Ok(pid) = target.parse::<u64>() {
+                    if let Some(r) = role_arg.filter(|s| !s.is_empty()) {
+                        let _ = self.app_firewall.bind_pid_role(pid, r);
+                    }
+                    self.app_firewall.set_pid_policy(pid, mode)
+                } else {
+                    self.app_firewall.set_role_policy(target, mode)
+                }
+            }
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_app_policy",
+                ));
+            }
+        };
+        result.map_err(|detail| ExecFailure::with_detail(RBusError::Invalid, detail))?;
+
+        let payload = Value::Map(vec![
+            (String::from("ok"), Value::Bool(true)),
+            (String::from("target"), Value::Str(String::from(target))),
+            (String::from("policy"), Value::Str(String::from(policy))),
+        ]);
+        Ok((None, payload, format!("app_policy:{target}")))
+    }
+
+    pub(super) fn exec_net_list_app_policies(&self) -> Result<ExecSuccess, ExecFailure> {
+        let items: Vec<Value> = self
+            .app_firewall
+            .snapshot()
+            .into_iter()
+            .map(|row| {
+                Value::Map(vec![
+                    (String::from("target"), Value::Str(row.target)),
+                    (String::from("kind"), Value::Str(String::from(row.kind))),
+                    (String::from("role"), Value::Str(row.role)),
+                    (String::from("policy"), Value::Str(String::from(row.policy))),
+                    (String::from("host"), Value::Str(row.host)),
+                    (String::from("port"), Value::U64(u64::from(row.port))),
+                    (String::from("allowed"), Value::U64(row.allowed)),
+                    (String::from("blocked"), Value::U64(row.blocked)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            (String::from("count"), Value::U64(items.len() as u64)),
+            (
+                String::from("total_allowed"),
+                Value::U64(self.app_firewall.total_allowed()),
+            ),
+            (
+                String::from("total_blocked"),
+                Value::U64(self.app_firewall.total_blocked()),
+            ),
+            (String::from("policies"), Value::List(items)),
+        ]);
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    pub(super) fn exec_net_dns(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let server_port = match req.arg("server_port") {
+            None | Some(Value::Null) => 53u16,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .ok()
+                .filter(|&v| v != 0)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port"));
+            }
+        };
+        let explicit_ip = match optional_str_arg(req, "server_ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        self.check_app_egress(caller, "dns", host, server_port)?;
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let server_ip = match explicit_ip {
+            Some(ip) => ip,
+            None if server_port != 53 => DEFAULT_DNS_SERVER_IP,
+            None => net
+                .info()
+                .ok()
+                .map(|i| i.dns_server)
+                .filter(|&ip| ip != [0, 0, 0, 0])
+                .unwrap_or(DEFAULT_DNS_SERVER_IP),
+        };
+        let ip = net
+            .dns_resolve(host, server_ip, server_port)
+            .map_err(ExecFailure::from_net)?;
+        let ip_str = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+        let payload = Value::Map(vec![
+            (String::from("host"), Value::Str(String::from(host))),
+            (String::from("ip"), Value::Str(ip_str)),
+        ]);
+        Ok((None, payload, String::from(host)))
+    }
+
+    pub(super) fn exec_net_dns_aaaa(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let server_port = match req.arg("server_port") {
+            None | Some(Value::Null) => 53u16,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .ok()
+                .filter(|&v| v != 0)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port"));
+            }
+        };
+        let explicit_ip = match optional_str_arg(req, "server_ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        self.check_app_egress(caller, "dns", host, server_port)?;
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let server_ip = match explicit_ip {
+            Some(ip) => ip,
+            None if server_port != 53 => DEFAULT_DNS_SERVER_IP,
+            None => net
+                .info()
+                .ok()
+                .map(|i| i.dns_server)
+                .filter(|&ip| ip != [0, 0, 0, 0])
+                .unwrap_or(DEFAULT_DNS_SERVER_IP),
+        };
+        let ip6 = net
+            .dns_aaaa(host, server_ip, server_port)
+            .map_err(ExecFailure::from_net)?;
+        let ipv6_str = rustic_net::ipv6::format_ipv6(ip6);
+        let payload = Value::Map(vec![
+            (String::from("host"), Value::Str(String::from(host))),
+            (String::from("ipv6"), Value::Str(ipv6_str)),
+        ]);
+        Ok((None, payload, String::from(host)))
+    }
+
+    pub(super) fn exec_net_ws_send(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let message = require_str_arg(req, "message")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        self.check_app_egress(caller, "https", host, port)?;
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let res = net
+            .ws_exchange(host, ip, port, path, message.as_bytes())
+            .map_err(ExecFailure::from_net)?;
+        let reply_val = match String::from_utf8(res.payload) {
+            Ok(text) => Value::Str(text),
+            Err(err) => Value::Bytes(err.into_bytes()),
+        };
+        let payload = Value::Map(vec![
+            (String::from("opcode"), Value::U64(u64::from(res.opcode))),
+            (String::from("message"), reply_val),
+        ]);
+        Ok((None, payload, format!("wss://{host}:{port}{path}")))
+    }
+
+    pub(super) fn exec_net_ping6(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let ip_raw = require_str_arg(req, "ip")?;
+        let dst_ip = rustic_net::parse_ipv6_literal(ip_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ipv6"))?;
+        self.check_app_egress(caller, "icmp6", ip_raw, 0)?;
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let (rtt_ticks, bytes) = net.ping6(dst_ip).map_err(ExecFailure::from_net)?;
+        let canonical = rustic_net::format_ipv6(dst_ip);
+        let payload = Value::Map(vec![
+            (String::from("ip"), Value::Str(canonical.clone())),
+            (String::from("rtt_ticks"), Value::U64(rtt_ticks)),
+            (String::from("bytes"), Value::U64(bytes)),
+        ]);
+        Ok((None, payload, canonical))
+    }
+
+    pub(super) fn exec_net_https6(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let ip6_raw = require_str_arg(req, "ip6")?;
+        let ip6 = rustic_net::parse_ipv6_literal(ip6_raw)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ipv6"))?;
+        let method = match optional_str_arg(req, "method")? {
+            None | Some("GET") | Some("get") => HttpMethod::Get,
+            Some("POST") | Some("post") => HttpMethod::Post,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_method",
+                ));
+            }
+        };
+        let body = optional_str_arg(req, "body")?.unwrap_or("");
+        self.check_app_egress(caller, "https", host, port)?;
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let res = net
+            .https_v6_request(method, host, ip6, port, path, body.as_bytes())
+            .map_err(ExecFailure::from_net)?;
+        let body_val = match String::from_utf8(res.body) {
+            Ok(text) => Value::Str(text),
+            Err(err) => Value::Bytes(err.into_bytes()),
+        };
+        let payload = Value::Map(vec![
+            (String::from("status"), Value::U64(u64::from(res.status))),
+            (String::from("body"), body_val),
+        ]);
+        Ok((None, payload, format!("https://[{ip6_raw}]:{port}{path}")))
+    }
+
+    pub(super) fn exec_net_https(
+        &mut self,
+        caller: CallerContext,
+        method: HttpMethod,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let host = require_str_arg(req, "host")?;
+        let port = require_port_arg(req, "port")?;
+        let path = require_str_arg(req, "path")?;
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) => Some(
+                parse_target_ip(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            None => None,
+        };
+        let body: &[u8] = match method {
+            HttpMethod::Get => b"",
+            HttpMethod::Post => match req.arg("body") {
+                Some(Value::Str(s)) => s.as_bytes(),
+                Some(Value::Bytes(b)) => b.as_slice(),
+                _ => {
+                    return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_body"));
+                }
+            },
+        };
+        self.check_app_egress(caller, "https", host, port)?;
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let (resp, transport) = perform_dual_stack_https(net, method, host, ip, port, path, body)
+            .map_err(ExecFailure::from_net)?;
+
+        let body_val = match String::from_utf8(resp.body) {
+            Ok(text) => Value::Str(text),
+            Err(err) => Value::Bytes(err.into_bytes()),
+        };
+        let payload = Value::Map(vec![
+            (String::from("status"), Value::U64(u64::from(resp.status))),
+            (String::from("body"), body_val),
+            (
+                String::from("transport"),
+                Value::Str(String::from(transport)),
+            ),
+        ]);
+        let display_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            String::from(host)
+        };
+        Ok((
+            None,
+            payload,
+            format!("https://{display_host}:{port}{path}"),
+        ))
+    }
+
+    pub(super) fn configured_ntp_server(&mut self) -> Option<[u8; 4]> {
+        let raw = self.fs.read_file("/etc/net/config.cfg").ok()?;
+        let text = core::str::from_utf8(&raw).ok()?;
+        for line in text.lines().map(str::trim) {
+            if let Some(val) = line.strip_prefix("ntp_server=")
+                && let Some(ip) = parse_ipv4_literal(val.trim())
+                && ip != [0, 0, 0, 0]
+            {
+                return Some(ip);
+            }
+        }
+        None
+    }
+
+    pub(super) fn exec_net_ntp(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+        let configured_ntp = self.configured_ntp_server();
+        let explicit_ip = match optional_str_arg(req, "server_ip")? {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                parse_ipv4_literal(raw.trim())
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            _ => None,
+        };
+        let server_port = match req.arg("server_port") {
+            None | Some(Value::Null) => rustic_net::NTP_PORT,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .ok()
+                .filter(|&v| v != 0)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port"));
+            }
+        };
+
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let server_ip = explicit_ip
+            .or(configured_ntp)
+            .or_else(|| {
+                net.info()
+                    .ok()
+                    .map(|i| i.gateway)
+                    .filter(|&g| g != [0, 0, 0, 0])
+            })
+            .unwrap_or(DEFAULT_DNS_SERVER_IP);
+        let sample = net
+            .ntp_query(server_ip, server_port)
+            .map_err(ExecFailure::from_net)?;
+
+        let rtc_secs = current_rtc_unix_secs();
+        let offset_secs = if rtc_secs > 0 {
+            (sample.unix_secs as i64).saturating_sub(rtc_secs as i64)
+        } else {
+            0
+        };
+        self.ntp_synced = true;
+        self.ntp_offset_secs = offset_secs;
+        self.ntp_unix_secs = sample.unix_secs;
+
+        let server_str = format!(
+            "{}.{}.{}.{}",
+            server_ip[0], server_ip[1], server_ip[2], server_ip[3]
+        );
+        let payload = Value::Map(vec![
+            (String::from("unix_secs"), Value::U64(sample.unix_secs)),
+            (
+                String::from("unix_nanos"),
+                Value::U64(u64::from(sample.unix_nanos)),
+            ),
+            (
+                String::from("stratum"),
+                Value::U64(u64::from(sample.stratum)),
+            ),
+            (
+                String::from("ntp_offset_secs"),
+                Value::Str(format!("{offset_secs}")),
+            ),
+            (String::from("synced"), Value::Bool(true)),
+        ]);
+        Ok((None, payload, format!("ntp://{server_str}:{server_port}")))
+    }
+}
+
+pub(super) fn parse_protocol(raw: &str) -> Option<Protocol> {
+    if raw.eq_ignore_ascii_case("udp") {
+        Some(Protocol::Udp)
+    } else if raw.eq_ignore_ascii_case("tcp") {
+        Some(Protocol::Tcp)
+    } else if raw.eq_ignore_ascii_case("https") {
+        Some(Protocol::Https)
+    } else {
+        None
+    }
+}
+
+pub(super) fn current_rtc_unix_secs() -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        rustic_sdk::runtime::time_wall_ns() / rustic_sdk::time::NANOS_PER_SEC
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TargetIp {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+pub(super) fn parse_target_ip(s: &str) -> Option<TargetIp> {
+    let bare = s
+        .trim()
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(s.trim());
+    if let Some(v4) = parse_ipv4_literal(bare) {
+        return Some(TargetIp::V4(v4));
+    }
+    rustic_net::parse_ipv6_literal(bare).map(TargetIp::V6)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn perform_dual_stack_https(
+    net: &mut dyn NetBackend,
+    method: HttpMethod,
+    host: &str,
+    explicit_ip: Option<TargetIp>,
+    port: u16,
+    path: &str,
+    body: &[u8],
+) -> Result<(HttpsResult, &'static str), NetCallError> {
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Some(TargetIp::V6(ip6)) = explicit_ip {
+        let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
+        return Ok((resp, "ipv6"));
+    }
+    if let Some(TargetIp::V4(ip4)) = explicit_ip {
+        let resp = net.https_request(method, bare_host, Some(ip4), port, path, body)?;
+        return Ok((resp, "ipv4"));
+    }
+    if let Some(ip6) = rustic_net::parse_ipv6_literal(bare_host) {
+        let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
+        return Ok((resp, "ipv6"));
+    }
+    // Domain name without pinned IP: try IPv4 (A record), and if DNS returns NXDOMAIN
+    // fall back transparently to RFC 3596 AAAA + native TCPv6 TLS 1.3!
+    match net.https_request(method, bare_host, None, port, path, body) {
+        Ok(resp) => Ok((resp, "ipv4")),
+        Err(v4_err) if v4_err.detail == "dns_nxdomain" => {
+            let dns_ip = net
+                .info()
+                .ok()
+                .map(|i| i.dns_server)
+                .filter(|&ip| ip != [0, 0, 0, 0])
+                .unwrap_or(DEFAULT_DNS_SERVER_IP);
+            if let Ok(ip6) = net.dns_aaaa(bare_host, dns_ip, 53) {
+                let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
+                return Ok((resp, "ipv6"));
+            }
+            Err(v4_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+pub(super) fn require_port_arg(req: &CallRequest, key: &str) -> Result<u16, ExecFailure> {
+    match req.arg(key) {
+        Some(Value::U64(n)) => u16::try_from(*n)
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port")),
+        _ => Err(ExecFailure::with_detail(RBusError::Invalid, "missing_port")),
+    }
+}
