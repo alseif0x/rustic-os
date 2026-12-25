@@ -96,6 +96,8 @@ pub const KEY_END: u16 = 107;
 pub const KEY_DOWN: u16 = 108;
 pub const KEY_PAGEDOWN: u16 = 109;
 pub const KEY_DELETE: u16 = 111;
+pub const KEY_LEFTMETA: u16 = 125;
+pub const KEY_RIGHTMETA: u16 = 126;
 
 /// Software pointer arrow sprite width in pixels.
 pub const CURSOR_W: u32 = 12;
@@ -192,6 +194,7 @@ pub struct Modifiers {
     pub ctrl: bool,
     pub alt: bool,
     pub altgr: bool,
+    pub meta: bool,
 }
 
 /// Decoded logical key action produced by [`evdev_key_to_kind`].

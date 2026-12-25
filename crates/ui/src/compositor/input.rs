@@ -6,8 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::input::{
-    ABS_MAX, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
-    KEY_RIGHTSHIFT, KeyKind, MouseButton, translate_key,
+    ABS_MAX, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT,
+    KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, MouseButton, translate_key,
 };
 use crate::semantic::{NodeId, Role, SemanticTree};
 use crate::surface::Rect;
@@ -44,7 +44,11 @@ impl Desktop {
                         .windows
                         .iter()
                         .rev()
-                        .find(|w| w.visible && w.bounds.contains_point(px, py))
+                        .find(|w| {
+                            w.visible
+                                && w.workspace == self.active_workspace
+                                && w.bounds.contains_point(px, py)
+                        })
                         .map(|w| w.id)
                         .or_else(|| self.active_window_id());
                     if let Some(win_id) = target {
@@ -176,6 +180,19 @@ impl Desktop {
                         }
                         return outcomes;
                     }
+                    for ws in 0..WORKSPACE_COUNT {
+                        if let Some(ws_rect) = self.workspace_button_rect(ws)
+                            && ws_rect.contains_point(px, py)
+                        {
+                            self.dismiss_tray_popup();
+                            if self.switch_workspace(ws)
+                                && let Some(active_id) = self.active_window_id()
+                            {
+                                outcomes.push(DesktopOutcome::WindowActivated(active_id));
+                            }
+                            return outcomes;
+                        }
+                    }
                     for (win_id, pill_rect) in self.taskbar_pills() {
                         if pill_rect.contains_point(px, py) {
                             self.dismiss_tray_popup();
@@ -193,7 +210,11 @@ impl Desktop {
                     .windows
                     .iter()
                     .rev()
-                    .find(|w| w.visible && w.bounds.contains_point(px, py))
+                    .find(|w| {
+                        w.visible
+                            && w.workspace == self.active_workspace
+                            && w.bounds.contains_point(px, py)
+                    })
                     .map(|w| (w.id, w.bounds));
 
                 if let Some((win_id, win_bounds)) = hit {
@@ -243,6 +264,7 @@ impl Desktop {
                                 id: win_id,
                                 off_x: px.saturating_sub(win_bounds.x),
                                 off_y: py.saturating_sub(win_bounds.y),
+                                origin_bounds: win_bounds,
                             });
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
@@ -259,13 +281,23 @@ impl Desktop {
                                 .window(win_id)
                                 .and_then(|w| hit_test_node(&w.tree, cx, cy));
                             if let Some(node_id) = hit_node {
-                                let is_canvas_doc = self
+                                let (is_canvas_doc, drag_file_path) = self
                                     .window(win_id)
                                     .and_then(|w| w.tree.get(node_id))
-                                    .is_some_and(|n| {
-                                        n.role == Role::Document
-                                            && n.actions.iter().any(|a| a == "drag")
-                                    });
+                                    .map(|n| {
+                                        let canvas = n.role == Role::Document
+                                            && n.actions.iter().any(|a| a == "drag");
+                                        let file_path =
+                                            if n.actions.iter().any(|a| a == "drag_file")
+                                                && !n.href.is_empty()
+                                            {
+                                                Some(n.href.clone())
+                                            } else {
+                                                None
+                                            };
+                                        (canvas, file_path)
+                                    })
+                                    .unwrap_or((false, None));
                                 let mut focus_updated = false;
                                 if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id)
                                     && win.tree.set_focus(node_id)
@@ -288,6 +320,15 @@ impl Desktop {
                                         format!("{cx},{cy}")
                                     }
                                 } else {
+                                    if let Some(path) = drag_file_path {
+                                        self.drag = Some(DragMode::FileDrop {
+                                            source_win: win_id,
+                                            path,
+                                            start_px: px,
+                                            start_py: py,
+                                            active: false,
+                                        });
+                                    }
                                     String::new()
                                 };
                                 outcomes.push(DesktopOutcome::Action(ActionEvent {
@@ -306,16 +347,81 @@ impl Desktop {
                 pressed: false,
             } => {
                 self.pointer.left_down = false;
-                if let Some(DragMode::Resize { id, .. }) = self.drag.take()
-                    && let Some(win) = self.window(id)
-                {
-                    let client = win.client_rect();
-                    outcomes.push(DesktopOutcome::Action(ActionEvent {
-                        window_id: id,
-                        node_id: 0,
-                        action: String::from("resize"),
-                        arg: format!("{}x{}", client.w, client.h),
-                    }));
+                let preview = self.snap_preview.take();
+                match self.drag.take() {
+                    Some(DragMode::Move {
+                        id, origin_bounds, ..
+                    }) => {
+                        if let Some(snap) = preview {
+                            self.damage.mark_dirty(self.surface.bounds());
+                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == id)
+                                && win.restore_bounds.is_none()
+                            {
+                                win.restore_bounds = Some(origin_bounds);
+                            }
+                            if let Ok(new_bounds) = self.snap_window(id, snap) {
+                                let client = WindowChrome::client_rect(new_bounds);
+                                outcomes.push(DesktopOutcome::WindowResized {
+                                    id,
+                                    w: new_bounds.w,
+                                    h: new_bounds.h,
+                                });
+                                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                    window_id: id,
+                                    node_id: 0,
+                                    action: String::from("resize"),
+                                    arg: format!("{}x{}", client.w, client.h),
+                                }));
+                            }
+                        }
+                    }
+                    Some(DragMode::Resize { id, .. }) => {
+                        if let Some(win) = self.window(id) {
+                            let client = win.client_rect();
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: id,
+                                node_id: 0,
+                                action: String::from("resize"),
+                                arg: format!("{}x{}", client.w, client.h),
+                            }));
+                        }
+                    }
+                    Some(DragMode::FileDrop {
+                        source_win,
+                        path,
+                        active: true,
+                        ..
+                    }) => {
+                        self.damage.mark_dirty(self.surface.bounds());
+                        let (px, py) = (self.pointer.x, self.pointer.y);
+                        let target_id = self
+                            .windows
+                            .iter()
+                            .rev()
+                            .find(|w| {
+                                w.visible
+                                    && w.workspace == self.active_workspace
+                                    && w.id != source_win
+                                    && w.bounds.contains_point(px, py)
+                            })
+                            .map(|w| w.id);
+                        if let Some(tid) = target_id {
+                            if self.activate_window(tid).is_ok() {
+                                outcomes.push(DesktopOutcome::WindowActivated(tid));
+                            }
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: tid,
+                                node_id: 0,
+                                action: String::from("drop_file"),
+                                arg: path,
+                            }));
+                        }
+                    }
+                    _ => {
+                        if preview.is_some() {
+                            self.damage.mark_dirty(self.surface.bounds());
+                        }
+                    }
                 }
             }
             InputEvent::PointerButton {
@@ -337,7 +443,11 @@ impl Desktop {
                     .windows
                     .iter()
                     .rev()
-                    .find(|w| w.visible && w.bounds.contains_point(px, py))
+                    .find(|w| {
+                        w.visible
+                            && w.workspace == self.active_workspace
+                            && w.bounds.contains_point(px, py)
+                    })
                     .map(|w| (w.id, w.bounds));
                 if let Some((win_id, win_bounds)) = hit {
                     let was_active = self.active_window_id() == Some(win_id);
@@ -391,6 +501,10 @@ impl Desktop {
                     }
                     KEY_RIGHTALT => {
                         self.modifiers.altgr = pressed;
+                        return outcomes;
+                    }
+                    KEY_LEFTMETA | KEY_RIGHTMETA => {
+                        self.modifiers.meta = pressed;
                         return outcomes;
                     }
                     _ => {}
@@ -447,13 +561,40 @@ impl Desktop {
                     outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
                     return outcomes;
                 }
-                if self.modifiers.alt
+                // Ctrl+Alt+1..4 switches virtual desktop; Ctrl+Alt+Shift+1..4 moves active window.
+                if self.modifiers.ctrl && self.modifiers.alt {
+                    let target_ws = match code {
+                        crate::input::KEY_1 => Some(0u8),
+                        crate::input::KEY_2 => Some(1u8),
+                        crate::input::KEY_3 => Some(2u8),
+                        crate::input::KEY_4 => Some(3u8),
+                        _ => None,
+                    };
+                    if let Some(ws) = target_ws {
+                        if self.modifiers.shift
+                            && let Some(active_id) = self.active_window_id()
+                        {
+                            let _ = self.move_window_to_workspace(active_id, ws);
+                        }
+                        if self.switch_workspace(ws)
+                            && let Some(active_id) = self.active_window_id()
+                        {
+                            outcomes.push(DesktopOutcome::WindowActivated(active_id));
+                        }
+                        return outcomes;
+                    }
+                }
+                if (self.modifiers.alt || self.modifiers.meta)
                     && !self.modifiers.ctrl
-                    && let Some(snap) = match kind {
-                        KeyKind::Left => Some(WindowSnap::Left),
-                        KeyKind::Right => Some(WindowSnap::Right),
-                        KeyKind::Up => Some(WindowSnap::Maximize),
-                        KeyKind::Down => Some(WindowSnap::Restore),
+                    && let Some(snap) = match (self.modifiers.shift, kind) {
+                        (false, KeyKind::Left) => Some(WindowSnap::Left),
+                        (false, KeyKind::Right) => Some(WindowSnap::Right),
+                        (false, KeyKind::Up) => Some(WindowSnap::Maximize),
+                        (false, KeyKind::Down) => Some(WindowSnap::Restore),
+                        (true, KeyKind::Left) => Some(WindowSnap::TopLeft),
+                        (true, KeyKind::Right) => Some(WindowSnap::TopRight),
+                        (true, KeyKind::Up) => Some(WindowSnap::BottomLeft),
+                        (true, KeyKind::Down) => Some(WindowSnap::BottomRight),
                         _ => None,
                     }
                 {
@@ -853,8 +994,10 @@ impl Desktop {
             self.mark_clamped_dirty(popup_rect);
         }
 
-        match self.drag {
-            Some(DragMode::Move { id, off_x, off_y }) => {
+        match self.drag.clone() {
+            Some(DragMode::Move {
+                id, off_x, off_y, ..
+            }) => {
                 let target_x = px.saturating_sub(off_x);
                 let target_y = py.saturating_sub(off_y);
                 if self.move_window(id, target_x, target_y).is_ok()
@@ -865,6 +1008,18 @@ impl Desktop {
                         x: win.bounds.x,
                         y: win.bounds.y,
                     });
+                }
+                let next_preview = edge_snap_at(
+                    px,
+                    py,
+                    self.surface.width(),
+                    self.surface
+                        .height()
+                        .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT),
+                );
+                if next_preview != self.snap_preview {
+                    self.snap_preview = next_preview;
+                    self.damage.mark_dirty(self.surface.bounds());
                 }
             }
             Some(DragMode::Resize {
@@ -916,8 +1071,57 @@ impl Desktop {
                     }
                 }
             }
+            Some(DragMode::FileDrop {
+                source_win,
+                path,
+                start_px,
+                start_py,
+                active,
+            }) => {
+                let now_active = active || (px - start_px).abs() >= 8 || (py - start_py).abs() >= 8;
+                if now_active {
+                    self.drag = Some(DragMode::FileDrop {
+                        source_win,
+                        path,
+                        start_px,
+                        start_py,
+                        active: true,
+                    });
+                    self.damage.mark_dirty(self.surface.bounds());
+                }
+            }
             None => {}
         }
+    }
+}
+
+fn edge_snap_at(px: i32, py: i32, desk_w: u32, work_h: u32) -> Option<WindowSnap> {
+    let w = desk_w as i32;
+    let h = work_h as i32;
+    if w < 320 || h < 200 {
+        return None;
+    }
+    let at_left = px <= 10;
+    let at_right = px >= w - 11;
+    let at_top = py <= 6;
+    let near_top = py <= 44;
+    let near_bottom = py >= h - 44;
+    if at_left && near_top {
+        Some(WindowSnap::TopLeft)
+    } else if at_right && near_top {
+        Some(WindowSnap::TopRight)
+    } else if at_left && near_bottom {
+        Some(WindowSnap::BottomLeft)
+    } else if at_right && near_bottom {
+        Some(WindowSnap::BottomRight)
+    } else if at_left {
+        Some(WindowSnap::Left)
+    } else if at_right {
+        Some(WindowSnap::Right)
+    } else if at_top {
+        Some(WindowSnap::Maximize)
+    } else {
+        None
     }
 }
 

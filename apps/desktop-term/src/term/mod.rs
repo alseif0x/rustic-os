@@ -1319,6 +1319,15 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                     needs_redraw = true;
                 }
             }
+            "drop_file" => {
+                if arg.starts_with('/') && !arg.contains("..") {
+                    if let Some(pty) = state.active_pty.clone() {
+                        let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                    } else if state.paste_text(arg) {
+                        needs_redraw = true;
+                    }
+                }
+            }
             "clipboard_paste" => {
                 if let Some(pty) = state.active_pty.clone() {
                     if !arg.is_empty() {

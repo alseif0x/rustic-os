@@ -224,15 +224,40 @@ impl FilesState {
                     TEXT_PRIMARY_COLOR
                 };
 
-                nodes.push(semantic_node(
-                    NODE_ENTRY_BASE + idx as u64,
-                    "button",
-                    &entry.name,
-                    &label,
-                    (10, row_y, u64::from(row_w), u64::from(ROW_HEIGHT)),
-                    &["focus", "click"],
-                    Vec::new(),
-                ));
+                if entry.is_dir {
+                    nodes.push(semantic_node(
+                        NODE_ENTRY_BASE + idx as u64,
+                        "button",
+                        &entry.name,
+                        &label,
+                        (10, row_y, u64::from(row_w), u64::from(ROW_HEIGHT)),
+                        &["focus", "click"],
+                        Vec::new(),
+                    ));
+                } else {
+                    nodes.push(Value::Map(vec![
+                        (String::from("id"), Value::U64(NODE_ENTRY_BASE + idx as u64)),
+                        (String::from("role"), Value::Str(String::from("button"))),
+                        (String::from("name"), Value::Str(entry.name.clone())),
+                        (String::from("text"), Value::Str(label.clone())),
+                        (String::from("value"), Value::Str(String::new())),
+                        (String::from("href"), Value::Str(full_path)),
+                        (String::from("focused"), Value::Bool(false)),
+                        (String::from("x"), Value::U64(10)),
+                        (String::from("y"), Value::U64(row_y)),
+                        (String::from("w"), Value::U64(u64::from(row_w))),
+                        (String::from("h"), Value::U64(u64::from(ROW_HEIGHT))),
+                        (
+                            String::from("actions"),
+                            Value::List(vec![
+                                Value::Str(String::from("focus")),
+                                Value::Str(String::from("click")),
+                                Value::Str(String::from("drag_file")),
+                            ]),
+                        ),
+                        (String::from("children"), Value::List(Vec::new())),
+                    ]));
+                }
                 cmds.push(cmd_fill_rect(
                     10,
                     row_y,

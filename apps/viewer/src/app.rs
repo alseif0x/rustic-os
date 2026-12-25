@@ -712,7 +712,12 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
         }
 
         let mut dirty = false;
-        if action == "resize"
+        if action == "drop_file" && arg.starts_with('/') && !arg.contains("..") {
+            state.path = String::from(arg);
+            state.zoom_idx = 2;
+            load_media(bus, &mut state);
+            dirty = true;
+        } else if action == "resize"
             && let Some((nw, nh)) = parse_resize_arg(arg)
         {
             cur_w = nw.clamp(360, 1920);

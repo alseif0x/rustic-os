@@ -203,6 +203,14 @@ pub(super) const TASKBAR_PILL_START_X: i32 = 528;
 pub(super) const TASKBAR_PILL_WIDTH: u32 = 116;
 pub(super) const TASKBAR_PILL_GAP: i32 = 4;
 
+/// Number of virtual desktops (workspaces `0..WORKSPACE_COUNT`) managed by [`Desktop`].
+pub const WORKSPACE_COUNT: u8 = 4;
+
+pub(super) const WORKSPACE_BTN_W: u32 = 20;
+pub(super) const WORKSPACE_BTN_GAP: i32 = 2;
+pub(super) const WORKSPACE_STRIP_W: u32 =
+    WORKSPACE_BTN_W * (WORKSPACE_COUNT as u32) + (WORKSPACE_BTN_GAP as u32) * 3;
+
 /// Maximum simultaneous windows managed by a [`Desktop`].
 pub const MAX_WINDOWS: usize = 16;
 
@@ -358,13 +366,32 @@ pub struct ActionEvent {
     pub arg: String,
 }
 
-/// Directional window snapping mode triggered by `Alt+Arrow` shortcuts.
+/// Directional window snapping / tiling mode triggered by edge drag or `Super`/`Alt` + arrows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowSnap {
     Left,
     Right,
     Maximize,
     Restore,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl WindowSnap {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Snap Left",
+            Self::Right => "Snap Right",
+            Self::Maximize => "Maximize",
+            Self::Restore => "Restore",
+            Self::TopLeft => "Snap Top-Left",
+            Self::TopRight => "Snap Top-Right",
+            Self::BottomLeft => "Snap Bottom-Left",
+            Self::BottomRight => "Snap Bottom-Right",
+        }
+    }
 }
 
 /// Structured outcome emitted by [`Desktop::handle_input`].
@@ -378,12 +405,13 @@ pub enum DesktopOutcome {
     LaunchRequested(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DragMode {
     Move {
         id: WindowId,
         off_x: i32,
         off_y: i32,
+        origin_bounds: Rect,
     },
     Resize {
         id: WindowId,
@@ -398,6 +426,13 @@ pub(super) enum DragMode {
         last_cx: i32,
         last_cy: i32,
     },
+    FileDrop {
+        source_win: WindowId,
+        path: String,
+        start_px: i32,
+        start_py: i32,
+        active: bool,
+    },
 }
 
 /// Lightweight metadata snapshot returned by [`Desktop::list_windows`].
@@ -409,6 +444,7 @@ pub struct WindowSummary {
     pub bounds: Rect,
     pub visible: bool,
     pub active: bool,
+    pub workspace: u8,
     pub z_order: usize,
 }
 
@@ -421,6 +457,7 @@ pub struct Window {
     pub bounds: Rect,
     pub visible: bool,
     pub active: bool,
+    pub workspace: u8,
     pub restore_bounds: Option<Rect>,
     pub tree: SemanticTree,
     pub client_surface: Option<Surface>,

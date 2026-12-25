@@ -16,7 +16,7 @@ use crate::scene::build_scene;
 /// Maximum open file tabs inside one Editor IDE window.
 pub const MAX_TABS: usize = 6;
 /// Maximum visible code rows rendered simultaneously inside the canvas viewport.
-pub const MAX_VISIBLE_LINES: usize = 28;
+pub const MAX_VISIBLE_LINES: usize = 48;
 /// Code canvas layout geometry shared between hit-testing (`app.rs`) and rendering (`scene.rs`).
 pub const CANVAS_X: u64 = 8;
 pub const CODE_X: u64 = 54;
@@ -63,8 +63,8 @@ pub struct CanvasMetrics {
 
 impl CanvasMetrics {
     pub fn compute(w: u64, h: u64, subbar_open: bool) -> Self {
-        let cw = w.saturating_sub(4).max(580);
-        let ch = h.saturating_sub(28).max(380);
+        let cw = w.saturating_sub(4).max(360);
+        let ch = h.saturating_sub(28).max(240);
         let doc_y = if subbar_open { 100 } else { 70 };
         let doc_h = ch.saturating_sub(doc_y + STATUS_BAR_H + 6).max(120);
         let doc_w = cw.saturating_sub(16);
@@ -150,8 +150,8 @@ impl EditorConfig {
                     match k {
                         "win_x" => cfg.x = n,
                         "win_y" => cfg.y = n,
-                        "win_w" => cfg.w = n.clamp(580, 1100),
-                        "win_h" => cfg.h = n.clamp(380, 740),
+                        "win_w" => cfg.w = n.clamp(364, 1920),
+                        "win_h" => cfg.h = n.clamp(268, 1200),
                         "max_polls" => cfg.max_idle_polls = n,
                         _ => {}
                     }
@@ -766,8 +766,8 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                 if let Some((rw, rh)) = arg.split_once('x')
                     && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                 {
-                    w = nw.clamp(580, 1100);
-                    h = nh.clamp(380, 740);
+                    w = nw.saturating_add(4).clamp(364, 1920);
+                    h = nh.saturating_add(28).clamp(268, 1200);
                 }
                 continue;
             }
