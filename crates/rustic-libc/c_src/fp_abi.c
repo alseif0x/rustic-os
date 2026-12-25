@@ -95,6 +95,14 @@ double nearbyint(double x) {
     return rint(x);
 }
 
+long lrint(double x) {
+    return (long)rint(x);
+}
+
+long long llrint(double x) {
+    return (long long)rint(x);
+}
+
 extern uint64_t __rustic_fp_ldexp(uint64_t x, int e);
 double ldexp(double x, int e) {
     return bits_to_f64(__rustic_fp_ldexp(f64_to_bits(x), e));
