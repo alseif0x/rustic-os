@@ -392,6 +392,12 @@ pub(super) enum DragMode {
         start_w: u32,
         start_h: u32,
     },
+    CanvasSelect {
+        id: WindowId,
+        node_id: NodeId,
+        last_cx: i32,
+        last_cy: i32,
+    },
 }
 
 /// Lightweight metadata snapshot returned by [`Desktop::list_windows`].

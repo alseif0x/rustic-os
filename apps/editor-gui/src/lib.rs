@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod app;
+pub mod buffer;
 pub mod highlight;
 pub mod scene;
 
