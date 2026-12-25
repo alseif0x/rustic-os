@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod term;
+pub mod vt100;
 
 use alloc::string::String;
 

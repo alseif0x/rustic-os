@@ -667,6 +667,12 @@ impl Desktop {
                                     | 'T'
                                     | 'l'
                                     | 'L'
+                                    | 'q'
+                                    | 'Q'
+                                    | 'd'
+                                    | 'D'
+                                    | 'z'
+                                    | 'Z'
                             ) =>
                     {
                         let focused = self
@@ -680,6 +686,9 @@ impl Desktop {
                             'r' => "ctrl+r",
                             't' => "ctrl+t",
                             'l' => "ctrl+l",
+                            'q' => "ctrl+q",
+                            'd' => "ctrl+d",
+                            'z' => "ctrl+z",
                             _ => "ctrl+n",
                         };
                         outcomes.push(DesktopOutcome::Action(ActionEvent {

@@ -475,6 +475,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let eject_usb = core::mem::replace(&mut self.sys.pending_usb_eject, false);
         let kill_pid = self.sys.pending_kill_pid.take().unwrap_or(0);
         let restart_driver = self.sys.pending_restart_driver.take();
+        let pty_spawn = self.pty.take_pending_spawn();
+        let (pty_id, pty_elf, pty_args, pty_cols, pty_rows) = match pty_spawn {
+            Some(sp) => (
+                sp.pty_id,
+                sp.elf_path,
+                sp.args,
+                u64::from(sp.cols),
+                u64::from(sp.rows),
+            ),
+            None => (0, String::new(), String::new(), 80, 24),
+        };
         let payload = Value::Map(vec![
             (String::from("has_install"), Value::Bool(plan.is_some())),
             (String::from("plan"), Value::Str(plan.unwrap_or_default())),
@@ -500,6 +511,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("restart_driver"),
                 Value::Str(restart_driver.unwrap_or_default()),
             ),
+            (String::from("pty_spawn_id"), Value::U64(pty_id)),
+            (String::from("pty_spawn_elf"), Value::Str(pty_elf)),
+            (String::from("pty_spawn_args"), Value::Str(pty_args)),
+            (String::from("pty_spawn_cols"), Value::U64(pty_cols)),
+            (String::from("pty_spawn_rows"), Value::U64(pty_rows)),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }
