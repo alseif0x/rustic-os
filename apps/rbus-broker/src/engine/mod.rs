@@ -90,6 +90,12 @@ pub trait BrokerFs {
     fn stat(&mut self, path: &str) -> Result<Stat, VfsError>;
     fn mkdir(&mut self, path: &str) -> Result<u64, VfsError>;
     fn unlink(&mut self, path: &str) -> Result<(), VfsError>;
+    fn rmdir(&mut self, _path: &str) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn rename(&mut self, _old: &str, _new: &str) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
     fn snap_create(&mut self, path: &str, name: &str) -> Result<(u64, u64), VfsError>;
     fn snap_list(&mut self, path: &str) -> Result<Vec<SnapshotInfo>, VfsError>;
     fn snap_diff(
@@ -745,6 +751,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("vfs", "stat") => self.exec_vfs_stat(&raw_path),
             ("vfs", "mkdir") => self.exec_vfs_mkdir(&raw_path),
             ("vfs", "unlink") => self.exec_vfs_unlink(&raw_path),
+            ("vfs", "rmdir") => self.exec_vfs_rmdir(&raw_path),
+            ("vfs", "rename") => self.exec_vfs_rename(caller, &raw_path, req, tick),
             ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
             ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
             ("vfs", "vault_status") => self.exec_vfs_vault_status(),

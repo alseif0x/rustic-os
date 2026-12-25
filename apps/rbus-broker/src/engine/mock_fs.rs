@@ -176,6 +176,49 @@ impl BrokerFs for MockFs {
         Ok(())
     }
 
+    fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
+        if path == "/" {
+            return Err(VfsError::Denied);
+        }
+        if !self.dirs.contains(path) {
+            return Err(if self.files.contains_key(path) {
+                VfsError::NotDirectory
+            } else {
+                VfsError::NotFound
+            });
+        }
+        let prefix = alloc::format!("{path}/");
+        if self.files.keys().any(|k| k.starts_with(&prefix))
+            || self.dirs.iter().any(|d| d.starts_with(&prefix))
+        {
+            return Err(VfsError::NotEmpty);
+        }
+        self.dirs.remove(path);
+        Ok(())
+    }
+
+    fn rename(&mut self, old: &str, new: &str) -> Result<(), VfsError> {
+        if old == "/" || new == "/" {
+            return Err(VfsError::Denied);
+        }
+        let parent = match new.rfind('/') {
+            Some(0) | None => "/",
+            Some(idx) => &new[..idx],
+        };
+        if !self.dirs.contains(parent) {
+            return Err(VfsError::NotFound);
+        }
+        if let Some(bytes) = self.files.remove(old) {
+            self.files.insert(String::from(new), bytes);
+            return Ok(());
+        }
+        if self.dirs.remove(old) {
+            self.dirs.insert(String::from(new));
+            return Ok(());
+        }
+        Err(VfsError::NotFound)
+    }
+
     fn snap_create(&mut self, _path: &str, name: &str) -> Result<(u64, u64), VfsError> {
         if name.is_empty() || name.contains('/') {
             return Err(VfsError::InvalidName);

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "rustic-wasi-notes"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Standard Rust std application compiled verbatim for wasm32-wasip1 and executed on RusticOS"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

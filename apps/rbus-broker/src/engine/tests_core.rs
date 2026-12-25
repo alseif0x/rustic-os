@@ -76,6 +76,8 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "stat",
             "mkdir",
             "unlink",
+            "rmdir",
+            "rename",
             "vault_unlock",
             "vault_lock",
             "vault_status",
@@ -973,4 +975,104 @@ fn audio_mixer_pcm_write_mix_wav_mute_and_chvol_work_end_to_end() {
         info.payload.get("master_muted").and_then(Value::as_bool),
         Some(true)
     );
+}
+
+#[test]
+fn vfs_rename_and_rmdir_enforce_scoped_dest_authority() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/box/a.txt", b"hello");
+    fs.mkdir("/work/box/empty").unwrap();
+    let mut engine = BrokerEngine::new(fs);
+
+    // Grant AGENT full R/W/C/D strictly on /work/box (not /work/other).
+    engine
+        .handle_grant_issue(
+            ADMIN,
+            GrantIssuePayload {
+                subject: AGENT.subject,
+                scope: ResourceScope::workspace("/work/box").unwrap(),
+                actions: ActionMask::READ
+                    | ActionMask::WRITE
+                    | ActionMask::CREATE
+                    | ActionMask::DELETE,
+                autonomy: AutonomyMode::Delegated,
+                confirmation: ConfirmationPolicy::None,
+                expires_tick: Some(500),
+                snapshot_name: None,
+            },
+            1,
+        )
+        .unwrap();
+
+    // Cross-scope rename out of /work/box -> /work/escaped.txt must be DENIED!
+    let escaped = engine.handle_call(
+        AGENT,
+        &CallRequest {
+            service: String::from("vfs"),
+            action: String::from("rename"),
+            resource: String::from("/work/box/a.txt"),
+            args: vec![
+                (
+                    String::from("path"),
+                    Value::Str(String::from("/work/box/a.txt")),
+                ),
+                (
+                    String::from("dest"),
+                    Value::Str(String::from("/work/escaped.txt")),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        2,
+    );
+    assert_eq!(escaped.status, Err(RBusError::Denied));
+    assert!(engine.fs.read_file("/work/box/a.txt").is_ok());
+
+    // In-scope rename /work/box/a.txt -> /work/box/b.txt succeeds.
+    let ok = engine.handle_call(
+        AGENT,
+        &CallRequest {
+            service: String::from("vfs"),
+            action: String::from("rename"),
+            resource: String::from("/work/box/a.txt"),
+            args: vec![
+                (
+                    String::from("path"),
+                    Value::Str(String::from("/work/box/a.txt")),
+                ),
+                (
+                    String::from("dest"),
+                    Value::Str(String::from("/work/box/b.txt")),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        3,
+    );
+    assert_eq!(ok.status, Ok(()));
+    assert_eq!(engine.fs.read_file("/work/box/b.txt").unwrap(), b"hello");
+
+    // In-scope rmdir on empty directory succeeds.
+    let rm = engine.handle_call(
+        AGENT,
+        &CallRequest {
+            service: String::from("vfs"),
+            action: String::from("rmdir"),
+            resource: String::from("/work/box/empty"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/work/box/empty")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        4,
+    );
+    assert_eq!(rm.status, Ok(()));
+    assert!(engine.fs.stat("/work/box/empty").is_err());
 }

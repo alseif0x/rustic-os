@@ -226,6 +226,14 @@ mod guest {
             self.0.unlink(path)
         }
 
+        fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
+            self.0.rmdir(path)
+        }
+
+        fn rename(&mut self, old: &str, new: &str) -> Result<(), VfsError> {
+            self.0.rename(old, new)
+        }
+
         fn snap_create(&mut self, path: &str, name: &str) -> Result<(u64, u64), VfsError> {
             self.0.snap_create(path, name)
         }
@@ -950,7 +958,7 @@ mod tests {
         assert_eq!(desc_reply.status, Ok(()));
         let desc = ServiceDesc::decode(&vmo[256..256 + desc_reply.bytes_written as usize]).unwrap();
         assert_eq!(desc.name, "vfs");
-        assert_eq!(desc.actions.len(), 12);
+        assert_eq!(desc.actions.len(), 14);
 
         // GrantIssue by admin.
         let grant_bytes = GrantIssuePayload {

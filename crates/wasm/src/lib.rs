@@ -25,9 +25,10 @@ pub use synth_demo::build_wasi_synth_studio_demo;
 pub use ui_demo::{DEMO_CANVAS_BYTES, DEMO_CANVAS_H, DEMO_CANVAS_W, build_wasi_ui_canvas_demo};
 pub use vm::{DEFAULT_FUEL, HostDispatcher, Instance, NoopHost, Trap, Val};
 pub use wasi::{
-    ERRNO_ACCES, ERRNO_BADF, ERRNO_EINVAL, ERRNO_IO, ERRNO_NOENT, ERRNO_NOSYS, ERRNO_PERM,
-    ERRNO_SUCCESS, OFLAGS_CREAT, OFLAGS_TRUNC, PREOPEN_FD, RIGHT_FD_READ, RIGHT_FD_WRITE,
-    WasiContext, WasiHost, resolve_wasi_path,
+    ERRNO_ACCES, ERRNO_BADF, ERRNO_EINVAL, ERRNO_EXIST, ERRNO_FBIG, ERRNO_IO, ERRNO_ISDIR,
+    ERRNO_NOENT, ERRNO_NOSYS, ERRNO_NOTDIR, ERRNO_NOTEMPTY, ERRNO_PERM, ERRNO_SUCCESS,
+    FDFLAGS_APPEND, OFLAGS_CREAT, OFLAGS_DIRECTORY, OFLAGS_EXCL, OFLAGS_TRUNC, PREOPEN_FD,
+    RIGHT_FD_READ, RIGHT_FD_WRITE, WasiContext, WasiDirEntry, WasiHost, resolve_wasi_path,
 };
 
 /// Top-level error returned by [`run_wasi_module`].
@@ -57,8 +58,30 @@ pub fn run_wasi_module<H: WasiHost>(
     fuel_limit: u64,
     host: H,
 ) -> Result<WasiOutcome, WasmError> {
+    run_wasi_module_with_env(
+        wasm_bytes,
+        args,
+        Vec::new(),
+        preopen_dir,
+        allow_write,
+        fuel_limit,
+        host,
+    )
+}
+
+/// Parses, instantiates, and executes a WASI `_start` WebAssembly 1.0 module with
+/// explicit `KEY=VALUE` environment variables, fuel budget, and capability-scoped [`WasiHost`].
+pub fn run_wasi_module_with_env<H: WasiHost>(
+    wasm_bytes: &[u8],
+    args: Vec<String>,
+    env: Vec<String>,
+    preopen_dir: String,
+    allow_write: bool,
+    fuel_limit: u64,
+    host: H,
+) -> Result<WasiOutcome, WasmError> {
     let module = Module::parse(wasm_bytes).map_err(WasmError::Decode)?;
-    let mut wasi = WasiContext::new(host, args, preopen_dir, allow_write);
+    let mut wasi = WasiContext::with_env(host, args, env, preopen_dir, allow_write);
     let mut inst =
         Instance::instantiate(&module, fuel_limit, &mut wasi).map_err(WasmError::Trap)?;
 
