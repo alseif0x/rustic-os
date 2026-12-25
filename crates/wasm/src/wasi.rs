@@ -72,6 +72,17 @@ pub trait WasiHost {
         Err(ERRNO_NOSYS)
     }
 
+    /// Optional `rustic_audio_v1` 48 kHz 16-bit stereo `S16_LE` streaming PCM write onto mixer
+    /// channel `channel` (`0..=3`, `service:audio` grant required). Returns frames written.
+    fn audio_pcm_write(
+        &mut self,
+        _channel: u32,
+        _pcm_s16le_48k_stereo: &[u8],
+        _flush: bool,
+    ) -> Result<u32, u16> {
+        Err(ERRNO_NOSYS)
+    }
+
     /// Optional `rustic_ui_v1` graphical window open (`service:ui` grant required).
     fn ui_open(&mut self, _title: &str, _width: u32, _height: u32) -> Result<u32, u16> {
         Err(ERRNO_NOSYS)
@@ -890,6 +901,43 @@ impl<H: WasiHost> WasiContext<H> {
         }
     }
 
+    fn handle_audio_pcm_write(&mut self, args: &[Val], memory: &[u8]) -> Result<i32, Trap> {
+        let ptr = args.first().ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        let len = args.get(1).ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        self.dispatch_pcm_write(0, ptr, len, true, memory)
+    }
+
+    fn handle_audio_pcm_write_ch(&mut self, args: &[Val], memory: &[u8]) -> Result<i32, Trap> {
+        let channel = args.first().ok_or(Trap::TypeMismatch)?.as_i32()? as u32;
+        let ptr = args.get(1).ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        let len = args.get(2).ok_or(Trap::TypeMismatch)?.as_i32()? as u32 as usize;
+        let flush = args.get(3).ok_or(Trap::TypeMismatch)?.as_i32()? != 0;
+        self.dispatch_pcm_write(channel, ptr, len, flush, memory)
+    }
+
+    fn dispatch_pcm_write(
+        &mut self,
+        channel: u32,
+        ptr: usize,
+        len: usize,
+        flush: bool,
+        memory: &[u8],
+    ) -> Result<i32, Trap> {
+        if channel >= 4 || len == 0 || len > 65_536 || !len.is_multiple_of(4) {
+            return Ok(i32::from(ERRNO_EINVAL));
+        }
+        let Some(end) = ptr.checked_add(len) else {
+            return Ok(i32::from(ERRNO_FAULT));
+        };
+        let Some(pcm) = memory.get(ptr..end) else {
+            return Ok(i32::from(ERRNO_FAULT));
+        };
+        match self.host.audio_pcm_write(channel, pcm, flush) {
+            Ok(_) => Ok(i32::from(ERRNO_SUCCESS)),
+            Err(errno) => Ok(i32::from(errno)),
+        }
+    }
+
     fn handle_ui_set_button(&mut self, args: &[Val], memory: &[u8]) -> Result<i32, Trap> {
         if args.len() < 8 {
             return Err(Trap::TypeMismatch);
@@ -943,6 +991,8 @@ impl<H: WasiHost> HostDispatcher for WasiContext<H> {
         if module == "rustic_audio_v1" {
             let ret = match name {
                 "audio_tone" => self.handle_audio_tone(args)?,
+                "audio_pcm_write" => self.handle_audio_pcm_write(args, memory)?,
+                "audio_pcm_write_ch" => self.handle_audio_pcm_write_ch(args, memory)?,
                 _ => return Err(Trap::UnknownImport),
             };
             return Ok(Some(Val::I32(ret)));
@@ -956,6 +1006,8 @@ impl<H: WasiHost> HostDispatcher for WasiContext<H> {
                 "ui_close" => self.handle_ui_close(args)?,
                 "ui_set_button" => self.handle_ui_set_button(args, memory)?,
                 "audio_tone" => self.handle_audio_tone(args)?,
+                "audio_pcm_write" => self.handle_audio_pcm_write(args, memory)?,
+                "audio_pcm_write_ch" => self.handle_audio_pcm_write_ch(args, memory)?,
                 _ => return Err(Trap::UnknownImport),
             };
             return Ok(Some(Val::I32(ret)));
@@ -1107,6 +1159,18 @@ mod tests {
         fn audio_tone(&mut self, freq_hz: u32, duration_ms: u32) -> Result<(), u16> {
             self.tones.push((freq_hz, duration_ms));
             Ok(())
+        }
+        fn audio_pcm_write(
+            &mut self,
+            channel: u32,
+            pcm_s16le_48k_stereo: &[u8],
+            flush: bool,
+        ) -> Result<u32, u16> {
+            self.tones.push((
+                channel,
+                (pcm_s16le_48k_stereo.len() as u32) | u32::from(flush),
+            ));
+            Ok((pcm_s16le_48k_stereo.len() / 4) as u32)
         }
         fn ui_set_button(
             &mut self,
@@ -1301,7 +1365,7 @@ mod tests {
             0xCAFE
         );
 
-        // 5. rustic_audio_v1::audio_tone & rustic_ui_v1::ui_set_button
+        // 5. rustic_audio_v1::audio_tone, audio_pcm_write & rustic_ui_v1::ui_set_button
         let rc = ctx
             .call_import(
                 "rustic_audio_v1",
@@ -1311,6 +1375,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rc, Some(Val::I32(0)));
+        mem[920..936].copy_from_slice(&[
+            0x00, 0x20, 0x00, 0xE0, 0x00, 0x20, 0x00, 0xE0, 0x00, 0x10, 0x00, 0xF0, 0x00, 0x10,
+            0x00, 0xF0,
+        ]);
+        let rc = ctx
+            .call_import(
+                "rustic_audio_v1",
+                "audio_pcm_write",
+                &[Val::I32(920), Val::I32(16)],
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(rc, Some(Val::I32(0)));
+        let rc = ctx
+            .call_import(
+                "rustic_audio_v1",
+                "audio_pcm_write_ch",
+                &[Val::I32(2), Val::I32(920), Val::I32(16), Val::I32(0)],
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(rc, Some(Val::I32(0)));
+        let bad = ctx
+            .call_import(
+                "rustic_audio_v1",
+                "audio_pcm_write",
+                &[Val::I32(920), Val::I32(3)],
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(bad, Some(Val::I32(i32::from(ERRNO_EINVAL))));
         mem[900..905].copy_from_slice(b"PadC4");
         let rc = ctx
             .call_import(
@@ -1335,7 +1430,7 @@ mod tests {
         assert!(host.dirs.contains(&String::from("/work/sub/dir")));
         assert!(!host.files.contains_key("/work/hello.txt"));
         assert_eq!(host.slept_ms, vec![15]);
-        assert_eq!(host.tones, vec![(440, 120)]);
+        assert_eq!(host.tones, vec![(440, 120), (0, 17), (2, 16)]);
         assert_eq!(host.buttons, vec![(7, 1, String::from("PadC4"))]);
     }
 }

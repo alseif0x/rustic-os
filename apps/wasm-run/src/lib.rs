@@ -389,6 +389,52 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
         Ok(())
     }
 
+    fn audio_pcm_write(
+        &mut self,
+        channel: u32,
+        pcm_s16le_48k_stereo: &[u8],
+        flush: bool,
+    ) -> Result<u32, u16> {
+        if !self.allow_audio {
+            return Err(ERRNO_ACCES);
+        }
+        if channel >= 4
+            || pcm_s16le_48k_stereo.is_empty()
+            || !pcm_s16le_48k_stereo.len().is_multiple_of(4)
+        {
+            return Err(ERRNO_EINVAL);
+        }
+        const MAX_CHUNK: usize = 16_384;
+        let mut offset = 0usize;
+        let mut total_frames = 0u32;
+        while offset < pcm_s16le_48k_stereo.len() {
+            let end = (offset + MAX_CHUNK).min(pcm_s16le_48k_stereo.len());
+            let is_last = end == pcm_s16le_48k_stereo.len();
+            let chunk = &pcm_s16le_48k_stereo[offset..end];
+            let req = CallRequest {
+                service: String::from("audio"),
+                action: String::from("pcm_write"),
+                resource: String::from("service:audio"),
+                args: vec![
+                    (String::from("channel"), Value::U64(u64::from(channel))),
+                    (String::from("pcm"), Value::Bytes(chunk.to_vec())),
+                    (String::from("flush"), Value::Bool(flush && is_last)),
+                    (String::from("label"), Value::Str(String::from("wasm-pcm"))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+            if let Err(err) = resp.status {
+                return Err(map_rbus_err(err));
+            }
+            total_frames = total_frames.saturating_add((chunk.len() / 4) as u32);
+            offset = end;
+        }
+        Ok(total_frames)
+    }
+
     fn ui_open(&mut self, title: &str, width: u32, height: u32) -> Result<u32, u16> {
         if !self.allow_ui {
             return Err(ERRNO_ACCES);
@@ -976,5 +1022,53 @@ mod tests {
                 .any(|(p, b)| p == "/home/user/wasm-synth.log" && b == b"wasm-synth-ok\n")
         );
         assert!(rbus.closed);
+    }
+
+    #[test]
+    fn wasi_host_streams_pcm_over_rbus_and_enforces_audio_capability() {
+        struct MockPcmRBus {
+            calls: Vec<(u64, usize, bool)>,
+        }
+        impl RunnerRBus for MockPcmRBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                assert_eq!(req.service, "audio");
+                assert_eq!(req.action, "pcm_write");
+                let ch = req.arg("channel").and_then(Value::as_u64).unwrap_or(99);
+                let len = match req.arg("pcm") {
+                    Some(Value::Bytes(b)) => b.len(),
+                    _ => 0,
+                };
+                let flush = req.arg("flush").and_then(Value::as_bool).unwrap_or(false);
+                self.calls.push((ch, len, flush));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(Vec::new()),
+                    audit_seq: 1,
+                })
+            }
+            fn monotonic_ns(&self) -> u64 {
+                1
+            }
+            fn wall_ns(&self) -> u64 {
+                1
+            }
+        }
+
+        // Denied when allow_audio == false.
+        let mut denied_bus = MockPcmRBus { calls: Vec::new() };
+        let mut denied_host = RBusWasiHost::new(&mut denied_bus, false, false);
+        assert_eq!(
+            denied_host.audio_pcm_write(0, &[0, 0, 0, 0], true),
+            Err(ERRNO_ACCES)
+        );
+
+        // Multi-chunk streaming when allow_audio == true.
+        let mut bus = MockPcmRBus { calls: Vec::new() };
+        let mut host = RBusWasiHost::new(&mut bus, false, true);
+        let buf = vec![0x20u8; 16_400];
+        let frames = host.audio_pcm_write(2, &buf, true).unwrap();
+        assert_eq!(frames, 4_100);
+        assert_eq!(bus.calls, vec![(2, 16_384, false), (2, 16, true)]);
     }
 }

@@ -15,6 +15,7 @@ pub const NODE_BTN_TERTIARY: u64 = 4; // Fit 100% (image) / Vol + (audio)
 pub const NODE_BTN_RELOAD: u64 = 5;
 pub const NODE_META: u64 = 6;
 pub const NODE_STATUS: u64 = 7;
+pub const NODE_BTN_MUTE: u64 = 8;
 
 /// Discrete viewer zoom presets (percent).
 pub const ZOOM_STEPS: [u32; 4] = [50, 100, 150, 200];
@@ -75,6 +76,15 @@ pub trait ViewerBus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixerChannelView {
+    pub id: u64,
+    pub label: String,
+    pub volume: u64,
+    pub muted: bool,
+    pub frames_written: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WavMetadata {
     pub sample_rate: u64,
     pub channels: u64,
@@ -84,6 +94,7 @@ pub struct WavMetadata {
     pub source_frames: u64,
     pub last_played_frames: u64,
     pub play_count: u64,
+    pub waveform: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +115,11 @@ pub struct ViewerState {
     pub content: MediaContent,
     pub zoom_idx: usize,
     pub volume_pct: u64,
+    pub master_muted: bool,
+    pub mixer_channels: Vec<MixerChannelView>,
+    pub mixed_frames: u64,
+    pub streams_mixed: u64,
+    pub multi_stream_mixes: u64,
     pub status_line: String,
     pub status_is_error: bool,
 }
@@ -116,6 +132,11 @@ impl ViewerState {
             content: MediaContent::Error(String::from("Loading media...")),
             zoom_idx: 1, // 100%
             volume_pct: 80,
+            master_muted: false,
+            mixer_channels: Vec::new(),
+            mixed_frames: 0,
+            streams_mixed: 0,
+            multi_stream_mixes: 0,
             status_line: String::from("Loading media..."),
             status_is_error: false,
         }
@@ -235,8 +256,56 @@ fn refresh_session_and_audio(bus: &mut impl ViewerBus, state: &mut ViewerState) 
             state.volume_pct = v.min(100);
         }
     }
-    if state.is_audio()
-        && let Ok(resp) = bus.call(&rbus_req("audio", "info", "service:audio", Vec::new()))
+    if state.is_audio() {
+        refresh_mixer(bus, state);
+    }
+}
+
+fn refresh_mixer(bus: &mut impl ViewerBus, state: &mut ViewerState) {
+    if let Ok(resp) = bus.call(&rbus_req(
+        "audio",
+        "mixer_info",
+        "service:audio",
+        Vec::new(),
+    )) && resp.status.is_ok()
+    {
+        if let Some(v) = resp.payload.get("master_volume").and_then(Value::as_u64) {
+            state.volume_pct = v.min(100);
+        }
+        if let Some(m) = resp.payload.get("master_muted").and_then(Value::as_bool) {
+            state.master_muted = m;
+        }
+        if let Some(f) = resp.payload.get("mixed_frames").and_then(Value::as_u64) {
+            state.mixed_frames = f;
+        }
+        if let Some(s) = resp.payload.get("streams_mixed").and_then(Value::as_u64) {
+            state.streams_mixed = s;
+        }
+        if let Some(ms) = resp
+            .payload
+            .get("multi_stream_mixes")
+            .and_then(Value::as_u64)
+        {
+            state.multi_stream_mixes = ms;
+        }
+        if let Some(Value::List(chs)) = resp.payload.get("channels") {
+            let mut parsed = Vec::with_capacity(chs.len());
+            for c in chs {
+                parsed.push(MixerChannelView {
+                    id: c.get("id").and_then(Value::as_u64).unwrap_or(0),
+                    label: String::from(c.get("label").and_then(Value::as_str).unwrap_or("ch")),
+                    volume: c
+                        .get("volume")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(100)
+                        .min(100),
+                    muted: c.get("muted").and_then(Value::as_bool).unwrap_or(false),
+                    frames_written: c.get("frames_written").and_then(Value::as_u64).unwrap_or(0),
+                });
+            }
+            state.mixer_channels = parsed;
+        }
+    } else if let Ok(resp) = bus.call(&rbus_req("audio", "info", "service:audio", Vec::new()))
         && resp.status.is_ok()
         && let Some(v) = resp.payload.get("volume").and_then(Value::as_u64)
     {
@@ -294,6 +363,14 @@ fn load_wav(bus: &mut impl ViewerBus, state: &mut ViewerState) {
                     .unwrap_or(0),
                 last_played_frames: 0,
                 play_count: 0,
+                waveform: match resp.payload.get("waveform") {
+                    Some(Value::List(bars)) => bars
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|v| v.min(100) as u8)
+                        .collect(),
+                    _ => Vec::new(),
+                },
             };
             state.status_is_error = false;
             state.status_line = format!(
@@ -345,9 +422,13 @@ fn play_wav(bus: &mut impl ViewerBus, state: &mut ViewerState) {
             }
             state.status_is_error = false;
             state.status_line = format!(
-                "Played {} frames ({} ms) at {}% volume via Ring-3 audio",
-                frames, ms, state.volume_pct
+                "Played {} frames ({} ms) at {}% volume{}",
+                frames,
+                ms,
+                state.volume_pct,
+                if state.master_muted { " [MUTED]" } else { "" }
             );
+            refresh_mixer(bus, state);
         }
         Ok(resp) => {
             let err = resp
@@ -383,6 +464,7 @@ fn adjust_volume(bus: &mut impl ViewerBus, state: &mut ViewerState, delta: i64) 
                 .min(100);
             state.status_is_error = false;
             state.status_line = format!("Master volume set to {}%", state.volume_pct);
+            refresh_mixer(bus, state);
         }
         Ok(resp) => {
             let err = resp.status.err().map_or("volume_error", |e| e.as_str());
@@ -392,6 +474,40 @@ fn adjust_volume(bus: &mut impl ViewerBus, state: &mut ViewerState, delta: i64) 
         Err(_) => {
             state.status_is_error = true;
             state.status_line = String::from("IPC error setting volume");
+        }
+    }
+}
+
+fn toggle_mute(bus: &mut impl ViewerBus, state: &mut ViewerState) {
+    let req = rbus_req(
+        "audio",
+        "mute",
+        "service:audio",
+        vec![(String::from("muted"), Value::Bool(!state.master_muted))],
+    );
+    match bus.call(&req) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.master_muted = resp
+                .payload
+                .get("muted")
+                .and_then(Value::as_bool)
+                .unwrap_or(!state.master_muted);
+            state.status_is_error = false;
+            state.status_line = if state.master_muted {
+                String::from("Master audio output MUTED")
+            } else {
+                format!("Master audio output UNMUTED ({}%)", state.volume_pct)
+            };
+            refresh_mixer(bus, state);
+        }
+        Ok(resp) => {
+            let err = resp.status.err().map_or("mute_error", |e| e.as_str());
+            state.status_is_error = true;
+            state.status_line = format!("Mute toggle failed: {err}");
+        }
+        Err(_) => {
+            state.status_is_error = true;
+            state.status_line = String::from("IPC error toggling mute");
         }
     }
 }
@@ -631,6 +747,10 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
                     }
                     dirty = true;
                 }
+                NODE_BTN_MUTE if state.is_audio() => {
+                    toggle_mute(bus, &mut state);
+                    dirty = true;
+                }
                 NODE_BTN_RELOAD => {
                     refresh_session_and_audio(bus, &mut state);
                     load_media(bus, &mut state);
@@ -652,6 +772,10 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
                 }
                 " " | "Enter" if state.is_audio() => {
                     play_wav(bus, &mut state);
+                    dirty = true;
+                }
+                "m" | "M" if state.is_audio() => {
+                    toggle_mute(bus, &mut state);
                     dirty = true;
                 }
                 _ => {}
@@ -728,6 +852,30 @@ mod tests {
                     Value::Bytes(self.file_bytes.clone()),
                 )])),
                 ("audio", "info") => ok(Value::Map(vec![(String::from("volume"), Value::U64(80))])),
+                ("audio", "mixer_info") => ok(Value::Map(vec![
+                    (String::from("master_volume"), Value::U64(80)),
+                    (String::from("master_muted"), Value::Bool(false)),
+                    (String::from("mixed_frames"), Value::U64(12_000)),
+                    (
+                        String::from("streams_mixed"),
+                        Value::U64(self.played_wav as u64),
+                    ),
+                    (String::from("multi_stream_mixes"), Value::U64(0)),
+                    (
+                        String::from("channels"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("id"), Value::U64(0)),
+                            (String::from("label"), Value::Str(String::from("chime.wav"))),
+                            (String::from("volume"), Value::U64(100)),
+                            (String::from("muted"), Value::Bool(false)),
+                            (String::from("frames_written"), Value::U64(12_000)),
+                        ])]),
+                    ),
+                ])),
+                ("audio", "mute") => ok(Value::Map(vec![(
+                    String::from("muted"),
+                    req.arg("muted").cloned().unwrap_or(Value::Bool(true)),
+                )])),
                 ("audio", "wav_info") => ok(Value::Map(vec![
                     (String::from("sample_rate"), Value::U64(44_100)),
                     (String::from("channels"), Value::U64(2)),
@@ -735,6 +883,10 @@ mod tests {
                     (String::from("duration_ms"), Value::U64(250)),
                     (String::from("bytes"), Value::U64(44_144)),
                     (String::from("source_frames"), Value::U64(11_025)),
+                    (
+                        String::from("waveform"),
+                        Value::List((0..24).map(|i| Value::U64(20 + (i * 3) % 70)).collect()),
+                    ),
                 ])),
                 ("audio", "play_wav") => {
                     self.played_wav += 1;
@@ -784,6 +936,7 @@ mod tests {
         let mut bus = MockViewerBus {
             events: VecDeque::from([
                 ("click", NODE_BTN_PRIMARY, ""),  // Play WAV
+                ("click", NODE_BTN_MUTE, ""),     // Mute toggle
                 ("click", NODE_BTN_TERTIARY, ""), // Vol +
                 ("close", 0, ""),
             ]),
@@ -795,6 +948,6 @@ mod tests {
         let cfg = ViewerConfig::parse("path=/home/joe/chime.wav");
         execute(&mut bus, &cfg).unwrap();
         assert_eq!(bus.played_wav, 1);
-        assert_eq!(bus.scenes_pushed, 3);
+        assert_eq!(bus.scenes_pushed, 4);
     }
 }

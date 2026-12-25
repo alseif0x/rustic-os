@@ -42,6 +42,7 @@ use crate::audio_client::{AudioBackend, AudioCallError};
 use crate::branch::BranchManager;
 use crate::index::WorkspaceIndex;
 use crate::llm_client::LlmBackend;
+use crate::mixer::AudioMixer;
 use crate::net_client::{NetBackend, NetCallError};
 use crate::sys_ops::SysState;
 use crate::ui_client::{UiBackend, UiCallError};
@@ -177,6 +178,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(super) net: Option<Box<dyn NetBackend>>,
     pub(crate) ui: Option<Box<dyn UiBackend>>,
     pub(super) audio: Option<Box<dyn AudioBackend>>,
+    pub(super) mixer: AudioMixer,
     pub(crate) llm: Option<Box<dyn LlmBackend>>,
     pub(crate) branches: BranchManager,
     pub(crate) index: WorkspaceIndex,
@@ -216,6 +218,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             net: None,
             ui: None,
             audio: None,
+            mixer: AudioMixer::new(),
             llm: None,
             branches: BranchManager::new(),
             index: WorkspaceIndex::new(),
@@ -833,8 +836,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "restart_driver") => self.exec_sys_restart_driver(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
+            ("audio", "mute") => self.exec_audio_mute(req),
+            ("audio", "channel_volume") => self.exec_audio_channel_volume(req),
+            ("audio", "mixer_info") => self.exec_audio_mixer_info(),
+            ("audio", "pcm_write") => self.exec_audio_pcm_write(req),
+            ("audio", "mixer_flush") => self.exec_audio_mixer_flush(),
             ("audio", "tone") => self.exec_audio_tone(req),
             ("audio", "play_wav") => self.exec_audio_play_wav(caller, req, tick),
+            ("audio", "mix_wav") => self.exec_audio_mix_wav(caller, req, tick),
             ("audio", "wav_info") => self.exec_audio_wav_info(caller, req, tick),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),

@@ -162,6 +162,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable"))?;
         let info = audio.info().map_err(ExecFailure::from_audio)?;
         self.audio_volume = u64::from(info.volume_pct);
+        self.mixer.set_master_volume(info.volume_pct);
         let payload = Value::Map(vec![
             (String::from("streams"), Value::U64(u64::from(info.streams))),
             (
@@ -182,6 +183,34 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             (String::from("tones"), Value::U64(info.tones_played)),
             (String::from("frames"), Value::U64(info.frames_sent)),
+            (
+                String::from("muted"),
+                Value::Bool(self.mixer.master_muted()),
+            ),
+            (
+                String::from("mixer_channels"),
+                Value::U64(crate::mixer::MIXER_CHANNELS as u64),
+            ),
+            (
+                String::from("active_channels"),
+                Value::U64(self.mixer.active_channel_count() as u64),
+            ),
+            (
+                String::from("mixed_frames"),
+                Value::U64(self.mixer.mixed_frames()),
+            ),
+            (
+                String::from("streams_mixed"),
+                Value::U64(self.mixer.streams_mixed()),
+            ),
+            (
+                String::from("multi_stream_mixes"),
+                Value::U64(self.mixer.multi_stream_mixes()),
+            ),
+            (
+                String::from("clipped_samples"),
+                Value::U64(self.mixer.clipped_samples()),
+            ),
         ]);
         Ok((None, payload, String::from("service:audio")))
     }
@@ -207,10 +236,334 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         };
         self.audio_volume = u64::from(volume);
-        let payload = Value::Map(vec![(
-            String::from("volume"),
-            Value::U64(u64::from(volume)),
-        )]);
+        self.mixer.set_master_volume(volume);
+        let payload = Value::Map(vec![
+            (String::from("volume"), Value::U64(u64::from(volume))),
+            (
+                String::from("muted"),
+                Value::Bool(self.mixer.master_muted()),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    pub(super) fn exec_audio_mute(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let ch_opt = match req.arg("channel") {
+            None | Some(Value::Null) => None,
+            Some(Value::U64(v)) if (*v as usize) < crate::mixer::MIXER_CHANNELS => {
+                Some(*v as usize)
+            }
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_mixer_channel",
+                ));
+            }
+        };
+        let explicit = match req.arg("muted") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_muted_flag",
+                ));
+            }
+        };
+
+        let mut fields = Vec::new();
+        if let Some(ch) = ch_opt {
+            let (vol, prev_muted) = self
+                .mixer
+                .channel_gain(ch)
+                .map_err(|d| ExecFailure::with_detail(RBusError::Invalid, d))?;
+            let next = explicit.unwrap_or(!prev_muted);
+            let muted = self
+                .mixer
+                .set_channel_mute(ch, next)
+                .map_err(|d| ExecFailure::with_detail(RBusError::Invalid, d))?;
+            fields.push((String::from("channel"), Value::U64(ch as u64)));
+            fields.push((String::from("muted"), Value::Bool(muted)));
+            fields.push((String::from("volume"), Value::U64(u64::from(vol))));
+            fields.push((
+                String::from("master_muted"),
+                Value::Bool(self.mixer.master_muted()),
+            ));
+        } else {
+            let next = explicit.unwrap_or(!self.mixer.master_muted());
+            let muted = self.mixer.set_master_mute(next);
+            fields.push((String::from("muted"), Value::Bool(muted)));
+            fields.push((String::from("master_muted"), Value::Bool(muted)));
+            fields.push((
+                String::from("volume"),
+                Value::U64(u64::from(self.mixer.master_volume())),
+            ));
+        }
+        Ok((None, Value::Map(fields), String::from("service:audio")))
+    }
+
+    pub(super) fn exec_audio_channel_volume(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let ch = match req.arg("channel") {
+            Some(Value::U64(v)) if (*v as usize) < crate::mixer::MIXER_CHANNELS => *v as usize,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_mixer_channel",
+                ));
+            }
+        };
+        let label = match req.arg("label") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_channel_label",
+                ));
+            }
+        };
+        let level = match req.arg("level") {
+            None | Some(Value::Null) => {
+                if let Some(lbl) = label {
+                    let _ = self.mixer.set_channel_label(ch, lbl);
+                }
+                self.mixer
+                    .channel_gain(ch)
+                    .map_err(|d| ExecFailure::with_detail(RBusError::Invalid, d))?
+                    .0
+            }
+            Some(Value::U64(v)) if *v <= 100 => self
+                .mixer
+                .set_channel_volume(ch, *v as u8, label)
+                .map_err(|d| ExecFailure::with_detail(RBusError::Invalid, d))?,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_volume",
+                ));
+            }
+        };
+        let snap = self.mixer.snapshot();
+        let ch_snap = &snap.channels[ch];
+        let payload = Value::Map(vec![
+            (String::from("channel"), Value::U64(ch as u64)),
+            (String::from("volume"), Value::U64(u64::from(level))),
+            (String::from("muted"), Value::Bool(ch_snap.muted)),
+            (String::from("label"), Value::Str(ch_snap.label.clone())),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    pub(super) fn exec_audio_mixer_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let (hw_frames, hw_tones) = if let Some(audio) = self.audio.as_deref_mut() {
+            match audio.info() {
+                Ok(info) => {
+                    self.audio_volume = u64::from(info.volume_pct);
+                    self.mixer.set_master_volume(info.volume_pct);
+                    (info.frames_sent, info.tones_played)
+                }
+                Err(_) => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
+        let snap = self.mixer.snapshot();
+        let channels = snap
+            .channels
+            .into_iter()
+            .map(|c| {
+                Value::Map(vec![
+                    (String::from("id"), Value::U64(u64::from(c.id))),
+                    (String::from("label"), Value::Str(c.label)),
+                    (String::from("volume"), Value::U64(u64::from(c.volume_pct))),
+                    (String::from("muted"), Value::Bool(c.muted)),
+                    (
+                        String::from("queued_frames"),
+                        Value::U64(c.queued_frames as u64),
+                    ),
+                    (String::from("frames_written"), Value::U64(c.frames_written)),
+                ])
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            (
+                String::from("sample_rate"),
+                Value::U64(u64::from(snap.sample_rate)),
+            ),
+            (
+                String::from("stereo_channels"),
+                Value::U64(u64::from(snap.stereo_channels)),
+            ),
+            (
+                String::from("master_volume"),
+                Value::U64(u64::from(snap.master_volume)),
+            ),
+            (String::from("master_muted"), Value::Bool(snap.master_muted)),
+            (
+                String::from("active_channels"),
+                Value::U64(snap.active_channels as u64),
+            ),
+            (String::from("mixed_frames"), Value::U64(snap.mixed_frames)),
+            (
+                String::from("streams_mixed"),
+                Value::U64(snap.streams_mixed),
+            ),
+            (
+                String::from("multi_stream_mixes"),
+                Value::U64(snap.multi_stream_mixes),
+            ),
+            (
+                String::from("clipped_samples"),
+                Value::U64(snap.clipped_samples),
+            ),
+            (String::from("hw_frames"), Value::U64(hw_frames)),
+            (String::from("hw_tones"), Value::U64(hw_tones)),
+            (String::from("channels"), Value::List(channels)),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    pub(super) fn exec_audio_pcm_write(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if self.audio.is_none() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Unsupported,
+                "audio_unavailable",
+            ));
+        }
+        let pcm = match req.arg("pcm") {
+            Some(Value::Bytes(b))
+                if !b.is_empty() && b.len() <= crate::mixer::MAX_PCM_WRITE_BYTES =>
+            {
+                b.as_slice()
+            }
+            Some(Value::Bytes(b)) if b.len() > crate::mixer::MAX_PCM_WRITE_BYTES => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "pcm_chunk_too_large",
+                ));
+            }
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_pcm_bytes",
+                ));
+            }
+        };
+        let channel = match req.arg("channel") {
+            None | Some(Value::Null) => 0usize,
+            Some(Value::U64(v)) if (*v as usize) < crate::mixer::MIXER_CHANNELS => *v as usize,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_mixer_channel",
+                ));
+            }
+        };
+        let flush = match req.arg("flush") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_flush_flag",
+                ));
+            }
+        };
+        let label = req.arg("label").and_then(Value::as_str);
+        let queued_frames = self
+            .mixer
+            .queue_pcm(channel, pcm, label)
+            .map_err(|d| ExecFailure::with_detail(RBusError::Invalid, d))?;
+
+        let mut mixed_frames = 0u64;
+        let mut contributing = 0u64;
+        let mut clipped = 0u64;
+        let mut hw_frames = 0u64;
+        let mut tones = 0u64;
+        if flush {
+            let mut mixed = Vec::new();
+            let stats = self.mixer.mix_pending_into(false, &mut mixed);
+            mixed_frames = stats.mixed_frames as u64;
+            contributing = stats.contributing_channels as u64;
+            clipped = stats.clipped_samples;
+            if !mixed.is_empty() {
+                let audio = self.audio.as_deref_mut().ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable")
+                })?;
+                let (sent, t) = audio.play_pcm(&mixed).map_err(ExecFailure::from_audio)?;
+                hw_frames = sent;
+                tones = t;
+            }
+        }
+
+        let payload = Value::Map(vec![
+            (String::from("channel"), Value::U64(channel as u64)),
+            (
+                String::from("queued_frames"),
+                Value::U64(queued_frames as u64),
+            ),
+            (String::from("flushed"), Value::Bool(flush)),
+            (String::from("mixed_frames"), Value::U64(mixed_frames)),
+            (
+                String::from("contributing_channels"),
+                Value::U64(contributing),
+            ),
+            (String::from("clipped_samples"), Value::U64(clipped)),
+            (String::from("hw_frames"), Value::U64(hw_frames)),
+            (String::from("tones"), Value::U64(tones)),
+            (
+                String::from("muted"),
+                Value::Bool(self.mixer.master_muted()),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    pub(super) fn exec_audio_mixer_flush(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        if self.audio.is_none() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Unsupported,
+                "audio_unavailable",
+            ));
+        }
+        let mut mixed = Vec::new();
+        let stats = self.mixer.mix_pending_into(false, &mut mixed);
+        let mut hw_frames = 0u64;
+        let mut tones = 0u64;
+        if !mixed.is_empty() {
+            let audio = self.audio.as_deref_mut().ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable")
+            })?;
+            let (sent, t) = audio.play_pcm(&mixed).map_err(ExecFailure::from_audio)?;
+            hw_frames = sent;
+            tones = t;
+        }
+        let payload = Value::Map(vec![
+            (
+                String::from("mixed_frames"),
+                Value::U64(stats.mixed_frames as u64),
+            ),
+            (
+                String::from("contributing_channels"),
+                Value::U64(stats.contributing_channels as u64),
+            ),
+            (
+                String::from("clipped_samples"),
+                Value::U64(stats.clipped_samples),
+            ),
+            (String::from("hw_frames"), Value::U64(hw_frames)),
+            (String::from("tones"), Value::U64(tones)),
+            (String::from("muted"), Value::Bool(stats.master_muted)),
+        ]);
         Ok((None, payload, String::from("service:audio")))
     }
 
@@ -257,13 +610,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:audio")))
     }
 
-    pub(super) fn read_authorized_wav_bytes(
+    pub(super) fn read_authorized_wav_path(
         &mut self,
         caller: CallerContext,
-        req: &CallRequest,
+        raw_path: &str,
         tick: u64,
     ) -> Result<(String, Vec<u8>), ExecFailure> {
-        let raw_path = require_str_arg(req, "path")?;
         let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
         if !caller.is_admin {
             self.authority
@@ -283,6 +635,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((norm, bytes))
     }
 
+    pub(super) fn read_authorized_wav_bytes(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<(String, Vec<u8>), ExecFailure> {
+        let raw_path = require_str_arg(req, "path")?;
+        self.read_authorized_wav_path(caller, raw_path, tick)
+    }
+
     pub(super) fn exec_audio_wav_info(
         &mut self,
         caller: CallerContext,
@@ -292,6 +654,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let (norm, bytes) = self.read_authorized_wav_bytes(caller, req, tick)?;
         let wav = crate::wav::parse_wav(&bytes)
             .map_err(|e| ExecFailure::with_detail(RBusError::Invalid, e.as_str()))?;
+        let waveform = crate::wav::compute_waveform_bars(&wav, 24)
+            .into_iter()
+            .map(|b| Value::U64(u64::from(b)))
+            .collect();
         let payload = Value::Map(vec![
             (String::from("path"), Value::Str(norm)),
             (
@@ -312,6 +678,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             (String::from("duration_ms"), Value::U64(wav.duration_ms)),
             (String::from("bytes"), Value::U64(bytes.len() as u64)),
+            (String::from("waveform"), Value::List(waveform)),
         ]);
         Ok((None, payload, String::from("service:audio")))
     }
@@ -331,38 +698,30 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let (norm, bytes) = self.read_authorized_wav_bytes(caller, req, tick)?;
         let wav = crate::wav::parse_wav(&bytes)
             .map_err(|e| ExecFailure::with_detail(RBusError::Invalid, e.as_str()))?;
-        let total_out_frames = crate::wav::output_frame_count(&wav);
         let sample_rate = wav.sample_rate;
         let channels = wav.channels;
         let bits_per_sample = wav.bits_per_sample;
         let duration_ms = wav.duration_ms;
 
-        let audio = self
-            .audio
-            .as_deref_mut()
-            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "audio_unavailable"))?;
-
-        let mut chunk_buf = vec![0u8; crate::audio_client::PCM_VMO_BYTES];
-        let mut out_cursor = 0usize;
+        let Some(audio) = self.audio.as_deref_mut() else {
+            return Err(ExecFailure::with_detail(
+                RBusError::Unsupported,
+                "audio_unavailable",
+            ));
+        };
         let mut frames_sent = 0u64;
         let mut tones = 0u64;
-        while out_cursor < total_out_frames {
-            let (written_frames, written_bytes) = crate::wav::resample_chunk_to_48k_s16_stereo(
-                &wav,
-                out_cursor,
-                total_out_frames,
-                &mut chunk_buf,
-            );
-            if written_frames == 0 || written_bytes == 0 {
-                break;
-            }
-            let (sent, t) = audio
-                .play_pcm(&chunk_buf[..written_bytes])
-                .map_err(ExecFailure::from_audio)?;
-            frames_sent = frames_sent.saturating_add(sent);
-            tones = t;
-            out_cursor += written_frames;
-        }
+        let stats = self.mixer.stream_mix_wavs(
+            &[(norm.as_str(), wav)],
+            crate::audio_client::PCM_VMO_BYTES,
+            false,
+            |chunk| -> Result<(), ExecFailure> {
+                let (sent, t) = audio.play_pcm(chunk).map_err(ExecFailure::from_audio)?;
+                frames_sent = frames_sent.saturating_add(sent);
+                tones = t;
+                Ok(())
+            },
+        )?;
 
         let payload = Value::Map(vec![
             (String::from("path"), Value::Str(norm)),
@@ -378,6 +737,114 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("duration_ms"), Value::U64(duration_ms)),
             (String::from("frames"), Value::U64(frames_sent)),
             (String::from("tones"), Value::U64(tones)),
+            (String::from("muted"), Value::Bool(stats.master_muted)),
+            (
+                String::from("clipped_samples"),
+                Value::U64(stats.clipped_samples),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:audio")))
+    }
+
+    pub(super) fn exec_audio_mix_wav(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if self.audio.is_none() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Unsupported,
+                "audio_unavailable",
+            ));
+        }
+        let raw_paths = match req.arg("paths") {
+            Some(Value::List(items))
+                if !items.is_empty() && items.len() <= crate::mixer::MIXER_CHANNELS =>
+            {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err(ExecFailure::with_detail(
+                            RBusError::Invalid,
+                            "invalid_wav_path_list",
+                        ));
+                    };
+                    out.push(String::from(s));
+                }
+                out
+            }
+            Some(Value::Str(csv)) => {
+                let out: Vec<String> = csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if out.is_empty() || out.len() > crate::mixer::MIXER_CHANNELS {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Invalid,
+                        "invalid_wav_path_list",
+                    ));
+                }
+                out
+            }
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_wav_path_list",
+                ));
+            }
+        };
+
+        let mut loaded: Vec<(String, Vec<u8>)> = Vec::with_capacity(raw_paths.len());
+        for raw in &raw_paths {
+            let entry = self.read_authorized_wav_path(caller, raw, tick)?;
+            loaded.push(entry);
+        }
+
+        let mut parsed: Vec<(&str, crate::wav::WavInfo<'_>)> = Vec::with_capacity(loaded.len());
+        for (norm, bytes) in &loaded {
+            let wav = crate::wav::parse_wav(bytes)
+                .map_err(|e| ExecFailure::with_detail(RBusError::Invalid, e.as_str()))?;
+            parsed.push((norm.as_str(), wav));
+        }
+
+        let Some(audio) = self.audio.as_deref_mut() else {
+            return Err(ExecFailure::with_detail(
+                RBusError::Unsupported,
+                "audio_unavailable",
+            ));
+        };
+        let mut hw_frames = 0u64;
+        let mut tones = 0u64;
+        let stats = self.mixer.stream_mix_wavs(
+            &parsed,
+            crate::audio_client::PCM_VMO_BYTES,
+            false,
+            |chunk| -> Result<(), ExecFailure> {
+                let (sent, t) = audio.play_pcm(chunk).map_err(ExecFailure::from_audio)?;
+                hw_frames = hw_frames.saturating_add(sent);
+                tones = t;
+                Ok(())
+            },
+        )?;
+
+        let path_values = loaded.iter().map(|(p, _)| Value::Str(p.clone())).collect();
+        let payload = Value::Map(vec![
+            (String::from("paths"), Value::List(path_values)),
+            (String::from("tracks"), Value::U64(loaded.len() as u64)),
+            (
+                String::from("mixed_frames"),
+                Value::U64(stats.mixed_frames as u64),
+            ),
+            (String::from("hw_frames"), Value::U64(hw_frames)),
+            (String::from("tones"), Value::U64(tones)),
+            (
+                String::from("clipped_samples"),
+                Value::U64(stats.clipped_samples),
+            ),
+            (String::from("muted"), Value::Bool(stats.master_muted)),
         ]);
         Ok((None, payload, String::from("service:audio")))
     }

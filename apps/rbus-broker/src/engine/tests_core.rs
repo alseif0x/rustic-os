@@ -179,7 +179,19 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     let audio_actions: Vec<&str> = audio.actions.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(
         audio_actions,
-        vec!["info", "volume", "tone", "play_wav", "wav_info"]
+        vec![
+            "info",
+            "volume",
+            "mute",
+            "channel_volume",
+            "mixer_info",
+            "pcm_write",
+            "mixer_flush",
+            "tone",
+            "play_wav",
+            "mix_wav",
+            "wav_info",
+        ]
     );
 }
 
@@ -754,4 +766,211 @@ fn pkg_service_verifies_ed25519_signatures_installs_lists_and_rolls_back() {
     );
     assert_eq!(rb_resp.status, Ok(()));
     assert!(!engine.fs().files.contains_key("/opt/demo/version.txt"));
+}
+
+#[test]
+fn audio_mixer_pcm_write_mix_wav_mute_and_chvol_work_end_to_end() {
+    use crate::audio_client::{AudioBackend, AudioCallError, AudioStatus};
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+
+    struct RecordingAudio {
+        volume: u8,
+        tones: u64,
+        frames: u64,
+        last_pcm: Rc<RefCell<Vec<u8>>>,
+    }
+    impl AudioBackend for RecordingAudio {
+        fn info(&mut self) -> Result<AudioStatus, AudioCallError> {
+            Ok(AudioStatus {
+                streams: 2,
+                output_stream_id: 0,
+                volume_pct: self.volume,
+                sample_rate: 48_000,
+                channels: 2,
+                tones_played: self.tones,
+                frames_sent: self.frames,
+            })
+        }
+        fn set_volume(&mut self, level: u8) -> Result<u8, AudioCallError> {
+            self.volume = level.min(100);
+            Ok(self.volume)
+        }
+        fn play_tone(&mut self, _: u32, d: u32) -> Result<(u64, u64), AudioCallError> {
+            let f = (48_000 * u64::from(d)) / 1000;
+            self.tones += 1;
+            self.frames += f;
+            Ok((f, self.tones))
+        }
+        fn play_pcm(&mut self, pcm: &[u8]) -> Result<(u64, u64), AudioCallError> {
+            *self.last_pcm.borrow_mut() = pcm.to_vec();
+            let f = (pcm.len() / 4) as u64;
+            self.tones += 1;
+            self.frames += f;
+            Ok((f, self.tones))
+        }
+    }
+
+    let last_pcm = Rc::new(RefCell::new(Vec::new()));
+    let mut engine = seeded_engine();
+    engine.attach_audio(Box::new(RecordingAudio {
+        volume: 80,
+        tones: 0,
+        frames: 0,
+        last_pcm: Rc::clone(&last_pcm),
+    }));
+
+    // Configure ch1 to 50%, stage ch0 (+4000, -4000) and ch1 (+6000, -2000), then flush.
+    let chvol = engine.handle_call(
+        ADMIN,
+        &CallRequest {
+            service: String::from("audio"),
+            action: String::from("channel_volume"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("channel"), Value::U64(1)),
+                (String::from("level"), Value::U64(50)),
+                (String::from("label"), Value::Str(String::from("synth"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        1,
+    );
+    assert_eq!(chvol.status, Ok(()));
+    assert_eq!(
+        chvol.payload.get("volume").and_then(Value::as_u64),
+        Some(50)
+    );
+
+    let f0 = [
+        4000i16.to_le_bytes()[0],
+        4000i16.to_le_bytes()[1],
+        (-4000i16).to_le_bytes()[0],
+        (-4000i16).to_le_bytes()[1],
+    ];
+    let f1 = [
+        6000i16.to_le_bytes()[0],
+        6000i16.to_le_bytes()[1],
+        (-2000i16).to_le_bytes()[0],
+        (-2000i16).to_le_bytes()[1],
+    ];
+    let w0 = engine.handle_call(
+        ADMIN,
+        &CallRequest {
+            service: String::from("audio"),
+            action: String::from("pcm_write"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("channel"), Value::U64(0)),
+                (String::from("pcm"), Value::Bytes(f0.to_vec())),
+                (String::from("flush"), Value::Bool(false)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        2,
+    );
+    assert_eq!(w0.status, Ok(()));
+    assert_eq!(
+        w0.payload.get("flushed").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let w1 = engine.handle_call(
+        ADMIN,
+        &CallRequest {
+            service: String::from("audio"),
+            action: String::from("pcm_write"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("channel"), Value::U64(1)),
+                (String::from("pcm"), Value::Bytes(f1.to_vec())),
+                (String::from("flush"), Value::Bool(true)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        3,
+    );
+    assert_eq!(w1.status, Ok(()));
+    assert_eq!(
+        w1.payload
+            .get("contributing_channels")
+            .and_then(Value::as_u64),
+        Some(2)
+    );
+    {
+        let mixed = last_pcm.borrow();
+        assert_eq!(mixed.len(), 4);
+        let l = i16::from_le_bytes([mixed[0], mixed[1]]);
+        let r = i16::from_le_bytes([mixed[2], mixed[3]]);
+        assert_eq!((l, r), (7000, -5000));
+    }
+
+    // Master mute zeroes hardware PCM output cleanly.
+    let m = engine.handle_call(
+        ADMIN,
+        &CallRequest {
+            service: String::from("audio"),
+            action: String::from("mute"),
+            resource: String::from("service:audio"),
+            args: vec![(String::from("muted"), Value::Bool(true))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        4,
+    );
+    assert_eq!(m.status, Ok(()));
+    assert_eq!(m.payload.get("muted").and_then(Value::as_bool), Some(true));
+
+    let w_muted = engine.handle_call(
+        ADMIN,
+        &CallRequest {
+            service: String::from("audio"),
+            action: String::from("pcm_write"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("channel"), Value::U64(0)),
+                (String::from("pcm"), Value::Bytes(f0.to_vec())),
+                (String::from("flush"), Value::Bool(true)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        5,
+    );
+    assert_eq!(w_muted.status, Ok(()));
+    assert_eq!(last_pcm.borrow().as_slice(), &[0, 0, 0, 0]);
+
+    // Verify audio.mixer_info reflects multi-stream mixes and channels.
+    let info = engine.handle_call(
+        ADMIN,
+        &CallRequest {
+            service: String::from("audio"),
+            action: String::from("mixer_info"),
+            resource: String::from("service:audio"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        },
+        6,
+    );
+    assert_eq!(info.status, Ok(()));
+    assert_eq!(
+        info.payload
+            .get("multi_stream_mixes")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        info.payload.get("master_muted").and_then(Value::as_bool),
+        Some(true)
+    );
 }

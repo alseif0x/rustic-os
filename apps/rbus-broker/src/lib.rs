@@ -15,6 +15,7 @@ pub mod engine;
 pub mod index;
 pub mod keyring;
 pub mod llm_client;
+pub mod mixer;
 pub mod net_client;
 pub mod server;
 pub mod sys_ops;

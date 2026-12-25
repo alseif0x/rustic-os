@@ -2,13 +2,13 @@
 
 # Current Work State
 
-Updated 2026-12-24. Replace this checkpoint rather than appending historical logs.
+Updated 2026-12-25. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — `v1.4` (`M48` Complete: Fine-Grained Ordered SMP Kernel Locking & Per-CPU Idle `HLT`)
+## Active Checkpoint — `v1.4` (`M49` Complete: 4-Channel 48 kHz PCM Audio Mixer, `.wav` Playback & Streaming PCM in `rustic-libc`/WASI)
 
-- **Merged baseline:** `main` at `e73bb5c` (PR #170 M47 merged on 2/2 CI: `check` 2m30s, `boot` 7m1s; Release **`v1.3`** published at `d5f8e20`).
-- **Active branch:** `feat/m48-fine-grained-smp-locks-idle-hlt`
-- **Active feature:** **M48 — Fine-Grained SMP Kernel Locking & Core Idle `HLT`** — Eliminated the global big kernel lock (`KERNEL_LOCK`) in `kernel/src/process/runtime/smp_sched.rs` in favor of five ordered IRQ-masked subsystem locks (`Sched=1 < Ipc=2 < Vmo=3 < Hw=4 < Mem=5`) verified on every acquisition via pure `#![no_std]` `#![forbid(unsafe_code)]` `kernel/src/sync.rs` + `CpuLocal::lock_order`; added lock-free fast-path dispatch for stateless syscalls (`QUERY`, `GET_PID`, `CLOCK`, `THREAD_ID`, `MONOTONIC_NS`, `WALL_NS`); added zero-lost-wakeup Dekker `RUNQUEUE_EPOCH` + all-CPU `CPU_IDLE_MASK` idle `HLT` parking with AP LAPIC timer stop-while-idle and targeted `VECTOR_RESCHED` wake IPIs (`kernel/src/arch/x86_64/smp.rs`), verified live in `-smp 2` UEFI QEMU (`fine_locks=1 lock_order_ok=1 lock_checks=1547 fast_syscalls=20 idle_halts=74 idle_wakes=76 max_concurrent_user=2 free_before=49137 free_after=49137`).
+- **Merged baseline:** `main` at `c57a532` (PR #171 M48 merged on 2/2 CI: `check` 3m3s, `boot` 6m49s; PR #170 M47 merged @ `e73bb5c`; Release **`v1.3`** published at `d5f8e20`).
+- **Active branch:** `feat/m49-pcm-audio-mixer-wav`
+- **Active feature:** **M49 — Multi-Channel PCM Audio Mixer & `.wav` Playback** — Implemented a pure `#![no_std]` `#![forbid(unsafe_code)]` 4-channel 48 kHz 16-bit stereo (`S16_LE`) software PCM mixer (`apps/rbus-broker/src/mixer.rs`) with independent per-channel gain/mute, master volume/mute, additive saturating `i32 -> i16` clamping, chunked multi-track `.wav` mixing, and real 24-bar peak waveform extraction (`apps/rbus-broker/src/wav.rs`); exposed `audio.{mixer_info,mute,channel_volume,pcm_write,mixer_flush,mix_wav}` over `RBus` feeding the shared VMO ring to `virtio-snd-drv`/`hda-drv`; extracted modular `apps/shell/src/audio_cmds.rs` (`audio <info|mixer|volume|mute|chvol|chmute|tone|play|mix>`, tightening `m5_cmds.rs` ratchet to 2,613 LOC); upgraded `/bin/viewer.elf` with real 24-bar WAV waveform bars, `[Mute]`/`[Unmute]` toggle, and a live 4-channel Mixer Strip; and exposed streaming PCM in `crates/rustic-libc` (`rustic_audio_pcm_write`, `rustic_audio_pcm_write_ch`) and WASI (`rustic_audio_v1::{audio_pcm_write,audio_pcm_write_ch}` + `apps/wasm-run`). Live UEFI QEMU + VNC QA (`m49_qa_e2e.py`, 3 inspected PNGs) verified 24k mono WAV resampling, simultaneous 2-track WAV mixing with saturating clipping (`clipped=220`), live 2-channel WASI PCM streaming (`multi=2 mixed_frames=13216`), Dock `Files` -> `Viewer` playback & mute toggle, ACPI S5 `reclaimed=1`, and host `rustic-mkfs fsck` clean.
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope

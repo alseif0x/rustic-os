@@ -5,8 +5,9 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 
 use crate::app::{
-    MediaContent, NODE_BTN_PRIMARY, NODE_BTN_RELOAD, NODE_BTN_SECONDARY, NODE_BTN_TERTIARY,
-    NODE_HEADING, NODE_META, NODE_STATUS, NODE_WINDOW, ViewerState, scale_image_for_scene,
+    MediaContent, NODE_BTN_MUTE, NODE_BTN_PRIMARY, NODE_BTN_RELOAD, NODE_BTN_SECONDARY,
+    NODE_BTN_TERTIARY, NODE_HEADING, NODE_META, NODE_STATUS, NODE_WINDOW, ViewerState,
+    scale_image_for_scene,
 };
 
 struct Palette {
@@ -175,7 +176,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
     cmds.push(cmd_rect("fill_rect", 0, 0, cw, 40, pal.toolbar));
     cmds.push(cmd_rect("border", 0, 39, cw, 1, pal.border));
 
-    let title_str = fit_line(&state.path, cw.saturating_sub(320));
+    let title_str = fit_line(&state.path, cw.saturating_sub(396));
     cmds.push(cmd_text(12, 12, &title_str, pal.text));
     nodes.push(node(
         NODE_HEADING,
@@ -184,7 +185,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
         &state.path,
         "",
         false,
-        (12, 8, cw.saturating_sub(320).max(80), 24),
+        (12, 8, cw.saturating_sub(396).max(80), 24),
         &[],
         &[],
     ));
@@ -192,10 +193,15 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
 
     // Right-aligned toolbar action buttons
     let btn_y = 7u64;
-    let reload_x = cw.saturating_sub(78);
-    let b3_x = reload_x.saturating_sub(74);
-    let b2_x = b3_x.saturating_sub(78);
-    let b1_x = b2_x.saturating_sub(88);
+    let reload_x = cw.saturating_sub(74);
+    let b3_x = reload_x.saturating_sub(68);
+    let b2_x = b3_x.saturating_sub(70);
+    let mute_x = b2_x.saturating_sub(76);
+    let b1_x = if state.is_audio() {
+        mute_x.saturating_sub(86)
+    } else {
+        b2_x.saturating_sub(86)
+    };
 
     if state.is_audio() {
         push_button(
@@ -205,9 +211,31 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             NODE_BTN_PRIMARY,
             "PlayWav",
             "Play WAV",
-            (b1_x, btn_y, 82, 26),
+            (b1_x, btn_y, 80, 26),
             pal.active,
             pal.btn_text,
+        );
+        let mute_lbl = if state.master_muted { "Unmute" } else { "Mute" };
+        let mute_bg = if state.master_muted {
+            pal.danger
+        } else {
+            pal.border
+        };
+        let mute_fg = if state.master_muted {
+            pal.btn_text
+        } else {
+            pal.text
+        };
+        push_button(
+            &mut nodes,
+            &mut cmds,
+            &mut children,
+            NODE_BTN_MUTE,
+            "ToggleMute",
+            mute_lbl,
+            (mute_x, btn_y, 70, 26),
+            mute_bg,
+            mute_fg,
         );
         push_button(
             &mut nodes,
@@ -216,7 +244,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             NODE_BTN_SECONDARY,
             "VolDown",
             "Vol -",
-            (b2_x, btn_y, 72, 26),
+            (b2_x, btn_y, 64, 26),
             pal.accent,
             pal.btn_text,
         );
@@ -227,7 +255,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             NODE_BTN_TERTIARY,
             "VolUp",
             "Vol +",
-            (b3_x, btn_y, 68, 26),
+            (b3_x, btn_y, 62, 26),
             pal.accent,
             pal.btn_text,
         );
@@ -239,7 +267,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             NODE_BTN_PRIMARY,
             "ZoomOut",
             "Zoom -",
-            (b1_x, btn_y, 82, 26),
+            (b1_x, btn_y, 80, 26),
             pal.accent,
             pal.btn_text,
         );
@@ -250,7 +278,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             NODE_BTN_SECONDARY,
             "ZoomIn",
             "Zoom +",
-            (b2_x, btn_y, 72, 26),
+            (b2_x, btn_y, 64, 26),
             pal.accent,
             pal.btn_text,
         );
@@ -261,7 +289,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             NODE_BTN_TERTIARY,
             "ZoomFit",
             "100%",
-            (b3_x, btn_y, 68, 26),
+            (b3_x, btn_y, 62, 26),
             pal.active,
             pal.btn_text,
         );
@@ -273,7 +301,7 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
         NODE_BTN_RELOAD,
         "Reload",
         "Reload",
-        (reload_x, btn_y, 68, 26),
+        (reload_x, btn_y, 64, 26),
         pal.border,
         pal.text,
     );
@@ -331,8 +359,8 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             )
         }
         MediaContent::Audio(meta) => {
-            let card_w = canvas_w.saturating_sub(48).min(460);
-            let card_h = canvas_h.saturating_sub(36).min(190);
+            let card_w = canvas_w.saturating_sub(28).min(520);
+            let card_h = canvas_h.saturating_sub(18).min(290);
             let card_x = canvas_x + canvas_w.saturating_sub(card_w) / 2;
             let card_y = canvas_y + canvas_h.saturating_sub(card_h) / 2;
             cmds.push(cmd_rect(
@@ -344,28 +372,59 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
                 pal.card,
             ));
             cmds.push(cmd_rect(
-                "border", card_x, card_y, card_w, card_h, pal.accent,
+                "border",
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                if state.master_muted {
+                    pal.danger
+                } else {
+                    pal.accent
+                },
             ));
-            let badge = format!("RIFF/WAVE PCM Audio  |  Volume: {}%", state.volume_pct);
-            cmds.push(cmd_text(card_x + 16, card_y + 14, &badge, pal.text));
+            let state_tag = if state.master_muted { "MUTED" } else { "LIVE" };
+            let badge = format!(
+                "4-Ch 48 kHz PCM Mixer  |  Master: {}% [{}]",
+                state.volume_pct, state_tag
+            );
+            cmds.push(cmd_text(
+                card_x + 14,
+                card_y + 10,
+                &fit_line(&badge, card_w.saturating_sub(28)),
+                if state.master_muted {
+                    pal.danger
+                } else {
+                    pal.text
+                },
+            ));
 
-            // Stylized deterministic waveform equalizer bars inside the audio player card.
+            // Real peak-amplitude waveform bars computed from WAV samples (fallback if empty).
             let bars = 24u64;
-            let bar_area_w = card_w.saturating_sub(32);
+            let bar_area_w = card_w.saturating_sub(28);
             let bar_step = (bar_area_w / bars).max(10);
             let bar_w = bar_step.saturating_sub(4).max(4);
-            let wave_mid_y = card_y + 78;
+            let wave_mid_y = card_y + 66;
             for i in 0..bars {
-                let seed = (i.wrapping_mul(17) ^ meta.source_frames.wrapping_add(i * 7)) % 28;
-                let half_h = 8 + seed;
-                let bar_color = if meta.play_count > 0 {
+                let amp_pct = meta
+                    .waveform
+                    .get(i as usize)
+                    .copied()
+                    .map(u64::from)
+                    .unwrap_or_else(|| {
+                        ((i.wrapping_mul(17) ^ meta.source_frames.wrapping_add(i * 7)) % 70) + 15
+                    });
+                let half_h = 5 + ((amp_pct * 26) / 100);
+                let bar_color = if state.master_muted {
+                    pal.border
+                } else if meta.play_count > 0 {
                     pal.wave_hi
                 } else {
                     pal.wave_lo
                 };
                 cmds.push(cmd_rect(
                     "fill_rect",
-                    card_x + 16 + i * bar_step,
+                    card_x + 14 + i * bar_step,
                     wave_mid_y.saturating_sub(half_h),
                     bar_w,
                     half_h * 2,
@@ -374,29 +433,102 @@ pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, 
             }
 
             let details = format!(
-                "{} Hz | {} ch | {}-bit PCM | {} ms ({} bytes)",
+                "{} Hz | {} ch | {}-bit PCM | {} ms ({} B)",
                 meta.sample_rate, meta.channels, meta.bits_per_sample, meta.duration_ms, meta.bytes
             );
             cmds.push(cmd_text(
-                card_x + 16,
-                card_y + card_h.saturating_sub(46),
-                &fit_line(&details, card_w.saturating_sub(32)),
+                card_x + 14,
+                card_y + 104,
+                &fit_line(&details, card_w.saturating_sub(28)),
                 pal.muted,
             ));
-            let plays = if meta.play_count > 0 {
+
+            let plays = if meta.play_count > 0 || state.streams_mixed > 0 {
                 format!(
-                    "Plays: {} (last {} stereo frames @ 48 kHz)",
-                    meta.play_count, meta.last_played_frames
+                    "Plays: {} | Mixed: {} frames ({} passes, {} multi-ch)",
+                    meta.play_count,
+                    state.mixed_frames,
+                    state.streams_mixed,
+                    state.multi_stream_mixes
                 )
             } else {
-                String::from("Press [Play WAV] or Space/Enter to stream over Ring-3 audio")
+                String::from("Press [Play WAV] or Space to stream via 4-ch PCM mixer")
             };
             cmds.push(cmd_text(
-                card_x + 16,
-                card_y + card_h.saturating_sub(24),
-                &fit_line(&plays, card_w.saturating_sub(32)),
+                card_x + 14,
+                card_y + 124,
+                &fit_line(&plays, card_w.saturating_sub(28)),
                 pal.text,
             ));
+
+            // 4-Channel Mixer Strip rendered inside the lower half of the audio card.
+            if card_h >= 210 {
+                let strip_y = card_y + 148;
+                let strip_w = card_w.saturating_sub(28);
+                cmds.push(cmd_rect(
+                    "border",
+                    card_x + 14,
+                    strip_y,
+                    strip_w,
+                    1,
+                    pal.border,
+                ));
+                let col_w = (strip_w / 4).max(80);
+                for idx in 0..4u64 {
+                    let cx = card_x + 14 + idx * col_w;
+                    let cw_inner = col_w.saturating_sub(8);
+                    let ch = state.mixer_channels.get(idx as usize);
+                    let (lbl, vol, muted, written) = match ch {
+                        Some(c) => (c.label.as_str(), c.volume, c.muted, c.frames_written),
+                        None => ("ch", 100, false, 0),
+                    };
+                    let head = format!("CH{idx} {}%", vol);
+                    cmds.push(cmd_text(
+                        cx,
+                        strip_y + 8,
+                        &fit_line(&head, cw_inner),
+                        if muted { pal.danger } else { pal.text },
+                    ));
+                    // Level bar background + filled meter
+                    let bar_y = strip_y + 28;
+                    cmds.push(cmd_rect("fill_rect", cx, bar_y, cw_inner, 10, pal.canvas));
+                    let fill_w = (cw_inner * vol) / 100;
+                    if fill_w > 0 {
+                        cmds.push(cmd_rect(
+                            "fill_rect",
+                            cx,
+                            bar_y,
+                            fill_w,
+                            10,
+                            if muted || state.master_muted {
+                                pal.border
+                            } else if written > 0 {
+                                pal.active
+                            } else {
+                                pal.accent
+                            },
+                        ));
+                    }
+                    let tag = if muted {
+                        String::from("[MUTE]")
+                    } else {
+                        String::from(lbl)
+                    };
+                    cmds.push(cmd_text(
+                        cx,
+                        strip_y + 44,
+                        &fit_line(&tag, cw_inner),
+                        pal.muted,
+                    ));
+                    let f_line = format!("{written}f");
+                    cmds.push(cmd_text(
+                        cx,
+                        strip_y + 62,
+                        &fit_line(&f_line, cw_inner),
+                        pal.muted,
+                    ));
+                }
+            }
             details
         }
         MediaContent::Error(err) => {

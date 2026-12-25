@@ -594,6 +594,43 @@ mod c_abi {
         }
     }
 
+    /// Streams 48 kHz 16-bit stereo `S16_LE` PCM bytes on mixer channel `0` and flushes to hardware.
+    ///
+    /// Returns the number of stereo frames written (`>= 0`) or `-1` on error.
+    ///
+    /// # Safety
+    /// `pcm_ptr` must be valid for reads of `byte_len` bytes when `byte_len > 0`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_audio_pcm_write(pcm_ptr: *const u8, byte_len: usize) -> c_int {
+        // SAFETY: Forwarded directly to `rustic_audio_pcm_write_ch` under the same contract.
+        unsafe { rustic_audio_pcm_write_ch(0, pcm_ptr, byte_len, 1) }
+    }
+
+    /// Streams 48 kHz 16-bit stereo `S16_LE` PCM bytes onto mixer `channel` (`0..=3`).
+    /// When `flush != 0`, mixes all active channels simultaneously and streams over shared VMO.
+    ///
+    /// Returns the number of stereo frames written (`>= 0`) or `-1` on error.
+    ///
+    /// # Safety
+    /// `pcm_ptr` must be valid for reads of `byte_len` bytes when `byte_len > 0`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rustic_audio_pcm_write_ch(
+        channel: c_uint,
+        pcm_ptr: *const u8,
+        byte_len: usize,
+        flush: c_int,
+    ) -> c_int {
+        if pcm_ptr.is_null() || byte_len == 0 || !byte_len.is_multiple_of(4) {
+            return -1;
+        }
+        // SAFETY: Caller guarantees `pcm_ptr` is valid for `byte_len` readable bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(pcm_ptr, byte_len) };
+        match ui::with_guest_bus(|bus| posix::audio_pcm_write(bus, channel, bytes, flush != 0)) {
+            Ok(frames) => frames.min(c_int::MAX as usize) as c_int,
+            Err(_) => -1,
+        }
+    }
+
     // Opaque token arrays whose addresses uniquely identify open `FILE*` and `DIR*` slots.
     static FILE_TOKENS: [u8; MAX_POSIX_FDS] = [0u8; MAX_POSIX_FDS];
     static DIR_TOKENS: [u8; MAX_POSIX_DIRS] = [0u8; MAX_POSIX_DIRS];

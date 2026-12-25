@@ -640,7 +640,7 @@ fn execute_stage(
             Ok(false)
         }
         "audio" => {
-            m5_cmds::cmd_audio(args, rbus, out)?;
+            crate::audio_cmds::cmd_audio(&state.cwd, args, rbus, out)?;
             Ok(false)
         }
         "driver" => {
@@ -824,7 +824,7 @@ fn write_help(out: &mut Vec<u8>) {
         "  browse <elf> [bg=1] <args>   Launch isolated Ring-3 browser tab over RBus\n",
         "  term <elf> [bg=1] [args]     Launch interactive graphical terminal over RBus\n",
         "  files <elf> [bg=1] [args]    Launch graphical file & CoW snapshot manager over RBus\n",
-        "  audio <info|volume|tone>     Inspect VirtIO Sound PCM device, set volume, or play tone\n",
+        "  audio <info|mixer|volume|mute|chvol|tone|play|mix>  4-channel PCM mixer & WAV playback\n",
         "  vault <status|unlock|lock>   Manage ChaCha20-Poly1305 encrypted /vault container\n",
         "  sysmon [elf] [bg=1]          Launch native Ring-3 System Monitor GUI app\n",
         "  settings [elf] [bg=1]        Launch native Ring-3 RusticOS Settings GUI app\n",
