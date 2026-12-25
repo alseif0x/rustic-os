@@ -74,14 +74,28 @@ impl ServerGuard {
         ciphersuite: Option<&str>,
         groups: Option<&str>,
     ) -> Self {
+        Self::spawn_with_alpn(cert_pem, key_pem, response_body, ciphersuite, groups, None)
+    }
+
+    fn spawn_with_alpn(
+        cert_pem: &Path,
+        key_pem: &Path,
+        response_body: &str,
+        ciphersuite: Option<&str>,
+        groups: Option<&str>,
+        alpn_csv: Option<&str>,
+    ) -> Self {
         let script = r#"
 import socket, ssl, sys
 
 cert_path, key_path, body = sys.argv[1], sys.argv[2], sys.argv[3].encode("utf-8")
+alpn_csv = sys.argv[4] if len(sys.argv) > 4 else ""
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 ctx.maximum_version = ssl.TLSVersion.TLSv1_3
 ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+if alpn_csv:
+    ctx.set_alpn_protocols([p for p in alpn_csv.split(",") if p])
 
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -96,11 +110,13 @@ try:
     conn.settimeout(5.0)
     with ctx.wrap_socket(conn, server_side=True) as tls:
         _ = tls.recv(4096)
+        sel = tls.selected_alpn_protocol() or "none"
+        payload = body + f"|alpn={sel}".encode("utf-8") if alpn_csv else body
         resp = (
             b"HTTP/1.1 200 OK\r\n"
-            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
             + b"Connection: close\r\n\r\n"
-            + body
+            + payload
         )
         tls.sendall(resp)
 except Exception:
@@ -115,6 +131,7 @@ finally:
             .arg(cert_pem)
             .arg(key_pem)
             .arg(response_body)
+            .arg(alpn_csv.unwrap_or(""))
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -1083,6 +1100,90 @@ fn live_openssl_tls13_negotiates_secp256r1_ecdhe_and_x25519() {
         .expect("forced X25519 TLS 1.3 handshake must succeed");
         assert_eq!(group, Some(GROUP_X25519));
         assert!(resp.ends_with("\r\n\r\nx25519-forced-ok"));
+    }
+
+    let _ = pki.dir.path();
+}
+
+#[test]
+fn live_openssl_tls13_negotiates_alpn_h2_and_http11() {
+    let pki = TestPki::generate();
+    let parsed_leaf = X509Cert::parse_der(&pki.valid_leaf_der).unwrap();
+    let now_unix_secs = parsed_leaf.not_before + 30 * 86_400;
+
+    let run_alpn = |port: u16, offered: &[&[u8]]| -> (String, Option<Vec<u8>>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Tls13Client::new_with_alpn(
+            "api.rustic.test",
+            vec![pki.trusted_ca_der.clone()],
+            now_unix_secs,
+            [0x44u8; 32],
+            [0x66u8; 32],
+            offered,
+        )
+        .unwrap();
+        stream.write_all(&client.take_outgoing()).unwrap();
+        let mut buf = [0u8; 4096];
+        while !client.is_established() {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0);
+            client.feed_bytes(&buf[..n]).unwrap();
+        }
+        let alpn = client.negotiated_alpn().map(|b| b.to_vec());
+        client
+            .write_app_data(
+                b"GET /alpn HTTP/1.1\r\nHost: api.rustic.test\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream.write_all(&client.take_outgoing()).unwrap();
+        let mut resp = Vec::new();
+        while !client.is_closed() {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    client.feed_bytes(&buf[..n]).unwrap();
+                    resp.extend_from_slice(&client.take_app_data());
+                }
+                Err(e) => panic!("read error: {e}"),
+            }
+        }
+        (String::from_utf8_lossy(&resp).into_owned(), alpn)
+    };
+
+    // 1. Server supports h2 + http/1.1; client offers [h2, http/1.1] -> selects h2.
+    {
+        let srv = ServerGuard::spawn_with_alpn(
+            &pki.valid_leaf_pem,
+            &pki.leaf_key_pem,
+            "alpn-test",
+            None,
+            None,
+            Some("h2,http/1.1"),
+        );
+        let (resp, alpn) = run_alpn(srv.port, &[b"h2", b"http/1.1"]);
+        assert_eq!(alpn.as_deref(), Some(b"h2".as_slice()));
+        assert!(resp.ends_with("alpn-test|alpn=h2"), "{resp}");
+    }
+
+    // 2. Server supports only http/1.1; client offers [h2, http/1.1] -> falls back to http/1.1.
+    {
+        let srv = ServerGuard::spawn_with_alpn(
+            &pki.valid_leaf_pem,
+            &pki.leaf_key_pem,
+            "alpn-fallback",
+            None,
+            None,
+            Some("http/1.1"),
+        );
+        let (resp, alpn) = run_alpn(srv.port, &[b"h2", b"http/1.1"]);
+        assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
+        assert!(resp.ends_with("alpn-fallback|alpn=http/1.1"), "{resp}");
     }
 
     let _ = pki.dir.path();

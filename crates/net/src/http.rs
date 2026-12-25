@@ -212,6 +212,16 @@ pub fn parse_http_response_streaming(
     raw: &[u8],
     eof: bool,
 ) -> Result<Option<HttpResponse>, NetError> {
+    Ok(parse_http_response_streaming_framed(raw, eof)?.map(|(resp, _, _)| resp))
+}
+
+/// Parses an HTTP/1.1 response buffer, returning `(response, bytes_consumed, keep_alive_eligible)`
+/// so persistent HTTP/1.1 keep-alive connection pools know exact message boundaries and whether
+/// the peer permitted connection reuse (`Connection: close` or close-delimited bodies disable reuse).
+pub fn parse_http_response_streaming_framed(
+    raw: &[u8],
+    eof: bool,
+) -> Result<Option<(HttpResponse, usize, bool)>, NetError> {
     let Some(header_split) = find_crlf_crlf(raw) else {
         if raw.len() > MAX_HTTP_HEADER_BYTES {
             return Err(NetError::HttpFormat);
@@ -232,6 +242,7 @@ pub fn parse_http_response_streaming(
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut content_encoding: Option<&str> = None;
+    let mut conn_close = false;
 
     for line in lines {
         if line.is_empty() {
@@ -268,32 +279,43 @@ pub fn parse_http_response_streaming(
             is_chunked = true;
         } else if name.eq_ignore_ascii_case("content-encoding") {
             content_encoding = Some(val);
+        } else if name.eq_ignore_ascii_case("connection")
+            && val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        {
+            conn_close = true;
         }
 
         headers.push((name.to_string(), val.to_string()));
     }
 
-    let body_raw = &raw[header_split + 4..];
+    let body_start = header_split + 4;
+    let body_raw = &raw[body_start..];
 
     // Responses that cannot carry a message body per RFC 9112.
     if (100..200).contains(&status) || status == 204 || status == 304 {
-        return Ok(Some(HttpResponse {
-            status,
-            headers,
-            body: Vec::new(),
-        }));
+        return Ok(Some((
+            HttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            },
+            body_start,
+            !conn_close,
+        )));
     }
 
-    let wire_body = if is_chunked {
-        let Some(body) = decode_chunked_body(body_raw)? else {
+    let (wire_body, body_consumed, framed) = if is_chunked {
+        let Some((body, used)) = decode_chunked_body_with_len(body_raw)? else {
             return Ok(None);
         };
-        body
+        (body, used, true)
     } else if let Some(expected) = content_length {
         if body_raw.len() < expected {
             return Ok(None);
         }
-        body_raw[..expected].to_vec()
+        (body_raw[..expected].to_vec(), expected, true)
     } else {
         if !eof {
             return Ok(None);
@@ -301,15 +323,19 @@ pub fn parse_http_response_streaming(
         if body_raw.len() > MAX_HTTP_BODY_BYTES {
             return Err(NetError::HttpFormat);
         }
-        body_raw.to_vec()
+        (body_raw.to_vec(), body_raw.len(), false)
     };
 
     let body = decode_content_encoding(&wire_body, content_encoding)?;
-    Ok(Some(HttpResponse {
-        status,
-        headers,
-        body,
-    }))
+    Ok(Some((
+        HttpResponse {
+            status,
+            headers,
+            body,
+        },
+        body_start + body_consumed,
+        framed && !conn_close,
+    )))
 }
 
 fn decode_content_encoding(raw: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, NetError> {
@@ -701,7 +727,7 @@ fn is_http_token_byte(b: u8) -> bool {
         )
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, NetError> {
+fn decode_chunked_body_with_len(raw: &[u8]) -> Result<Option<(Vec<u8>, usize)>, NetError> {
     let mut pos = 0usize;
     let mut out = Vec::new();
 
@@ -748,7 +774,7 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, NetError> {
                 }
                 pos += trailer_crlf + 2;
                 if trailer_crlf == 0 {
-                    return Ok(Some(out));
+                    return Ok(Some((out, pos)));
                 }
                 trailer_lines += 1;
                 if trailer_lines > MAX_TRAILER_LINES {

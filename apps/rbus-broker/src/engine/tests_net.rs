@@ -89,6 +89,8 @@ fn net_service_enforces_authority_and_propagates_exact_error_details() {
             Ok(HttpsResult {
                 status: 200,
                 body: out,
+                is_h2: false,
+                reused: false,
             })
         }
     }
@@ -565,6 +567,8 @@ fn net_firewall_profiles_and_list_egress_enforce_admin_authority() {
             Ok(HttpsResult {
                 status: 200,
                 body: Vec::new(),
+                is_h2: false,
+                reused: false,
             })
         }
     }
@@ -931,6 +935,8 @@ fn net_set_static_dhcp_and_sntp_persist_config_without_clobbering_profile() {
             Ok(HttpsResult {
                 status: 200,
                 body: Vec::new(),
+                is_h2: false,
+                reused: false,
             })
         }
 
@@ -1094,6 +1100,8 @@ fn m36_ipv6_dns_aaaa_and_ws_send_work_over_net_backend() {
             Ok(crate::net_client::HttpsResult {
                 status: 200,
                 body: Vec::new(),
+                is_h2: false,
+                reused: false,
             })
         }
         fn dns_aaaa(&mut self, _: &str, _: [u8; 4], _: u16) -> Result<[u8; 16], NetCallError> {
@@ -1244,6 +1252,8 @@ fn m43_dual_stack_https_supports_ipv6_literals_and_aaaa_fallback() {
             Ok(HttpsResult {
                 status: 200,
                 body: alloc::format!("ok-v6:{host}:{path}").into_bytes(),
+                is_h2: false,
+                reused: false,
             })
         }
     }

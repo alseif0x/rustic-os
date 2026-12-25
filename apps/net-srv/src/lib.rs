@@ -11,6 +11,8 @@
 extern crate alloc;
 
 pub mod drivers;
+pub mod https_transport;
+pub mod pool;
 pub mod service;
 pub mod wire;
 

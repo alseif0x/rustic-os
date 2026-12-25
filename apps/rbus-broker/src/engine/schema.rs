@@ -714,6 +714,43 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 required_action: ActionMask::READ,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("set_doh"),
+                description: String::from(
+                    "Admin: configure or disable optional RFC 8484 DNS-over-HTTPS (DoH) resolver governed by EgressPolicy",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param(
+                        "enabled",
+                        ParamType::Bool,
+                        true,
+                        "Enable or disable DNS-over-HTTPS resolution",
+                    ),
+                    param("host", ParamType::Str, false, "DoH server hostname"),
+                    param(
+                        "port",
+                        ParamType::U64,
+                        false,
+                        "DoH HTTPS TCP port (defaults to 443)",
+                    ),
+                    param(
+                        "path",
+                        ParamType::Str,
+                        false,
+                        "DoH endpoint path (defaults to /dns-query)",
+                    ),
+                    param("ip", ParamType::Str, false, "Optional explicit DoH IPv4 address"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("stats"),
+                description: String::from(
+                    "Query HTTP/2, HTTP/1.1, TLS connection pool, DNS cache, and DoH telemetry counters",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
         ],
     });
 

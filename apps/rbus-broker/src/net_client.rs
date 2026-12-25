@@ -26,6 +26,22 @@ impl NetCallError {
 pub struct HttpsResult {
     pub status: u16,
     pub body: Vec<u8>,
+    pub is_h2: bool,
+    pub reused: bool,
+}
+
+/// Live M58 HTTP/2, connection pool, DNS cache, and DoH counters from `net-srv` (`OP_NET_STATS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStatsInfo {
+    pub h2_requests: u64,
+    pub h1_requests: u64,
+    pub pool_hits: u64,
+    pub pool_misses: u64,
+    pub pool_active: u64,
+    pub doh_enabled: bool,
+    pub doh_queries: u64,
+    pub dns_cache_entries: u64,
+    pub dns_cache_hits: u64,
 }
 
 /// Completed RFC 6455 WebSocket (`wss://`) exchange response returned by [`NetBackend::ws_exchange`].
@@ -188,6 +204,18 @@ pub trait NetBackend {
             "https6_unsupported",
         ))
     }
+    fn set_doh(
+        &mut self,
+        _host: Option<&str>,
+        _port: u16,
+        _path: &str,
+        _ip: Option<[u8; 4]>,
+    ) -> Result<bool, NetCallError> {
+        Ok(false)
+    }
+    fn stats(&mut self) -> Result<NetStatsInfo, NetCallError> {
+        Ok(NetStatsInfo::default())
+    }
 }
 
 /// `net-srv` 64-byte IPC wire opcodes (must stay in lockstep with `apps/net-srv/src/wire.rs`).
@@ -208,6 +236,8 @@ pub const NET_OP_DNS_AAAA: u64 = 14;
 pub const NET_OP_IPV6_INFO: u64 = 15;
 pub const NET_OP_PING6: u64 = 16;
 pub const NET_OP_HTTPS_V6: u64 = 17;
+pub const NET_OP_SET_DOH: u64 = 18;
+pub const NET_OP_NET_STATS: u64 = 19;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -725,6 +755,8 @@ mod guest {
             Ok(HttpsResult {
                 status,
                 body: resp_body,
+                is_h2: (reply[3] & 0xFF) == 2,
+                reused: ((reply[3] >> 8) & 1) != 0,
             })
         }
 
@@ -898,6 +930,58 @@ mod guest {
             Ok(HttpsResult {
                 status,
                 body: resp_body,
+                is_h2: (reply[3] & 0xFF) == 2,
+                reused: ((reply[3] >> 8) & 1) != 0,
+            })
+        }
+
+        fn set_doh(
+            &mut self,
+            host: Option<&str>,
+            port: u16,
+            path: &str,
+            ip: Option<[u8; 4]>,
+        ) -> Result<bool, NetCallError> {
+            let (off, len) = if let Some(h) = host {
+                let encoded = encode_https_payload(h, path, &[])?;
+                self.write_in(&encoded)?
+            } else {
+                (0, 0)
+            };
+            let reply = self.rpc(
+                [
+                    NET_OP_SET_DOH,
+                    off,
+                    len,
+                    u64::from(port),
+                    ip.map_or(0, pack_ipv4),
+                    u64::from(ip.is_some()),
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            Ok(reply[1] != 0)
+        }
+
+        fn stats(&mut self) -> Result<NetStatsInfo, NetCallError> {
+            let reply = self.rpc([NET_OP_NET_STATS, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            Ok(NetStatsInfo {
+                h2_requests: reply[1] & 0xFFFF_FFFF,
+                h1_requests: reply[1] >> 32,
+                pool_hits: reply[2] & 0xFFFF_FFFF,
+                pool_misses: reply[2] >> 32,
+                pool_active: reply[3] & 0xFFFF_FFFF,
+                doh_enabled: (reply[3] >> 32) != 0,
+                doh_queries: reply[4],
+                dns_cache_entries: reply[5],
+                dns_cache_hits: reply[6],
             })
         }
     }

@@ -970,9 +970,9 @@ pub fn cmd_net(
                 )),
             }
         }
-        _ => Err(format!(
-            "net: unknown subcommand '{sub}' (use load-trust|allow|clear|dns|get|post|app-policy)"
-        )),
+        "stats" => crate::m58_cmds::cmd_net_stats(rest, rbus, out),
+        "doh" => crate::m58_cmds::cmd_net_doh(rest, rbus, out),
+        _ => Err(format!("net: unknown subcommand '{sub}'")),
     }
 }
 

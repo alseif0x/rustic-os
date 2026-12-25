@@ -53,6 +53,7 @@ const TLS_VERSION_1_3: u16 = 0x0304;
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
+const EXT_ALPN: u16 = 0x0010;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_KEY_SHARE: u16 = 0x0033;
 
@@ -227,6 +228,8 @@ pub struct Tls13Client {
     state: HandshakeState,
     cipher_suite: Option<CipherSuite>,
     key_exchange_group: Option<u16>,
+    offered_alpn: Vec<Vec<u8>>,
+    negotiated_alpn: Option<Vec<u8>>,
     transcript: Sha256,
     hs_secrets: Option<HandshakeSecrets>,
     c_ap_secret: Option<[u8; SHA256_LEN]>,
@@ -253,12 +256,46 @@ impl Tls13Client {
         client_random: [u8; 32],
         x25519_secret: [u8; 32],
     ) -> Result<Self, CryptoError> {
+        Self::new_with_alpn(
+            server_name,
+            trust_anchors_der,
+            now_unix_secs,
+            client_random,
+            x25519_secret,
+            &[],
+        )
+    }
+
+    /// Creates a new TLS 1.3 client offering RFC 7301 ALPN protocol identifiers
+    /// (for example `&[b"h2", b"http/1.1"]`) inside `ClientHello`.
+    pub fn new_with_alpn(
+        server_name: &str,
+        trust_anchors_der: Vec<Vec<u8>>,
+        now_unix_secs: i64,
+        client_random: [u8; 32],
+        x25519_secret: [u8; 32],
+        alpn_protocols: &[&[u8]],
+    ) -> Result<Self, CryptoError> {
         if server_name.is_empty()
             || server_name.len() > 255
             || !server_name
                 .bytes()
                 .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
         {
+            return Err(CryptoError::TlsProtocol);
+        }
+        let mut offered_alpn = Vec::with_capacity(alpn_protocols.len());
+        let mut alpn_list_bytes = 0usize;
+        for proto in alpn_protocols {
+            if proto.is_empty() || proto.len() > 255 {
+                return Err(CryptoError::TlsProtocol);
+            }
+            alpn_list_bytes = alpn_list_bytes
+                .checked_add(1 + proto.len())
+                .ok_or(CryptoError::TlsProtocol)?;
+            offered_alpn.push(proto.to_vec());
+        }
+        if alpn_list_bytes > usize::from(u16::MAX) {
             return Err(CryptoError::TlsProtocol);
         }
 
@@ -274,7 +311,13 @@ impl Tls13Client {
         let p256_secret = p256_derive_scalar_bytes(&p256_seed);
         let p256_pub = p256_public_from_secret(&p256_secret)?;
 
-        let ch_hs = build_client_hello(server_name, &client_random, &client_pub, &p256_pub);
+        let ch_hs = build_client_hello(
+            server_name,
+            &client_random,
+            &client_pub,
+            &p256_pub,
+            alpn_protocols,
+        );
         let mut transcript = Sha256::new();
         transcript.update(&ch_hs);
 
@@ -293,6 +336,8 @@ impl Tls13Client {
             state: HandshakeState::WaitServerHello,
             cipher_suite: None,
             key_exchange_group: None,
+            offered_alpn,
+            negotiated_alpn: None,
             transcript,
             hs_secrets: None,
             c_ap_secret: None,
@@ -341,6 +386,12 @@ impl Tls13Client {
     /// once `ServerHello` has been processed.
     pub fn key_exchange_group(&self) -> Option<u16> {
         self.key_exchange_group
+    }
+
+    /// Returns the server-selected RFC 7301 ALPN protocol identifier (for example `b"h2"`
+    /// or `b"http/1.1"`) once `EncryptedExtensions` has been processed.
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.negotiated_alpn.as_deref()
     }
 
     /// Feeds raw incoming transport bytes into the TLS 1.3 record parser and
@@ -664,10 +715,33 @@ impl Tls13Client {
         r.expect_empty()?;
 
         let mut ext_r = SliceReader::new(exts_bytes);
+        let mut saw_alpn = false;
         while !ext_r.is_empty() {
-            let _ext_type = ext_r.read_u16()?;
+            let ext_type = ext_r.read_u16()?;
             let ext_len = usize::from(ext_r.read_u16()?);
-            let _ = ext_r.read_bytes(ext_len)?;
+            let ext_data = ext_r.read_bytes(ext_len)?;
+            if ext_type == EXT_ALPN {
+                if saw_alpn || self.offered_alpn.is_empty() {
+                    return Err(CryptoError::TlsProtocol);
+                }
+                saw_alpn = true;
+                let mut ar = SliceReader::new(ext_data);
+                let list_len = usize::from(ar.read_u16()?);
+                let list_bytes = ar.read_bytes(list_len)?;
+                ar.expect_empty()?;
+                let mut lr = SliceReader::new(list_bytes);
+                let proto_len = usize::from(lr.read_u8()?);
+                if proto_len == 0 {
+                    return Err(CryptoError::TlsProtocol);
+                }
+                let proto = lr.read_bytes(proto_len)?;
+                // RFC 7301 Section 3.1: server MUST select exactly one protocol we offered.
+                lr.expect_empty()?;
+                if !self.offered_alpn.iter().any(|p| p.as_slice() == proto) {
+                    return Err(CryptoError::TlsProtocol);
+                }
+                self.negotiated_alpn = Some(proto.to_vec());
+            }
         }
 
         self.transcript.update(raw_msg);
@@ -875,6 +949,7 @@ fn build_client_hello(
     client_random: &[u8; 32],
     x25519_pub: &[u8; 32],
     p256_pub: &[u8; 65],
+    alpn_protocols: &[&[u8]],
 ) -> Vec<u8> {
     let name_bytes = server_name.as_bytes();
     let mut exts = Vec::with_capacity(192 + name_bytes.len());
@@ -921,6 +996,20 @@ fn build_client_hello(
     exts.extend_from_slice(&SIG_ECDSA_SECP256R1_SHA256.to_be_bytes());
     exts.extend_from_slice(&SIG_RSA_PSS_RSAE_SHA256.to_be_bytes());
     exts.extend_from_slice(&SIG_RSA_PKCS1_SHA256.to_be_bytes());
+
+    // Extension: application_layer_protocol_negotiation (ALPN, 0x0010, RFC 7301).
+    if !alpn_protocols.is_empty() {
+        let mut proto_list = Vec::new();
+        for proto in alpn_protocols {
+            proto_list.push(proto.len() as u8);
+            proto_list.extend_from_slice(proto);
+        }
+        let ext_len = (2 + proto_list.len()) as u16;
+        exts.extend_from_slice(&EXT_ALPN.to_be_bytes());
+        exts.extend_from_slice(&ext_len.to_be_bytes());
+        exts.extend_from_slice(&(proto_list.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&proto_list);
+    }
 
     // Extension: key_share (0x0033) -> [(x25519, 32B), (secp256r1, 65B)].
     // Sending both shares allows 1-RTT completion with both X25519 and P-256-only servers.

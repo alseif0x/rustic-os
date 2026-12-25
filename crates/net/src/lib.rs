@@ -13,6 +13,9 @@ pub mod dhcp;
 pub mod dns;
 pub mod error;
 pub mod frame;
+pub mod h2;
+pub mod hpack;
+mod hpack_huffman;
 pub mod http;
 pub mod inflate;
 pub mod ipv6;
@@ -43,11 +46,19 @@ pub use crate::frame::{
     encode_ipv4, encode_tcp, encode_udp, internet_checksum, parse_arp, parse_ethernet, parse_ipv4,
     parse_tcp, parse_udp, transport_checksum,
 };
+pub use crate::h2::{
+    FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
+    FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_PING, FRAME_PRIORITY, FRAME_PUSH_PROMISE,
+    FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, H2_CLIENT_PREFACE, H2Client, H2Frame,
+    SETTINGS_ENABLE_PUSH, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_INITIAL_WINDOW_SIZE,
+    SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE, encode_frame,
+};
+pub use crate::hpack::{DEFAULT_HPACK_TABLE_SIZE, HpackDecoder, HpackEncoder};
 pub use crate::http::{
     HttpMethod, HttpRequest, HttpResponse, ParsedUrl, encode_http_request,
     extract_content_disposition_filename, parse_http_response, parse_http_response_streaming,
-    parse_url, resolve_redirect, resolve_redirect_from, resolve_redirect_with_ip,
-    validate_redirect,
+    parse_http_response_streaming_framed, parse_url, resolve_redirect, resolve_redirect_from,
+    resolve_redirect_with_ip, validate_redirect,
 };
 pub use crate::inflate::{
     InflateError, adler32, crc32_ieee, inflate_gzip, inflate_raw, inflate_zlib,
