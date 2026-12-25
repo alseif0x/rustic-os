@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Standalone external freestanding C11 application for RusticOS Ring-3 (`rustic-libc` v3). */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int cmp_int(const void *a, const void *b) {
+    int va = *(const int *)a;
+    int vb = *(const int *)b;
+    return (va > vb) - (va < vb);
+}
+
+int main(int argc, char **argv) {
+    const char *tag = (argc >= 2 && argv[1] != NULL) ? argv[1] : "default";
+    int nums[5] = {42, -3, 19, 0, 7};
+    qsort(nums, 5u, sizeof(nums[0]), cmp_int);
+
+    double root = sqrt(2.0) * 10.0;
+    int persisted = 0;
+    FILE *fw = fopen("/work/__APP_NAME___out.txt", "wb");
+    if (fw != NULL) {
+        fprintf(fw, "__APP_NAME__ c11 tag=%s root=%.2f min=%d max=%d\n", tag, root, nums[0], nums[4]);
+        if (fclose(fw) == 0) {
+            FILE *fr = fopen("/work/__APP_NAME___out.txt", "rb");
+            if (fr != NULL) {
+                char buf[128];
+                size_t got = fread(buf, 1u, sizeof(buf) - 1u, fr);
+                buf[got] = '\0';
+                fclose(fr);
+                if (strstr(buf, tag) != NULL) {
+                    persisted = 1;
+                }
+            }
+        }
+    }
+
+    printf(
+        "RUSTIC_SDK_C11_OK app=__APP_NAME__ argc=%d tag=%s persisted=%d root=%.2f sorted=%d..%d\n",
+        argc,
+        tag,
+        persisted,
+        root,
+        nums[0],
+        nums[4]
+    );
+    return 0;
+}

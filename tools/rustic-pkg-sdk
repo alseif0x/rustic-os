@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Executable wrapper for the RusticOS External App SDK v2 (`rustic-pkg-sdk`)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rustic_pkg_sdk  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(rustic_pkg_sdk.main())

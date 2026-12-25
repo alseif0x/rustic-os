@@ -1,28 +1,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# RusticOS External App SDK Template (`sdk-template/`)
+# RusticOS External App SDK Templates (`sdk-template/`)
 
-This directory contains the standalone project template used by `tools/rustic_sdk_cli.py` to scaffold, compile, sign, and verify external Ring-3 RusticOS applications completely outside the monorepo.
+Standalone project templates used by `tools/rustic-pkg-sdk` (SDK v2) and `tools/rustic_sdk_cli.py` to scaffold, compile, sign, publish, and verify external Ring-3 RusticOS applications outside the monorepo:
 
-## Quickstart
+- `sdk-template/wasm-rust/` — Standard Rust `std` (`wasm32-wasip1`, zero RusticOS crate dependencies)
+- `sdk-template/c11-app/` — Freestanding C11 CLI (`rustic-libc` v3 sysroot)
+- `sdk-template/c11-gui/` — Freestanding C11 Desktop GUI + Audio (`rustic-libc` v3 + `<rustic_ui.h>`)
+- `sdk-template/` (root) — Native `no_std` Rust (`x86_64-unknown-none` + `rustic-sdk`)
 
-```bash
-# 1. Scaffold a new standalone external app in /tmp/my-app
-python3 tools/rustic_sdk_cli.py new my-app --dir /tmp/my-app
-
-# 2. Build the static W^X x86_64-unknown-none ELF64 binary
-python3 tools/rustic_sdk_cli.py build --project /tmp/my-app
-
-# 3. Package & sign into an Ed25519-signed RUSTPKG1 archive (.rpkg)
-python3 tools/rustic_sdk_cli.py pack \
-  --project /tmp/my-app \
-  --version 0.1.0 \
-  --seed-hex 1111111111111111111111111111111111111111111111111111111111111111 \
-  --out /tmp/my-app.rpkg \
-  --pubkey-out /tmp/my-app.pub
-
-# 4. Cryptographically verify the signed .rpkg archive
-python3 tools/rustic_sdk_cli.py verify --pkg /tmp/my-app.rpkg --pubkey /tmp/my-app.pub
-```
-
-Install the signed package inside RusticOS via `pkg install /packages/my-app.rpkg` (with your trusted key under `/etc/pkg/trusted.pub`) or distribute it from a signed HTTPS repository via `rustic-mkfs repo-sign`.
+See [docs/EXTERNAL-SDK.md](../docs/EXTERNAL-SDK.md) for the complete external developer workflow, self-hosted signed repository catalog generation (`repo-index`), and one-command live UEFI QEMU verification (`qemu-verify`).
