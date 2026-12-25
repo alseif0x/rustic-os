@@ -137,6 +137,10 @@ def smp_sched_verified(serial):
             and values.get("ap_slices", 0) > 0
             and values.get("max_concurrent_user", 0) >= 2
             and values.get("lapic_ticks", 0) > 0
+            and values.get("fine_locks") == 1
+            and values.get("lock_order_ok") == 1
+            and values.get("fast_syscalls", 0) > 0
+            and values.get("idle_halts", 0) > 0
             and values.get("reclaimed") == 1
             and values["free_before"] == values["free_after"] > 0
         )

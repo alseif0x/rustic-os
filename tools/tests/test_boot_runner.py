@@ -204,7 +204,9 @@ class OutcomeTests(unittest.TestCase):
     def test_smp_sched_evidence_requires_simultaneous_ring3_execution_and_reclaim(self):
         good = (
             "RUSTIC SMP_SCHED verified=1 cpus=2 bsp_slices=40 ap_slices=35 "
-            "max_concurrent_user=2 lapic_ticks=12 resched_ipis=18 reclaimed=1 "
+            "max_concurrent_user=2 lapic_ticks=12 resched_ipis=18 "
+            "fine_locks=1 lock_order_ok=1 lock_checks=120 fast_syscalls=16 "
+            "idle_halts=5 idle_wakes=4 reclaimed=1 "
             "free_before=50000 free_after=50000"
         )
         self.assertTrue(smp_sched_verified(good))
@@ -216,6 +218,10 @@ class OutcomeTests(unittest.TestCase):
             ("ap_slices=35", "ap_slices=0"),
             ("max_concurrent_user=2", "max_concurrent_user=1"),
             ("lapic_ticks=12", "lapic_ticks=0"),
+            ("fine_locks=1", "fine_locks=0"),
+            ("lock_order_ok=1", "lock_order_ok=0"),
+            ("fast_syscalls=16", "fast_syscalls=0"),
+            ("idle_halts=5", "idle_halts=0"),
             ("reclaimed=1", "reclaimed=0"),
             ("free_after=50000", "free_after=49999"),
         ]:

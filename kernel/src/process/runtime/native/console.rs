@@ -8,7 +8,7 @@ use rustic_abi::runtime::*;
 pub(super) fn ready() -> bool {
     Serial::take().is_some_and(|s| s.ready())
 }
-pub(super) fn dispatch(
+pub(in super::super) fn dispatch(
     number: u64,
     p: &mut Process,
     owner: u64,

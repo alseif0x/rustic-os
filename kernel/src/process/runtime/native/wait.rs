@@ -39,7 +39,7 @@ pub(in super::super) fn readiness(
     }
     (ready || interrupts::ticks() >= deadline).then_some(0)
 }
-pub(super) fn dispatch(
+pub(in super::super) fn dispatch(
     p: &Process,
     broker: &Broker,
     hw: &HwTable,

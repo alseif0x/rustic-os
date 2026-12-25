@@ -12,7 +12,7 @@ use rustic_abi::vmo as abi;
 use rustic_kernel::{ipc::Broker, memory::vmo::VmoTable};
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch(
+pub(in super::super) fn dispatch(
     number: u64,
     args: [u64; 3],
     owner: u64,

@@ -156,92 +156,14 @@ impl Manager {
     /// processes) whose kernel wait has become ready, waking the process if it was
     /// blocked. Returns `true` if at least one thread became newly runnable.
     pub(super) fn refresh_thread_waiters(&mut self) -> bool {
-        let mut woke_any_global = false;
-        for slot in 0..CAPACITY {
-            let Some(pid) = self.table.pid_at(slot) else {
-                continue;
-            };
-            let state = self.table.state(pid).unwrap();
-            if !matches!(state, State::Ready | State::Blocked | State::Running) {
-                continue;
-            }
-            let process = self.processes[slot].as_mut().unwrap();
-            let mut woke_any = false;
-            for index in 0..process.threads.len() {
-                if process.threads[index].state != ThreadState::Active
-                    || process.threads[index].running_on.is_some()
-                {
-                    continue;
-                }
-                let Some(pending) = process.thread_pending(index) else {
-                    continue;
-                };
-                let result = match pending {
-                    Pending::Console => {
-                        if self.session.console != pid.0 {
-                            rustic_abi::runtime::Error::Denied.code()
-                        } else if super::native::console::readiness() {
-                            0
-                        } else {
-                            continue;
-                        }
-                    }
-                    Pending::Any {
-                        handles,
-                        count,
-                        deadline,
-                    } => {
-                        let Some(value) = super::native::wait::readiness(
-                            &self.broker,
-                            &self.hw,
-                            pid.0,
-                            &handles[..count],
-                            deadline,
-                        ) else {
-                            continue;
-                        };
-                        value
-                    }
-                    Pending::Ipc(handle) => match self.broker.peek(pid.0, handle) {
-                        Ok(_) => 0,
-                        Err(rustic_abi::ipc::Error::WouldBlock) => continue,
-                        Err(error) => error.code(),
-                    },
-                    Pending::Block { handle, id } => {
-                        match self.block.broker.wait(pid.0, handle, id) {
-                            Ok(()) => 0,
-                            Err(rustic_abi::block::Error::WouldBlock) => continue,
-                            Err(error) => error.code(),
-                        }
-                    }
-                    Pending::Futex { deadline_ns, .. } => {
-                        let Some(deadline) = deadline_ns else {
-                            continue;
-                        };
-                        if apic::monotonic_ns() >= deadline {
-                            rustic_abi::runtime::Error::WouldBlock.code()
-                        } else {
-                            continue;
-                        }
-                    }
-                };
-                if index == process.active_thread {
-                    process.pending = None;
-                    process.frame.result(result);
-                } else {
-                    process.threads[index].pending = None;
-                    process.threads[index].frame.result(result);
-                }
-                woke_any = true;
-            }
-            if woke_any {
-                woke_any_global = true;
-                if state == State::Blocked {
-                    self.table.wake(pid).unwrap();
-                }
-            }
-        }
-        woke_any_global
+        refresh_thread_waiters_parts(
+            &mut self.table,
+            &mut self.processes,
+            &self.session,
+            &self.broker,
+            &self.block,
+            &self.hw,
+        )
     }
 
     /// Execute one event outside IRQ context, then apply lifecycle policy.
@@ -346,61 +268,27 @@ impl Manager {
         fault_addr: u64,
         memory: &mut Memory,
     ) -> bool {
-        let present = (error & 1) != 0;
-        let write = (error & 2) != 0;
-        let user = (error & 4) != 0;
-        let reserved = (error & 8) != 0;
-        let fetch = (error & 16) != 0;
-        if !user || present || write || reserved {
-            return false;
-        }
-        let page_va = fault_addr & !(rustic_kernel::memory::PAGE_SIZE - 1);
-        let Some(process) = self.processes.get_mut(slot).and_then(Option::as_mut) else {
-            return false;
-        };
-        let Some(digest) = process.text_digest else {
-            return false;
-        };
-        // Another sibling thread may have already faulted this page before SMP quiescing.
-        if process.shared_ro_ranges.iter().any(|&(base, pages)| {
-            page_va >= base && page_va < base + pages * rustic_kernel::memory::PAGE_SIZE
-        }) {
-            return true;
-        }
-        let Some(Ok((frame, executable, reused))) =
-            self.text_cache
-                .resolve_demand_page(digest, process.load_bias, page_va, fetch, memory)
-        else {
-            return false;
-        };
-        if memory
-            .map_shared_ro_pages(&mut process.space, page_va, &[frame], executable)
-            .is_err()
-        {
-            return false;
-        }
-        process.shared_ro_ranges.push((page_va, 1));
-        process.demand_faults += 1;
-        if reused {
-            process.shared_text_reused += 1;
-        }
-        true
+        try_demand_page_parts(
+            &mut self.processes,
+            &mut self.text_cache,
+            slot,
+            error,
+            fault_addr,
+            memory,
+        )
     }
 
     pub(super) fn finish(&mut self, pid: Pid, exit: Exit) -> Result<(), Error> {
-        self.table.finish(pid, exit)?;
-        if self.session.console == pid.0 {
-            self.session.console = 0;
-        }
-        self.processes[self.table.slot(pid)?]
-            .as_mut()
-            .unwrap()
-            .clear_all_pending();
-        self.broker.close_owner(pid.0);
-        self.block.broker.close_owner(pid.0);
-        self.refresh_thread_waiters();
-        self.refresh_waiters();
-        Ok(())
+        finish_parts(
+            &mut self.table,
+            &mut self.processes,
+            &mut self.session,
+            &mut self.broker,
+            &mut self.block,
+            &self.hw,
+            pid,
+            exit,
+        )
     }
 
     pub(super) fn kill(&mut self, pid: Pid) -> Result<(), Error> {
@@ -484,4 +372,171 @@ fn run_with_fpu(memory: &Memory, process: &mut Process) -> UserEvent {
         msr::write(msr::IA32_FS_BASE, 0);
         event
     }
+}
+
+pub(super) fn refresh_thread_waiters_parts(
+    table: &mut Table,
+    processes: &mut [Option<Process>],
+    session: &super::native::Session,
+    broker: &Broker,
+    block: &super::block::Service,
+    hw: &HwTable,
+) -> bool {
+    let mut woke_any_global = false;
+    for (slot, proc_slot) in processes.iter_mut().enumerate().take(CAPACITY) {
+        let Some(pid) = table.pid_at(slot) else {
+            continue;
+        };
+        let state = table.state(pid).unwrap();
+        if !matches!(state, State::Ready | State::Blocked | State::Running) {
+            continue;
+        }
+        let process = proc_slot.as_mut().unwrap();
+        let mut woke_any = false;
+        for index in 0..process.threads.len() {
+            if process.threads[index].state != ThreadState::Active
+                || process.threads[index].running_on.is_some()
+            {
+                continue;
+            }
+            let Some(pending) = process.thread_pending(index) else {
+                continue;
+            };
+            let result = match pending {
+                Pending::Console => {
+                    if session.console != pid.0 {
+                        rustic_abi::runtime::Error::Denied.code()
+                    } else if super::native::console::readiness() {
+                        0
+                    } else {
+                        continue;
+                    }
+                }
+                Pending::Any {
+                    handles,
+                    count,
+                    deadline,
+                } => {
+                    let Some(value) = super::native::wait::readiness(
+                        broker,
+                        hw,
+                        pid.0,
+                        &handles[..count],
+                        deadline,
+                    ) else {
+                        continue;
+                    };
+                    value
+                }
+                Pending::Ipc(handle) => match broker.peek(pid.0, handle) {
+                    Ok(_) => 0,
+                    Err(rustic_abi::ipc::Error::WouldBlock) => continue,
+                    Err(error) => error.code(),
+                },
+                Pending::Block { handle, id } => match block.broker.wait(pid.0, handle, id) {
+                    Ok(()) => 0,
+                    Err(rustic_abi::block::Error::WouldBlock) => continue,
+                    Err(error) => error.code(),
+                },
+                Pending::Futex { deadline_ns, .. } => {
+                    let Some(deadline) = deadline_ns else {
+                        continue;
+                    };
+                    if apic::monotonic_ns() >= deadline {
+                        rustic_abi::runtime::Error::WouldBlock.code()
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            if index == process.active_thread {
+                process.pending = None;
+                process.frame.result(result);
+            } else {
+                process.threads[index].pending = None;
+                process.threads[index].frame.result(result);
+            }
+            woke_any = true;
+        }
+        if woke_any {
+            woke_any_global = true;
+            if state == State::Blocked {
+                table.wake(pid).unwrap();
+            }
+        }
+    }
+    woke_any_global
+}
+
+pub(super) fn try_demand_page_parts(
+    processes: &mut [Option<Process>],
+    text_cache: &mut SharedTextCache,
+    slot: usize,
+    error: u64,
+    fault_addr: u64,
+    memory: &mut Memory,
+) -> bool {
+    let present = (error & 1) != 0;
+    let write = (error & 2) != 0;
+    let user = (error & 4) != 0;
+    let reserved = (error & 8) != 0;
+    let fetch = (error & 16) != 0;
+    if !user || present || write || reserved {
+        return false;
+    }
+    let page_va = fault_addr & !(rustic_kernel::memory::PAGE_SIZE - 1);
+    let Some(process) = processes.get_mut(slot).and_then(Option::as_mut) else {
+        return false;
+    };
+    let Some(digest) = process.text_digest else {
+        return false;
+    };
+    if process.shared_ro_ranges.iter().any(|&(base, pages)| {
+        page_va >= base && page_va < base + pages * rustic_kernel::memory::PAGE_SIZE
+    }) {
+        return true;
+    }
+    let Some(Ok((frame, executable, reused))) =
+        text_cache.resolve_demand_page(digest, process.load_bias, page_va, fetch, memory)
+    else {
+        return false;
+    };
+    if memory
+        .map_shared_ro_pages(&mut process.space, page_va, &[frame], executable)
+        .is_err()
+    {
+        return false;
+    }
+    process.shared_ro_ranges.push((page_va, 1));
+    process.demand_faults += 1;
+    if reused {
+        process.shared_text_reused += 1;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_parts(
+    table: &mut Table,
+    processes: &mut [Option<Process>],
+    session: &mut super::native::Session,
+    broker: &mut Broker,
+    block: &mut super::block::Service,
+    hw: &HwTable,
+    pid: Pid,
+    exit: Exit,
+) -> Result<(), Error> {
+    table.finish(pid, exit)?;
+    if session.console == pid.0 {
+        session.console = 0;
+    }
+    processes[table.slot(pid)?]
+        .as_mut()
+        .unwrap()
+        .clear_all_pending();
+    broker.close_owner(pid.0);
+    block.broker.close_owner(pid.0);
+    let _ = refresh_thread_waiters_parts(table, processes, session, broker, block, hw);
+    let _ = super::waiters::refresh_waiters_parts(table, processes, session, broker, block, hw);
+    Ok(())
 }

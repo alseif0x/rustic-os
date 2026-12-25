@@ -12,7 +12,7 @@ use rustic_kernel::{
     process::heap,
 };
 
-pub(super) fn dispatch(
+pub(in super::super) fn dispatch(
     number: u64,
     process: &mut Process,
     owner: u64,
