@@ -2,7 +2,7 @@
 
 # Contributing to RusticOS
 
-The [living plan](https://github.com/alseif0x/rustic-os/issues/1) defines requirements and execution rules. Issues specify outcomes, dependencies, deliverables, tests and limits. Milestones group acceptance criteria while allowing early research.
+[Architecture v2](docs/ARCHITECTURE-V2.md) and the [Master Roadmap](docs/ROADMAP-V2.md) (`RusticOS v2.0`, `M0`–`M64`) define the architecture, invariants, and verification rules; post-`v2.0` long-term horizons are tracked in [Horizon #31](https://github.com/alseif0x/rustic-os/issues/31) and active [GitHub Issues](https://github.com/alseif0x/rustic-os/issues). Issues specify outcomes, dependencies, deliverables, tests and limits.
 
 ## Before implementing
 

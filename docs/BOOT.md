@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Booting RusticOS
+# Booting RusticOS (`v2.0`)
 
-This experimental image targets the R0 virtual machine. Acceptance modes validate behavior and end the test; `mode=shell` boots the lean v2 supervisor and interactive serial shell. QEMU and host tools run on a reviewed Ubuntu amd64 baseline, 24.04 or 26.04, natively or through WSL2; another release is refused by the [development tools](DEVELOPMENT.md). The guest runs its own kernel.
+RusticOS `v2.0` boots natively on 64-bit `x86_64` UEFI via Limine `12.8.0` under QEMU (`pc-q35-8.2`, `-smp 2`, OVMF) or real bare-metal hardware ([BARE-METAL-GUIDE.md](BARE-METAL-GUIDE.md)). QEMU and host tools run on a reviewed Ubuntu amd64 baseline (`24.04` or `26.04`, natively or through WSL2).
 
-## Run
+## Quick Run Commands
 
 From the repository root, inside Ubuntu with the [development tools](DEVELOPMENT.md):
 
@@ -13,70 +13,43 @@ source ~/.cargo/env
 python3 tools/environment.py install
 cargo xtask check
 python3 -m unittest discover -s tools/tests -v
-python3 tools/boot.py run --mode ok
+
+# Run all 26 live -smp 2 UEFI QEMU acceptance scenarios:
+python3 tools/boot.py test --timeout 60
+
+# Run the 7-phase bare-metal graphical installer wizard (Live ISO -> blank NVMe GPT install -> cold reboot):
+python3 tools/boot.py vm-install --wizard --timeout 90
+
+# Boot the interactive graphical RusticOS v2.0 desktop (auto-selects GTK, SDL, or VNC):
+python3 tools/boot.py gui
+
+# Build a single UEFI image without booting:
+python3 tools/boot.py image --mode desktop
+
+# Build the reproducible UEFI Live ISO + raw GPT USB disk image release kit:
+python3 tools/boot.py release --version v2.0
 ```
 
-The last command builds the static ELF and 64 MiB FAT32 volume, verifies reference packages/hashes and runs QEMU without a display, network or interactive monitor. The guest prints START, MAP and SUCCESS and exits through QEMU's test device. The command returns 0 if it verifies the marker, identity and exit status.
+## All 26 Verified Boot Scenarios (`tools/boot.py test`)
 
-To build without running:
-
-```sh
-python3 tools/boot.py image --mode ok
-```
-
-The resulting image is at artifacts/boot/ok/rustic-os.img, with the ELF in the same directory. It is a removable FAT32 boot volume, without GPT, containing EFI/BOOT/BOOTX64.EFI, kernel.elf, limine.conf and notices under licenses/. The tested path uses QEMU/OVMF's virtio drive; physical hardware has not been validated.
-
-## Cases and exit codes
-
-```sh
-python3 tools/boot.py test --timeout 30
-```
-
-| Fixture | Guest evidence | QEMU | run command |
+| Scenario(s) | Guest & Host Oracle Evidence | QEMU Exit | Runner Exit |
 | --- | --- | --- | --- |
-| ok | SUCCESS with expected build id | 33 | 0 |
-| panic | PANIC after map validation | 35 | 1 |
-| hang | HANG before halting the CPU | Terminated by runner at deadline | 124 |
-| invalid | FATAL for unknown mode | 37 | 1 |
-| exception | #UD, vector 6 and error 0 | 39 | 1 |
-| gp | #GP, vector 13 and error 0xfff8 | 39 | 1 |
-| doublefault | #DF, vector 8, error 0 and emergency stack | 39 | 1 |
-| timer-stall | Wait with IRQ0 masked after verifying a tick | Terminated on timeout | 124 |
-| memory-ro / memory-text-alias | #PF for prohibited write, error 0x3 and expected CR2 | 39 | 1 |
-| memory-nx | #PF for prohibited execution, error 0x11 and expected CR2 | 39 | 1 |
-| memory-unmapped / memory-guard | #PF for absent address, error 0 and expected CR2 | 39 | 1 |
-| block-persist / block-readonly / block-error / block-timeout / block-missing | Driver assertions and independent disk oracle | 33 | 0 |
-| shell | Lean v2 supervisor + interactive serial shell (`help`, `echo`, `ps`, `uptime`, `exit`) and zero-leak reclaim | 33 | 0 |
+| `ok` | `-smp 2` UEFI boot, KASLR, SMP scheduler (`max_concurrent_user=2`), interrupts/timers/RTC, VMOs/threads/futexes, `ET_DYN` PIE + `PT_TLS` + shared `.text`, `rustic-std` PAL, VMO quotas, ACPI `\_S5`, `sdk-probe`, zero leaked frames | `33` | `0` |
+| `panic`, `hang`, `invalid` | Terminal kernel panic, bounded hang timeout, and unknown boot-mode rejection | `35` / timeout / `37` | `1` / `124` / `1` |
+| `exception`, `gp`, `doublefault`, `timer-stall` | `#UD` (vec 6), `#GP` (vec 13), `#DF` (vec 8 on IST stack), masked-IRQ0 timeout | `39` / timeout | `1` / `124` |
+| `memory-ro`, `memory-nx`, `memory-unmapped`, `memory-text-alias`, `memory-guard` | `#PF` W^X, RO, NX, alias, unmapped, and guard-page enforcement (`CR2` verified) | `39` | `1` |
+| `block-persist`, `block-readonly`, `block-error`, `block-timeout`, `block-missing` | Block persistence across 2 boots, RO/error/timeout/missing-device contracts + host disk oracle | `33` | `0` |
+| `block-ring3` | Isolated Ring-3 modern VirtIO 1.0 `virtio-blk-drv`, deliberate `#UD` crash containment + restart + 2-boot host disk oracle | `33` | `0` |
+| `vfs` | 2-boot `RusticFS` CoW + `TmpFs` + `/bin/disk-probe.elf` disk ELF64 + 1 MiB SHA-256 + O(1) snapshot rollback + CRC32C corruption rejection + host `rustic-mkfs fsck` | `33` | `0` |
+| `shell` | Dual-storage (`VirtIO-blk` `RusticFS` + `NVMe` `FAT32` `/mnt/fat`), pipes, redirection, CoW `snap`, `/bin/edit.elf`, `fsck.fat` + `rustic-mkfs fsck` | `33` | `0` |
+| `rbus` | 7 isolated Ring-3 processes, external `AF_UNIX` MCP JSON-RPC 2.0 client over `virtio-vsock`, `ADR-0002` grants/approvals/O(1) revocation, `/var/audit.log`, CoW rollback | `33` | `0` |
+| `nvme` | 2-boot bare-metal Ring-3 PCIe NVMe 1.4 MSI-X driver (`msix_irqs > 0`, 8-sector I/O) + host disk oracle | `33` | `0` |
+| `net` | 8 isolated Ring-3 processes, DHCPv4, SNTPv4, Dual-Stack IPv6, OpenSSL TLS 1.3 (`Ed25519`/`ECDSA P-256`/`RSA`), HTTP/2, default-deny egress, `/bin/guest-agent.elf`, Ed25519 `.rpkg` install/tamper-reject/rollback | `33` | `0` |
+| `desktop` | Real `1280x800@32` UEFI GOP Ring-3 compositor, TrueType typography, VirtIO hardware input/cursor/drag/resize, taskbar launchers (`Files`, `Terminal`, `Browser`), `W1`–`W5` isolated browser tabs (UTF-8, images, JS, forms, TLS errors), zero leaked frames | `33` | `0` |
+| `hardware` | Bare-metal Q35 Ring-3 driver suite: ACPI `FADT`/`DSDT` `\_S5`, `ahci-drv` SATA + host SHA-256 oracle, `e1000e-drv` DHCP, `xhci-drv` USB HID, `virtio-gpu-drv` 2D scanout | `33` | `0` |
 
-The isa-debug-exit device transforms the value written by the kernel into (value × 2) + 1; these codes are specific to the R0 test. Any unexpected combination returns 2. The full M0 smoke suite returns 0 only if every mode matches its expected outcome and markers. A firmware timeout before reaching the fixture does not pass the hang test. `ok` checks [interrupts and waits](INTERRUPTS.md), [memory](MEMORY.md), [ring 3 processes](PROCESSES.md), [IPC](IPC.md) and the [SDK](SDK.md) before SUCCESS. Separate [block scenarios](BLOCK.md) verify kernel `virtio-blk` storage, error/timeout recovery, and restart persistence; [user-mode block access](BLOCK-ACCESS.md) documents the ring-3 block ABI.
+## Exit Codes & Evidence Artifacts
 
-30 seconds is the initial local budget; CI uses 45 seconds to absorb runner variation. Early positive boots took around 4 seconds; the later IPC acceptance sample took 8.626 seconds including guest self-tests (see #34). These are configuration-specific observations, not universal performance targets. The host kills only the QEMU process created by that run, waits for it to exit and also removes it if the runner is interrupted.
+The QEMU `isa-debug-exit` device maps kernel exit code `v` to `(v × 2) + 1` (`33` = clean success, `35` = panic, `37` = fatal config, `39` = expected fault). Real ACPI S5 `poweroff` (used by `vm-install --wizard` and live VNC QA suites) exits QEMU cleanly with code `0` (`reclaimed=1`).
 
-## Evidence
-
-Each fixture directory retains image.json (versions/configuration, commit and checkout state, source identifier and hashes), kernel.elf, rustic-os.img, serial.log, qemu.log and result.json (command, duration, timeout and status). suite.json is written only after all M0 suite cases finish. Logs are reset for each run; previous success is not reused.
-
-The direct build id identifies the kernel's Rust/assembly sources, shared ABI sources/manifests and build configuration; in the isolated executor it identifies the candidate commit. It does not replace the SHA-256 hash of the ELF or image. The image contains FAT filesystem timestamps: binary identity between rebuilds is not promised. The environment is also not hermetic because of the Ubuntu baseline and its transitive dependencies.
-
-## Responsibilities and trust
-
-- main.rs composes entry and panic handling.
-- boot/entry.rs coordinates stages; boot/limine.rs centralizes protocol requests and translation.
-- boot/map.rs, mode.rs and region.rs are pure host-tested logic with no Limine dependencies.
-- arch/x86_64/io.rs contains port instructions; serial.rs owns the UART through an exclusive token, bounded waits and no allocation.
-- diagnostic.rs emits errors; panic does not wait for locks or alias the serial owner.
-- tools/boot_support/image.py creates image files in owned directories; runner.py runs QEMU and classifies evidence.
-
-Limine bindings 0.5.0 use base revision 3 with Limine loader 12.8.0 and a requested 64 KiB stack. The consulted [specification revision](https://github.com/limine-bootloader/limine-protocol/blob/da65184e91f80fcb397270121b1e2515a11e01ee/PROTOCOL.md) is recorded in tools/environment.toml. limine 0.6.5 was not adopted because the inspected version requires experimental ptr_metadata.
-
-The bootloader and its pointers are trusted: the bindings rely on their validity and lifetime. Checks cover response availability, revision, nonempty/nonoverflowing ranges, ordering/nonoverlap, a 4096-entry limit and usable memory. Boot-data validation alone does not protect against a malicious loader or install owned page tables.
-
-The kernel enters with interrupts disabled, validates boot data and installs its own GDT/TSS/IDT and PIC/PIT before enabling IRQ0, on one CPU. It then prepares [allocation and owned page tables](MEMORY.md), also protecting aliases and the emergency guard. Bootloader memory stays reserved. Testing uses a read-only boot disk, disposable OVMF variables and no personal disk or directory. Block scenarios add a separately created sparse 4 GiB test disk.
-
-Licenses for Limine, the bindings, bitflags and Rust are included in the image. OVMF and QEMU remain external. See the [component inventory](dependencies.md). #33 adds [exceptions and time](INTERRUPTS.md), #9 [memory and protections](MEMORY.md), and #10 [native processes and isolation](PROCESSES.md). Minimal calls are documented in [PROCESS-ABI.md](PROCESS-ABI.md).
-
-## Block-device scenarios
-
-The block modes are `block-persist`, `block-readonly`, `block-error`, `block-timeout` and `block-missing`. They require successful guest checks (QEMU exit 33) plus the host oracle. Persistence starts two separate VMs with one freshly created disposable disk. Phase logs, selected disk bytes and hashes are retained; the sparse disk itself is removed. See [BLOCK.md](BLOCK.md) for the contract and limits.
-
-Pre-redesign V5/V7 recovery, admission, and JEV harness modes are retired in Architecture v2 M0 and preserved in Git tag `archive/pre-redesign-v7` (`b92e91e`). See [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md) for the M1–M5 roadmap.
+Each fixture writes fresh evidence under `artifacts/boot/<mode>/` (`image.json`, `kernel.elf`, `rustic-os.img`, `serial.log`, `qemu.log`, `result.json`), and `artifacts/boot/suite.json` is written only when all 26 scenarios succeed. Licenses for Limine, Rust crates, and bundled TrueType font subsets are copied into `/licenses/` on every image and ISO (see [dependencies.md](dependencies.md)).

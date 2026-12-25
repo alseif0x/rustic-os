@@ -2,7 +2,7 @@
 
 # RusticOS Documentation
 
-Start with the [project overview](../README.md), **[Architecture v2](ARCHITECTURE-V2.md)** (shipped `M0`–`M46` / `v1.3`), and **[Master Roadmap `v1.4` → `v2.0`](ROADMAP-V2.md)** (`M47`–`M64`). Every document below distinguishes currently implemented mechanisms from planned milestones.
+Start with the [project overview](../README.md), **[Architecture v2](ARCHITECTURE-V2.md)**, and **[Master Roadmap `v1.4` → `v2.0`](ROADMAP-V2.md)** (all milestones `M0`–`M64` shipped in **[RusticOS `v2.0`](https://github.com/alseif0x/rustic-os/releases/tag/v2.0)**). Every document below distinguishes verified implemented mechanisms from post-`v2.0` horizons.
 
 Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-format`) is preserved permanently in Git tag `archive/pre-redesign-v7` (`b92e91e`).
 
@@ -10,40 +10,41 @@ Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-for
 
 | Document | Status & Scope |
 | --- | --- |
-| [Architecture v2](ARCHITECTURE-V2.md) | Six architectural pillars, completed `M0`–`M46` (`v1.3`) summary, four anti-bloat engineering rules, and traceability to `archive/pre-redesign-v7` |
-| [Master Roadmap `v1.4` → `v2.0`](ROADMAP-V2.md) | **Approved (`M47`–`M64`)** — Architectural hygiene & SMP/PCM/PTY (`v1.4`), Desktop v3 (`v1.5`), real third-party `wasm32-wasip1`/C11 `.rpkg` ports (`v1.6`), HTTP/2 + QuickJS Browser v8 (`v1.7`), and AI-Native OS CoW Mission Sandboxes + `RBus` Inspector (`v2.0`) |
-| [ADR-0004: Capability microkernel & SMP](architecture/ADR-0004-capability-microkernel-and-smp.md) | **Adopted (M1 target)** — SMP, ACPI/LAPIC/IOAPIC/TSC, kernel `alloc`, `SYSCALL/SYSRET`, `FXSAVE/XSAVE`, user threads, VMOs, zero-copy IPC, PCIe ECAM/MSI-X, Ring-3 isolated drivers |
-| [ADR-0005: VFS & `RusticFS` CoW](architecture/ADR-0005-vfs-and-rusticfs-cow.md) | **Adopted (M2 target)** — Ring-3 VFS, crash-safe `RusticFS` CoW (4 KiB blocks, extents/B-tree, checksums, O(1) workspace snapshots), `FAT32`, and `tmpfs` |
-| [ADR-0006: `RBus`, semantic UI & web](architecture/ADR-0006-rbus-semantic-ui-and-web.md) | **Adopted (M3–M5 target)** — Unified typed binary `RBus`, MCP over `virtio-vsock`/TLS, semantic-first Ring-3 compositor, and two-stage isolated native browser |
-| [ADR-0002: Shared authority & delegation](architecture/ADR-0002-authority-and-delegation.md) | **Active** — Kernel-authenticated identity, no fixed permission tiers, authority ≠ autonomy ≠ confirmation, scoped grants with TTL and revocation, manual-first recovery |
+| [Architecture v2](ARCHITECTURE-V2.md) | Six architectural pillars (`M0`–`M64`), four anti-bloat engineering rules, and traceability to `archive/pre-redesign-v7` |
+| [Master Roadmap `v1.4` → `v2.0`](ROADMAP-V2.md) | **Shipped (`M47`–`M64`)** — Architectural hygiene & SMP/PCM/PTY (`v1.4`), Desktop v3 (`v1.5`), third-party `wasm32-wasip1`/C11 `.rpkg` ecosystem (`v1.6`), HTTP/2 + QuickJS Browser v8 + USB-Net/ACPI (`v1.7`), and AI-Native CoW Missions + SSE Copilot + Live `RBus` Inspector + Per-User Profiles/Vaults (`v2.0`) |
+| [ADR-0004: Capability microkernel & SMP](architecture/ADR-0004-capability-microkernel-and-smp.md) | **Implemented** — SMP, ACPI/LAPIC/IOAPIC/TSC, fine-grained locking, idle `HLT`, kernel `alloc`, `SYSCALL/SYSRET`, `FXSAVE64`, user threads, VMOs, futexes, PCIe ECAM/MSI-X, Ring-3 isolated drivers |
+| [ADR-0005: VFS & `RusticFS` CoW](architecture/ADR-0005-vfs-and-rusticfs-cow.md) | **Implemented** — Ring-3 VFS, crash-safe `RusticFS` CoW (4 KiB blocks, extents/B-tree, CRC32C, O(1) workspace snapshots), ChaCha20-Poly1305 `/vault`, `FAT32`, and `tmpfs` |
+| [ADR-0006: `RBus`, semantic UI & web](architecture/ADR-0006-rbus-semantic-ui-and-web.md) | **Implemented** — 18 first-party `RBus` services, MCP over `virtio-vsock`, semantic-first Ring-3 UEFI GOP compositor, Live `RBus` Inspector, and isolated `RusticBrowser v8` (QuickJS ES2023) |
+| [ADR-0002: Shared authority & delegation](architecture/ADR-0002-authority-and-delegation.md) | **Active & Enforced** — Kernel-authenticated identity, no fixed permission tiers, authority ≠ autonomy ≠ confirmation, scoped grants with TTL and O(1) revocation, CoW Mission Sandboxes, manual-first recovery |
 | [ADR-0001: Kernel and boot](architecture/ADR-0001-kernel-and-boot.md) | *Partially superseded by ADR-0004* — Retains UEFI/Limine v3 boot, W^X paging, modular Rust rules, and diagnostic exit checks |
 | [ADR-0003: Bounded service schemas](architecture/ADR-0003-service-contracts.md) | *Superseded by ADR-0005 & ADR-0006* — Historical pre-redesign contract baseline |
+| [Servo Readiness Gate](SERVO-READINESS.md) | Post-`v2.0` Stage 2 Servo integration gate & prerequisites |
 | [ADR template](architecture/ADR-template.md) | Template for new architecture decision records |
-| [Requirements v0.1](requirements-v0.1.md) | Historical requirements baseline (`R01`–`R12`, web contract `W1`–`W5`), mapped into M0–M5 in `ARCHITECTURE-V2.md` |
+| [Requirements v0.1](requirements-v0.1.md) | Historical requirements baseline (`R01`–`R12`, web contract `W1`–`W5`) |
 
-## Build, Run & State
+## Build, Run, Bare-Metal & Ecosystem
 
 | Guide | Purpose |
 | --- | --- |
-| [Current work state](WORK-STATE.md) | Compact continuation checkpoint for active branch, milestones, and pinned baselines |
-| [Development and checks](DEVELOPMENT.md) | Pinned Ubuntu 24.04/26.04 environments, workspace layout, check commands, and `<5 min` PR CI structure |
-| [Boot and VM tests](BOOT.md) | Build UEFI images, run QEMU smoke/shell modes, and inspect verification evidence |
+| [Current work state](WORK-STATE.md) | Compact continuation checkpoint for `v2.0`, recent PRs, and pinned baselines |
+| [Development and checks](DEVELOPMENT.md) | Pinned Ubuntu 24.04/26.04 environments, 61-package workspace layout, check commands, and CI structure |
+| [Boot and VM tests](BOOT.md) | Build UEFI images, run all 26 QEMU boot modes, interactive GUI desktop, installer wizard, and release kits |
+| [Bare-Metal Deployment Guide](BARE-METAL-GUIDE.md) | Flashing `v2.0` `.iso`/`.img` to USB, UEFI BIOS settings, supported hardware matrix, and 7-step installer |
+| [External App SDK v2](EXTERNAL-SDK.md) | Build, Ed25519-sign, publish, and live-verify external `wasm32-wasip1`, C11, and native apps with `rustic-pkg-sdk` |
 | [Development orchestration](ORCHESTRATION.md) | Optional project-scoped Codex / Claude Code delegation roles and evidence rules |
 
-## Implemented M0 Kernel & SDK Contracts
-
-These documents record the verified single-CPU M0 baseline that **M1** evolves into the multi-core capability kernel:
+## Core Kernel & SDK Contracts
 
 | Contract | Scope |
 | --- | --- |
-| [Interrupts and time](INTERRUPTS.md) | CPU exceptions, emergency IST stack, PIC/PIT timer interrupts, and bounded waits |
-| [Memory](MEMORY.md) | Physical frame allocator, owned 4-level page tables, W^X protection, and user heap pages |
-| [Processes](PROCESSES.md) | Static ELF64 loading, Ring-3 execution, timer preemption, fault containment, and reclamation |
-| [Process ABI](PROCESS-ABI.md) | M0 `INT 0x80` calling convention, version queries, exit, identity, diagnostics, and heap mapping |
+| [Interrupts and time](INTERRUPTS.md) | CPU exceptions, IST emergency stack, LAPIC/IOAPIC/TSC/RTC timers, futexes, and bounded waits |
+| [Memory](MEMORY.md) | Physical frame allocator, KASLR, owned 4-level page tables, W^X protection, VMOs, and memory quotas |
+| [Processes](PROCESSES.md) | ELF64 & `ET_DYN` PIE + `PT_TLS` loading, shared `.text` dedup, SMP preemption, fault containment, and reclamation |
+| [Process ABI](PROCESS-ABI.md) | `SYSCALL/SYSRET` ABI, VMOs, threads, futexes, PCIe/MSI-X/GOP capabilities, and power control |
 | [IPC and handles](IPC.md) | Versioned messages, kernel-provided sender identity, opaque handles, rights attenuation, and closure |
-| [Block storage](BLOCK.md) | Bounded kernel `virtio-blk` driver, DMA ownership, disposable disks, and restart persistence |
-| [User-mode block access](BLOCK-ACCESS.md) | Copied asynchronous sector ABI, scoped handles, cancellation, and DMA lifetime rules |
-| [Native SDK and manifests](SDK.md) | Guest entry macro, manifest schema v2 (SHA-256 integrity), bounded heap, and typed IPC/block clients |
+| [Block storage](BLOCK.md) | Block driver contracts, DMA ownership, disposable disks, and restart persistence |
+| [User-mode block access](BLOCK-ACCESS.md) | Asynchronous sector ABI, scoped handles, cancellation, and DMA lifetime rules |
+| [Native SDK and manifests](SDK.md) | Guest entry macro, manifest schema v2 (SHA-256 integrity), `#[global_allocator]`, and typed VFS/`RBus`/HW clients |
 
 ## Contribute & Distribute
 
@@ -51,6 +52,6 @@ These documents record the verified single-CPU M0 baseline that **M1** evolves i
 - [Engineering rules](../AGENTS.md)
 - [Licensing and provenance](LICENSING.md)
 - [Dependency and tool inventory](dependencies.md)
-- [Living project issues](https://github.com/alseif0x/rustic-os/issues)
+- [Post-`v2.0` Horizon #31](https://github.com/alseif0x/rustic-os/issues/31) · [GitHub Releases](https://github.com/alseif0x/rustic-os/releases)
 
 All maintained documentation is written in English. Documentation and design decisions never establish implementation; capability claims require revision-specific guest or host verification evidence.

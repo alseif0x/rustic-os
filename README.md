@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/alseif0x/rustic-os/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/alseif0x/rustic-os/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release: v2.0](https://img.shields.io/badge/release-v2.0%20%28M0%E2%80%93M64%29-emerald.svg)](docs/ROADMAP-V2.md)
+[![Release: v2.0](https://img.shields.io/badge/release-v2.0%20%28M0%E2%80%93M64%29-2ea44f.svg)](https://github.com/alseif0x/rustic-os/releases/tag/v2.0)
 [![Target: x86_64 UEFI](https://img.shields.io/badge/target-x86__64%20UEFI-555.svg)](docs/BARE-METAL-GUIDE.md)
 
 [Architecture v2](docs/ARCHITECTURE-V2.md) · [Roadmap v2.0](docs/ROADMAP-V2.md) · [Bare-Metal Guide](docs/BARE-METAL-GUIDE.md) · [External App SDK](docs/EXTERNAL-SDK.md) · [Get Started](#get-started) · [Contribute](CONTRIBUTING.md)
@@ -70,7 +70,7 @@ Full milestone specifications and exit criteria live in **[docs/ROADMAP-V2.md](d
 
 ## Contributing
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [docs/ARCHITECTURE-V2.md](docs/ARCHITECTURE-V2.md), and [docs/WORK-STATE.md](docs/WORK-STATE.md). Human and AI-assisted changes follow identical modularity, review, and live verification requirements.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [docs/ARCHITECTURE-V2.md](docs/ARCHITECTURE-V2.md), [docs/ROADMAP-V2.md](docs/ROADMAP-V2.md), and [docs/WORK-STATE.md](docs/WORK-STATE.md). Post-`v2.0` long-term horizons (Stage 2 Servo, self-hosting `rustc`, 3D GPU acceleration, Wi-Fi/Bluetooth) are tracked in [Horizon #31](https://github.com/alseif0x/rustic-os/issues/31). Human and AI-assisted changes follow identical modularity, review, and live verification requirements.
 
 ## License
 
