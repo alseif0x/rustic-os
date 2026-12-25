@@ -44,7 +44,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
       - name: Install pinned Rust
-        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none --target wasm32-wasip1
       - name: Install reference VM and ISO tools
         run: python3 tools/environment.py install
       - name: Run workspace checks and tooling tests

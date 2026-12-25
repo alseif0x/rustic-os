@@ -6,7 +6,8 @@ use alloc::string::String;
 use alloc::vec;
 
 use rustic_rbus::{
-    AuditOutcome, CallRequest, RBusError, SubjectId, Value, normalize_workspace_path,
+    ActionMask, AuditOutcome, CallRequest, RBusError, ResourceScope, SubjectId, Value,
+    normalize_workspace_path,
 };
 use rustic_sdk::vfs::{FileKind, VfsError};
 
@@ -21,9 +22,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let version = *self.versions.entry(norm.clone()).or_insert(1);
         let size = bytes.len() as u64;
-        let content = match String::from_utf8(bytes) {
-            Ok(text) => Value::Str(text),
-            Err(err) => Value::Bytes(err.into_bytes()),
+        let content = if bytes.len() <= rustic_rbus::WIRE_MAX_STRING_BYTES {
+            match String::from_utf8(bytes) {
+                Ok(text) => Value::Str(text),
+                Err(err) => Value::Bytes(err.into_bytes()),
+            }
+        } else {
+            Value::Bytes(bytes)
         };
         let payload = Value::Map(vec![
             (String::from("path"), Value::Str(norm.clone())),
@@ -179,6 +184,55 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("unlinked"), Value::Bool(true)),
         ]);
         Ok((None, payload, norm))
+    }
+
+    pub(super) fn exec_vfs_rmdir(&mut self, raw_path: &str) -> Result<ExecSuccess, ExecFailure> {
+        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        self.fs
+            .rmdir(&norm)
+            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
+        let payload = Value::Map(vec![
+            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("removed"), Value::Bool(true)),
+        ]);
+        Ok((None, payload, norm))
+    }
+
+    pub(super) fn exec_vfs_rename(
+        &mut self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let old_norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        let raw_dest = require_str_arg(req, "dest")?;
+        let new_norm = normalize_workspace_path(raw_dest).map_err(ExecFailure::from_err)?;
+        if !caller.is_admin {
+            let dest_scope = ResourceScope::Workspace(new_norm.clone());
+            self.authority
+                .authorize(
+                    caller.subject,
+                    &dest_scope,
+                    ActionMask::CREATE | ActionMask::WRITE,
+                    tick,
+                    req.confirmed,
+                )
+                .map_err(ExecFailure::from_err)?;
+        }
+        self.fs
+            .rename(&old_norm, &new_norm)
+            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
+        if let Some(ver) = self.versions.remove(&old_norm) {
+            self.versions.insert(new_norm.clone(), ver);
+        }
+        self.index.remove(&old_norm);
+        let payload = Value::Map(vec![
+            (String::from("path"), Value::Str(old_norm.clone())),
+            (String::from("dest"), Value::Str(new_norm)),
+            (String::from("renamed"), Value::Bool(true)),
+        ]);
+        Ok((None, payload, old_norm))
     }
 
     pub(super) fn exec_snap_create(

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fuel-bounded, `#![no_std]`, `#![forbid(unsafe_code)]` WebAssembly 1.0 interpreter.
 
+mod ops;
+
 use alloc::{vec, vec::Vec};
 
 use crate::{
@@ -8,12 +10,14 @@ use crate::{
     module::{BlockType, ConstExpr, MAX_MEMORY_PAGES, Module, PAGE_SIZE, ValType, read_block_type},
 };
 
+use self::ops::{exec_fc_prefix, exec_load, exec_numeric, exec_store};
+
 /// Default per-execution instruction fuel limit.
 pub const DEFAULT_FUEL: u64 = 2_000_000;
 /// Maximum nested function call depth.
-pub const MAX_CALL_DEPTH: usize = 128;
+pub const MAX_CALL_DEPTH: usize = 256;
 /// Maximum operand stack height.
-pub const MAX_VALUE_STACK: usize = 4096;
+pub const MAX_VALUE_STACK: usize = 8192;
 
 /// Runtime WebAssembly scalar value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,6 +170,7 @@ pub struct Instance<'m> {
     max_pages: u32,
     globals: Vec<Val>,
     table: Vec<Option<u32>>,
+    dropped_data: Vec<bool>,
     fuel_limit: u64,
     fuel_used: u64,
 }
@@ -196,6 +201,7 @@ impl<'m> Instance<'m> {
         };
         let mut memory = vec![0u8; (init_pages as usize) * PAGE_SIZE];
 
+        let mut dropped_data = Vec::with_capacity(module.data.len());
         for seg in &module.data {
             if let Some(ref expr) = seg.offset {
                 let off = eval_const(expr, &globals)?.as_i32()? as u32 as usize;
@@ -206,13 +212,20 @@ impl<'m> Instance<'m> {
                     return Err(Trap::MemoryOutOfBounds);
                 }
                 memory[off..end].copy_from_slice(&seg.data);
+                // Active data segments are implicitly dropped after instantiation (bulk-memory spec).
+                dropped_data.push(true);
+            } else {
+                dropped_data.push(false);
             }
         }
 
         let table_len = module.table.map_or(0, |t| t.min as usize);
         let mut table = vec![None; table_len];
         for seg in &module.elements {
-            let off = eval_const(&seg.offset, &globals)?.as_i32()? as u32 as usize;
+            let Some(ref offset_expr) = seg.offset else {
+                continue;
+            };
+            let off = eval_const(offset_expr, &globals)?.as_i32()? as u32 as usize;
             let end = off
                 .checked_add(seg.func_indices.len())
                 .ok_or(Trap::UndefinedElement)?;
@@ -230,6 +243,7 @@ impl<'m> Instance<'m> {
             max_pages,
             globals,
             table,
+            dropped_data,
             fuel_limit,
             fuel_used: 0,
         };
@@ -394,7 +408,6 @@ impl<'m> Instance<'m> {
                         let _ = labels.pop();
                         frame.pc = next_pc;
                     } else {
-                        // Function end: return `result_arity` values.
                         let finished = frames.pop().ok_or(Trap::MalformedBytecode)?;
                         let res = pop_n(&mut vstack, finished.result_arity)?;
                         vstack.truncate(finished.stack_base);
@@ -617,7 +630,14 @@ impl<'m> Instance<'m> {
                 }
                 0xfc => {
                     let sub = cur.read_u32_leb().map_err(|_| Trap::MalformedBytecode)?;
-                    exec_fc_prefix(sub, &mut cur, &mut vstack, &mut self.memory)?;
+                    exec_fc_prefix(
+                        sub,
+                        &mut cur,
+                        &mut vstack,
+                        &mut self.memory,
+                        &self.module.data,
+                        &mut self.dropped_data,
+                    )?;
                     frame.pc = op_pc + cur.pos();
                 }
                 other => return Err(Trap::UnsupportedOpcode(other)),
@@ -726,7 +746,6 @@ fn do_branch(
     let frame = frames.last_mut().ok_or(Trap::MalformedBytecode)?;
     let local_labels = labels.len() - frame.label_base;
     if depth == local_labels {
-        // Branch targeting the function frame itself == `return`.
         let finished = frames.pop().ok_or(Trap::MalformedBytecode)?;
         labels.truncate(finished.label_base);
         let res = pop_n(vstack, finished.result_arity)?;
@@ -751,7 +770,7 @@ fn do_branch(
     Ok(())
 }
 
-fn push_val(vstack: &mut Vec<Val>, val: Val) -> Result<(), Trap> {
+pub(super) fn push_val(vstack: &mut Vec<Val>, val: Val) -> Result<(), Trap> {
     if vstack.len() >= MAX_VALUE_STACK {
         return Err(Trap::StackOverflow);
     }
@@ -759,23 +778,23 @@ fn push_val(vstack: &mut Vec<Val>, val: Val) -> Result<(), Trap> {
     Ok(())
 }
 
-fn pop_val(vstack: &mut Vec<Val>) -> Result<Val, Trap> {
+pub(super) fn pop_val(vstack: &mut Vec<Val>) -> Result<Val, Trap> {
     vstack.pop().ok_or(Trap::StackUnderflow)
 }
 
-fn pop_i32(vstack: &mut Vec<Val>) -> Result<i32, Trap> {
+pub(super) fn pop_i32(vstack: &mut Vec<Val>) -> Result<i32, Trap> {
     pop_val(vstack)?.as_i32()
 }
 
-fn pop_i64(vstack: &mut Vec<Val>) -> Result<i64, Trap> {
+pub(super) fn pop_i64(vstack: &mut Vec<Val>) -> Result<i64, Trap> {
     pop_val(vstack)?.as_i64()
 }
 
-fn pop_f32(vstack: &mut Vec<Val>) -> Result<f32, Trap> {
+pub(super) fn pop_f32(vstack: &mut Vec<Val>) -> Result<f32, Trap> {
     pop_val(vstack)?.as_f32()
 }
 
-fn pop_f64(vstack: &mut Vec<Val>) -> Result<f64, Trap> {
+pub(super) fn pop_f64(vstack: &mut Vec<Val>) -> Result<f64, Trap> {
     pop_val(vstack)?.as_f64()
 }
 
@@ -792,637 +811,12 @@ fn effective_addr(base: u32, offset: u32) -> Result<usize, Trap> {
     usize::try_from(sum).map_err(|_| Trap::MemoryOutOfBounds)
 }
 
-fn mem_slice(memory: &[u8], addr: usize, len: usize) -> Result<&[u8], Trap> {
+pub(super) fn mem_slice(memory: &[u8], addr: usize, len: usize) -> Result<&[u8], Trap> {
     let end = addr.checked_add(len).ok_or(Trap::MemoryOutOfBounds)?;
     memory.get(addr..end).ok_or(Trap::MemoryOutOfBounds)
 }
 
-fn mem_slice_mut(memory: &mut [u8], addr: usize, len: usize) -> Result<&mut [u8], Trap> {
+pub(super) fn mem_slice_mut(memory: &mut [u8], addr: usize, len: usize) -> Result<&mut [u8], Trap> {
     let end = addr.checked_add(len).ok_or(Trap::MemoryOutOfBounds)?;
     memory.get_mut(addr..end).ok_or(Trap::MemoryOutOfBounds)
-}
-
-fn exec_load(op: u8, memory: &[u8], addr: usize) -> Result<Val, Trap> {
-    Ok(match op {
-        0x28 => {
-            let b = mem_slice(memory, addr, 4)?;
-            Val::I32(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        }
-        0x29 => {
-            let b = mem_slice(memory, addr, 8)?;
-            Val::I64(i64::from_le_bytes([
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            ]))
-        }
-        0x2a => {
-            let b = mem_slice(memory, addr, 4)?;
-            Val::F32(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        }
-        0x2b => {
-            let b = mem_slice(memory, addr, 8)?;
-            Val::F64(f64::from_le_bytes([
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            ]))
-        }
-        0x2c => Val::I32(i32::from(mem_slice(memory, addr, 1)?[0] as i8)),
-        0x2d => Val::I32(i32::from(mem_slice(memory, addr, 1)?[0])),
-        0x2e => {
-            let b = mem_slice(memory, addr, 2)?;
-            Val::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
-        }
-        0x2f => {
-            let b = mem_slice(memory, addr, 2)?;
-            Val::I32(i32::from(u16::from_le_bytes([b[0], b[1]])))
-        }
-        0x30 => Val::I64(i64::from(mem_slice(memory, addr, 1)?[0] as i8)),
-        0x31 => Val::I64(i64::from(mem_slice(memory, addr, 1)?[0])),
-        0x32 => {
-            let b = mem_slice(memory, addr, 2)?;
-            Val::I64(i64::from(i16::from_le_bytes([b[0], b[1]])))
-        }
-        0x33 => {
-            let b = mem_slice(memory, addr, 2)?;
-            Val::I64(i64::from(u16::from_le_bytes([b[0], b[1]])))
-        }
-        0x34 => {
-            let b = mem_slice(memory, addr, 4)?;
-            Val::I64(i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])))
-        }
-        0x35 => {
-            let b = mem_slice(memory, addr, 4)?;
-            Val::I64(i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
-        }
-        other => return Err(Trap::UnsupportedOpcode(other)),
-    })
-}
-
-fn exec_store(op: u8, memory: &mut [u8], addr: usize, val: Val) -> Result<(), Trap> {
-    match op {
-        0x36 => mem_slice_mut(memory, addr, 4)?.copy_from_slice(&val.as_i32()?.to_le_bytes()),
-        0x37 => mem_slice_mut(memory, addr, 8)?.copy_from_slice(&val.as_i64()?.to_le_bytes()),
-        0x38 => mem_slice_mut(memory, addr, 4)?.copy_from_slice(&val.as_f32()?.to_le_bytes()),
-        0x39 => mem_slice_mut(memory, addr, 8)?.copy_from_slice(&val.as_f64()?.to_le_bytes()),
-        0x3a => mem_slice_mut(memory, addr, 1)?[0] = val.as_i32()? as u8,
-        0x3b => {
-            mem_slice_mut(memory, addr, 2)?.copy_from_slice(&(val.as_i32()? as u16).to_le_bytes())
-        }
-        0x3c => mem_slice_mut(memory, addr, 1)?[0] = val.as_i64()? as u8,
-        0x3d => {
-            mem_slice_mut(memory, addr, 2)?.copy_from_slice(&(val.as_i64()? as u16).to_le_bytes())
-        }
-        0x3e => {
-            mem_slice_mut(memory, addr, 4)?.copy_from_slice(&(val.as_i64()? as u32).to_le_bytes())
-        }
-        other => return Err(Trap::UnsupportedOpcode(other)),
-    }
-    Ok(())
-}
-
-fn exec_fc_prefix(
-    sub: u32,
-    cur: &mut Cursor<'_>,
-    vstack: &mut Vec<Val>,
-    memory: &mut [u8],
-) -> Result<(), Trap> {
-    match sub {
-        0 => {
-            // i32.trunc_sat_f32_s
-            let x = pop_f32(vstack)?;
-            let r = if x.is_nan() {
-                0
-            } else if x >= 2_147_483_648.0 {
-                i32::MAX
-            } else if x <= -2_147_483_648.0 {
-                i32::MIN
-            } else {
-                x as i32
-            };
-            push_val(vstack, Val::I32(r))
-        }
-        1 => {
-            // i32.trunc_sat_f32_u
-            let x = pop_f32(vstack)?;
-            let r = if x.is_nan() || x <= 0.0 {
-                0u32
-            } else if x >= 4_294_967_296.0 {
-                u32::MAX
-            } else {
-                x as u32
-            };
-            push_val(vstack, Val::I32(r as i32))
-        }
-        2 => {
-            // i32.trunc_sat_f64_s
-            let x = pop_f64(vstack)?;
-            let r = if x.is_nan() {
-                0
-            } else if x >= 2_147_483_647.0 {
-                i32::MAX
-            } else if x <= -2_147_483_648.0 {
-                i32::MIN
-            } else {
-                x as i32
-            };
-            push_val(vstack, Val::I32(r))
-        }
-        3 => {
-            // i32.trunc_sat_f64_u
-            let x = pop_f64(vstack)?;
-            let r = if x.is_nan() || x <= 0.0 {
-                0u32
-            } else if x >= 4_294_967_295.0 {
-                u32::MAX
-            } else {
-                x as u32
-            };
-            push_val(vstack, Val::I32(r as i32))
-        }
-        10 => {
-            // memory.copy
-            let _dst_mem = cur.read_u8().map_err(|_| Trap::MalformedBytecode)?;
-            let _src_mem = cur.read_u8().map_err(|_| Trap::MalformedBytecode)?;
-            let len = pop_i32(vstack)? as u32 as usize;
-            let src = pop_i32(vstack)? as u32 as usize;
-            let dst = pop_i32(vstack)? as u32 as usize;
-            let src_end = src.checked_add(len).ok_or(Trap::MemoryOutOfBounds)?;
-            let dst_end = dst.checked_add(len).ok_or(Trap::MemoryOutOfBounds)?;
-            if src_end > memory.len() || dst_end > memory.len() {
-                return Err(Trap::MemoryOutOfBounds);
-            }
-            memory.copy_within(src..src_end, dst);
-            Ok(())
-        }
-        11 => {
-            // memory.fill
-            let _mem = cur.read_u8().map_err(|_| Trap::MalformedBytecode)?;
-            let len = pop_i32(vstack)? as u32 as usize;
-            let byte = pop_i32(vstack)? as u8;
-            let dst = pop_i32(vstack)? as u32 as usize;
-            let dst_end = dst.checked_add(len).ok_or(Trap::MemoryOutOfBounds)?;
-            if dst_end > memory.len() {
-                return Err(Trap::MemoryOutOfBounds);
-            }
-            memory[dst..dst_end].fill(byte);
-            Ok(())
-        }
-        _ => Err(Trap::UnsupportedOpcode(0xfc)),
-    }
-}
-
-fn exec_numeric(op: u8, vstack: &mut Vec<Val>) -> Result<(), Trap> {
-    let out = match op {
-        // i32 comparisons
-        0x45 => Val::I32(i32::from(pop_i32(vstack)? == 0)),
-        0x46 => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(i32::from(a == b))
-        }
-        0x47 => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(i32::from(a != b))
-        }
-        0x48 => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(i32::from(a < b))
-        }
-        0x49 => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            Val::I32(i32::from(a < b))
-        }
-        0x4a => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(i32::from(a > b))
-        }
-        0x4b => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            Val::I32(i32::from(a > b))
-        }
-        0x4c => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(i32::from(a <= b))
-        }
-        0x4d => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            Val::I32(i32::from(a <= b))
-        }
-        0x4e => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(i32::from(a >= b))
-        }
-        0x4f => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            Val::I32(i32::from(a >= b))
-        }
-
-        // i64 comparisons
-        0x50 => Val::I32(i32::from(pop_i64(vstack)? == 0)),
-        0x51 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I32(i32::from(a == b))
-        }
-        0x52 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I32(i32::from(a != b))
-        }
-        0x53 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I32(i32::from(a < b))
-        }
-        0x54 => {
-            let (b, a) = (pop_i64(vstack)? as u64, pop_i64(vstack)? as u64);
-            Val::I32(i32::from(a < b))
-        }
-        0x55 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I32(i32::from(a > b))
-        }
-        0x56 => {
-            let (b, a) = (pop_i64(vstack)? as u64, pop_i64(vstack)? as u64);
-            Val::I32(i32::from(a > b))
-        }
-        0x57 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I32(i32::from(a <= b))
-        }
-        0x58 => {
-            let (b, a) = (pop_i64(vstack)? as u64, pop_i64(vstack)? as u64);
-            Val::I32(i32::from(a <= b))
-        }
-        0x59 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I32(i32::from(a >= b))
-        }
-        0x5a => {
-            let (b, a) = (pop_i64(vstack)? as u64, pop_i64(vstack)? as u64);
-            Val::I32(i32::from(a >= b))
-        }
-
-        // f32 comparisons
-        0x5b => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::I32(i32::from(a == b))
-        }
-        0x5c => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::I32(i32::from(a != b))
-        }
-        0x5d => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::I32(i32::from(a < b))
-        }
-        0x5e => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::I32(i32::from(a > b))
-        }
-        0x5f => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::I32(i32::from(a <= b))
-        }
-        0x60 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::I32(i32::from(a >= b))
-        }
-
-        // f64 comparisons
-        0x61 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::I32(i32::from(a == b))
-        }
-        0x62 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::I32(i32::from(a != b))
-        }
-        0x63 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::I32(i32::from(a < b))
-        }
-        0x64 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::I32(i32::from(a > b))
-        }
-        0x65 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::I32(i32::from(a <= b))
-        }
-        0x66 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::I32(i32::from(a >= b))
-        }
-
-        // i32 arithmetic & bitwise
-        0x67 => Val::I32(pop_i32(vstack)?.leading_zeros() as i32),
-        0x68 => Val::I32(pop_i32(vstack)?.trailing_zeros() as i32),
-        0x69 => Val::I32(pop_i32(vstack)?.count_ones() as i32),
-        0x6a => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(a.wrapping_add(b))
-        }
-        0x6b => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(a.wrapping_sub(b))
-        }
-        0x6c => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(a.wrapping_mul(b))
-        }
-        0x6d => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            if a == i32::MIN && b == -1 {
-                return Err(Trap::IntegerOverflow);
-            }
-            Val::I32(a.wrapping_div(b))
-        }
-        0x6e => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            Val::I32((a / b) as i32)
-        }
-        0x6f => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            Val::I32(if a == i32::MIN && b == -1 {
-                0
-            } else {
-                a.wrapping_rem(b)
-            })
-        }
-        0x70 => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            Val::I32((a % b) as i32)
-        }
-        0x71 => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(a & b)
-        }
-        0x72 => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(a | b)
-        }
-        0x73 => {
-            let (b, a) = (pop_i32(vstack)?, pop_i32(vstack)?);
-            Val::I32(a ^ b)
-        }
-        0x74 => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)?);
-            Val::I32(a.wrapping_shl(b))
-        }
-        0x75 => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)?);
-            Val::I32(a.wrapping_shr(b))
-        }
-        0x76 => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            Val::I32(a.wrapping_shr(b) as i32)
-        }
-        0x77 => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            Val::I32(a.rotate_left(b) as i32)
-        }
-        0x78 => {
-            let (b, a) = (pop_i32(vstack)? as u32, pop_i32(vstack)? as u32);
-            Val::I32(a.rotate_right(b) as i32)
-        }
-
-        // i64 arithmetic & bitwise
-        0x79 => Val::I64(i64::from(pop_i64(vstack)?.leading_zeros())),
-        0x7a => Val::I64(i64::from(pop_i64(vstack)?.trailing_zeros())),
-        0x7b => Val::I64(i64::from(pop_i64(vstack)?.count_ones())),
-        0x7c => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I64(a.wrapping_add(b))
-        }
-        0x7d => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I64(a.wrapping_sub(b))
-        }
-        0x7e => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I64(a.wrapping_mul(b))
-        }
-        0x7f => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            if a == i64::MIN && b == -1 {
-                return Err(Trap::IntegerOverflow);
-            }
-            Val::I64(a.wrapping_div(b))
-        }
-        0x80 => {
-            let (b, a) = (pop_i64(vstack)? as u64, pop_i64(vstack)? as u64);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            Val::I64((a / b) as i64)
-        }
-        0x81 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            Val::I64(if a == i64::MIN && b == -1 {
-                0
-            } else {
-                a.wrapping_rem(b)
-            })
-        }
-        0x82 => {
-            let (b, a) = (pop_i64(vstack)? as u64, pop_i64(vstack)? as u64);
-            if b == 0 {
-                return Err(Trap::IntegerDivideByZero);
-            }
-            Val::I64((a % b) as i64)
-        }
-        0x83 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I64(a & b)
-        }
-        0x84 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I64(a | b)
-        }
-        0x85 => {
-            let (b, a) = (pop_i64(vstack)?, pop_i64(vstack)?);
-            Val::I64(a ^ b)
-        }
-        0x86 => {
-            let (b, a) = (pop_i64(vstack)? as u32, pop_i64(vstack)?);
-            Val::I64(a.wrapping_shl(b))
-        }
-        0x87 => {
-            let (b, a) = (pop_i64(vstack)? as u32, pop_i64(vstack)?);
-            Val::I64(a.wrapping_shr(b))
-        }
-        0x88 => {
-            let (b, a) = (pop_i64(vstack)? as u32, pop_i64(vstack)? as u64);
-            Val::I64(a.wrapping_shr(b) as i64)
-        }
-        0x89 => {
-            let (b, a) = (pop_i64(vstack)? as u32, pop_i64(vstack)? as u64);
-            Val::I64(a.rotate_left(b) as i64)
-        }
-        0x8a => {
-            let (b, a) = (pop_i64(vstack)? as u32, pop_i64(vstack)? as u64);
-            Val::I64(a.rotate_right(b) as i64)
-        }
-
-        // f32 arithmetic (pure core no_std)
-        0x8b => Val::F32(f32::from_bits(pop_f32(vstack)?.to_bits() & 0x7fff_ffff)),
-        0x8c => Val::F32(-pop_f32(vstack)?),
-        0x92 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::F32(a + b)
-        }
-        0x93 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::F32(a - b)
-        }
-        0x94 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::F32(a * b)
-        }
-        0x95 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::F32(a / b)
-        }
-        0x96 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::F32(if a.is_nan() || b.is_nan() {
-                f32::NAN
-            } else if a < b {
-                a
-            } else {
-                b
-            })
-        }
-        0x97 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::F32(if a.is_nan() || b.is_nan() {
-                f32::NAN
-            } else if a > b {
-                a
-            } else {
-                b
-            })
-        }
-        0x98 => {
-            let (b, a) = (pop_f32(vstack)?, pop_f32(vstack)?);
-            Val::F32(f32::from_bits(
-                (a.to_bits() & 0x7fff_ffff) | (b.to_bits() & 0x8000_0000),
-            ))
-        }
-
-        // f64 arithmetic (pure core no_std)
-        0x99 => Val::F64(f64::from_bits(
-            pop_f64(vstack)?.to_bits() & 0x7fff_ffff_ffff_ffff,
-        )),
-        0x9a => Val::F64(-pop_f64(vstack)?),
-        0xa0 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::F64(a + b)
-        }
-        0xa1 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::F64(a - b)
-        }
-        0xa2 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::F64(a * b)
-        }
-        0xa3 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::F64(a / b)
-        }
-        0xa4 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::F64(if a.is_nan() || b.is_nan() {
-                f64::NAN
-            } else if a < b {
-                a
-            } else {
-                b
-            })
-        }
-        0xa5 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::F64(if a.is_nan() || b.is_nan() {
-                f64::NAN
-            } else if a > b {
-                a
-            } else {
-                b
-            })
-        }
-        0xa6 => {
-            let (b, a) = (pop_f64(vstack)?, pop_f64(vstack)?);
-            Val::F64(f64::from_bits(
-                (a.to_bits() & 0x7fff_ffff_ffff_ffff) | (b.to_bits() & 0x8000_0000_0000_0000),
-            ))
-        }
-
-        // Conversions & sign-extensions
-        0xa7 => Val::I32(pop_i64(vstack)? as i32),
-        0xa8 => {
-            let x = pop_f32(vstack)?;
-            if x.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&x) {
-                return Err(Trap::InvalidConversion);
-            }
-            Val::I32(x as i32)
-        }
-        0xa9 => {
-            let x = pop_f32(vstack)?;
-            if x.is_nan() || !(0.0..4_294_967_296.0).contains(&x) {
-                return Err(Trap::InvalidConversion);
-            }
-            Val::I32((x as u32) as i32)
-        }
-        0xaa => {
-            let x = pop_f64(vstack)?;
-            if x.is_nan() || !(-2_147_483_649.0..2_147_483_648.0).contains(&x) {
-                return Err(Trap::InvalidConversion);
-            }
-            Val::I32(x as i32)
-        }
-        0xab => {
-            let x = pop_f64(vstack)?;
-            if x.is_nan() || !(-1.0..4_294_967_296.0).contains(&x) {
-                return Err(Trap::InvalidConversion);
-            }
-            Val::I32((x as u32) as i32)
-        }
-        0xac => Val::I64(i64::from(pop_i32(vstack)?)),
-        0xad => Val::I64(i64::from(pop_i32(vstack)? as u32)),
-        0xb2 => Val::F32(pop_i32(vstack)? as f32),
-        0xb3 => Val::F32((pop_i32(vstack)? as u32) as f32),
-        0xb4 => Val::F32(pop_i64(vstack)? as f32),
-        0xb5 => Val::F32((pop_i64(vstack)? as u64) as f32),
-        0xb6 => Val::F32(pop_f64(vstack)? as f32),
-        0xb7 => Val::F64(f64::from(pop_i32(vstack)?)),
-        0xb8 => Val::F64(f64::from(pop_i32(vstack)? as u32)),
-        0xb9 => Val::F64(pop_i64(vstack)? as f64),
-        0xba => Val::F64((pop_i64(vstack)? as u64) as f64),
-        0xbb => Val::F64(f64::from(pop_f32(vstack)?)),
-        0xbc => Val::I32(pop_f32(vstack)?.to_bits() as i32),
-        0xbd => Val::I64(pop_f64(vstack)?.to_bits() as i64),
-        0xbe => Val::F32(f32::from_bits(pop_i32(vstack)? as u32)),
-        0xbf => Val::F64(f64::from_bits(pop_i64(vstack)? as u64)),
-        0xc0 => Val::I32(i32::from(pop_i32(vstack)? as i8)),
-        0xc1 => Val::I32(i32::from(pop_i32(vstack)? as i16)),
-        0xc2 => Val::I64(i64::from(pop_i64(vstack)? as i8)),
-        0xc3 => Val::I64(i64::from(pop_i64(vstack)? as i16)),
-        0xc4 => Val::I64(i64::from(pop_i64(vstack)? as i32)),
-        other => return Err(Trap::UnsupportedOpcode(other)),
-    };
-    push_val(vstack, out)
 }

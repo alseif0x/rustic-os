@@ -90,6 +90,28 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 params: vec![param("path", ParamType::Str, true, "Absolute file path")],
             },
             ActionDesc {
+                name: String::from("rmdir"),
+                description: String::from("Remove an empty directory"),
+                required_action: ActionMask::DELETE,
+                params: vec![param(
+                    "path",
+                    ParamType::Str,
+                    true,
+                    "Absolute directory path",
+                )],
+            },
+            ActionDesc {
+                name: String::from("rename"),
+                description: String::from(
+                    "Rename or move a file or directory within authorized scope",
+                ),
+                required_action: ActionMask::WRITE | ActionMask::DELETE,
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute source path"),
+                    param("dest", ParamType::Str, true, "Absolute destination path"),
+                ],
+            },
+            ActionDesc {
                 name: String::from("vault_unlock"),
                 description: String::from(
                     "Unlock (or initialize) the ChaCha20-Poly1305 encrypted /vault container",

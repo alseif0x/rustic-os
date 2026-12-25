@@ -12,10 +12,12 @@ extern crate alloc;
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_wasm::{
-    DEFAULT_FUEL, ERRNO_ACCES, ERRNO_EINVAL, ERRNO_IO, ERRNO_NOENT, WasiHost, WasmError,
-    run_wasi_module,
+    ERRNO_ACCES, ERRNO_EINVAL, ERRNO_IO, ERRNO_NOENT, WasiDirEntry, WasiHost, WasmError,
+    run_wasi_module_with_env,
 };
 
+/// Default instruction fuel budget for standard CLI WASI binaries (including `rustc wasm32-wasip1`).
+pub const DEFAULT_CLI_FUEL: u64 = 10_000_000;
 /// Default instruction fuel budget for interactive `WASI-UI` graphical apps.
 pub const DEFAULT_UI_FUEL: u64 = 30_000_000;
 
@@ -29,10 +31,11 @@ pub struct RunnerConfig {
     pub allow_audio: bool,
     pub fuel_limit: u64,
     pub wasm_args: Vec<String>,
+    pub wasm_env: Vec<String>,
 }
 
 impl RunnerConfig {
-    /// Parses space-delimited `key=value` tokens (`module=... scope=... write=0|1 ui=0|1 audio=0|1 fuel=... arg=...`).
+    /// Parses space-delimited `key=value` tokens (`module=... scope=... write=0|1 ui=0|1 audio=0|1 fuel=... env=K=V arg=...`).
     pub fn parse(raw: &str) -> Result<Self, &'static str> {
         let mut module_path = None;
         let mut scope_dir = String::from("/work");
@@ -41,6 +44,7 @@ impl RunnerConfig {
         let mut audio_override = None;
         let mut fuel_override = None;
         let mut wasm_args = Vec::new();
+        let mut wasm_env = Vec::new();
 
         for tok in raw.split_whitespace() {
             if let Some(v) = tok.strip_prefix("module=") {
@@ -63,8 +67,12 @@ impl RunnerConfig {
                 fuel_override = Some(
                     v.parse::<u64>()
                         .map_err(|_| "invalid_fuel")?
-                        .clamp(100, 100_000_000),
+                        .clamp(100, 200_000_000),
                 );
+            } else if let Some(v) = tok.strip_prefix("env=") {
+                if v.contains('=') {
+                    wasm_env.push(String::from(v));
+                }
             } else if let Some(v) = tok.strip_prefix("arg=") {
                 wasm_args.push(String::from(v));
             }
@@ -75,12 +83,15 @@ impl RunnerConfig {
         let fuel_limit = fuel_override.unwrap_or(if allow_ui {
             DEFAULT_UI_FUEL
         } else {
-            DEFAULT_FUEL
+            DEFAULT_CLI_FUEL
         });
         if wasm_args.is_empty() {
             wasm_args.push(module_path.clone());
         } else {
             wasm_args.insert(0, module_path.clone());
+        }
+        if !wasm_env.iter().any(|e| e.starts_with("PWD=")) {
+            wasm_env.push(format!("PWD={scope_dir}"));
         }
         Ok(Self {
             module_path,
@@ -90,6 +101,7 @@ impl RunnerConfig {
             allow_audio,
             fuel_limit,
             wasm_args,
+            wasm_env,
         })
     }
 }
@@ -266,21 +278,51 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
     }
 
     fn write_file(&mut self, abs_path: &str, data: &[u8]) -> Result<(), u16> {
-        let req = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("write"),
-            resource: String::from(abs_path),
-            args: vec![
-                (String::from("path"), Value::Str(String::from(abs_path))),
-                (String::from("content"), Value::Bytes(data.to_vec())),
-            ],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
-        if let Err(err) = resp.status {
-            return Err(map_rbus_err(err));
+        const WRITE_CHUNK: usize = 24_576;
+        if data.len() <= WRITE_CHUNK {
+            let req = CallRequest {
+                service: String::from("vfs"),
+                action: String::from("write"),
+                resource: String::from(abs_path),
+                args: vec![
+                    (String::from("path"), Value::Str(String::from(abs_path))),
+                    (String::from("content"), Value::Bytes(data.to_vec())),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+            if let Err(err) = resp.status {
+                return Err(map_rbus_err(err));
+            }
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + WRITE_CHUNK).min(data.len());
+            let append = offset > 0;
+            let req = CallRequest {
+                service: String::from("vfs"),
+                action: String::from("write"),
+                resource: String::from(abs_path),
+                args: vec![
+                    (String::from("path"), Value::Str(String::from(abs_path))),
+                    (
+                        String::from("content"),
+                        Value::Bytes(data[offset..end].to_vec()),
+                    ),
+                    (String::from("append"), Value::Bool(append)),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+            if let Err(err) = resp.status {
+                return Err(map_rbus_err(err));
+            }
+            offset = end;
         }
         Ok(())
     }
@@ -329,6 +371,39 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
         Ok((size, is_dir))
     }
 
+    fn list_dir(&mut self, abs_path: &str) -> Result<Vec<WasiDirEntry>, u16> {
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("list"),
+            resource: String::from(abs_path),
+            args: vec![(String::from("path"), Value::Str(String::from(abs_path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        let Some(Value::List(items)) = resp.payload.get("entries") else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let ino = item.get("ino").and_then(Value::as_u64).unwrap_or(1);
+            let is_dir = item.get("kind").and_then(Value::as_str) == Some("dir");
+            out.push(WasiDirEntry {
+                name: String::from(name),
+                ino,
+                is_dir,
+            });
+        }
+        Ok(out)
+    }
+
     fn mkdir(&mut self, abs_path: &str) -> Result<(), u16> {
         let req = CallRequest {
             service: String::from("vfs"),
@@ -352,6 +427,43 @@ impl<R: RunnerRBus> WasiHost for RBusWasiHost<'_, R> {
             action: String::from("unlink"),
             resource: String::from(abs_path),
             args: vec![(String::from("path"), Value::Str(String::from(abs_path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        Ok(())
+    }
+
+    fn rmdir(&mut self, abs_path: &str) -> Result<(), u16> {
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("rmdir"),
+            resource: String::from(abs_path),
+            args: vec![(String::from("path"), Value::Str(String::from(abs_path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = self.rbus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        Ok(())
+    }
+
+    fn rename(&mut self, old_abs: &str, new_abs: &str) -> Result<(), u16> {
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("rename"),
+            resource: String::from(old_abs),
+            args: vec![
+                (String::from("path"), Value::Str(String::from(old_abs))),
+                (String::from("dest"), Value::Str(String::from(new_abs))),
+            ],
             expected_version: None,
             idempotency_key: None,
             confirmed: false,
@@ -679,9 +791,10 @@ pub fn execute(config: &RunnerConfig, rbus: &mut impl RunnerRBus) -> RunReport {
     };
 
     let host = RBusWasiHost::new(rbus, config.allow_ui, config.allow_audio);
-    match run_wasi_module(
+    match run_wasi_module_with_env(
         &wasm_bytes,
         config.wasm_args.clone(),
+        config.wasm_env.clone(),
         config.scope_dir.clone(),
         config.allow_write,
         config.fuel_limit,

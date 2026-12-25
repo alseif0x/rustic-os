@@ -22,7 +22,7 @@ use crate::{
 const WASM_RUNNER_PATH: &str = "/bin/wasm-run.elf";
 const WASM_GRANT_TTL_TICKS: u64 = 60_000;
 
-/// Executes `wasm run <path.wasm> [--ui] [--audio] [--scope <dir>] [--write] [--fuel <n>] [args...]`.
+/// Executes `wasm run <path.wasm> [--ui] [--audio] [--scope <dir>] [--write] [--fuel <n>] [--env K=V] [args...]`.
 pub fn cmd_wasm(
     cwd: &str,
     args: &[String],
@@ -59,6 +59,7 @@ pub fn cmd_wasm(
     let mut allow_ui = false;
     let mut allow_audio = false;
     let mut fuel_opt: Option<u64> = None;
+    let mut extra_env: Vec<String> = Vec::new();
     let mut extra_args: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -93,6 +94,16 @@ pub fn cmd_wasm(
                 fuel_opt = Some(parsed);
                 i += 2;
             }
+            "--env" => {
+                let raw = rest
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("wasm: --env requires KEY=VALUE"))?;
+                if !raw.contains('=') {
+                    return Err(format!("wasm: invalid --env '{raw}' (expected KEY=VALUE)"));
+                }
+                extra_env.push(String::from(raw));
+                i += 2;
+            }
             other => {
                 extra_args.push(String::from(other));
                 i += 1;
@@ -108,6 +119,10 @@ pub fn cmd_wasm(
     );
     if let Some(fuel) = fuel_opt {
         runner_arg.push_str(&format!(" fuel={fuel}"));
+    }
+    for e in &extra_env {
+        runner_arg.push_str(" env=");
+        runner_arg.push_str(e);
     }
     for a in &extra_args {
         runner_arg.push_str(" arg=");

@@ -11,12 +11,12 @@ pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
 pub const WASM_VERSION: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
 /// Size of one WebAssembly linear memory page (64 KiB).
 pub const PAGE_SIZE: usize = 65_536;
-/// Hard ceiling on linear memory per module instance (64 pages = 4 MiB).
-pub const MAX_MEMORY_PAGES: u32 = 64;
+/// Hard ceiling on linear memory per module instance (128 pages = 8 MiB).
+pub const MAX_MEMORY_PAGES: u32 = 128;
 /// Hard ceiling on table entries per module instance.
-pub const MAX_TABLE_ELEMS: u32 = 1024;
+pub const MAX_TABLE_ELEMS: u32 = 4096;
 /// Hard ceiling on decoded items per section vector.
-pub const MAX_SECTION_ITEMS: usize = 4096;
+pub const MAX_SECTION_ITEMS: usize = 16_384;
 
 /// WebAssembly 1.0 scalar value type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,10 +111,10 @@ pub struct Export {
     pub index: u32,
 }
 
-/// Active table element segment (populates indirect-call table).
+/// Table element segment (active when `offset` is `Some`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElemSegment {
-    pub offset: ConstExpr,
+    pub offset: Option<ConstExpr>,
     pub func_indices: Vec<u32>,
 }
 
@@ -466,19 +466,48 @@ fn parse_element_section(
     let count = read_vec_len(cur)?;
     for _ in 0..count {
         let flags = cur.read_u32_leb()?;
-        if flags != 0 {
-            return Err(DecodeError::InvalidLimitsFlag(flags as u8));
+        match flags {
+            0 => {
+                let offset = read_const_expr(cur)?;
+                let n_funcs = read_vec_len(cur)?;
+                let mut func_indices = Vec::with_capacity(n_funcs);
+                for _ in 0..n_funcs {
+                    func_indices.push(cur.read_u32_leb()?);
+                }
+                out.push(ElemSegment {
+                    offset: Some(offset),
+                    func_indices,
+                });
+            }
+            1 | 3 => {
+                // Passive / declarative funcref segment (elemkind byte + vec(funcidx)).
+                let _elemkind = cur.read_u8()?;
+                let n_funcs = read_vec_len(cur)?;
+                let mut func_indices = Vec::with_capacity(n_funcs);
+                for _ in 0..n_funcs {
+                    func_indices.push(cur.read_u32_leb()?);
+                }
+                out.push(ElemSegment {
+                    offset: None,
+                    func_indices,
+                });
+            }
+            2 => {
+                let _table_idx = cur.read_u32_leb()?;
+                let offset = read_const_expr(cur)?;
+                let _elemkind = cur.read_u8()?;
+                let n_funcs = read_vec_len(cur)?;
+                let mut func_indices = Vec::with_capacity(n_funcs);
+                for _ in 0..n_funcs {
+                    func_indices.push(cur.read_u32_leb()?);
+                }
+                out.push(ElemSegment {
+                    offset: Some(offset),
+                    func_indices,
+                });
+            }
+            other => return Err(DecodeError::InvalidLimitsFlag(other as u8)),
         }
-        let offset = read_const_expr(cur)?;
-        let n_funcs = read_vec_len(cur)?;
-        let mut func_indices = Vec::with_capacity(n_funcs);
-        for _ in 0..n_funcs {
-            func_indices.push(cur.read_u32_leb()?);
-        }
-        out.push(ElemSegment {
-            offset,
-            func_indices,
-        });
     }
     Ok(())
 }
@@ -494,7 +523,7 @@ fn parse_code_section(cur: &mut Cursor<'_>, out: &mut Vec<FuncBody>) -> Result<(
         for _ in 0..decl_groups {
             let n = bcur.read_u32_leb()? as usize;
             let ty = ValType::from_byte(bcur.read_u8()?)?;
-            if locals.len().saturating_add(n) > 1024 {
+            if locals.len().saturating_add(n) > 4096 {
                 return Err(DecodeError::TooManyItems);
             }
             for _ in 0..n {
@@ -665,6 +694,13 @@ fn precompute_control_map(code: &[u8]) -> Result<BTreeMap<usize, ControlTarget>,
                     }
                     11 => {
                         let _ = cur.read_u8()?;
+                    }
+                    12 | 14 => {
+                        let _ = cur.read_u32_leb()?;
+                        let _ = cur.read_u32_leb()?;
+                    }
+                    13 | 15..=17 => {
+                        let _ = cur.read_u32_leb()?;
                     }
                     _ => return Err(DecodeError::InvalidOpcode(0xfc)),
                 }
