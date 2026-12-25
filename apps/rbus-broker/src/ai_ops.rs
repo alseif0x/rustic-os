@@ -16,13 +16,13 @@ use rustic_rbus::{
 };
 use rustic_sdk::vfs::{FileKind, VfsError};
 
-use crate::branch::{StagedOp, path_within_scope};
+use crate::branch::StagedOp;
 use crate::engine::{
     BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
     optional_str_arg, require_str_arg,
 };
 use crate::index::{MAX_DOC_BYTES, MAX_INDEXED_DOCS, is_indexable_path};
-use crate::workflow::{MAX_PLAN_STEPS, PlanStep, TriggerAction, parse_plan_steps};
+use crate::workflow::{MAX_PLAN_STEPS, TriggerAction, parse_plan_steps};
 
 const MAX_WALK_DEPTH: usize = 6;
 const MAX_WALK_DIRS: usize = 64;
@@ -196,73 +196,6 @@ pub(crate) fn register_m19_schemas(registry: &mut SchemaRegistry) {
                     true,
                     "Single-line JSON completion payload",
                 )],
-            },
-        ],
-    });
-
-    registry.register(ServiceDesc {
-        name: String::from("workflow"),
-        version: String::from("0.1.0"),
-        description: String::from(
-            "Declarative workspace event triggers and bounded multi-step CoW branch plans",
-        ),
-        actions: vec![
-            ActionDesc {
-                name: String::from("add_rule"),
-                description: String::from("Register a declarative file-write trigger rule"),
-                required_action: ActionMask::SNAPSHOT,
-                params: vec![
-                    p("name", ParamType::Str, true, "Rule name"),
-                    p("path", ParamType::Str, true, "Watched path prefix"),
-                    p(
-                        "action",
-                        ParamType::Str,
-                        true,
-                        "Trigger action: log or stage",
-                    ),
-                    p(
-                        "branch",
-                        ParamType::Str,
-                        false,
-                        "Target branch for stage action",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("del_rule"),
-                description: String::from("Delete a workflow trigger rule"),
-                required_action: ActionMask::SNAPSHOT,
-                params: vec![p("name", ParamType::Str, true, "Rule name")],
-            },
-            ActionDesc {
-                name: String::from("list"),
-                description: String::from("List registered workflow trigger rules"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("events"),
-                description: String::from("List recent triggered workflow and plan events"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("run_plan"),
-                description: String::from(
-                    "Execute a bounded multi-step tool chain inside an isolated sandbox branch",
-                ),
-                required_action: ActionMask::SNAPSHOT,
-                params: vec![
-                    p("name", ParamType::Str, true, "Plan run name"),
-                    p("branch", ParamType::Str, true, "Target sandbox branch"),
-                    p(
-                        "steps",
-                        ParamType::Str,
-                        true,
-                        "JSON array of ordered plan steps",
-                    ),
-                    p("max_steps", ParamType::U64, false, "Step budget (1..=16)"),
-                ],
             },
         ],
     });
@@ -1073,77 +1006,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         let mut trace = Vec::with_capacity(steps.len());
         for (idx, step) in steps.iter().enumerate() {
-            match step {
-                PlanStep::IndexSearch { query } => {
-                    if self.index.stats().docs == 0 && is_indexable_path(&scope) {
-                        let _ = self.rebuild_index_under(&scope);
-                    }
-                    let hits = self.index.search(query, &scope, 8);
-                    trace.push(Value::Map(vec![
-                        (String::from("step"), Value::U64((idx + 1) as u64)),
-                        (String::from("op"), Value::Str(String::from("index.search"))),
-                        (String::from("hits"), Value::U64(hits.len() as u64)),
-                    ]));
-                }
-                PlanStep::BranchRead { path } => {
-                    if !path_within_scope(path, &scope) {
-                        return Err(ExecFailure::from_err(RBusError::Denied));
-                    }
-                    let bytes = match self
-                        .branches
-                        .read_overlay(branch_name, caller.subject, caller.is_admin, path)
-                        .map_err(ExecFailure::from_err)?
-                    {
-                        Some(Some(b)) => b.len() as u64,
-                        Some(None) => return Err(ExecFailure::from_err(RBusError::NotFound)),
-                        None => self
-                            .fs
-                            .read_file(path)
-                            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?
-                            .len() as u64,
-                    };
-                    trace.push(Value::Map(vec![
-                        (String::from("step"), Value::U64((idx + 1) as u64)),
-                        (String::from("op"), Value::Str(String::from("branch.read"))),
-                        (String::from("path"), Value::Str(path.clone())),
-                        (String::from("bytes"), Value::U64(bytes)),
-                    ]));
-                }
-                PlanStep::BranchWrite { path, content } => {
-                    if !path_within_scope(path, &scope) {
-                        return Err(ExecFailure::from_err(RBusError::Denied));
-                    }
-                    let live_ver = self.live_file_version(path);
-                    let count = self
-                        .branches
-                        .stage_write(
-                            branch_name,
-                            caller.subject,
-                            caller.is_admin,
-                            path,
-                            content.as_bytes().to_vec(),
-                            live_ver,
-                        )
-                        .map_err(ExecFailure::from_err)?;
-                    trace.push(Value::Map(vec![
-                        (String::from("step"), Value::U64((idx + 1) as u64)),
-                        (String::from("op"), Value::Str(String::from("branch.write"))),
-                        (String::from("path"), Value::Str(path.clone())),
-                        (String::from("staged_count"), Value::U64(count as u64)),
-                    ]));
-                }
-                PlanStep::BranchDiff => {
-                    let changes = self
-                        .branches
-                        .get(branch_name)
-                        .map_or(0, |b| b.staged.len() as u64);
-                    trace.push(Value::Map(vec![
-                        (String::from("step"), Value::U64((idx + 1) as u64)),
-                        (String::from("op"), Value::Str(String::from("branch.diff"))),
-                        (String::from("changes"), Value::U64(changes)),
-                    ]));
-                }
-            }
+            let entry =
+                self.run_single_workflow_step(caller, branch_name, &scope, (idx + 1) as u64, step)?;
+            trace.push(entry);
         }
 
         let staged_changes = self

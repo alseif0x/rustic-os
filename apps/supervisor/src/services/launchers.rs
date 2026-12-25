@@ -1378,6 +1378,26 @@ pub(super) fn dispatch_desktop_app_launch(
         "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
         "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
         "hwdiag" => launch_hwdiag_app(me, vfs, rbus, jobs, pending_rbus),
+        "inspector" => {
+            let (_, _, is_admin) = query_active_session(rbus);
+            if !is_admin {
+                notify_desktop_toast(rbus, "Admin Required", "RBus Inspector requires admin role");
+            } else if vfs.client.stat("/bin/rbus-inspector.elf").is_ok() {
+                let _ = spawn_launcher_elf(
+                    me,
+                    vfs,
+                    rbus,
+                    jobs,
+                    pending_rbus,
+                    LauncherSpec {
+                        elf_path: "/bin/rbus-inspector.elf",
+                        args: "win_x=100 win_y=48 win_w=760 win_h=480",
+                        grants: &[],
+                        admin_rbus: true,
+                    },
+                );
+            }
+        }
         "launcher" => launch_spotlight_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
         _ => {}
     }

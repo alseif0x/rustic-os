@@ -12,6 +12,7 @@ use crate::keyring::register_m22_schemas;
 use crate::mission_ops::register_mission_schema;
 use crate::pty::register_pty_schema;
 use crate::sys_ops::register_sys_schema;
+use crate::workflow_ops::register_workflow_schema;
 
 /// Builds the default first-party [`SchemaRegistry`] (`vfs`, `snap`, `audit`, `pkg`, `net`, `ui`).
 pub fn default_schema_registry() -> SchemaRegistry {
@@ -1255,6 +1256,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     });
 
     register_m19_schemas(&mut registry);
+    register_workflow_schema(&mut registry);
     register_m22_schemas(&mut registry);
     register_sys_schema(&mut registry);
     register_pty_schema(&mut registry);

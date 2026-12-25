@@ -73,6 +73,11 @@ const BUILTIN_APPS: &[BuiltinApp] = &[
         title: "Hardware Diagnostics",
         keywords: "hwdiag hardware cpu cpuid diagnostics selftest usb",
     },
+    BuiltinApp {
+        id: "inspector",
+        title: "RBus Inspector",
+        keywords: "inspector rbus grants audit events tree workflows",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

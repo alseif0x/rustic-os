@@ -584,6 +584,49 @@ pub fn execute_os_tool(
                 _ => err_out("branch.write", branch),
             }
         }
+        ToolCall::WorkflowRun { name } => {
+            let req = call_simple(
+                "workflow",
+                "run",
+                "/work",
+                vec![(String::from("name"), Value::Str(name.clone()))],
+            );
+            match bus.call(&req) {
+                Ok(resp) if resp.status.is_ok() => {
+                    let mid = resp
+                        .payload
+                        .get("mission_id")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let steps = resp
+                        .payload
+                        .get("steps_executed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let chg = resp
+                        .payload
+                        .get("changes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if mid > 0 {
+                        mission.mission_id = mid;
+                        mission.steps_used = steps;
+                        mission.max_steps = steps.max(1);
+                    }
+                    ToolExecutionOutcome {
+                        trace_line: format!(
+                            "[Tool] workflow.run {name} -> mission/{mid} ({steps} stp, {chg} chg)"
+                        ),
+                        observation: format!(
+                            "workflow.run({name}) ok offline: mission_id={mid} steps={steps} changes={chg}"
+                        ),
+                        status: format!("Workflow {name} staged in mission #{mid}"),
+                        ok: true,
+                    }
+                }
+                _ => err_out("workflow.run", name),
+            }
+        }
         ToolCall::VfsWrite { path, .. } => ToolExecutionOutcome {
             trace_line: format!("[Tool] vfs.write {path} routed to Agent Guard"),
             observation: String::from("vfs.write pending human confirmation"),

@@ -110,6 +110,9 @@ pub enum ToolCall {
         path: String,
         content: String,
     },
+    WorkflowRun {
+        name: String,
+    },
 }
 
 /// Decoded LLM turn containing a human-readable reply and an optional structured tool call.
@@ -378,6 +381,16 @@ pub(crate) fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall,
                 branch: String::from(branch),
                 path,
                 content: String::from(content),
+            })
+        }
+        "workflow_run" | "workflow.run" => {
+            let wf_name = args
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing_workflow_name")?;
+            Ok(ToolCall::WorkflowRun {
+                name: String::from(wf_name),
             })
         }
         _ => Err("unsupported_tool"),
