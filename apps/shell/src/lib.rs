@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+pub mod audio_cmds;
 pub mod commands;
 pub mod fs_cmds;
 pub mod io;

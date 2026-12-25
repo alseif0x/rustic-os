@@ -154,8 +154,15 @@ DIR *opendir(const char *path);
 const struct dirent *readdir(DIR *dir);
 int closedir(DIR *dir);
 
-/* Isolated Ring-3 PCM audio tone capability (`service:audio`) */
+/* Isolated Ring-3 PCM audio mixer & tone capabilities (`service:audio`) */
 int32_t rustic_audio_tone(uint32_t freq_hz, uint32_t duration_ms);
+int32_t rustic_audio_pcm_write(const uint8_t *pcm_s16le_48k_stereo, size_t byte_len);
+int32_t rustic_audio_pcm_write_ch(
+    uint32_t channel,
+    const uint8_t *pcm_s16le_48k_stereo,
+    size_t byte_len,
+    int32_t flush
+);
 
 /* Isolated Ring-3 graphical UI & scoped VFS capabilities over RBus */
 #define RUSTIC_UI_EVENT_NONE 0

@@ -100,6 +100,52 @@ fn map_rbus_err(err: RBusError) -> c_int {
     }
 }
 
+/// Maximum bytes per `RBus` `audio.pcm_write` chunk (`16 KiB` = `4,096` stereo 48 kHz frames).
+pub const MAX_PCM_WRITE_CHUNK: usize = 16_384;
+
+/// Streams 48 kHz 16-bit stereo `S16_LE` PCM bytes to mixer channel `channel` (`0..=3`)
+/// via `RBus` `audio.pcm_write`, automatically chunking buffers larger than `16 KiB`.
+///
+/// Returns total stereo frames queued/written.
+pub fn audio_pcm_write(
+    bus: &mut impl UiRBus,
+    channel: u32,
+    pcm: &[u8],
+    flush: bool,
+) -> Result<usize, c_int> {
+    if channel >= 4 || pcm.is_empty() || !pcm.len().is_multiple_of(4) {
+        return Err(EINVAL);
+    }
+    let mut offset = 0usize;
+    let mut total_frames = 0usize;
+    while offset < pcm.len() {
+        let end = (offset + MAX_PCM_WRITE_CHUNK).min(pcm.len());
+        let is_last = end == pcm.len();
+        let chunk = &pcm[offset..end];
+        let req = CallRequest {
+            service: String::from("audio"),
+            action: String::from("pcm_write"),
+            resource: String::from("service:audio"),
+            args: vec![
+                (String::from("channel"), Value::U64(u64::from(channel))),
+                (String::from("pcm"), Value::Bytes(chunk.to_vec())),
+                (String::from("flush"), Value::Bool(flush && is_last)),
+                (String::from("label"), Value::Str(String::from("c-pcm"))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = bus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        total_frames = total_frames.saturating_add(chunk.len() / 4);
+        offset = end;
+    }
+    Ok(total_frames)
+}
+
 /// Plays a synthesized PCM audio tone (`60..=8000 Hz`, `10..=2000 ms`) via `RBus` `audio.tone`.
 pub fn audio_tone(bus: &mut impl UiRBus, freq_hz: u32, duration_ms: u32) -> Result<(), c_int> {
     let freq = u64::from(freq_hz.clamp(60, 8000));
@@ -588,6 +634,7 @@ mod tests {
         files: BTreeMap<String, Vec<u8>>,
         denied_prefixes: Vec<String>,
         tones: Vec<(u64, u64)>,
+        pcm_writes: Vec<(u64, usize, bool)>,
         deny_audio: bool,
     }
 
@@ -597,6 +644,7 @@ mod tests {
                 files: BTreeMap::new(),
                 denied_prefixes: vec![String::from("/etc")],
                 tones: Vec::new(),
+                pcm_writes: Vec::new(),
                 deny_audio: false,
             }
         }
@@ -690,6 +738,19 @@ mod tests {
                     self.tones.push((f, d));
                     Ok(ok_resp(Value::Null))
                 }
+                ("audio", "pcm_write") => {
+                    if self.deny_audio {
+                        return Ok(err_resp(RBusError::Denied));
+                    }
+                    let ch = req.arg("channel").and_then(Value::as_u64).unwrap_or(0);
+                    let len = match req.arg("pcm") {
+                        Some(Value::Bytes(b)) => b.len(),
+                        _ => 0,
+                    };
+                    let flush = req.arg("flush").and_then(Value::as_bool).unwrap_or(true);
+                    self.pcm_writes.push((ch, len, flush));
+                    Ok(ok_resp(Value::Null))
+                }
                 _ => Ok(err_resp(RBusError::NotFound)),
             }
         }
@@ -776,7 +837,26 @@ mod tests {
         audio_tone(&mut bus, 880, 35).unwrap();
         audio_tone(&mut bus, 10, 5000).unwrap();
         assert_eq!(bus.tones, vec![(880, 35), (60, 2000)]);
+
+        // Multi-chunk streaming PCM write + channel staging + validation + EACCES.
+        assert_eq!(
+            audio_pcm_write(&mut bus, 4, &[0, 0, 0, 0], true),
+            Err(EINVAL)
+        );
+        assert_eq!(audio_pcm_write(&mut bus, 0, &[1, 2, 3], true), Err(EINVAL));
+        let big = vec![0x10u8; MAX_PCM_WRITE_CHUNK + 16];
+        let frames = audio_pcm_write(&mut bus, 1, &big, true).unwrap();
+        assert_eq!(frames, (MAX_PCM_WRITE_CHUNK + 16) / 4);
+        assert_eq!(
+            bus.pcm_writes,
+            vec![(1, MAX_PCM_WRITE_CHUNK, false), (1, 16, true)]
+        );
+
         bus.deny_audio = true;
         assert_eq!(audio_tone(&mut bus, 440, 30), Err(EACCES));
+        assert_eq!(
+            audio_pcm_write(&mut bus, 0, &[0, 0, 0, 0], true),
+            Err(EACCES)
+        );
     }
 }

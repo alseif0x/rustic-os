@@ -996,6 +996,98 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 )],
             },
             ActionDesc {
+                name: String::from("mute"),
+                description: String::from(
+                    "Mute, unmute, or toggle master output or one of the 4 mixer channels",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param(
+                        "muted",
+                        ParamType::Bool,
+                        false,
+                        "Explicit mute state (omit to toggle)",
+                    ),
+                    param(
+                        "channel",
+                        ParamType::U64,
+                        false,
+                        "Optional mixer channel index 0..=3 (omit for master mute)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("channel_volume"),
+                description: String::from(
+                    "Set or query per-channel mixer gain (0..=100) and optional label",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("channel", ParamType::U64, true, "Mixer channel index 0..=3"),
+                    param(
+                        "level",
+                        ParamType::U64,
+                        false,
+                        "Channel volume 0..=100 (omit to query)",
+                    ),
+                    param(
+                        "label",
+                        ParamType::Str,
+                        false,
+                        "Optional stream display label",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("mixer_info"),
+                description: String::from(
+                    "Inspect the 4-channel 48 kHz stereo PCM mixer state and counters",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("pcm_write"),
+                description: String::from(
+                    "Write 48 kHz 16-bit stereo S16_LE PCM bytes to a mixer channel and optionally mix/flush over shared VMO",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param(
+                        "pcm",
+                        ParamType::Bytes,
+                        true,
+                        "Raw 48 kHz stereo S16_LE PCM bytes (4-byte aligned, <=16 KiB)",
+                    ),
+                    param(
+                        "channel",
+                        ParamType::U64,
+                        false,
+                        "Mixer channel index 0..=3 (defaults to 0)",
+                    ),
+                    param(
+                        "flush",
+                        ParamType::Bool,
+                        false,
+                        "Mix and stream all queued channels immediately (defaults to true)",
+                    ),
+                    param(
+                        "label",
+                        ParamType::Str,
+                        false,
+                        "Optional stream label for mixer telemetry",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("mixer_flush"),
+                description: String::from(
+                    "Mix all queued mixer channels additively with saturating i16 clamping and stream over shared VMO",
+                ),
+                required_action: ActionMask::WRITE,
+                params: Vec::new(),
+            },
+            ActionDesc {
                 name: String::from("tone"),
                 description: String::from(
                     "Play a synthesized S16_LE PCM test tone on the output stream",
@@ -1027,6 +1119,19 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     ParamType::Str,
                     true,
                     "Absolute VFS path to an uncompressed PCM .wav file (caller requires VFS READ grant)",
+                )],
+            },
+            ActionDesc {
+                name: String::from("mix_wav"),
+                description: String::from(
+                    "Decode 1..=4 RIFF/WAVE PCM files from VFS, mix them simultaneously in 48 kHz stereo, and stream over shared VMO",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![param(
+                    "paths",
+                    ParamType::Str,
+                    true,
+                    "List (or comma-separated paths) of 1..=4 absolute VFS paths to uncompressed PCM .wav files",
                 )],
             },
             ActionDesc {

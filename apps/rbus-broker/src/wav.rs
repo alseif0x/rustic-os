@@ -229,6 +229,34 @@ pub fn resample_chunk_to_48k_s16_stereo(
     (count, count * 4)
 }
 
+/// Computes a normalized peak-amplitude waveform envelope (`0..=100` per bar) across `bars`
+/// evenly spaced segments of `wav` for GUI visualization in `/bin/viewer.elf`.
+pub fn compute_waveform_bars(wav: &WavInfo<'_>, bars: usize) -> alloc::vec::Vec<u8> {
+    let count = bars.clamp(1, 64);
+    let mut out = alloc::vec::Vec::with_capacity(count);
+    let total = wav.source_frames.max(1);
+    for bar in 0..count {
+        let start = (bar * total) / count;
+        let end = (((bar + 1) * total) / count).max(start + 1).min(total);
+        // Sample up to 32 points per bar so large WAVs remain O(1) fast in Ring-3.
+        let span = end - start;
+        let step = (span / 32).max(1);
+        let mut peak = 0u32;
+        let mut idx = start;
+        while idx < end {
+            let (l, r) = read_source_stereo(wav, idx);
+            let mag = l.unsigned_abs().max(r.unsigned_abs());
+            if mag > peak {
+                peak = mag;
+            }
+            idx = idx.saturating_add(step);
+        }
+        let pct = ((u64::from(peak) * 100) / 32_768).min(100) as u8;
+        out.push(pct);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
