@@ -4,11 +4,11 @@
 
 Updated 2026-12-24. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 (`M0`–`M46` Complete: RusticOS v1.3 Roadmap Finished — Editor v2 IDE Syntax Highlighting/Multi-File Tabs & Extended WASI Preview 1 + UI/Audio)
+## Active Checkpoint — Architecture v2 (`M0`–`M46` Shipped in `v1.3`; Redesigned `v1.4` → `v2.0` Master Roadmap Approved)
 
-- **Merged baseline:** `main` at `66b97a5` (PR #166 M45 merged 2026-12-24, 2/2 green on GitHub Actions CI: `check` 2m15s, `boot` 5m22s) containing Architecture v2 `M0`–`M45` + published GitHub Release **`v1.2`** (`2606d62`, run `51614415043`).
-- **Active branch:** `feat/m46-editor-ide-tabs-wasi-ui-audio`
-- **Active feature:** **M46 — Developer Productivity (Editor v2 IDE Syntax Highlighting + Multi-File Tabs & Extended WASI Preview 1 + UI/Audio)** — Added pure `#![no_std]` `#![forbid(unsafe_code)]` syntax highlighter `apps/editor-gui/src/highlight.rs` supporting `.rs` (Rust), `.c`/`.h` (C11), `.json` (JSON), `.html`/`.htm` (HTML), `.md` (Markdown), and `.txt` with dark/light IDE palettes; upgraded `apps/editor-gui/src/{app,scene}.rs` with multi-file tabs (up to 5 open tabs, `[+]` / `Ctrl+T` Open Tab bar, per-tab `[x]` / `Ctrl+W` close, active tab highlighting, dirty `*` markers, per-token colored syntax rendering, and `Ln X, Col Y | <Language> | UTF-8` IDE status metadata); extended `crates/wasm/src/wasi.rs` with WASI Preview 1 `clock_res_get`, `fd_filestat_get`, `path_filestat_get`, `path_create_directory`, `path_unlink_file`, `fd_tell`, `fd_sync`/`fd_datasync`, `poll_oneoff`, `rustic_audio_v1::audio_tone`, and `rustic_ui_v1::ui_set_button` backed by scoped Ring-3 `RBus` capabilities in `apps/wasm-run/src/lib.rs`, `apps/supervisor/src/services.rs`, and `apps/shell/src/m21_cmds.rs`; authored portable WebAssembly 1.0 + WASI + UI + Audio **`WASM Synth Studio`** (`crates/wasm/src/synth_demo.rs`, `tools/mkfs` `wasm-synth`, and Ed25519 `.rpkg` packager `tools/build_wasm_synth.py`); **60 original Apache-2.0 workspace packages**, zero new third-party dependencies.
+- **Merged baseline:** `main` at `d5f8e20` (PR #167 M46 merged @ `cb34547`, PR #168 `v1.3` release kit merged @ `d5f8e20`, GitHub Release **`v1.3`** published in `3m54s` via run `51637437532` with `.iso`, `.img`, signed `c11-chip8.rpkg`, signed `wasm-synth.rpkg`, `rustic-samples-trusted.pub`, `SHA256SUMS`, and `release-manifest.json`).
+- **Active branch:** `docs/roadmap-v2-plan`
+- **Active feature:** Published the approved **`v1.4` → `v2.0` (`M47`–`M64`)** master roadmap in `docs/ROADMAP-V2.md` and synchronized `docs/ARCHITECTURE-V2.md` and `docs/README.md`; **60 original Apache-2.0 workspace packages** (`217,368` Rust LOC).
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -387,6 +387,12 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - **M46.2 (Extended WASI Preview 1 + UI/Audio & `WASM Synth Studio`):** Implemented `clock_res_get`, `fd_filestat_get`, `path_filestat_get`, `path_create_directory`, `path_unlink_file`, `fd_tell`, `fd_sync`/`fd_datasync`, `poll_oneoff`, `rustic_audio_v1::audio_tone`, and `rustic_ui_v1::ui_set_button` in `crates/wasm/src/wasi.rs` and Ring-3 `apps/wasm-run/src/lib.rs`, granted scoped home write/create/delete + `service:audio` in `apps/supervisor/src/services.rs` (`launch_wasm_ui_app`) and `apps/shell/src/m21_cmds.rs` (`wasm run --audio`); created portable WebAssembly 1.0 `WASM Synth Studio` (`crates/wasm/src/synth_demo.rs`, `tools/mkfs` `wasm-synth`, `tools/build_wasm_synth.py`).
   - **Full Verification:** Live VNC M46 E2E QA (`m46_qa_e2e.py`, 3 visually inspected PNG captures verifying 3 multi-file Editor v2 tabs `notes.txt`/`main.rs`/`config.json` with live Rust & JSON syntax highlighting, `EditorIdeMeta`, live edit+save+tab close, Ed25519-signed `wasm-synth.rpkg` install + `Alt+Space` Spotlight auto-discovery & launch of `"WASM Synth Studio"`, 4 interactive RGBA synth pads with live pixel updates + real VirtIO-Snd PCM audio tones `0 -> 3`, WASI `/home/user/wasm-synth.log` persistence, ACPI S5 `reclaimed=1`, and host `rustic-mkfs fsck` + `cat` clean) + full pre-PR suite (`cargo xtask check`, `check-failure.sh`, `tools/tests`, 26 UEFI boot scenarios, `vm-install --wizard`).
 
+  - Remote GitHub Actions CI on M46 (PR #167): passed 2/2 (`check` 2m0s, `boot` 5m52s on Ubuntu 24.04 `-smp 2`, all 26 scenarios) and merged into `main` (`cb34547`); updated `.github/workflows/release.yml` & `tools/tests/test_release_kit.py` (PR #168, `d5f8e20`, 2/2 CI green: `check` 2m2s, `boot` 6m12s), tagged `v1.3`, and published GitHub Release `v1.3` (workflow run `51637437532`, `3m54s`).
+
 ## Next Phase
 
-- Merging PR #167 (`feat/m46-editor-ide-tabs-wasi-ui-audio`) on 2/2 green CI to complete the **RusticOS v1.3** roadmap (`M43`–`M46`) and prepare for a `v1.3` release tag if requested by the owner.
+- Starting **`v1.4` — Architectural Hygiene & Pro Substrates (`M47`–`M50`)** per [ROADMAP-V2.md](ROADMAP-V2.md):
+  1. **M47:** Modular monolith refactor (`rbus-broker`, `supervisor`, `browser-tab`, `crates/ui/compositor`, `settings`, `files` -> `<1,500` LOC submodules + file-size ceiling check).
+  2. **M48:** Fine-grained SMP kernel locking (eliminate global `KERNEL_LOCK`) + per-CPU idle `HLT` + wake-on-IPI.
+  3. **M49:** Ring-3 multi-channel 48 kHz PCM audio mixer + pure `#![no_std]` `.wav` playback + `rustic-libc`/WASI PCM streams.
+  4. **M50:** Ring-3 VMO PTY + full ANSI/VT100/256-color terminal emulation in `apps/desktop-term`.

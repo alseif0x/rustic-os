@@ -2,7 +2,7 @@
 
 # RusticOS Documentation
 
-Start with the [project overview](../README.md) and **[Architecture v2](ARCHITECTURE-V2.md)** for the current platform direction, milestone plan (**M0–M5**), and engineering rules. Every document below distinguishes currently implemented M0 kernel/SDK mechanisms from planned Architecture v2 milestones.
+Start with the [project overview](../README.md), **[Architecture v2](ARCHITECTURE-V2.md)** (shipped `M0`–`M46` / `v1.3`), and **[Master Roadmap `v1.4` → `v2.0`](ROADMAP-V2.md)** (`M47`–`M64`). Every document below distinguishes currently implemented mechanisms from planned milestones.
 
 Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-format`) is preserved permanently in Git tag `archive/pre-redesign-v7` (`b92e91e`).
 
@@ -10,7 +10,8 @@ Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-for
 
 | Document | Status & Scope |
 | --- | --- |
-| [Architecture v2](ARCHITECTURE-V2.md) | Six architectural pillars, M0–M5 roadmap with exit criteria, four anti-bloat engineering rules, and traceability to `archive/pre-redesign-v7` |
+| [Architecture v2](ARCHITECTURE-V2.md) | Six architectural pillars, completed `M0`–`M46` (`v1.3`) summary, four anti-bloat engineering rules, and traceability to `archive/pre-redesign-v7` |
+| [Master Roadmap `v1.4` → `v2.0`](ROADMAP-V2.md) | **Approved (`M47`–`M64`)** — Architectural hygiene & SMP/PCM/PTY (`v1.4`), Desktop v3 (`v1.5`), real third-party `wasm32-wasip1`/C11 `.rpkg` ports (`v1.6`), HTTP/2 + QuickJS Browser v8 (`v1.7`), and AI-Native OS CoW Mission Sandboxes + `RBus` Inspector (`v2.0`) |
 | [ADR-0004: Capability microkernel & SMP](architecture/ADR-0004-capability-microkernel-and-smp.md) | **Adopted (M1 target)** — SMP, ACPI/LAPIC/IOAPIC/TSC, kernel `alloc`, `SYSCALL/SYSRET`, `FXSAVE/XSAVE`, user threads, VMOs, zero-copy IPC, PCIe ECAM/MSI-X, Ring-3 isolated drivers |
 | [ADR-0005: VFS & `RusticFS` CoW](architecture/ADR-0005-vfs-and-rusticfs-cow.md) | **Adopted (M2 target)** — Ring-3 VFS, crash-safe `RusticFS` CoW (4 KiB blocks, extents/B-tree, checksums, O(1) workspace snapshots), `FAT32`, and `tmpfs` |
 | [ADR-0006: `RBus`, semantic UI & web](architecture/ADR-0006-rbus-semantic-ui-and-web.md) | **Adopted (M3–M5 target)** — Unified typed binary `RBus`, MCP over `virtio-vsock`/TLS, semantic-first Ring-3 compositor, and two-stage isolated native browser |
