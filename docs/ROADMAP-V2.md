@@ -2,7 +2,7 @@
 
 # RusticOS Master Roadmap (`v1.4` → `v2.0`, Milestones `M47`–`M64`)
 
-Status: **Approved strategic redesign (2026-12-24)** following the published **`v1.3`** release (`d5f8e20`, Milestones `M0`–`M46`).
+Status: **Completed (`v1.4` → `v2.0`, Milestones `M47`–`M64`, 2026-12-25)** following the published `v1.3` baseline (`d5f8e20`, `M0`–`M46`). All five releases (`v1.4`, `v1.5`, `v1.6`, `v1.7`, and **`v2.0`**) have passed full local, live `-smp 2` UEFI QEMU + VNC visual QA, 26/26 boot scenarios, 7/7 installer wizard, and 2/2 CI gates.
 Traceability: Extends [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md), preserves [ADR-0002](architecture/ADR-0002-authority-and-delegation.md), [ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md), [ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md), and [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md), and keeps Stage 2 Servo gated by [SERVO-READINESS.md](SERVO-READINESS.md).
 
 ## 1. Honest Baseline Audit (`v1.3` @ `d5f8e20`)
@@ -43,7 +43,7 @@ flowchart LR
 
 ---
 
-### Release `v1.4` — Architectural Hygiene & Pro Substrates (`M47`–`M50`)
+### Release `v1.4` — Architectural Hygiene & Pro Substrates (`M47`–`M50`) — **SHIPPED**
 
 | Milestone | Scope & Deliverables | Objective Exit Criteria |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ flowchart LR
 
 ---
 
-### Release `v1.5` — Daily-Driver Desktop v3 (`M51`–`M53`)
+### Release `v1.5` — Daily-Driver Desktop v3 (`M51`–`M53`) — **SHIPPED**
 
 | Milestone | Scope & Deliverables | Objective Exit Criteria |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ flowchart LR
 
 ---
 
-### Release `v1.6` — Real Third-Party Ecosystem (`M54`–`M57`)
+### Release `v1.6` — Real Third-Party Ecosystem (`M54`–`M57`) — **SHIPPED**
 
 | Milestone | Scope & Deliverables | Objective Exit Criteria |
 | --- | --- | --- |
@@ -75,7 +75,7 @@ flowchart LR
 
 ---
 
-### Release `v1.7` — Modern Web & Networking v2 (`M58`–`M60`)
+### Release `v1.7` — Modern Web & Networking v2 (`M58`–`M60`) — **SHIPPED**
 
 | Milestone | Scope & Deliverables | Objective Exit Criteria |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ flowchart LR
 
 ---
 
-### Release `v2.0` — Definitive AI-Native OS (`M61`–`M64`)
+### Release `v2.0` — Definitive AI-Native OS (`M61`–`M64`) — **SHIPPED**
 
 | Milestone | Scope & Deliverables | Objective Exit Criteria |
 | --- | --- | --- |

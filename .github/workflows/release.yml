@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.3)"
+        description: "Release version tag (e.g. v2.0)"
         required: true
-        default: "v1.3"
+        default: "v2.0"
       publish_release:
         description: "Publish GitHub Release on workflow_dispatch"
         required: false
@@ -20,7 +20,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,14 +53,12 @@ jobs:
           cargo xtask check
           python3 -m unittest discover -s tools/tests -v
           bash tools/check-failure.sh
-      - name: Build freestanding C11 and portable WASI sample apps
+      - name: Build freestanding C11 and portable WASI verification binaries
         run: |
           set -euo pipefail
           python3 tools/build_c11_smoke.py
           python3 tools/build_c11_gui.py
-          python3 tools/build_c11_chip8.py
-          python3 tools/build_wasm_synth.py
-      - name: Build reproducible UEFI Release Kit (.iso + .img + signed .rpkg + SHA256SUMS)
+      - name: Build reproducible v2.0 UEFI Release Kit (.iso + .img + 7 signed .rpkg + repo index + SHA256SUMS)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -76,17 +74,49 @@ jobs:
             --sign-rpkg "${KIT_DIR}/wasm-synth.rpkg" \
             --seed-hex "$SAMPLE_SEED" \
             --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
+          python3 tools/build_wasm_rust_app.py \
+            --sign-rpkg "${KIT_DIR}/wasm-rust-notes.rpkg" \
+            --seed-hex "$SAMPLE_SEED" \
+            --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
+          python3 tools/build_c11_lua.py \
+            --rpkg-out "${KIT_DIR}/lua-5.4.rpkg" \
+            --seed-hex "$SAMPLE_SEED" \
+            --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
+          python3 tools/build_c11_sqlite.py \
+            --rpkg-out "${KIT_DIR}/sqlite3.rpkg" \
+            --seed-hex "$SAMPLE_SEED" \
+            --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
+          python3 tools/build_c11_quickjs.py \
+            --rpkg-out "${KIT_DIR}/quickjs.rpkg" \
+            --seed-hex "$SAMPLE_SEED" \
+            --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
+          python3 tools/build_c11_doom.py \
+            --rpkg-out "${KIT_DIR}/rustic-doom3d.rpkg" \
+            --seed-hex "$SAMPLE_SEED" \
+            --pubkey-out "${KIT_DIR}/rustic-samples-trusted.pub"
+          python3 tools/rustic_pkg_sdk.py repo-index \
+            --dir "$KIT_DIR" \
+            --seed-hex "$SAMPLE_SEED" \
+            --url-prefix /repo \
+            --out "${KIT_DIR}/index.sig"
           (
             cd "$KIT_DIR"
-            sha256sum c11-chip8.rpkg wasm-synth.rpkg rustic-samples-trusted.pub >> SHA256SUMS
+            sha256sum \
+              "rustic-os-${RELEASE_VERSION}-x86_64.iso" \
+              "rustic-os-${RELEASE_VERSION}-x86_64.img" \
+              c11-chip8.rpkg \
+              wasm-synth.rpkg \
+              wasm-rust-notes.rpkg \
+              lua-5.4.rpkg \
+              sqlite3.rpkg \
+              quickjs.rpkg \
+              rustic-doom3d.rpkg \
+              index.sig \
+              catalog.json \
+              rustic-samples-trusted.pub \
+              release-manifest.json > SHA256SUMS
             sha256sum -c SHA256SUMS
-            ls -lh "rustic-os-${RELEASE_VERSION}-x86_64.iso" \
-                   "rustic-os-${RELEASE_VERSION}-x86_64.img" \
-                   c11-chip8.rpkg \
-                   wasm-synth.rpkg \
-                   rustic-samples-trusted.pub \
-                   SHA256SUMS \
-                   release-manifest.json
+            ls -lh
           )
       - name: Upload release kit workflow artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -103,21 +133,26 @@ jobs:
         run: |
           set -euo pipefail
           KIT_DIR="artifacts/release/${RELEASE_VERSION}"
-          ISO_PATH="${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.iso"
-          IMG_PATH="${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.img"
-          CHIP8_PKG="${KIT_DIR}/c11-chip8.rpkg"
-          SYNTH_PKG="${KIT_DIR}/wasm-synth.rpkg"
-          PUBKEY_PATH="${KIT_DIR}/rustic-samples-trusted.pub"
-          SUMS_PATH="${KIT_DIR}/SHA256SUMS"
-          MANIFEST_PATH="${KIT_DIR}/release-manifest.json"
+          ASSETS=(
+            "${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.iso"
+            "${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.img"
+            "${KIT_DIR}/c11-chip8.rpkg"
+            "${KIT_DIR}/wasm-synth.rpkg"
+            "${KIT_DIR}/wasm-rust-notes.rpkg"
+            "${KIT_DIR}/lua-5.4.rpkg"
+            "${KIT_DIR}/sqlite3.rpkg"
+            "${KIT_DIR}/quickjs.rpkg"
+            "${KIT_DIR}/rustic-doom3d.rpkg"
+            "${KIT_DIR}/index.sig"
+            "${KIT_DIR}/catalog.json"
+            "${KIT_DIR}/rustic-samples-trusted.pub"
+            "${KIT_DIR}/SHA256SUMS"
+            "${KIT_DIR}/release-manifest.json"
+          )
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_VERSION" \
-              "$ISO_PATH" "$IMG_PATH" "$CHIP8_PKG" "$SYNTH_PKG" "$PUBKEY_PATH" \
-              "$SUMS_PATH" "$MANIFEST_PATH" --clobber
+            gh release upload "$RELEASE_VERSION" "${ASSETS[@]}" --clobber
           else
-            gh release create "$RELEASE_VERSION" \
-              "$ISO_PATH" "$IMG_PATH" "$CHIP8_PKG" "$SYNTH_PKG" "$PUBKEY_PATH" \
-              "$SUMS_PATH" "$MANIFEST_PATH" \
+            gh release create "$RELEASE_VERSION" "${ASSETS[@]}" \
               --title "RusticOS ${RELEASE_VERSION}" \
               --generate-notes
           fi

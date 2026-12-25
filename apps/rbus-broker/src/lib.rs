@@ -21,6 +21,7 @@ pub mod mission_ops;
 pub mod mixer;
 pub mod net_client;
 pub mod power_ops;
+pub mod profiles;
 pub mod pty;
 pub mod server;
 pub mod sys_ops;

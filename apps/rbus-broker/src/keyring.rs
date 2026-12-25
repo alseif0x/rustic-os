@@ -13,7 +13,6 @@ use rustic_rbus::{
     ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, SchemaRegistry,
     ServiceDesc, Value,
 };
-use rustic_sdk::vfs::VfsError;
 
 use crate::engine::{
     BrokerEngine, BrokerFs, ExecFailure, ExecSuccess, map_vfs_error, optional_str_arg,
@@ -61,6 +60,12 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                     p("app", ParamType::Str, true, "Application namespace"),
                     p("key", ParamType::Str, true, "Secret key identifier"),
                     p("value", ParamType::Str, true, "Secret value payload"),
+                    p(
+                        "scope",
+                        ParamType::Str,
+                        false,
+                        "Optional 'user' (default) or 'system'",
+                    ),
                 ],
             },
             ActionDesc {
@@ -70,6 +75,12 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                 params: vec![
                     p("app", ParamType::Str, true, "Application namespace"),
                     p("key", ParamType::Str, true, "Secret key identifier"),
+                    p(
+                        "scope",
+                        ParamType::Str,
+                        false,
+                        "Optional 'user' (default) or 'system'",
+                    ),
                 ],
             },
             ActionDesc {
@@ -78,12 +89,15 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                     "List stored secret keys (never values) for an app or all apps",
                 ),
                 required_action: ActionMask::READ,
-                params: vec![p(
-                    "app",
-                    ParamType::Str,
-                    false,
-                    "Optional application filter",
-                )],
+                params: vec![
+                    p("app", ParamType::Str, false, "Optional application filter"),
+                    p(
+                        "scope",
+                        ParamType::Str,
+                        false,
+                        "Optional 'user' (default) or 'system'",
+                    ),
+                ],
             },
             ActionDesc {
                 name: String::from("delete"),
@@ -92,6 +106,12 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                 params: vec![
                     p("app", ParamType::Str, true, "Application namespace"),
                     p("key", ParamType::Str, true, "Secret key identifier"),
+                    p(
+                        "scope",
+                        ParamType::Str,
+                        false,
+                        "Optional 'user' (default) or 'system'",
+                    ),
                 ],
             },
         ],
@@ -211,18 +231,34 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                     ),
                 ],
             },
+            ActionDesc {
+                name: String::from("get_profile"),
+                description: String::from("Read the active user's persistent desktop profile & vault stats"),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("set_profile"),
+                description: String::from("Update and persist the active user's theme, keymap, or volume"),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    p("theme", ParamType::Str, false, "Profile theme: 'dark' or 'light'"),
+                    p("keymap", ParamType::Str, false, "Profile keymap: 'us' or 'es'"),
+                    p("volume", ParamType::U64, false, "Profile master audio volume (0..=100)"),
+                ],
+            },
         ],
     });
 }
 
-fn valid_ident(s: &str) -> bool {
+pub(crate) fn valid_ident(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn valid_secret_value(s: &str) -> bool {
+pub(crate) fn valid_secret_value(s: &str) -> bool {
     s.len() <= 512
         && !s
             .bytes()
@@ -268,146 +304,7 @@ pub fn encode_keyring_data(map: &BTreeMap<(String, String), String>) -> Vec<u8> 
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
-    fn ensure_keyring_unlocked(&mut self) -> Result<(), ExecFailure> {
-        if self.session_locked {
-            return Err(ExecFailure::with_detail(
-                RBusError::Denied,
-                "session_locked",
-            ));
-        }
-        let (unlocked, _, _) = self
-            .fs
-            .vault_status()
-            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
-        if !unlocked {
-            return Err(ExecFailure::with_detail(RBusError::Denied, "vault_locked"));
-        }
-        Ok(())
-    }
-
-    fn load_keyring(&mut self) -> Result<BTreeMap<(String, String), String>, ExecFailure> {
-        match self.fs.read_file(KEYRING_VAULT_PATH) {
-            Ok(bytes) => Ok(parse_keyring_data(&bytes)),
-            Err(VfsError::NotFound) => Ok(BTreeMap::new()),
-            Err(err) => Err(ExecFailure::from_err(map_vfs_error(err))),
-        }
-    }
-
-    pub(crate) fn exec_keyring_set(
-        &mut self,
-        req: &CallRequest,
-    ) -> Result<ExecSuccess, ExecFailure> {
-        self.ensure_keyring_unlocked()?;
-        let app = require_str_arg(req, "app")?;
-        let key = require_str_arg(req, "key")?;
-        let value = require_str_arg(req, "value")?;
-        if !valid_ident(app) || !valid_ident(key) || !valid_secret_value(value) {
-            return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "invalid_keyring_entry",
-            ));
-        }
-        let mut map = self.load_keyring()?;
-        let entry_key = (String::from(app), String::from(key));
-        if !map.contains_key(&entry_key) && map.len() >= MAX_KEYRING_SECRETS {
-            return Err(ExecFailure::with_detail(RBusError::Full, "keyring_full"));
-        }
-        map.insert(entry_key, String::from(value));
-        let encoded = encode_keyring_data(&map);
-        self.fs
-            .write_file(KEYRING_VAULT_PATH, &encoded, false)
-            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
-        let payload = Value::Map(vec![
-            (String::from("app"), Value::Str(String::from(app))),
-            (String::from("key"), Value::Str(String::from(key))),
-            (String::from("count"), Value::U64(map.len() as u64)),
-        ]);
-        Ok((None, payload, format!("keyring:{app}/{key}")))
-    }
-
-    pub(crate) fn exec_keyring_get(
-        &mut self,
-        req: &CallRequest,
-    ) -> Result<ExecSuccess, ExecFailure> {
-        self.ensure_keyring_unlocked()?;
-        let app = require_str_arg(req, "app")?;
-        let key = require_str_arg(req, "key")?;
-        if !valid_ident(app) || !valid_ident(key) {
-            return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "invalid_keyring_key",
-            ));
-        }
-        let map = self.load_keyring()?;
-        let Some(val) = map.get(&(String::from(app), String::from(key))) else {
-            return Err(ExecFailure::with_detail(
-                RBusError::NotFound,
-                "secret_not_found",
-            ));
-        };
-        let payload = Value::Map(vec![
-            (String::from("app"), Value::Str(String::from(app))),
-            (String::from("key"), Value::Str(String::from(key))),
-            (String::from("value"), Value::Str(val.clone())),
-        ]);
-        Ok((None, payload, format!("keyring:{app}/{key}")))
-    }
-
-    pub(crate) fn exec_keyring_list(
-        &mut self,
-        req: &CallRequest,
-    ) -> Result<ExecSuccess, ExecFailure> {
-        self.ensure_keyring_unlocked()?;
-        let filter = optional_str_arg(req, "app")?;
-        let map = self.load_keyring()?;
-        let keys: Vec<Value> = map
-            .keys()
-            .filter(|(a, _)| filter.is_none_or(|f| a == f))
-            .map(|(a, k)| Value::Str(format!("{a}/{k}")))
-            .collect();
-        let count = keys.len() as u64;
-        let payload = Value::Map(vec![
-            (String::from("count"), Value::U64(count)),
-            (String::from("keys"), Value::List(keys)),
-        ]);
-        Ok((None, payload, String::from("service:keyring")))
-    }
-
-    pub(crate) fn exec_keyring_delete(
-        &mut self,
-        req: &CallRequest,
-    ) -> Result<ExecSuccess, ExecFailure> {
-        self.ensure_keyring_unlocked()?;
-        let app = require_str_arg(req, "app")?;
-        let key = require_str_arg(req, "key")?;
-        if !valid_ident(app) || !valid_ident(key) {
-            return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "invalid_keyring_key",
-            ));
-        }
-        let mut map = self.load_keyring()?;
-        if map
-            .remove(&(String::from(app), String::from(key)))
-            .is_none()
-        {
-            return Err(ExecFailure::with_detail(
-                RBusError::NotFound,
-                "secret_not_found",
-            ));
-        }
-        let encoded = encode_keyring_data(&map);
-        self.fs
-            .write_file(KEYRING_VAULT_PATH, &encoded, false)
-            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
-        let payload = Value::Map(vec![
-            (String::from("deleted"), Value::Bool(true)),
-            (String::from("count"), Value::U64(map.len() as u64)),
-        ]);
-        Ok((None, payload, format!("keyring:{app}/{key}")))
-    }
-
-    fn configured_default_user(&mut self) -> String {
+    pub(crate) fn configured_default_user(&mut self) -> String {
         if let Ok(raw) = self.fs.read_file(USER_CFG_PATH)
             && let Ok(text) = core::str::from_utf8(&raw)
         {
@@ -469,7 +366,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         (hostname, lang, timezone, tz_offset_min)
     }
 
-    fn ensure_home_dir(&mut self, username: &str) -> String {
+    pub(crate) fn ensure_home_dir(&mut self, username: &str) -> String {
         let home = format!("/home/{username}");
         let _ = self.fs.mkdir("/home");
         let _ = self.fs.mkdir(&home);
@@ -508,6 +405,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let _ = self
             .fs
             .write_file(SETTINGS_CFG_PATH, merged.as_bytes(), false);
+        self.persist_user_profile_kv(key, value);
     }
 
     pub(crate) fn exec_session_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
@@ -650,6 +548,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.active_user = String::from(username);
         let role = self.resolve_user_role(&shadow, username);
         let home = self.ensure_home_dir(username);
+        self.init_user_profile_defaults(username);
 
         // Auto-unlock `/vault` when `/var/vault.rfsenc` exists and matches the login password.
         let (mut vault_unlocked, vault_exists, _) =
@@ -661,6 +560,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         {
             vault_unlocked = true;
         }
+        let profile_loaded = self.apply_user_profile(username);
         self.sys.pending_session_event = Some(String::from("login_ok"));
         if let Some(ui) = self.ui.as_deref_mut() {
             let _ = ui.notify("", "");
@@ -677,6 +577,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("is_admin"), Value::Bool(role.is_admin())),
             (String::from("home"), Value::Str(home)),
             (String::from("vault_unlocked"), Value::Bool(vault_unlocked)),
+            (String::from("profile_loaded"), Value::Bool(profile_loaded)),
+            (String::from("theme"), Value::Str(self.theme.clone())),
+            (String::from("keymap"), Value::Str(self.keymap.clone())),
         ]);
         Ok((None, payload, String::from("service:session")))
     }
@@ -748,6 +651,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .write_file(SHADOW_CFG_PATH, encoded.as_bytes(), false)
             .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
         let home = self.ensure_home_dir(username);
+        self.init_user_profile_defaults(username);
         let payload = Value::Map(vec![
             (String::from("updated"), Value::Bool(true)),
             (String::from("user"), Value::Str(String::from(username))),
@@ -806,6 +710,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .write_file(SHADOW_CFG_PATH, encoded.as_bytes(), false)
             .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
         let home = self.ensure_home_dir(username);
+        self.init_user_profile_defaults(username);
         let payload = Value::Map(vec![
             (String::from("created"), Value::Bool(true)),
             (String::from("username"), Value::Str(String::from(username))),

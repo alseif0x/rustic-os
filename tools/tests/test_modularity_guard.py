@@ -31,7 +31,6 @@ LEGACY_FILE_CEILINGS = {
     "crates/net/src/stack.rs": 1792,
     "crates/rusticfs/src/btree.rs": 1779,
     "crates/ui/tests/ui_compositor.rs": 1724,
-    "apps/rbus-broker/src/keyring.rs": 1532,
     "apps/vfs-srv/src/server.rs": 1521,
 }
 

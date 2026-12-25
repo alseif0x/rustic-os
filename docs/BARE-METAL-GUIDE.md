@@ -1,26 +1,27 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# RusticOS v1.0 Bare-Metal Deployment & Hardware Guide
+# RusticOS v2.0 Bare-Metal Deployment & Hardware Guide
 
 This guide covers generating, verifying, flashing, and booting RusticOS on real 64-bit x86_64 UEFI PCs and laptops (as well as virtual machines simulating bare-metal hardware).
 
 ---
 
-## 1. Building and Verifying the Reproducible v1.0 Release Kit
+## 1. Building and Verifying the Reproducible v2.0 Release Kit
 
-From a Linux build host with Rust (`x86_64-unknown-none`), `mtools`, `dosfstools`, and `xorriso` installed:
+From a Linux build host with Rust (`1.98.1`, `x86_64-unknown-none`, `wasm32-wasip1`), `mtools`, `dosfstools`, and `xorriso` installed:
 
 ```bash
-python3 tools/boot.py release --version v1.0
+python3 tools/boot.py release --version v2.0
 ```
 
-This generates and independently verifies all release artifacts under `artifacts/release/`:
+This generates and independently verifies the UEFI media artifacts under `artifacts/release/v2.0/` (paired with the 7 Ed25519-signed `.rpkg` packages and signed repository index published in the official GitHub Release):
 
 | Artifact | Format | Purpose |
 | :--- | :--- | :--- |
-| `rustic-os-v1.0-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Live Desktop & Graphical 7-Step Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
-| `rustic-os-v1.0-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots), and 64 MiB `RusticFS` root |
-| `SHA256SUMS` | GNU `sha256sum` manifest | Cryptographic integrity manifest for both release images |
+| `rustic-os-v2.0-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Live Desktop & Graphical 7-Step Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
+| `rustic-os-v2.0-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots), and 64 MiB `RusticFS` root |
+| `*.rpkg` (7 signed packages) | Ed25519-signed `RUSTPKG1` | `c11-chip8`, `wasm-synth`, `wasm-rust-notes`, `lua-5.4`, `sqlite3`, `quickjs`, and `rustic-doom3d` plus `index.sig` & `catalog.json` |
+| `SHA256SUMS` | GNU `sha256sum` manifest | Cryptographic integrity manifest covering every image, package, public key, and metadata file |
 | `release-manifest.json` | Structured build metadata | Commit SHA, byte sizes, ISO-9660/El-Torito verification, GPT CRC32, and packaged Ring-3 applications |
 
 Verify checksums before flashing:
@@ -43,15 +44,15 @@ cd artifacts/release && sha256sum -c SHA256SUMS
 lsblk -o NAME,SIZE,MODEL,TRAN
 
 # Flash the Live Installer ISO (or raw GPT USB image)
-sudo dd if=artifacts/release/rustic-os-v1.0-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
+sudo dd if=artifacts/release/v2.0/rustic-os-v2.0-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
 sync
 ```
 
 ### Windows (Rufus or BalenaEtcher)
 
-- **Rufus:** Select `rustic-os-v1.0-x86_64.iso` (or `.img`), choose **GPT / UEFI (non-CSM)**, and select **Write in DD Image mode** when prompted.
+- **Rufus:** Select `rustic-os-v2.0-x86_64.iso` (or `.img`), choose **GPT / UEFI (non-CSM)**, and select **Write in DD Image mode** when prompted.
 - **BalenaEtcher:** Select either `.iso` or `.img`, pick the target USB drive, and click **Flash**.
-- **Ventoy:** Copy `rustic-os-v1.0-x86_64.iso` directly onto the Ventoy data partition and choose it from the UEFI Ventoy boot menu.
+- **Ventoy:** Copy `rustic-os-v2.0-x86_64.iso` directly onto the Ventoy data partition and choose it from the UEFI Ventoy boot menu.
 
 ---
 
@@ -77,11 +78,12 @@ Every hardware driver in RusticOS runs **isolated in Ring-3 user space** with ca
 | **Storage (SATA)** | PCIe AHCI 1.x SATA controllers (HDD/SSD) | `ahci-drv` | DMA PRDT reads/writes + `FLUSH CACHE` |
 | **Storage (USB)** | USB 3.0 xHCI Mass Storage (BOT / SCSI, FAT32 hotplug at `/mnt/usb`) | `xhci-drv` | Safe flush & unmount via taskbar `[USB]` or `eject /mnt/usb` |
 | **Storage (Virtual)** | Modern VirtIO 1.0 Block (`virtio-blk-pci`) | `virtio-blk-drv` | Full CoW `RusticFS` with Castagnoli CRC32C |
-| **Networking (PCIe)** | Intel PRO/1000e (`e1000e`), Realtek `RTL8168`/`RTL8169`, VirtIO-Net 1.0 | `e1000e-drv`, `rtl8169-drv`, `virtio-net-drv` | DHCPv4 + Static IPv4/Netmask/Gateway/Custom DNS + RFC 4330 SNTPv4 + TLS 1.3 (`X25519` + `secp256r1`) |
-| **Networking (USB)** | USB-Ethernet CDC-ECM dongles over xHCI | `xhci-drv` | Zero-PCI-NIC fallback when no PCIe Ethernet NIC is present |
+| **Networking (PCIe)** | Intel PRO/1000e (`e1000e`), Realtek `RTL8168`/`RTL8169`, VirtIO-Net 1.0 | `e1000e-drv`, `rtl8169-drv`, `virtio-net-drv` | Dual-Stack IPv4/IPv6 SLAAC, DHCPv4, RFC 8484 DoH, HTTP/2 + HPACK + Connection Pool, TLS 1.3 (`X25519`, `ECDSA P-256`, `RSA`) |
+| **Networking (USB)** | USB-Ethernet `CDC-ECM` and MS-`RNDIS` 1.0 dongles over xHCI | `xhci-drv` | Automatic multi-config descriptor scan & zero-PCI-NIC fallback |
 | **Input (USB & Laptop)** | xHCI USB HID Keyboard + Mouse/Wheel, i8042 PS/2 Keyboard (`US` & `ISO-ES` AltGr/dead-keys) + Touchpad/Mouse + IntelliMouse 4-byte Scroll Wheel (`REL_WHEEL`) | `xhci-drv`, `ps2-drv`, `virtio-input-drv` | Automatic `0xF3 200/100/80` IntelliMouse probe with 3-byte PS/2 fallback |
-| **Audio** | Intel High Definition Audio (HDA), VirtIO-Snd | `hda-drv`, `virtio-snd-drv` | 48 kHz stereo `S16_LE` VMO PCM streaming + pure-Rust WAV resampler |
-| **Clock & Crypto** | Hardware CMOS RTC + RFC 4330 SNTPv4 sync, VirtIO-RNG / RDRAND | `kernel`, `net-srv`, `virtio-rng-drv` | ChaCha20-Poly1305 `/vault`, Ed25519 signed `.rpkg` packages |
+| **Audio** | Intel High Definition Audio (HDA), VirtIO-Snd | `hda-drv`, `virtio-snd-drv` | 4-channel 48 kHz stereo `S16_LE` PCM VMO mixer + pure-Rust `.wav` decoder |
+| **Power & Thermal** | ACPI `FADT`/`ECDT`/`DSDT`/`SSDT` AC/Battery/Thermal + Intel CPU DTS MSR + ACPI `\_S5` Shutdown & Reset | `kernel`, `supervisor`, `hwdiag` | Live Taskbar AC/Battery + temperature indicator, `power` CLI, and `HwDiag` 7/7 self-test |
+| **Clock, Crypto & Profiles** | Hardware CMOS RTC + RFC 4330 SNTPv4 sync, VirtIO-RNG / RDRAND | `kernel`, `net-srv`, `rbus-broker`, `virtio-rng-drv` | ChaCha20-Poly1305 `/vault`, isolated per-user encrypted profiles & keyrings, Ed25519 signed `.rpkg` packages |
 
 ---
 
