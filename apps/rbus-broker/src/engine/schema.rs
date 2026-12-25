@@ -753,6 +753,34 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 required_action: ActionMask::READ,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("https_stream_start"),
+                description: String::from(
+                    "Open a capability-scoped incremental TLS 1.3 HTTP/2 or chunked HTTP/1.1 streaming HTTPS POST",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("host", ParamType::Str, true, "Destination HTTPS hostname"),
+                    param("port", ParamType::U64, true, "Destination HTTPS TCP port"),
+                    param("path", ParamType::Str, true, "Request path (e.g. /v1/chat/completions)"),
+                    param("body", ParamType::Str, false, "Optional UTF-8 JSON request body"),
+                    param("headers", ParamType::Str, false, "Optional newline-separated HTTP headers"),
+                    param("ip", ParamType::Str, false, "Optional explicit IPv4 destination"),
+                ],
+            },
+            ActionDesc {
+                name: String::from("https_stream_poll"),
+                description: String::from(
+                    "Poll newly arrived raw SSE/NDJSON bytes from an owned streaming HTTPS session",
+                ),
+                required_action: ActionMask::READ,
+                params: vec![param(
+                    "stream_id",
+                    ParamType::U64,
+                    true,
+                    "Active stream identifier returned by net.https_stream_start",
+                )],
+            },
         ],
     });
 

@@ -12,6 +12,9 @@ extern crate alloc;
 
 pub mod app;
 pub mod client;
+pub mod providers;
+pub mod render;
+pub mod tools;
 
 use alloc::string::String;
 

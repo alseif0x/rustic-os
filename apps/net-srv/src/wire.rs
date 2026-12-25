@@ -28,6 +28,8 @@ pub const OP_PING6: u64 = 16;
 pub const OP_HTTPS_V6: u64 = 17;
 pub const OP_SET_DOH: u64 = 18;
 pub const OP_NET_STATS: u64 = 19;
+pub const OP_HTTPS_STREAM_START: u64 = 20;
+pub const OP_HTTPS_STREAM_POLL: u64 = 21;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -189,6 +191,128 @@ pub const fn unpack_https_meta(meta: u64) -> Result<(u16, HttpMethod, bool), Wir
         return Err(WireError::Invalid);
     }
     Ok((port, method, (flags & HTTPS_FLAG_HAS_IP) != 0))
+}
+
+/// Maximum extra HTTP header block byte length accepted on the streaming wire (4 KiB).
+pub const MAX_STREAM_HEADERS_BYTES: usize = 4096;
+
+/// Decoded variable-length VMO payload for `OP_HTTPS_STREAM_START`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpsStreamPayload {
+    pub host: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Encodes `(host, path, extra_headers_lines, body)` for `OP_HTTPS_STREAM_START`.
+/// `extra_headers_lines` is newline-separated `"Name: Value"` lines (may be empty).
+pub fn encode_https_stream_payload(
+    host: &str,
+    path: &str,
+    headers_raw: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, u64> {
+    if host.is_empty()
+        || host.len() > MAX_HOST_BYTES
+        || path.is_empty()
+        || path.len() > MAX_PATH_BYTES
+        || headers_raw.len() > MAX_STREAM_HEADERS_BYTES
+        || body.len() > MAX_REQ_BODY_BYTES
+    {
+        return Err(STATUS_INVALID);
+    }
+    let mut out = Vec::with_capacity(
+        2 + host.len() + 2 + path.len() + 2 + headers_raw.len() + 4 + body.len(),
+    );
+    out.extend_from_slice(&(host.len() as u16).to_le_bytes());
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(&(headers_raw.len() as u16).to_le_bytes());
+    out.extend_from_slice(headers_raw.as_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Decodes an `OP_HTTPS_STREAM_START` VMO payload, validating header syntax (`Name: Value`).
+pub fn decode_https_stream_payload(bytes: &[u8]) -> Result<HttpsStreamPayload, u64> {
+    let mut pos = 0usize;
+    let read_u16 = |buf: &[u8], cursor: &mut usize| -> Result<usize, u64> {
+        let end = cursor.checked_add(2).ok_or(STATUS_INVALID)?;
+        let slice = buf.get(*cursor..end).ok_or(STATUS_INVALID)?;
+        *cursor = end;
+        Ok(usize::from(u16::from_le_bytes([slice[0], slice[1]])))
+    };
+
+    let host_len = read_u16(bytes, &mut pos)?;
+    if host_len == 0 || host_len > MAX_HOST_BYTES {
+        return Err(STATUS_INVALID);
+    }
+    let host_end = pos.checked_add(host_len).ok_or(STATUS_INVALID)?;
+    let host = core::str::from_utf8(bytes.get(pos..host_end).ok_or(STATUS_INVALID)?)
+        .map_err(|_| STATUS_INVALID)?;
+    pos = host_end;
+
+    let path_len = read_u16(bytes, &mut pos)?;
+    if path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(STATUS_INVALID);
+    }
+    let path_end = pos.checked_add(path_len).ok_or(STATUS_INVALID)?;
+    let path = core::str::from_utf8(bytes.get(pos..path_end).ok_or(STATUS_INVALID)?)
+        .map_err(|_| STATUS_INVALID)?;
+    pos = path_end;
+
+    let hdr_len = read_u16(bytes, &mut pos)?;
+    if hdr_len > MAX_STREAM_HEADERS_BYTES {
+        return Err(STATUS_INVALID);
+    }
+    let hdr_end = pos.checked_add(hdr_len).ok_or(STATUS_INVALID)?;
+    let hdr_str = core::str::from_utf8(bytes.get(pos..hdr_end).ok_or(STATUS_INVALID)?)
+        .map_err(|_| STATUS_INVALID)?;
+    pos = hdr_end;
+
+    let mut headers = Vec::new();
+    for line in hdr_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(STATUS_INVALID);
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty()
+            || key.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+            || val.bytes().any(|b| b == b'\r' || b == b'\n')
+        {
+            return Err(STATUS_INVALID);
+        }
+        headers.push((String::from(key), String::from(val)));
+    }
+
+    let blen_end = pos.checked_add(4).ok_or(STATUS_INVALID)?;
+    let blen_raw = bytes.get(pos..blen_end).ok_or(STATUS_INVALID)?;
+    let body_len =
+        u32::from_le_bytes([blen_raw[0], blen_raw[1], blen_raw[2], blen_raw[3]]) as usize;
+    pos = blen_end;
+    if body_len > MAX_REQ_BODY_BYTES {
+        return Err(STATUS_INVALID);
+    }
+    let body_end = pos.checked_add(body_len).ok_or(STATUS_INVALID)?;
+    if body_end != bytes.len() {
+        return Err(STATUS_INVALID);
+    }
+    let body = bytes[pos..body_end].to_vec();
+
+    Ok(HttpsStreamPayload {
+        host: String::from(host),
+        path: String::from(path),
+        headers,
+        body,
+    })
 }
 
 /// Decoded variable-length VMO request payload for `OP_HTTPS_REQUEST`.
@@ -368,6 +492,19 @@ pub enum Request {
         ip: Option<[u8; 4]>,
     },
     NetStats,
+    HttpsStreamStart {
+        req_offset: u64,
+        req_len: u64,
+        ip: Option<[u8; 4]>,
+        port: u16,
+        method: HttpMethod,
+        now_unix_secs: u64,
+    },
+    HttpsStreamPoll {
+        stream_id: u64,
+        out_offset: u64,
+        out_cap: u64,
+    },
 }
 
 impl Request {
@@ -537,6 +674,37 @@ impl Request {
                 0,
             ],
             Self::NetStats => [OP_NET_STATS, 0, 0, 0, 0, 0, 0, 0],
+            Self::HttpsStreamStart {
+                req_offset,
+                req_len,
+                ip,
+                port,
+                method,
+                now_unix_secs,
+            } => [
+                OP_HTTPS_STREAM_START,
+                req_offset,
+                req_len,
+                ip.map_or(0, pack_ipv4),
+                pack_https_meta(port, method, ip.is_some()),
+                now_unix_secs,
+                0,
+                0,
+            ],
+            Self::HttpsStreamPoll {
+                stream_id,
+                out_offset,
+                out_cap,
+            } => [
+                OP_HTTPS_STREAM_POLL,
+                stream_id,
+                out_offset,
+                out_cap,
+                0,
+                0,
+                0,
+                0,
+            ],
         };
         runtime::encode(words)
     }
@@ -777,6 +945,44 @@ impl Request {
                 )
             }
             OP_NET_STATS => (Self::NetStats, 1),
+            OP_HTTPS_STREAM_START => {
+                if words[2] == 0 {
+                    return Err(WireError::Invalid);
+                }
+                let (port, method, has_ip) = unpack_https_meta(words[4])?;
+                let ip = if has_ip {
+                    Some(unpack_ipv4(words[3]).ok_or(WireError::Invalid)?)
+                } else {
+                    if words[3] != 0 {
+                        return Err(WireError::Invalid);
+                    }
+                    None
+                };
+                (
+                    Self::HttpsStreamStart {
+                        req_offset: words[1],
+                        req_len: words[2],
+                        ip,
+                        port,
+                        method,
+                        now_unix_secs: words[5],
+                    },
+                    6,
+                )
+            }
+            OP_HTTPS_STREAM_POLL => {
+                if words[1] == 0 || words[3] == 0 {
+                    return Err(WireError::Invalid);
+                }
+                (
+                    Self::HttpsStreamPoll {
+                        stream_id: words[1],
+                        out_offset: words[2],
+                        out_cap: words[3],
+                    },
+                    4,
+                )
+            }
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -952,6 +1158,30 @@ impl Reply {
             w1: http_status,
             w2: body_len,
             w3: meta,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn https_stream_started(http_status: u64, stream_id: u64, is_h2: bool) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: http_status,
+            w2: stream_id,
+            w3: if is_h2 { 2 } else { 1 },
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn https_stream_chunk(bytes_written: u64, done: bool) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: bytes_written,
+            w2: done as u64,
+            w3: 0,
             w4: 0,
             w5: 0,
             w6: 0,

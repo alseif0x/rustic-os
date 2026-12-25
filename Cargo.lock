@@ -98,6 +98,7 @@ dependencies = [
 name = "rustic-assistant"
 version = "0.1.0"
 dependencies = [
+ "rustic-net",
  "rustic-rbus",
  "rustic-sdk",
  "rustic-ui",

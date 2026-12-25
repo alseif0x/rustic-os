@@ -21,6 +21,7 @@ pub mod inflate;
 pub mod ipv6;
 pub mod ntp;
 pub mod policy;
+pub mod sse;
 pub mod stack;
 pub mod tar;
 pub mod ws;
@@ -50,7 +51,7 @@ pub use crate::h2::{
     FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
     FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_PING, FRAME_PRIORITY, FRAME_PUSH_PROMISE,
     FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, H2_CLIENT_PREFACE, H2Client, H2Frame,
-    SETTINGS_ENABLE_PUSH, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_INITIAL_WINDOW_SIZE,
+    H2StreamChunk, SETTINGS_ENABLE_PUSH, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_INITIAL_WINDOW_SIZE,
     SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE, encode_frame,
 };
 pub use crate::hpack::{DEFAULT_HPACK_TABLE_SIZE, HpackDecoder, HpackEncoder};
@@ -83,6 +84,7 @@ pub use crate::ntp::{
     parse_sntp_response,
 };
 pub use crate::policy::{EgressPolicy, EgressRule, Protocol};
+pub use crate::sse::{ChunkedBodyDecoder, SseDecoder, SseEvent};
 pub use crate::stack::{NetConfig, NetStack, TcpConnId, TcpState};
 pub use crate::tar::{
     TarEntry, TarError, decode_tar, decode_tar_gz, encode_tar, encode_tar_gz, sanitize_tar_path,

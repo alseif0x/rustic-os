@@ -24,6 +24,7 @@ use rustic_net::{
 
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
 use crate::pool::{ConnPool, DohConfig, NetStats};
+use crate::sse_stream::StreamTable;
 use crate::wire::{
     MAX_CA_DER_BYTES, MAX_HOST_BYTES, Reply, Request, STATUS_BOUNDS, STATUS_CERT_EXPIRED,
     STATUS_CERT_NOT_YET_VALID, STATUS_DNS_NXDOMAIN, STATUS_DNS_SERVFAIL, STATUS_EGRESS_DENIED,
@@ -88,6 +89,7 @@ pub struct NetService<N: NicTransport, R: RngTransport, C: ClockSource> {
     dns_cache_hits: u64,
     pub(crate) cookies: CookieJar,
     pub(crate) pool: ConnPool,
+    pub(crate) streams: StreamTable,
     pub(crate) doh: Option<DohConfig>,
     pub(crate) stats: NetStats,
     dns_server: [u8; 4],
@@ -117,6 +119,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             dns_cache_hits: 0,
             cookies: CookieJar::new(),
             pool: ConnPool::new(),
+            streams: StreamTable::new(),
             doh: None,
             stats: NetStats::default(),
             dns_server: GUEST_DNS,
@@ -781,6 +784,74 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     (self.dns_cache.len() + self.dns_aaaa_cache.len()) as u64,
                     self.dns_cache_hits,
                 )
+            }
+            Request::HttpsStreamStart {
+                req_offset,
+                req_len,
+                ip,
+                port,
+                method,
+                now_unix_secs,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(STATUS_NO_VMO);
+                };
+                let (req_start, req_count) =
+                    match validate_vmo_range(req_offset, req_len, buf.len()) {
+                        Ok(range) => range,
+                        Err(status) => return Reply::error(status),
+                    };
+                let payload = match crate::wire::decode_https_stream_payload(
+                    &buf[req_start..req_start + req_count],
+                ) {
+                    Ok(p) => p,
+                    Err(status) => return Reply::error(status),
+                };
+                let effective_now = if now_unix_secs != 0 {
+                    i64::try_from(now_unix_secs).unwrap_or(i64::MAX)
+                } else if self.now_unix_secs != 0 {
+                    self.now_unix_secs
+                } else {
+                    self.clock.wall_unix_secs()
+                };
+                match self.https_stream_start(
+                    method,
+                    &payload.host,
+                    ip,
+                    port,
+                    &payload.path,
+                    &payload.headers,
+                    &payload.body,
+                    effective_now,
+                ) {
+                    Ok(started) => Reply::https_stream_started(
+                        u64::from(started.status),
+                        started.stream_id,
+                        started.is_h2,
+                    ),
+                    Err(status) => Reply::error(status),
+                }
+            }
+            Request::HttpsStreamPoll {
+                stream_id,
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(STATUS_NO_VMO);
+                };
+                let (out_start, out_len_cap) =
+                    match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                        Ok(range) => range,
+                        Err(status) => return Reply::error(status),
+                    };
+                match self.https_stream_poll(stream_id, out_len_cap) {
+                    Ok(chunk) => {
+                        buf[out_start..out_start + chunk.data.len()].copy_from_slice(&chunk.data);
+                        Reply::https_stream_chunk(chunk.data.len() as u64, chunk.done)
+                    }
+                    Err(status) => Reply::error(status),
+                }
             }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
         }

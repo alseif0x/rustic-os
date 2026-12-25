@@ -15,6 +15,7 @@ workspace = true
 native = []
 
 [dependencies]
+rustic-net = { path = "../../crates/net" }
 rustic-rbus = { path = "../../crates/rbus" }
 rustic-sdk = { path = "../../crates/sdk" }
 rustic-ui = { path = "../../crates/ui", default-features = false }

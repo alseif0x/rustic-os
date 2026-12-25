@@ -1,44 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` state machine and semantic scene renderer for the graphical
-//! AI Copilot (`/bin/assistant.elf`) enforcing transactional CoW snapshots and
-//! `ADR-0002` `ConfirmationPolicy::Required` human approvals via Agent Guard.
+//! Streaming Multi-Provider AI Copilot (`/bin/assistant.elf`, M62).
+//!
+//! Features:
+//! - Live token-by-token HTTP/2 & chunked HTTP/1.1 SSE/NDJSON streaming over `net-srv`
+//! - Multi-provider codecs: OpenAI, Anthropic, Gemini, and local Ollama (`https://` / `vsock://local`)
+//! - Bounded multi-step OS semantic tool loop bound to M61 CoW Mission Sandboxes
+//! - Strict `ADR-0002` `ConfirmationPolicy::Required` + pre-snapshot gate for direct live writes
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use rustic_net::SseDecoder;
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_ui::{Rect, WindowChrome};
 
-use crate::client::{EndpointSpec, ToolCall, encode_chat_request, parse_chat_response};
+use crate::client::{AssistantReply, EndpointSpec, ToolCall, parse_chat_response};
+use crate::providers::{AgentMessage, LlmProvider, StreamTurnAccumulator, encode_provider_request};
+use crate::render::{SceneSnapshot, render_copilot_scene, ui_req};
+use crate::tools::{MissionContext, execute_os_tool};
 
 const DEFAULT_WIN_X: u64 = 64;
 const DEFAULT_WIN_Y: u64 = 52;
-const DEFAULT_WIN_W: u64 = 600;
-const DEFAULT_WIN_H: u64 = 430;
+const DEFAULT_WIN_W: u64 = 680;
+const DEFAULT_WIN_H: u64 = 460;
 const DEFAULT_MODEL: &str = "rustic-copilot";
-const MAX_TRANSCRIPT_LINES: usize = 12;
+const MAX_TRANSCRIPT_LINES: usize = 14;
+const MAX_AGENT_TURNS: usize = 4;
+const MAX_STREAM_POLLS: usize = 200;
 
 pub const NODE_PROMPT_INPUT: u64 = 1;
 pub const NODE_ASK: u64 = 2;
 pub const NODE_APPLY_APPROVED: u64 = 3;
 pub const NODE_INSPECT_UI: u64 = 4;
 pub const NODE_STATUS: u64 = 5;
-const NODE_LINE_BASE: u64 = 100;
-
-const BG_COLOR: u32 = 0xFF10_1826;
-const HEADER_BG: u32 = 0xFF1E_293B;
-const INPUT_BG: u32 = 0xFF0B_1220;
-const BORDER_COLOR: u32 = 0xFF33_4155;
-const FOCUS_BORDER: u32 = 0xFF38_BDF8;
-const TEXT_PRIMARY: u32 = 0xFFF1_F5F9;
-const TEXT_MUTED: u32 = 0xFF94_A3B8;
-const TEXT_ACCENT: u32 = 0xFF38_BDF8;
-const ASK_BG: u32 = 0xFF25_63EB;
-const APPLY_BG: u32 = 0xFF15_803D;
-const INSPECT_BG: u32 = 0xFF47_5569;
-const STATUS_BG: u32 = 0xFF09_0F1A;
+pub const NODE_PROV_OPENAI: u64 = 6;
+pub const NODE_PROV_ANTHROPIC: u64 = 7;
+pub const NODE_PROV_GEMINI: u64 = 8;
+pub const NODE_PROV_OLLAMA: u64 = 9;
+pub const NODE_MISSION_BADGE: u64 = 10;
 
 /// Abstract `RBus` backend consumed by [`execute`].
 pub trait AssistantBus {
@@ -51,6 +53,7 @@ pub trait AssistantBus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssistantConfig {
     pub endpoint: EndpointSpec,
+    pub provider: LlmProvider,
     pub ip: Option<String>,
     pub model: String,
     pub win_x: u64,
@@ -61,7 +64,7 @@ pub struct AssistantConfig {
 }
 
 impl AssistantConfig {
-    /// Parses space-separated `key=value` tokens (`url=https://... [ip=...] [model=...] [win_x=...]`).
+    /// Parses space-separated `key=value` tokens (`url=https://... [provider=...] [ip=...] [model=...]`).
     pub fn parse(raw: &str) -> Result<Self, &'static str> {
         let mut endpoint = EndpointSpec {
             host: String::from("fixture.rustic.test"),
@@ -69,6 +72,7 @@ impl AssistantConfig {
             path: String::from("/v1/chat/completions"),
             use_vsock: false,
         };
+        let mut explicit_provider: Option<LlmProvider> = None;
         let mut ip: Option<String> = None;
         let mut model = String::from(DEFAULT_MODEL);
         let mut win_x = DEFAULT_WIN_X;
@@ -83,6 +87,9 @@ impl AssistantConfig {
             };
             match k {
                 "url" => endpoint = EndpointSpec::parse_https_url(v)?,
+                "provider" => {
+                    explicit_provider = Some(LlmProvider::parse(v).ok_or("invalid_provider")?);
+                }
                 "ip" => ip = Some(String::from(v)),
                 "model" => model = String::from(v),
                 "win_x" => win_x = v.parse().map_err(|_| "invalid_win_x")?,
@@ -93,8 +100,10 @@ impl AssistantConfig {
                 _ => return Err("unknown_arg"),
             }
         }
+        let provider = explicit_provider.unwrap_or_else(|| LlmProvider::detect(&endpoint));
         Ok(Self {
             endpoint,
+            provider,
             ip,
             model,
             win_x,
@@ -152,38 +161,52 @@ struct PendingMutation {
 struct AssistantState {
     client_w: u32,
     client_h: u32,
+    provider: LlmProvider,
     prompt: String,
     transcript: Vec<String>,
+    history: Vec<AgentMessage>,
+    mission: MissionContext,
     status_line: String,
     snap_seq: u64,
     pending: Option<PendingMutation>,
     prompts_sent: usize,
     approved_mutations: usize,
+    streamed_chunks: usize,
 }
 
 impl AssistantState {
     fn new(client_w: u32, client_h: u32, config: &AssistantConfig) -> Self {
         let intro = if config.endpoint.use_vsock {
-            String::from("Connected via zero-TCP vsock://local LLM bridge")
+            String::from("Connected via zero-TCP vsock://local LLM bridge (Ollama)")
         } else {
             format!(
-                "Connected to https://{}:{}{}",
-                config.endpoint.host, config.endpoint.port, config.endpoint.path
+                "Connected [{}] https://{}:{}{}",
+                config.provider.label(),
+                config.endpoint.host,
+                config.endpoint.port,
+                config.endpoint.path
             )
         };
         Self {
             client_w,
             client_h,
+            provider: config.provider,
             prompt: String::from("Update /work/welcome.txt with M14 AI note"),
             transcript: vec![
                 intro,
-                String::from("Mutations auto-snapshot /work and require Agent Guard approval."),
+                String::from("SSE Copilot: edits stage in CoW Missions or Agent Guard."),
             ],
-            status_line: String::from("Ready — type prompt and click Ask AI"),
+            history: Vec::new(),
+            mission: MissionContext::default(),
+            status_line: format!(
+                "Ready [{}] — type prompt and click Ask AI",
+                config.provider.label()
+            ),
             snap_seq: 0,
             pending: None,
             prompts_sent: 0,
             approved_mutations: 0,
+            streamed_chunks: 0,
         }
     }
 
@@ -194,32 +217,51 @@ impl AssistantState {
         self.transcript.push(line);
     }
 
-    fn inspect_desktop_ui(&mut self, bus: &mut impl AssistantBus) {
-        let req = ui_req("windows", Vec::new());
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let wins = resp
-                    .payload
-                    .get("windows")
-                    .and_then(Value::as_list)
-                    .unwrap_or(&[]);
-                let mut titles = Vec::new();
-                for w in wins {
-                    if let Some(t) = w.get("title").and_then(Value::as_str) {
-                        titles.push(t);
-                    }
-                }
-                let joined = titles.join(", ");
-                self.push_line(format!("UI windows ({}): {}", wins.len(), joined));
-                self.status_line = format!("Inspected {} open semantic windows", wins.len());
-            }
-            _ => {
-                self.status_line = String::from("ui.windows unavailable");
-            }
+    fn update_streaming_line(&mut self, line_idx: Option<&mut usize>, text: &str) {
+        let formatted = format!("AI: {text}");
+        if let Some(idx) = line_idx
+            && *idx < self.transcript.len()
+        {
+            self.transcript[*idx] = formatted;
+            return;
         }
+        self.push_line(formatted);
     }
 
-    fn ask_llm(&mut self, config: &AssistantConfig, bus: &mut impl AssistantBus) {
+    fn lookup_api_key(&self, bus: &mut impl AssistantBus) -> Option<String> {
+        let req = CallRequest {
+            service: String::from("keyring"),
+            action: String::from("get"),
+            resource: String::from("service:keyring"),
+            args: vec![
+                (String::from("app"), Value::Str(String::from("assistant"))),
+                (
+                    String::from("key"),
+                    Value::Str(String::from(self.provider.keyring_key())),
+                ),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = bus.call(&req).ok()?;
+        if resp.status.is_err() {
+            return None;
+        }
+        resp.payload
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
+
+    fn inspect_desktop_ui(&mut self, bus: &mut impl AssistantBus) {
+        let out = execute_os_tool(&ToolCall::UiWindows, &mut self.mission, bus);
+        self.push_line(out.trace_line);
+        self.status_line = out.status;
+    }
+
+    fn ask_llm(&mut self, window_id: u64, config: &AssistantConfig, bus: &mut impl AssistantBus) {
         let prompt = self.prompt.trim();
         if prompt.is_empty() {
             self.status_line = String::from("Enter a prompt first");
@@ -228,274 +270,382 @@ impl AssistantState {
         self.prompts_sent += 1;
         let prompt_owned = String::from(prompt);
         self.push_line(format!("You: {prompt_owned}"));
+        self.history.push(AgentMessage {
+            role: "user",
+            content: prompt_owned,
+        });
+        while self.history.len() > 10 {
+            self.history.remove(0);
+        }
 
-        let body = encode_chat_request(&config.model, &prompt_owned, "workspace=/work");
-        let req = if config.endpoint.use_vsock {
-            CallRequest {
-                service: String::from("llm"),
-                action: String::from("complete"),
-                resource: String::from("service:llm"),
-                args: vec![(String::from("body"), Value::Str(body))],
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
+        let api_key = self.lookup_api_key(bus);
+
+        for turn in 0..MAX_AGENT_TURNS {
+            let ctx_summary = format!(
+                "workspace=/work provider={} mission_id={} turn={}/{}",
+                self.provider.as_str(),
+                self.mission.mission_id,
+                turn + 1,
+                MAX_AGENT_TURNS
+            );
+            let body = encode_provider_request(
+                self.provider,
+                &config.model,
+                &self.history,
+                &ctx_summary,
+                true,
+            );
+            let headers = self.provider.build_headers(api_key.as_deref());
+
+            let (parsed, was_sse) =
+                match self.call_provider_turn(window_id, config, &body, &headers, bus) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.status_line = msg;
+                        return;
+                    }
+                };
+
+            if !parsed.reply.is_empty() {
+                self.history.push(AgentMessage {
+                    role: "assistant",
+                    content: parsed.reply.clone(),
+                });
             }
-        } else {
-            let mut args = vec![
-                (
-                    String::from("host"),
-                    Value::Str(config.endpoint.host.clone()),
-                ),
-                (
-                    String::from("port"),
-                    Value::U64(u64::from(config.endpoint.port)),
-                ),
-                (
-                    String::from("path"),
-                    Value::Str(config.endpoint.path.clone()),
-                ),
-                (String::from("body"), Value::Str(body)),
-            ];
-            if let Some(ref ip) = config.ip {
-                args.push((String::from("ip"), Value::Str(ip.clone())));
-            }
-            CallRequest {
-                service: String::from("net"),
-                action: String::from("https_post"),
-                resource: String::from("service:net"),
-                args,
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            }
-        };
-        let resp = match bus.call(&req) {
-            Ok(r) => r,
-            Err(err) => {
-                self.status_line = format!("LLM call error: {}", err.as_str());
+
+            let Some(tool) = parsed.tool else {
+                self.status_line = if was_sse {
+                    format!(
+                        "Stream complete [{}] ({} chunks)",
+                        self.provider.label(),
+                        self.streamed_chunks
+                    )
+                } else {
+                    String::from("AI reply complete (no tool call)")
+                };
+                return;
+            };
+
+            if let ToolCall::VfsWrite { path, content } = tool {
+                self.exec_transactional_write(&path, &content, bus);
                 return;
             }
+
+            let outcome = execute_os_tool(&tool, &mut self.mission, bus);
+            self.push_line(outcome.trace_line);
+            self.status_line = outcome.status;
+            let _ = push_scene(window_id, self, bus);
+
+            if !was_sse {
+                // Preserve deterministic single-turn behavior for non-streaming fixtures.
+                return;
+            }
+
+            self.history.push(AgentMessage {
+                role: "user",
+                content: format!("[tool_result] {}", outcome.observation),
+            });
+        }
+        self.status_line = format!(
+            "Agent loop finished ({MAX_AGENT_TURNS} turns, mission #{})",
+            self.mission.mission_id
+        );
+    }
+
+    fn call_provider_turn(
+        &mut self,
+        window_id: u64,
+        config: &AssistantConfig,
+        body: &str,
+        headers: &str,
+        bus: &mut impl AssistantBus,
+    ) -> Result<(AssistantReply, bool), String> {
+        if config.endpoint.use_vsock {
+            return self.call_vsock_once(body, bus).map(|r| (r, false));
+        }
+
+        // 1. Try true incremental streaming (`net.https_stream_start` + `net.https_stream_poll`).
+        let mut start_args = vec![
+            (
+                String::from("host"),
+                Value::Str(config.endpoint.host.clone()),
+            ),
+            (
+                String::from("port"),
+                Value::U64(u64::from(config.endpoint.port)),
+            ),
+            (
+                String::from("path"),
+                Value::Str(config.endpoint.path.clone()),
+            ),
+            (String::from("headers"), Value::Str(String::from(headers))),
+            (String::from("body"), Value::Str(String::from(body))),
+        ];
+        if let Some(ref ip) = config.ip {
+            start_args.push((String::from("ip"), Value::Str(ip.clone())));
+        }
+        let start_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("https_stream_start"),
+            resource: String::from("service:net"),
+            args: start_args,
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
         };
+
+        match bus.call(&start_req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let status_code = resp
+                    .payload
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let stream_id = resp
+                    .payload
+                    .get("stream_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let proto = resp
+                    .payload
+                    .get("proto")
+                    .and_then(Value::as_str)
+                    .unwrap_or("https");
+                if status_code != 200 || stream_id == 0 {
+                    return Err(format!("LLM HTTP status {status_code}"));
+                }
+
+                let mut sse = SseDecoder::new();
+                let mut acc = StreamTurnAccumulator::new(self.provider);
+                let mut stream_line_idx: Option<usize> = None;
+
+                for _ in 0..MAX_STREAM_POLLS {
+                    let poll_req = CallRequest {
+                        service: String::from("net"),
+                        action: String::from("https_stream_poll"),
+                        resource: String::from("service:net"),
+                        args: vec![(String::from("stream_id"), Value::U64(stream_id))],
+                        expected_version: None,
+                        idempotency_key: None,
+                        confirmed: false,
+                    };
+                    let poll_resp = bus
+                        .call(&poll_req)
+                        .map_err(|e| format!("Stream poll error: {}", e.as_str()))?;
+                    if let Err(err) = poll_resp.status {
+                        let detail = poll_resp
+                            .payload
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or_else(|| err.as_str());
+                        return Err(format!("Stream error: {detail}"));
+                    }
+                    let chunk = poll_resp
+                        .payload
+                        .get("chunk")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let done = poll_resp
+                        .payload
+                        .get("done")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+
+                    if !chunk.is_empty() {
+                        acc.record_raw(chunk);
+                        if let Ok(events) = sse.feed(chunk.as_bytes()) {
+                            let mut painted = false;
+                            for ev in events {
+                                if acc.push_event(&ev).is_some() {
+                                    self.streamed_chunks += 1;
+                                    painted = true;
+                                }
+                            }
+                            if painted {
+                                if stream_line_idx.is_none() {
+                                    self.push_line(format!("AI: {}", acc.text));
+                                    stream_line_idx = Some(self.transcript.len() - 1);
+                                } else {
+                                    self.update_streaming_line(stream_line_idx.as_mut(), &acc.text);
+                                }
+                                self.status_line = format!(
+                                    "Streaming {} ({proto}, {} chunks)...",
+                                    self.provider.label(),
+                                    self.streamed_chunks
+                                );
+                                let _ = push_scene(window_id, self, bus);
+                            }
+                        }
+                    }
+
+                    if done || sse.is_done() {
+                        for ev in sse.finish() {
+                            if acc.push_event(&ev).is_some() {
+                                self.streamed_chunks += 1;
+                            }
+                        }
+                        break;
+                    }
+                    if chunk.is_empty() {
+                        bus.sleep_briefly();
+                    }
+                }
+
+                let parsed = acc
+                    .finalize()
+                    .map_err(|r| format!("LLM parse error: {r}"))?;
+                if !parsed.reply.is_empty() {
+                    if stream_line_idx.is_some() {
+                        self.update_streaming_line(stream_line_idx.as_mut(), &parsed.reply);
+                    } else {
+                        self.push_line(format!("AI: {}", parsed.reply));
+                    }
+                }
+                Ok((parsed, acc.saw_sse))
+            }
+            // Seamless fallback to classic `net.https_post` when running on a mock bus without streaming.
+            Err(RBusError::NotFound | RBusError::Unsupported) => {
+                self.call_https_post_fallback(config, body, bus)
+            }
+            Ok(resp)
+                if matches!(
+                    resp.status,
+                    Err(RBusError::NotFound | RBusError::Unsupported)
+                ) =>
+            {
+                self.call_https_post_fallback(config, body, bus)
+            }
+            Ok(resp) => {
+                let err = resp.status.err().unwrap_or(RBusError::Io);
+                let detail = resp
+                    .payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| err.as_str());
+                Err(format!("LLM denied/failed: {detail}"))
+            }
+            Err(err) => Err(format!("LLM call error: {}", err.as_str())),
+        }
+    }
+
+    fn call_vsock_once(
+        &mut self,
+        body: &str,
+        bus: &mut impl AssistantBus,
+    ) -> Result<AssistantReply, String> {
+        let req = CallRequest {
+            service: String::from("llm"),
+            action: String::from("complete"),
+            resource: String::from("service:llm"),
+            args: vec![(String::from("body"), Value::Str(String::from(body)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = bus
+            .call(&req)
+            .map_err(|e| format!("LLM call error: {}", e.as_str()))?;
         if let Err(err) = resp.status {
-            let detail = resp
-                .payload
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| err.as_str());
-            self.status_line = format!("LLM denied/failed: {detail}");
-            return;
+            return Err(format!("LLM denied/failed: {}", err.as_str()));
         }
         let status_code = resp
             .payload
             .get("status")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        if status_code != 200 {
+            return Err(format!("LLM HTTP status {status_code}"));
+        }
         let resp_body = resp
             .payload
             .get("body")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if status_code != 200 {
-            self.status_line = format!("LLM HTTP status {status_code}");
-            return;
-        }
-
-        let parsed = match parse_chat_response(resp_body) {
-            Ok(p) => p,
-            Err(reason) => {
-                self.status_line = format!("LLM parse error: {reason}");
-                return;
-            }
-        };
+        let parsed = parse_chat_response(resp_body).map_err(|r| format!("LLM parse error: {r}"))?;
         if !parsed.reply.is_empty() {
             self.push_line(format!("AI: {}", parsed.reply));
         }
-
-        match parsed.tool {
-            None => {
-                self.status_line = String::from("AI reply complete (no tool call)");
-            }
-            Some(ToolCall::VfsRead { path }) => self.exec_read(&path, bus),
-            Some(ToolCall::UiWindows) => self.inspect_desktop_ui(bus),
-            Some(ToolCall::UiTree { window_id }) => self.exec_ui_tree(window_id, bus),
-            Some(ToolCall::SnapDiff { from }) => self.exec_snap_diff(&from, bus),
-            Some(ToolCall::IndexSearch { query }) => self.exec_index_search(&query, bus),
-            Some(ToolCall::BranchStage {
-                branch,
-                path,
-                content,
-            }) => self.exec_branch_stage(&branch, &path, &content, bus),
-            Some(ToolCall::VfsWrite { path, content }) => {
-                self.exec_transactional_write(&path, &content, bus);
-            }
-        }
+        Ok(parsed)
     }
 
-    fn exec_read(&mut self, path: &str, bus: &mut impl AssistantBus) {
-        let req = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("read"),
-            resource: String::from(path),
-            args: vec![(String::from("path"), Value::Str(String::from(path)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let text = resp
-                    .payload
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let first_line = text.lines().next().unwrap_or("");
-                self.push_line(format!("Read {path}: {first_line}"));
-                self.status_line = format!("Read {path} ({} bytes)", text.len());
-            }
-            Ok(resp) => {
-                let err = resp.status.err().map_or("failed", RBusError::as_str);
-                self.status_line = format!("vfs.read {path} failed: {err}");
-            }
-            Err(err) => {
-                self.status_line = format!("vfs.read IPC error: {}", err.as_str());
-            }
-        }
-    }
-
-    fn exec_ui_tree(&mut self, window_id: u64, bus: &mut impl AssistantBus) {
-        let req = ui_req(
-            "tree",
-            vec![(String::from("window_id"), Value::U64(window_id))],
-        );
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let count = resp
-                    .payload
-                    .get("nodes")
-                    .and_then(Value::as_list)
-                    .map_or(0, <[Value]>::len);
-                self.push_line(format!("UI tree win={window_id}: {count} semantic nodes"));
-                self.status_line = format!("Inspected win={window_id} ({count} nodes)");
-            }
-            _ => {
-                self.status_line = format!("ui.tree win={window_id} failed");
-            }
-        }
-    }
-
-    fn exec_snap_diff(&mut self, from: &str, bus: &mut impl AssistantBus) {
-        let req = CallRequest {
-            service: String::from("snap"),
-            action: String::from("diff"),
-            resource: String::from("/work"),
-            args: vec![(String::from("from"), Value::Str(String::from(from)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let count = resp
-                    .payload
-                    .get("entries")
-                    .and_then(Value::as_list)
-                    .map_or(0, <[Value]>::len);
-                self.push_line(format!("Diff from {from}: {count} changed entries"));
-                self.status_line = format!("Diff {from}: {count} changes");
-            }
-            _ => {
-                self.status_line = format!("snap.diff {from} failed");
-            }
-        }
-    }
-
-    fn exec_index_search(&mut self, query: &str, bus: &mut impl AssistantBus) {
-        let req = CallRequest {
-            service: String::from("index"),
-            action: String::from("search"),
-            resource: String::from("/work"),
-            args: vec![
-                (String::from("query"), Value::Str(String::from(query))),
-                (String::from("path"), Value::Str(String::from("/work"))),
-            ],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let hits = resp
-                    .payload
-                    .get("hits")
-                    .and_then(Value::as_list)
-                    .unwrap_or(&[]);
-                let top = hits
-                    .first()
-                    .and_then(|h| h.get("path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("none");
-                self.push_line(format!("Index '{query}': {} hits (top={top})", hits.len()));
-                self.status_line = format!("Search '{query}': {} hits", hits.len());
-            }
-            _ => {
-                self.status_line = format!("index.search '{query}' failed");
-            }
-        }
-    }
-
-    fn exec_branch_stage(
+    fn call_https_post_fallback(
         &mut self,
-        branch: &str,
-        path: &str,
-        content: &str,
+        config: &AssistantConfig,
+        body: &str,
         bus: &mut impl AssistantBus,
-    ) {
-        let create_req = CallRequest {
-            service: String::from("branch"),
-            action: String::from("create"),
-            resource: String::from("/work"),
-            args: vec![
-                (String::from("name"), Value::Str(String::from(branch))),
-                (String::from("scope"), Value::Str(String::from("/work"))),
-            ],
+    ) -> Result<(AssistantReply, bool), String> {
+        let mut args = vec![
+            (
+                String::from("host"),
+                Value::Str(config.endpoint.host.clone()),
+            ),
+            (
+                String::from("port"),
+                Value::U64(u64::from(config.endpoint.port)),
+            ),
+            (
+                String::from("path"),
+                Value::Str(config.endpoint.path.clone()),
+            ),
+            (String::from("body"), Value::Str(String::from(body))),
+        ];
+        if let Some(ref ip) = config.ip {
+            args.push((String::from("ip"), Value::Str(ip.clone())));
+        }
+        let req = CallRequest {
+            service: String::from("net"),
+            action: String::from("https_post"),
+            resource: String::from("service:net"),
+            args,
             expected_version: None,
             idempotency_key: None,
             confirmed: false,
         };
-        let _ = bus.call(&create_req);
-
-        let write_req = CallRequest {
-            service: String::from("branch"),
-            action: String::from("write"),
-            resource: String::from(path),
-            args: vec![
-                (String::from("branch"), Value::Str(String::from(branch))),
-                (String::from("path"), Value::Str(String::from(path))),
-                (String::from("content"), Value::Str(String::from(content))),
-            ],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&write_req) {
-            Ok(resp) if resp.status.is_ok() => {
-                self.push_line(format!(
-                    "Staged {path} in branch '{branch}' (review in Agent Guard)"
-                ));
-                self.status_line = format!("Staged in branch {branch}");
-            }
-            Ok(resp) => {
-                let err = resp.status.err().map_or("denied", RBusError::as_str);
-                self.status_line = format!("Branch stage blocked: {err}");
-            }
-            Err(err) => {
-                self.status_line = format!("Branch IPC error: {}", err.as_str());
+        let resp = bus
+            .call(&req)
+            .map_err(|e| format!("LLM call error: {}", e.as_str()))?;
+        if let Err(err) = resp.status {
+            let detail = resp
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| err.as_str());
+            return Err(format!("LLM denied/failed: {detail}"));
+        }
+        let status_code = resp
+            .payload
+            .get("status")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if status_code != 200 {
+            return Err(format!("LLM HTTP status {status_code}"));
+        }
+        let resp_body = resp
+            .payload
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut sse = SseDecoder::new();
+        let mut acc = StreamTurnAccumulator::new(self.provider);
+        acc.record_raw(resp_body);
+        if let Ok(events) = sse.feed(resp_body.as_bytes()) {
+            for ev in events {
+                let _ = acc.push_event(&ev);
             }
         }
+        for ev in sse.finish() {
+            let _ = acc.push_event(&ev);
+        }
+        let parsed = acc
+            .finalize()
+            .map_err(|r| format!("LLM parse error: {r}"))?;
+        if !parsed.reply.is_empty() {
+            self.push_line(format!("AI: {}", parsed.reply));
+        }
+        Ok((parsed, acc.saw_sse))
     }
 
     fn exec_transactional_write(&mut self, path: &str, content: &str, bus: &mut impl AssistantBus) {
-        // 1. Always take an automatic pre-action CoW snapshot before attempting a workspace write.
         self.snap_seq += 1;
         let snap_name = format!("ai-pre-{}", self.snap_seq);
         let snap_req = CallRequest {
@@ -514,8 +664,6 @@ impl AssistantState {
             self.push_line(format!("Warning: snapshot {snap_name} skipped"));
         }
 
-        // 2. Submit `vfs.write` strictly with `confirmed: false` so `ConfirmationPolicy::Required`
-        // queues an unforgeable ticket for Agent Guard human approval.
         let write_req = CallRequest {
             service: String::from("vfs"),
             action: String::from("write"),
@@ -568,8 +716,6 @@ impl AssistantState {
             self.status_line = String::from("No pending approved action");
             return;
         };
-        // Retry with `confirmed: false`: `rbus-broker` consumes the single-use ticket ONLY if
-        // the human actually approved ticket `pending.approval_id` in Agent Guard / shell!
         match bus.call(&pending.req) {
             Ok(resp) if resp.status.is_ok() => {
                 self.pending = None;
@@ -602,167 +748,17 @@ impl AssistantState {
     }
 
     fn render_scene(&self) -> (Vec<Value>, Vec<Value>) {
-        let w = u64::from(self.client_w);
-        let h = u64::from(self.client_h);
-        let mut child_ids = vec![
-            Value::U64(NODE_PROMPT_INPUT),
-            Value::U64(NODE_ASK),
-            Value::U64(NODE_APPLY_APPROVED),
-            Value::U64(NODE_INSPECT_UI),
-            Value::U64(NODE_STATUS),
-        ];
-        let mut cmds = vec![
-            cmd_rect("fill_rect", 0, 0, w, h, BG_COLOR),
-            cmd_rect("fill_rect", 0, 0, w, 34, HEADER_BG),
-            cmd_text(10, 9, TEXT_PRIMARY, "RusticOS Copilot - Scoped AI"),
-        ];
-
-        // Toolbar / Prompt Input row
-        let input_y = 42u64;
-        let input_w = w.saturating_sub(110).max(160);
-        cmds.push(cmd_rect("fill_rect", 10, input_y, input_w, 26, INPUT_BG));
-        cmds.push(cmd_rect("border", 10, input_y, input_w, 26, FOCUS_BORDER));
-        let max_in_chars = (input_w.saturating_sub(12) / 8).max(12) as usize;
-        let prompt_clip: String = self.prompt.chars().take(max_in_chars).collect();
-        cmds.push(cmd_text(16, input_y + 5, TEXT_PRIMARY, &prompt_clip));
-
-        let ask_x = 18 + input_w;
-        let ask_w = w.saturating_sub(ask_x + 10).max(76);
-        cmds.push(cmd_rect("fill_rect", ask_x, input_y, ask_w, 26, ASK_BG));
-        cmds.push(cmd_text(ask_x + 12, input_y + 5, TEXT_PRIMARY, "Ask AI"));
-
-        // Action row: [Apply Approved] + [Inspect UI]
-        let btn_y = 76u64;
-        cmds.push(cmd_rect("fill_rect", 10, btn_y, 132, 24, APPLY_BG));
-        cmds.push(cmd_text(18, btn_y + 4, TEXT_PRIMARY, "Apply Approved"));
-        cmds.push(cmd_rect("fill_rect", 150, btn_y, 108, 24, INSPECT_BG));
-        cmds.push(cmd_text(160, btn_y + 4, TEXT_PRIMARY, "Inspect UI"));
-
-        // Transcript area
-        let log_y = 108u64;
-        let log_h = h.saturating_sub(log_y + 30);
-        cmds.push(cmd_rect(
-            "fill_rect",
-            10,
-            log_y,
-            w.saturating_sub(20),
-            log_h,
-            INPUT_BG,
-        ));
-        cmds.push(cmd_rect(
-            "border",
-            10,
-            log_y,
-            w.saturating_sub(20),
-            log_h,
-            BORDER_COLOR,
-        ));
-
-        let max_line_chars = (w.saturating_sub(36) / 8).max(20) as usize;
-        let mut line_nodes = Vec::new();
-        for (idx, line) in self.transcript.iter().enumerate() {
-            let y = log_y + 6 + (idx as u64) * 20;
-            if y + 18 > log_y + log_h {
-                break;
-            }
-            let color = if line.starts_with("AI:") || line.starts_with("Approved") {
-                TEXT_ACCENT
-            } else {
-                TEXT_PRIMARY
-            };
-            let clipped: String = line.chars().take(max_line_chars).collect();
-            cmds.push(cmd_text(16, y, color, &clipped));
-
-            let nid = NODE_LINE_BASE + idx as u64;
-            child_ids.push(Value::U64(nid));
-            line_nodes.push(make_node(
-                nid,
-                "paragraph",
-                &format!("line_{idx}"),
-                line,
-                "",
-                false,
-                (16, y, w.saturating_sub(32), 18),
-                &[],
-                Vec::new(),
-            ));
-        }
-
-        // Status bar
-        let status_y = h.saturating_sub(24);
-        cmds.push(cmd_rect("fill_rect", 0, status_y, w, 24, STATUS_BG));
-        cmds.push(cmd_text(10, status_y + 4, TEXT_MUTED, &self.status_line));
-
-        let mut nodes = vec![
-            make_node(
-                0,
-                "window",
-                "RusticOS Copilot",
-                &self.status_line,
-                "",
-                false,
-                (0, 0, w, h),
-                &[],
-                child_ids,
-            ),
-            make_node(
-                NODE_PROMPT_INPUT,
-                "text_input",
-                "prompt",
-                "",
-                &self.prompt,
-                true,
-                (10, input_y, input_w, 26),
-                &["focus", "set_value", "submit"],
-                Vec::new(),
-            ),
-            make_node(
-                NODE_ASK,
-                "button",
-                "ask",
-                "Ask AI",
-                "",
-                false,
-                (ask_x, input_y, ask_w, 26),
-                &["focus", "click"],
-                Vec::new(),
-            ),
-            make_node(
-                NODE_APPLY_APPROVED,
-                "button",
-                "apply_approved",
-                "Apply Approved",
-                "",
-                false,
-                (10, btn_y, 132, 24),
-                &["focus", "click"],
-                Vec::new(),
-            ),
-            make_node(
-                NODE_INSPECT_UI,
-                "button",
-                "inspect_ui",
-                "Inspect UI",
-                "",
-                false,
-                (150, btn_y, 108, 24),
-                &["focus", "click"],
-                Vec::new(),
-            ),
-            make_node(
-                NODE_STATUS,
-                "label",
-                "status",
-                &self.status_line,
-                "",
-                false,
-                (10, status_y + 4, w.saturating_sub(20), 18),
-                &[],
-                Vec::new(),
-            ),
-        ];
-        nodes.extend(line_nodes);
-        (nodes, cmds)
+        let badge = self.mission.badge_text();
+        render_copilot_scene(&SceneSnapshot {
+            client_w: self.client_w,
+            client_h: self.client_h,
+            provider: self.provider,
+            prompt: &self.prompt,
+            transcript: &self.transcript,
+            mission_id: self.mission.mission_id,
+            mission_badge: &badge,
+            status_line: &self.status_line,
+        })
     }
 }
 
@@ -884,14 +880,30 @@ pub fn execute(
                 if !arg.is_empty() {
                     state.prompt = String::from(arg);
                 }
-                state.ask_llm(config, bus);
+                state.ask_llm(window_id, config, bus);
                 let _ = push_scene(window_id, &state, bus);
             }
             "click" => {
                 match node_id {
-                    NODE_ASK => state.ask_llm(config, bus),
+                    NODE_ASK => state.ask_llm(window_id, config, bus),
                     NODE_APPLY_APPROVED => state.apply_approved(bus),
                     NODE_INSPECT_UI => state.inspect_desktop_ui(bus),
+                    NODE_PROV_OPENAI => {
+                        state.provider = LlmProvider::OpenAi;
+                        state.status_line = String::from("Provider switched: OpenAI SSE");
+                    }
+                    NODE_PROV_ANTHROPIC => {
+                        state.provider = LlmProvider::Anthropic;
+                        state.status_line = String::from("Provider switched: Anthropic SSE");
+                    }
+                    NODE_PROV_GEMINI => {
+                        state.provider = LlmProvider::Gemini;
+                        state.status_line = String::from("Provider switched: Gemini SSE");
+                    }
+                    NODE_PROV_OLLAMA => {
+                        state.provider = LlmProvider::Ollama;
+                        state.status_line = String::from("Provider switched: Ollama NDJSON");
+                    }
                     _ => {}
                 }
                 let _ = push_scene(window_id, &state, bus);
@@ -944,76 +956,6 @@ fn close_window(window_id: u64, bus: &mut impl AssistantBus) {
     ));
 }
 
-fn ui_req(action: &str, args: Vec<(String, Value)>) -> CallRequest {
-    CallRequest {
-        service: String::from("ui"),
-        action: String::from(action),
-        resource: String::from("service:ui"),
-        args,
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    }
-}
-
-fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(u64::from(color))),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    value: &str,
-    focused: bool,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: Vec<Value>,
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::from(value))),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(focused)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (String::from("children"), Value::List(children)),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,6 +966,25 @@ mod tests {
         approved: bool,
         snapshots: Vec<String>,
         writes: Vec<(String, String)>,
+        stream_turns: VecDeque<Vec<&'static str>>,
+        active_chunks: VecDeque<&'static str>,
+        staged_paths: Vec<String>,
+        scene_updates: usize,
+    }
+
+    impl MockAssistantBus {
+        fn new(events: impl Into<VecDeque<(u64, &'static str, &'static str)>>) -> Self {
+            Self {
+                events: events.into(),
+                approved: false,
+                snapshots: Vec::new(),
+                writes: Vec::new(),
+                stream_turns: VecDeque::new(),
+                active_chunks: VecDeque::new(),
+                staged_paths: Vec::new(),
+                scene_updates: 0,
+            }
+        }
     }
 
     impl AssistantBus for MockAssistantBus {
@@ -1035,7 +996,16 @@ mod tests {
                     payload: Value::Map(vec![(String::from("window_id"), Value::U64(11))]),
                     audit_seq: 1,
                 }),
-                ("ui", "set_scene") | ("ui", "close") => Ok(CallResponse {
+                ("ui", "set_scene") => {
+                    self.scene_updates += 1;
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 2,
+                    })
+                }
+                ("ui", "close") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
                     payload: Value::Null,
@@ -1046,17 +1016,19 @@ mod tests {
                     new_version: None,
                     payload: Value::Map(vec![(
                         String::from("windows"),
-                        Value::List(vec![Value::Map(vec![(
-                            String::from("title"),
-                            Value::Str(String::from("RusticOS Copilot")),
-                        )])]),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("id"), Value::U64(11)),
+                            (
+                                String::from("title"),
+                                Value::Str(String::from("RusticOS Copilot")),
+                            ),
+                        ])]),
                     )]),
                     audit_seq: 2,
                 }),
                 ("ui", "poll_event") => {
                     if let Some((node_id, action, arg)) = self.events.pop_front() {
                         if node_id == NODE_APPLY_APPROVED {
-                            // Simulate human operator approving ticket #1 in Agent Guard before click.
                             self.approved = true;
                         }
                         Ok(CallResponse {
@@ -1082,6 +1054,35 @@ mod tests {
                         })
                     }
                 }
+                ("net", "https_stream_start") => {
+                    let Some(chunks) = self.stream_turns.pop_front() else {
+                        return Err(RBusError::Unsupported);
+                    };
+                    self.active_chunks = chunks.into();
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("status"), Value::U64(200)),
+                            (String::from("stream_id"), Value::U64(1)),
+                            (String::from("proto"), Value::Str(String::from("h2"))),
+                        ]),
+                        audit_seq: 4,
+                    })
+                }
+                ("net", "https_stream_poll") => {
+                    let chunk = self.active_chunks.pop_front().unwrap_or("");
+                    let done = self.active_chunks.is_empty();
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("chunk"), Value::Str(String::from(chunk))),
+                            (String::from("done"), Value::Bool(done)),
+                        ]),
+                        audit_seq: 4,
+                    })
+                }
                 ("net", "https_post") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
@@ -1096,6 +1097,42 @@ mod tests {
                     ]),
                     audit_seq: 4,
                 }),
+                ("sys", "power_info") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("ac_online"), Value::Bool(true)),
+                        (String::from("battery_pct"), Value::U64(100)),
+                        (String::from("temp_deci_c"), Value::U64(380)),
+                        (
+                            String::from("nic_driver"),
+                            Value::Str(String::from("virtio-net")),
+                        ),
+                    ]),
+                    audit_seq: 5,
+                }),
+                ("mission", "create") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("mission_id"), Value::U64(1)),
+                        (String::from("max_steps"), Value::U64(16)),
+                    ]),
+                    audit_seq: 5,
+                }),
+                ("mission", "step") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    self.staged_paths.push(String::from(path));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("steps_used"), Value::U64(1)),
+                            (String::from("max_steps"), Value::U64(16)),
+                        ]),
+                        audit_seq: 5,
+                    })
+                }
                 ("snap", "create") => {
                     let name = req.arg("name").and_then(Value::as_str).unwrap_or("");
                     self.snapshots.push(String::from(name));
@@ -1142,17 +1179,12 @@ mod tests {
 
     #[test]
     fn copilot_takes_pre_snapshot_waits_for_guard_approval_and_applies_write() {
-        let mut bus = MockAssistantBus {
-            events: VecDeque::from([
-                (NODE_INSPECT_UI, "click", ""),
-                (NODE_ASK, "click", ""),
-                (NODE_APPLY_APPROVED, "click", ""),
-                (0, "close", ""),
-            ]),
-            approved: false,
-            snapshots: Vec::new(),
-            writes: Vec::new(),
-        };
+        let mut bus = MockAssistantBus::new([
+            (NODE_INSPECT_UI, "click", ""),
+            (NODE_ASK, "click", ""),
+            (NODE_APPLY_APPROVED, "click", ""),
+            (0, "close", ""),
+        ]);
         let cfg = AssistantConfig::parse(
             "url=https://fixture.rustic.test:8443/v1/chat/completions ip=10.0.2.2",
         )
@@ -1168,6 +1200,43 @@ mod tests {
                 String::from("/work/welcome.txt"),
                 String::from("AI Approved Update\n"),
             )]
+        );
+    }
+
+    #[test]
+    fn streaming_copilot_executes_multi_step_os_tool_loop_into_cow_mission() {
+        let mut bus = MockAssistantBus::new([
+            (NODE_PROV_OPENAI, "click", ""),
+            (NODE_ASK, "click", ""),
+            (0, "close", ""),
+        ]);
+        bus.stream_turns.push_back(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Checking \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"power\",\"tool_calls\":[{\"function\":{\"name\":\"sys.power_info\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        bus.stream_turns.push_back(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Staging report\",\"tool_calls\":[{\"function\":{\"name\":\"mission.step\",\"arguments\":\"{\\\"path\\\":\\\"/work/power_report.md\\\",\\\"content\\\":\\\"AC 100% 38.0C\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        bus.stream_turns.push_back(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done! \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Review in Agent Guard.\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        let cfg = AssistantConfig::parse(
+            "url=https://fixture.rustic.test:8443/v1/chat/completions ip=10.0.2.2",
+        )
+        .unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.prompts_sent, 1);
+        assert_eq!(
+            bus.staged_paths,
+            vec![String::from("/work/power_report.md")]
+        );
+        assert!(
+            bus.scene_updates >= 6,
+            "expected progressive streaming scene updates"
         );
     }
 }

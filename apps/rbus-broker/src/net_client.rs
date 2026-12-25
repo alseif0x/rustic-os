@@ -30,6 +30,21 @@ pub struct HttpsResult {
     pub reused: bool,
 }
 
+/// Metadata returned when starting an incremental HTTPS SSE/NDJSON stream (M62).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpsStreamStartResult {
+    pub status: u16,
+    pub stream_id: u64,
+    pub is_h2: bool,
+}
+
+/// One incremental chunk returned by polling an active HTTPS stream (M62).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpsStreamChunkResult {
+    pub data: Vec<u8>,
+    pub done: bool,
+}
+
 /// Live M58 HTTP/2, connection pool, DNS cache, and DoH counters from `net-srv` (`OP_NET_STATS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetStatsInfo {
@@ -216,6 +231,31 @@ pub trait NetBackend {
     fn stats(&mut self) -> Result<NetStatsInfo, NetCallError> {
         Ok(NetStatsInfo::default())
     }
+    #[allow(clippy::too_many_arguments)]
+    fn https_stream_start(
+        &mut self,
+        _method: HttpMethod,
+        _host: &str,
+        _ip: Option<[u8; 4]>,
+        _port: u16,
+        _path: &str,
+        _headers: &str,
+        _body: &[u8],
+    ) -> Result<HttpsStreamStartResult, NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "https_stream_unsupported",
+        ))
+    }
+    fn https_stream_poll(
+        &mut self,
+        _stream_id: u64,
+    ) -> Result<HttpsStreamChunkResult, NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "https_stream_unsupported",
+        ))
+    }
 }
 
 /// `net-srv` 64-byte IPC wire opcodes (must stay in lockstep with `apps/net-srv/src/wire.rs`).
@@ -238,6 +278,8 @@ pub const NET_OP_PING6: u64 = 16;
 pub const NET_OP_HTTPS_V6: u64 = 17;
 pub const NET_OP_SET_DOH: u64 = 18;
 pub const NET_OP_NET_STATS: u64 = 19;
+pub const NET_OP_HTTPS_STREAM_START: u64 = 20;
+pub const NET_OP_HTTPS_STREAM_POLL: u64 = 21;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -317,6 +359,36 @@ pub fn encode_https_payload(host: &str, path: &str, body: &[u8]) -> Result<Vec<u
     out.extend_from_slice(host.as_bytes());
     out.extend_from_slice(&(path.len() as u16).to_le_bytes());
     out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Encodes `(host, path, headers_raw, body)` into `net-srv`'s `OP_HTTPS_STREAM_START` payload.
+pub fn encode_https_stream_payload(
+    host: &str,
+    path: &str,
+    headers_raw: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, NetCallError> {
+    if host.is_empty()
+        || host.len() > 255
+        || path.is_empty()
+        || path.len() > 2048
+        || headers_raw.len() > 4096
+        || body.len() > 32_768
+    {
+        return Err(NetCallError::new(RBusError::Invalid, "invalid_request"));
+    }
+    let mut out = Vec::with_capacity(
+        2 + host.len() + 2 + path.len() + 2 + headers_raw.len() + 4 + body.len(),
+    );
+    out.extend_from_slice(&(host.len() as u16).to_le_bytes());
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(&(headers_raw.len() as u16).to_le_bytes());
+    out.extend_from_slice(headers_raw.as_bytes());
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(body);
     Ok(out)
@@ -982,6 +1054,72 @@ mod guest {
                 doh_queries: reply[4],
                 dns_cache_entries: reply[5],
                 dns_cache_hits: reply[6],
+            })
+        }
+
+        fn https_stream_start(
+            &mut self,
+            method: HttpMethod,
+            host: &str,
+            ip: Option<[u8; 4]>,
+            port: u16,
+            path: &str,
+            headers: &str,
+            body: &[u8],
+        ) -> Result<HttpsStreamStartResult, NetCallError> {
+            let encoded = encode_https_stream_payload(host, path, headers, body)?;
+            let (off, len) = self.write_in(&encoded)?;
+            let reply = self.rpc(
+                [
+                    NET_OP_HTTPS_STREAM_START,
+                    off,
+                    len,
+                    ip.map_or(0, pack_ipv4),
+                    pack_https_meta(port, method, ip.is_some()),
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let status = u16::try_from(reply[1])
+                .map_err(|_| NetCallError::new(RBusError::Io, "http_error"))?;
+            Ok(HttpsStreamStartResult {
+                status,
+                stream_id: reply[2],
+                is_h2: reply[3] == 2,
+            })
+        }
+
+        fn https_stream_poll(
+            &mut self,
+            stream_id: u64,
+        ) -> Result<HttpsStreamChunkResult, NetCallError> {
+            let reply = self.rpc(
+                [
+                    NET_OP_HTTPS_STREAM_POLL,
+                    stream_id,
+                    OUT_OFF as u64,
+                    OUT_CAP as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let n = usize::try_from(reply[1])
+                .map_err(|_| NetCallError::new(RBusError::TooLarge, "bounds"))?;
+            let data = if n > 0 { self.read_out(n)? } else { Vec::new() };
+            Ok(HttpsStreamChunkResult {
+                data,
+                done: reply[2] != 0,
             })
         }
     }

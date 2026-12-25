@@ -230,9 +230,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let ttl_ticks = req.arg("ttl_ticks").and_then(Value::as_u64);
         let expires_tick = ttl_ticks.and_then(|d| if d > 0 { tick.checked_add(d) } else { None });
 
-        let raw_egress = optional_str_arg(req, "egress_policy")?.unwrap_or("deny");
-        let egress_policy = match raw_egress {
-            "deny" => MissionEgressPolicy::Deny,
+        let default_egress = if caller.is_admin { "deny" } else { "inherit" };
+        let raw_egress = optional_str_arg(req, "egress_policy")?.unwrap_or(default_egress);
+        let (egress_policy, apply_fw) = match raw_egress {
+            "inherit" => (MissionEgressPolicy::Deny, false),
+            "deny" => (MissionEgressPolicy::Deny, true),
             "allow_host" => {
                 if !caller.is_admin {
                     return Err(ExecFailure::with_detail(
@@ -250,10 +252,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 let port = u16::try_from(port_u64).map_err(|_| {
                     ExecFailure::with_detail(RBusError::Invalid, "invalid_egress_port")
                 })?;
-                MissionEgressPolicy::AllowHost {
-                    host: String::from(host),
-                    port,
-                }
+                (
+                    MissionEgressPolicy::AllowHost {
+                        host: String::from(host),
+                        port,
+                    },
+                    true,
+                )
             }
             _ => {
                 return Err(ExecFailure::with_detail(
@@ -336,17 +341,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         }
 
-        let fw_mode = match &egress_policy {
-            MissionEgressPolicy::Deny => AppEgressMode::Deny,
-            MissionEgressPolicy::AllowHost { host, port } => AppEgressMode::AllowHost {
-                host: host.clone(),
-                port: *port,
-            },
+        let egress_applied = if apply_fw {
+            let fw_mode = match &egress_policy {
+                MissionEgressPolicy::Deny => AppEgressMode::Deny,
+                MissionEgressPolicy::AllowHost { host, port } => AppEgressMode::AllowHost {
+                    host: host.clone(),
+                    port: *port,
+                },
+            };
+            self.app_firewall
+                .set_pid_policy(target_pid, fw_mode)
+                .is_ok()
+        } else {
+            false
         };
-        let egress_applied = self
-            .app_firewall
-            .set_pid_policy(target_pid, fw_mode)
-            .is_ok();
 
         let grant_id_vals: Vec<Value> = grant_ids.iter().map(|g| Value::U64(g.raw())).collect();
         let egress_str = egress_policy.as_str();
