@@ -13,10 +13,17 @@ extern crate alloc;
 
 pub mod alloc_shim;
 pub mod fd;
+pub mod math;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod math_abi;
 pub mod mman;
 pub mod posix;
 pub mod pthread;
+pub mod setjmp;
+pub mod stdio_fmt;
+pub mod stdlib_extra;
 pub mod string;
+pub mod time_cal;
 pub mod time_rand;
 pub mod ui;
 
@@ -73,7 +80,7 @@ pub use mman::{
 };
 pub use posix::{
     DIRENT_NAME_MAX, DT_DIR, DT_REG, DT_UNKNOWN, MAX_POSIX_DIRS, MAX_POSIX_FDS, O_APPEND,
-    POSIX_FD_BASE, PosixState, RusticDirent, RusticFile,
+    POSIX_FD_BASE, PosixState, RusticDirent, RusticFile, RusticStat, S_IFDIR, S_IFMT, S_IFREG,
 };
 pub use pthread::{
     PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, pthread_cond_t, pthread_mutex_t,
@@ -94,7 +101,7 @@ pub use time_rand::{
 /// Unprefixed C ABI symbol exports enabled strictly on the freestanding RusticOS guest target
 /// so host unit tests never collide with host `glibc`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-mod c_abi {
+pub(crate) mod c_abi {
     use super::*;
 
     /// # Safety
@@ -290,6 +297,24 @@ mod c_abi {
     #[unsafe(no_mangle)]
     pub extern "C" fn rustic_errno() -> c_int {
         errno()
+    }
+
+    struct NoGuestEntropy;
+    impl EntropyProvider for NoGuestEntropy {
+        fn fill_random(&mut self, _out: &mut [u8]) -> Result<(), c_int> {
+            Err(EAGAIN)
+        }
+    }
+
+    /// POSIX `getrandom(buf, len, flags)` — fails closed (`-1`, `EAGAIN`) when no
+    /// capability-scoped entropy channel is attached to the process.
+    ///
+    /// # Safety
+    /// `buf` must be writable for `len` bytes when `len > 0`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: size_t, flags: c_uint) -> ssize_t {
+        // SAFETY: Caller guarantees `buf` is valid for `len` writable bytes.
+        unsafe { rustic_getrandom::<NoGuestEntropy>(None, buf, len, flags) }
     }
 
     /// Writes `len` UTF-8/raw bytes from `ptr` to the process console capability.
@@ -631,15 +656,43 @@ mod c_abi {
         }
     }
 
-    // Opaque token arrays whose addresses uniquely identify open `FILE*` and `DIR*` slots.
+    // Opaque token arrays whose addresses uniquely identify open `FILE*`, stdio, and `DIR*` slots.
+    static STDIO_TOKENS: [u8; 3] = [0u8, 1u8, 2u8];
     static FILE_TOKENS: [u8; MAX_POSIX_FDS] = [0u8; MAX_POSIX_FDS];
     static DIR_TOKENS: [u8; MAX_POSIX_DIRS] = [0u8; MAX_POSIX_DIRS];
+
+    #[unsafe(no_mangle)]
+    pub static mut stdin: *mut c_void = (&raw const STDIO_TOKENS[0]).cast_mut().cast();
+    #[unsafe(no_mangle)]
+    pub static mut stdout: *mut c_void = (&raw const STDIO_TOKENS[1]).cast_mut().cast();
+    #[unsafe(no_mangle)]
+    pub static mut stderr: *mut c_void = (&raw const STDIO_TOKENS[2]).cast_mut().cast();
+
+    /// Standard POSIX `__errno_location()` backing `#define errno (*__errno_location())`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __errno_location() -> *mut c_int {
+        LAST_ERRNO.as_ptr()
+    }
+
+    pub(crate) fn stdio_fd_from_stream(ptr: *mut c_void) -> Option<c_int> {
+        let base = (&raw const STDIO_TOKENS[0]) as usize;
+        let addr = ptr as usize;
+        if addr >= base && addr < base + 3 {
+            Some((addr - base) as c_int)
+        } else {
+            None
+        }
+    }
 
     fn stream_ptr_from_slot(slot: usize) -> *mut c_void {
         if slot >= MAX_POSIX_FDS {
             return core::ptr::null_mut();
         }
         (&raw const FILE_TOKENS[slot]).cast_mut().cast::<c_void>()
+    }
+
+    pub(crate) fn slot_from_stream(ptr: *mut c_void) -> Option<usize> {
+        slot_from_stream_ptr(ptr)
     }
 
     fn slot_from_stream_ptr(ptr: *mut c_void) -> Option<usize> {
@@ -795,6 +848,9 @@ mod c_abi {
         nmemb: size_t,
         stream: *mut c_void,
     ) -> size_t {
+        if stdio_fd_from_stream(stream).is_some() {
+            return 0;
+        }
         let Some(slot) = slot_from_stream_ptr(stream) else {
             set_errno(EBADF);
             return 0;
@@ -826,10 +882,6 @@ mod c_abi {
         nmemb: size_t,
         stream: *mut c_void,
     ) -> size_t {
-        let Some(slot) = slot_from_stream_ptr(stream) else {
-            set_errno(EBADF);
-            return 0;
-        };
         let Some(total) = size.checked_mul(nmemb) else {
             set_errno(EINVAL);
             return 0;
@@ -843,6 +895,19 @@ mod c_abi {
         }
         // SAFETY: Caller guarantees `ptr` is readable for `total` bytes.
         let src = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), total) };
+        if let Some(fd) = stdio_fd_from_stream(stream) {
+            if fd == 1 || fd == 2 {
+                return match rustic_sdk::runtime::console_write(src) {
+                    Ok(()) => nmemb,
+                    Err(_) => 0,
+                };
+            }
+            return 0;
+        }
+        let Some(slot) = slot_from_stream_ptr(stream) else {
+            set_errno(EBADF);
+            return 0;
+        };
         ui::with_guest_posix(|_bus, st| Ok(st.fwrite(slot, size, nmemb, src))).unwrap_or(0)
     }
 
@@ -881,6 +946,10 @@ mod c_abi {
     #[unsafe(no_mangle)]
     pub extern "C" fn fflush(stream: *mut c_void) -> c_int {
         if stream.is_null() {
+            ui::flush_all_guest_posix();
+            return 0;
+        }
+        if stdio_fd_from_stream(stream).is_some() {
             return 0;
         }
         let Some(slot) = slot_from_stream_ptr(stream) else {
@@ -895,6 +964,9 @@ mod c_abi {
     /// C11 `fclose(stream)` flushing pending writes via `RBus` `vfs.write`.
     #[unsafe(no_mangle)]
     pub extern "C" fn fclose(stream: *mut c_void) -> c_int {
+        if stdio_fd_from_stream(stream).is_some() {
+            return 0;
+        }
         let Some(slot) = slot_from_stream_ptr(stream) else {
             return ui::record_err(EBADF);
         };
@@ -952,18 +1024,53 @@ mod c_abi {
 
 #[cfg(all(feature = "c-crt", target_arch = "x86_64", target_os = "none"))]
 mod c_crt {
-    use super::c_int;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use super::{c_char, c_int};
+    use rustic_sdk::vmo::Vmo;
 
     unsafe extern "C" {
-        fn main() -> c_int;
+        fn main(argc: c_int, argv: *const *const c_char) -> c_int;
     }
 
     rustic_sdk::entry!(run_c_main);
 
-    fn run_c_main(rbus_ep: u64, _b: u64, _c: u64) -> u64 {
+    fn run_c_main(rbus_ep: u64, arg_vmo_handle: u64, arg_len: u64) -> u64 {
         crate::ui::init_bootstrap_rbus_ep(rbus_ep);
-        // SAFETY: Linked freestanding C11 object provides `int main(void)`.
-        let rc = unsafe { main() };
+
+        let mut raw_args = String::new();
+        if arg_vmo_handle != 0 && arg_len > 0 {
+            let vmo = Vmo::from_handle(arg_vmo_handle);
+            if let Ok(mapping) = vmo.map(false) {
+                let len = (arg_len as usize).min(mapping.as_slice().len());
+                if let Ok(s) = core::str::from_utf8(&mapping.as_slice()[..len]) {
+                    raw_args.push_str(s.trim());
+                }
+                let _ = mapping.unmap();
+            }
+            let _ = vmo.close();
+        }
+
+        let tokens = crate::stdio_fmt::parse_cmdline_tokens(&raw_args);
+        let mut owned: Vec<Vec<u8>> = Vec::with_capacity(tokens.len() + 1);
+        if tokens.is_empty() {
+            owned.push(b"rustic-app\0".to_vec());
+        } else {
+            for tok in tokens {
+                let mut b = tok.into_bytes();
+                b.push(0);
+                owned.push(b);
+            }
+        }
+        let mut argv: Vec<*const c_char> = owned.iter().map(|b| b.as_ptr().cast()).collect();
+        let argc = argv.len() as c_int;
+        argv.push(core::ptr::null());
+
+        // SAFETY: Linked freestanding C11 object provides `int main(int, char**)` or `int main(void)`
+        // (ABI-compatible on x86_64 SysV since `rdi`/`rsi` are caller-saved).
+        let rc = unsafe { main(argc, argv.as_ptr()) };
+        crate::ui::flush_all_guest_posix();
         rc as u64
     }
 

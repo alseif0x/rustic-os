@@ -20,11 +20,11 @@ pub const O_APPEND: c_int = 0o2000;
 /// First POSIX descriptor allocated for `RBus`-backed files (`0/1/2` reserved for stdio).
 pub const POSIX_FD_BASE: c_int = 3;
 /// Maximum simultaneously open POSIX file descriptors in [`PosixState`].
-pub const MAX_POSIX_FDS: usize = 16;
+pub const MAX_POSIX_FDS: usize = 32;
 /// Maximum simultaneously open directory streams in [`PosixState`].
 pub const MAX_POSIX_DIRS: usize = 8;
-/// Maximum in-memory buffer size for a single buffered POSIX file (256 KiB).
-pub const MAX_POSIX_FILE_BYTES: usize = 256 * 1024;
+/// Maximum in-memory buffer size for a single buffered POSIX file (1 MiB).
+pub const MAX_POSIX_FILE_BYTES: usize = 1024 * 1024;
 /// Maximum filename bytes stored in `rustic_dirent::d_name` (excluding NUL).
 pub const DIRENT_NAME_MAX: usize = 127;
 
@@ -52,6 +52,28 @@ impl Default for RusticDirent {
     }
 }
 
+/// C-ABI-compatible `struct stat` subset returned by `stat` / `lstat` / `fstat`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RusticStat {
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_mode: u32,
+    pub st_nlink: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_size: i64,
+    pub st_blksize: i64,
+    pub st_blocks: i64,
+    pub st_atime: i64,
+    pub st_mtime: i64,
+    pub st_ctime: i64,
+}
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFREG: u32 = 0o100000;
+
 /// C-ABI-compatible `FILE` stream handle referencing an active slot in [`PosixState`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +81,8 @@ pub struct RusticFile {
     pub fd: c_int,
     pub eof: u8,
     pub error: u8,
-    pub reserved: [u8; 2],
+    pub has_ungot: u8,
+    pub ungot: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +109,7 @@ pub struct PosixState {
     files: [Option<OpenFile>; MAX_POSIX_FDS],
     streams: [Option<RusticFile>; MAX_POSIX_FDS],
     dirs: [Option<OpenDir>; MAX_POSIX_DIRS],
+    cwd: Option<String>,
 }
 
 fn map_rbus_err(err: RBusError) -> c_int {
@@ -191,18 +215,126 @@ fn rbus_vfs_read(bus: &mut impl UiRBus, path: &str) -> Result<Vec<u8>, c_int> {
 }
 
 fn rbus_vfs_write(bus: &mut impl UiRBus, path: &str, data: &[u8]) -> Result<(), c_int> {
-    let content = match core::str::from_utf8(data) {
-        Ok(s) => Value::Str(String::from(s)),
-        Err(_) => Value::Bytes(data.to_vec()),
-    };
+    const WRITE_CHUNK: usize = 24_576;
+    if data.len() <= WRITE_CHUNK {
+        let content = match core::str::from_utf8(data) {
+            Ok(s) => Value::Str(String::from(s)),
+            Err(_) => Value::Bytes(data.to_vec()),
+        };
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("write"),
+            resource: String::from(path),
+            args: vec![
+                (String::from("path"), Value::Str(String::from(path))),
+                (String::from("content"), content),
+                (String::from("append"), Value::Bool(false)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = bus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        return Ok(());
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + WRITE_CHUNK).min(data.len());
+        let req = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("write"),
+            resource: String::from(path),
+            args: vec![
+                (String::from("path"), Value::Str(String::from(path))),
+                (
+                    String::from("content"),
+                    Value::Bytes(data[offset..end].to_vec()),
+                ),
+                (String::from("append"), Value::Bool(offset > 0)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = bus.call(&req).map_err(map_rbus_err)?;
+        if let Err(err) = resp.status {
+            return Err(map_rbus_err(err));
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+fn rbus_vfs_stat(bus: &mut impl UiRBus, path: &str) -> Result<RusticStat, c_int> {
     let req = CallRequest {
         service: String::from("vfs"),
-        action: String::from("write"),
+        action: String::from("stat"),
         resource: String::from(path),
+        args: vec![(String::from("path"), Value::Str(String::from(path)))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_err)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_err(err));
+    }
+    let ino = resp.payload.get("ino").and_then(Value::as_u64).unwrap_or(1);
+    let size = resp
+        .payload
+        .get("size")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as i64;
+    let is_dir = resp.payload.get("kind").and_then(Value::as_str) == Some("dir");
+    let mode = if is_dir {
+        S_IFDIR | 0o755
+    } else {
+        S_IFREG | 0o644
+    };
+    Ok(RusticStat {
+        st_dev: 1,
+        st_ino: ino,
+        st_mode: mode,
+        st_nlink: 1,
+        st_uid: 1000,
+        st_gid: 1000,
+        st_size: size,
+        st_blksize: 4096,
+        st_blocks: (size + 511) / 512,
+        st_atime: 0,
+        st_mtime: 0,
+        st_ctime: 0,
+    })
+}
+
+fn rbus_vfs_simple(bus: &mut impl UiRBus, action: &str, path: &str) -> Result<(), c_int> {
+    let req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from(action),
+        resource: String::from(path),
+        args: vec![(String::from("path"), Value::Str(String::from(path)))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_err)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_err(err));
+    }
+    Ok(())
+}
+
+fn rbus_vfs_rename(bus: &mut impl UiRBus, old: &str, new: &str) -> Result<(), c_int> {
+    let req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("rename"),
+        resource: String::from(old),
         args: vec![
-            (String::from("path"), Value::Str(String::from(path))),
-            (String::from("content"), content),
-            (String::from("append"), Value::Bool(false)),
+            (String::from("path"), Value::Str(String::from(old))),
+            (String::from("dest"), Value::Str(String::from(new))),
         ],
         expected_version: None,
         idempotency_key: None,
@@ -287,19 +419,64 @@ impl PosixState {
             files: [const { None }; MAX_POSIX_FDS],
             streams: [const { None }; MAX_POSIX_FDS],
             dirs: [const { None }; MAX_POSIX_DIRS],
+            cwd: None,
         }
     }
 
-    /// Opens an absolute path under scoped `RBus` VFS capabilities.
+    pub fn cwd(&self) -> &str {
+        self.cwd.as_deref().unwrap_or("/work")
+    }
+
+    pub fn chdir(&mut self, path: &str) -> Result<(), c_int> {
+        let abs = self.resolve_path(path)?;
+        self.cwd = Some(abs);
+        Ok(())
+    }
+
+    pub fn resolve_path(&self, raw: &str) -> Result<String, c_int> {
+        if raw.is_empty() {
+            return Err(EINVAL);
+        }
+        let combined = if raw.starts_with('/') {
+            String::from(raw)
+        } else {
+            let base = self.cwd();
+            if base == "/" {
+                alloc::format!("/{raw}")
+            } else {
+                alloc::format!("{base}/{raw}")
+            }
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in combined.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        if parts.is_empty() {
+            Ok(String::from("/"))
+        } else {
+            let mut out = String::new();
+            for p in parts {
+                out.push('/');
+                out.push_str(p);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Opens a path (absolute or relative to `cwd`) under scoped `RBus` VFS capabilities.
     pub fn open(
         &mut self,
         bus: &mut impl UiRBus,
         path: &str,
         flags: c_int,
     ) -> Result<c_int, c_int> {
-        if !path.starts_with('/') {
-            return Err(EINVAL);
-        }
+        let abs_path = self.resolve_path(path)?;
         let Some(slot) = self.files.iter().position(Option::is_none) else {
             return Err(EMFILE);
         };
@@ -316,7 +493,7 @@ impl PosixState {
         let (data, dirty) = if writable && trunc {
             (Vec::new(), true)
         } else {
-            match rbus_vfs_read(bus, path) {
+            match rbus_vfs_read(bus, &abs_path) {
                 Ok(existing) => (existing, false),
                 Err(ENOENT) if writable && create => (Vec::new(), true),
                 Err(err) => return Err(err),
@@ -324,7 +501,7 @@ impl PosixState {
         };
         let pos = if append { data.len() } else { 0 };
         self.files[slot] = Some(OpenFile {
-            path: String::from(path),
+            path: abs_path,
             readable,
             writable,
             append,
@@ -333,6 +510,151 @@ impl PosixState {
             data,
         });
         Ok(POSIX_FD_BASE + slot as c_int)
+    }
+
+    pub fn stat(&self, bus: &mut impl UiRBus, path: &str) -> Result<RusticStat, c_int> {
+        let abs = self.resolve_path(path)?;
+        // If currently open and dirty, reflect live in-memory file size.
+        for f in self.files.iter().flatten() {
+            if f.path == abs {
+                let sz = f.data.len() as i64;
+                return Ok(RusticStat {
+                    st_dev: 1,
+                    st_ino: 2,
+                    st_mode: S_IFREG | 0o644,
+                    st_nlink: 1,
+                    st_uid: 1000,
+                    st_gid: 1000,
+                    st_size: sz,
+                    st_blksize: 4096,
+                    st_blocks: (sz + 511) / 512,
+                    ..RusticStat::default()
+                });
+            }
+        }
+        rbus_vfs_stat(bus, &abs)
+    }
+
+    pub fn fstat(&self, fd: c_int) -> Result<RusticStat, c_int> {
+        if (0..=2).contains(&fd) {
+            return Ok(RusticStat {
+                st_dev: 1,
+                st_ino: fd as u64 + 1,
+                st_mode: 0o020000 | 0o666,
+                st_nlink: 1,
+                st_blksize: 4096,
+                ..RusticStat::default()
+            });
+        }
+        let idx = fd_slot(fd).ok_or(EBADF)?;
+        let file = self.files[idx].as_ref().ok_or(EBADF)?;
+        let sz = file.data.len() as i64;
+        Ok(RusticStat {
+            st_dev: 1,
+            st_ino: (idx as u64) + 10,
+            st_mode: S_IFREG | 0o644,
+            st_nlink: 1,
+            st_uid: 1000,
+            st_gid: 1000,
+            st_size: sz,
+            st_blksize: 4096,
+            st_blocks: (sz + 511) / 512,
+            ..RusticStat::default()
+        })
+    }
+
+    pub fn unlink(&mut self, bus: &mut impl UiRBus, path: &str) -> Result<(), c_int> {
+        let abs = self.resolve_path(path)?;
+        rbus_vfs_simple(bus, "unlink", &abs)
+    }
+
+    pub fn rmdir(&mut self, bus: &mut impl UiRBus, path: &str) -> Result<(), c_int> {
+        let abs = self.resolve_path(path)?;
+        rbus_vfs_simple(bus, "rmdir", &abs)
+    }
+
+    pub fn mkdir(&mut self, bus: &mut impl UiRBus, path: &str) -> Result<(), c_int> {
+        let abs = self.resolve_path(path)?;
+        rbus_vfs_simple(bus, "mkdir", &abs)
+    }
+
+    pub fn rename(&mut self, bus: &mut impl UiRBus, old: &str, new: &str) -> Result<(), c_int> {
+        let old_abs = self.resolve_path(old)?;
+        let new_abs = self.resolve_path(new)?;
+        rbus_vfs_rename(bus, &old_abs, &new_abs)?;
+        for f in self.files.iter_mut().flatten() {
+            if f.path == old_abs {
+                f.path = new_abs.clone();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ftruncate(&mut self, fd: c_int, length: off_t) -> Result<(), c_int> {
+        if length < 0 || (length as usize) > MAX_POSIX_FILE_BYTES {
+            return Err(EINVAL);
+        }
+        let file = self.file_mut(fd)?;
+        if !file.writable {
+            return Err(EBADF);
+        }
+        let new_len = length as usize;
+        file.data.resize(new_len, 0);
+        if file.pos > new_len {
+            file.pos = new_len;
+        }
+        file.dirty = true;
+        Ok(())
+    }
+
+    pub fn pread(&mut self, fd: c_int, out: &mut [u8], offset: off_t) -> Result<usize, c_int> {
+        if offset < 0 {
+            return Err(EINVAL);
+        }
+        let file = self.file_mut(fd)?;
+        if !file.readable {
+            return Err(EBADF);
+        }
+        let off = offset as usize;
+        if off >= file.data.len() || out.is_empty() {
+            return Ok(0);
+        }
+        let n = (file.data.len() - off).min(out.len());
+        out[..n].copy_from_slice(&file.data[off..off + n]);
+        Ok(n)
+    }
+
+    pub fn pwrite(&mut self, fd: c_int, src: &[u8], offset: off_t) -> Result<usize, c_int> {
+        if offset < 0 {
+            return Err(EINVAL);
+        }
+        let file = self.file_mut(fd)?;
+        if !file.writable {
+            return Err(EBADF);
+        }
+        let off = offset as usize;
+        let end = off.checked_add(src.len()).ok_or(EINVAL)?;
+        if end > MAX_POSIX_FILE_BYTES {
+            return Err(EINVAL);
+        }
+        if end > file.data.len() {
+            file.data.resize(end, 0);
+        }
+        file.data[off..end].copy_from_slice(src);
+        file.dirty = true;
+        Ok(src.len())
+    }
+
+    pub fn flush_all(&mut self, bus: &mut impl UiRBus) {
+        for slot in &mut self.files {
+            if let Some(file) = slot.as_mut()
+                && file.writable
+                && file.dirty
+                && rbus_vfs_write(bus, &file.path, &file.data).is_ok()
+            {
+                file.dirty = false;
+            }
+        }
     }
 
     /// Reads up to `out.len()` bytes from open descriptor `fd`.
@@ -423,7 +745,8 @@ impl PosixState {
             fd,
             eof: 0,
             error: 0,
-            reserved: [0; 2],
+            has_ungot: 0,
+            ungot: 0,
         });
         Ok(stream_slot)
     }
@@ -439,30 +762,42 @@ impl PosixState {
         if out.len() < total {
             return 0;
         }
-        let Some(fd) = self
-            .streams
-            .get(slot)
-            .and_then(|s| s.as_ref())
-            .map(|s| s.fd)
-        else {
-            return 0;
-        };
-        match self.read(fd, &mut out[..total]) {
-            Ok(n) => {
-                if n < total
-                    && let Some(st) = self.streams[slot].as_mut()
-                {
-                    st.eof = 1;
-                }
-                n / size
+        let (fd, ungot_byte) = match self.streams.get_mut(slot).and_then(Option::as_mut) {
+            Some(st) => {
+                let u = if st.has_ungot != 0 {
+                    st.has_ungot = 0;
+                    Some(st.ungot)
+                } else {
+                    None
+                };
+                (st.fd, u)
             }
-            Err(_) => {
-                if let Some(st) = self.streams[slot].as_mut() {
-                    st.error = 1;
+            None => return 0,
+        };
+        let mut filled = 0usize;
+        if let Some(b) = ungot_byte {
+            out[0] = b;
+            filled = 1;
+        }
+        if filled < total {
+            match self.read(fd, &mut out[filled..total]) {
+                Ok(n) => {
+                    filled += n;
+                    if filled < total
+                        && let Some(st) = self.streams[slot].as_mut()
+                    {
+                        st.eof = 1;
+                    }
                 }
-                0
+                Err(_) => {
+                    if let Some(st) = self.streams[slot].as_mut() {
+                        st.error = 1;
+                    }
+                    return filled / size;
+                }
             }
         }
+        filled / size
     }
 
     /// Writes `nmemb` elements of `size` bytes to stream `slot`, returning elements written.
@@ -508,8 +843,43 @@ impl PosixState {
         self.lseek(fd, offset, whence)?;
         if let Some(st) = self.streams[slot].as_mut() {
             st.eof = 0;
+            st.has_ungot = 0;
         }
         Ok(())
+    }
+
+    pub fn ungetc(&mut self, slot: usize, ch: u8) -> Result<(), c_int> {
+        let st = self
+            .streams
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or(EBADF)?;
+        st.ungot = ch;
+        st.has_ungot = 1;
+        st.eof = 0;
+        Ok(())
+    }
+
+    pub fn ferror(&self, slot: usize) -> c_int {
+        self.streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map_or(0, |s| c_int::from(s.error))
+    }
+
+    pub fn clearerr(&mut self, slot: usize) {
+        if let Some(st) = self.streams.get_mut(slot).and_then(Option::as_mut) {
+            st.eof = 0;
+            st.error = 0;
+        }
+    }
+
+    pub fn fileno(&self, slot: usize) -> Result<c_int, c_int> {
+        self.streams
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.fd)
+            .ok_or(EBADF)
     }
 
     /// Returns the current byte offset of stream `slot`.
@@ -556,13 +926,11 @@ impl PosixState {
 
     /// Opens a directory stream backed by `RBus` `vfs.list` and returns its slot index.
     pub fn opendir(&mut self, bus: &mut impl UiRBus, path: &str) -> Result<usize, c_int> {
-        if !path.starts_with('/') {
-            return Err(EINVAL);
-        }
+        let abs = self.resolve_path(path)?;
         let Some(slot) = self.dirs.iter().position(Option::is_none) else {
             return Err(EMFILE);
         };
-        let entries = rbus_vfs_list(bus, path)?;
+        let entries = rbus_vfs_list(bus, &abs)?;
         self.dirs[slot] = Some(OpenDir {
             entries,
             index: 0,

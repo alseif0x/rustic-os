@@ -704,13 +704,13 @@ fn execute_stage(
             m5_cmds::cmd_hwdiag(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
-        "wasm" => {
+        name @ ("wasm" | "run") => {
             if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
-                return Err(String::from(
-                    "wasm: pipelines and redirections are not supported",
+                return Err(format!(
+                    "{name}: pipelines and redirections are not supported"
                 ));
             }
-            m21_cmds::cmd_wasm(&state.cwd, args, sup, vfs, rbus, out)?;
+            m21_cmds::dispatch_runner_cmd(name, &state.cwd, args, sup, vfs, rbus, out)?;
             Ok(false)
         }
         "branch" => {
