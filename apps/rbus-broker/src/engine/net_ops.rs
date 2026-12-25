@@ -710,6 +710,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("status"), Value::U64(u64::from(res.status))),
             (String::from("body"), body_val),
+            (
+                String::from("proto"),
+                Value::Str(String::from(if res.is_h2 { "h2" } else { "http/1.1" })),
+            ),
+            (String::from("reused"), Value::Bool(res.reused)),
         ]);
         Ok((None, payload, format!("https://[{ip6_raw}]:{port}{path}")))
     }
@@ -760,6 +765,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("transport"),
                 Value::Str(String::from(transport)),
             ),
+            (
+                String::from("proto"),
+                Value::Str(String::from(if resp.is_h2 { "h2" } else { "http/1.1" })),
+            ),
+            (String::from("reused"), Value::Bool(resp.reused)),
         ]);
         let display_host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
@@ -855,6 +865,91 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("synced"), Value::Bool(true)),
         ]);
         Ok((None, payload, format!("ntp://{server_str}:{server_port}")))
+    }
+
+    pub(super) fn exec_net_set_doh(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let enabled = match req.arg("enabled") {
+            Some(Value::Bool(b)) => *b,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "missing_enabled",
+                ));
+            }
+        };
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        if !enabled {
+            net.set_doh(None, 0, "", None)
+                .map_err(ExecFailure::from_net)?;
+            self.doh_server.clear();
+            let payload = Value::Map(vec![
+                (String::from("enabled"), Value::Bool(false)),
+                (String::from("server"), Value::Str(String::new())),
+            ]);
+            return Ok((None, payload, String::from("service:net")));
+        }
+        let host = require_str_arg(req, "host")?;
+        let port = match req.arg("port") {
+            None | Some(Value::Null) => 443u16,
+            Some(Value::U64(p)) => u16::try_from(*p)
+                .ok()
+                .filter(|&v| v != 0)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_port"))?,
+            _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port")),
+        };
+        let path = optional_str_arg(req, "path")?.unwrap_or("/dns-query");
+        let ip = match optional_str_arg(req, "ip")? {
+            Some(raw) if !raw.is_empty() => Some(
+                parse_ipv4_literal(raw)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ip"))?,
+            ),
+            _ => None,
+        };
+        let active = net
+            .set_doh(Some(host), port, path, ip)
+            .map_err(ExecFailure::from_net)?;
+        self.doh_server = format!("https://{host}:{port}{path}");
+        let payload = Value::Map(vec![
+            (String::from("enabled"), Value::Bool(active)),
+            (String::from("server"), Value::Str(self.doh_server.clone())),
+        ]);
+        Ok((None, payload, self.doh_server.clone()))
+    }
+
+    pub(super) fn exec_net_stats(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let st = net.stats().map_err(ExecFailure::from_net)?;
+        let payload = Value::Map(vec![
+            (String::from("h2_requests"), Value::U64(st.h2_requests)),
+            (String::from("h1_requests"), Value::U64(st.h1_requests)),
+            (String::from("pool_hits"), Value::U64(st.pool_hits)),
+            (String::from("pool_misses"), Value::U64(st.pool_misses)),
+            (String::from("pool_active"), Value::U64(st.pool_active)),
+            (String::from("doh_enabled"), Value::Bool(st.doh_enabled)),
+            (String::from("doh_queries"), Value::U64(st.doh_queries)),
+            (
+                String::from("doh_server"),
+                Value::Str(self.doh_server.clone()),
+            ),
+            (
+                String::from("dns_cache_entries"),
+                Value::U64(st.dns_cache_entries),
+            ),
+            (
+                String::from("dns_cache_hits"),
+                Value::U64(st.dns_cache_hits),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:net")))
     }
 }
 

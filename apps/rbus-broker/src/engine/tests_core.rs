@@ -141,6 +141,8 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "https6",
             "set_app_policy",
             "list_app_policies",
+            "set_doh",
+            "stats",
         ]
     );
 

@@ -26,6 +26,8 @@ pub const OP_DNS_AAAA: u64 = 14;
 pub const OP_IPV6_INFO: u64 = 15;
 pub const OP_PING6: u64 = 16;
 pub const OP_HTTPS_V6: u64 = 17;
+pub const OP_SET_DOH: u64 = 18;
+pub const OP_NET_STATS: u64 = 19;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -359,6 +361,13 @@ pub enum Request {
         method: HttpMethod,
         now_unix_secs: u64,
     },
+    SetDoh {
+        req_offset: u64,
+        req_len: u64,
+        port: u16,
+        ip: Option<[u8; 4]>,
+    },
+    NetStats,
 }
 
 impl Request {
@@ -512,6 +521,22 @@ impl Request {
                 now_unix_secs,
                 0,
             ],
+            Self::SetDoh {
+                req_offset,
+                req_len,
+                port,
+                ip,
+            } => [
+                OP_SET_DOH,
+                req_offset,
+                req_len,
+                u64::from(port),
+                ip.map_or(0, pack_ipv4),
+                u64::from(ip.is_some()),
+                0,
+                0,
+            ],
+            Self::NetStats => [OP_NET_STATS, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
     }
@@ -726,6 +751,32 @@ impl Request {
                     7,
                 )
             }
+            OP_SET_DOH => {
+                let port = u16::try_from(words[3]).map_err(|_| WireError::Invalid)?;
+                let ip = match words[5] {
+                    0 => {
+                        if words[4] != 0 {
+                            return Err(WireError::Invalid);
+                        }
+                        None
+                    }
+                    1 => Some(unpack_ipv4(words[4]).ok_or(WireError::Invalid)?),
+                    _ => return Err(WireError::Invalid),
+                };
+                if words[2] > 0 && port == 0 {
+                    return Err(WireError::Invalid);
+                }
+                (
+                    Self::SetDoh {
+                        req_offset: words[1],
+                        req_len: words[2],
+                        port,
+                        ip,
+                    },
+                    6,
+                )
+            }
+            OP_NET_STATS => (Self::NetStats, 1),
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -891,14 +942,54 @@ impl Reply {
     }
 
     pub const fn https_ok(http_status: u64, body_len: u64) -> Self {
+        Self::https_ok_meta(http_status, body_len, false, false)
+    }
+
+    pub const fn https_ok_meta(http_status: u64, body_len: u64, is_h2: bool, reused: bool) -> Self {
+        let meta = (if is_h2 { 2u64 } else { 1u64 }) | ((reused as u64) << 8);
         Self {
             status: STATUS_OK,
             w1: http_status,
             w2: body_len,
+            w3: meta,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn doh_set(enabled: bool) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: enabled as u64,
+            w2: 0,
             w3: 0,
             w4: 0,
             w5: 0,
             w6: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub const fn net_stats(
+        h2_requests: u64,
+        h1_requests: u64,
+        pool_hits: u64,
+        pool_misses: u64,
+        pool_active: u64,
+        doh_enabled: bool,
+        doh_queries: u64,
+        dns_cache_entries: u64,
+        dns_cache_hits: u64,
+    ) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: (h2_requests & 0xFFFF_FFFF) | ((h1_requests & 0xFFFF_FFFF) << 32),
+            w2: (pool_hits & 0xFFFF_FFFF) | ((pool_misses & 0xFFFF_FFFF) << 32),
+            w3: (pool_active & 0xFFFF_FFFF) | ((doh_enabled as u64) << 32),
+            w4: doh_queries,
+            w5: dns_cache_entries,
+            w6: dns_cache_hits,
         }
     }
 
