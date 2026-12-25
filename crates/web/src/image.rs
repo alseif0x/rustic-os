@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use crate::error::WebError;
 use crate::jpeg::{decode_jpeg, is_jpeg};
 use crate::png::{decode_png, is_png};
+use crate::webp::{decode_webp, is_webp};
 
 /// Maximum permitted image width or height in pixels (`1920x1920`, supporting FullHD screenshots).
 pub const MAX_IMAGE_DIM: u32 = 1920;
@@ -18,13 +19,15 @@ pub struct DecodedImage {
     pub pixels_argb: Vec<u32>,
 }
 
-/// Decodes PNG, Baseline DCT JPEG (`SOF0`), PPM (`P6` binary / `P3` ASCII), or
-/// uncompressed 24-bit/32-bit Windows BMP images.
+/// Decodes PNG, Baseline DCT JPEG (`SOF0`), WebP (`VP8L`/`VP8X`), PPM (`P6` binary / `P3` ASCII),
+/// or uncompressed 24-bit/32-bit Windows BMP images.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, WebError> {
     if is_png(bytes) {
         decode_png(bytes)
     } else if is_jpeg(bytes) {
         decode_jpeg(bytes)
+    } else if is_webp(bytes) {
+        decode_webp(bytes)
     } else if bytes.starts_with(b"BM") {
         decode_bmp(bytes)
     } else if bytes.starts_with(b"P6") {

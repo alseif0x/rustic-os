@@ -429,6 +429,58 @@ pub fn vfs_write(bus: &mut impl UiRBus, path: &str, data: &[u8]) -> Result<usize
     Ok(data.len())
 }
 
+/// Claims a pending browser DOM script execution job (`js.claim_job`) and returns its JSON payload.
+pub fn js_claim_job(bus: &mut impl UiRBus, job_id: u64) -> Result<String, c_int> {
+    if job_id == 0 {
+        return Err(EINVAL);
+    }
+    let req = CallRequest {
+        service: String::from("js"),
+        action: String::from("claim_job"),
+        resource: String::from("service:js"),
+        args: vec![(String::from("job_id"), Value::U64(job_id))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_errno)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_errno(err));
+    }
+    resp.payload
+        .get("payload")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or(EPERM)
+}
+
+/// Submits a completed QuickJS DOM execution JSON result (`js.complete_job`).
+pub fn js_complete_job(bus: &mut impl UiRBus, job_id: u64, result_json: &str) -> Result<(), c_int> {
+    if job_id == 0 || result_json.len() > 49_152 {
+        return Err(EINVAL);
+    }
+    let req = CallRequest {
+        service: String::from("js"),
+        action: String::from("complete_job"),
+        resource: String::from("service:js"),
+        args: vec![
+            (String::from("job_id"), Value::U64(job_id)),
+            (
+                String::from("result"),
+                Value::Str(String::from(result_json)),
+            ),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(map_rbus_errno)?;
+    if let Err(err) = resp.status {
+        return Err(map_rbus_errno(err));
+    }
+    Ok(())
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest_rt {
     use core::cell::UnsafeCell;
@@ -735,6 +787,14 @@ mod tests {
                         Ok(resp_ok(Value::Null))
                     }
                 }
+                ("js", "claim_job") => Ok(resp_ok(Value::Map(vec![(
+                    String::from("payload"),
+                    Value::Str(String::from("{\"scripts\":[\"1+1\"]}")),
+                )]))),
+                ("js", "complete_job") => Ok(resp_ok(Value::Map(vec![(
+                    String::from("ok"),
+                    Value::Bool(true),
+                )]))),
                 _ => Ok(resp_err(RBusError::NotFound, "unknown")),
             }
         }
@@ -827,5 +887,12 @@ mod tests {
         bus.deny_vfs = true;
         assert_eq!(vfs_write(&mut bus, "/etc/secret", b"no"), Err(EACCES));
         assert_eq!(vfs_write(&mut bus, "relative.txt", b"no"), Err(EINVAL));
+
+        // Scoped QuickJS worker RPC contract (`js.claim_job` + `js.complete_job`).
+        let payload = js_claim_job(&mut bus, 42).unwrap();
+        assert!(payload.contains("scripts"));
+        js_complete_job(&mut bus, 42, "{\"ok\":true}").unwrap();
+        assert_eq!(js_claim_job(&mut bus, 0), Err(EINVAL));
+        assert_eq!(js_complete_job(&mut bus, 0, "{}"), Err(EINVAL));
     }
 }

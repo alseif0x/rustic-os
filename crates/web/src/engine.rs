@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::css::StyleSheet;
 use crate::dom::{Dom, NodeId, NodeKind};
+use crate::dom_bridge::{DomBridgeResult, apply_dom_ops};
 use crate::error::WebError;
 use crate::forms::{self, FormSubmission};
 use crate::html::parse_html;
@@ -53,7 +54,9 @@ pub struct WebPage {
     dom: Dom,
     stylesheet: StyleSheet,
     js: JsRuntime,
+    js_engine: String,
     js_errors: Vec<String>,
+    external_click_listeners: Vec<NodeId>,
     images: BTreeMap<String, DecodedImage>,
     layout: LayoutResult,
     semantic_nodes: Vec<WebSemanticNode>,
@@ -111,7 +114,9 @@ impl WebPage {
             dom,
             stylesheet,
             js,
+            js_engine: String::from("rustic-web-es2023"),
             js_errors,
+            external_click_listeners: Vec::new(),
             images: BTreeMap::new(),
             layout: LayoutResult::default(),
             semantic_nodes: Vec::new(),
@@ -119,6 +124,100 @@ impl WebPage {
         };
         page.recompute();
         page
+    }
+
+    /// Parses `html` and `<style>` rules without executing `<script>` elements yet,
+    /// allowing callers (such as `apps/browser-tab`) to run an isolated Ring-3 QuickJS
+    /// worker first and fall back to [`Self::exec_inline_scripts`] when unavailable.
+    pub fn load_deferred_scripts(
+        base_url: &str,
+        html: &str,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> Self {
+        let dom = parse_html(html);
+        let mut combined_css = String::new();
+        for style_id in dom.find_by_tag("style") {
+            if !combined_css.is_empty() {
+                combined_css.push('\n');
+            }
+            combined_css.push_str(&dom.text_content(style_id));
+        }
+        let stylesheet = StyleSheet::parse(&combined_css);
+        let mut page = Self {
+            base_url: base_url.to_string(),
+            viewport_w,
+            viewport_h,
+            dom,
+            stylesheet,
+            js: JsRuntime::new(),
+            js_engine: String::from("rustic-web-es2023"),
+            js_errors: Vec::new(),
+            external_click_listeners: Vec::new(),
+            images: BTreeMap::new(),
+            layout: LayoutResult::default(),
+            semantic_nodes: Vec::new(),
+            focused: None,
+        };
+        page.recompute();
+        page
+    }
+
+    /// Returns inline `<script>` source strings in document order.
+    pub fn inline_scripts(&self) -> Vec<String> {
+        let mut scripts = Vec::new();
+        for sid in self.dom.find_by_tag("script") {
+            let src = self.dom.text_content(sid);
+            if !src.trim().is_empty() {
+                scripts.push(src);
+            }
+        }
+        scripts
+    }
+
+    /// Executes inline `<script>` elements using the built-in `rustic-web` JS runtime.
+    pub fn exec_inline_scripts<'a>(&mut self, mut fetcher: Option<&mut (dyn JsFetchHandler + 'a)>) {
+        let scripts = self.inline_scripts();
+        for src in scripts {
+            if let Err(err) = self.js.exec_script_with_fetcher(
+                &mut self.dom,
+                &src,
+                fetcher
+                    .as_deref_mut()
+                    .map(|f| f as &mut (dyn JsFetchHandler + 'a)),
+            ) {
+                self.js_errors.push(err.to_string());
+            }
+        }
+        self.recompute();
+    }
+
+    /// Applies typed DOM patches returned by the isolated Ring-3 QuickJS worker.
+    pub fn apply_bridge_result(&mut self, res: &DomBridgeResult) -> bool {
+        if !res.engine.is_empty() {
+            self.js_engine = res.engine.clone();
+        }
+        if let Some(ref err) = res.error {
+            self.js_errors.push(err.clone());
+        }
+        for &lid in &res.listener_ids {
+            if !self.external_click_listeners.contains(&lid) {
+                self.external_click_listeners.push(lid);
+            }
+        }
+        let mutated = apply_dom_ops(&mut self.dom, &res.dom_ops);
+        self.recompute();
+        mutated
+    }
+
+    /// Returns the active JavaScript engine identifier (e.g. `"quickjs-2026-06-04"`).
+    pub fn js_engine_name(&self) -> &str {
+        &self.js_engine
+    }
+
+    /// Returns `true` if the external Ring-3 QuickJS worker registered a click listener on `node_id`.
+    pub fn has_external_click_listener(&self, node_id: NodeId) -> bool {
+        self.external_click_listeners.contains(&node_id)
     }
 
     /// Returns deduplicated resolved URLs referenced by `<img src="...">` elements in document order.

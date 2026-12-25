@@ -225,6 +225,11 @@ pub(super) fn launch_browser_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("js")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Service(String::from("session")),
             ActionMask::READ,
             ConfirmationPolicy::None,

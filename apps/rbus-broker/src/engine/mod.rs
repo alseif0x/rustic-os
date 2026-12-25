@@ -41,6 +41,7 @@ use crate::app_firewall::AppFirewall;
 use crate::audio_client::{AudioBackend, AudioCallError};
 use crate::branch::BranchManager;
 use crate::index::WorkspaceIndex;
+use crate::js_ops::JsJobQueue;
 use crate::llm_client::LlmBackend;
 use crate::mixer::AudioMixer;
 use crate::net_client::{NetBackend, NetCallError};
@@ -203,6 +204,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) app_firewall: AppFirewall,
     pub(crate) sys: SysState,
     pub(crate) pty: PtyManager,
+    pub(crate) js: JsJobQueue,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -245,6 +247,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             app_firewall: AppFirewall::new(),
             sys: SysState::new(),
             pty: PtyManager::new(),
+            js: JsJobQueue::new(),
         }
     }
 
@@ -867,6 +870,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("pty", "resize") => self.exec_pty_resize(caller, req),
             ("pty", "close") => self.exec_pty_close(caller, req),
             ("pty", "info") => self.exec_pty_info(req),
+            ("js", "set_worker_available") => self.exec_js_set_worker_available(caller, req),
+            ("js", "poll_spawn") => self.exec_js_poll_spawn(caller),
+            ("js", "submit_job") => self.exec_js_submit_job(caller, req),
+            ("js", "poll_result") => self.exec_js_poll_result(caller, req),
+            ("js", "claim_job") => self.exec_js_claim_job(req),
+            ("js", "complete_job") => self.exec_js_complete_job(req),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
@@ -907,6 +916,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         Some(Value::Bytes(b)) => b.is_empty(),
                         _ => true,
                     },
+                    ("js", "poll_spawn") => {
+                        payload.get("job_id").and_then(Value::as_u64).unwrap_or(0) == 0
+                    }
+                    ("js", "poll_result") => {
+                        payload.get("ready").and_then(Value::as_bool) != Some(true)
+                    }
                     ("sys", "poll_control") => {
                         payload.get("has_install").and_then(Value::as_bool) == Some(false)
                             && payload
@@ -1161,6 +1176,11 @@ pub(super) fn resolve_scope(
         "pty" => Ok((
             ResourceScope::Service(String::from("pty")),
             String::from("service:pty"),
+            String::new(),
+        )),
+        "js" => Ok((
+            ResourceScope::Service(String::from("js")),
+            String::from("service:js"),
             String::new(),
         )),
         "approval" => Ok((

@@ -95,7 +95,9 @@ pub(super) fn find_text_matches(page: &WebPage, query: &str) -> Vec<(i32, i32, u
     let mut matches = Vec::new();
     for cmd in &page.layout().display_list {
         let (tx, ty, scale, text) = match cmd {
-            DrawCmd::DrawText { x, y, text, .. } => (*x, *y, 1u32, text.as_str()),
+            DrawCmd::DrawText { x, y, text, .. } | DrawCmd::DrawTextMono { x, y, text, .. } => {
+                (*x, *y, 1u32, text.as_str())
+            }
             DrawCmd::DrawTextScaled {
                 x, y, scale, text, ..
             } => (*x, *y, u32::from((*scale).clamp(1, 3)), text.as_str()),
@@ -428,6 +430,23 @@ pub(super) fn encode_browser_scene_v6(
     let mut cmds = Vec::with_capacity(
         page.layout().display_list.len() + matches.len() + tab_titles.len() * 3 + 36,
     );
+    let visible_img_count = page
+        .layout()
+        .display_list
+        .iter()
+        .filter(|cmd| {
+            matches!(
+                cmd,
+                DrawCmd::DrawImage { y, h, .. }
+                    if y.saturating_add(y_offset).saturating_add(*h as i32) > top_chrome as i32
+            )
+        })
+        .count();
+    let per_image_budget = if visible_img_count <= 1 {
+        MAX_INLINE_IMAGE_BYTES
+    } else {
+        (18_432 / visible_img_count).max(2_048)
+    };
     // Paint page background/box commands first, inject Find highlights right before text commands!
     let mut emitted_highlights = false;
     for cmd in &page.layout().display_list {
@@ -435,7 +454,9 @@ pub(super) fn encode_browser_scene_v6(
             && !matches.is_empty()
             && matches!(
                 cmd,
-                DrawCmd::DrawText { .. } | DrawCmd::DrawTextScaled { .. }
+                DrawCmd::DrawText { .. }
+                    | DrawCmd::DrawTextScaled { .. }
+                    | DrawCmd::DrawTextMono { .. }
             )
         {
             emitted_highlights = true;
@@ -462,7 +483,7 @@ pub(super) fn encode_browser_scene_v6(
                 ));
             }
         }
-        if let Some(encoded) = encode_draw_cmd(page, cmd, y_offset, top_chrome) {
+        if let Some(encoded) = encode_draw_cmd(page, cmd, y_offset, top_chrome, per_image_budget) {
             cmds.push(encoded);
         }
     }
@@ -922,7 +943,13 @@ fn encode_semantic_node(
     ]))
 }
 
-fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32, top_chrome: u32) -> Option<Value> {
+fn encode_draw_cmd(
+    page: &WebPage,
+    cmd: &DrawCmd,
+    y_offset: i32,
+    top_chrome: u32,
+    image_budget: usize,
+) -> Option<Value> {
     let chrome_i32 = top_chrome as i32;
     match cmd {
         DrawCmd::FillRect { x, y, w, h, color } => {
@@ -981,6 +1008,22 @@ fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32, top_chrome: u32
                 (String::from("text"), Value::Str(text.clone())),
             ]))
         }
+        DrawCmd::DrawTextMono { x, y, color, text } => {
+            let y0 = y.saturating_add(y_offset);
+            if y0.saturating_add(16) <= chrome_i32 {
+                return None;
+            }
+            Some(Value::Map(vec![
+                (String::from("kind"), Value::Str(String::from("text_mono"))),
+                (String::from("x"), Value::U64(coord_to_u64(*x))),
+                (String::from("y"), Value::U64(coord_to_u64(y0))),
+                (
+                    String::from("color"),
+                    Value::U64(u64::from(color.to_argb_u32())),
+                ),
+                (String::from("text"), Value::Str(text.clone())),
+            ]))
+        }
         DrawCmd::DrawTextScaled {
             x,
             y,
@@ -1010,7 +1053,7 @@ fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32, top_chrome: u32
         }
         DrawCmd::DrawImage { x, y, src, .. } => {
             let img = page.image(src)?;
-            let (out_w, out_h, argb) = fit_image_to_inline_budget(img)?;
+            let (out_w, out_h, argb) = fit_image_to_budget(img, image_budget)?;
             let y0 = y.saturating_add(y_offset);
             let y1 = y0.saturating_add(out_h as i32);
             if y1 <= chrome_i32 {
@@ -1040,14 +1083,22 @@ fn encode_draw_cmd(page: &WebPage, cmd: &DrawCmd, y_offset: i32, top_chrome: u32
 }
 
 /// Scales large decoded images proportionally to fit strictly inside `MAX_INLINE_IMAGE_BYTES`
-/// so real-world Progressive JPEG and PNG photos render smoothly instead of being dropped.
+/// so real-world Progressive JPEG, PNG, WebP, and SVG assets render smoothly instead of being dropped.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn fit_image_to_inline_budget(
     img: &rustic_web::DecodedImage,
+) -> Option<(u32, u32, Vec<u8>)> {
+    fit_image_to_budget(img, MAX_INLINE_IMAGE_BYTES)
+}
+
+pub(super) fn fit_image_to_budget(
+    img: &rustic_web::DecodedImage,
+    budget_bytes: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
     if img.width == 0 || img.height == 0 || img.pixels_argb.is_empty() {
         return None;
     }
-    let max_pixels = MAX_INLINE_IMAGE_BYTES / 4;
+    let max_pixels = (budget_bytes / 4).max(1);
     let total = (img.width as usize).checked_mul(img.height as usize)?;
     if total <= max_pixels {
         let mut argb = Vec::with_capacity(total * 4);

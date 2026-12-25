@@ -9,8 +9,8 @@ mod launchers;
 mod telemetry;
 
 use desktop::{
-    poll_and_launch_gui_app, poll_sys_control, restore_persisted_system_settings, run_autostart,
-    set_usb_mounted_status,
+    poll_and_launch_gui_app, poll_and_spawn_js_workers, poll_sys_control,
+    restore_persisted_system_settings, run_autostart, set_usb_mounted_status,
 };
 use drivers::{
     poll_usb_hotplug, publish_live_hardware_inventory, send_driver_exit, start_audio_driver,
@@ -145,6 +145,8 @@ pub(super) struct DesktopSessionState {
     pub(super) prev_proc_ticks: alloc::collections::BTreeMap<u64, u64>,
     pub(super) last_proc_cpu_pct: alloc::collections::BTreeMap<u64, u64>,
     pub(super) last_unmuted_volume: u64,
+    pub(super) js_worker_available: Option<bool>,
+    pub(super) last_js_probe_tick: u64,
 }
 
 pub(super) enum LaunchOutcome {
@@ -206,6 +208,19 @@ impl RuntimeControl<'_> {
                 Ok(reaped) => return (reaped[0], reaped[1]),
                 Err(abi::Error::NotFound) => return (supervisor::EXIT_KILLED, 0),
                 Err(_) => {
+                    reap_launcher_jobs(self.jobs, self.rbus);
+                    if let Some(vfs_stack) = self.vfs.as_mut()
+                        && let Some(rbus_stack) = self.rbus.as_mut()
+                    {
+                        poll_and_spawn_js_workers(
+                            self.me,
+                            vfs_stack,
+                            rbus_stack,
+                            self.jobs,
+                            self.pending_rbus,
+                            None,
+                        );
+                    }
                     if matches!(
                         runtime::wait_set(&[self.shell_channel_token], 5),
                         Err(abi::Error::Closed)
@@ -799,6 +814,18 @@ pub fn run() -> u64 {
             &mut jobs,
             &pending_rbus,
             &mut desktop_session,
+        );
+    }
+    if let Some(vfs_stack) = vfs.as_mut()
+        && let Some(rbus_stack) = rbus.as_mut()
+    {
+        poll_and_spawn_js_workers(
+            me,
+            vfs_stack,
+            rbus_stack,
+            &mut jobs,
+            &pending_rbus,
+            Some(&mut desktop_session),
         );
     }
     if let Some(vfs_stack) = vfs.as_mut() {

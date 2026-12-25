@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use rustic_rbus::{ActionDesc, ActionMask, ParamDesc, ParamType, SchemaRegistry, ServiceDesc};
 
 use crate::ai_ops::register_m19_schemas;
+use crate::js_ops::register_js_schema;
 use crate::keyring::register_m22_schemas;
 use crate::pty::register_pty_schema;
 use crate::sys_ops::register_sys_schema;
@@ -1214,6 +1215,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     register_m22_schemas(&mut registry);
     register_sys_schema(&mut registry);
     register_pty_schema(&mut registry);
+    register_js_schema(&mut registry);
 
     registry
 }

@@ -4,6 +4,7 @@
 
 mod network;
 mod profile;
+mod quickjs;
 mod scene;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ use rustic_web::{ClickOutcome, HttpMethod, WebPage, parse_url};
 
 use network::*;
 use profile::*;
+use quickjs::{OriginStorageStore, dispatch_quickjs_click};
 use scene::page_window_title;
 pub use scene::{
     encode_browser_scene, encode_page_scene, encode_page_scene_with_toolbar, normalize_role,
@@ -234,6 +236,7 @@ pub struct TabReport {
     pub downloads_saved: usize,
     pub replaced_chars: u64,
     pub final_url: String,
+    pub js_engine: String,
 }
 
 impl TabReport {
@@ -247,7 +250,7 @@ impl TabReport {
             )
         } else if self.downloads_saved > 0 {
             format!(
-                "BROWSER_TAB ok window_id={} vfs_denied={} user_click_ok={} images={} events={} downloads={} replaced={} url={}\r\n",
+                "BROWSER_TAB ok window_id={} vfs_denied={} user_click_ok={} images={} events={} downloads={} replaced={} js={} url={}\r\n",
                 self.window_id,
                 u8::from(self.vfs_denied_ok),
                 u8::from(self.user_click_ok),
@@ -255,17 +258,19 @@ impl TabReport {
                 self.events_handled,
                 self.downloads_saved,
                 self.replaced_chars,
+                self.js_engine,
                 self.final_url
             )
         } else {
             format!(
-                "BROWSER_TAB ok window_id={} vfs_denied={} user_click_ok={} images={} events={} replaced={} url={}\r\n",
+                "BROWSER_TAB ok window_id={} vfs_denied={} user_click_ok={} images={} events={} replaced={} js={} url={}\r\n",
                 self.window_id,
                 u8::from(self.vfs_denied_ok),
                 u8::from(self.user_click_ok),
                 self.images_loaded,
                 self.events_handled,
                 self.replaced_chars,
+                self.js_engine,
                 self.final_url
             )
         }
@@ -321,6 +326,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 downloads_saved: 0,
                 replaced_chars: 0,
                 final_url: config.url.clone(),
+                js_engine: String::from("none"),
             }),
             Err((_, actual)) => Err(TabFailure {
                 stage: "tls_expect",
@@ -359,6 +365,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         .map(|h| load_downloads_log(h, bus))
         .unwrap_or_default();
 
+    let mut origin_storage = OriginStorageStore::default();
     let initial_doc = if is_about_url(&config.url) {
         let html = render_about_page(
             &config.url,
@@ -388,6 +395,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
             client_w,
             page_h,
             config.ip.as_deref(),
+            &mut origin_storage,
             bus,
         )?
     };
@@ -397,6 +405,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         persisted_history,
         persisted_downloads,
         home_dir,
+        origin_storage,
     );
     if !is_about_url(&config.url) {
         browser.record_visit(&config.url, bus);
@@ -423,7 +432,21 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 exit_code: 7,
             });
         };
-        let outcome = {
+        let handled_by_qjs = {
+            let mut storage = core::mem::take(&mut browser.origin_storage);
+            let handled = dispatch_quickjs_click(
+                &mut browser.current_mut().page,
+                target_id,
+                config.ip.as_deref(),
+                &mut storage,
+                bus,
+            );
+            browser.origin_storage = storage;
+            handled
+        };
+        let outcome = if handled_by_qjs {
+            Ok(ClickOutcome::DomUpdated)
+        } else {
             let cur = browser.current_mut();
             let mut bridge = TabFetchBridge {
                 base_url: String::from(cur.page.base_url()),
@@ -449,10 +472,12 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         let hist = browser.recent_history.clone();
         let home = browser.home_dir.clone();
         let mut dls = core::mem::take(&mut browser.downloads);
+        let mut storage = core::mem::take(&mut browser.origin_storage);
         let click_apply = apply_click_outcome(
             outcome,
             browser.current_mut(),
             config.ip.as_deref(),
+            &mut storage,
             bus,
             &mut downloads_saved,
             &bms,
@@ -460,6 +485,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
             &mut dls,
             home.as_deref(),
         );
+        browser.origin_storage = storage;
         browser.downloads = dls;
         if let Err(err) = click_apply {
             close_tab_window(window_id, bus);
@@ -596,12 +622,14 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     let hist = browser.recent_history.clone();
                     let home = browser.home_dir.clone();
                     let mut dls = core::mem::take(&mut browser.downloads);
+                    let mut storage = core::mem::take(&mut browser.origin_storage);
                     let cur = browser.current_mut();
                     let current = String::from(cur.page.base_url());
                     let ok = cur.try_navigate_url(
                         &current,
                         false,
                         config.ip.as_deref(),
+                        &mut storage,
                         bus,
                         &mut downloads_saved,
                         &bms,
@@ -609,6 +637,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         &mut dls,
                         home.as_deref(),
                     );
+                    browser.origin_storage = storage;
                     browser.downloads = dls;
                     ok
                 }
@@ -757,6 +786,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                         cw,
                                         ph,
                                         config.ip.as_deref(),
+                                        &mut browser.origin_storage,
                                         bus,
                                     )
                                     .ok()
@@ -793,10 +823,12 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
                         let mut dls = core::mem::take(&mut browser.downloads);
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let ok = browser.current_mut().try_navigate_url(
                             "about:home",
                             true,
                             config.ip.as_deref(),
+                            &mut storage,
                             bus,
                             &mut downloads_saved,
                             &bms,
@@ -804,6 +836,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             &mut dls,
                             home.as_deref(),
                         );
+                        browser.origin_storage = storage;
                         browser.downloads = dls;
                         ok
                     }
@@ -822,10 +855,12 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             let hist = browser.recent_history.clone();
                             let home = browser.home_dir.clone();
                             let mut dls = core::mem::take(&mut browser.downloads);
+                            let mut storage = core::mem::take(&mut browser.origin_storage);
                             let ok = browser.current_mut().try_navigate_url(
                                 "about:downloads",
                                 true,
                                 config.ip.as_deref(),
+                                &mut storage,
                                 bus,
                                 &mut downloads_saved,
                                 &bms,
@@ -833,6 +868,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 &mut dls,
                                 home.as_deref(),
                             );
+                            browser.origin_storage = storage;
                             browser.downloads = dls;
                             ok
                         } else if let Ok((dest, len)) =
@@ -892,6 +928,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
                         let mut dls = core::mem::take(&mut browser.downloads);
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let cur = browser.current_mut();
                         let ok = if let Some(prev_url) = cur.history_back.pop() {
                             let cur_url = String::from(cur.page.base_url());
@@ -899,6 +936,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 &prev_url,
                                 false,
                                 config.ip.as_deref(),
+                                &mut storage,
                                 bus,
                                 &mut downloads_saved,
                                 &bms,
@@ -915,6 +953,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         } else {
                             false
                         };
+                        browser.origin_storage = storage;
                         browser.downloads = dls;
                         ok
                     }
@@ -923,6 +962,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
                         let mut dls = core::mem::take(&mut browser.downloads);
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let cur = browser.current_mut();
                         let ok = if let Some(next_url) = cur.history_forward.pop() {
                             let cur_url = String::from(cur.page.base_url());
@@ -930,6 +970,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 &next_url,
                                 false,
                                 config.ip.as_deref(),
+                                &mut storage,
                                 bus,
                                 &mut downloads_saved,
                                 &bms,
@@ -946,6 +987,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         } else {
                             false
                         };
+                        browser.origin_storage = storage;
                         browser.downloads = dls;
                         ok
                     }
@@ -954,12 +996,14 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
                         let mut dls = core::mem::take(&mut browser.downloads);
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let cur = browser.current_mut();
                         let current = String::from(cur.page.base_url());
                         let ok = cur.try_navigate_url(
                             &current,
                             false,
                             config.ip.as_deref(),
+                            &mut storage,
                             bus,
                             &mut downloads_saved,
                             &bms,
@@ -967,6 +1011,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             &mut dls,
                             home.as_deref(),
                         );
+                        browser.origin_storage = storage;
                         browser.downloads = dls;
                         ok
                     }
@@ -981,11 +1026,13 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
                         let mut dls = core::mem::take(&mut browser.downloads);
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let target = browser.current().url_input.clone();
                         let ok = browser.current_mut().try_navigate_url(
                             &target,
                             true,
                             config.ip.as_deref(),
+                            &mut storage,
                             bus,
                             &mut downloads_saved,
                             &bms,
@@ -993,6 +1040,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             &mut dls,
                             home.as_deref(),
                         );
+                        browser.origin_storage = storage;
                         browser.downloads = dls;
                         if ok {
                             browser.record_visit(&target, bus);
@@ -1004,9 +1052,18 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
                         let mut dls = core::mem::take(&mut browser.downloads);
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let cur = browser.current_mut();
                         cur.url_focused = false;
-                        let click_res = {
+                        let click_res = if dispatch_quickjs_click(
+                            &mut cur.page,
+                            node_id as usize,
+                            config.ip.as_deref(),
+                            &mut storage,
+                            bus,
+                        ) {
+                            Ok(ClickOutcome::DomUpdated)
+                        } else {
                             let mut bridge = TabFetchBridge {
                                 base_url: String::from(cur.page.base_url()),
                                 ip: config.ip.clone(),
@@ -1026,6 +1083,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 outcome,
                                 cur,
                                 config.ip.as_deref(),
+                                &mut storage,
                                 bus,
                                 &mut downloads_saved,
                                 &bms,
@@ -1033,16 +1091,19 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 &mut dls,
                                 home.as_deref(),
                             ) {
+                                browser.origin_storage = storage;
                                 browser.downloads = dls;
                                 close_tab_window(window_id, bus);
                                 return Err(err);
                             }
+                            browser.origin_storage = storage;
                             browser.downloads = dls;
                             if let Some(u) = navigated_url {
                                 browser.record_visit(&u, bus);
                             }
                             true
                         } else {
+                            browser.origin_storage = storage;
                             browser.downloads = dls;
                             false
                         }
@@ -1064,6 +1125,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();
                         let mut dls = core::mem::take(&mut browser.downloads);
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let cur = browser.current_mut();
                         if !arg.trim().is_empty() {
                             cur.url_input = String::from(arg.trim());
@@ -1073,6 +1135,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             &target,
                             true,
                             config.ip.as_deref(),
+                            &mut storage,
                             bus,
                             &mut downloads_saved,
                             &bms,
@@ -1080,20 +1143,23 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             &mut dls,
                             home.as_deref(),
                         );
+                        browser.origin_storage = storage;
                         browser.downloads = dls;
                         if ok {
                             browser.record_visit(&target, bus);
                         }
                         ok
                     } else {
+                        let mut storage = core::mem::take(&mut browser.origin_storage);
                         let cur = browser.current_mut();
                         cur.url_focused = false;
-                        if let Ok(sub) = cur.page.submit_form(node_id as usize) {
+                        let ok = if let Ok(sub) = cur.page.submit_form(node_id as usize) {
                             match dispatch_submission(
                                 &sub,
                                 cur.client_w,
                                 cur.page_h(),
                                 config.ip.as_deref(),
+                                &mut storage,
                                 bus,
                             ) {
                                 Ok(doc) => {
@@ -1101,13 +1167,16 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                     true
                                 }
                                 Err(err) => {
+                                    browser.origin_storage = storage;
                                     close_tab_window(window_id, bus);
                                     return Err(err);
                                 }
                             }
                         } else {
                             false
-                        }
+                        };
+                        browser.origin_storage = storage;
+                        ok
                     }
                 }
                 _ => false,
@@ -1144,5 +1213,6 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         downloads_saved,
         replaced_chars,
         final_url: browser.current().page.base_url().to_string(),
+        js_engine: String::from(browser.current().page.js_engine_name()),
     })
 }

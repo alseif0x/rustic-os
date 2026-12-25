@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "quickjs.h"
+#include "rustic_qjs_dom.h"
 
 static JSValue js_print(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
@@ -195,6 +196,13 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
         printf("QuickJS %s (RusticOS Ring-3 W^X interpreter, zero JIT)\n", CONFIG_VERSION);
         return 0;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--dom-bridge") == 0) {
+        uint64_t job_id = (uint64_t)strtoull(argv[2], NULL, 10);
+        if (job_id == 0u) {
+            return 1;
+        }
+        return run_dom_bridge_job(job_id);
     }
 
     const char *eval_expr = NULL;
