@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Standalone external standard-Rust (`wasm32-wasip1`) application for RusticOS.
+//! Compiles completely outside the RusticOS monorepo with zero OS crate dependencies.
+
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let tag = args.get(1).map(String::as_str).unwrap_or("default");
+    let user = env::var("USER").unwrap_or_else(|_| String::from("guest"));
+
+    let out_path = "/work/__APP_NAME___out.txt";
+    let mut persisted = false;
+    if let Ok(mut f) = fs::File::create(out_path) {
+        let msg = format!("__APP_NAME__ wasm32-wasip1 tag={tag} user={user}\n");
+        if f.write_all(msg.as_bytes()).is_ok() {
+            let mut back = String::new();
+            if let Ok(mut r) = fs::File::open(out_path)
+                && r.read_to_string(&mut back).is_ok()
+                && back.contains(tag)
+            {
+                persisted = true;
+            }
+        }
+    }
+
+    let sum: f64 = (1..=4).map(|n| f64::from(n).sqrt()).sum();
+    println!(
+        "RUSTIC_SDK_WASM_OK app=__APP_NAME__ argc={} tag={} user={} persisted={} sum={:.2}",
+        args.len(),
+        tag,
+        user,
+        u8::from(persisted),
+        sum,
+    );
+}

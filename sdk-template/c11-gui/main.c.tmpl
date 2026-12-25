@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Standalone external freestanding C11 GUI + Audio application for RusticOS Ring-3. */
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <rustic_ui.h>
+
+#define CANVAS_W 96u
+#define CANVAS_H 64u
+#define CANVAS_SCALE 4u
+#define CLIENT_W (CANVAS_W * CANVAS_SCALE)
+#define CLIENT_H (CANVAS_H * CANVAS_SCALE)
+#define NODE_PULSE 2u
+#define NODE_QUIT 3u
+
+static uint8_t g_rgba[CANVAS_W * CANVAS_H * 4u];
+
+static void render_frame(uint32_t frame) {
+    for (uint32_t y = 0u; y < CANVAS_H; ++y) {
+        for (uint32_t x = 0u; x < CANVAS_W; ++x) {
+            double wave = sin((double)(x + frame * 3u) * 0.14) + cos((double)(y + frame) * 0.16);
+            uint8_t r = (uint8_t)(80.0 + 70.0 * (wave * 0.5 + 0.5));
+            uint8_t g = (uint8_t)(120.0 + 90.0 * ((double)y / (double)CANVAS_H));
+            uint8_t b = (uint8_t)(200.0 - 70.0 * ((double)x / (double)CANVAS_W));
+            size_t idx = ((size_t)y * CANVAS_W + (size_t)x) * 4u;
+            g_rgba[idx + 0u] = r;
+            g_rgba[idx + 1u] = g;
+            g_rgba[idx + 2u] = b;
+            g_rgba[idx + 3u] = 255u;
+        }
+    }
+}
+
+int main(void) {
+    int64_t wid = rustic_ui_open("__APP_TITLE__", 240u, 140u, CANVAS_W, CANVAS_H, CANVAS_SCALE);
+    if (wid < 0) {
+        fprintf(stderr, "__APP_NAME__: failed to open desktop window\n");
+        return 1;
+    }
+    const struct rustic_ui_button btns[2] = {
+        {NODE_PULSE, 16u, CLIENT_H - 46u, 110u, 34u, "btn_pulse", "PULSE"},
+        {NODE_QUIT, 140u, CLIENT_H - 46u, 110u, 34u, "btn_quit", "QUIT"},
+    };
+    (void)rustic_ui_set_buttons((uint64_t)wid, "__APP_TITLE__", CLIENT_W, CLIENT_H, btns, 2u);
+
+    uint32_t frame = 0u;
+    render_frame(frame);
+    (void)rustic_ui_present_rgba((uint64_t)wid, g_rgba, CANVAS_W, CANVAS_H, CANVAS_SCALE);
+
+    int running = 1;
+    while (running) {
+        uint32_t node_id = 0u;
+        char arg[32];
+        arg[0] = '\0';
+        int ev = rustic_ui_poll_event_ex((uint64_t)wid, &node_id, arg, sizeof(arg));
+        if (ev == RUSTIC_UI_EVENT_CLOSE) {
+            running = 0;
+        } else if (ev == RUSTIC_UI_EVENT_CLICK) {
+            if (node_id == NODE_PULSE) {
+                frame += 6u;
+                (void)rustic_audio_tone(520u + (frame % 240u), 60u);
+                render_frame(frame);
+                (void)rustic_ui_present_rgba((uint64_t)wid, g_rgba, CANVAS_W, CANVAS_H, CANVAS_SCALE);
+            } else if (node_id == NODE_QUIT) {
+                running = 0;
+            }
+        } else if (ev == RUSTIC_UI_EVENT_KEY && (strcmp(arg, "q") == 0 || strcmp(arg, "Escape") == 0)) {
+            running = 0;
+        }
+        rustic_sleep_ticks(3u);
+    }
+
+    (void)rustic_ui_close((uint64_t)wid);
+    printf("RUSTIC_SDK_C11_GUI_OK app=__APP_NAME__ frames=%u\n", frame);
+    return 0;
+}
