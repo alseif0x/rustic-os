@@ -852,6 +852,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("session", "create_user") => self.exec_session_create_user(req, tick),
             ("session", "delete_user") => self.exec_session_delete_user(req),
             ("session", "verify_admin") => self.exec_session_verify_admin(req),
+            ("session", "get_profile") => self.exec_session_get_profile(),
+            ("session", "set_profile") => self.exec_session_set_profile(req),
             ("sys", "hw_info") => self.exec_sys_hw_info(),
             ("sys", "install_start") => self.exec_sys_install_start(req),
             ("sys", "install_status") => self.exec_sys_install_status(),

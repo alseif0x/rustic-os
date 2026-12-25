@@ -2,7 +2,7 @@
 
 # RusticOS Architecture v2
 
-Status: **Architecture v2 baseline (`M0`–`M46`) shipped and published as Release [`v1.3`](https://github.com/alseif0x/rustic-os/releases/tag/v1.3) on `main` (`d5f8e20`, 2026-12-24).** The next-generation **`v1.4` → `v2.0` (`M47`–`M64`)** master plan is defined in **[ROADMAP-V2.md](ROADMAP-V2.md)**; Stage 2 Servo integration remains gated by [SERVO-READINESS.md](SERVO-READINESS.md).
+Status: **RusticOS `v2.0` complete (`M0`–`M64`, 2026-12-25).** All six Architecture v2 pillars plus the full **`v1.4` → `v2.0`** roadmap ([ROADMAP-V2.md](ROADMAP-V2.md)) are implemented and verified live in `-smp 2` UEFI QEMU + VNC; Stage 2 Servo integration remains cleanly gated by [SERVO-READINESS.md](SERVO-READINESS.md).
 
 ## Why Architecture v2
 

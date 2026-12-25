@@ -176,9 +176,21 @@ pub fn cmd_session(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             );
+            let theme = resp
+                .payload
+                .get("theme")
+                .and_then(Value::as_str)
+                .unwrap_or("dark");
+            let keymap = resp
+                .payload
+                .get("keymap")
+                .and_then(Value::as_str)
+                .unwrap_or("us");
             out.extend_from_slice(
-                format!("session login ok user={user} home={home} vault_unlocked={vault}\n")
-                    .as_bytes(),
+                format!(
+                    "session login ok user={user} home={home} vault_unlocked={vault} theme={theme} keymap={keymap}\n"
+                )
+                .as_bytes(),
             );
             Ok(())
         }
@@ -256,8 +268,90 @@ pub fn cmd_session(
             }
             Ok(())
         }
+        "profile" => {
+            let (action, call_args) = if rest.is_empty() {
+                ("get_profile", Vec::new())
+            } else {
+                let mut pairs = Vec::new();
+                for tok in rest {
+                    let Some((k, v)) = tok.split_once('=') else {
+                        return Err(String::from(
+                            "usage: session profile [theme=<dark|light>] [keymap=<us|es>] [volume=<0..100>]",
+                        ));
+                    };
+                    match k {
+                        "theme" | "keymap" => {
+                            pairs.push((String::from(k), Value::Str(String::from(v))));
+                        }
+                        "volume" => {
+                            let n = v
+                                .parse::<u64>()
+                                .map_err(|_| String::from("session profile: invalid volume"))?;
+                            pairs.push((String::from("volume"), Value::U64(n)));
+                        }
+                        _ => {
+                            return Err(format!("session profile: unknown field '{k}'"));
+                        }
+                    }
+                }
+                ("set_profile", pairs)
+            };
+            let req = CallRequest {
+                service: String::from("session"),
+                action: String::from(action),
+                resource: String::from("service:session"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("session profile: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("session profile: {}", err_detail(&resp, err)));
+            }
+            let user = resp
+                .payload
+                .get("user")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            let theme = resp
+                .payload
+                .get("theme")
+                .and_then(Value::as_str)
+                .unwrap_or("dark");
+            let keymap = resp
+                .payload
+                .get("keymap")
+                .and_then(Value::as_str)
+                .unwrap_or("us");
+            let vol = resp
+                .payload
+                .get("volume")
+                .and_then(Value::as_u64)
+                .unwrap_or(80);
+            let enc = u8::from(
+                resp.payload
+                    .get("encrypted_mirror")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let keys = resp
+                .payload
+                .get("keyring_entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.extend_from_slice(
+                format!(
+                    "profile user={user} theme={theme} keymap={keymap} volume={vol} encrypted_mirror={enc} keyring_entries={keys}\n"
+                )
+                .as_bytes(),
+            );
+            Ok(())
+        }
         _ => Err(format!(
-            "session: unknown subcommand '{sub}' (use status|lock|unlock|login|logout|users)"
+            "session: unknown subcommand '{sub}' (use status|lock|unlock|login|logout|users|profile)"
         )),
     }
 }
