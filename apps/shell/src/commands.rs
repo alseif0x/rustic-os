@@ -708,6 +708,10 @@ fn execute_stage(
             crate::m58_cmds::cmd_hwdiag(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "inspector" => {
+            crate::m63_cmds::cmd_inspector(args, rbus, out)?;
+            Ok(false)
+        }
         name @ ("wasm" | "run") => {
             if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
                 return Err(format!(

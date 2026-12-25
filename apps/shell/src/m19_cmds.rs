@@ -524,7 +524,7 @@ pub fn cmd_workflow(
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: workflow <add-rule|del-rule|list|events|run-plan> ...",
+            "usage: workflow <add-rule|del-rule|list|events|run-plan|define|defs|run|runs> ...",
         ));
     };
     let rest = &args[1..];
@@ -729,6 +729,10 @@ pub fn cmd_workflow(
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
+        "define" => crate::m63_cmds::cmd_workflow_define(cwd, rest, rbus, out),
+        "defs" => crate::m63_cmds::cmd_workflow_defs(rbus, out),
+        "run" => crate::m63_cmds::cmd_workflow_run(rest, rbus, out),
+        "runs" => crate::m63_cmds::cmd_workflow_runs(rbus, out),
         _ => Err(format!("workflow: unknown subcommand '{sub}'")),
     }
 }

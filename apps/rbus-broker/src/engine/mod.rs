@@ -364,6 +364,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &self.fs
     }
 
+    /// Returns `true` if no network backend is attached (host tests / offline mode).
+    #[cfg(test)]
+    pub fn net_is_none(&self) -> bool {
+        self.net.is_none()
+    }
+
     /// Borrows the in-memory append-only [`AuditLog`].
     pub fn audit_log(&self) -> &AuditLog {
         &self.audit
@@ -909,6 +915,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("workflow", "list") => self.exec_workflow_list(),
             ("workflow", "events") => self.exec_workflow_events(),
             ("workflow", "run_plan") => self.exec_workflow_run_plan(caller, &raw_path, req, tick),
+            ("workflow", "define") => self.exec_workflow_define(caller, req, tick),
+            ("workflow", "defs") => self.exec_workflow_defs(),
+            ("workflow", "run") => self.exec_workflow_run(caller, req, tick),
+            ("workflow", "runs") => self.exec_workflow_runs(),
             ("mission", "create") => self.exec_mission_create(caller, req, tick),
             ("mission", "list") => self.exec_mission_list(),
             ("mission", "step") => self.exec_mission_step(caller, req, tick),

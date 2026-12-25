@@ -59,6 +59,7 @@ members = [
     "apps/editor-gui",
     "apps/viewer",
     "apps/launcher",
+    "apps/rbus-inspector",
     "tools/xtask",
     "tools/mkfs",
 ]

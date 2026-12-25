@@ -165,6 +165,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-viewer",
             "-p",
             "rustic-launcher",
+            "-p",
+            "rustic-rbus-inspector",
             "--features",
             "native",
             "--target",

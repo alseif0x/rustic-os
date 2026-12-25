@@ -56,6 +56,7 @@ STANDALONE_APPS = (
     "editor-gui",
     "viewer",
     "launcher",
+    "rbus-inspector",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

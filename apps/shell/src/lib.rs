@@ -17,6 +17,7 @@ pub mod m4_cmds;
 pub mod m58_cmds;
 pub mod m5_cmds;
 pub mod m61_cmds;
+pub mod m63_cmds;
 pub mod parser;
 pub mod rbus_cmds;
 

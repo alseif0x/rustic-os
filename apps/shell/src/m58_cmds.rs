@@ -266,6 +266,8 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  grant / grants / revoke      Manage scoped ADR-0002 capability grants\n",
         "  approvals / approve / deny   Review and decide ConfirmationPolicy::Required tickets\n",
         "  mission <create|list|step|diff|merge|rollback>  CoW mission sandboxes & budgets\n",
+        "  workflow <define|defs|run|runs|add-rule|list|events>  Deterministic offline workflows\n",
+        "  inspector                    Launch Live RBus Inspector GUI app\n",
         "  audit [limit]                Inspect append-only RBus audit log\n",
         "  net <info|load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",

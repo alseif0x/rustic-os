@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Declarative event triggers and bounded multi-step workflow plans (`workflow` service).
+//! Declarative event triggers, bounded multi-step branch plans, and reusable
+//! deterministic offline Rustic Workflows (`workflow` service, M19 + M63).
 //!
-//! Enables AI-native automation rules ("when a file lands under `/work/inbox`, stage a
-//! review task in a CoW branch") and bounded multi-step tool chains executed strictly
-//! inside an isolated sandbox branch without bypassing `ADR-0002` human merge approval.
+//! Workflows execute 100% offline with zero AI / zero network inside isolated M61 CoW
+//! Mission Sandboxes (`mission/<id>`), never bypassing `ADR-0002` human merge review,
+//! and can also be invoked as verified deterministic tools by AI agents.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -14,9 +15,13 @@ use crate::branch::{path_within_scope, validate_branch_name};
 
 /// Maximum declarative trigger rules active concurrently.
 pub const MAX_WORKFLOW_RULES: usize = 16;
+/// Maximum reusable named deterministic workflow definitions retained.
+pub const MAX_WORKFLOW_DEFS: usize = 16;
+/// Maximum deterministic workflow run history entries retained.
+pub const MAX_WORKFLOW_RUNS: usize = 32;
 /// Maximum recent trigger/plan events retained in the broker ring.
 pub const MAX_WORKFLOW_EVENTS: usize = 64;
-/// Hard ceiling on steps executed in a single `workflow.run_plan` call.
+/// Hard ceiling on steps executed in a single `workflow.run_plan` or `workflow.run` call.
 pub const MAX_PLAN_STEPS: usize = 16;
 
 /// Declarative action executed when a watched path prefix is modified.
@@ -67,12 +72,41 @@ pub struct WorkflowEvent {
     pub tick: u64,
 }
 
-/// One typed step inside a bounded `workflow.run_plan` execution.
+/// Reusable deterministic offline workflow definition (M63).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowDef {
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+    pub steps: Vec<PlanStep>,
+    pub owner: SubjectId,
+    pub created_tick: u64,
+    pub run_count: u64,
+}
+
+/// Immutable history record of one executed offline deterministic workflow run (M63).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRunRecord {
+    pub run_id: u64,
+    pub name: String,
+    pub mission_id: u64,
+    pub branch: String,
+    pub status: String,
+    pub steps_executed: u64,
+    pub changes: u64,
+    pub detail: String,
+    pub tick: u64,
+}
+
+/// One typed deterministic step inside a bounded workflow plan or reusable definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanStep {
     IndexSearch { query: String },
     BranchRead { path: String },
     BranchWrite { path: String, content: String },
+    BranchDelete { path: String },
+    AssertContains { path: String, needle: String },
+    SnapCreate { name: String },
     BranchDiff,
 }
 
@@ -122,6 +156,41 @@ pub fn parse_plan_steps(raw_steps: &[Value], max_steps: usize) -> Result<Vec<Pla
                     content: String::from(content),
                 });
             }
+            "branch.delete" | "delete" => {
+                let raw = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or(RBusError::Invalid)?;
+                let path = normalize_workspace_path(raw).map_err(|_| RBusError::Invalid)?;
+                parsed.push(PlanStep::BranchDelete { path });
+            }
+            "assert_contains" | "assert" => {
+                let raw = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or(RBusError::Invalid)?;
+                let path = normalize_workspace_path(raw).map_err(|_| RBusError::Invalid)?;
+                let needle = item
+                    .get("needle")
+                    .or_else(|| item.get("contains"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(RBusError::Invalid)?;
+                parsed.push(PlanStep::AssertContains {
+                    path,
+                    needle: String::from(needle),
+                });
+            }
+            "snap.create" | "snapshot" => {
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or(RBusError::Invalid)?;
+                validate_branch_name(name)?;
+                parsed.push(PlanStep::SnapCreate {
+                    name: String::from(name),
+                });
+            }
             "branch.diff" | "diff" => parsed.push(PlanStep::BranchDiff),
             _ => return Err(RBusError::Invalid),
         }
@@ -129,20 +198,26 @@ pub fn parse_plan_steps(raw_steps: &[Value], max_steps: usize) -> Result<Vec<Pla
     Ok(parsed)
 }
 
-/// Bounded workflow rule & event manager owned by `BrokerEngine`.
+/// Bounded workflow rule, reusable definition, run history, and event manager owned by `BrokerEngine`.
 #[derive(Default)]
 pub struct WorkflowManager {
     rules: Vec<TriggerRule>,
+    defs: Vec<WorkflowDef>,
+    runs: Vec<WorkflowRunRecord>,
     events: Vec<WorkflowEvent>,
     next_event_seq: u64,
+    next_run_id: u64,
 }
 
 impl WorkflowManager {
     pub const fn new() -> Self {
         Self {
             rules: Vec::new(),
+            defs: Vec::new(),
+            runs: Vec::new(),
             events: Vec::new(),
             next_event_seq: 1,
+            next_run_id: 1,
         }
     }
 
@@ -202,6 +277,96 @@ impl WorkflowManager {
         }
         self.rules.remove(idx);
         Ok(())
+    }
+
+    /// Registers or replaces a reusable deterministic offline workflow definition.
+    pub fn define_workflow(
+        &mut self,
+        name: &str,
+        description: &str,
+        scope_prefix: &str,
+        steps: Vec<PlanStep>,
+        owner: SubjectId,
+        tick: u64,
+    ) -> Result<&WorkflowDef, RBusError> {
+        validate_branch_name(name)?;
+        let scope = normalize_workspace_path(scope_prefix).map_err(|_| RBusError::Invalid)?;
+        if scope == "/vault" || scope.starts_with("/vault/") {
+            return Err(RBusError::Denied);
+        }
+        if steps.is_empty() || steps.len() > MAX_PLAN_STEPS {
+            return Err(RBusError::Invalid);
+        }
+        if let Some(pos) = self.defs.iter().position(|d| d.name == name) {
+            self.defs.remove(pos);
+        } else if self.defs.len() >= MAX_WORKFLOW_DEFS {
+            return Err(RBusError::Full);
+        }
+        let desc: String = description
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        self.defs.push(WorkflowDef {
+            name: String::from(name),
+            description: desc,
+            scope,
+            steps,
+            owner,
+            created_tick: tick,
+            run_count: 0,
+        });
+        Ok(self.defs.last().expect("just pushed"))
+    }
+
+    pub fn get_def(&self, name: &str) -> Option<&WorkflowDef> {
+        self.defs.iter().find(|d| d.name == name)
+    }
+
+    pub fn bump_def_runs(&mut self, name: &str) {
+        if let Some(d) = self.defs.iter_mut().find(|d| d.name == name) {
+            d.run_count = d.run_count.saturating_add(1);
+        }
+    }
+
+    pub fn defs(&self) -> &[WorkflowDef] {
+        &self.defs
+    }
+
+    pub fn runs(&self) -> &[WorkflowRunRecord] {
+        &self.runs
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_run(
+        &mut self,
+        name: &str,
+        mission_id: u64,
+        branch: &str,
+        status: &str,
+        steps_executed: u64,
+        changes: u64,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        if self.runs.len() >= MAX_WORKFLOW_RUNS {
+            self.runs.remove(0);
+        }
+        let run_id = self.next_run_id;
+        self.next_run_id = self.next_run_id.saturating_add(1);
+        self.runs.push(WorkflowRunRecord {
+            run_id,
+            name: String::from(name),
+            mission_id,
+            branch: String::from(branch),
+            status: String::from(status),
+            steps_executed,
+            changes,
+            detail: String::from(detail),
+            tick,
+        });
+        run_id
     }
 
     pub fn rules(&self) -> &[TriggerRule] {
@@ -278,47 +443,66 @@ mod tests {
 
     #[test]
     fn trigger_rules_match_prefix_reject_vault_and_parse_bounded_plans() {
-        let mut wf = WorkflowManager::new();
+        let mut mgr = WorkflowManager::new();
         assert_eq!(
-            wf.add_rule("bad", "/vault", TriggerAction::Log, None, ADMIN),
-            Err(RBusError::Denied)
+            mgr.add_rule("bad", "/vault", TriggerAction::Log, None, ADMIN)
+                .unwrap_err(),
+            RBusError::Denied
         );
-        wf.add_rule(
+        mgr.add_rule(
             "inbox-watch",
             "/work/inbox",
             TriggerAction::StageSummary,
-            Some("inbox-auto"),
+            Some("review-1"),
             ADMIN,
         )
         .unwrap();
 
-        assert!(wf.on_file_written("/work/other.txt", 10, 50).is_empty());
-        let fired = wf.on_file_written("/work/inbox/report.txt", 42, 60);
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].0, "inbox-watch");
-        assert_eq!(wf.events().len(), 1);
-        assert_eq!(wf.rules()[0].trigger_count, 1);
+        assert!(mgr.on_file_written("/work/other.txt", 10, 5).is_empty());
+        let matched = mgr.on_file_written("/work/inbox/note.txt", 42, 6);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].0, "inbox-watch");
+        assert_eq!(mgr.rules()[0].trigger_count, 1);
+        assert_eq!(mgr.events().len(), 1);
 
-        let steps = vec![
-            Value::Map(vec![
-                (String::from("op"), Value::Str(String::from("index.search"))),
-                (String::from("query"), Value::Str(String::from("report"))),
-            ]),
-            Value::Map(vec![
-                (String::from("op"), Value::Str(String::from("branch.write"))),
-                (
-                    String::from("path"),
-                    Value::Str(String::from("/work/summary.txt")),
-                ),
-                (String::from("content"), Value::Str(String::from("done\n"))),
-            ]),
-            Value::Map(vec![(
-                String::from("op"),
-                Value::Str(String::from("branch.diff")),
-            )]),
-        ];
-        assert_eq!(parse_plan_steps(&steps, 2), Err(RBusError::Invalid));
-        let parsed = parse_plan_steps(&steps, 4).unwrap();
-        assert_eq!(parsed.len(), 3);
+        let steps = parse_plan_steps(
+            &[
+                Value::Map(vec![
+                    (String::from("op"), Value::Str(String::from("search"))),
+                    (String::from("query"), Value::Str(String::from("rust"))),
+                ]),
+                Value::Map(vec![
+                    (String::from("op"), Value::Str(String::from("write"))),
+                    (
+                        String::from("path"),
+                        Value::Str(String::from("/work/out.md")),
+                    ),
+                    (String::from("content"), Value::Str(String::from("summary"))),
+                ]),
+                Value::Map(vec![
+                    (String::from("op"), Value::Str(String::from("assert"))),
+                    (
+                        String::from("path"),
+                        Value::Str(String::from("/work/out.md")),
+                    ),
+                    (String::from("needle"), Value::Str(String::from("summary"))),
+                ]),
+                Value::Map(vec![
+                    (String::from("op"), Value::Str(String::from("snapshot"))),
+                    (String::from("name"), Value::Str(String::from("wf-chk-1"))),
+                ]),
+                Value::Map(vec![(String::from("op"), Value::Str(String::from("diff")))]),
+            ],
+            8,
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 5);
+        assert!(parse_plan_steps(&[], 8).is_err());
+
+        let def = mgr
+            .define_workflow("daily-audit", "Offline check", "/work", steps, ADMIN, 9)
+            .unwrap();
+        assert_eq!(def.name, "daily-audit");
+        assert_eq!(def.steps.len(), 5);
     }
 }
