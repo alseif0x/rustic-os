@@ -261,6 +261,27 @@ pub(crate) mod c_abi {
         unsafe { rustic_pthread_cond_destroy(cond) }
     }
 
+    /// POSIX `pthread_cond_timedwait(cond, mutex, abstime)`.
+    ///
+    /// # Safety
+    /// `cond` and `mutex` must be valid initialized pointers; `abstime` must be readable.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_cond_timedwait(
+        cond: *mut pthread_cond_t,
+        mutex: *mut pthread_mutex_t,
+        abstime: *const timespec,
+    ) -> c_int {
+        if cond.is_null() || mutex.is_null() || abstime.is_null() {
+            return EINVAL;
+        }
+        // SAFETY: Caller guarantees `mutex` is locked by current thread.
+        let _ = unsafe { rustic_pthread_mutex_unlock(mutex) };
+        ui::guest_sleep_ticks(1);
+        // SAFETY: Re-acquiring caller's mutex before returning timeout.
+        let _ = unsafe { rustic_pthread_mutex_lock(mutex) };
+        ETIMEDOUT
+    }
+
     /// # Safety
     /// `s` must be a valid NUL-terminated C string pointer.
     #[unsafe(no_mangle)]

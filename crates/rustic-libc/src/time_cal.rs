@@ -6,9 +6,9 @@ use alloc::format;
 
 use crate::{c_char, c_int, c_long, size_t};
 
-/// C11 `struct tm` layout matching `<time.h>`.
+/// C11/POSIX `struct tm` layout matching `<time.h>` (including BSD/GNU `tm_gmtoff`/`tm_zone`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tm {
     pub tm_sec: c_int,
     pub tm_min: c_int,
@@ -19,7 +19,29 @@ pub struct Tm {
     pub tm_wday: c_int,
     pub tm_yday: c_int,
     pub tm_isdst: c_int,
+    pub tm_gmtoff: c_long,
+    pub tm_zone: *const c_char,
 }
+
+impl Default for Tm {
+    fn default() -> Self {
+        Self {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 0,
+            tm_mon: 0,
+            tm_year: 0,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: 0,
+            tm_gmtoff: 0,
+            tm_zone: core::ptr::null(),
+        }
+    }
+}
+
+static UTC_ZONE: [c_char; 4] = [b'U' as c_char, b'T' as c_char, b'C' as c_char, 0];
 
 /// POSIX `struct timeval` layout matching `<sys/time.h>`.
 #[repr(C)]
@@ -65,6 +87,8 @@ pub fn unix_to_tm(secs: i64) -> Tm {
         tm_wday: wday,
         tm_yday: yday,
         tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: UTC_ZONE.as_ptr(),
     }
 }
 
@@ -222,6 +246,8 @@ mod c_exports {
         tm_wday: 4,
         tm_yday: 0,
         tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: UTC_ZONE.as_ptr(),
     }));
 
     #[unsafe(no_mangle)]

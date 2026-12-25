@@ -39,6 +39,8 @@ double round(double x);
 float roundf(float x);
 double rint(double x);
 double nearbyint(double x);
+long lrint(double x);
+long long llrint(double x);
 double sqrt(double x);
 float sqrtf(float x);
 double fmod(double x, double y);
