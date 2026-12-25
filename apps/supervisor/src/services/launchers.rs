@@ -1346,7 +1346,7 @@ pub(super) fn dispatch_desktop_app_launch(
                     pending_rbus,
                     LauncherSpec {
                         elf_path: "/bin/approvals.elf",
-                        args: "win_x=180 win_y=72 win_w=600 win_h=430",
+                        args: "win_x=140 win_y=56 win_w=740 win_h=470",
                         grants: &[],
                         admin_rbus: true,
                     },

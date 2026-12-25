@@ -9,6 +9,7 @@ use rustic_rbus::{ActionDesc, ActionMask, ParamDesc, ParamType, SchemaRegistry, 
 use crate::ai_ops::register_m19_schemas;
 use crate::js_ops::register_js_schema;
 use crate::keyring::register_m22_schemas;
+use crate::mission_ops::register_mission_schema;
 use crate::pty::register_pty_schema;
 use crate::sys_ops::register_sys_schema;
 
@@ -1230,6 +1231,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     register_sys_schema(&mut registry);
     register_pty_schema(&mut registry);
     register_js_schema(&mut registry);
+    register_mission_schema(&mut registry);
 
     registry
 }
