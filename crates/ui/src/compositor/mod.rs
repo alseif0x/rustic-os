@@ -13,6 +13,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::color::Color;
+use crate::font::TextStats;
+use crate::glyph_atlas::{AtlasStats, FontFamily, TypographyEngine};
 use crate::input::{CURSOR_H, CURSOR_W, DeadKey, Keymap, Modifiers, PointerState, draw_cursor};
 use crate::semantic::{NodeId, Role, SemanticTree, WindowId};
 use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
@@ -23,6 +25,7 @@ use render::{days_in_month, render_window_into};
 #[derive(Clone, Debug)]
 pub struct Desktop {
     surface: Surface,
+    typography: TypographyEngine,
     windows: Vec<Window>,
     next_window_id: WindowId,
     damage: DamageTracker,
@@ -56,6 +59,7 @@ impl Desktop {
         damage.mark_dirty(surface.bounds());
         Self {
             surface,
+            typography: TypographyEngine::new(),
             windows: Vec::new(),
             next_window_id: 1,
             damage,
@@ -80,6 +84,37 @@ impl Desktop {
             cal_month: 12,
             cal_day: 24,
         }
+    }
+
+    /// Returns live system-wide TrueType glyph atlas telemetry.
+    pub fn typography_stats(&self) -> AtlasStats {
+        self.typography.stats()
+    }
+
+    /// Measures `(width, height)` in pixels of single-line UI chrome text (`FontFamily::Sans`).
+    pub fn measure_ui_text(&self, text: &str) -> (u32, u32) {
+        self.typography.measure_text(
+            FontFamily::Sans,
+            crate::glyph_atlas::DEFAULT_UI_FONT_PX,
+            text,
+        )
+    }
+
+    /// Renders app scene text onto an offscreen client `surface` using the shared LRU glyph atlas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_scene_text(
+        &mut self,
+        surface: &mut Surface,
+        family: FontFamily,
+        px_size: u32,
+        x: i32,
+        y: i32,
+        color: Color,
+        text: &str,
+        clip: Option<Rect>,
+    ) -> TextStats {
+        self.typography
+            .draw_text(surface, family, px_size, x, y, color, text, clip)
     }
 
     /// Returns whether the centered `Alt+Tab` window switcher HUD is currently visible.
@@ -878,7 +913,7 @@ impl Desktop {
         self.surface.clear(self.theme.desktop_bg());
         for win in &self.windows {
             if win.visible {
-                render_window_into(&mut self.surface, win, 0, 0);
+                render_window_into(&mut self.surface, &mut self.typography, win, 0, 0);
             }
         }
         self.render_notifications();
@@ -939,6 +974,7 @@ impl Desktop {
         let win = &self.windows[win_pos];
         render_window_into(
             &mut isolated,
+            &mut self.typography,
             win,
             requested_rect.x.saturating_neg(),
             requested_rect.y.saturating_neg(),

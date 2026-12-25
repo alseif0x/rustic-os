@@ -149,6 +149,16 @@ fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
     ])
 }
 
+fn cmd_mono_text(x: u64, y: u64, color: u64, text: &str) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("text_mono"))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("color"), Value::U64(color)),
+        (String::from("text"), Value::Str(String::from(text))),
+    ])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_btn(
     nodes: &mut Vec<Value>,
@@ -611,7 +621,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             &["focus", "click"],
             &[],
         ));
-        cmds.push(cmd_text(
+        cmds.push(cmd_mono_text(
             14,
             ry + 2,
             pal.gutter,
@@ -621,14 +631,14 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         // Emit per-token syntax-highlighted draw commands!
         let spans = tokenize_line(lang, &drawn_line);
         if spans.is_empty() {
-            cmds.push(cmd_text(52, ry + 2, pal.text, &drawn_line));
+            cmds.push(cmd_mono_text(52, ry + 2, pal.text, &drawn_line));
         } else {
             let mut col_chars = 0u64;
             for span in spans {
                 let slice = &drawn_line[span.start..span.end];
                 let col_px = 52 + col_chars * 8;
                 let color = token_color(span.kind, pal.is_light);
-                cmds.push(cmd_text(col_px, ry + 2, color, slice));
+                cmds.push(cmd_mono_text(col_px, ry + 2, color, slice));
                 col_chars += slice.chars().count() as u64;
             }
         }
@@ -653,7 +663,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 16,
                 hl_color,
             ));
-            cmds.push(cmd_text(52 + col * 8, ry + 2, 0xFF0F_172A, matched));
+            cmds.push(cmd_mono_text(52 + col * 8, ry + 2, 0xFF0F_172A, matched));
         }
     }
 

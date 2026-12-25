@@ -3,8 +3,9 @@
 //! font parser and supersampled anti-aliased scanline rasterizer.
 //!
 //! Parses standard SFNT tables (`head`, `maxp`, `hhea`, `hmtx`, `cmap` format 4,
-//! `loca` short/long, and `glyf` simple outlines with quadratic Bézier curves),
-//! flattens contours into line segments, and computes 4×4 supersampled alpha
+//! `loca` short/long, `glyf` simple + recursive composite outlines with quadratic
+//! Bézier curves, and optional `kern` format 0 pair kerning), flattens contours
+//! into line segments, and computes 4×4 supersampled non-zero-winding alpha
 //! coverage bitmaps at arbitrary pixel sizes with automatic fallback to the
 //! built-in multi-script Unicode rasterizer for uncovered codepoints.
 
@@ -20,8 +21,16 @@ const SFNT_SCALER_TRUE: u32 = 0x7472_7565; // 'true'
 const MAX_GLYPHS: usize = 65_535;
 const MAX_CONTOURS: usize = 128;
 const MAX_POINTS: usize = 2048;
+const MAX_COMPOSITE_DEPTH: u8 = 4;
 const BEZIER_STEPS: i32 = 6;
 const SUBSAMPLES: i32 = 4;
+
+const COMP_ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+const COMP_ARGS_ARE_XY_VALUES: u16 = 0x0002;
+const COMP_WE_HAVE_A_SCALE: u16 = 0x0008;
+const COMP_MORE_COMPONENTS: u16 = 0x0020;
+const COMP_WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
+const COMP_WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 
 /// Errors returned while parsing an untrusted SFNT TrueType font buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +62,7 @@ pub struct TtfFont<'a> {
     hmtx: TableRange,
     loca: TableRange,
     glyf: TableRange,
+    kern_pairs: Option<(TableRange, u16)>,
 }
 
 /// Rasterized alpha-coverage glyph bitmap (`0..=255` per pixel).
@@ -103,6 +113,7 @@ impl<'a> TtfFont<'a> {
         let mut cmap = None;
         let mut loca = None;
         let mut glyf = None;
+        let mut kern = None;
 
         for i in 0..num_tables {
             let rec = 12 + i * 16;
@@ -124,6 +135,7 @@ impl<'a> TtfFont<'a> {
                 b"cmap" => cmap = Some(range),
                 b"loca" => loca = Some(range),
                 b"glyf" => glyf = Some(range),
+                b"kern" => kern = Some(range),
                 _ => {}
             }
         }
@@ -156,6 +168,7 @@ impl<'a> TtfFont<'a> {
         let num_hmetrics = read_u16(data, hhea.offset + 34)?;
 
         let cmap_subtable = find_cmap_format4(data, cmap)?;
+        let kern_pairs = kern.and_then(|k| find_kern_format0(data, k));
 
         Ok(Self {
             data,
@@ -169,6 +182,7 @@ impl<'a> TtfFont<'a> {
             hmtx,
             loca,
             glyf,
+            kern_pairs,
         })
     }
 
@@ -184,13 +198,91 @@ impl<'a> TtfFont<'a> {
 
     /// Returns scaled baseline ascent in pixels for `px_size`.
     pub fn scaled_ascent(&self, px_size: u32) -> i32 {
-        scale_unit(i32::from(self.ascent), px_size, self.units_per_em)
+        scale_unit_round(i32::from(self.ascent), px_size, self.units_per_em)
     }
 
     /// Returns scaled line height in pixels for `px_size`.
     pub fn line_height(&self, px_size: u32) -> u32 {
         let span = i32::from(self.ascent) - i32::from(self.descent);
-        scale_unit(span.max(1), px_size, self.units_per_em).max(1) as u32
+        scale_unit_round(span.max(1), px_size, self.units_per_em).max(1) as u32
+    }
+
+    /// Returns the number of parsed horizontal `kern` format-0 pairs.
+    pub const fn kern_pair_count(&self) -> u16 {
+        match self.kern_pairs {
+            Some((_, count)) => count,
+            None => 0,
+        }
+    }
+
+    /// Looks up the horizontal kerning adjustment in font design units for `(left_gid, right_gid)`.
+    pub fn kerning(&self, left_gid: u16, right_gid: u16) -> i16 {
+        let Some((range, count)) = self.kern_pairs else {
+            return 0;
+        };
+        let target = (u32::from(left_gid) << 16) | u32::from(right_gid);
+        let mut lo = 0usize;
+        let mut hi = usize::from(count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = range.offset + mid * 6;
+            let Ok(key) = read_u32(self.data, off) else {
+                return 0;
+            };
+            match key.cmp(&target) {
+                core::cmp::Ordering::Equal => {
+                    return read_i16(self.data, off + 4).unwrap_or(0);
+                }
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        0
+    }
+
+    /// Returns horizontal kerning in rounded pixels for `(left_gid, right_gid)` at `px_size`.
+    pub fn scaled_kerning(&self, left_gid: u16, right_gid: u16, px_size: u32) -> i32 {
+        let k = self.kerning(left_gid, right_gid);
+        if k == 0 {
+            return 0;
+        }
+        scale_unit_round(i32::from(k), px_size, self.units_per_em)
+    }
+
+    /// Returns rounded horizontal advance width in pixels for `gid` at `px_size`.
+    pub fn advance_px(&self, gid: u16, px_size: u32) -> i32 {
+        let px_size = px_size.clamp(6, 96);
+        scale_unit_round(
+            i32::from(self.advance_width(gid)),
+            px_size,
+            self.units_per_em,
+        )
+        .max(1)
+    }
+
+    /// Measures `(width, height)` in pixels for single-line UTF-8 `text` at `px_size`.
+    pub fn measure_text(&self, px_size: u32, text: &str) -> (u32, u32) {
+        let px_size = px_size.clamp(6, 96);
+        let mut pen_x = 0i32;
+        let mut prev_gid: Option<u16> = None;
+        for ch in text.chars() {
+            if matches!(ch, '\r' | '\n' | '\0') {
+                continue;
+            }
+            let gid = self.glyph_id(ch);
+            if gid == 0 && ch != ' ' {
+                prev_gid = None;
+                let scale = (px_size / GLYPH_HEIGHT).clamp(1, 3);
+                pen_x = pen_x.saturating_add((crate::font::GLYPH_WIDTH * scale) as i32);
+                continue;
+            }
+            if let Some(prev) = prev_gid {
+                pen_x = pen_x.saturating_add(self.scaled_kerning(prev, gid, px_size));
+            }
+            pen_x = pen_x.saturating_add(self.advance_px(gid, px_size));
+            prev_gid = Some(gid);
+        }
+        (pen_x.max(0) as u32, self.line_height(px_size))
     }
 
     /// Maps a Unicode scalar `ch` via `cmap` format 4 to a glyph ID (`0` if missing).
@@ -276,31 +368,140 @@ impl<'a> TtfFont<'a> {
         Some((self.glyf.offset + start, end - start))
     }
 
-    /// Rasterizes glyph `gid` at `px_size` using 4×4 supersampled scanline coverage.
-    pub fn rasterize(&self, gid: u16, px_size: u32) -> Option<RasterizedGlyph> {
-        let px_size = px_size.clamp(6, 96);
-        let advance = scale_unit(
-            i32::from(self.advance_width(gid)),
-            px_size,
-            self.units_per_em,
-        )
-        .max(1);
+    fn collect_glyph_contours(
+        &self,
+        gid: u16,
+        depth: u8,
+        out: &mut Vec<Vec<OutlinePoint>>,
+    ) -> Option<()> {
+        if depth > MAX_COMPOSITE_DEPTH {
+            return None;
+        }
         let (g_off, g_len) = self.glyph_byte_range(gid)?;
         if g_len == 0 {
-            return Some(RasterizedGlyph {
-                width: 0,
-                height: 0,
-                bearing_x: 0,
-                bearing_y: 0,
-                advance,
-                alpha: Vec::new(),
-            });
+            return Some(());
         }
         if g_len < 10 {
             return None;
         }
         let num_contours = read_i16(self.data, g_off).ok()?;
-        if num_contours <= 0 || (num_contours as usize) > MAX_CONTOURS {
+        if num_contours > 0 {
+            let n = num_contours as usize;
+            if n > MAX_CONTOURS || out.len() + n > MAX_CONTOURS {
+                return None;
+            }
+            let parsed = parse_simple_glyph(self.data, g_off, g_len, n)?;
+            out.extend(parsed);
+            return Some(());
+        }
+        if num_contours == 0 {
+            return Some(());
+        }
+
+        // Composite glyph (`num_contours < 0`): iterate component records with affine transforms.
+        let end = g_off + g_len;
+        let mut pos = g_off + 10;
+        for _ in 0..32 {
+            if pos + 4 > end {
+                return None;
+            }
+            let flags = read_u16(self.data, pos).ok()?;
+            let child_gid = read_u16(self.data, pos + 2).ok()?;
+            pos += 4;
+
+            let (arg1, arg2): (i32, i32) = if (flags & COMP_ARG_1_AND_2_ARE_WORDS) != 0 {
+                if pos + 4 > end {
+                    return None;
+                }
+                let a1 = i32::from(read_i16(self.data, pos).ok()?);
+                let a2 = i32::from(read_i16(self.data, pos + 2).ok()?);
+                pos += 4;
+                (a1, a2)
+            } else {
+                if pos + 2 > end {
+                    return None;
+                }
+                let a1 = i32::from(self.data[pos] as i8);
+                let a2 = i32::from(self.data[pos + 1] as i8);
+                pos += 2;
+                (a1, a2)
+            };
+
+            let (dx, dy) = if (flags & COMP_ARGS_ARE_XY_VALUES) != 0 {
+                (arg1, arg2)
+            } else {
+                (0, 0)
+            };
+
+            // 2.14 fixed-point affine matrix (16384 == 1.0).
+            let (m00, m01, m10, m11): (i32, i32, i32, i32) = if (flags & COMP_WE_HAVE_A_SCALE) != 0
+            {
+                if pos + 2 > end {
+                    return None;
+                }
+                let s = i32::from(read_i16(self.data, pos).ok()?);
+                pos += 2;
+                (s, 0, 0, s)
+            } else if (flags & COMP_WE_HAVE_AN_X_AND_Y_SCALE) != 0 {
+                if pos + 4 > end {
+                    return None;
+                }
+                let sx = i32::from(read_i16(self.data, pos).ok()?);
+                let sy = i32::from(read_i16(self.data, pos + 2).ok()?);
+                pos += 4;
+                (sx, 0, 0, sy)
+            } else if (flags & COMP_WE_HAVE_A_TWO_BY_TWO) != 0 {
+                if pos + 8 > end {
+                    return None;
+                }
+                let a = i32::from(read_i16(self.data, pos).ok()?);
+                let b = i32::from(read_i16(self.data, pos + 2).ok()?);
+                let c = i32::from(read_i16(self.data, pos + 4).ok()?);
+                let d = i32::from(read_i16(self.data, pos + 6).ok()?);
+                pos += 8;
+                (a, b, c, d)
+            } else {
+                (16_384, 0, 0, 16_384)
+            };
+
+            let mut child_contours = Vec::new();
+            self.collect_glyph_contours(child_gid, depth + 1, &mut child_contours)?;
+            let is_identity = m00 == 16_384 && m01 == 0 && m10 == 0 && m11 == 16_384;
+            for contour in &mut child_contours {
+                for pt in contour.iter_mut() {
+                    if is_identity {
+                        pt.x = pt.x.saturating_add(dx);
+                        pt.y = pt.y.saturating_add(dy);
+                    } else {
+                        let ox = i64::from(pt.x);
+                        let oy = i64::from(pt.y);
+                        let nx = ((ox * i64::from(m00) + oy * i64::from(m10)) >> 14) as i32;
+                        let ny = ((ox * i64::from(m01) + oy * i64::from(m11)) >> 14) as i32;
+                        pt.x = nx.saturating_add(dx);
+                        pt.y = ny.saturating_add(dy);
+                    }
+                }
+            }
+            if out.len() + child_contours.len() > MAX_CONTOURS {
+                return None;
+            }
+            out.extend(child_contours);
+
+            if (flags & COMP_MORE_COMPONENTS) == 0 {
+                break;
+            }
+        }
+        Some(())
+    }
+
+    /// Rasterizes glyph `gid` at `px_size` using 4×4 supersampled non-zero-winding scanline
+    /// coverage, supporting both simple and recursive composite (`glyf`) outlines.
+    pub fn rasterize(&self, gid: u16, px_size: u32) -> Option<RasterizedGlyph> {
+        let px_size = px_size.clamp(6, 96);
+        let advance = self.advance_px(gid, px_size);
+        let mut contours = Vec::new();
+        self.collect_glyph_contours(gid, 0, &mut contours)?;
+        if contours.is_empty() {
             return Some(RasterizedGlyph {
                 width: 0,
                 height: 0,
@@ -310,37 +511,55 @@ impl<'a> TtfFont<'a> {
                 alpha: Vec::new(),
             });
         }
-        let x_min = read_i16(self.data, g_off + 2).ok()?;
-        let y_min = read_i16(self.data, g_off + 4).ok()?;
-        let x_max = read_i16(self.data, g_off + 6).ok()?;
-        let y_max = read_i16(self.data, g_off + 8).ok()?;
 
-        let contours = parse_simple_glyph(self.data, g_off, g_len, num_contours as usize)?;
+        let mut x_min = i32::MAX;
+        let mut y_min = i32::MAX;
+        let mut x_max = i32::MIN;
+        let mut y_max = i32::MIN;
+        for contour in &contours {
+            for pt in contour {
+                x_min = x_min.min(pt.x);
+                y_min = y_min.min(pt.y);
+                x_max = x_max.max(pt.x);
+                y_max = y_max.max(pt.y);
+            }
+        }
+        if x_min > x_max || y_min > y_max {
+            return Some(RasterizedGlyph {
+                width: 0,
+                height: 0,
+                bearing_x: 0,
+                bearing_y: 0,
+                advance,
+                alpha: Vec::new(),
+            });
+        }
+
         let mut edges = Vec::new();
         for contour in &contours {
             flatten_contour(contour, &mut edges, px_size, self.units_per_em);
         }
 
-        let px_x0 = scale_unit_floor(i32::from(x_min), px_size, self.units_per_em);
-        let px_x1 = scale_unit_ceil(i32::from(x_max), px_size, self.units_per_em);
-        let px_y0 = scale_unit_floor(i32::from(y_min), px_size, self.units_per_em);
-        let px_y1 = scale_unit_ceil(i32::from(y_max), px_size, self.units_per_em);
+        let px_x0 = scale_unit_floor(x_min, px_size, self.units_per_em);
+        let px_x1 = scale_unit_ceil(x_max, px_size, self.units_per_em);
+        let px_y0 = scale_unit_floor(y_min, px_size, self.units_per_em);
+        let px_y1 = scale_unit_ceil(y_max, px_size, self.units_per_em);
         let width = (px_x1 - px_x0).clamp(1, 128) as u32;
         let height = (px_y1 - px_y0).clamp(1, 128) as u32;
         let mut alpha = vec![0u8; (width * height) as usize];
 
-        let mut intersections = Vec::new();
+        let mut crossings: Vec<(i32, i8)> = Vec::new();
         for py in 0..height {
             // Glyph Y increases upward; surface Y increases downward from `px_y1`.
             let top_y_sub = (px_y1 - py as i32) * SUBSAMPLES;
             for sy in 0..SUBSAMPLES {
                 let sample_y = top_y_sub - sy - 1;
-                intersections.clear();
+                crossings.clear();
                 for e in &edges {
-                    let (y_lo, y_hi) = if e.y0 < e.y1 {
-                        (e.y0, e.y1)
+                    let (y_lo, y_hi, dir) = if e.y0 < e.y1 {
+                        (e.y0, e.y1, 1i8)
                     } else {
-                        (e.y1, e.y0)
+                        (e.y1, e.y0, -1i8)
                     };
                     if sample_y < y_lo || sample_y >= y_hi {
                         continue;
@@ -349,29 +568,44 @@ impl<'a> TtfFont<'a> {
                     let dx = i64::from(e.x1 - e.x0);
                     let num = i64::from(sample_y - e.y0) * dx;
                     let ix = e.x0 + (num / dy) as i32;
-                    intersections.push(ix);
+                    crossings.push((ix, dir));
                 }
-                intersections.sort_unstable();
-                let mut idx = 0;
-                while idx + 1 < intersections.len() {
-                    let span_x0 = intersections[idx];
-                    let span_x1 = intersections[idx + 1];
-                    for px in 0..width {
-                        let base_x_sub = (px_x0 + px as i32) * SUBSAMPLES;
-                        let mut hits = 0u8;
-                        for sx in 0..SUBSAMPLES {
-                            let sample_x = base_x_sub + sx;
-                            if sample_x >= span_x0 && sample_x < span_x1 {
-                                hits += 1;
+                crossings.sort_unstable_by_key(|&(ix, _)| ix);
+
+                // Non-zero winding fill rule (official TrueType winding rule, cleanly handles
+                // both counter-clockwise holes and overlapping composite glyph strokes).
+                let mut winding: i32 = 0;
+                let mut span_start: Option<i32> = None;
+                for &(ix, dir) in &crossings {
+                    let prev_nonzero = winding != 0;
+                    winding += i32::from(dir);
+                    let now_nonzero = winding != 0;
+                    if !prev_nonzero && now_nonzero {
+                        span_start = Some(ix);
+                    } else if prev_nonzero
+                        && !now_nonzero
+                        && let Some(span_x0) = span_start.take()
+                    {
+                        let span_x1 = ix;
+                        if span_x1 <= span_x0 {
+                            continue;
+                        }
+                        let col_start = ((span_x0.div_euclid(SUBSAMPLES)) - px_x0)
+                            .clamp(0, width as i32) as u32;
+                        let col_end = (((span_x1 + SUBSAMPLES - 1).div_euclid(SUBSAMPLES)) - px_x0)
+                            .clamp(0, width as i32) as u32;
+                        for px in col_start..col_end {
+                            let base_x_sub = (px_x0 + px as i32) * SUBSAMPLES;
+                            let hi = (base_x_sub + SUBSAMPLES).min(span_x1);
+                            let lo = base_x_sub.max(span_x0);
+                            if hi > lo {
+                                let hits = (hi - lo) as u16;
+                                let slot = (py * width + px) as usize;
+                                let add = hits * 16;
+                                alpha[slot] = (u16::from(alpha[slot]) + add).min(255) as u8;
                             }
                         }
-                        if hits > 0 {
-                            let slot = (py * width + px) as usize;
-                            let add = u16::from(hits) * 16;
-                            alpha[slot] = (u16::from(alpha[slot]) + add).min(255) as u8;
-                        }
                     }
-                    idx += 2;
                 }
             }
         }
@@ -402,12 +636,14 @@ pub fn draw_ttf_text(
 ) -> u32 {
     let baseline_y = y.saturating_add(font.scaled_ascent(px_size));
     let mut pen_x = x;
+    let mut prev_gid: Option<u16> = None;
     let mut drawn = 0u32;
     let mut single = [0u8; 4];
 
     for ch in text.chars() {
         let gid = font.glyph_id(ch);
         if gid == 0 && ch != ' ' {
+            prev_gid = None;
             let s = ch.encode_utf8(&mut single);
             let fallback_y = baseline_y.saturating_sub(GLYPH_HEIGHT as i32 - 3);
             let _ = draw_text_aa(surface, pen_x, fallback_y, color, s, 1, clip);
@@ -415,31 +651,51 @@ pub fn draw_ttf_text(
             drawn += 1;
             continue;
         }
+        if let Some(prev) = prev_gid {
+            pen_x = pen_x.saturating_add(font.scaled_kerning(prev, gid, px_size));
+        }
         let Some(glyph) = font.rasterize(gid, px_size) else {
+            prev_gid = None;
             pen_x = pen_x.saturating_add((px_size / 2).max(4) as i32);
             continue;
         };
-        let gx0 = pen_x.saturating_add(glyph.bearing_x);
-        let gy0 = baseline_y.saturating_sub(glyph.bearing_y);
-        for row in 0..glyph.height {
-            let py = gy0.saturating_add(row as i32);
-            for col in 0..glyph.width {
-                let a = glyph.alpha[(row * glyph.width + col) as usize];
-                if a == 0 {
-                    continue;
-                }
-                let px = gx0.saturating_add(col as i32);
-                if clip.is_some_and(|c| !c.contains_point(px, py)) {
-                    continue;
-                }
-                let scaled_alpha = ((u16::from(color.a) * u16::from(a)) / 255) as u8;
-                surface.set_pixel(px, py, Color::rgba(color.r, color.g, color.b, scaled_alpha));
-            }
-        }
+        blit_alpha_glyph(surface, pen_x, baseline_y, &glyph, color, clip);
         pen_x = pen_x.saturating_add(glyph.advance);
+        prev_gid = Some(gid);
         drawn += 1;
     }
     drawn
+}
+
+/// Alpha-blends a pre-rasterized [`RasterizedGlyph`] onto `surface` at `(pen_x, baseline_y)`.
+pub(crate) fn blit_alpha_glyph(
+    surface: &mut Surface,
+    pen_x: i32,
+    baseline_y: i32,
+    glyph: &RasterizedGlyph,
+    color: Color,
+    clip: Option<Rect>,
+) {
+    if glyph.width == 0 || glyph.height == 0 || glyph.alpha.is_empty() {
+        return;
+    }
+    let gx0 = pen_x.saturating_add(glyph.bearing_x);
+    let gy0 = baseline_y.saturating_sub(glyph.bearing_y);
+    for row in 0..glyph.height {
+        let py = gy0.saturating_add(row as i32);
+        for col in 0..glyph.width {
+            let a = glyph.alpha[(row * glyph.width + col) as usize];
+            if a == 0 {
+                continue;
+            }
+            let px = gx0.saturating_add(col as i32);
+            if clip.is_some_and(|c| !c.contains_point(px, py)) {
+                continue;
+            }
+            let scaled_alpha = ((u16::from(color.a) * u16::from(a)) / 255) as u8;
+            surface.set_pixel(px, py, Color::rgba(color.r, color.g, color.b, scaled_alpha));
+        }
+    }
 }
 
 /// Builds a compact, standards-compliant SFNT TrueType font binary containing real
@@ -978,8 +1234,56 @@ fn find_cmap_format4(data: &[u8], cmap: TableRange) -> Result<TableRange, TtfErr
     Err(TtfError::UnsupportedFormat)
 }
 
-fn scale_unit(value: i32, px_size: u32, units_per_em: u16) -> i32 {
-    ((i64::from(value) * i64::from(px_size)) / i64::from(units_per_em)) as i32
+fn find_kern_format0(data: &[u8], kern: TableRange) -> Option<(TableRange, u16)> {
+    if kern.length < 12 {
+        return None;
+    }
+    let version = read_u16(data, kern.offset).ok()?;
+    if version != 0 {
+        return None;
+    }
+    let n_tables = usize::from(read_u16(data, kern.offset + 2).ok()?);
+    let end = kern.offset + kern.length;
+    let mut pos = kern.offset + 4;
+    for _ in 0..n_tables {
+        if pos + 6 > end {
+            break;
+        }
+        let _sub_ver = read_u16(data, pos).ok()?;
+        let sub_len = usize::from(read_u16(data, pos + 2).ok()?);
+        let coverage = read_u16(data, pos + 4).ok()?;
+        let fmt = coverage >> 8;
+        let is_horizontal = (coverage & 0x01) != 0;
+        if fmt == 0 && is_horizontal && pos + 14 <= end {
+            let n_pairs = read_u16(data, pos + 6).ok()?;
+            let pairs_off = pos + 14;
+            let pairs_len = usize::from(n_pairs).checked_mul(6)?;
+            if pairs_off.checked_add(pairs_len)? <= end {
+                return Some((
+                    TableRange {
+                        offset: pairs_off,
+                        length: pairs_len,
+                    },
+                    n_pairs,
+                ));
+            }
+        }
+        if sub_len < 6 {
+            break;
+        }
+        pos = pos.checked_add(sub_len)?;
+    }
+    None
+}
+
+fn scale_unit_round(value: i32, px_size: u32, units_per_em: u16) -> i32 {
+    let num = i64::from(value) * i64::from(px_size);
+    let den = i64::from(units_per_em);
+    if num >= 0 {
+        ((num + den / 2) / den) as i32
+    } else {
+        ((num - den / 2) / den) as i32
+    }
 }
 
 fn scale_unit_floor(value: i32, px_size: u32, units_per_em: u16) -> i32 {
