@@ -1,0 +1,972 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compositor `ui.*` and human-in-the-loop `approval.*` broker unit tests.
+
+use super::mock_fs::MockFs;
+use super::tests_core::{ADMIN, AGENT, seeded_engine};
+use super::*;
+use crate::ui_client::{UiNode, UiSceneCmd};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use rustic_rbus::{ActionMask, AutonomyMode, ConfirmationPolicy, GrantIssuePayload, ResourceScope};
+
+pub(super) struct MockUi {
+    windows: Vec<crate::ui_client::UiWindowSummary>,
+    trees: BTreeMap<u32, Vec<UiNode>>,
+    events: BTreeMap<u32, Vec<(u32, String, String)>>,
+    launches: Vec<String>,
+    clipboard: String,
+    keymap_mode: u8,
+    next_id: u32,
+    blits: u64,
+}
+
+impl MockUi {
+    pub(super) fn new() -> Self {
+        Self {
+            windows: Vec::new(),
+            trees: BTreeMap::new(),
+            events: BTreeMap::new(),
+            launches: Vec::new(),
+            clipboard: String::new(),
+            keymap_mode: 0,
+            next_id: 1,
+            blits: 1,
+        }
+    }
+}
+
+impl UiBackend for MockUi {
+    fn info(&mut self) -> Result<crate::ui_client::UiInfo, UiCallError> {
+        Ok(crate::ui_client::UiInfo {
+            width: 1024,
+            height: 768,
+            bpp: 32,
+            gop: true,
+            gpu_accel: false,
+            windows: self.windows.len() as u64,
+            blits: self.blits,
+        })
+    }
+
+    fn list_windows(&mut self) -> Result<Vec<crate::ui_client::UiWindowSummary>, UiCallError> {
+        Ok(self.windows.clone())
+    }
+
+    fn open_window(
+        &mut self,
+        owner_pid: u64,
+        title: &str,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<u32, UiCallError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        for win in &mut self.windows {
+            win.active = false;
+        }
+        self.windows.push(crate::ui_client::UiWindowSummary {
+            id,
+            owner_pid,
+            title: String::from(title),
+            x,
+            y,
+            w,
+            h,
+            active: true,
+            visible: true,
+        });
+        self.blits += 1;
+        Ok(id)
+    }
+
+    fn activate_window(&mut self, window_id: u32) -> Result<(), UiCallError> {
+        if !self.windows.iter().any(|w| w.id == window_id) {
+            return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+        }
+        for win in &mut self.windows {
+            win.active = win.id == window_id;
+        }
+        Ok(())
+    }
+
+    fn close_window(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+    ) -> Result<(), UiCallError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == window_id)
+            .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+        if !is_admin && self.windows[pos].owner_pid != caller_pid {
+            return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+        }
+        self.windows.remove(pos);
+        self.trees.remove(&window_id);
+        self.events.remove(&window_id);
+        Ok(())
+    }
+
+    fn set_scene(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        nodes: &[UiNode],
+        _cmds: &[UiSceneCmd],
+    ) -> Result<crate::ui_client::UiSceneResult, UiCallError> {
+        let win = self
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+        if !is_admin && win.owner_pid != caller_pid {
+            return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+        }
+        self.trees.insert(window_id, nodes.to_vec());
+        self.blits += 1;
+        Ok(crate::ui_client::UiSceneResult {
+            replaced_chars: 0,
+            blits: self.blits,
+        })
+    }
+
+    fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError> {
+        if !self.windows.iter().any(|w| w.id == window_id) {
+            return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+        }
+        Ok(self.trees.get(&window_id).cloned().unwrap_or_default())
+    }
+
+    fn dispatch_action(
+        &mut self,
+        window_id: u32,
+        node_id: u32,
+        action: &str,
+        arg: &str,
+    ) -> Result<u64, UiCallError> {
+        if !self.windows.iter().any(|w| w.id == window_id) {
+            return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+        }
+        let q = self.events.entry(window_id).or_default();
+        q.push((node_id, String::from(action), String::from(arg)));
+        Ok(q.len() as u64)
+    }
+
+    fn poll_event(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+    ) -> Result<crate::ui_client::UiEvent, UiCallError> {
+        let win = self
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+        if !is_admin && win.owner_pid != caller_pid {
+            return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+        }
+        if let Some(q) = self.events.get_mut(&window_id)
+            && !q.is_empty()
+        {
+            let (node_id, action, arg) = q.remove(0);
+            return Ok(crate::ui_client::UiEvent {
+                has_event: true,
+                node_id,
+                action,
+                arg,
+            });
+        }
+        Ok(crate::ui_client::UiEvent {
+            has_event: false,
+            node_id: 0,
+            action: String::new(),
+            arg: String::new(),
+        })
+    }
+
+    fn capture(
+        &mut self,
+        window_id: u32,
+        auth_x: i32,
+        auth_y: i32,
+        auth_w: u32,
+        auth_h: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<crate::ui_client::UiCapture, UiCallError> {
+        let win = self
+            .windows
+            .iter()
+            .find(|win| win.id == window_id)
+            .ok_or(UiCallError::new(RBusError::NotFound, "window_not_found"))?;
+        if w == 0 || h == 0 {
+            return Err(UiCallError::new(RBusError::Denied, "capture_out_of_bounds"));
+        }
+        let inside_win = auth_x >= win.x
+            && auth_y >= win.y
+            && auth_x + auth_w as i32 <= win.x + win.w as i32
+            && auth_y + auth_h as i32 <= win.y + win.h as i32;
+        let inside_auth = x >= auth_x
+            && y >= auth_y
+            && x + w as i32 <= auth_x + auth_w as i32
+            && y + h as i32 <= auth_y + auth_h as i32;
+        if !inside_win || !inside_auth {
+            return Err(UiCallError::new(RBusError::Denied, "capture_unauthorized"));
+        }
+        Ok(crate::ui_client::UiCapture {
+            width: w,
+            height: h,
+            hash: 0xABCD_1234,
+            non_bg_pixels: 256,
+            distinct_colors: 4,
+        })
+    }
+
+    fn cursor(&mut self) -> Result<crate::ui_client::CursorInfo, UiCallError> {
+        Ok(crate::ui_client::CursorInfo {
+            x: 320,
+            y: 240,
+            left_down: true,
+            visible: true,
+            input_devices: 2,
+            events_received: 17,
+        })
+    }
+
+    fn resize_window(&mut self, window_id: u32, w: u32, h: u32) -> Result<(u32, u32), UiCallError> {
+        let win = self
+            .windows
+            .iter_mut()
+            .find(|win| win.id == window_id)
+            .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+        win.w = w.clamp(160, 1024);
+        win.h = h.clamp(100, 744);
+        self.blits += 1;
+        Ok((win.w, win.h))
+    }
+
+    fn poll_launch(&mut self) -> Result<Option<String>, UiCallError> {
+        if self.launches.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(self.launches.remove(0)))
+        }
+    }
+
+    fn clipboard_set(&mut self, text: &str) -> Result<u64, UiCallError> {
+        self.clipboard = String::from(text);
+        Ok(self.clipboard.len() as u64)
+    }
+
+    fn clipboard_get(&mut self) -> Result<String, UiCallError> {
+        Ok(self.clipboard.clone())
+    }
+
+    fn present_surface(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        _scale: u32,
+        argb_bytes: &[u8],
+    ) -> Result<u64, UiCallError> {
+        let win = self
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .ok_or(UiCallError::new(RBusError::NotFound, "not_found"))?;
+        if !is_admin && win.owner_pid != caller_pid {
+            return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+        }
+        let stride = if stride_pixels == 0 {
+            width
+        } else {
+            stride_pixels
+        };
+        let needed = (stride as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        if width == 0 || height == 0 || stride < width || argb_bytes.len() < needed {
+            return Err(UiCallError::new(RBusError::Invalid, "invalid"));
+        }
+        self.blits += 1;
+        Ok(self.blits)
+    }
+
+    fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
+        Ok((640, 400, b"\x89PNG\r\n\x1a\nmock-png".to_vec()))
+    }
+
+    fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
+        match layout {
+            Some("us") => {
+                self.keymap_mode = 0;
+                Ok(String::from("us"))
+            }
+            Some("es") => {
+                self.keymap_mode = 1;
+                Ok(String::from("es"))
+            }
+            None => Ok(String::from(if self.keymap_mode == 1 {
+                "es"
+            } else {
+                "us"
+            })),
+            Some(_) => Err(UiCallError::new(RBusError::Invalid, "invalid_keymap")),
+        }
+    }
+}
+
+#[test]
+fn ui_service_enforces_authority_owner_isolation_and_capture_denials() {
+    const OTHER_TAB: CallerContext = CallerContext {
+        subject: SubjectId::new(BOOT_GEN, 19),
+        is_admin: false,
+    };
+
+    let mut engine = seeded_engine();
+
+    // Unattached UI backend returns Unsupported + ui_unavailable.
+    let info_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("info"),
+        resource: String::from("service:ui"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let unattached = engine.handle_call(ADMIN, &info_req, 10);
+    assert_eq!(unattached.status, Err(RBusError::Unsupported));
+    assert_eq!(
+        unattached.payload.get("error").and_then(Value::as_str),
+        Some("ui_unavailable")
+    );
+
+    engine.attach_ui(Box::new(MockUi::new()));
+
+    // Non-admin without service:ui grant is denied.
+    assert_eq!(
+        engine.handle_call(AGENT, &info_req, 11).status,
+        Err(RBusError::Denied)
+    );
+
+    // Grant AGENT and OTHER_TAB scoped service:ui authority.
+    for subj in [AGENT.subject, OTHER_TAB.subject] {
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: subj,
+                    scope: ResourceScope::service("ui").unwrap(),
+                    actions: ActionMask::READ
+                        | ActionMask::CREATE
+                        | ActionMask::WRITE
+                        | ActionMask::DELETE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(5000),
+                    snapshot_name: None,
+                },
+                12,
+            )
+            .unwrap();
+    }
+
+    let info_ok = engine.handle_call(AGENT, &info_req, 13);
+    assert_eq!(info_ok.status, Ok(()));
+    assert_eq!(
+        info_ok.payload.get("gop").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        info_ok.payload.get("width").and_then(Value::as_u64),
+        Some(1024)
+    );
+
+    let cursor_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("cursor"),
+        resource: String::from("service:ui"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let cursor_ok = engine.handle_call(AGENT, &cursor_req, 13);
+    assert_eq!(cursor_ok.status, Ok(()));
+    assert_eq!(
+        cursor_ok.payload.get("x").and_then(Value::as_u64),
+        Some(320)
+    );
+    assert_eq!(
+        cursor_ok.payload.get("y").and_then(Value::as_u64),
+        Some(240)
+    );
+    assert_eq!(
+        cursor_ok.payload.get("left_down").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        cursor_ok.payload.get("visible").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        cursor_ok
+            .payload
+            .get("input_devices")
+            .and_then(Value::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        cursor_ok
+            .payload
+            .get("events_received")
+            .and_then(Value::as_u64),
+        Some(17)
+    );
+
+    // AGENT opens window 1 -> owner_pid bound to AGENT.subject.pid.
+    let open_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("open"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("title"), Value::Str(String::from("Tab 1"))),
+            (String::from("x"), Value::U64(20)),
+            (String::from("y"), Value::U64(20)),
+            (String::from("w"), Value::U64(300)),
+            (String::from("h"), Value::U64(200)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let open_resp = engine.handle_call(AGENT, &open_req, 14);
+    assert_eq!(open_resp.status, Ok(()));
+    assert_eq!(
+        open_resp.payload.get("window_id").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // Cross-owner tab cannot set_scene, poll_event, or close AGENT's window.
+    let scene_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("set_scene"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(1)),
+            (
+                String::from("nodes"),
+                Value::List(vec![Value::Map(vec![
+                    (String::from("id"), Value::U64(1)),
+                    (String::from("role"), Value::Str(String::from("button"))),
+                    (String::from("name"), Value::Str(String::from("Go"))),
+                    (String::from("x"), Value::U64(8)),
+                    (String::from("y"), Value::U64(8)),
+                    (String::from("w"), Value::U64(60)),
+                    (String::from("h"), Value::U64(24)),
+                ])]),
+            ),
+            (
+                String::from("cmds"),
+                Value::List(vec![Value::Map(vec![
+                    (String::from("kind"), Value::Str(String::from("text"))),
+                    (String::from("x"), Value::U64(10)),
+                    (String::from("y"), Value::U64(10)),
+                    (String::from("color"), Value::U64(0xFF00_0000)),
+                    (String::from("text"), Value::Str(String::from("Hola"))),
+                ])]),
+            ),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(
+        engine.handle_call(OTHER_TAB, &scene_req, 15).status,
+        Err(RBusError::Denied)
+    );
+    let poll_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("poll_event"),
+        resource: String::from("service:ui"),
+        args: vec![(String::from("window_id"), Value::U64(1))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(
+        engine.handle_call(OTHER_TAB, &poll_req, 16).status,
+        Err(RBusError::Denied)
+    );
+
+    // Gate G4: ui.present_surface enforces owner isolation and advances compositor blits.
+    let present_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("present_surface"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(1)),
+            (String::from("width"), Value::U64(2)),
+            (String::from("height"), Value::U64(2)),
+            (String::from("argb"), Value::Bytes(vec![0xFF; 16])),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(
+        engine.handle_call(OTHER_TAB, &present_req, 16).status,
+        Err(RBusError::Denied)
+    );
+    let present_ok = engine.handle_call(AGENT, &present_req, 16);
+    assert_eq!(present_ok.status, Ok(()));
+    assert_eq!(present_ok.payload.get("width"), Some(&Value::U64(2)));
+    assert_eq!(present_ok.payload.get("height"), Some(&Value::U64(2)));
+    assert!(
+        present_ok
+            .payload
+            .get("blits")
+            .and_then(Value::as_u64)
+            .is_some_and(|b| b >= 1)
+    );
+    let close_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("close"),
+        resource: String::from("service:ui"),
+        args: vec![(String::from("window_id"), Value::U64(1))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(
+        engine.handle_call(OTHER_TAB, &close_req, 17).status,
+        Err(RBusError::Denied)
+    );
+
+    // Owner sets scene, dispatches action, polls event cleanly.
+    let scene_ok = engine.handle_call(AGENT, &scene_req, 18);
+    assert_eq!(scene_ok.status, Ok(()));
+    assert_eq!(
+        scene_ok
+            .payload
+            .get("replaced_chars")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    let action_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("action"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(1)),
+            (String::from("node_id"), Value::U64(1)),
+            (String::from("action"), Value::Str(String::from("click"))),
+            (String::from("arg"), Value::Str(String::new())),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(engine.handle_call(ADMIN, &action_req, 19).status, Ok(()));
+
+    let polled = engine.handle_call(AGENT, &poll_req, 20);
+    assert_eq!(polled.status, Ok(()));
+    assert_eq!(
+        polled.payload.get("has_event").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        polled.payload.get("node_id").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        polled.payload.get("action").and_then(Value::as_str),
+        Some("click")
+    );
+
+    // Authorized capture succeeds; unauthorized & OOB captures return exact Str payload!
+    let cap_ok_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("capture"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(1)),
+            (String::from("auth_x"), Value::U64(20)),
+            (String::from("auth_y"), Value::U64(20)),
+            (String::from("auth_w"), Value::U64(300)),
+            (String::from("auth_h"), Value::U64(200)),
+            (String::from("x"), Value::U64(24)),
+            (String::from("y"), Value::U64(24)),
+            (String::from("w"), Value::U64(100)),
+            (String::from("h"), Value::U64(80)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let cap_ok = engine.handle_call(ADMIN, &cap_ok_req, 21);
+    assert_eq!(cap_ok.status, Ok(()));
+    assert_eq!(
+        cap_ok.payload.get("non_bg_pixels").and_then(Value::as_u64),
+        Some(256)
+    );
+
+    let cap_unauth_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("capture"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(1)),
+            (String::from("auth_x"), Value::U64(20)),
+            (String::from("auth_y"), Value::U64(20)),
+            (String::from("auth_w"), Value::U64(100)),
+            (String::from("auth_h"), Value::U64(100)),
+            (String::from("x"), Value::U64(20)),
+            (String::from("y"), Value::U64(20)),
+            (String::from("w"), Value::U64(200)),
+            (String::from("h"), Value::U64(100)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let cap_unauth = engine.handle_call(ADMIN, &cap_unauth_req, 22);
+    assert_eq!(cap_unauth.status, Err(RBusError::Denied));
+    assert_eq!(
+        cap_unauth.payload,
+        Value::Str(String::from("capture_unauthorized"))
+    );
+
+    let cap_oob_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("capture"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(1)),
+            (String::from("auth_x"), Value::U64(20)),
+            (String::from("auth_y"), Value::U64(20)),
+            (String::from("auth_w"), Value::U64(300)),
+            (String::from("auth_h"), Value::U64(200)),
+            (String::from("x"), Value::U64(20)),
+            (String::from("y"), Value::U64(20)),
+            (String::from("w"), Value::U64(0)),
+            (String::from("h"), Value::U64(80)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let cap_oob = engine.handle_call(ADMIN, &cap_oob_req, 23);
+    assert_eq!(cap_oob.status, Err(RBusError::Denied));
+    assert_eq!(
+        cap_oob.payload,
+        Value::Str(String::from("capture_out_of_bounds"))
+    );
+
+    // Owner closes window cleanly.
+    assert_eq!(engine.handle_call(AGENT, &close_req, 24).status, Ok(()));
+}
+
+#[test]
+fn ui_resize_and_admin_only_poll_launch() {
+    let mut engine = seeded_engine();
+    let mut mock_ui = MockUi::new();
+    mock_ui.launches.push(String::from("files"));
+    mock_ui.launches.push(String::from("browser"));
+    engine.attach_ui(Box::new(mock_ui));
+
+    // Grant AGENT R|W|C|D on service:ui (no ADMIN).
+    engine
+        .handle_grant_issue(
+            ADMIN,
+            GrantIssuePayload {
+                subject: AGENT.subject,
+                scope: ResourceScope::service("ui").unwrap(),
+                actions: ActionMask::READ
+                    | ActionMask::WRITE
+                    | ActionMask::CREATE
+                    | ActionMask::DELETE,
+                autonomy: AutonomyMode::Delegated,
+                confirmation: ConfirmationPolicy::None,
+                expires_tick: Some(5000),
+                snapshot_name: None,
+            },
+            10,
+        )
+        .unwrap();
+
+    // Open a window and resize it via ui.resize (ActionMask::WRITE).
+    let open_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("open"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("title"), Value::Str(String::from("ResizeMe"))),
+            (String::from("x"), Value::U64(40)),
+            (String::from("y"), Value::U64(40)),
+            (String::from("w"), Value::U64(300)),
+            (String::from("h"), Value::U64(200)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let open_resp = engine.handle_call(AGENT, &open_req, 11);
+    assert_eq!(open_resp.status, Ok(()));
+    let wid = open_resp
+        .payload
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    let resize_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("resize"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(wid)),
+            (String::from("w"), Value::U64(480)),
+            (String::from("h"), Value::U64(320)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resize_resp = engine.handle_call(AGENT, &resize_req, 12);
+    assert_eq!(resize_resp.status, Ok(()));
+    assert_eq!(
+        resize_resp.payload.get("w").and_then(Value::as_u64),
+        Some(480)
+    );
+    assert_eq!(
+        resize_resp.payload.get("h").and_then(Value::as_u64),
+        Some(320)
+    );
+
+    // Non-admin caller without ADMIN is denied ui.poll_launch!
+    let poll_launch_req = CallRequest {
+        service: String::from("ui"),
+        action: String::from("poll_launch"),
+        resource: String::from("service:ui"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(
+        engine.handle_call(AGENT, &poll_launch_req, 13).status,
+        Err(RBusError::Denied)
+    );
+
+    // Even if a non-admin subject holds an ADMIN bit grant, poll_launch stays admin-only.
+    engine
+        .handle_grant_issue(
+            ADMIN,
+            GrantIssuePayload {
+                subject: AGENT.subject,
+                scope: ResourceScope::service("ui").unwrap(),
+                actions: ActionMask::ADMIN,
+                autonomy: AutonomyMode::Delegated,
+                confirmation: ConfirmationPolicy::None,
+                expires_tick: Some(5000),
+                snapshot_name: None,
+            },
+            14,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.handle_call(AGENT, &poll_launch_req, 15).status,
+        Err(RBusError::Denied)
+    );
+
+    // Admin caller drains launch queue in FIFO order, then sees has_launch=false.
+    let p1 = engine.handle_call(ADMIN, &poll_launch_req, 16);
+    assert_eq!(p1.status, Ok(()));
+    assert_eq!(
+        p1.payload.get("has_launch").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(p1.payload.get("app").and_then(Value::as_str), Some("files"));
+
+    let p2 = engine.handle_call(ADMIN, &poll_launch_req, 17);
+    assert_eq!(p2.status, Ok(()));
+    assert_eq!(
+        p2.payload.get("has_launch").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        p2.payload.get("app").and_then(Value::as_str),
+        Some("browser")
+    );
+
+    let p3 = engine.handle_call(ADMIN, &poll_launch_req, 18);
+    assert_eq!(p3.status, Ok(()));
+    assert_eq!(
+        p3.payload.get("has_launch").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(p3.payload.get("app").and_then(Value::as_str), Some(""));
+}
+
+#[test]
+fn live_confirmation_required_approval_queue_enforces_single_use_admin_only_and_deny() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/alpha/doc.txt", b"initial\n");
+    let mut engine = BrokerEngine::new(fs);
+
+    // Issue grant with `ConfirmationPolicy::Required`.
+    engine
+        .handle_grant_issue(
+            ADMIN,
+            GrantIssuePayload {
+                subject: AGENT.subject,
+                scope: ResourceScope::workspace("/work/alpha").unwrap(),
+                actions: ActionMask::READ | ActionMask::WRITE,
+                autonomy: AutonomyMode::Delegated,
+                confirmation: ConfirmationPolicy::Required,
+                expires_tick: Some(5000),
+                snapshot_name: None,
+            },
+            10,
+        )
+        .unwrap();
+
+    let write_req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("write"),
+        resource: String::from("/work/alpha/doc.txt"),
+        args: vec![
+            (
+                String::from("path"),
+                Value::Str(String::from("/work/alpha/doc.txt")),
+            ),
+            (
+                String::from("content"),
+                Value::Str(String::from("approved-write\n")),
+            ),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+
+    // 1. First unconfirmed call queues pending approval_id=1 and returns ConfirmationRequired.
+    let r1 = engine.handle_call(AGENT, &write_req, 11);
+    assert_eq!(r1.status, Err(RBusError::ConfirmationRequired));
+    let approval_id = r1
+        .payload
+        .get("approval_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert_eq!(approval_id, 1);
+
+    // Retrying before approval deduplicates to the exact same pending ticket id=1.
+    let r1_dup = engine.handle_call(AGENT, &write_req, 12);
+    assert_eq!(r1_dup.status, Err(RBusError::ConfirmationRequired));
+    assert_eq!(
+        r1_dup.payload.get("approval_id").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // 2. Non-admin agent CANNOT self-approve!
+    let self_approve = CallRequest {
+        service: String::from("approval"),
+        action: String::from("approve"),
+        resource: String::from("service:approval"),
+        args: vec![(String::from("id"), Value::U64(approval_id))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(
+        engine.handle_call(AGENT, &self_approve, 13).status,
+        Err(RBusError::Denied)
+    );
+
+    // 3. Human admin inspects `approval.list` and approves ticket #1.
+    let list_req = CallRequest {
+        service: String::from("approval"),
+        action: String::from("list"),
+        resource: String::from("service:approval"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let listed = engine.handle_call(ADMIN, &list_req, 14);
+    assert_eq!(listed.status, Ok(()));
+    let entries = listed
+        .payload
+        .get("entries")
+        .and_then(Value::as_list)
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].get("state").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let approve_resp = engine.handle_call(ADMIN, &self_approve, 15);
+    assert_eq!(approve_resp.status, Ok(()));
+    assert_eq!(
+        approve_resp.payload.get("state").and_then(Value::as_str),
+        Some("approved")
+    );
+
+    // 4. Agent retry now succeeds ONCE and consumes ticket #1!
+    let r2 = engine.handle_call(AGENT, &write_req, 16);
+    assert_eq!(r2.status, Ok(()));
+    assert_eq!(
+        engine.fs().files.get("/work/alpha/doc.txt").unwrap(),
+        b"approved-write\n"
+    );
+
+    // 5. Replay is blocked again (single-use ticket consumed) -> queues ticket #2!
+    let r3 = engine.handle_call(AGENT, &write_req, 17);
+    assert_eq!(r3.status, Err(RBusError::ConfirmationRequired));
+    let id2 = r3
+        .payload
+        .get("approval_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert_eq!(id2, 2);
+
+    // 6. Admin denies ticket #2 -> stays denied and retry never runs.
+    let deny_req = CallRequest {
+        service: String::from("approval"),
+        action: String::from("deny"),
+        resource: String::from("service:approval"),
+        args: vec![(String::from("id"), Value::U64(id2))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let denied = engine.handle_call(ADMIN, &deny_req, 18);
+    assert_eq!(denied.status, Ok(()));
+    assert_eq!(
+        denied.payload.get("state").and_then(Value::as_str),
+        Some("denied")
+    );
+    assert_eq!(
+        engine.handle_call(AGENT, &write_req, 19).status,
+        Err(RBusError::ConfirmationRequired)
+    );
+}

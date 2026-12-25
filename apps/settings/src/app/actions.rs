@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Interactive Settings action handlers over scoped `RBus`.
+
+use alloc::{format, string::String, vec, vec::Vec};
+use rustic_sdk::rbus::Value;
+
+use super::{SettingsBus, SettingsState, rbus_req, refresh_network, refresh_users};
+
+pub(super) fn set_keymap(bus: &mut impl SettingsBus, state: &mut SettingsState, layout: &str) {
+    match bus.call(&rbus_req(
+        "ui",
+        "keymap",
+        "service:ui",
+        vec![(String::from("layout"), Value::Str(String::from(layout)))],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.keymap = String::from(layout);
+            state.status_line = format!("Keymap set to {}", layout.to_ascii_uppercase());
+        }
+        _ => {
+            state.status_line = String::from("Failed to switch keymap");
+        }
+    }
+}
+
+pub(super) fn set_theme(bus: &mut impl SettingsBus, state: &mut SettingsState, mode: &str) {
+    match bus.call(&rbus_req(
+        "ui",
+        "theme",
+        "service:ui",
+        vec![(String::from("mode"), Value::Str(String::from(mode)))],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.theme = String::from(mode);
+            state.status_line = format!("Theme switched to {} & saved", mode.to_ascii_uppercase());
+        }
+        _ => {
+            state.status_line = String::from("Failed to switch theme");
+        }
+    }
+}
+
+pub(super) fn set_timezone(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    tz: &str,
+    offset_min: &str,
+) {
+    match bus.call(&rbus_req(
+        "sys",
+        "set_timezone",
+        "service:sys",
+        vec![
+            (String::from("timezone"), Value::Str(String::from(tz))),
+            (
+                String::from("tz_offset_min"),
+                Value::Str(String::from(offset_min)),
+            ),
+        ],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.timezone = String::from(tz);
+            state.status_line = format!("Timezone set to {tz}");
+        }
+        _ => {
+            state.status_line = String::from("Failed to update timezone");
+        }
+    }
+}
+
+pub(super) fn set_volume(bus: &mut impl SettingsBus, state: &mut SettingsState, level: u64) {
+    match bus.call(&rbus_req(
+        "audio",
+        "volume",
+        "service:audio",
+        vec![(String::from("level"), Value::U64(level))],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.audio_available = true;
+            state.volume = resp
+                .payload
+                .get("volume")
+                .and_then(Value::as_u64)
+                .unwrap_or(level);
+            state.status_line = format!("Volume set to {}%", state.volume);
+        }
+        _ => {
+            state.status_line = String::from("Audio unavailable");
+        }
+    }
+}
+
+pub(super) fn play_test_tone(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req(
+        "audio",
+        "tone",
+        "service:audio",
+        vec![
+            (String::from("freq_hz"), Value::U64(440)),
+            (String::from("duration_ms"), Value::U64(80)),
+        ],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.audio_available = true;
+            state.tones = resp
+                .payload
+                .get("tones")
+                .and_then(Value::as_u64)
+                .unwrap_or(state.tones + 1);
+            state.status_line = format!("Played 440Hz tone (total={})", state.tones);
+        }
+        _ => {
+            state.status_line = String::from("Audio tone failed");
+        }
+    }
+}
+
+pub(super) fn unlock_vault(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if state.passphrase.is_empty() {
+        state.status_line = String::from("Enter a passphrase first");
+        return;
+    }
+    match bus.call(&rbus_req(
+        "vfs",
+        "vault_unlock",
+        "/vault",
+        vec![(
+            String::from("passphrase"),
+            Value::Str(state.passphrase.clone()),
+        )],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.vault_unlocked = true;
+            state.passphrase.clear();
+            state.status_line = String::from("Vault unlocked at /vault");
+        }
+        Ok(resp) => {
+            let err = resp.status.err().map_or("failed", |e| e.as_str());
+            state.status_line = format!("Vault unlock rejected: {err}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Vault unlock IPC error");
+        }
+    }
+}
+
+pub(super) fn lock_vault(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("vfs", "vault_lock", "/vault", Vec::new())) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.vault_unlocked = false;
+            state.status_line = String::from("Vault locked and persisted");
+        }
+        _ => {
+            state.status_line = String::from("Vault lock failed");
+        }
+    }
+}
+
+pub(super) fn update_password(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if state.new_pass.is_empty() {
+        state.status_line = String::from("Enter a new password first");
+        return;
+    }
+    let mut args = vec![
+        (String::from("username"), Value::Str(state.username.clone())),
+        (
+            String::from("new_password"),
+            Value::Str(state.new_pass.clone()),
+        ),
+    ];
+    if !state.old_pass.is_empty() {
+        args.push((
+            String::from("old_password"),
+            Value::Str(state.old_pass.clone()),
+        ));
+    }
+    let resp = bus.call(&rbus_req(
+        "session",
+        "set_password",
+        "service:session",
+        args,
+    ));
+    state.old_pass.clear();
+    state.new_pass.clear();
+    match resp {
+        Ok(r) if r.status.is_ok() => {
+            state.status_line =
+                format!("Password updated for {} (/etc/shadow.cfg)", state.username);
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Password update rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Password update IPC error");
+        }
+    }
+}
+
+pub(super) fn create_user(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let uname = state.new_user_name.trim();
+    if uname.is_empty() || state.new_user_pass.is_empty() {
+        state.status_line = String::from("Enter username and password first");
+        return;
+    }
+    let username = String::from(uname);
+    let role = state.new_user_role.clone();
+    let resp = bus.call(&rbus_req(
+        "session",
+        "create_user",
+        "service:session",
+        vec![
+            (String::from("username"), Value::Str(username.clone())),
+            (
+                String::from("password"),
+                Value::Str(state.new_user_pass.clone()),
+            ),
+            (String::from("role"), Value::Str(role.clone())),
+        ],
+    ));
+    state.new_user_pass.clear();
+    match resp {
+        Ok(r) if r.status.is_ok() => {
+            state.new_user_name.clear();
+            state.selected_user = username.clone();
+            refresh_users(bus, state);
+            state.status_line = format!("Created user {username} ({role})");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Create user rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Create user IPC error");
+        }
+    }
+}
+
+pub(super) fn delete_selected_user(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if state.selected_user.is_empty() {
+        state.status_line = String::from("Select an account to delete first");
+        return;
+    }
+    let target = state.selected_user.clone();
+    match bus.call(&rbus_req(
+        "session",
+        "delete_user",
+        "service:session",
+        vec![(String::from("username"), Value::Str(target.clone()))],
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_users(bus, state);
+            state.status_line = format!("Deleted user {target}");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Delete user rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Delete user IPC error");
+        }
+    }
+}
+
+pub(super) fn logout_session(bus: &mut impl SettingsBus, state: &mut SettingsState) -> bool {
+    match bus.call(&rbus_req(
+        "session",
+        "logout",
+        "service:session",
+        Vec::new(),
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            state.status_line = String::from("Logging out to Switch User...");
+            true
+        }
+        _ => {
+            state.status_line = String::from("Logout failed");
+            false
+        }
+    }
+}
+
+pub(super) fn eject_usb(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("sys", "eject_usb", "service:sys", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            state.usb_mounted = false;
+            state.status_line = String::from("Requested safe unmount of /mnt/usb");
+        }
+        _ => {
+            state.status_line = String::from("USB eject request failed");
+        }
+    }
+}
+
+fn is_ipv4_literal(s: &str) -> bool {
+    let mut parts = s.split('.');
+    for _ in 0..4 {
+        let Some(p) = parts.next() else {
+            return false;
+        };
+        if p.parse::<u8>().is_err() {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+pub(super) fn set_net_profile(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    profile: &str,
+) {
+    match bus.call(&rbus_req(
+        "net",
+        "set_profile",
+        "service:net",
+        vec![(String::from("profile"), Value::Str(String::from(profile)))],
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_network(bus, state);
+            state.status_line = format!("Firewall profile set to {profile}");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Profile change rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Network profile IPC error");
+        }
+    }
+}
+
+pub(super) fn add_net_rule(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let target = state.net_host_input.trim();
+    if target.is_empty() {
+        state.status_line = String::from("Enter a host, IP, or * first");
+        return;
+    }
+    let port_raw = state.net_port_input.trim();
+    let port: u16 = if port_raw.is_empty() {
+        match state.net_proto.as_str() {
+            "udp" => 53,
+            "tcp" => 80,
+            _ => 443,
+        }
+    } else if let Ok(p) = port_raw.parse::<u16>()
+        && p > 0
+    {
+        p
+    } else {
+        state.status_line = String::from("Enter a valid port (1-65535)");
+        return;
+    };
+    let mut args = vec![
+        (
+            String::from("protocol"),
+            Value::Str(state.net_proto.clone()),
+        ),
+        (String::from("port"), Value::U64(u64::from(port))),
+    ];
+    if is_ipv4_literal(target) {
+        args.push((String::from("ip"), Value::Str(String::from(target))));
+    } else {
+        args.push((String::from("host"), Value::Str(String::from(target))));
+    }
+    let target_owned = String::from(target);
+    let proto_owned = state.net_proto.clone();
+    match bus.call(&rbus_req("net", "allow_egress", "service:net", args)) {
+        Ok(r) if r.status.is_ok() => {
+            state.net_host_input.clear();
+            refresh_network(bus, state);
+            state.status_line = format!("Allowed {proto_owned} {target_owned}:{port}");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Add rule rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Add rule IPC error");
+        }
+    }
+}
+
+pub(super) fn clear_net_rules(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("net", "clear_egress", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_network(bus, state);
+            state.status_line = String::from("Cleared all egress rules (default-deny)");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Clear rules rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Clear rules IPC error");
+        }
+    }
+}
+
+pub(super) fn apply_static_net(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let ip = state.net_ip_input.trim();
+    let mask = state.net_mask_input.trim();
+    let gw = state.net_gw_input.trim();
+    let dns = state.net_dns_input.trim();
+    if !is_ipv4_literal(ip)
+        || !is_ipv4_literal(mask)
+        || !is_ipv4_literal(gw)
+        || !is_ipv4_literal(dns)
+    {
+        state.status_line = String::from("Enter valid IPv4 addresses for IP, Mask, GW, DNS");
+        return;
+    }
+    let ip_s = String::from(ip);
+    let dns_s = String::from(dns);
+    match bus.call(&rbus_req(
+        "net",
+        "set_static",
+        "service:net",
+        vec![
+            (String::from("ip"), Value::Str(ip_s.clone())),
+            (String::from("netmask"), Value::Str(String::from(mask))),
+            (String::from("gateway"), Value::Str(String::from(gw))),
+            (String::from("dns"), Value::Str(dns_s.clone())),
+        ],
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_network(bus, state);
+            state.status_line = format!("Applied static IP {ip_s} (DNS {dns_s}) & saved");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Static IP rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Static IP IPC error");
+        }
+    }
+}
+
+pub(super) fn renew_dhcp_net(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("net", "dhcp", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            state.net_ip_input.clear();
+            state.net_mask_input.clear();
+            state.net_gw_input.clear();
+            state.net_dns_input.clear();
+            refresh_network(bus, state);
+            state.status_line = format!("DHCP active: IP {}", state.net_ip);
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("DHCP renew rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("DHCP renew IPC error");
+        }
+    }
+}
+
+pub(super) fn sync_ntp_clock(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("net", "ntp", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            let secs = r
+                .payload
+                .get("unix_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            refresh_network(bus, state);
+            state.status_line = format!("SNTP synced (epoch={secs})");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("failed", |e| e.as_str()));
+            state.status_line = format!("SNTP sync failed: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("SNTP sync IPC error");
+        }
+    }
+}

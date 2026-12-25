@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Public data types, window chrome geometry, and layout constants for the RusticOS compositor.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::color::Color;
+use crate::semantic::{NodeId, SemanticTree, WindowId};
+use crate::surface::{Rect, Surface};
+
+/// Minimum outer window width in pixels enforced during resizing.
+pub const MIN_WINDOW_WIDTH: u32 = 160;
+/// Minimum outer window height in pixels enforced during resizing.
+pub const MIN_WINDOW_HEIGHT: u32 = 100;
+
+/// Clickable desktop taskbar launcher button definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LauncherButton {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub x: i32,
+    pub w: u32,
+}
+
+/// Maximum UTF-8 bytes stored in the desktop clipboard.
+pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+/// Maximum active on-screen desktop toast notifications.
+pub const MAX_NOTIFICATIONS: usize = 4;
+
+/// Global desktop visual theme (`dark` or `light`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub const fn desktop_bg(self) -> Color {
+        match self {
+            Self::Dark => Color::DESKTOP_BG,
+            Self::Light => Color::rgb(0xE6, 0xEC, 0xF5),
+        }
+    }
+
+    pub const fn status_bg(self) -> Color {
+        match self {
+            Self::Dark => Color::STATUS_BG,
+            Self::Light => Color::rgb(0xD0, 0xDA, 0xE8),
+        }
+    }
+
+    pub const fn toast_bg(self) -> Color {
+        match self {
+            Self::Dark => Color::rgb(0x1E, 0x29, 0x3B),
+            Self::Light => Color::rgb(0xFF, 0xFF, 0xFF),
+        }
+    }
+
+    pub const fn toast_fg(self) -> Color {
+        match self {
+            Self::Dark => Color::WHITE,
+            Self::Light => Color::rgb(0x0F, 0x17, 0x2A),
+        }
+    }
+
+    pub const fn status_fg(self) -> Color {
+        match self {
+            Self::Dark => Color::TEXT_MUTED,
+            Self::Light => Color::rgb(0x1E, 0x29, 0x3B),
+        }
+    }
+}
+
+/// Clickable desktop system-tray button anchored to the right side of the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayButton {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub right_offset: u32,
+    pub w: u32,
+    pub bg: Color,
+}
+
+/// Built-in right-aligned taskbar system-tray buttons
+/// (`[Kb]`, `[Vol]`, `[USB]`, `[Set]`, `[Lock]`, `[Pwr]`).
+pub const SYSTEM_TRAY_BUTTONS: [TrayButton; 6] = [
+    TrayButton {
+        id: "power",
+        label: "Pwr",
+        right_offset: 4,
+        w: 38,
+        bg: Color::rgb(0xB8, 0x3B, 0x4A),
+    },
+    TrayButton {
+        id: "lock",
+        label: "Lock",
+        right_offset: 46,
+        w: 44,
+        bg: Color::rgb(0x8F, 0x5A, 0x18),
+    },
+    TrayButton {
+        id: "settings",
+        label: "Set",
+        right_offset: 94,
+        w: 38,
+        bg: Color::rgb(0x2D, 0x74, 0xC4),
+    },
+    TrayButton {
+        id: "eject_usb",
+        label: "USB",
+        right_offset: 136,
+        w: 34,
+        bg: Color::rgb(0x1E, 0x7A, 0x7A),
+    },
+    TrayButton {
+        id: "volume",
+        label: "Vol",
+        right_offset: 174,
+        w: 34,
+        bg: Color::rgb(0x4A, 0x5B, 0x8F),
+    },
+    TrayButton {
+        id: "keymap",
+        label: "Kb",
+        right_offset: 212,
+        w: 28,
+        bg: Color::rgb(0x3E, 0x52, 0x6A),
+    },
+];
+
+pub(super) const SYSTEM_TRAY_TOTAL_W: u32 = 244;
+
+/// On-screen desktop toast notification rendered in the top-right corner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopNotification {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+}
+
+/// Locked desktop taskbar launcher buttons rendered on the left side of the status bar.
+pub const LAUNCHER_BUTTONS: [LauncherButton; 8] = [
+    LauncherButton {
+        id: "terminal",
+        label: "Terminal",
+        x: 4,
+        w: 80,
+    },
+    LauncherButton {
+        id: "browser",
+        label: "Browser",
+        x: 88,
+        w: 74,
+    },
+    LauncherButton {
+        id: "files",
+        label: "Files",
+        x: 166,
+        w: 60,
+    },
+    LauncherButton {
+        id: "notes",
+        label: "Editor",
+        x: 230,
+        w: 60,
+    },
+    LauncherButton {
+        id: "guard",
+        label: "Guard",
+        x: 294,
+        w: 60,
+    },
+    LauncherButton {
+        id: "ai",
+        label: "AI",
+        x: 358,
+        w: 40,
+    },
+    LauncherButton {
+        id: "store",
+        label: "Store",
+        x: 402,
+        w: 54,
+    },
+    LauncherButton {
+        id: "sysmon",
+        label: "SysMon",
+        x: 460,
+        w: 60,
+    },
+];
+
+pub(super) const TASKBAR_PILL_START_X: i32 = 528;
+pub(super) const TASKBAR_PILL_WIDTH: u32 = 116;
+pub(super) const TASKBAR_PILL_GAP: i32 = 4;
+
+/// Maximum simultaneous windows managed by a [`Desktop`].
+pub const MAX_WINDOWS: usize = 16;
+
+/// Errors returned by [`Desktop`] compositor and semantic action operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiError {
+    WindowNotFound,
+    NodeNotFound,
+    UnsupportedAction,
+    OutOfBounds,
+    Unauthorized,
+    TooManyWindows,
+    InvalidGeometry,
+}
+
+impl fmt::Display for UiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::WindowNotFound => "window not found or hidden",
+            Self::NodeNotFound => "semantic node not found",
+            Self::UnsupportedAction => "action not supported by semantic node",
+            Self::OutOfBounds => "region is empty or outside desktop bounds",
+            Self::Unauthorized => "requested capture region exceeds authorized window bounds",
+            Self::TooManyWindows => "maximum window capacity reached",
+            Self::InvalidGeometry => "window geometry is invalid or too small for chrome",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for UiError {}
+
+/// Fixed pixel metrics for window chrome and the desktop status bar.
+pub struct WindowChrome;
+
+impl WindowChrome {
+    /// Height in pixels of each window's title bar.
+    pub const TITLE_BAR_HEIGHT: u32 = 24;
+    /// Height in pixels of the bottom desktop status bar.
+    pub const STATUS_BAR_HEIGHT: u32 = 24;
+    /// Width in pixels of each window's outer border.
+    pub const BORDER_WIDTH: u32 = 2;
+    /// Active close button fill color (`#D9534F`).
+    pub const CLOSE_BUTTON_ACTIVE: Color = Color::rgb(0xD9, 0x53, 0x4F);
+    /// Inactive close button fill color (muted gray).
+    pub const CLOSE_BUTTON_INACTIVE: Color = Color::rgb(0x52, 0x5F, 0x6E);
+
+    /// Computes the title bar rectangle inside `window_bounds`.
+    pub const fn title_bar_rect(window_bounds: Rect) -> Rect {
+        let bw = Self::BORDER_WIDTH;
+        let inner_w = window_bounds.w.saturating_sub(bw * 2);
+        let avail_h = window_bounds.h.saturating_sub(bw * 2);
+        let bar_h = if avail_h < Self::TITLE_BAR_HEIGHT {
+            avail_h
+        } else {
+            Self::TITLE_BAR_HEIGHT
+        };
+        Rect::new(
+            window_bounds.x.saturating_add_unsigned(bw),
+            window_bounds.y.saturating_add_unsigned(bw),
+            inner_w,
+            bar_h,
+        )
+    }
+
+    /// Computes the `[X]` close button rectangle inside the window's title bar.
+    pub const fn close_button_rect(window_bounds: Rect) -> Rect {
+        let title_bar = Self::title_bar_rect(window_bounds);
+        if title_bar.w < 4 || title_bar.h < 4 {
+            return Rect::new(title_bar.x, title_bar.y, 0, 0);
+        }
+        let btn_w = if title_bar.w >= 22 {
+            18
+        } else {
+            title_bar.w.saturating_sub(2)
+        };
+        let btn_h = if title_bar.h >= 21 {
+            18
+        } else {
+            title_bar.h.saturating_sub(2)
+        };
+        let raw_x = title_bar.right().saturating_sub(btn_w as i32 + 2);
+        let x = if raw_x < title_bar.x {
+            title_bar.x
+        } else {
+            raw_x
+        };
+        let y = title_bar
+            .y
+            .saturating_add_unsigned(title_bar.h.saturating_sub(btn_h) / 2);
+        Rect::new(x, y, btn_w, btn_h)
+    }
+
+    /// Computes the title-bar maximize/restore button rectangle (`[+]`, 18x18) left of `[X]`.
+    pub const fn maximize_button_rect(window_bounds: Rect) -> Rect {
+        let close = Self::close_button_rect(window_bounds);
+        if close.is_empty() || close.x < window_bounds.x + 26 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(close.x - close.w as i32 - 4, close.y, close.w, close.h)
+    }
+
+    /// Computes the title-bar minimize button rectangle (`[_]`, 18x18) left of `[+]`.
+    pub const fn minimize_button_rect(window_bounds: Rect) -> Rect {
+        let max = Self::maximize_button_rect(window_bounds);
+        if max.is_empty() || max.x < window_bounds.x + 26 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(max.x - max.w as i32 - 4, max.y, max.w, max.h)
+    }
+
+    /// Computes the bottom-right interactive resize handle rectangle (`14x14`) inside `window_bounds`.
+    pub const fn resize_handle_rect(window_bounds: Rect) -> Rect {
+        let handle_w = if window_bounds.w < 14 {
+            window_bounds.w
+        } else {
+            14
+        };
+        let handle_h = if window_bounds.h < 14 {
+            window_bounds.h
+        } else {
+            14
+        };
+        Rect::new(
+            window_bounds.right().saturating_sub(handle_w as i32),
+            window_bounds.bottom().saturating_sub(handle_h as i32),
+            handle_w,
+            handle_h,
+        )
+    }
+
+    /// Computes the client content rectangle below the title bar and inside the border.
+    pub const fn client_rect(window_bounds: Rect) -> Rect {
+        let bw = Self::BORDER_WIDTH;
+        let top_inset = bw + Self::TITLE_BAR_HEIGHT;
+        let inner_w = window_bounds.w.saturating_sub(bw * 2);
+        let inner_h = window_bounds.h.saturating_sub(top_inset + bw);
+        Rect::new(
+            window_bounds.x.saturating_add_unsigned(bw),
+            window_bounds.y.saturating_add_unsigned(top_inset),
+            inner_w,
+            inner_h,
+        )
+    }
+}
+
+/// Recorded result of dispatching a semantic action to a window node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionEvent {
+    pub window_id: WindowId,
+    pub node_id: NodeId,
+    pub action: String,
+    pub arg: String,
+}
+
+/// Directional window snapping mode triggered by `Alt+Arrow` shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSnap {
+    Left,
+    Right,
+    Maximize,
+    Restore,
+}
+
+/// Structured outcome emitted by [`Desktop::handle_input`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopOutcome {
+    Action(ActionEvent),
+    WindowClosed(WindowId),
+    WindowMoved { id: WindowId, x: i32, y: i32 },
+    WindowResized { id: WindowId, w: u32, h: u32 },
+    WindowActivated(WindowId),
+    LaunchRequested(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragMode {
+    Move {
+        id: WindowId,
+        off_x: i32,
+        off_y: i32,
+    },
+    Resize {
+        id: WindowId,
+        start_px: i32,
+        start_py: i32,
+        start_w: u32,
+        start_h: u32,
+    },
+}
+
+/// Lightweight metadata snapshot returned by [`Desktop::list_windows`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowSummary {
+    pub id: WindowId,
+    pub owner_pid: u64,
+    pub title: String,
+    pub bounds: Rect,
+    pub visible: bool,
+    pub active: bool,
+    pub z_order: usize,
+}
+
+/// Compositor-managed window owning its semantic tree and optional client pixel surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub id: WindowId,
+    pub owner_pid: u64,
+    pub title: String,
+    pub bounds: Rect,
+    pub visible: bool,
+    pub active: bool,
+    pub restore_bounds: Option<Rect>,
+    pub tree: SemanticTree,
+    pub client_surface: Option<Surface>,
+}
+
+impl Window {
+    /// Returns this window's client content rectangle in desktop coordinates.
+    pub const fn client_rect(&self) -> Rect {
+        WindowChrome::client_rect(self.bounds)
+    }
+}
+
+/// Built-in desktop right-click context menu item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopMenuItem {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+/// Native right-click wallpaper context menu items.
+pub const DESKTOP_CONTEXT_ITEMS: [DesktopMenuItem; 6] = [
+    DesktopMenuItem {
+        id: "terminal",
+        label: "New Terminal",
+    },
+    DesktopMenuItem {
+        id: "files",
+        label: "Open Files",
+    },
+    DesktopMenuItem {
+        id: "launcher",
+        label: "Spotlight (Alt+Space)",
+    },
+    DesktopMenuItem {
+        id: "toggle_theme",
+        label: "Toggle Dark / Light",
+    },
+    DesktopMenuItem {
+        id: "settings",
+        label: "Settings",
+    },
+    DesktopMenuItem {
+        id: "screenshot",
+        label: "Take Screenshot (PrtSc)",
+    },
+];
+
+pub(super) const CTX_MENU_W: u32 = 204;
+pub(super) const CTX_MENU_ROW_H: u32 = 26;
+pub(super) const CTX_MENU_PAD: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DesktopContextMenu {
+    pub(super) rect: Rect,
+}
+
+impl DesktopContextMenu {
+    pub(super) fn at(px: i32, py: i32, desktop_w: u32, desktop_h: u32) -> Self {
+        let total_h = (DESKTOP_CONTEXT_ITEMS.len() as u32) * CTX_MENU_ROW_H + CTX_MENU_PAD * 2;
+        let max_x = desktop_w.saturating_sub(CTX_MENU_W + 4) as i32;
+        let max_y = desktop_h.saturating_sub(WindowChrome::STATUS_BAR_HEIGHT + total_h + 4) as i32;
+        let x = px.clamp(4, max_x.max(4));
+        let y = py.clamp(4, max_y.max(4));
+        Self {
+            rect: Rect::new(x, y, CTX_MENU_W, total_h),
+        }
+    }
+
+    pub(super) fn item_rect(&self, idx: usize) -> Rect {
+        Rect::new(
+            self.rect.x + CTX_MENU_PAD as i32,
+            self.rect.y + CTX_MENU_PAD as i32 + (idx as i32) * (CTX_MENU_ROW_H as i32),
+            self.rect.w.saturating_sub(CTX_MENU_PAD * 2),
+            CTX_MENU_ROW_H,
+        )
+    }
+
+    pub(super) fn hit_item(&self, px: i32, py: i32) -> Option<&'static str> {
+        for (idx, item) in DESKTOP_CONTEXT_ITEMS.iter().enumerate() {
+            if self.item_rect(idx).contains_point(px, py) {
+                return Some(item.id);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AltTabState {
+    pub(super) order: Vec<WindowId>,
+    pub(super) index: usize,
+    pub(super) original: Option<WindowId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrayPopup {
+    Volume,
+    Calendar,
+}
+
+pub(super) const VOL_POPUP_W: u32 = 212;
+pub(super) const VOL_POPUP_H: u32 = 114;
+pub(super) const CAL_POPUP_W: u32 = 236;
+pub(super) const CAL_POPUP_H: u32 = 216;
+pub(super) const CLOCK_PILL_W: u32 = 52;

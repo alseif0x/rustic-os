@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Path normalization, file badge colors, and text formatting helpers for RusticOS Files.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::{
+    BADGE_AUDIO_COLOR, BADGE_BIN_COLOR, BADGE_CODE_COLOR, BADGE_DIR_COLOR, BADGE_IMG_COLOR,
+    BADGE_PKG_COLOR, DirRow,
+};
+
+pub(super) fn tokenize_kv_args(raw: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut started = false;
+
+    for ch in raw.chars() {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            started = true;
+        } else if ch.is_ascii_whitespace() {
+            if started {
+                tokens.push(core::mem::take(&mut current));
+                started = false;
+            }
+        } else {
+            current.push(ch);
+            started = true;
+        }
+    }
+
+    if in_quotes {
+        return Err("unterminated_quote");
+    }
+    if started {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+pub(super) fn is_tar_gz_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
+pub(super) fn file_badge_color(entry: &DirRow) -> u32 {
+    if entry.is_dir {
+        return BADGE_DIR_COLOR;
+    }
+    let ext = entry.name.rsplit('.').next().unwrap_or("");
+    if ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("ppm")
+        || ext.eq_ignore_ascii_case("svg")
+    {
+        BADGE_IMG_COLOR
+    } else if ext.eq_ignore_ascii_case("wav") {
+        BADGE_AUDIO_COLOR
+    } else if is_tar_gz_path(&entry.name)
+        || ext.eq_ignore_ascii_case("wasm")
+        || ext.eq_ignore_ascii_case("rpkg")
+    {
+        BADGE_PKG_COLOR
+    } else if ext.eq_ignore_ascii_case("txt")
+        || ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("rs")
+        || ext.eq_ignore_ascii_case("c")
+        || ext.eq_ignore_ascii_case("cfg")
+        || ext.eq_ignore_ascii_case("json")
+        || ext.eq_ignore_ascii_case("html")
+    {
+        BADGE_CODE_COLOR
+    } else {
+        BADGE_BIN_COLOR
+    }
+}
+
+/// Returns a human-readable media format label for paths handled by `/bin/viewer.elf`.
+pub fn media_file_label(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?;
+    if ext.eq_ignore_ascii_case("wav") {
+        Some("WAV Audio")
+    } else if ext.eq_ignore_ascii_case("png") {
+        Some("PNG Image")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("JPEG Image")
+    } else if ext.eq_ignore_ascii_case("ppm") {
+        Some("PPM Image")
+    } else if ext.eq_ignore_ascii_case("svg") {
+        Some("SVG Vector")
+    } else {
+        None
+    }
+}
+
+/// Normalizes a guest directory path into a clean canonical absolute path.
+pub fn normalize_dir_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        String::from("/")
+    } else {
+        let mut out = String::new();
+        for part in parts {
+            out.push('/');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+/// Joins a canonical directory path `dir` and single child entry `name`.
+pub fn join_path(dir: &str, name: &str) -> String {
+    let base = normalize_dir_path(dir);
+    let clean = name.trim_matches('/');
+    if clean.is_empty() {
+        base
+    } else if base == "/" {
+        format!("/{clean}")
+    } else {
+        format!("{base}/{clean}")
+    }
+}
+
+/// Returns the parent directory of `dir` (with `"/"` mapping cleanly to `"/"`).
+pub fn parent_path(dir: &str) -> String {
+    let norm = normalize_dir_path(dir);
+    if norm == "/" {
+        return norm;
+    }
+    match norm.rfind('/') {
+        Some(0) | None => String::from("/"),
+        Some(idx) => String::from(&norm[..idx]),
+    }
+}
+
+/// Parses a compositor `"resize"` event payload of the form `"<client_w>x<client_h>"`.
+pub fn parse_size_arg(arg: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = arg.trim().split_once('x')?;
+    let w = w_str.parse::<u32>().ok()?;
+    let h = h_str.parse::<u32>().ok()?;
+    if w < 32 || h < 32 {
+        return None;
+    }
+    Some((w, h))
+}
+
+pub(super) fn sanitize_display_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' => {}
+            '\t' => out.push_str("  "),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return String::from(text);
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}

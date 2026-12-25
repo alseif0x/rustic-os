@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Host unit tests for RusticOS Files.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use super::*;
+
+#[derive(Clone)]
+struct MockFsState {
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+enum MockStep {
+    Event {
+        node_id: u64,
+        action: &'static str,
+        arg: String,
+    },
+    MutateFile {
+        path: String,
+        data: Vec<u8>,
+    },
+}
+
+struct MockFilesBus {
+    fs: MockFsState,
+    snaps: Vec<(String, u64, MockFsState)>,
+    next_snap_id: u64,
+    steps: VecDeque<MockStep>,
+    scenes: Vec<(Vec<Value>, Vec<Value>)>,
+    closed_windows: Vec<u64>,
+    clipboard: String,
+    poll_not_found_after_empty: bool,
+    tick: u64,
+}
+
+impl MockFilesBus {
+    fn new() -> Self {
+        let mut dirs = BTreeSet::new();
+        dirs.insert(String::from("/"));
+        dirs.insert(String::from("/bin"));
+        dirs.insert(String::from("/work"));
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            String::from("/readme.txt"),
+            b"Root readme line 1\n".to_vec(),
+        );
+        files.insert(
+            String::from("/work/welcome.txt"),
+            b"Welcome to RusticOS!\nSecond line of text.\n".to_vec(),
+        );
+        files.insert(
+            String::from("/bin/files.elf"),
+            vec![0x7f, b'E', b'L', b'F', 0xFF, 0x00, 0x01, 0x02],
+        );
+
+        Self {
+            fs: MockFsState { dirs, files },
+            snaps: Vec::new(),
+            next_snap_id: 1,
+            steps: VecDeque::new(),
+            scenes: Vec::new(),
+            closed_windows: Vec::new(),
+            clipboard: String::new(),
+            poll_not_found_after_empty: false,
+            tick: 50,
+        }
+    }
+
+    fn push_click(&mut self, node_id: u64) {
+        self.steps.push_back(MockStep::Event {
+            node_id,
+            action: "click",
+            arg: String::new(),
+        });
+    }
+
+    fn push_resize(&mut self, size: &str) {
+        self.steps.push_back(MockStep::Event {
+            node_id: 0,
+            action: "resize",
+            arg: String::from(size),
+        });
+    }
+
+    fn push_close(&mut self) {
+        self.steps.push_back(MockStep::Event {
+            node_id: 0,
+            action: "close",
+            arg: String::new(),
+        });
+    }
+
+    fn push_mutate(&mut self, path: &str, data: &[u8]) {
+        self.steps.push_back(MockStep::MutateFile {
+            path: String::from(path),
+            data: data.to_vec(),
+        });
+    }
+
+    fn last_nodes(&self) -> &[Value] {
+        self.scenes.last().map_or(&[], |(n, _)| n.as_slice())
+    }
+
+    fn find_node_by_name<'a>(nodes: &'a [Value], name: &str) -> Option<&'a Value> {
+        nodes
+            .iter()
+            .find(|n| n.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    fn dir_entries(&self, path: &str) -> Result<Vec<Value>, RBusError> {
+        let norm = normalize_dir_path(path);
+        if !self.fs.dirs.contains(&norm) {
+            return Err(RBusError::NotFound);
+        }
+        let prefix = if norm == "/" {
+            String::from("/")
+        } else {
+            format!("{norm}/")
+        };
+        let mut out = Vec::new();
+        for dir in &self.fs.dirs {
+            if dir == &norm {
+                continue;
+            }
+            if let Some(rest) = dir.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                out.push(Value::Map(vec![
+                    (String::from("name"), Value::Str(String::from(rest))),
+                    (String::from("ino"), Value::U64(1)),
+                    (String::from("kind"), Value::Str(String::from("dir"))),
+                    (String::from("size"), Value::U64(0)),
+                ]));
+            }
+        }
+        for (fpath, data) in &self.fs.files {
+            if let Some(rest) = fpath.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                out.push(Value::Map(vec![
+                    (String::from("name"), Value::Str(String::from(rest))),
+                    (String::from("ino"), Value::U64(2)),
+                    (String::from("kind"), Value::Str(String::from("file"))),
+                    (String::from("size"), Value::U64(data.len() as u64)),
+                ]));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl FilesBus for MockFilesBus {
+    fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+        match (req.service.as_str(), req.action.as_str()) {
+            ("ui", "open") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("window_id"), Value::U64(11))]),
+                audit_seq: 1,
+            }),
+            ("ui", "set_scene") => {
+                let nodes = match req.arg("nodes") {
+                    Some(Value::List(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                let cmds = match req.arg("cmds") {
+                    Some(Value::List(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                self.scenes.push((nodes, cmds));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("ok"), Value::Bool(true)),
+                        (String::from("replaced_chars"), Value::U64(0)),
+                        (String::from("blits"), Value::U64(self.scenes.len() as u64)),
+                    ]),
+                    audit_seq: 2,
+                })
+            }
+            ("ui", "poll_event") => {
+                while let Some(step) = self.steps.pop_front() {
+                    match step {
+                        MockStep::MutateFile { path, data } => {
+                            self.fs.files.insert(path, data);
+                        }
+                        MockStep::Event {
+                            node_id,
+                            action,
+                            arg,
+                        } => {
+                            return Ok(CallResponse {
+                                status: Ok(()),
+                                new_version: None,
+                                payload: Value::Map(vec![
+                                    (String::from("has_event"), Value::Bool(true)),
+                                    (String::from("node_id"), Value::U64(node_id)),
+                                    (String::from("action"), Value::Str(String::from(action))),
+                                    (String::from("arg"), Value::Str(arg)),
+                                ]),
+                                audit_seq: 3,
+                            });
+                        }
+                    }
+                }
+                if self.poll_not_found_after_empty {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Str(String::from("window_not_found")),
+                        audit_seq: 3,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        audit_seq: 3,
+                    })
+                }
+            }
+            ("ui", "close") => {
+                if let Some(id) = req.arg("window_id").and_then(Value::as_u64) {
+                    self.closed_windows.push(id);
+                }
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("closed"), Value::Bool(true))]),
+                    audit_seq: 4,
+                })
+            }
+            ("ui", "clipboard_set") => {
+                self.clipboard =
+                    String::from(req.arg("text").and_then(Value::as_str).unwrap_or(""));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 4,
+                })
+            }
+            ("vfs", "write") => {
+                let path = String::from(req.arg("path").and_then(Value::as_str).unwrap_or(""));
+                let bytes = match req.arg("content") {
+                    Some(Value::Str(s)) => s.as_bytes().to_vec(),
+                    Some(Value::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                self.fs.files.insert(path, bytes);
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 6,
+                })
+            }
+            ("vfs", "unlink") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                if self.fs.files.remove(path).is_some() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("deleted"), Value::Bool(true))]),
+                        audit_seq: 6,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 6,
+                    })
+                }
+            }
+            ("vfs", "list") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("/");
+                match self.dir_entries(path) {
+                    Ok(entries) => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("path"), Value::Str(String::from(path))),
+                            (String::from("entries"), Value::List(entries)),
+                        ]),
+                        audit_seq: 5,
+                    }),
+                    Err(err) => Ok(CallResponse {
+                        status: Err(err),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 5,
+                    }),
+                }
+            }
+            ("vfs", "read") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                if let Some(bytes) = self.fs.files.get(path).cloned() {
+                    let size = bytes.len() as u64;
+                    let content = match String::from_utf8(bytes) {
+                        Ok(s) => Value::Str(s),
+                        Err(err) => Value::Bytes(err.into_bytes()),
+                    };
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(vec![
+                            (String::from("path"), Value::Str(String::from(path))),
+                            (String::from("content"), content),
+                            (String::from("size"), Value::U64(size)),
+                            (String::from("version"), Value::U64(1)),
+                        ]),
+                        audit_seq: 6,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 6,
+                    })
+                }
+            }
+            ("vfs", "tar_create") => {
+                let archive = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                self.fs
+                    .files
+                    .insert(String::from(archive), b"\x1f\x8b\x08mock-tgz".to_vec());
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![
+                        (String::from("archive"), Value::Str(String::from(archive))),
+                        (String::from("entries"), Value::U64(1)),
+                        (String::from("bytes"), Value::U64(11)),
+                    ]),
+                    audit_seq: 6,
+                })
+            }
+            ("vfs", "tar_extract") => {
+                let dest = req.arg("path").and_then(Value::as_str).unwrap_or("/");
+                let extracted = join_path(dest, "extracted.txt");
+                self.fs.files.insert(extracted, b"restored".to_vec());
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("dest"), Value::Str(String::from(dest))),
+                        (String::from("files"), Value::U64(1)),
+                        (String::from("dirs"), Value::U64(0)),
+                        (String::from("bytes"), Value::U64(8)),
+                    ]),
+                    audit_seq: 6,
+                })
+            }
+            ("snap", "list") => {
+                let items: Vec<Value> = self
+                    .snaps
+                    .iter()
+                    .map(|(name, id, _)| {
+                        Value::Map(vec![
+                            (String::from("id"), Value::U64(*id)),
+                            (String::from("name"), Value::Str(name.clone())),
+                            (String::from("generation"), Value::U64(*id)),
+                            (String::from("created_tick"), Value::U64(self.tick)),
+                        ])
+                    })
+                    .collect();
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("snapshots"), Value::List(items))]),
+                    audit_seq: 7,
+                })
+            }
+            ("snap", "create") => {
+                let name = req.arg("name").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() || self.snaps.iter().any(|(n, _, _)| n == name) {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Invalid),
+                        new_version: None,
+                        payload: Value::Str(String::from("snapshot_exists")),
+                        audit_seq: 8,
+                    });
+                }
+                let id = self.next_snap_id;
+                self.next_snap_id += 1;
+                self.snaps.push((String::from(name), id, self.fs.clone()));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("name"), Value::Str(String::from(name))),
+                        (String::from("id"), Value::U64(id)),
+                        (String::from("generation"), Value::U64(id)),
+                    ]),
+                    audit_seq: 8,
+                })
+            }
+            ("snap", "rollback") => {
+                let name = req.arg("name").and_then(Value::as_str).unwrap_or("");
+                if let Some((_, _, saved)) = self.snaps.iter().find(|(n, _, _)| n == name) {
+                    self.fs = saved.clone();
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("name"), Value::Str(String::from(name))),
+                            (String::from("rolled_back"), Value::Bool(true)),
+                        ]),
+                        audit_seq: 9,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Str(String::from("snapshot_not_found")),
+                        audit_seq: 9,
+                    })
+                }
+            }
+            _ => Err(RBusError::NotFound),
+        }
+    }
+
+    fn clock_ticks(&self) -> u64 {
+        self.tick
+    }
+
+    fn sleep_briefly(&mut self) {
+        self.tick += 3;
+    }
+}
+
+#[test]
+fn parses_configs_and_normalizes_paths() {
+    let def = FilesConfig::parse("").unwrap();
+    assert_eq!(def, FilesConfig::default());
+    assert_eq!(def.path, "/");
+    assert_eq!(def.win_w, 620);
+    assert_eq!(def.win_h, 440);
+
+    let custom = FilesConfig::parse(
+        "title=\"My Files\" path=/work/ win_x=24 win_y=392 win_w=590 win_h=360 max_events=8",
+    )
+    .unwrap();
+    assert_eq!(custom.title, "My Files");
+    assert_eq!(custom.path, "/work");
+    assert_eq!(custom.win_x, 24);
+    assert_eq!(custom.win_y, 392);
+    assert_eq!(custom.win_w, 590);
+    assert_eq!(custom.win_h, 360);
+    assert_eq!(custom.max_events, 8);
+
+    assert!(FilesConfig::parse("win_w=10").is_err());
+    assert!(FilesConfig::parse("bogus=1").is_err());
+    assert_eq!(join_path("/", "work"), "/work");
+    assert_eq!(join_path("/work", "welcome.txt"), "/work/welcome.txt");
+    assert_eq!(parent_path("/work/sub"), "/work");
+    assert_eq!(parent_path("/work"), "/");
+    assert_eq!(parent_path("/"), "/");
+}
+
+#[test]
+fn browses_directories_previews_text_and_binary_and_handles_up() {
+    let mut bus = MockFilesBus::new();
+    // Root `/` sorted order: [DIR] bin (100), [DIR] work (101), readme.txt (102).
+    // 1. Click `/work` (101)
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    // 2. Click `welcome.txt` (100 inside `/work`)
+    bus.push_click(NODE_ENTRY_BASE);
+    // 3. Click `[Up]` (10) -> returns to `/` and clears preview
+    bus.push_click(NODE_UP);
+    // 4. Click `/bin` (100)
+    bus.push_click(NODE_ENTRY_BASE);
+    // 5. Click `files.elf` (100 inside `/bin`) -> binary summary
+    bus.push_click(NODE_ENTRY_BASE);
+    // 6. Close cleanly
+    bus.push_close();
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.window_id, 11);
+    assert_eq!(report.cwd, "/bin");
+    assert_eq!(bus.closed_windows, vec![11]);
+
+    // Initial scene (index 0): `/` sorted dirs first (`bin`, `work`), then `readme.txt`.
+    let init_nodes = &bus.scenes[0].0;
+    assert_eq!(
+        init_nodes
+            .iter()
+            .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_ENTRY_BASE))
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[DIR] bin")
+    );
+    assert_eq!(
+        init_nodes
+            .iter()
+            .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_ENTRY_BASE + 1))
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[DIR] work")
+    );
+    assert_eq!(
+        init_nodes
+            .iter()
+            .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_ENTRY_BASE + 2))
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("readme.txt (19 B)")
+    );
+
+    // After clicking `welcome.txt` (scene index 2): preview lines show UTF-8 text.
+    let work_preview_nodes = &bus.scenes[2].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(work_preview_nodes, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Welcome to RusticOS!")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(work_preview_nodes, "preview_1")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Second line of text.")
+    );
+
+    // After clicking `[Up]` (scene index 3): back at `/`, preview cleared.
+    let up_nodes = &bus.scenes[3].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(up_nodes, "path")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Path: /")
+    );
+    assert!(MockFilesBus::find_node_by_name(up_nodes, "preview_0").is_none());
+
+    // Final scene: binary preview for `/bin/files.elf`.
+    let bin_nodes = bus.last_nodes();
+    assert_eq!(
+        MockFilesBus::find_node_by_name(bin_nodes, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[binary file: 8 bytes]")
+    );
+}
+
+#[test]
+fn creates_cow_snapshots_rolls_back_mutated_file_and_handles_resize_and_not_found() {
+    let mut bus = MockFilesBus::new();
+    // Enter `/work`, preview `welcome.txt`, create two snapshots (`gui-snap-1`, `gui-snap-2`).
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    bus.push_click(NODE_ENTRY_BASE);
+    bus.push_click(NODE_SNAP_CREATE);
+    // Mutate `/work/welcome.txt` behind the scenes, then click Refresh to see mutated text.
+    bus.push_mutate("/work/welcome.txt", b"mutated-m6\n");
+    bus.push_click(NODE_REFRESH);
+    // Click `+ Snap` again to verify unique naming avoids `gui-snap-1` collision.
+    bus.push_click(NODE_SNAP_CREATE);
+    // Click `rollback:gui-snap-1` (`NODE_SNAP_BASE + 0`) -> restores original text + preview!
+    bus.push_click(NODE_SNAP_BASE);
+    // Trigger live resize event.
+    bus.push_resize("760x520");
+    bus.push_close();
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.window_id, 11);
+    assert_eq!(bus.closed_windows, vec![11]);
+
+    // After Refresh (scene index 4): preview saw mutated content.
+    let mutated_scene = &bus.scenes[4].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(mutated_scene, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("mutated-m6")
+    );
+
+    // After second `+ Snap` (scene index 5): both `gui-snap-1` and `gui-snap-2` exist.
+    let two_snaps_scene = &bus.scenes[5].0;
+    assert!(MockFilesBus::find_node_by_name(two_snaps_scene, "rollback:gui-snap-1").is_some());
+    assert!(MockFilesBus::find_node_by_name(two_snaps_scene, "rollback:gui-snap-2").is_some());
+
+    // After Rollback + Resize (final scene): preview restored & root bounds resized to 760x520.
+    let final_nodes = bus.last_nodes();
+    assert_eq!(
+        MockFilesBus::find_node_by_name(final_nodes, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Welcome to RusticOS!")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(final_nodes, "status")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Rolled back to gui-snap-1")
+    );
+    assert_eq!(final_nodes[0].get("w").and_then(Value::as_u64), Some(760));
+    assert_eq!(final_nodes[0].get("h").and_then(Value::as_u64), Some(520));
+    assert_eq!(
+        bus.fs.files.get("/work/welcome.txt").map(Vec::as_slice),
+        Some(b"Welcome to RusticOS!\nSecond line of text.\n".as_slice())
+    );
+
+    // Clean exit when compositor reports NotFound on poll_event.
+    let mut closed_bus = MockFilesBus::new();
+    closed_bus.poll_not_found_after_empty = true;
+    let report2 = execute(&FilesConfig::default(), &mut closed_bus).unwrap();
+    assert_eq!(report2.events_handled, 0);
+    assert_eq!(closed_bus.closed_windows, vec![11]);
+}
+
+#[test]
+fn right_click_context_menu_duplicates_copies_path_and_deletes_file() {
+    let mut bus = MockFilesBus::new();
+    // Enter `/work` -> contains `welcome.txt` at NODE_ENTRY_BASE.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    // Right-click `welcome.txt` -> click Duplicate -> creates `/work/welcome.txt.copy`.
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE,
+        action: "context_menu",
+        arg: String::from("40,70"),
+    });
+    bus.push_click(NODE_CTX_DUPLICATE);
+    // Right-click `welcome.txt.copy` (index 1 sorted after `welcome.txt`) -> Copy Path.
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE + 1,
+        action: "context_menu",
+        arg: String::from("40,92"),
+    });
+    bus.push_click(NODE_CTX_COPY_PATH);
+    // Right-click `welcome.txt.copy` -> Delete.
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE + 1,
+        action: "context_menu",
+        arg: String::from("40,92"),
+    });
+    bus.push_click(NODE_CTX_DELETE);
+    // Ctrl+W closes cleanly.
+    bus.steps.push_back(MockStep::Event {
+        node_id: 0,
+        action: "shortcut",
+        arg: String::from("ctrl+w"),
+    });
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.cwd, "/work");
+    assert_eq!(bus.clipboard, "/work/welcome.txt.copy");
+    assert!(bus.fs.files.contains_key("/work/welcome.txt"));
+    assert!(!bus.fs.files.contains_key("/work/welcome.txt.copy"));
+    assert_eq!(bus.closed_windows, vec![11]);
+}
+
+#[test]
+fn right_click_context_menu_compresses_and_extracts_tar_gz() {
+    let mut bus = MockFilesBus::new();
+    // Enter `/work` -> contains `welcome.txt` at NODE_ENTRY_BASE.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    // Right-click `welcome.txt` -> Compress (.tar.gz) -> creates `/work/welcome.txt.tar.gz`.
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE,
+        action: "context_menu",
+        arg: String::from("40,70"),
+    });
+    bus.push_click(NODE_CTX_ARCHIVE);
+    // Right-click `welcome.txt.tar.gz` (index 1 sorted after `welcome.txt`) -> Extract here.
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE + 1,
+        action: "context_menu",
+        arg: String::from("40,92"),
+    });
+    bus.push_click(NODE_CTX_ARCHIVE);
+    // Close cleanly.
+    bus.steps.push_back(MockStep::Event {
+        node_id: 0,
+        action: "shortcut",
+        arg: String::from("ctrl+w"),
+    });
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.cwd, "/work");
+    assert!(bus.fs.files.contains_key("/work/welcome.txt.tar.gz"));
+    assert!(bus.fs.files.contains_key("/work/extracted.txt"));
+}

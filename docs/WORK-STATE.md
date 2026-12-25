@@ -4,11 +4,11 @@
 
 Updated 2026-12-24. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — Architecture v2 (`M0`–`M46` Shipped in `v1.3`; Redesigned `v1.4` → `v2.0` Master Roadmap Approved)
+## Active Checkpoint — `v1.4` (`M47` Complete: Modular Monolith Refactor & File-Size Ceiling Guard)
 
-- **Merged baseline:** `main` at `d5f8e20` (PR #167 M46 merged @ `cb34547`, PR #168 `v1.3` release kit merged @ `d5f8e20`, GitHub Release **`v1.3`** published in `3m54s` via run `51637437532` with `.iso`, `.img`, signed `c11-chip8.rpkg`, signed `wasm-synth.rpkg`, `rustic-samples-trusted.pub`, `SHA256SUMS`, and `release-manifest.json`).
-- **Active branch:** `docs/roadmap-v2-plan`
-- **Active feature:** Published the approved **`v1.4` → `v2.0` (`M47`–`M64`)** master roadmap in `docs/ROADMAP-V2.md` and synchronized `docs/ARCHITECTURE-V2.md` and `docs/README.md`; **60 original Apache-2.0 workspace packages** (`217,368` Rust LOC).
+- **Merged baseline:** `main` at `098a12a` (PR #169 `docs/ROADMAP-V2.md` merged on 2/2 CI; Release **`v1.3`** published at `d5f8e20`).
+- **Active branch:** `refactor/m47-modular-monoliths`
+- **Active feature:** **M47 — Modular Monolith Refactor & File-Size Ceiling Guard** — Decomposed all 6 largest single-file monoliths (`28,118` combined LOC) into 34 cohesive `#![no_std]` submodules all strictly `<= 1,500` LOC with zero behavioral regression (`apps/rbus-broker/src/engine/` 11 files max `1,430` LOC, `apps/supervisor/src/services/` 5 files max `1,359` LOC, `apps/browser-tab/src/tab/` 5 files max `1,153` LOC, `crates/ui/src/compositor/` 4 files max `1,071` LOC, `apps/settings/src/app/` 5 files max `972` LOC, `apps/files/src/app/` 4 files max `1,337` LOC) and added automated workspace modularity file-size ceiling ratchet `tools/tests/test_modularity_guard.py`.
 - **Pre-redesign archive:** Branch `v7-single-format` is permanently preserved at Git tag `archive/pre-redesign-v7` (commit `b92e91e`); Draft PR #121 is closed.
 
 ### Authorized Reset Scope
@@ -387,12 +387,15 @@ The owner authorized a full Architecture v2 reset to build RusticOS cleanly in d
   - **M46.2 (Extended WASI Preview 1 + UI/Audio & `WASM Synth Studio`):** Implemented `clock_res_get`, `fd_filestat_get`, `path_filestat_get`, `path_create_directory`, `path_unlink_file`, `fd_tell`, `fd_sync`/`fd_datasync`, `poll_oneoff`, `rustic_audio_v1::audio_tone`, and `rustic_ui_v1::ui_set_button` in `crates/wasm/src/wasi.rs` and Ring-3 `apps/wasm-run/src/lib.rs`, granted scoped home write/create/delete + `service:audio` in `apps/supervisor/src/services.rs` (`launch_wasm_ui_app`) and `apps/shell/src/m21_cmds.rs` (`wasm run --audio`); created portable WebAssembly 1.0 `WASM Synth Studio` (`crates/wasm/src/synth_demo.rs`, `tools/mkfs` `wasm-synth`, `tools/build_wasm_synth.py`).
   - **Full Verification:** Live VNC M46 E2E QA (`m46_qa_e2e.py`, 3 visually inspected PNG captures verifying 3 multi-file Editor v2 tabs `notes.txt`/`main.rs`/`config.json` with live Rust & JSON syntax highlighting, `EditorIdeMeta`, live edit+save+tab close, Ed25519-signed `wasm-synth.rpkg` install + `Alt+Space` Spotlight auto-discovery & launch of `"WASM Synth Studio"`, 4 interactive RGBA synth pads with live pixel updates + real VirtIO-Snd PCM audio tones `0 -> 3`, WASI `/home/user/wasm-synth.log` persistence, ACPI S5 `reclaimed=1`, and host `rustic-mkfs fsck` + `cat` clean) + full pre-PR suite (`cargo xtask check`, `check-failure.sh`, `tools/tests`, 26 UEFI boot scenarios, `vm-install --wizard`).
 
-  - Remote GitHub Actions CI on M46 (PR #167): passed 2/2 (`check` 2m0s, `boot` 5m52s on Ubuntu 24.04 `-smp 2`, all 26 scenarios) and merged into `main` (`cb34547`); updated `.github/workflows/release.yml` & `tools/tests/test_release_kit.py` (PR #168, `d5f8e20`, 2/2 CI green: `check` 2m2s, `boot` 6m12s), tagged `v1.3`, and published GitHub Release `v1.3` (workflow run `51637437532`, `3m54s`).
+  - Remote GitHub Actions CI on M46 (PR #167): passed 2/2 (`check` 2m0s, `boot` 5m52s on Ubuntu 24.04 `-smp 2`, all 26 scenarios) and merged into `main` (`cb34547`); updated `.github/workflows/release.yml` & `tools/tests/test_release_kit.py` (PR #168, `d5f8e20`, 2/2 CI green: `check` 2m2s, `boot` 6m12s), tagged `v1.3`, and published GitHub Release `v1.3` (workflow run `51637437532`, `3m54s`); published `docs/ROADMAP-V2.md` (PR #169, `098a12a`, 2/2 CI green).
+- **Observed local M47 checks — Modular Monolith Refactor & File-Size Ceiling Guard (`refactor/m47-modular-monoliths`):**
+  - Split all 6 target monoliths into 34 cohesive submodules strictly `<= 1,500` LOC (`apps/rbus-broker/src/engine/`, `apps/supervisor/src/services/`, `apps/browser-tab/src/tab/`, `crates/ui/src/compositor/`, `apps/settings/src/app/`, `apps/files/src/app/`) preserving exact public APIs, `#![no_std]`, and `#![forbid(unsafe_code)]`.
+  - Added `tools/tests/test_modularity_guard.py` enforcing `<= 1,500` LOC on all M47 modules and all newly added Rust source files plus strict non-regression ratchets on legacy files.
+  - Verified full pre-PR suite (`cargo fmt --check`, `cargo xtask check`, `check-failure.sh`, `tools/tests`, 26/26 UEFI boot scenarios, and `vm-install --wizard`).
 
 ## Next Phase
 
-- Starting **`v1.4` — Architectural Hygiene & Pro Substrates (`M47`–`M50`)** per [ROADMAP-V2.md](ROADMAP-V2.md):
-  1. **M47:** Modular monolith refactor (`rbus-broker`, `supervisor`, `browser-tab`, `crates/ui/compositor`, `settings`, `files` -> `<1,500` LOC submodules + file-size ceiling check).
-  2. **M48:** Fine-grained SMP kernel locking (eliminate global `KERNEL_LOCK`) + per-CPU idle `HLT` + wake-on-IPI.
-  3. **M49:** Ring-3 multi-channel 48 kHz PCM audio mixer + pure `#![no_std]` `.wav` playback + `rustic-libc`/WASI PCM streams.
-  4. **M50:** Ring-3 VMO PTY + full ANSI/VT100/256-color terminal emulation in `apps/desktop-term`.
+- Merging PR #170 (`M47`), then continuing **`v1.4` — Architectural Hygiene & Pro Substrates** per [ROADMAP-V2.md](ROADMAP-V2.md):
+  1. **M48:** Fine-grained SMP kernel locking (eliminate global `KERNEL_LOCK`) + per-CPU idle `HLT` + wake-on-IPI.
+  2. **M49:** Ring-3 multi-channel 48 kHz PCM audio mixer + pure `#![no_std]` `.wav` playback + `rustic-libc`/WASI PCM streams.
+  3. **M50:** Ring-3 VMO PTY + full ANSI/VT100/256-color terminal emulation in `apps/desktop-term`.
