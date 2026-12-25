@@ -108,237 +108,267 @@ impl SysState {
 
 /// Registers the first-party `sys` service in `registry`.
 pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
+    let mut actions = vec![
+        ActionDesc {
+            name: String::from("hw_info"),
+            description: String::from(
+                "Read detected disks, active Ring-3 drivers, and installer status",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("install_start"),
+            description: String::from(
+                "Queue an in-RAM installation plan for supervisor to execute via /bin/installer.elf",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![p(
+                "plan",
+                ParamType::Str,
+                true,
+                "Line-oriented installation configuration key=value document",
+            )],
+        },
+        ActionDesc {
+            name: String::from("install_status"),
+            description: String::from("Query live installation phase, percentage, and message"),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("power"),
+            description: String::from("Request clean ACPI reboot or poweroff"),
+            required_action: ActionMask::WRITE,
+            params: vec![p(
+                "action",
+                ParamType::Str,
+                true,
+                "Requested power action: 'reboot' or 'poweroff'",
+            )],
+        },
+        ActionDesc {
+            name: String::from("set_hw"),
+            description: String::from("Admin: publish probed hardware and disk inventory"),
+            required_action: ActionMask::ADMIN,
+            params: vec![p(
+                "summary",
+                ParamType::Str,
+                true,
+                "Line-oriented hardware inventory string",
+            )],
+        },
+        ActionDesc {
+            name: String::from("poll_control"),
+            description: String::from(
+                "Admin: consume pending install plan or power action for supervisor",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("set_progress"),
+            description: String::from("Admin: update live installer progress state"),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                p("state", ParamType::Str, true, "idle|running|done|failed"),
+                p(
+                    "percent",
+                    ParamType::U64,
+                    true,
+                    "Progress percentage 0..=100",
+                ),
+                p(
+                    "message",
+                    ParamType::Str,
+                    true,
+                    "Human-readable status line",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("open_file"),
+            description: String::from(
+                "Request supervisor to open a file path with its associated desktop application",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![p(
+                "path",
+                ParamType::Str,
+                true,
+                "Absolute file path to open",
+            )],
+        },
+        ActionDesc {
+            name: String::from("launch_app"),
+            description: String::from(
+                "Request supervisor to launch a named desktop application from Spotlight or launcher",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![p(
+                "app",
+                ParamType::Str,
+                true,
+                "Application identifier (terminal, browser, files, editor, guard, ai, store, sysmon, settings)",
+            )],
+        },
+        ActionDesc {
+            name: String::from("set_timezone"),
+            description: String::from(
+                "Update persisted system timezone and UTC offset in /etc/settings.cfg and /etc/timezone",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                p("timezone", ParamType::Str, true, "IANA timezone name"),
+                p(
+                    "tz_offset_min",
+                    ParamType::Str,
+                    true,
+                    "Signed UTC offset in minutes (-720..=840)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("eject_usb"),
+            description: String::from("Request supervisor to flush and safely unmount /mnt/usb"),
+            required_action: ActionMask::WRITE,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("set_usb_status"),
+            description: String::from("Admin: update live /mnt/usb mounted status"),
+            required_action: ActionMask::ADMIN,
+            params: vec![p(
+                "mounted",
+                ParamType::Bool,
+                true,
+                "Whether /mnt/usb is currently mounted",
+            )],
+        },
+        ActionDesc {
+            name: String::from("telemetry"),
+            description: String::from(
+                "Read live memory frames, IPC channels, hardware drivers, and Ring-3 process list",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("set_telemetry"),
+            description: String::from(
+                "Admin: publish live kernel memory stats and active Ring-3 process table",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                p(
+                    "free_frames",
+                    ParamType::U64,
+                    true,
+                    "Free 4 KiB physical frames",
+                ),
+                p(
+                    "total_frames",
+                    ParamType::U64,
+                    true,
+                    "Observed baseline physical frames",
+                ),
+                p(
+                    "heap_pages",
+                    ParamType::U64,
+                    true,
+                    "Active kernel/user heap pages",
+                ),
+                p(
+                    "ipc_channels",
+                    ParamType::U64,
+                    true,
+                    "Live kernel IPC channels",
+                ),
+                p(
+                    "procs",
+                    ParamType::Str,
+                    true,
+                    "Newline-separated pid|name|role|killable entries",
+                ),
+                p(
+                    "driver_recoveries",
+                    ParamType::U64,
+                    false,
+                    "Total Ring-3 driver watchdog auto-recoveries since boot",
+                ),
+                p(
+                    "last_recovery",
+                    ParamType::Str,
+                    false,
+                    "Summary of most recent driver watchdog recovery",
+                ),
+                p(
+                    "cpu_usage_pct",
+                    ParamType::U64,
+                    false,
+                    "Aggregate SMP CPU utilization percentage (0..=100)",
+                ),
+                p(
+                    "cpu_cores",
+                    ParamType::U64,
+                    false,
+                    "Online SMP CPU core count",
+                ),
+                p(
+                    "cpu_core_pcts",
+                    ParamType::Str,
+                    false,
+                    "Comma-separated per-core SMP CPU utilization percentages (CPU0..CPU5)",
+                ),
+                p(
+                    "aslr_source",
+                    ParamType::Str,
+                    false,
+                    "Kernel Ring-0 ASLR hardware entropy source label",
+                ),
+                p(
+                    "smp_migrations",
+                    ParamType::U64,
+                    false,
+                    "Cumulative SMP load-balancing thread migrations",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("kill_app"),
+            description: String::from(
+                "Admin: request supervisor to safely terminate a non-protected user application PID",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![p(
+                "pid",
+                ParamType::U64,
+                true,
+                "Target killable user-application process ID",
+            )],
+        },
+        ActionDesc {
+            name: String::from("restart_driver"),
+            description: String::from(
+                "Admin: fault-inject / hot-restart an isolated Ring-3 hardware driver via supervisor watchdog",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![p(
+                "driver",
+                ParamType::Str,
+                true,
+                "Target driver subsystem ('audio' or 'net')",
+            )],
+        },
+    ];
+    crate::power_ops::register_power_actions(&mut actions);
     registry.register(ServiceDesc {
         name: String::from("sys"),
         version: String::from("0.1.0"),
         description: String::from(
             "System hardware probe inventory, graphical OS installer coordination, and power control",
         ),
-        actions: vec![
-            ActionDesc {
-                name: String::from("hw_info"),
-                description: String::from(
-                    "Read detected disks, active Ring-3 drivers, and installer status",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("install_start"),
-                description: String::from(
-                    "Queue an in-RAM installation plan for supervisor to execute via /bin/installer.elf",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![p(
-                    "plan",
-                    ParamType::Str,
-                    true,
-                    "Line-oriented installation configuration key=value document",
-                )],
-            },
-            ActionDesc {
-                name: String::from("install_status"),
-                description: String::from("Query live installation phase, percentage, and message"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("power"),
-                description: String::from("Request clean ACPI reboot or poweroff"),
-                required_action: ActionMask::WRITE,
-                params: vec![p(
-                    "action",
-                    ParamType::Str,
-                    true,
-                    "Requested power action: 'reboot' or 'poweroff'",
-                )],
-            },
-            ActionDesc {
-                name: String::from("set_hw"),
-                description: String::from("Admin: publish probed hardware and disk inventory"),
-                required_action: ActionMask::ADMIN,
-                params: vec![p(
-                    "summary",
-                    ParamType::Str,
-                    true,
-                    "Line-oriented hardware inventory string",
-                )],
-            },
-            ActionDesc {
-                name: String::from("poll_control"),
-                description: String::from(
-                    "Admin: consume pending install plan or power action for supervisor",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("set_progress"),
-                description: String::from("Admin: update live installer progress state"),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    p("state", ParamType::Str, true, "idle|running|done|failed"),
-                    p("percent", ParamType::U64, true, "Progress percentage 0..=100"),
-                    p("message", ParamType::Str, true, "Human-readable status line"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("open_file"),
-                description: String::from(
-                    "Request supervisor to open a file path with its associated desktop application",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![p(
-                    "path",
-                    ParamType::Str,
-                    true,
-                    "Absolute file path to open",
-                )],
-            },
-            ActionDesc {
-                name: String::from("launch_app"),
-                description: String::from(
-                    "Request supervisor to launch a named desktop application from Spotlight or launcher",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![p(
-                    "app",
-                    ParamType::Str,
-                    true,
-                    "Application identifier (terminal, browser, files, editor, guard, ai, store, sysmon, settings)",
-                )],
-            },
-            ActionDesc {
-                name: String::from("set_timezone"),
-                description: String::from(
-                    "Update persisted system timezone and UTC offset in /etc/settings.cfg and /etc/timezone",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    p("timezone", ParamType::Str, true, "IANA timezone name"),
-                    p(
-                        "tz_offset_min",
-                        ParamType::Str,
-                        true,
-                        "Signed UTC offset in minutes (-720..=840)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("eject_usb"),
-                description: String::from(
-                    "Request supervisor to flush and safely unmount /mnt/usb",
-                ),
-                required_action: ActionMask::WRITE,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("set_usb_status"),
-                description: String::from("Admin: update live /mnt/usb mounted status"),
-                required_action: ActionMask::ADMIN,
-                params: vec![p(
-                    "mounted",
-                    ParamType::Bool,
-                    true,
-                    "Whether /mnt/usb is currently mounted",
-                )],
-            },
-            ActionDesc {
-                name: String::from("telemetry"),
-                description: String::from(
-                    "Read live memory frames, IPC channels, hardware drivers, and Ring-3 process list",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("set_telemetry"),
-                description: String::from(
-                    "Admin: publish live kernel memory stats and active Ring-3 process table",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    p("free_frames", ParamType::U64, true, "Free 4 KiB physical frames"),
-                    p("total_frames", ParamType::U64, true, "Observed baseline physical frames"),
-                    p("heap_pages", ParamType::U64, true, "Active kernel/user heap pages"),
-                    p("ipc_channels", ParamType::U64, true, "Live kernel IPC channels"),
-                    p(
-                        "procs",
-                        ParamType::Str,
-                        true,
-                        "Newline-separated pid|name|role|killable entries",
-                    ),
-                    p(
-                        "driver_recoveries",
-                        ParamType::U64,
-                        false,
-                        "Total Ring-3 driver watchdog auto-recoveries since boot",
-                    ),
-                    p(
-                        "last_recovery",
-                        ParamType::Str,
-                        false,
-                        "Summary of most recent driver watchdog recovery",
-                    ),
-                    p(
-                        "cpu_usage_pct",
-                        ParamType::U64,
-                        false,
-                        "Aggregate SMP CPU utilization percentage (0..=100)",
-                    ),
-                    p(
-                        "cpu_cores",
-                        ParamType::U64,
-                        false,
-                        "Online SMP CPU core count",
-                    ),
-                    p(
-                        "cpu_core_pcts",
-                        ParamType::Str,
-                        false,
-                        "Comma-separated per-core SMP CPU utilization percentages (CPU0..CPU5)",
-                    ),
-                    p(
-                        "aslr_source",
-                        ParamType::Str,
-                        false,
-                        "Kernel Ring-0 ASLR hardware entropy source label",
-                    ),
-                    p(
-                        "smp_migrations",
-                        ParamType::U64,
-                        false,
-                        "Cumulative SMP load-balancing thread migrations",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("kill_app"),
-                description: String::from(
-                    "Admin: request supervisor to safely terminate a non-protected user application PID",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![p(
-                    "pid",
-                    ParamType::U64,
-                    true,
-                    "Target killable user-application process ID",
-                )],
-            },
-            ActionDesc {
-                name: String::from("restart_driver"),
-                description: String::from(
-                    "Admin: fault-inject / hot-restart an isolated Ring-3 hardware driver via supervisor watchdog",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![p(
-                    "driver",
-                    ParamType::Str,
-                    true,
-                    "Target driver subsystem ('audio' or 'net')",
-                )],
-            },
-        ],
+        actions,
     });
 }
 

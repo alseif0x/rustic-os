@@ -259,6 +259,8 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
     let mut mcfg = None;
     let mut fadt = None;
     let mut dmar = None;
+    let mut ecdt = None;
+    let mut aml_power = acpi::AmlPowerSummary::default();
     for addr in sdt_addresses {
         if addr == 0 {
             continue;
@@ -287,18 +289,45 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
             && let Ok(parsed) = acpi::parse_dmar(&table)
         {
             dmar = Some(parsed);
+        } else if header.signature == *b"ECDT"
+            && ecdt.is_none()
+            && let Ok(table) = read_acpi_table(memory, addr)
+            && let Ok(parsed) = acpi::parse_ecdt(&table)
+        {
+            ecdt = Some(parsed);
+        } else if header.signature == *b"SSDT"
+            && let Ok(table) = read_acpi_table(memory, addr)
+            && let Ok(found) = acpi::scan_sdt_power_devices(&table)
+        {
+            aml_power.merge(found);
         }
     }
 
     if let Some(parsed_fadt) = fadt {
-        let s5 = if parsed_fadt.dsdt_addr != 0 {
-            read_acpi_table(memory, parsed_fadt.dsdt_addr)
-                .ok()
-                .and_then(|dsdt| acpi::parse_dsdt_s5(&dsdt).ok())
-        } else {
-            None
-        };
-        arch::power::initialize(acpi::AcpiPowerInfo::from_fadt(parsed_fadt, s5));
+        let mut s5 = None;
+        if parsed_fadt.dsdt_addr != 0
+            && let Ok(dsdt) = read_acpi_table(memory, parsed_fadt.dsdt_addr)
+        {
+            s5 = acpi::parse_dsdt_s5(&dsdt).ok();
+            if let Ok(found) = acpi::scan_sdt_power_devices(&dsdt) {
+                aml_power.merge(found);
+            }
+        }
+        let power_info = acpi::AcpiPowerInfo::from_fadt(parsed_fadt, s5);
+        arch::power::initialize(power_info);
+        arch::power::initialize_telemetry(acpi::AcpiPlatformTelemetry {
+            fadt_present: true,
+            pm_profile: parsed_fadt.preferred_pm_profile,
+            pm1a_cnt_blk: parsed_fadt.pm1a_cnt_blk,
+            has_s5: power_info.pm1a_s5_command().is_some(),
+            has_reset: power_info.reset_io_port.is_some(),
+            ac_adapters: aml_power.ac_adapters,
+            batteries: aml_power.batteries,
+            thermal_zones: aml_power.thermal_zones,
+            embedded_controllers: aml_power.embedded_controllers,
+            ec_cmd_port: ecdt.map_or(0, |e| e.cmd_port),
+            ec_data_port: ecdt.map_or(0, |e| e.data_port),
+        });
     }
 
     if let Some(parsed_dmar) = dmar {

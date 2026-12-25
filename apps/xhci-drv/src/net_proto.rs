@@ -23,6 +23,11 @@ pub const ETH_MTU: u64 = 1500;
 pub const MIN_ETH_FRAME_BYTES: usize = 14;
 pub const MAX_ETH_FRAME_BYTES: usize = 1514;
 
+/// USB-Ethernet protocol discriminants returned in `NetReply.w3` for `NET_OP_INFO`.
+pub const USB_NET_PROTO_UNKNOWN: u64 = 0;
+pub const USB_NET_PROTO_CDC_ECM: u64 = 1;
+pub const USB_NET_PROTO_RNDIS: u64 = 2;
+
 /// Packs a 6-byte Ethernet MAC address into a little-endian `u64` (`mac[0]` in bits `0..8`).
 pub const fn pack_mac(mac: [u8; 6]) -> u64 {
     u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0])
@@ -117,6 +122,7 @@ pub struct NetReply {
     pub status: u64,
     pub w1: u64,
     pub w2: u64,
+    pub w3: u64,
 }
 
 impl NetReply {
@@ -125,6 +131,7 @@ impl NetReply {
             status: NET_STATUS_OK,
             w1: 0,
             w2: 0,
+            w3: 0,
         }
     }
 
@@ -133,14 +140,20 @@ impl NetReply {
             status,
             w1: 0,
             w2: 0,
+            w3: 0,
         }
     }
 
     pub const fn info(mac: [u8; 6], mtu: u64) -> Self {
+        Self::info_with_proto(mac, mtu, USB_NET_PROTO_UNKNOWN)
+    }
+
+    pub const fn info_with_proto(mac: [u8; 6], mtu: u64, proto: u64) -> Self {
         Self {
             status: NET_STATUS_OK,
             w1: pack_mac(mac),
             w2: mtu,
+            w3: proto,
         }
     }
 
@@ -149,11 +162,12 @@ impl NetReply {
             status: NET_STATUS_OK,
             w1,
             w2: 0,
+            w3: 0,
         }
     }
 
     pub fn encode(self) -> [u8; 64] {
-        runtime::encode([self.status, self.w1, self.w2, 0, 0, 0, 0, 0])
+        runtime::encode([self.status, self.w1, self.w2, self.w3, 0, 0, 0, 0])
     }
 }
 

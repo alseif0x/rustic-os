@@ -711,7 +711,7 @@ impl UiBackend for CompositorClient {
     }
 
     fn set_status_text(&mut self, text: &str) -> Result<u64, UiCallError> {
-        self.set_status_text_with_telemetry(text, None, None)
+        self.set_status_text_full(text, None, None, None)
     }
 
     fn set_status_text_with_telemetry(
@@ -719,6 +719,16 @@ impl UiBackend for CompositorClient {
         text: &str,
         volume: Option<u8>,
         ymd: Option<(u16, u8, u8)>,
+    ) -> Result<u64, UiCallError> {
+        self.set_status_text_full(text, volume, ymd, None)
+    }
+
+    fn set_status_text_full(
+        &mut self,
+        text: &str,
+        volume: Option<u8>,
+        ymd: Option<(u16, u8, u8)>,
+        power: Option<(bool, bool, u8, u16)>,
     ) -> Result<u64, UiCallError> {
         let (in_off, in_len) = if !text.is_empty() {
             if text.len() > 128 {
@@ -732,6 +742,16 @@ impl UiBackend for CompositorClient {
         let packed_ymd = ymd.map_or(0, |(y, m, d)| {
             (u64::from(y) << 16) | (u64::from(m) << 8) | u64::from(d)
         });
+        let packed_power = power.map_or(0, |(ac, bat, pct, temp)| {
+            let mut word = 0x8000_0000u64;
+            if ac {
+                word |= 0x4000_0000;
+            }
+            if bat {
+                word |= 0x2000_0000;
+            }
+            word | (u64::from(pct.min(100)) << 16) | u64::from(temp.min(2000))
+        });
         let reply = self.rpc(
             [
                 UI_OP_SET_STATUS,
@@ -739,7 +759,7 @@ impl UiBackend for CompositorClient {
                 in_len,
                 volume_tagged,
                 packed_ymd,
-                0,
+                packed_power,
                 0,
                 0,
             ],

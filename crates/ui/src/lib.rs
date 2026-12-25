@@ -22,8 +22,8 @@ pub use color::{Color, PixelFormat};
 pub use compositor::{
     ActionEvent, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem, DesktopNotification,
     DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS,
-    MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SYSTEM_TRAY_BUTTONS, ThemeMode, TrayButton,
-    UiError, WORKSPACE_COUNT, Window, WindowChrome, WindowSnap, WindowSummary,
+    MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PowerStatus, SYSTEM_TRAY_BUTTONS, ThemeMode,
+    TrayButton, UiError, WORKSPACE_COUNT, Window, WindowChrome, WindowSnap, WindowSummary,
 };
 pub use font::{
     GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, draw_text_aa, lookup_glyph,

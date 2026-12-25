@@ -701,7 +701,7 @@ fn execute_stage(
                     "hwdiag: pipelines and redirections are not supported",
                 ));
             }
-            m5_cmds::cmd_hwdiag(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            crate::m58_cmds::cmd_hwdiag(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
         name @ ("wasm" | "run") => {
@@ -791,55 +791,16 @@ fn execute_stage(
             m22_cmds::cmd_keyring(args, rbus, out)?;
             Ok(false)
         }
+        "power" => {
+            crate::m58_cmds::cmd_power(args, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
 
 fn write_help(out: &mut Vec<u8>) {
-    let text = concat!(
-        "Commands:\n",
-        "  help                         Show available commands\n",
-        "  echo [text...]               Echo text (supports quotes, pipes, >, >>)\n",
-        "  ps                           List active processes\n",
-        "  mem                          Show free physical frames and heap pages\n",
-        "  uptime                       Show kernel ticks since boot\n",
-        "  history                      Show command history\n",
-        "  pwd / cd [path]              Print or change working directory\n",
-        "  ls [path] / cat [path...]    List directory entries or print file contents\n",
-        "  mkdir / rm / rmdir / mv      Create, remove, or rename files and directories\n",
-        "  stat <path> / df / sync      Inspect metadata, usage, or flush RusticFS\n",
-        "  snap <create|list|rollback|delete|diff>  Manage CoW snapshots\n",
-        "  grep / wc / head / sort      Text pipeline filters\n",
-        "  exec <elf> [arg] [&]         Execute disk-resident ELF64 binary\n",
-        "  edit <path>                  Open RusticEdit TUI text editor\n",
-        "  jobs / kill <pid> / wait <pid> List, terminate, or wait on background jobs\n",
-        "  rbus <list|describe|read|write>  Interact with typed RBus services\n",
-        "  grant / grants / revoke      Manage scoped ADR-0002 capability grants\n",
-        "  approvals / approve / deny   Review and decide ConfirmationPolicy::Required tickets\n",
-        "  audit [limit]                Inspect append-only RBus audit log\n",
-        "  net <info|load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
-        "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
-        "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
-        "  ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture>  Semantic GUI compositor\n",
-        "  browse <elf> [bg=1] <args>   Launch isolated Ring-3 browser tab over RBus\n",
-        "  term <elf> [bg=1] [args]     Launch interactive graphical terminal over RBus\n",
-        "  files <elf> [bg=1] [args]    Launch graphical file & CoW snapshot manager over RBus\n",
-        "  audio <info|mixer|volume|mute|chvol|tone|play|mix>  4-channel PCM mixer & WAV playback\n",
-        "  vault <status|unlock|lock>   Manage ChaCha20-Poly1305 encrypted /vault container\n",
-        "  sysmon [elf] [bg=1]          Launch native Ring-3 System Monitor GUI app\n",
-        "  settings [elf] [bg=1]        Launch native Ring-3 RusticOS Settings GUI app\n",
-        "  store [elf] [bg=1]           Launch native Ring-3 Graphical App Store & A/B Updater\n",
-        "  editor [elf] [bg=1] [path=]  Launch native Ring-3 Graphical Text Editor\n",
-        "  hwdiag [elf] [bg=1]          Launch native Ring-3 Hardware Diagnostics GUI app\n",
-        "  date                         Show UTC date/time from hardware CMOS RTC\n",
-        "  whoami / passwd              Show active user or update KDF password in /etc/shadow.cfg\n",
-        "  useradd / userdel / sudo     Manage admin/standard users and elevated commands\n",
-        "  eject [/mnt/usb]             Flush and safely unmount removable USB drive\n",
-        "  session <status|login|logout|lock|unlock|users>  Manage desktop session auth\n",
-        "  install-os                   Install RusticOS (UEFI GPT + FAT32 + RusticFS) to blank disk\n",
-        "  poweroff / reboot / exit     Clean ACPI S5 power-off, ACPI reset, or session exit\n",
-    );
-    out.extend_from_slice(text.as_bytes());
+    crate::m58_cmds::write_help(out);
 }
 
 fn cmd_ps(sup: &mut impl SupervisorClient, out: &mut Vec<u8>) -> Result<(), String> {

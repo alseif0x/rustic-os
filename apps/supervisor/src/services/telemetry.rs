@@ -296,6 +296,7 @@ pub(super) fn shutdown_rbus_mcp_and_net(
         rng_pid,
         net_drv_pid,
         net_drv_id: _,
+        net_drv_label: _,
         net_srv_pid,
     }) = net
     {
@@ -431,6 +432,7 @@ pub(super) fn poll_driver_watchdog(
         if let Some(new_stack) = start_net_stack(me, rbus_stack, usb_storage) {
             let new_drv_pid = new_stack.net_drv_pid;
             let new_name = driver_short_name(new_stack.net_drv_id);
+            desktop_session.nic_driver_label = new_stack.net_drv_label;
             services.net_srv_pid = new_stack.net_srv_pid;
             *net = Some(new_stack);
             if let Some(vfs_stack) = vfs {
@@ -438,6 +440,7 @@ pub(super) fn poll_driver_watchdog(
             }
             desktop_session.driver_recoveries = desktop_session.driver_recoveries.saturating_add(1);
             desktop_session.last_recovery = format!("{new_name} PID {old_nic_pid}->{new_drv_pid}");
+            publish_power_telemetry(rbus_stack, desktop_session, true);
             publish_live_telemetry(rbus_stack, jobs, desktop_session, true);
             if notify_desktop {
                 notify_desktop_toast(
@@ -693,6 +696,100 @@ pub(super) fn publish_live_telemetry(
     });
 }
 
+pub(super) fn publish_power_telemetry(
+    rbus: &mut RBusStack,
+    desktop_session: &mut DesktopSessionState,
+    force: bool,
+) {
+    let now = runtime::clock();
+    if !force
+        && desktop_session.last_power_tick != 0
+        && now.saturating_sub(desktop_session.last_power_tick) < 300
+    {
+        return;
+    }
+    desktop_session.last_power_tick = now;
+
+    let Ok(words) = runtime::control([abi::POWER_INFO, 0, 0, 0, 0, 0, 0, 0]) else {
+        return;
+    };
+    let flags = words[0];
+    let ac_online = (flags & (1 << 0)) != 0;
+    let battery_present = (flags & (1 << 1)) != 0;
+    let has_s5 = (flags & (1 << 2)) != 0;
+    let has_reset = (flags & (1 << 3)) != 0;
+    let has_ec = (flags & (1 << 4)) != 0;
+    let temp_hw_dts = (flags & (1 << 5)) != 0;
+    let fadt_present = (flags & (1 << 6)) != 0;
+    let battery_pct = words[1].min(100);
+    let temp_deci_c = words[2].min(2000);
+    let pm_profile = match words[3] {
+        1 => "Desktop",
+        2 => "Mobile",
+        3 => "Workstation",
+        4 => "EnterpriseServer",
+        5 => "SOHOServer",
+        6 => "AppliancePC",
+        7 => "PerformanceServer",
+        8 => "Tablet",
+        _ => "Unspecified",
+    };
+    let ac_adapters = words[4] & 0xFF;
+    let batteries = (words[4] >> 8) & 0xFF;
+    let thermal_zones = (words[4] >> 16) & 0xFF;
+    let pm1a_port = words[5] & 0xFFFF;
+    let temp_source = if temp_hw_dts {
+        "cpu-dts"
+    } else {
+        "acpi-nominal"
+    };
+
+    desktop_session.ac_online = ac_online;
+    desktop_session.battery_present = battery_present;
+    desktop_session.battery_pct = battery_pct as u8;
+    desktop_session.temp_deci_c = temp_deci_c as u16;
+
+    let nic = if desktop_session.nic_driver_label.is_empty() {
+        "none"
+    } else {
+        desktop_session.nic_driver_label
+    };
+    let _ = rbus.client.call(&CallRequest {
+        service: String::from("sys"),
+        action: String::from("set_power_info"),
+        resource: String::from("service:sys"),
+        args: vec![
+            (String::from("fadt_present"), Value::Bool(fadt_present)),
+            (String::from("ac_online"), Value::Bool(ac_online)),
+            (
+                String::from("battery_present"),
+                Value::Bool(battery_present),
+            ),
+            (String::from("battery_pct"), Value::U64(battery_pct)),
+            (String::from("temp_deci_c"), Value::U64(temp_deci_c)),
+            (
+                String::from("temp_source"),
+                Value::Str(String::from(temp_source)),
+            ),
+            (
+                String::from("pm_profile"),
+                Value::Str(String::from(pm_profile)),
+            ),
+            (String::from("has_s5"), Value::Bool(has_s5)),
+            (String::from("has_reset"), Value::Bool(has_reset)),
+            (String::from("has_ec"), Value::Bool(has_ec)),
+            (String::from("pm1a_port"), Value::U64(pm1a_port)),
+            (String::from("ac_adapters"), Value::U64(ac_adapters)),
+            (String::from("batteries"), Value::U64(batteries)),
+            (String::from("thermal_zones"), Value::U64(thermal_zones)),
+            (String::from("nic_driver"), Value::Str(String::from(nic))),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
+}
+
 pub(super) fn update_taskbar_status(
     rbus: &mut RBusStack,
     desktop_session: &mut DesktopSessionState,
@@ -800,13 +897,36 @@ pub(super) fn update_taskbar_status(
         "V:LCK"
     };
     let status = format!("{user} | {km_tag} | {vol_tag} | {usb_tag}{state_tag} | {clock_hhmm}");
-    if !force && status == desktop_session.last_status_text {
+    let status_key = format!(
+        "{status}|{}|{}|{}|{}",
+        u8::from(desktop_session.ac_online),
+        u8::from(desktop_session.battery_present),
+        desktop_session.battery_pct,
+        desktop_session.temp_deci_c,
+    );
+    if !force && status_key == desktop_session.last_status_text {
         return;
     }
 
     let mut status_args = vec![
-        (String::from("text"), Value::Str(status.clone())),
+        (String::from("text"), Value::Str(status)),
         (String::from("volume"), Value::U64(volume.min(100))),
+        (
+            String::from("ac_online"),
+            Value::Bool(desktop_session.ac_online),
+        ),
+        (
+            String::from("battery_present"),
+            Value::Bool(desktop_session.battery_present),
+        ),
+        (
+            String::from("battery_pct"),
+            Value::U64(u64::from(desktop_session.battery_pct)),
+        ),
+        (
+            String::from("temp_deci_c"),
+            Value::U64(u64::from(desktop_session.temp_deci_c)),
+        ),
     ];
     if let Some((y, m, d)) = cal_ymd {
         status_args.push((String::from("year"), Value::U64(y)));
@@ -823,6 +943,6 @@ pub(super) fn update_taskbar_status(
         confirmed: false,
     };
     if rbus.client.call(&set_req).is_ok() {
-        desktop_session.last_status_text = status;
+        desktop_session.last_status_text = status_key;
     }
 }

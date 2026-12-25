@@ -45,6 +45,7 @@ use crate::js_ops::JsJobQueue;
 use crate::llm_client::LlmBackend;
 use crate::mixer::AudioMixer;
 use crate::net_client::{NetBackend, NetCallError};
+use crate::power_ops::PowerTelemetry;
 use crate::pty::PtyManager;
 use crate::sys_ops::SysState;
 use crate::ui_client::{UiBackend, UiCallError};
@@ -203,6 +204,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) ntp_unix_secs: u64,
     pub(crate) app_firewall: AppFirewall,
     pub(crate) sys: SysState,
+    pub(crate) power: PowerTelemetry,
     pub(crate) pty: PtyManager,
     pub(crate) js: JsJobQueue,
 }
@@ -246,6 +248,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ntp_unix_secs: 0,
             app_firewall: AppFirewall::new(),
             sys: SysState::new(),
+            power: PowerTelemetry::new(),
             pty: PtyManager::new(),
             js: JsJobQueue::new(),
         }
@@ -852,6 +855,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_telemetry") => self.exec_sys_set_telemetry(caller, req),
             ("sys", "kill_app") => self.exec_sys_kill_app(req),
             ("sys", "restart_driver") => self.exec_sys_restart_driver(req),
+            ("sys", "power_info") => self.exec_sys_power_info(),
+            ("sys", "set_power_info") => self.exec_sys_set_power_info(caller, req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "mute") => self.exec_audio_mute(req),
@@ -950,6 +955,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     ("sys", "install_status")
                     | ("sys", "telemetry")
                     | ("sys", "set_telemetry")
+                    | ("sys", "power_info")
+                    | ("sys", "set_power_info")
                     | ("ui", "status_bar")
                     | ("session", "status") => true,
                     _ => false,

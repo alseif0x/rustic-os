@@ -1279,6 +1279,11 @@ pub(super) fn launch_hwdiag_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Workspace(String::from("/vault")),
             ActionMask::READ,
             ConfirmationPolicy::None,
@@ -1292,7 +1297,7 @@ pub(super) fn launch_hwdiag_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/hwdiag.elf",
-            args: "win_x=110 win_y=62 win_w=580 win_h=396",
+            args: "win_x=110 win_y=56 win_w=600 win_h=430",
             grants: &grants,
             admin_rbus: false,
         },

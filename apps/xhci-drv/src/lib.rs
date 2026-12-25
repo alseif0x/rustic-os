@@ -16,6 +16,8 @@ pub mod msc;
 pub mod net_proto;
 pub mod protocol;
 pub mod usb_net;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod usb_net_io;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use driver::run;

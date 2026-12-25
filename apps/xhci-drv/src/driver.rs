@@ -24,8 +24,8 @@ use crate::{
         scsi_read_10, scsi_read_capacity_10, scsi_request_sense, scsi_write_10,
     },
     net_proto::{
-        ETH_MTU, MAX_ETH_FRAME_BYTES, MIN_ETH_FRAME_BYTES, NET_STATUS_BOUNDS, NET_STATUS_INVALID,
-        NET_STATUS_IO, NET_STATUS_NO_VMO, NetReply, NetRequest, validate_net_vmo_range,
+        ETH_MTU, NET_STATUS_BOUNDS, NET_STATUS_INVALID, NET_STATUS_IO, NET_STATUS_NO_VMO, NetReply,
+        NetRequest, validate_net_vmo_range,
     },
     protocol::{
         CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1, CAP_HCSPARAMS2, CAP_RTSOFF,
@@ -44,7 +44,8 @@ use crate::{
         dci_out, default_ep0_mps, dev_slot_base, encode_xhci_interval, xecp_initial_offset,
         xecp_step,
     },
-    usb_net::{UsbNetConfig, decode_usb_mac_string, pack_usb_net_word, parse_usb_net_config},
+    usb_net::{decode_usb_mac_string, pack_usb_net_word, parse_usb_net_config},
+    usb_net_io::UsbNetDevice,
 };
 
 const RESET_POLL_BUDGET: usize = 500_000;
@@ -70,14 +71,14 @@ impl DriverError {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ProducerRing {
+pub(crate) struct ProducerRing {
     offset: usize,
     enqueue: usize,
-    cycle: bool,
+    pub(crate) cycle: bool,
 }
 
 impl ProducerRing {
-    const fn new(offset: usize) -> Self {
+    pub(crate) const fn new(offset: usize) -> Self {
         Self {
             offset,
             enqueue: 0,
@@ -85,7 +86,7 @@ impl ProducerRing {
         }
     }
 
-    fn push(&mut self, dma: &DmaBuffer, trb: Trb) -> Result<u64, DriverError> {
+    pub(crate) fn push(&mut self, dma: &DmaBuffer, trb: Trb) -> Result<u64, DriverError> {
         let usable = RING_TRBS - 1;
         let trb_off = self.offset + self.enqueue * TRB_BYTES;
         write_trb(dma, trb_off, trb)?;
@@ -122,15 +123,6 @@ const MSC_CBW_OFF: usize = PAGE_BYTES;
 const MSC_CSW_OFF: usize = PAGE_BYTES + 0x0100;
 const MSC_DATA_OFF: usize = 2 * PAGE_BYTES;
 
-const USB_NET_DMA_PAGES: u64 = 6;
-const USB_NET_OUT_RING_OFF: usize = 0x0000;
-const USB_NET_IN_RING_OFF: usize = 0x0400;
-const USB_NET_TX_BUF_OFF: usize = PAGE_BYTES;
-const USB_NET_RX_BASE_OFF: usize = 2 * PAGE_BYTES;
-const USB_NET_RX_SLOTS: usize = 8;
-const USB_NET_RX_SLOT_BYTES: usize = 2048;
-const MAX_NET_RX_QUEUE: usize = 64;
-
 struct MscDevice {
     dma: DmaBuffer,
     slot_id: u8,
@@ -143,30 +135,17 @@ struct MscDevice {
     sectors: u64,
 }
 
-struct UsbNetDevice {
-    dma: DmaBuffer,
-    slot_id: u8,
-    dci_o: u8,
-    dci_i: u8,
-    bulk_out_mps: u16,
-    mac: [u8; 6],
-    out_ring: ProducerRing,
-    in_ring: ProducerRing,
-    rx_trb_phys: [u64; USB_NET_RX_SLOTS],
-    rx_queue: VecDeque<Vec<u8>>,
-}
-
 pub struct XhciDriver {
     dev: PciDevice,
-    bar0: Option<MmioBar>,
-    dma: DmaBuffer,
+    pub(crate) bar0: Option<MmioBar>,
+    pub(crate) dma: DmaBuffer,
     op_base: usize,
-    db_base: usize,
+    pub(crate) db_base: usize,
     ir0_base: usize,
-    ctx_size: usize,
+    pub(crate) ctx_size: usize,
     max_ports: u8,
     probed_ports: u32,
-    cmd_ring: ProducerRing,
+    pub(crate) cmd_ring: ProducerRing,
     ev_deq: usize,
     ev_cycle: bool,
     next_slot_idx: usize,
@@ -176,9 +155,9 @@ pub struct XhciDriver {
     msc_count: u64,
     msc_sectors: u64,
     msc_lba0_hash: u64,
-    usb_net_dev: Option<UsbNetDevice>,
-    usb_net_count: u16,
-    usb_net_mac: [u8; 6],
+    pub(crate) usb_net_dev: Option<UsbNetDevice>,
+    pub(crate) usb_net_count: u16,
+    pub(crate) usb_net_mac: [u8; 6],
 }
 
 impl XhciDriver {
@@ -578,17 +557,7 @@ impl XhciDriver {
                 .write64(CTRL_DATA_OFFSET + off, 0)
                 .map_err(|_| DriverError::Hardware(20))?;
         }
-        let get_cfg = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 128, 0x00];
-        self.control_transfer(slot_id, &mut ep0_ring, get_cfg, Some(128))
-            .map_err(|_| DriverError::Hardware(20))?;
-
-        let mut cfg_bytes = [0u8; 128];
-        for (i, b) in cfg_bytes.iter_mut().enumerate() {
-            *b = self
-                .dma
-                .read8(CTRL_DATA_OFFSET + i)
-                .map_err(|_| DriverError::Hardware(21))?;
-        }
+        let cfg_bytes = self.read_config_descriptor(slot_id, &mut ep0_ring, 0)?;
         let hid_cfg: HidInterfaceConfig = match parse_hid_boot_config(&cfg_bytes) {
             Some(cfg) => cfg,
             None => {
@@ -604,20 +573,16 @@ impl XhciDriver {
                 }
                 let mut net_cfg = parse_usb_net_config(&cfg_bytes);
                 if num_configs > 1 && (net_cfg.is_none() || net_cfg.is_some_and(|c| !c.is_ecm)) {
-                    for off in (0..128).step_by(8) {
-                        let _ = self.dma.write64(CTRL_DATA_OFFSET + off, 0);
-                    }
-                    let get_cfg1 = [0x80, 0x06, 0x01, 0x02, 0x00, 0x00, 128, 0x00];
-                    if self
-                        .control_transfer(slot_id, &mut ep0_ring, get_cfg1, Some(128))
-                        .is_ok()
-                    {
-                        let mut cfg1 = [0u8; 128];
-                        for (i, b) in cfg1.iter_mut().enumerate() {
-                            *b = self.dma.read8(CTRL_DATA_OFFSET + i).unwrap_or(0);
-                        }
-                        if let Some(ecm) = parse_usb_net_config(&cfg1) {
-                            net_cfg = Some(ecm);
+                    for cfg_idx in 1..num_configs.min(4) {
+                        if let Ok(alt_cfg) =
+                            self.read_config_descriptor(slot_id, &mut ep0_ring, cfg_idx)
+                            && let Some(cand) = parse_usb_net_config(&alt_cfg)
+                            && (cand.is_ecm || net_cfg.is_none())
+                        {
+                            net_cfg = Some(cand);
+                            if cand.is_ecm {
+                                break;
+                            }
                         }
                     }
                 }
@@ -653,9 +618,15 @@ impl XhciDriver {
                     }
                     self.usb_net_count = self.usb_net_count.saturating_add(1);
                     self.usb_net_mac = mac;
-                    if usb_net.is_ecm && self.usb_net_dev.is_none() {
-                        let _ =
-                            self.init_usb_net(slot_id, out_ctx_off, &mut ep0_ring, usb_net, mac);
+                    if self.usb_net_dev.is_none() {
+                        let _ = self.init_usb_net(
+                            slot_id,
+                            port_id,
+                            out_ctx_off,
+                            &mut ep0_ring,
+                            usb_net,
+                            mac,
+                        );
                     }
                     return Ok(());
                 }
@@ -991,241 +962,6 @@ impl XhciDriver {
         Ok(())
     }
 
-    fn init_usb_net(
-        &mut self,
-        slot_id: u8,
-        out_ctx_off: usize,
-        ep0_ring: &mut ProducerRing,
-        usb_net: UsbNetConfig,
-        mac: [u8; 6],
-    ) -> Result<(), DriverError> {
-        // 1. Activate CDC-ECM configuration and Bulk-capable Data alternate setting.
-        let set_cfg = [
-            0x00,
-            0x09,
-            usb_net.config_value,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-        ];
-        self.control_transfer(slot_id, ep0_ring, set_cfg, None)
-            .map_err(|_| DriverError::Hardware(34))?;
-
-        if usb_net.data_alt != 0 {
-            let set_iface = [
-                0x01,
-                0x0b,
-                usb_net.data_alt,
-                0x00,
-                usb_net.data_iface,
-                0x00,
-                0x00,
-                0x00,
-            ];
-            self.control_transfer(slot_id, ep0_ring, set_iface, None)
-                .map_err(|_| DriverError::Hardware(35))?;
-        }
-
-        // Best-effort CDC-ECM SET_ETHERNET_PACKET_FILTER (Directed + Broadcast + Multicast + Promiscuous).
-        let set_filter = [0x21, 0x43, 0x0f, 0x00, usb_net.comm_iface, 0x00, 0x00, 0x00];
-        let _ = self.control_transfer(slot_id, ep0_ring, set_filter, None);
-
-        // 2. Allocate dedicated 6-page (24 KiB) DMA pool for CDC-ECM Bulk rings + TX + 8x2KiB RX slots.
-        let net_dma = DmaBuffer::alloc(USB_NET_DMA_PAGES).map_err(|_| DriverError::Hardware(36))?;
-        for off in (0..(USB_NET_DMA_PAGES as usize) * PAGE_BYTES).step_by(8) {
-            let _ = net_dma.write64(off, 0);
-        }
-        let net_phys = net_dma.phys();
-
-        let dci_o = dci_out(usb_net.bulk_out_ep);
-        let dci_i = dci_in(usb_net.bulk_in_ep);
-        let max_dci = dci_o.max(dci_i);
-
-        for off in (0..PAGE_BYTES).step_by(8) {
-            let _ = self.dma.write64(INPUT_CTX_OFFSET + off, 0);
-        }
-        let add_flags = 1u32 | (1u32 << dci_o) | (1u32 << dci_i);
-        self.dma
-            .write32(INPUT_CTX_OFFSET + 4, add_flags)
-            .map_err(|_| DriverError::Hardware(36))?;
-
-        let slot_ctx_off = INPUT_CTX_OFFSET + self.ctx_size;
-        let out_dw0 = self
-            .dma
-            .read32(out_ctx_off)
-            .map_err(|_| DriverError::Hardware(36))?;
-        let out_dw1 = self
-            .dma
-            .read32(out_ctx_off + 4)
-            .map_err(|_| DriverError::Hardware(36))?;
-        let updated_dw0 = (out_dw0 & !(0x1f << 27)) | (u32::from(max_dci) << 27);
-        self.dma
-            .write32(slot_ctx_off, updated_dw0)
-            .map_err(|_| DriverError::Hardware(36))?;
-        self.dma
-            .write32(slot_ctx_off + 4, out_dw1)
-            .map_err(|_| DriverError::Hardware(36))?;
-
-        let out_mps = usb_net.bulk_out_mps.clamp(8, 512);
-        let out_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_o) + 1) * self.ctx_size;
-        self.dma
-            .write32(
-                out_ep_off + 4,
-                (u32::from(out_mps) << 16) | (EP_TYPE_BULK_OUT << 3) | (3 << 1),
-            )
-            .map_err(|_| DriverError::Hardware(36))?;
-        self.dma
-            .write64(out_ep_off + 8, (net_phys + USB_NET_OUT_RING_OFF as u64) | 1)
-            .map_err(|_| DriverError::Hardware(36))?;
-        self.dma
-            .write32(out_ep_off + 16, 1514)
-            .map_err(|_| DriverError::Hardware(36))?;
-
-        let in_mps = usb_net.bulk_in_mps.clamp(8, 512);
-        let in_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_i) + 1) * self.ctx_size;
-        self.dma
-            .write32(
-                in_ep_off + 4,
-                (u32::from(in_mps) << 16) | (EP_TYPE_BULK_IN << 3) | (3 << 1),
-            )
-            .map_err(|_| DriverError::Hardware(36))?;
-        self.dma
-            .write64(in_ep_off + 8, (net_phys + USB_NET_IN_RING_OFF as u64) | 1)
-            .map_err(|_| DriverError::Hardware(36))?;
-        self.dma
-            .write32(in_ep_off + 16, 1514)
-            .map_err(|_| DriverError::Hardware(36))?;
-
-        let _ = self
-            .run_command(Trb::configure_endpoint(
-                self.dma.phys() + INPUT_CTX_OFFSET as u64,
-                slot_id,
-                self.cmd_ring.cycle,
-            ))
-            .map_err(|_| DriverError::Hardware(37))?;
-
-        let out_ring = ProducerRing::new(USB_NET_OUT_RING_OFF);
-        let mut in_ring = ProducerRing::new(USB_NET_IN_RING_OFF);
-        let mut rx_trb_phys = [0u64; USB_NET_RX_SLOTS];
-
-        // 3. Pre-post 8 pipelined 2048-byte Bulk IN TRBs for incoming CDC-ECM Ethernet frames.
-        for (slot, phys_slot) in rx_trb_phys.iter_mut().enumerate() {
-            let buf_phys = net_phys + (USB_NET_RX_BASE_OFF + slot * USB_NET_RX_SLOT_BYTES) as u64;
-            let trb = Trb::normal_in(buf_phys, USB_NET_RX_SLOT_BYTES as u32, in_ring.cycle);
-            *phys_slot = in_ring.push(&net_dma, trb)?;
-        }
-        fence(Ordering::SeqCst);
-        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(37))?;
-        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_i))
-            .map_err(|_| DriverError::Hardware(37))?;
-
-        self.usb_net_dev = Some(UsbNetDevice {
-            dma: net_dma,
-            slot_id,
-            dci_o,
-            dci_i,
-            bulk_out_mps: out_mps,
-            mac,
-            out_ring,
-            in_ring,
-            rx_trb_phys,
-            rx_queue: VecDeque::with_capacity(MAX_NET_RX_QUEUE),
-        });
-        Ok(())
-    }
-
-    pub fn usb_net_mac_active(&self) -> Option<[u8; 6]> {
-        self.usb_net_dev.as_ref().map(|d| d.mac)
-    }
-
-    pub fn usb_net_send_frame(&mut self, frame: &[u8]) -> Result<(), u64> {
-        if !(MIN_ETH_FRAME_BYTES..=MAX_ETH_FRAME_BYTES).contains(&frame.len()) {
-            return Err(NET_STATUS_BOUNDS);
-        }
-        let (slot_id, dci_o, needs_zlp, tx_phys_addr, trb_phys) = {
-            let net = self.usb_net_dev.as_mut().ok_or(NET_STATUS_IO)?;
-            for (i, &b) in frame.iter().enumerate() {
-                net.dma
-                    .write8(USB_NET_TX_BUF_OFF + i, b)
-                    .map_err(|_| NET_STATUS_IO)?;
-            }
-            let tx_phys_addr = net.dma.phys() + USB_NET_TX_BUF_OFF as u64;
-            let tx_trb = Trb::normal_out(tx_phys_addr, frame.len() as u32, net.out_ring.cycle);
-            let trb_phys = net
-                .out_ring
-                .push(&net.dma, tx_trb)
-                .map_err(|_| NET_STATUS_IO)?;
-            let needs_zlp =
-                net.bulk_out_mps > 0 && frame.len().is_multiple_of(usize::from(net.bulk_out_mps));
-            (net.slot_id, net.dci_o, needs_zlp, tx_phys_addr, trb_phys)
-        };
-        fence(Ordering::SeqCst);
-        let bar0 = self.bar0.as_ref().ok_or(NET_STATUS_IO)?;
-        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
-            .map_err(|_| NET_STATUS_IO)?;
-        let _ = self
-            .wait_for_event(|ev| {
-                ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                    && ev.slot_id() == slot_id
-                    && ev.endpoint_id() == dci_o
-                    && ev.param == trb_phys
-            })
-            .map_err(|_| NET_STATUS_IO)?;
-
-        // CDC-ECM framing: append a Zero-Length Packet when length is an exact multiple of MPS.
-        if needs_zlp {
-            let zlp_phys = {
-                let net = self.usb_net_dev.as_mut().ok_or(NET_STATUS_IO)?;
-                let zlp = Trb::normal_out(tx_phys_addr, 0, net.out_ring.cycle);
-                net.out_ring
-                    .push(&net.dma, zlp)
-                    .map_err(|_| NET_STATUS_IO)?
-            };
-            fence(Ordering::SeqCst);
-            let bar0 = self.bar0.as_ref().ok_or(NET_STATUS_IO)?;
-            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
-                .map_err(|_| NET_STATUS_IO)?;
-            let _ = self
-                .wait_for_event(|ev| {
-                    ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                        && ev.slot_id() == slot_id
-                        && ev.endpoint_id() == dci_o
-                        && ev.param == zlp_phys
-                })
-                .map_err(|_| NET_STATUS_IO)?;
-        }
-        Ok(())
-    }
-
-    pub fn usb_net_recv_frame(&mut self, timeout_ticks: u64) -> Option<Vec<u8>> {
-        self.poll_all();
-        if let Some(frame) = self
-            .usb_net_dev
-            .as_mut()
-            .and_then(|d| d.rx_queue.pop_front())
-        {
-            return Some(frame);
-        }
-        if timeout_ticks == 0 {
-            return None;
-        }
-        let deadline = sdk_runtime::clock().saturating_add(timeout_ticks);
-        while sdk_runtime::clock() < deadline {
-            self.poll_all();
-            if let Some(frame) = self
-                .usb_net_dev
-                .as_mut()
-                .and_then(|d| d.rx_queue.pop_front())
-            {
-                return Some(frame);
-            }
-            core::hint::spin_loop();
-        }
-        None
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn bot_scsi_in(
         &mut self,
@@ -1471,6 +1207,15 @@ impl XhciDriver {
                     self.msc_sectors = 0;
                     self.msc_lba0_hash = 0;
                 }
+                if self
+                    .usb_net_dev
+                    .as_ref()
+                    .is_some_and(|n| n.port_id == port_id)
+                {
+                    self.usb_net_dev = None;
+                    self.usb_net_count = self.usb_net_count.saturating_sub(1);
+                    self.usb_net_mac = [0u8; 6];
+                }
             }
         }
     }
@@ -1629,7 +1374,7 @@ impl XhciDriver {
         Ok(())
     }
 
-    fn run_command(&mut self, trb: Trb) -> Result<Trb, DriverError> {
+    pub(crate) fn run_command(&mut self, trb: Trb) -> Result<Trb, DriverError> {
         let cmd_phys = self.cmd_ring.push(&self.dma, trb)?;
         fence(Ordering::SeqCst);
         let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(27))?;
@@ -1639,7 +1384,7 @@ impl XhciDriver {
         self.wait_for_event(|ev| ev.trb_type() == TRB_TYPE_CMD_COMPLETION && ev.param == cmd_phys)
     }
 
-    fn control_transfer(
+    pub(crate) fn control_transfer(
         &mut self,
         slot_id: u8,
         ep0_ring: &mut ProducerRing,
@@ -1675,7 +1420,10 @@ impl XhciDriver {
         Ok(())
     }
 
-    fn wait_for_event(&mut self, predicate: impl Fn(Trb) -> bool) -> Result<Trb, DriverError> {
+    pub(crate) fn wait_for_event(
+        &mut self,
+        predicate: impl Fn(Trb) -> bool,
+    ) -> Result<Trb, DriverError> {
         for _ in 0..EVENT_SPIN_BUDGET {
             if let Some(ev) = self.pop_event()? {
                 if predicate(ev) {
@@ -1716,47 +1464,7 @@ impl XhciDriver {
         let slot_id = ev.slot_id();
         let dci = ev.endpoint_id();
 
-        if let Some(net) = self.usb_net_dev.as_mut()
-            && net.slot_id == slot_id
-            && net.dci_i == dci
-        {
-            if let Some(slot_idx) = net.rx_trb_phys.iter().position(|&p| p == ev.param) {
-                if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
-                    let residual = (ev.status & 0x00FF_FFFF) as usize;
-                    let actual = USB_NET_RX_SLOT_BYTES.saturating_sub(residual);
-                    if (MIN_ETH_FRAME_BYTES..=MAX_ETH_FRAME_BYTES).contains(&actual) {
-                        let base = USB_NET_RX_BASE_OFF + slot_idx * USB_NET_RX_SLOT_BYTES;
-                        let mut frame = Vec::with_capacity(actual);
-                        let mut ok = true;
-                        for i in 0..actual {
-                            match net.dma.read8(base + i) {
-                                Ok(b) => frame.push(b),
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok {
-                            if net.rx_queue.len() >= MAX_NET_RX_QUEUE {
-                                let _ = net.rx_queue.pop_front();
-                            }
-                            net.rx_queue.push_back(frame);
-                        }
-                    }
-                }
-                let buf_phys = net.dma.phys()
-                    + (USB_NET_RX_BASE_OFF + slot_idx * USB_NET_RX_SLOT_BYTES) as u64;
-                let trb = Trb::normal_in(buf_phys, USB_NET_RX_SLOT_BYTES as u32, net.in_ring.cycle);
-                if let Ok(phys) = net.in_ring.push(&net.dma, trb) {
-                    net.rx_trb_phys[slot_idx] = phys;
-                    fence(Ordering::SeqCst);
-                    if let Some(bar0) = self.bar0.as_ref() {
-                        let _ =
-                            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci));
-                    }
-                }
-            }
+        if self.handle_usb_net_rx_event(slot_id, dci, cc, ev.param, ev.status) {
             return;
         }
 
@@ -2324,7 +2032,11 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                             }
                         }
                         NetRequest::Info => match driver.usb_net_mac_active() {
-                            Some(mac) => NetReply::info(mac, ETH_MTU),
+                            Some(mac) => NetReply::info_with_proto(
+                                mac,
+                                ETH_MTU,
+                                driver.usb_net_protocol_wire(),
+                            ),
                             None => NetReply::error(NET_STATUS_IO),
                         },
                         NetRequest::SendFrame { vmo_offset, len } => {
