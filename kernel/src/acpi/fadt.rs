@@ -62,6 +62,7 @@ impl GenericAddress {
 /// Decoded power-management fields from the ACPI `FADT` (`"FACP"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fadt {
+    pub preferred_pm_profile: u8,
     pub dsdt_addr: u64,
     pub pm1a_cnt_blk: u16,
     pub pm1b_cnt_blk: Option<u16>,
@@ -138,6 +139,7 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     let dsdt32 = u64::from(u32::from_le_bytes([
         bytes[40], bytes[41], bytes[42], bytes[43],
     ]));
+    let preferred_pm_profile = bytes[45];
     let x_dsdt = if total >= FADT_X_DSDT_LEN {
         u64::from_le_bytes([
             bytes[140], bytes[141], bytes[142], bytes[143], bytes[144], bytes[145], bytes[146],
@@ -193,6 +195,7 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     };
 
     Ok(Fadt {
+        preferred_pm_profile,
         dsdt_addr,
         pm1a_cnt_blk,
         pm1b_cnt_blk,
@@ -346,8 +349,9 @@ mod tests {
         let mut fadt = vec![0u8; 244];
         fadt[0..4].copy_from_slice(b"FACP");
         fadt[8] = 3; // ACPI 2.0+ revision
-        // 32-bit DSDT at 40..44, overridden by 64-bit X_DSDT at 140..148
+        // 32-bit DSDT at 40..44, PM profile at 45 (1=Desktop), overridden by 64-bit X_DSDT at 140..148
         fadt[40..44].copy_from_slice(&0x3fe0_0000u32.to_le_bytes());
+        fadt[45] = 1;
         fadt[140..148].copy_from_slice(&0x0000_0000_7ff0_1000u64.to_le_bytes());
         // PM1a_CNT_BLK = 0x0604 (Q35 ICH9)
         fadt[64..68].copy_from_slice(&0x0604u32.to_le_bytes());
@@ -363,6 +367,7 @@ mod tests {
         let fadt = finalize_sdt(fadt);
 
         let parsed = parse_fadt(&fadt).unwrap();
+        assert_eq!(parsed.preferred_pm_profile, 1);
         assert_eq!(parsed.dsdt_addr, 0x7ff0_1000);
         assert_eq!(parsed.pm1a_cnt_blk, 0x0604);
         assert_eq!(parsed.pm1b_cnt_blk, None);

@@ -251,6 +251,7 @@ pub enum Request {
         in_len: u64,
         volume_tagged: u64,
         packed_ymd: u64,
+        packed_power: u64,
     },
     Screenshot {
         out_offset: u64,
@@ -432,13 +433,14 @@ impl Request {
                 in_len,
                 volume_tagged,
                 packed_ymd,
+                packed_power,
             } => [
                 UI_OP_SET_STATUS,
                 in_offset,
                 in_len,
                 volume_tagged,
                 packed_ymd,
-                0,
+                packed_power,
                 0,
                 0,
             ],
@@ -630,8 +632,9 @@ impl Request {
                     in_len: words[2],
                     volume_tagged: words[3],
                     packed_ymd: words[4],
+                    packed_power: words[5],
                 },
-                5,
+                6,
             ),
             UI_OP_SCREENSHOT if words[2] != 0 => (
                 Self::Screenshot {

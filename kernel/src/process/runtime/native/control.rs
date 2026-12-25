@@ -325,6 +325,9 @@ impl Manager {
                     ];
                 }
             }
+            POWER_INFO => {
+                r = crate::arch::power::power_info_words();
+            }
             _ => return Err(Error::Invalid),
         }
         Ok(r)

@@ -8,6 +8,7 @@ mod dmar;
 mod fadt;
 mod madt;
 mod mcfg;
+mod power;
 mod rsdp;
 mod tables;
 
@@ -22,6 +23,12 @@ pub use fadt::{
 };
 pub use madt::{IoApicEntry, IsoEntry, LocalApicEntry, Madt, parse_madt};
 pub use mcfg::{McfgEntry, parse_mcfg};
+pub use power::{
+    AcpiPlatformTelemetry, AmlPowerSummary, EcdtInfo, NOMINAL_ACPI_TEMP_DECI_C,
+    POWER_FLAG_AC_ONLINE, POWER_FLAG_BATTERY_PRESENT, POWER_FLAG_FADT_PRESENT, POWER_FLAG_HAS_EC,
+    POWER_FLAG_HAS_RESET, POWER_FLAG_HAS_S5, POWER_FLAG_TEMP_HW_DTS, parse_ecdt, pm_profile_name,
+    scan_aml_power_devices, scan_sdt_power_devices,
+};
 pub use rsdp::{RSDP_V1_LEN, RSDP_V2_LEN, Rsdp, parse_rsdp};
 pub use tables::{
     SDT_HEADER_LEN, SdtHeader, parse_rsdt_entries, parse_xsdt_entries, sdt_header_unchecked,

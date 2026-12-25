@@ -34,6 +34,8 @@ pub const REBOOT: u64 = 16;
 pub const CPU_INFO: u64 = 17;
 /// Query per-process ASLR memory layout (`load_base`, `stack_top`, `heap_base`, `heap_pages`).
 pub const PROC_MEM: u64 = 18;
+/// Query ACPI AC/battery/thermal/EC and CPU DTS power telemetry.
+pub const POWER_INFO: u64 = 19;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
@@ -106,7 +108,7 @@ impl Error {
 /// Strict shape validation is shared with host contract tests.
 pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     let end = match w[0] {
-        INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT | CPU_INFO => 1,
+        INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT | CPU_INFO | POWER_INFO => 1,
         SPAWN | CONSOLE_GRANT | PROCESS | PROC_MEM | KILL | REAP => 2,
         CONNECT | CLOSE_ENDPOINT => 3,
         SPAWN_ELF_VMO => {

@@ -550,16 +550,27 @@ pub(super) fn start_net_stack(
     }
 
     // 2. Probe Ethernet NIC driver (`virtio-net-drv`, `e1000e-drv`, `rtl8169-drv`,
-    //    or USB-Ethernet CDC-ECM via `xhci-drv`).
-    let nic_found = if let Some(pci_nic) = spawn_and_probe_net_driver(me) {
+    //    or USB-Ethernet CDC-ECM / RNDIS via `xhci-drv`).
+    let nic_found = if let Some((pid, ep, id)) = spawn_and_probe_net_driver(me) {
         close_unused_usb_net(usb_storage);
-        Some(pci_nic)
+        let label = match id {
+            abi::VIRTIO_NET_DRV => "virtio-net",
+            abi::E1000E_DRV => "e1000e",
+            abi::RTL8169_DRV => "rtl8169",
+            _ => "pci-eth",
+        };
+        Some((pid, ep, id, label))
     } else if let Some(usb) = usb_storage.as_mut()
         && let Some(sup_usb_net_ep) = usb.net_ep.take()
     {
         let probe = Endpoint::from_bootstrap(sup_usb_net_ep);
-        if probe_driver_info(&probe, usb.pid) {
-            Some((usb.pid, sup_usb_net_ep, abi::XHCI_DRV))
+        if let Some(words) = probe_driver_info_words(&probe, usb.pid) {
+            let label = match words[3] {
+                1 => "usb-cdc-ecm",
+                2 => "usb-rndis",
+                _ => "usb-eth",
+            };
+            Some((usb.pid, sup_usb_net_ep, abi::XHCI_DRV, label))
         } else {
             send_driver_exit(&probe, NET_OP_EXIT);
             let _ = probe.close();
@@ -569,7 +580,7 @@ pub(super) fn start_net_stack(
         None
     };
 
-    let Some((net_drv_pid, sup_net_ep, net_drv_id)) = nic_found else {
+    let Some((net_drv_pid, sup_net_ep, net_drv_id, net_drv_label)) = nic_found else {
         send_driver_exit(&rng_probe, RNG_OP_EXIT);
         let _ = rng_probe.close();
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
@@ -714,6 +725,7 @@ pub(super) fn start_net_stack(
         rng_pid,
         net_drv_pid,
         net_drv_id,
+        net_drv_label,
         net_srv_pid,
     })
 }

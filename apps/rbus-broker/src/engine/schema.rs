@@ -978,6 +978,20 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     param("year", ParamType::U64, false, "Optional local calendar year"),
                     param("month", ParamType::U64, false, "Optional local calendar month"),
                     param("day", ParamType::U64, false, "Optional local calendar day"),
+                    param("ac_online", ParamType::Bool, false, "Optional AC mains online flag"),
+                    param(
+                        "battery_present",
+                        ParamType::Bool,
+                        false,
+                        "Optional ACPI battery presence flag",
+                    ),
+                    param("battery_pct", ParamType::U64, false, "Optional charge level 0..100"),
+                    param(
+                        "temp_deci_c",
+                        ParamType::U64,
+                        false,
+                        "Optional thermal sensor reading in tenths of degrees C",
+                    ),
                 ],
             },
             ActionDesc {

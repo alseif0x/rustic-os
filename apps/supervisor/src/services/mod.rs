@@ -20,7 +20,8 @@ use drivers::{
 use launchers::reap_launcher_jobs;
 use telemetry::{
     parse_requested_disk_driver, poll_driver_watchdog, publish_live_telemetry,
-    run_installer_process, shutdown_rbus_mcp_and_net, shutdown_vfs_stack, update_taskbar_status,
+    publish_power_telemetry, run_installer_process, shutdown_rbus_mcp_and_net, shutdown_vfs_stack,
+    update_taskbar_status,
 };
 
 use alloc::{string::String, vec::Vec};
@@ -79,6 +80,7 @@ pub(super) struct NetStack {
     pub(super) rng_pid: u64,
     pub(super) net_drv_pid: u64,
     pub(super) net_drv_id: u64,
+    pub(super) net_drv_label: &'static str,
     pub(super) net_srv_pid: u64,
 }
 
@@ -147,6 +149,12 @@ pub(super) struct DesktopSessionState {
     pub(super) last_unmuted_volume: u64,
     pub(super) js_worker_available: Option<bool>,
     pub(super) last_js_probe_tick: u64,
+    pub(super) nic_driver_label: &'static str,
+    pub(super) last_power_tick: u64,
+    pub(super) ac_online: bool,
+    pub(super) battery_present: bool,
+    pub(super) battery_pct: u8,
+    pub(super) temp_deci_c: u16,
 }
 
 pub(super) enum LaunchOutcome {
@@ -802,7 +810,16 @@ pub fn run() -> u64 {
 
     let mut jobs = Vec::new();
     let mut pending_rbus = Vec::new();
-    let mut desktop_session = DesktopSessionState::default();
+    let mut desktop_session = DesktopSessionState {
+        nic_driver_label: net.as_ref().map_or("none", |n| n.net_drv_label),
+        ac_online: true,
+        battery_pct: 100,
+        temp_deci_c: 380,
+        ..DesktopSessionState::default()
+    };
+    if let Some(rbus_stack) = rbus.as_mut() {
+        publish_power_telemetry(rbus_stack, &mut desktop_session, true);
+    }
     if compositor_pid.is_some()
         && let Some(vfs_stack) = vfs.as_mut()
         && let Some(rbus_stack) = rbus.as_mut()
@@ -1056,6 +1073,7 @@ fn serve(
                     ) {
                         return power_action;
                     }
+                    publish_power_telemetry(rbus_stack, desktop_session, false);
                     if services.compositor_pid != 0 {
                         update_taskbar_status(rbus_stack, desktop_session, false);
                         publish_live_telemetry(rbus_stack, jobs, desktop_session, false);

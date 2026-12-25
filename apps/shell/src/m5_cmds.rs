@@ -1674,50 +1674,8 @@ pub fn cmd_editor(
     )
 }
 
-/// Launches the standalone Ring-3 Hardware Diagnostics app (`/bin/hwdiag.elf`).
 #[allow(clippy::too_many_arguments)]
-pub fn cmd_hwdiag(
-    cwd: &str,
-    args: &[String],
-    jobs: &mut JobTable,
-    sup: &mut impl SupervisorClient,
-    vfs: &mut impl ShellVfs,
-    rbus: &mut impl ShellRBus,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    launch_scoped_gui_app(
-        "hwdiag",
-        "/bin/hwdiag.elf",
-        cwd,
-        args,
-        &[
-            (
-                ResourceScope::service("ui").expect("valid ui scope"),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ),
-            (
-                ResourceScope::service("net").expect("valid net scope"),
-                ActionMask::READ,
-            ),
-            (
-                ResourceScope::service("audio").expect("valid audio scope"),
-                ActionMask::READ | ActionMask::WRITE,
-            ),
-            (
-                ResourceScope::workspace("/vault").expect("valid vault scope"),
-                ActionMask::READ,
-            ),
-        ],
-        jobs,
-        sup,
-        vfs,
-        rbus,
-        out,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn launch_scoped_gui_app(
+pub(crate) fn launch_scoped_gui_app(
     label_name: &str,
     default_elf: &str,
     cwd: &str,

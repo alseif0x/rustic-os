@@ -564,6 +564,74 @@ impl Desktop {
                 Some(ws_rect),
             );
         }
+        // Render live ACPI Power/Battery + Thermal pill to the left of the workspace strip.
+        if let Some(power) = self.power_status
+            && let Some(pwr_rect) = self.power_pill_rect()
+            && pwr_rect.x >= last_pill_right.saturating_add(4)
+        {
+            status_right_bound = pwr_rect.x;
+            self.surface
+                .fill_rect(pwr_rect, Color::rgb(0x1E, 0x29, 0x3B));
+            let fill_color = if power.ac_online || power.battery_pct >= 50 {
+                Color::rgb(0x22, 0xC5, 0x5E)
+            } else if power.battery_pct >= 20 {
+                Color::rgb(0xF5, 0x9E, 0x0B)
+            } else {
+                Color::rgb(0xEF, 0x44, 0x44)
+            };
+            self.surface
+                .draw_rect_outline(pwr_rect, 1, Color::BORDER_ACTIVE);
+
+            // Vector mini battery body (16x10) + positive cap (2x4) vertically centered.
+            let bx = pwr_rect.x + 5;
+            let by = pwr_rect.y + ((pwr_rect.h.saturating_sub(10)) / 2) as i32;
+            let body = Rect::new(bx, by, 16, 10);
+            self.surface.fill_rect(body, Color::rgb(0x0F, 0x17, 0x2A));
+            self.surface
+                .draw_rect_outline(body, 1, Color::rgb(0xCB, 0xD5, 0xE1));
+            self.surface.fill_rect(
+                Rect::new(bx + 16, by + 3, 2, 4),
+                Color::rgb(0xCB, 0xD5, 0xE1),
+            );
+            let inner_w = ((u32::from(power.battery_pct.min(100)) * 12) + 50) / 100;
+            if inner_w > 0 {
+                self.surface
+                    .fill_rect(Rect::new(bx + 2, by + 2, inner_w.min(12), 6), fill_color);
+            }
+            if power.ac_online {
+                // Crisp cyan AC-online charging indicator dot inside battery body.
+                self.surface.fill_rect(
+                    Rect::new(bx + 7, by + 4, 2, 2),
+                    Color::rgb(0x38, 0xBD, 0xF8),
+                );
+            }
+
+            let temp_c = power.temp_deci_c / 10;
+            let pwr_label = if power.battery_present {
+                format!("{}% {}C", power.battery_pct.min(100), temp_c)
+            } else {
+                format!("AC {}C", temp_c)
+            };
+            let ty = pwr_rect
+                .y
+                .saturating_add_unsigned(pwr_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let text_clip = Rect::new(
+                bx + 21,
+                pwr_rect.y,
+                pwr_rect.w.saturating_sub(28),
+                pwr_rect.h,
+            );
+            let _ = draw_ui_text(
+                &mut self.surface,
+                &mut self.typography,
+                bx + 22,
+                ty,
+                Color::WHITE,
+                &pwr_label,
+                Some(text_clip),
+            );
+        }
+
         let (status_w, _) = measure_ui_text(&self.typography, prefix_label);
         let status_x = status_right_bound.saturating_sub(status_w as i32 + 10);
         if !prefix_label.is_empty() && status_x >= last_pill_right.saturating_add(8) {

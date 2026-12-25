@@ -649,6 +649,7 @@ impl<S: BlitSink> CompositorService<S> {
                 in_len,
                 volume_tagged,
                 packed_ymd,
+                packed_power,
             } => {
                 let vol_opt = if (volume_tagged & 0x8000_0000) != 0 {
                     Some((volume_tagged & 0x7F).min(100) as u8)
@@ -664,6 +665,9 @@ impl<S: BlitSink> CompositorService<S> {
                     None
                 };
                 self.desktop.set_tray_telemetry(vol_opt, ymd_opt);
+                if let Some(power) = rustic_ui::PowerStatus::unpack_u64(packed_power) {
+                    self.desktop.set_power_status(Some(power));
+                }
                 if in_len == 0 {
                     self.desktop.set_status_text("");
                     self.render_and_blit();

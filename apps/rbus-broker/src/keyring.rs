@@ -1002,41 +1002,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ]);
         Ok((None, payload, String::from("service:ui")))
     }
-
-    pub(crate) fn exec_ui_status_bar(
-        &mut self,
-        req: &CallRequest,
-    ) -> Result<ExecSuccess, ExecFailure> {
-        let text = req.arg("text").and_then(Value::as_str).unwrap_or("");
-        let volume = req
-            .arg("volume")
-            .and_then(Value::as_u64)
-            .map(|v| v.min(100) as u8);
-        let ymd = match (
-            req.arg("year").and_then(Value::as_u64),
-            req.arg("month").and_then(Value::as_u64),
-            req.arg("day").and_then(Value::as_u64),
-        ) {
-            (Some(y), Some(m), Some(d))
-                if (1970..=2999).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) =>
-            {
-                Some((y as u16, m as u8, d as u8))
-            }
-            _ => None,
-        };
-        let ui = self
-            .ui
-            .as_deref_mut()
-            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
-        let blits = ui
-            .set_status_text_with_telemetry(text, volume, ymd)
-            .map_err(ExecFailure::from_ui)?;
-        let payload = Value::Map(vec![
-            (String::from("text"), Value::Str(String::from(text))),
-            (String::from("blits"), Value::U64(blits)),
-        ]);
-        Ok((None, payload, String::from("service:ui")))
-    }
 }
 
 #[cfg(test)]

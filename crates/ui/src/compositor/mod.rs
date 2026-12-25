@@ -51,6 +51,7 @@ pub struct Desktop {
     cal_day: u8,
     active_workspace: u8,
     snap_preview: Option<WindowSnap>,
+    power_status: Option<PowerStatus>,
 }
 
 impl Desktop {
@@ -87,6 +88,7 @@ impl Desktop {
             cal_day: 24,
             active_workspace: 0,
             snap_preview: None,
+            power_status: None,
         }
     }
 
@@ -216,6 +218,34 @@ impl Desktop {
     /// Returns the currently displayed `(year, month, day)` for the Calendar tray popup.
     pub const fn tray_calendar_date(&self) -> (u16, u8, u8) {
         (self.cal_year, self.cal_month, self.cal_day)
+    }
+
+    /// Updates the live ACPI power/battery/thermal pill displayed in the taskbar.
+    pub fn set_power_status(&mut self, power: Option<PowerStatus>) {
+        if power != self.power_status {
+            self.power_status = power;
+            let bar = self.status_bar_rect();
+            self.mark_clamped_dirty(bar);
+        }
+    }
+
+    /// Returns the currently displayed taskbar power telemetry, if published.
+    pub const fn power_status(&self) -> Option<PowerStatus> {
+        self.power_status
+    }
+
+    /// Returns the taskbar power/battery/thermal indicator pill rectangle positioned
+    /// cleanly to the left of the workspace switcher pills on wide desktops.
+    pub fn power_pill_rect(&self) -> Option<Rect> {
+        self.power_status?;
+        let anchor = self
+            .workspace_button_rect(0)
+            .or_else(|| self.clock_rect())?;
+        let x = anchor.x.saturating_sub(POWER_PILL_W as i32 + 6);
+        if x < self.status_bar_rect().x + TASKBAR_PILL_START_X + 4 {
+            return None;
+        }
+        Some(Rect::new(x, anchor.y, POWER_PILL_W, anchor.h))
     }
 
     /// Returns the clickable taskbar clock rectangle directly to the left of the system tray.

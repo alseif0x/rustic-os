@@ -18,6 +18,7 @@ pub mod keyring;
 pub mod llm_client;
 pub mod mixer;
 pub mod net_client;
+pub mod power_ops;
 pub mod pty;
 pub mod server;
 pub mod sys_ops;

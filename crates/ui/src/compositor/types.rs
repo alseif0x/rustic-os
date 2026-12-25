@@ -210,6 +210,59 @@ pub(super) const WORKSPACE_BTN_W: u32 = 20;
 pub(super) const WORKSPACE_BTN_GAP: i32 = 2;
 pub(super) const WORKSPACE_STRIP_W: u32 =
     WORKSPACE_BTN_W * (WORKSPACE_COUNT as u32) + (WORKSPACE_BTN_GAP as u32) * 3;
+pub(super) const POWER_PILL_W: u32 = 84;
+
+/// Live ACPI AC/battery and thermal status rendered in the desktop taskbar power pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerStatus {
+    pub ac_online: bool,
+    pub battery_present: bool,
+    pub battery_pct: u8,
+    pub temp_deci_c: u16,
+}
+
+impl PowerStatus {
+    /// Packs power telemetry into a single `u64` IPC control word (bit 31 = valid flag).
+    pub const fn pack_u64(self) -> u64 {
+        let mut word = 0x8000_0000u64;
+        if self.ac_online {
+            word |= 0x4000_0000;
+        }
+        if self.battery_present {
+            word |= 0x2000_0000;
+        }
+        let pct = if self.battery_pct > 100 {
+            100
+        } else {
+            self.battery_pct
+        };
+        let temp = if self.temp_deci_c > 2000 {
+            2000
+        } else {
+            self.temp_deci_c
+        };
+        word | ((pct as u64) << 16) | (temp as u64)
+    }
+
+    /// Unpacks a `u64` IPC control word into [`PowerStatus`] when bit 31 is set.
+    pub const fn unpack_u64(word: u64) -> Option<Self> {
+        if (word & 0x8000_0000) == 0 {
+            return None;
+        }
+        let ac_online = (word & 0x4000_0000) != 0;
+        let battery_present = (word & 0x2000_0000) != 0;
+        let raw_pct = ((word >> 16) & 0xFF) as u8;
+        let battery_pct = if raw_pct > 100 { 100 } else { raw_pct };
+        let raw_temp = (word & 0xFFFF) as u16;
+        let temp_deci_c = if raw_temp > 2000 { 2000 } else { raw_temp };
+        Some(Self {
+            ac_online,
+            battery_present,
+            battery_pct,
+            temp_deci_c,
+        })
+    }
+}
 
 /// Maximum simultaneous windows managed by a [`Desktop`].
 pub const MAX_WINDOWS: usize = 16;

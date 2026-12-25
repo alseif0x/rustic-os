@@ -250,6 +250,15 @@ pub trait UiBackend {
     ) -> Result<u64, UiCallError> {
         self.set_status_text(text)
     }
+    fn set_status_text_full(
+        &mut self,
+        text: &str,
+        volume: Option<u8>,
+        ymd: Option<(u16, u8, u8)>,
+        _power: Option<(bool, bool, u8, u16)>,
+    ) -> Result<u64, UiCallError> {
+        self.set_status_text_with_telemetry(text, volume, ymd)
+    }
     fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
         Err(UiCallError::new(RBusError::Unsupported, "ui_unavailable"))
     }

@@ -15,6 +15,7 @@ pub const NODE_SELFTEST_STATUS: u64 = 7;
 pub const NODE_BTN_SELFTEST: u64 = 8;
 pub const NODE_BTN_CLOSE: u64 = 9;
 pub const NODE_CPU: u64 = 10;
+pub const NODE_POWER: u64 = 11;
 
 const COLOR_BG: u64 = 0xFF0E_1620;
 const COLOR_CARD: u64 = 0xFF16_2230;
@@ -37,9 +38,9 @@ impl Default for HwDiagConfig {
     fn default() -> Self {
         Self {
             x: 96,
-            y: 62,
-            w: 580,
-            h: 396,
+            y: 56,
+            w: 600,
+            h: 430,
             max_idle_polls: 0,
         }
     }
@@ -80,6 +81,7 @@ pub struct DiagReport {
     pub audio_line: String,
     pub net_line: String,
     pub storage_line: String,
+    pub power_line: String,
     pub status_line: String,
     pub passed_count: u32,
 }
@@ -133,10 +135,16 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
             passed += 1;
             let devs = r
                 .payload
-                .get("devices")
+                .get("input_devices")
+                .or_else(|| r.payload.get("devices"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let evs = r.payload.get("events").and_then(Value::as_u64).unwrap_or(0);
+            let evs = r
+                .payload
+                .get("events_received")
+                .or_else(|| r.payload.get("events"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             format!("[OK] Input: {devs} HID/VirtIO device(s), {evs} events")
         }
         _ => String::from("[FAIL] Input: ui.cursor unavailable"),
@@ -177,6 +185,15 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         }
     };
 
+    let power_resp = bus.call(&rbus_req("sys", "power_info", "service:sys", Vec::new()));
+    let nic_drv = power_resp
+        .as_ref()
+        .ok()
+        .filter(|r| r.status.is_ok())
+        .and_then(|r| r.payload.get("nic_driver").and_then(Value::as_str))
+        .filter(|s| !s.is_empty() && *s != "none")
+        .map(String::from);
+
     let net_line = match bus.call(&rbus_req("net", "info", "service:net", Vec::new())) {
         Ok(r) if r.status.is_ok() => {
             passed += 1;
@@ -190,7 +207,10 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
                 .get("mac")
                 .and_then(Value::as_str)
                 .unwrap_or("n/a");
-            format!("[OK] Network: IP={ip} MAC={mac}")
+            match nic_drv {
+                Some(drv) => format!("[OK] Network: {drv} IP={ip} MAC={mac}"),
+                None => format!("[OK] Network: IP={ip} MAC={mac}"),
+            }
         }
         _ => String::from("[WARN] Network: net-srv offline"),
     };
@@ -217,11 +237,61 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         _ => String::from("[WARN] Storage: VFS vault probe denied"),
     };
 
+    let power_line = match power_resp {
+        Ok(r) if r.status.is_ok() => {
+            passed += 1;
+            let ac = r
+                .payload
+                .get("ac_online")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let bat = r
+                .payload
+                .get("battery_present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pct = r
+                .payload
+                .get("battery_pct")
+                .and_then(Value::as_u64)
+                .unwrap_or(100);
+            let temp = r
+                .payload
+                .get("temp_deci_c")
+                .and_then(Value::as_u64)
+                .unwrap_or(380);
+            let prof = r
+                .payload
+                .get("pm_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("Desktop");
+            let s5 = u8::from(
+                r.payload
+                    .get("has_s5")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let pwr_src = if bat && !ac {
+                format!("BAT {pct}%")
+            } else if bat {
+                format!("AC+BAT {pct}%")
+            } else {
+                String::from("AC 100%")
+            };
+            format!(
+                "[OK] Power: {pwr_src} | {}.{}C | {prof} | S5={s5}",
+                temp / 10,
+                temp % 10
+            )
+        }
+        _ => String::from("[WARN] Power: ACPI telemetry unavailable"),
+    };
+
     let ticks = bus.clock_ticks();
     let status_line = if run_tone {
-        format!("Self-Test PASS ({passed}/6 subsystems) @ tick={ticks}")
+        format!("Self-Test PASS ({passed}/7 subsystems) @ tick={ticks}")
     } else {
-        format!("Diagnostics ready ({passed}/6 subsystems online) @ tick={ticks}")
+        format!("Diagnostics ready ({passed}/7 subsystems online) @ tick={ticks}")
     };
 
     DiagReport {
@@ -231,6 +301,7 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         audio_line,
         net_line,
         storage_line,
+        power_line,
         status_line,
         passed_count: passed,
     }
@@ -259,6 +330,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
                 NODE_AUDIO,
                 NODE_NET,
                 NODE_STORAGE,
+                NODE_POWER,
                 NODE_SELFTEST_STATUS,
                 NODE_BTN_SELFTEST,
                 NODE_BTN_CLOSE,
@@ -342,13 +414,24 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &[],
         ),
         node(
+            NODE_POWER,
+            "label",
+            "PowerDiag",
+            &rep.power_line,
+            "",
+            false,
+            (22, 226, card_w.saturating_sub(16), 22),
+            &[],
+            &[],
+        ),
+        node(
             NODE_SELFTEST_STATUS,
             "label",
             "DiagStatus",
             &rep.status_line,
             "",
             false,
-            (14, 240, card_w, 22),
+            (14, 270, card_w, 22),
             &[],
             &[],
         ),
@@ -359,7 +442,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Run Self-Test",
             "",
             false,
-            (14, 276, 136, 32),
+            (14, 306, 136, 32),
             &["focus", "click"],
             &[],
         ),
@@ -370,7 +453,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Close",
             "",
             false,
-            (162, 276, 96, 32),
+            (162, 306, 96, 32),
             &["focus", "click"],
             &[],
         ),
@@ -390,19 +473,20 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
     let cmds = vec![
         cmd_rect("fill_rect", 0, 0, cw, ch, COLOR_BG),
         cmd_text(14, 12, COLOR_TEXT, "RusticOS Hardware Diagnostics"),
-        cmd_rect("fill_rect", 14, 40, card_w, 188, COLOR_CARD),
-        cmd_rect("border", 14, 40, card_w, 188, COLOR_BORDER),
+        cmd_rect("fill_rect", 14, 40, card_w, 218, COLOR_CARD),
+        cmd_rect("border", 14, 40, card_w, 218, COLOR_BORDER),
         cmd_text(22, 48, COLOR_OK_TEXT, &fit(&rep.cpu_line)),
         cmd_text(22, 78, COLOR_TEXT, &fit(&rep.display_line)),
         cmd_text(22, 108, COLOR_TEXT, &fit(&rep.input_line)),
         cmd_text(22, 138, COLOR_TEXT, &fit(&rep.audio_line)),
         cmd_text(22, 168, COLOR_TEXT, &fit(&rep.net_line)),
         cmd_text(22, 198, COLOR_TEXT, &fit(&rep.storage_line)),
-        cmd_text(14, 242, COLOR_OK_TEXT, &rep.status_line),
-        cmd_rect("fill_rect", 14, 276, 136, 32, COLOR_GREEN),
-        cmd_text(28, 285, COLOR_TEXT, "Run Self-Test"),
-        cmd_rect("fill_rect", 162, 276, 96, 32, COLOR_DANGER),
-        cmd_text(188, 285, COLOR_TEXT, "Close"),
+        cmd_text(22, 228, COLOR_OK_TEXT, &fit(&rep.power_line)),
+        cmd_text(14, 272, COLOR_OK_TEXT, &rep.status_line),
+        cmd_rect("fill_rect", 14, 306, 136, 32, COLOR_GREEN),
+        cmd_text(28, 315, COLOR_TEXT, "Run Self-Test"),
+        cmd_rect("fill_rect", 162, 306, 96, 32, COLOR_DANGER),
+        cmd_text(188, 315, COLOR_TEXT, "Close"),
     ];
 
     (nodes, cmds)
@@ -644,6 +728,21 @@ mod tests {
                     (String::from("unlocked"), Value::Bool(false)),
                     (String::from("exists"), Value::Bool(true)),
                 ]),
+                ("sys", "power_info") => Value::Map(vec![
+                    (String::from("ac_online"), Value::Bool(true)),
+                    (String::from("battery_present"), Value::Bool(false)),
+                    (String::from("battery_pct"), Value::U64(100)),
+                    (String::from("temp_deci_c"), Value::U64(380)),
+                    (
+                        String::from("pm_profile"),
+                        Value::Str(String::from("Desktop")),
+                    ),
+                    (String::from("has_s5"), Value::Bool(true)),
+                    (
+                        String::from("nic_driver"),
+                        Value::Str(String::from("usb-cdc-ecm")),
+                    ),
+                ]),
                 ("ui", "poll_event") => {
                     if let Some((nid, act, arg)) = self.events.first().copied() {
                         self.events.remove(0);
@@ -691,5 +790,9 @@ mod tests {
         execute(&mut bus, &HwDiagConfig::default()).unwrap();
         assert_eq!(bus.tones, 1);
         assert!(bus.closed);
+        let rep = probe_all(&mut bus, false);
+        assert_eq!(rep.passed_count, 7);
+        assert!(rep.net_line.contains("usb-cdc-ecm"));
+        assert!(rep.power_line.contains("AC 100%") && rep.power_line.contains("38.0C"));
     }
 }
