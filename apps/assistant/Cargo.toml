@@ -17,7 +17,7 @@ native = []
 [dependencies]
 rustic-rbus = { path = "../../crates/rbus" }
 rustic-sdk = { path = "../../crates/sdk" }
-rustic-ui = { path = "../../crates/ui" }
+rustic-ui = { path = "../../crates/ui", default-features = false }
 
 [[bin]]
 name = "assistant"

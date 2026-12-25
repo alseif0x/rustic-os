@@ -60,7 +60,7 @@ fn cmd_fill_rect(x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
 
 fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
     Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
+        (String::from("kind"), Value::Str(String::from("text_mono"))),
         (String::from("x"), Value::U64(x)),
         (String::from("y"), Value::U64(y)),
         (String::from("color"), Value::U64(u64::from(color))),

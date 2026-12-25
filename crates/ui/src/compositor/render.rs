@@ -5,11 +5,37 @@ use alloc::format;
 use alloc::string::String;
 
 use crate::color::Color;
-use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, draw_text, measure_text};
+use crate::font::{GLYPH_HEIGHT, TextStats};
+use crate::glyph_atlas::{DEFAULT_UI_FONT_PX, FontFamily, TypographyEngine};
 use crate::semantic::{Role, SemanticNode};
 use crate::surface::{Rect, Surface};
 
 use super::*;
+
+fn draw_ui_text(
+    surface: &mut Surface,
+    typography: &mut TypographyEngine,
+    x: i32,
+    y: i32,
+    color: Color,
+    text: &str,
+    clip: Option<Rect>,
+) -> TextStats {
+    typography.draw_text(
+        surface,
+        FontFamily::Sans,
+        DEFAULT_UI_FONT_PX,
+        x,
+        y,
+        color,
+        text,
+        clip,
+    )
+}
+
+fn measure_ui_text(typography: &TypographyEngine, text: &str) -> (u32, u32) {
+    typography.measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, text)
+}
 
 impl Desktop {
     pub(super) fn render_alt_tab_switcher(&mut self) {
@@ -42,8 +68,9 @@ impl Desktop {
             Rect::new(hx + 2, hy + 2, hud_w.saturating_sub(4), 26),
             Color::TITLE_ACTIVE,
         );
-        let _ = draw_text(
+        let _ = draw_ui_text(
             &mut self.surface,
+            &mut self.typography,
             hx + 12,
             hy + 7,
             Color::WHITE,
@@ -81,8 +108,9 @@ impl Desktop {
                 row_rect.w.saturating_sub(14),
                 row_rect.h,
             );
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 row_rect.x + 10,
                 row_rect.y + 5,
                 if is_sel { Color::WHITE } else { fg },
@@ -110,8 +138,9 @@ impl Desktop {
             }
             self.surface
                 .fill_rect(Rect::new(ir.x + 3, ir.y + 7, 4, 12), accent);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 ir.x + 12,
                 ir.y + 5,
                 if hovered { Color::WHITE } else { fg },
@@ -142,16 +171,18 @@ impl Desktop {
             self.surface.fill_rect(rect, bg);
             self.surface.fill_rect(Rect::new(x, y, 4, card_h), accent);
             self.surface.draw_rect_outline(rect, 1, border);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 x + 12,
                 y + 8,
                 accent,
                 &notif.title,
                 Some(text_clip),
             );
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 x + 12,
                 y + 28,
                 fg,
@@ -209,15 +240,16 @@ impl Desktop {
                 btn_rect.bottom() - 1,
                 Color::STATUS_BG,
             );
-            let (label_w, _) = measure_text(btn.label);
+            let (label_w, _) = measure_ui_text(&self.typography, btn.label);
             let tx = btn_rect
                 .x
                 .saturating_add_unsigned(btn_rect.w.saturating_sub(label_w) / 2);
             let ty = btn_rect
                 .y
                 .saturating_add_unsigned(btn_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 tx,
                 ty,
                 Color::WHITE,
@@ -267,8 +299,9 @@ impl Desktop {
                 let pill_text_y = pill_rect
                     .y
                     .saturating_add_unsigned(pill_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-                let _ = draw_text(
+                let _ = draw_ui_text(
                     &mut self.surface,
+                    &mut self.typography,
                     pill_rect.x.saturating_add(6),
                     pill_text_y,
                     fg,
@@ -287,15 +320,16 @@ impl Desktop {
             self.surface.fill_rect(btn_rect, btn.bg);
             self.surface
                 .draw_rect_outline(btn_rect, 1, Color::BORDER_ACTIVE);
-            let (label_w, _) = measure_text(btn.label);
+            let (label_w, _) = measure_ui_text(&self.typography, btn.label);
             let tx = btn_rect
                 .x
                 .saturating_add_unsigned(btn_rect.w.saturating_sub(label_w) / 2);
             let ty = btn_rect
                 .y
                 .saturating_add_unsigned(btn_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 tx,
                 ty,
                 Color::WHITE,
@@ -325,15 +359,16 @@ impl Desktop {
             self.surface
                 .draw_rect_outline(clock_rect, 1, Color::BORDER_ACTIVE);
             let clk_str = clock_token.unwrap_or("--:--");
-            let (cw, _) = measure_text(clk_str);
+            let (cw, _) = measure_ui_text(&self.typography, clk_str);
             let cx = clock_rect
                 .x
                 .saturating_add_unsigned(clock_rect.w.saturating_sub(cw) / 2);
             let cy = clock_rect
                 .y
                 .saturating_add_unsigned(clock_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 cx,
                 cy,
                 Color::WHITE,
@@ -342,14 +377,15 @@ impl Desktop {
             );
             status_right_bound = clock_rect.x;
         }
-        let (status_w, _) = measure_text(prefix_label);
+        let (status_w, _) = measure_ui_text(&self.typography, prefix_label);
         let status_x = status_right_bound.saturating_sub(status_w as i32 + 10);
         if !prefix_label.is_empty() && status_x >= last_pill_right.saturating_add(8) {
             let text_y = bar
                 .y
                 .saturating_add_unsigned(bar.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 status_x,
                 text_y,
                 self.theme.status_fg(),
@@ -382,8 +418,9 @@ impl Desktop {
             Rect::new(rect.x + 2, rect.y + 2, rect.w.saturating_sub(4), 26),
             Color::TITLE_ACTIVE,
         );
-        let _ = draw_text(
+        let _ = draw_ui_text(
             &mut self.surface,
+            &mut self.typography,
             rect.x + 10,
             rect.y + 7,
             Color::WHITE,
@@ -395,9 +432,10 @@ impl Desktop {
         } else {
             format!("{}%", self.volume_pct)
         };
-        let (pw, _) = measure_text(&pct_str);
-        let _ = draw_text(
+        let (pw, _) = measure_ui_text(&self.typography, &pct_str);
+        let _ = draw_ui_text(
             &mut self.surface,
+            &mut self.typography,
             rect.right() - pw as i32 - 10,
             rect.y + 7,
             if self.volume_pct == 0 {
@@ -453,10 +491,18 @@ impl Desktop {
                 };
                 self.surface.fill_rect(br, fill);
                 self.surface.draw_rect_outline(br, 1, Color::BORDER_ACTIVE);
-                let (lw, _) = measure_text(label);
+                let (lw, _) = measure_ui_text(&self.typography, label);
                 let tx = br.x + ((br.w.saturating_sub(lw)) / 2) as i32;
                 let ty = br.y + ((br.h.saturating_sub(GLYPH_HEIGHT)) / 2) as i32;
-                let _ = draw_text(&mut self.surface, tx, ty, Color::WHITE, label, Some(br));
+                let _ = draw_ui_text(
+                    &mut self.surface,
+                    &mut self.typography,
+                    tx,
+                    ty,
+                    Color::WHITE,
+                    label,
+                    Some(br),
+                );
             }
         }
         let _ = fg;
@@ -476,9 +522,10 @@ impl Desktop {
             Color::TITLE_ACTIVE,
         );
         let header = format!("{} {}", month_name(self.cal_month), self.cal_year);
-        let (hw, _) = measure_text(&header);
-        let _ = draw_text(
+        let (hw, _) = measure_ui_text(&self.typography, &header);
+        let _ = draw_ui_text(
             &mut self.surface,
+            &mut self.typography,
             rect.x + ((rect.w.saturating_sub(hw)) / 2) as i32,
             rect.y + 8,
             Color::WHITE,
@@ -498,8 +545,9 @@ impl Desktop {
             } else {
                 Color::rgb(0x38, 0xBD, 0xF8)
             };
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 grid_x + (idx as i32) * col_w + 5,
                 dow_y,
                 color,
@@ -528,8 +576,9 @@ impl Desktop {
                     .draw_rect_outline(cell, 1, Color::rgb(0x38, 0xBD, 0xF8));
             }
             let day_str = format!("{d:2}");
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 &mut self.surface,
+                &mut self.typography,
                 cell.x + 5,
                 cell.y + 2,
                 if is_today { Color::WHITE } else { fg },
@@ -549,9 +598,10 @@ impl Desktop {
             "{:04}-{:02}-{:02} | {}",
             self.cal_year, self.cal_month, self.cal_day, clk
         );
-        let (fw, _) = measure_text(&footer);
-        let _ = draw_text(
+        let (fw, _) = measure_ui_text(&self.typography, &footer);
+        let _ = draw_ui_text(
             &mut self.surface,
+            &mut self.typography,
             rect.x + ((rect.w.saturating_sub(fw)) / 2) as i32,
             footer_y,
             Color::rgb(0x94, 0xA3, 0xB8),
@@ -621,7 +671,13 @@ const fn weekday_mon0(year: u16, month: u8, day: u8) -> u8 {
     ((sun0 + 6) % 7) as u8
 }
 
-pub(super) fn render_window_into(target: &mut Surface, win: &Window, offset_x: i32, offset_y: i32) {
+pub(super) fn render_window_into(
+    target: &mut Surface,
+    typography: &mut TypographyEngine,
+    win: &Window,
+    offset_x: i32,
+    offset_y: i32,
+) {
     let win_rect = Rect::new(
         win.bounds.x.saturating_add(offset_x),
         win.bounds.y.saturating_add(offset_y),
@@ -667,8 +723,9 @@ pub(super) fn render_window_into(target: &mut Surface, win: &Window, offset_x: i
             .y
             .saturating_add_unsigned(title_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
         if !title_clip.is_empty() {
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 target,
+                typography,
                 title_rect.x.saturating_add(6),
                 text_y,
                 Color::TEXT_PRIMARY,
@@ -679,28 +736,46 @@ pub(super) fn render_window_into(target: &mut Surface, win: &Window, offset_x: i
         let chrome_btn_bg = Color::rgb(64, 78, 96);
         if !min_rect.is_empty() {
             target.fill_rect(min_rect, chrome_btn_bg);
+            let (gw, _) = measure_ui_text(typography, "_");
             let gx = min_rect
                 .x
-                .saturating_add_unsigned(min_rect.w.saturating_sub(GLYPH_WIDTH) / 2);
+                .saturating_add_unsigned(min_rect.w.saturating_sub(gw) / 2);
             let gy = min_rect
                 .y
                 .saturating_add_unsigned(min_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(target, gx, gy, Color::WHITE, "_", Some(min_rect));
+            let _ = draw_ui_text(
+                target,
+                typography,
+                gx,
+                gy,
+                Color::WHITE,
+                "_",
+                Some(min_rect),
+            );
         }
         if !max_rect.is_empty() {
             target.fill_rect(max_rect, chrome_btn_bg);
-            let gx = max_rect
-                .x
-                .saturating_add_unsigned(max_rect.w.saturating_sub(GLYPH_WIDTH) / 2);
-            let gy = max_rect
-                .y
-                .saturating_add_unsigned(max_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
             let sym = if win.restore_bounds.is_some() {
                 "-"
             } else {
                 "+"
             };
-            let _ = draw_text(target, gx, gy, Color::WHITE, sym, Some(max_rect));
+            let (gw, _) = measure_ui_text(typography, sym);
+            let gx = max_rect
+                .x
+                .saturating_add_unsigned(max_rect.w.saturating_sub(gw) / 2);
+            let gy = max_rect
+                .y
+                .saturating_add_unsigned(max_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            let _ = draw_ui_text(
+                target,
+                typography,
+                gx,
+                gy,
+                Color::WHITE,
+                sym,
+                Some(max_rect),
+            );
         }
         if !close_rect.is_empty() {
             let close_bg = if win.active {
@@ -709,13 +784,22 @@ pub(super) fn render_window_into(target: &mut Surface, win: &Window, offset_x: i
                 WindowChrome::CLOSE_BUTTON_INACTIVE
             };
             target.fill_rect(close_rect, close_bg);
+            let (gw, _) = measure_ui_text(typography, "X");
             let gx = close_rect
                 .x
-                .saturating_add_unsigned(close_rect.w.saturating_sub(GLYPH_WIDTH) / 2);
+                .saturating_add_unsigned(close_rect.w.saturating_sub(gw) / 2);
             let gy = close_rect
                 .y
                 .saturating_add_unsigned(close_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(target, gx, gy, Color::WHITE, "X", Some(close_rect));
+            let _ = draw_ui_text(
+                target,
+                typography,
+                gx,
+                gy,
+                Color::WHITE,
+                "X",
+                Some(close_rect),
+            );
         }
     }
 
@@ -752,7 +836,7 @@ pub(super) fn render_window_into(target: &mut Surface, win: &Window, offset_x: i
             let Some(node) = win.tree.get(id) else {
                 continue;
             };
-            render_semantic_node(target, node, client_rect);
+            render_semantic_node(target, typography, node, client_rect);
         }
     }
 
@@ -777,7 +861,12 @@ fn draw_resize_grip(target: &mut Surface, win_rect: Rect, color: Color) {
     }
 }
 
-fn render_semantic_node(target: &mut Surface, node: &SemanticNode, client_rect: Rect) {
+fn render_semantic_node(
+    target: &mut Surface,
+    typography: &mut TypographyEngine,
+    node: &SemanticNode,
+    client_rect: Rect,
+) {
     if node.bounds.is_empty() {
         return;
     }
@@ -803,8 +892,9 @@ fn render_semantic_node(target: &mut Surface, node: &SemanticNode, client_rect: 
             let ty = abs_rect
                 .y
                 .saturating_add_unsigned(abs_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 target,
+                typography,
                 abs_rect.x.saturating_add(6),
                 ty,
                 node.fg_color,
@@ -825,8 +915,9 @@ fn render_semantic_node(target: &mut Surface, node: &SemanticNode, client_rect: 
             let ty = abs_rect
                 .y
                 .saturating_add_unsigned(abs_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 target,
+                typography,
                 abs_rect.x.saturating_add(4),
                 ty,
                 fg,
@@ -844,8 +935,9 @@ fn render_semantic_node(target: &mut Surface, node: &SemanticNode, client_rect: 
             let ty = abs_rect
                 .y
                 .saturating_add_unsigned(abs_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 target,
+                typography,
                 abs_rect.x.saturating_add(4),
                 ty,
                 node.fg_color,
@@ -864,7 +956,7 @@ fn render_semantic_node(target: &mut Surface, node: &SemanticNode, client_rect: 
             };
             let tx = abs_rect.x.saturating_add(2);
             let ty = abs_rect.y.saturating_add(2);
-            let stats = draw_text(target, tx, ty, node.fg_color, label, Some(vis));
+            let stats = draw_ui_text(target, typography, tx, ty, node.fg_color, label, Some(vis));
             if stats.width > 0 {
                 let underline = Rect::new(
                     tx,
@@ -886,8 +978,9 @@ fn render_semantic_node(target: &mut Surface, node: &SemanticNode, client_rect: 
             } else {
                 node.name.as_str()
             };
-            let _ = draw_text(
+            let _ = draw_ui_text(
                 target,
+                typography,
                 abs_rect.x.saturating_add(2),
                 abs_rect.y.saturating_add(2),
                 node.fg_color,
@@ -900,8 +993,9 @@ fn render_semantic_node(target: &mut Surface, node: &SemanticNode, client_rect: 
                 target.fill_rect(vis, bg);
             }
             if !node.text.is_empty() {
-                let _ = draw_text(
+                let _ = draw_ui_text(
                     target,
+                    typography,
                     abs_rect.x.saturating_add(2),
                     abs_rect.y.saturating_add(2),
                     node.fg_color,

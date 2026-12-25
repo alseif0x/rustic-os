@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Guest Ring-3 compositor IPC server and hardware display/input event loop.
+
+use super::*;
+use rustic_sdk::{
+    abi::{ipc as ipc_abi, runtime as rt_abi},
+    hw::Framebuffer,
+    ipc::{Endpoint, Message},
+    runtime as sdk_runtime,
+    vmo::{RIGHT_MAP, RIGHT_READ, Vmo, VmoMapping},
+};
+
+const IDLE_WAIT_TICKS: u64 = 50;
+const INPUT_WAIT_TICKS: u64 = 4;
+const INPUT_OP_INFO: u64 = 2;
+const INPUT_OP_POLL: u64 = 3;
+const INPUT_OP_EXIT: u64 = 4;
+const INPUT_STATUS_OK: u64 = 0;
+const INPUT_RPC_TIMEOUT_TICKS: u64 = 100;
+
+const GPU_OP_ATTACH_VMO: u64 = 1;
+const GPU_OP_INFO: u64 = 2;
+const GPU_OP_PRESENT: u64 = 3;
+const GPU_OP_EXIT: u64 = 4;
+const GPU_STATUS_OK: u64 = 0;
+const GPU_STAGING_PAGES: u64 = 64;
+const GPU_RPC_TIMEOUT_TICKS: u64 = 250;
+
+struct InputClient {
+    endpoint: Endpoint,
+    next_corr: u64,
+}
+
+impl InputClient {
+    fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            next_corr: 1,
+        }
+    }
+
+    fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], ()> {
+        let corr = self.next_corr;
+        self.next_corr = corr.wrapping_add(1).max(1);
+        let encoded = rt_abi::encode(words);
+        let msg = Message::new(corr, &encoded).map_err(|_| ())?;
+        let deadline = sdk_runtime::clock().saturating_add(INPUT_RPC_TIMEOUT_TICKS);
+
+        loop {
+            match self.endpoint.send(&msg) {
+                Ok(()) => break,
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if sdk_runtime::clock() >= deadline {
+                        return Err(());
+                    }
+                    sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                }
+                Err(_) => return Err(()),
+            }
+        }
+
+        loop {
+            match self.endpoint.receive() {
+                Ok(reply) => {
+                    if reply.correlation() != corr {
+                        return Err(());
+                    }
+                    return rt_abi::decode(reply.payload()).map_err(|_| ());
+                }
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if sdk_runtime::clock() >= deadline {
+                        return Err(());
+                    }
+                    sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    fn info(&mut self) -> Option<u64> {
+        let reply = self.rpc([INPUT_OP_INFO, 0, 0, 0, 0, 0, 0, 0]).ok()?;
+        (reply[0] == INPUT_STATUS_OK).then_some(reply[1])
+    }
+
+    fn poll(&mut self) -> Result<(usize, [u64; 6]), ()> {
+        let reply = self.rpc([INPUT_OP_POLL, 0, 0, 0, 0, 0, 0, 0])?;
+        if reply[0] != INPUT_STATUS_OK {
+            return Err(());
+        }
+        let count = (reply[1] as usize).min(6);
+        Ok((
+            count,
+            [reply[2], reply[3], reply[4], reply[5], reply[6], reply[7]],
+        ))
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.rpc([INPUT_OP_EXIT, 0, 0, 0, 0, 0, 0, 0]);
+        let _ = self.endpoint.close();
+    }
+}
+
+struct VirtioGpuClient {
+    endpoint: Option<Endpoint>,
+    vmo: Option<Vmo>,
+    mapping: Option<VmoMapping>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    next_corr: u64,
+}
+
+impl VirtioGpuClient {
+    fn open(gpu_ep: u64) -> Option<Self> {
+        let endpoint = Endpoint::from_bootstrap(gpu_ep);
+        let mut client = Self {
+            endpoint: Some(endpoint),
+            vmo: None,
+            mapping: None,
+            width: 0,
+            height: 0,
+            stride: 0,
+            next_corr: 1,
+        };
+        let Ok(info) = client.rpc([GPU_OP_INFO, 0, 0, 0, 0, 0, 0, 0]) else {
+            client.shutdown_inner();
+            return None;
+        };
+        if info[0] != GPU_STATUS_OK {
+            client.shutdown_inner();
+            return None;
+        }
+        let Ok(width) = u32::try_from(info[1]) else {
+            client.shutdown_inner();
+            return None;
+        };
+        let Ok(height) = u32::try_from(info[2]) else {
+            client.shutdown_inner();
+            return None;
+        };
+        let Ok(stride) = u32::try_from(info[3]) else {
+            client.shutdown_inner();
+            return None;
+        };
+        if width == 0 || height == 0 || stride != width.saturating_mul(4) {
+            client.shutdown_inner();
+            return None;
+        }
+        let Ok(vmo) = Vmo::create(GPU_STAGING_PAGES) else {
+            client.shutdown_inner();
+            return None;
+        };
+        let Ok(mapping) = vmo.map(true) else {
+            let _ = vmo.close();
+            client.shutdown_inner();
+            return None;
+        };
+        let peer_handle = {
+            let Some(ep) = client.endpoint.as_ref() else {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                return None;
+            };
+            match vmo.share(ep, RIGHT_READ | RIGHT_MAP) {
+                Ok(h) => h,
+                Err(_) => {
+                    let _ = mapping.unmap();
+                    let _ = vmo.close();
+                    client.shutdown_inner();
+                    return None;
+                }
+            }
+        };
+        let vmo_bytes = mapping.len() as u64;
+        client.vmo = Some(vmo);
+        client.mapping = Some(mapping);
+        let Ok(attach) = client.rpc([GPU_OP_ATTACH_VMO, peer_handle, vmo_bytes, 0, 0, 0, 0, 0])
+        else {
+            client.shutdown_inner();
+            return None;
+        };
+        if attach[0] != GPU_STATUS_OK {
+            client.shutdown_inner();
+            return None;
+        }
+        client.width = width;
+        client.height = height;
+        client.stride = stride;
+        Some(client)
+    }
+
+    fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], ()> {
+        let endpoint = self.endpoint.as_ref().ok_or(())?;
+        let corr = self.next_corr;
+        self.next_corr = corr.wrapping_add(1).max(1);
+        let encoded = rt_abi::encode(words);
+        let msg = Message::new(corr, &encoded).map_err(|_| ())?;
+        let deadline = sdk_runtime::clock().saturating_add(GPU_RPC_TIMEOUT_TICKS);
+
+        loop {
+            match endpoint.send(&msg) {
+                Ok(()) => break,
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if sdk_runtime::clock() >= deadline {
+                        return Err(());
+                    }
+                    sdk_runtime::wait_set(&[endpoint.token()], 2).map_err(|_| ())?;
+                }
+                Err(_) => return Err(()),
+            }
+        }
+
+        loop {
+            match endpoint.receive() {
+                Ok(reply) => {
+                    if reply.correlation() != corr {
+                        return Err(());
+                    }
+                    return rt_abi::decode(reply.payload()).map_err(|_| ());
+                }
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if sdk_runtime::clock() >= deadline {
+                        return Err(());
+                    }
+                    sdk_runtime::wait_set(&[endpoint.token()], 2).map_err(|_| ())?;
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    fn present_rect(&mut self, rect: Rect, surface: &Surface) -> bool {
+        if rect.w == 0 || rect.h == 0 || self.endpoint.is_none() {
+            return false;
+        }
+        let row_bytes = (rect.w as usize).saturating_mul(4);
+        let vmo_len = self.mapping.as_ref().map_or(0, VmoMapping::len);
+        if row_bytes == 0 || vmo_len < row_bytes {
+            return false;
+        }
+        let max_rows = (vmo_len / row_bytes).max(1);
+        let surf_w = surface.width() as usize;
+        let pixels = surface.pixels();
+        let x0 = rect.x as usize;
+        let cols = rect.w as usize;
+        let mut y_off = 0usize;
+        while y_off < rect.h as usize {
+            let strip_h = (rect.h as usize - y_off).min(max_rows);
+            {
+                let Some(mapping) = self.mapping.as_mut() else {
+                    return false;
+                };
+                let Some(dst) = mapping.as_mut_slice() else {
+                    return false;
+                };
+                for row in 0..strip_h {
+                    let y = rect.y as usize + y_off + row;
+                    let src_start = y * surf_w + x0;
+                    let dst_row_start = row * row_bytes;
+                    for (col, &argb) in pixels[src_start..src_start + cols].iter().enumerate() {
+                        let packed = PixelFormat::BGRX32
+                            .pack_u32(Color::from_argb_u32(argb))
+                            .to_le_bytes();
+                        let off = dst_row_start + col * 4;
+                        dst[off..off + 4].copy_from_slice(&packed);
+                    }
+                }
+            }
+            let Ok(reply) = self.rpc([
+                GPU_OP_PRESENT,
+                rect.x as u64,
+                (rect.y as usize + y_off) as u64,
+                u64::from(rect.w),
+                strip_h as u64,
+                0,
+                0,
+                0,
+            ]) else {
+                return false;
+            };
+            if reply[0] != GPU_STATUS_OK {
+                return false;
+            }
+            y_off += strip_h;
+        }
+        true
+    }
+
+    fn shutdown_inner(&mut self) {
+        if self.endpoint.is_some() {
+            let _ = self.rpc([GPU_OP_EXIT, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        if let Some(mapping) = self.mapping.take() {
+            let _ = mapping.unmap();
+        }
+        if let Some(vmo) = self.vmo.take() {
+            let _ = vmo.close();
+        }
+        if let Some(endpoint) = self.endpoint.take() {
+            let _ = endpoint.close();
+        }
+    }
+}
+
+impl Drop for VirtioGpuClient {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+enum GuestSink {
+    VirtioGpu(VirtioGpuClient),
+    Gop(Framebuffer),
+    Headless,
+}
+
+impl BlitSink for GuestSink {
+    fn is_gop(&self) -> bool {
+        matches!(self, Self::Gop(_) | Self::VirtioGpu(_))
+    }
+
+    fn is_gpu_accel(&self) -> bool {
+        matches!(self, Self::VirtioGpu(_))
+    }
+
+    fn bpp(&self) -> u8 {
+        match self {
+            Self::VirtioGpu(_) => 32,
+            Self::Gop(fb) => fb.info().bpp,
+            Self::Headless => 32,
+        }
+    }
+
+    fn pitch(&self) -> u32 {
+        match self {
+            Self::VirtioGpu(gpu) => gpu.stride,
+            Self::Gop(fb) => fb.info().pitch,
+            Self::Headless => 0,
+        }
+    }
+
+    fn fb_width(&self) -> u32 {
+        match self {
+            Self::VirtioGpu(gpu) => gpu.width,
+            Self::Gop(fb) => fb.info().width,
+            Self::Headless => 0,
+        }
+    }
+
+    fn fb_height(&self) -> u32 {
+        match self {
+            Self::VirtioGpu(gpu) => gpu.height,
+            Self::Gop(fb) => fb.info().height,
+            Self::Headless => 0,
+        }
+    }
+
+    fn pixel_format(&self) -> PixelFormat {
+        match self {
+            Self::VirtioGpu(_) => PixelFormat::BGRX32,
+            Self::Gop(fb) => {
+                let info = fb.info();
+                PixelFormat {
+                    bytes_per_pixel: info.bpp / 8,
+                    red_shift: info.red_shift,
+                    green_shift: info.green_shift,
+                    blue_shift: info.blue_shift,
+                }
+            }
+            Self::Headless => PixelFormat::BGRX32,
+        }
+    }
+
+    fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]) {
+        if let Self::Gop(fb) = self {
+            let _ = fb.write_row_u32(byte_offset, pixels);
+        }
+    }
+
+    fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]) {
+        if let Self::Gop(fb) = self {
+            let _ = fb.write_row_bytes(byte_offset, bytes);
+        }
+    }
+
+    fn present_rect(&mut self, rect: Rect, surface: &Surface) -> Option<bool> {
+        match self {
+            Self::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface)),
+            Self::Gop(_) | Self::Headless => None,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Self::VirtioGpu(gpu) = self {
+            gpu.shutdown_inner();
+        }
+    }
+}
+
+struct AttachedVmo {
+    vmo: Vmo,
+    mapping: VmoMapping,
+    active_bytes: usize,
+}
+
+impl AttachedVmo {
+    fn detach(self) {
+        let _ = self.mapping.unmap();
+        let _ = self.vmo.close();
+    }
+
+    fn slice_mut(&mut self) -> Option<&mut [u8]> {
+        let len = self.active_bytes;
+        self.mapping
+            .as_mut_slice()
+            .and_then(|buf| buf.get_mut(..len))
+    }
+}
+
+fn attach_vmo(slot: &mut Option<AttachedVmo>, handle: u64, vmo_bytes: u64) -> Reply {
+    if let Some(old) = slot.take() {
+        old.detach();
+    }
+    let vmo = Vmo::from_handle(handle);
+    let Ok(mapping) = vmo.map(true) else {
+        let _ = vmo.close();
+        return Reply::error(UI_STATUS_INVALID);
+    };
+    let active_bytes = if vmo_bytes == 0 {
+        mapping.len()
+    } else {
+        let Ok(requested) = usize::try_from(vmo_bytes) else {
+            let _ = mapping.unmap();
+            let _ = vmo.close();
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+        if requested > mapping.len() {
+            let _ = mapping.unmap();
+            let _ = vmo.close();
+            return Reply::error(UI_STATUS_BOUNDS);
+        }
+        requested
+    };
+    if active_bytes == 0 {
+        let _ = mapping.unmap();
+        let _ = vmo.close();
+        return Reply::error(UI_STATUS_BOUNDS);
+    }
+    *slot = Some(AttachedVmo {
+        vmo,
+        mapping,
+        active_bytes,
+    });
+    Reply::attached(active_bytes as u64)
+}
+
+fn send_reply(
+    endpoint: &Endpoint,
+    correlation: u64,
+    reply: Reply,
+) -> Result<(), rustic_sdk::Error> {
+    let message = Message::new(correlation, &reply.encode())?;
+    loop {
+        match endpoint.send(&message) {
+            Ok(()) => return Ok(()),
+            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                sdk_runtime::wait_set(&[endpoint.token()], 2)
+                    .map_err(|_| rustic_sdk::Error::Protocol)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Ring-3 entry point for `compositor`.
+///
+/// Bootstrap arguments:
+/// - `client_ep`: IPC endpoint connected to `rbus-broker`
+/// - `expected_pid`: kernel PID of `rbus-broker` (`0` disables sender pinning)
+/// - `packed_driver_eps`: low 32 bits = optional private IPC endpoint connected to input driver
+///   (`0` if absent); high 32 bits = optional private IPC endpoint connected to `virtio-gpu-drv`
+///   (`0` to use UEFI GOP / headless)
+pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
+    let input_ep = packed_driver_eps & 0xFFFF_FFFF;
+    let gpu_ep = packed_driver_eps >> 32;
+    if client_ep == 0 {
+        if input_ep != 0 {
+            let _ = Endpoint::from_bootstrap(input_ep).close();
+        }
+        if gpu_ep != 0 {
+            let _ = Endpoint::from_bootstrap(gpu_ep).close();
+        }
+        return 1;
+    }
+    let client = Endpoint::from_bootstrap(client_ep);
+    let (width, height, sink) = if gpu_ep != 0
+        && let Some(gpu) = VirtioGpuClient::open(gpu_ep)
+    {
+        (
+            gpu.width.min(MAX_DESKTOP_WIDTH),
+            gpu.height.min(MAX_DESKTOP_HEIGHT),
+            GuestSink::VirtioGpu(gpu),
+        )
+    } else {
+        match Framebuffer::open() {
+            Ok(fb) => {
+                let info = fb.info();
+                (
+                    info.width.min(MAX_DESKTOP_WIDTH),
+                    info.height.min(MAX_DESKTOP_HEIGHT),
+                    GuestSink::Gop(fb),
+                )
+            }
+            Err(_) => (640, 480, GuestSink::Headless),
+        }
+    };
+
+    let mut service = CompositorService::new(width, height, sink);
+    let mut input_client = if input_ep != 0 {
+        let mut drv = InputClient::new(Endpoint::from_bootstrap(input_ep));
+        if let Some(dev_count) = drv.info() {
+            service.set_input_devices(dev_count);
+            Some(drv)
+        } else {
+            let _ = drv.endpoint.close();
+            None
+        }
+    } else {
+        None
+    };
+    let mut vmo_state: Option<AttachedVmo> = None;
+
+    loop {
+        let mut input_dead = false;
+        let mut got_input = false;
+        if let Some(ref mut input) = input_client {
+            for _ in 0..8 {
+                match input.poll() {
+                    Ok((0, _)) => break,
+                    Ok((count, packed)) => {
+                        got_input = true;
+                        for &raw in &packed[..count] {
+                            let ev_type = (raw & 0xffff) as u16;
+                            let code = ((raw >> 16) & 0xffff) as u16;
+                            let value = (raw >> 32) as u32;
+                            service.handle_raw_evdev_deferred(ev_type, code, value);
+                        }
+                        if count < 6 {
+                            break;
+                        }
+                    }
+                    Err(()) => {
+                        input_dead = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if got_input {
+            service.render_and_blit();
+        }
+        if input_dead && let Some(dead) = input_client.take() {
+            let _ = dead.endpoint.close();
+        }
+
+        let msg = match client.receive() {
+            Ok(message) => message,
+            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                let wait_ticks = if input_client.is_some() {
+                    INPUT_WAIT_TICKS
+                } else {
+                    IDLE_WAIT_TICKS
+                };
+                if sdk_runtime::wait_set(&[client.token()], wait_ticks).is_ok() {
+                    continue;
+                }
+                break;
+            }
+            Err(_) => break,
+        };
+
+        let correlation = msg.correlation();
+        if expected_pid != 0 && msg.sender() != expected_pid {
+            if send_reply(&client, correlation, Reply::error(UI_STATUS_UNAUTHORIZED)).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let request = match Request::decode(msg.payload()) {
+            Ok(req) => req,
+            Err(_) => {
+                if send_reply(&client, correlation, Reply::error(UI_STATUS_INVALID)).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        match request {
+            Request::AttachVmo { handle, bytes } => {
+                let reply = attach_vmo(&mut vmo_state, handle, bytes);
+                if send_reply(&client, correlation, reply).is_err() {
+                    break;
+                }
+            }
+            Request::Exit => {
+                if let Some(input) = input_client.take() {
+                    input.shutdown();
+                }
+                service.shutdown_sink();
+                let _ = send_reply(&client, correlation, Reply::ok());
+                break;
+            }
+            other => {
+                let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
+                let reply = service.dispatch(other, vmo_slice);
+                if send_reply(&client, correlation, reply).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(input) = input_client.take() {
+        input.shutdown();
+    }
+    service.shutdown_sink();
+    if let Some(attached) = vmo_state.take() {
+        attached.detach();
+    }
+    drop(service);
+    let _ = client.close();
+    0
+}

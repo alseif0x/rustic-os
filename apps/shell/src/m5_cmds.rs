@@ -83,45 +83,37 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             if let Err(err) = resp.status {
                 return Err(format!("ui info: {}", ui_error_detail(&resp, err)));
             }
-            let w = resp
-                .payload
-                .get("width")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let h = resp
-                .payload
-                .get("height")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let bpp = resp.payload.get("bpp").and_then(Value::as_u64).unwrap_or(0);
-            let gop = u8::from(
+            let u64_f = |k| resp.payload.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let bool_f = |k| {
                 resp.payload
-                    .get("gop")
+                    .get(k)
                     .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                    .unwrap_or(false)
+            };
+            let (w, h, bpp, windows, blits) = (
+                u64_f("width"),
+                u64_f("height"),
+                u64_f("bpp"),
+                u64_f("windows"),
+                u64_f("blits"),
             );
-            let gpu_accel = resp
-                .payload
-                .get("gpu_accel")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let windows = resp
-                .payload
-                .get("windows")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let blits = resp
-                .payload
-                .get("blits")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let line = if gpu_accel {
+            let gop = u8::from(bool_f("gop"));
+            let mut line = if bool_f("gpu_accel") {
                 format!(
-                    "ui fb={w}x{h}@{bpp} gop={gop} gpu=virtio-gpu windows={windows} blits={blits}\n"
+                    "ui fb={w}x{h}@{bpp} gop={gop} gpu=virtio-gpu windows={windows} blits={blits}"
                 )
             } else {
-                format!("ui fb={w}x{h}@{bpp} gop={gop} windows={windows} blits={blits}\n")
+                format!("ui fb={w}x{h}@{bpp} gop={gop} windows={windows} blits={blits}")
             };
+            if bool_f("ttf_enabled") {
+                line.push_str(&format!(
+                    " ttf=1 atlas={}/{}/{}",
+                    u64_f("atlas_entries"),
+                    u64_f("atlas_hits"),
+                    u64_f("atlas_misses")
+                ));
+            }
+            line.push('\n');
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }

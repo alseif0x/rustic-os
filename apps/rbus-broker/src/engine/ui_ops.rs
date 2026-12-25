@@ -37,6 +37,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             (String::from("windows"), Value::U64(info.windows)),
             (String::from("blits"), Value::U64(info.blits)),
+            (String::from("ttf_enabled"), Value::Bool(info.ttf_enabled)),
+            (
+                String::from("atlas_entries"),
+                Value::U64(info.atlas_entries),
+            ),
+            (String::from("atlas_misses"), Value::U64(info.atlas_misses)),
+            (String::from("atlas_hits"), Value::U64(info.atlas_hits)),
         ]);
         Ok((None, payload, String::from("service:ui")))
     }
@@ -728,19 +735,28 @@ pub(super) fn parse_ui_cmd(val: &Value) -> Result<UiSceneCmd, ExecFailure> {
             h: map_req_u32(val, "h")?,
             color: map_req_u32(val, "color")?,
         }),
-        "text" | "text_scaled" => {
+        "text" | "text_scaled" | "text_mono" => {
             let text = match val.get("text") {
                 Some(Value::Str(s)) => s.clone(),
                 _ => {
                     return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_text"));
                 }
             };
+            let is_mono = kind == "text_mono"
+                || matches!(val.get("font"), Some(Value::Str(f)) if f == "mono");
             let scale = val
                 .get("scale")
                 .and_then(Value::as_u64)
                 .map(|s| s.clamp(1, 3) as u8)
                 .unwrap_or(if kind == "text_scaled" { 2 } else { 1 });
-            if scale > 1 {
+            if is_mono {
+                Ok(UiSceneCmd::TextMono {
+                    x: map_req_i32(val, "x")?,
+                    y: map_req_i32(val, "y")?,
+                    color: map_req_u32(val, "color")?,
+                    text,
+                })
+            } else if scale > 1 {
                 Ok(UiSceneCmd::TextScaled {
                     x: map_req_i32(val, "x")?,
                     y: map_req_i32(val, "y")?,

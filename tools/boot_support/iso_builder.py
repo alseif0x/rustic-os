@@ -492,6 +492,8 @@ def build_bootable_iso(mode="desktop", output_path=None):
         shutil.copyfile(live_rootfs_img, iso_root / "live/rootfs.rfs")
         shutil.copyfile(ROOT / "LICENSE", iso_root / "licenses/RUSTIC.txt")
         shutil.copyfile(limine_files["LIMINE.txt"], iso_root / "licenses/LIMINE.txt")
+        for license_file in sorted((ROOT / "licenses").glob("*.txt")):
+            shutil.copyfile(license_file, iso_root / "licenses" / license_file.name)
 
         live_limine_conf = (
             "timeout: 1\n"

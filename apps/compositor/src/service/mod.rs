@@ -1,0 +1,1208 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure `#![no_std]` compositor service state machine and Ring-3 IPC event loop.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use rustic_ui::{
+    ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
+    DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, Keymap, PixelFormat, Rect,
+    SemanticTree, Surface, UiError, WindowChrome, WindowId, decode_evdev, scaled_px_size,
+};
+
+use crate::wire::{
+    MAX_TITLE_BYTES, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_FULL, UI_STATUS_INVALID,
+    UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_OUT_OF_BOUNDS, UI_STATUS_UNAUTHORIZED,
+    UI_STATUS_UNSUPPORTED, decode_action_payload, decode_scene, encode_action_payload, encode_tree,
+    encode_windows, validate_vmo_range,
+};
+
+/// Maximum queued semantic action events retained per open window.
+pub const MAX_EVENTS_PER_WINDOW: usize = 32;
+/// Maximum recently closed windows whose pending close event is retained for graceful app exit.
+pub const MAX_CLOSED_EVENT_WINDOWS: usize = 16;
+/// Maximum queued taskbar launcher app requests retained until polled by `supervisor`.
+pub const MAX_LAUNCH_QUEUE: usize = 16;
+/// Maximum composited desktop width (supports FullHD `1920x1080` / `1920x1200` displays).
+pub const MAX_DESKTOP_WIDTH: u32 = 1920;
+/// Maximum composited desktop height (supports FullHD `1920x1080` / `1920x1200` displays).
+pub const MAX_DESKTOP_HEIGHT: u32 = 1200;
+
+/// Output framebuffer sink for composited dirty rectangles.
+///
+/// Backed by the real exclusive UEFI GOP [`rustic_sdk::hw::Framebuffer`] on guest targets
+/// (or [`HeadlessSink`] when no GOP framebuffer is exposed) and mocked in host unit tests.
+pub trait BlitSink {
+    fn is_gop(&self) -> bool;
+    fn is_gpu_accel(&self) -> bool {
+        false
+    }
+    fn bpp(&self) -> u8;
+    fn pitch(&self) -> u32;
+    fn fb_width(&self) -> u32;
+    fn fb_height(&self) -> u32;
+    fn pixel_format(&self) -> PixelFormat;
+    fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]);
+    fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]);
+    /// Optional 2D hardware-accelerated present path (e.g. `virtio-gpu-drv`).
+    /// Returns `Some(true)` if the dirty rectangle was presented via GPU 2D acceleration,
+    /// `Some(false)` if rejected, or `None` to fall back to row-wise linear framebuffer blitting.
+    fn present_rect(&mut self, _rect: Rect, _surface: &Surface) -> Option<bool> {
+        None
+    }
+    fn shutdown(&mut self) {}
+}
+
+/// Offscreen software-only sink used when no UEFI GOP framebuffer is present.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeadlessSink;
+
+impl BlitSink for HeadlessSink {
+    fn is_gop(&self) -> bool {
+        false
+    }
+
+    fn bpp(&self) -> u8 {
+        32
+    }
+
+    fn pitch(&self) -> u32 {
+        0
+    }
+
+    fn fb_width(&self) -> u32 {
+        0
+    }
+
+    fn fb_height(&self) -> u32 {
+        0
+    }
+
+    fn pixel_format(&self) -> PixelFormat {
+        PixelFormat::BGRX32
+    }
+
+    fn write_row_u32(&mut self, _byte_offset: usize, _pixels: &[u32]) {}
+
+    fn write_row_bytes(&mut self, _byte_offset: usize, _bytes: &[u8]) {}
+}
+
+/// Pure `#![no_std]` multi-window compositor service owning [`Desktop`], per-window
+/// FIFO action event queues, and GOP dirty-rect blitting.
+pub struct CompositorService<S: BlitSink> {
+    desktop: Desktop,
+    sink: S,
+    blits: u64,
+    input_devices: u64,
+    events_received: u64,
+    events: BTreeMap<WindowId, VecDeque<ActionEvent>>,
+    window_owners: BTreeMap<WindowId, u64>,
+    closed_events: BTreeMap<WindowId, (u64, VecDeque<ActionEvent>)>,
+    launch_queue: VecDeque<String>,
+    abs_x: u16,
+    abs_y: u16,
+    abs_pending: bool,
+    row_u32: Vec<u32>,
+    row_bytes: Vec<u8>,
+}
+
+impl<S: BlitSink> CompositorService<S> {
+    /// Creates a compositor service of `width x height` pixels and renders the initial desktop frame.
+    pub fn new(width: u32, height: u32, sink: S) -> Self {
+        let mut service = Self {
+            desktop: Desktop::new(width, height),
+            sink,
+            blits: 0,
+            input_devices: 0,
+            events_received: 0,
+            events: BTreeMap::new(),
+            window_owners: BTreeMap::new(),
+            closed_events: BTreeMap::new(),
+            launch_queue: VecDeque::new(),
+            abs_x: 0,
+            abs_y: 0,
+            abs_pending: false,
+            row_u32: Vec::new(),
+            row_bytes: Vec::new(),
+        };
+        service.render_and_blit();
+        service
+    }
+
+    /// Sets the number of VirtIO input devices reported by `virtio-input-drv`.
+    pub fn set_input_devices(&mut self, count: u64) {
+        self.input_devices = count;
+    }
+
+    /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`] and enqueues emitted
+    /// semantic/close events without immediately blitting, allowing hardware input bursts to
+    /// coalesce into a single dirty-rect blit pass.
+    fn handle_input_event_deferred(&mut self, event: InputEvent) {
+        let outcomes = self.desktop.handle_input(event);
+        for outcome in outcomes {
+            match outcome {
+                DesktopOutcome::Action(ev) => {
+                    if self.desktop.window(ev.window_id).is_some() {
+                        let q = self.events.entry(ev.window_id).or_default();
+                        if q.len() >= MAX_EVENTS_PER_WINDOW {
+                            let _ = q.pop_front();
+                        }
+                        q.push_back(ev);
+                    } else {
+                        let owner_pid = self
+                            .window_owners
+                            .remove(&ev.window_id)
+                            .or_else(|| self.closed_events.get(&ev.window_id).map(|(pid, _)| *pid))
+                            .unwrap_or(0);
+                        self.record_closed_event(ev.window_id, owner_pid, ev);
+                    }
+                }
+                DesktopOutcome::WindowClosed(win_id) => {
+                    self.events.remove(&win_id);
+                    if !self.closed_events.contains_key(&win_id) {
+                        let owner_pid = self.window_owners.remove(&win_id).unwrap_or(0);
+                        self.record_closed_event(
+                            win_id,
+                            owner_pid,
+                            ActionEvent {
+                                window_id: win_id,
+                                node_id: 0,
+                                action: String::from("close"),
+                                arg: String::new(),
+                            },
+                        );
+                    } else {
+                        self.window_owners.remove(&win_id);
+                    }
+                }
+                DesktopOutcome::LaunchRequested(app) => {
+                    if self.launch_queue.len() >= MAX_LAUNCH_QUEUE {
+                        let _ = self.launch_queue.pop_front();
+                    }
+                    self.launch_queue.push_back(app);
+                }
+                DesktopOutcome::WindowMoved { .. }
+                | DesktopOutcome::WindowResized { .. }
+                | DesktopOutcome::WindowActivated(_) => {}
+            }
+        }
+    }
+
+    /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`], enqueues emitted
+    /// semantic/close events, and blits dirty regions to the output sink.
+    pub fn handle_input_event(&mut self, event: InputEvent) {
+        self.handle_input_event_deferred(event);
+        self.render_and_blit();
+    }
+
+    /// Processes one raw Linux evdev `(ev_type, code, value)` packet without immediate blit.
+    pub fn handle_raw_evdev_deferred(&mut self, ev_type: u16, code: u16, value: u32) {
+        self.events_received = self.events_received.saturating_add(1);
+        if ev_type == EV_ABS {
+            if code == ABS_X {
+                self.abs_x = value.min(u32::from(ABS_MAX)) as u16;
+                self.abs_pending = true;
+            } else if code == ABS_Y {
+                self.abs_y = value.min(u32::from(ABS_MAX)) as u16;
+                self.abs_pending = true;
+            }
+            return;
+        }
+        if ev_type == EV_SYN {
+            if self.abs_pending {
+                self.abs_pending = false;
+                self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
+                    x_norm: self.abs_x,
+                    y_norm: self.abs_y,
+                });
+            }
+            return;
+        }
+        if self.abs_pending {
+            self.abs_pending = false;
+            self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
+                x_norm: self.abs_x,
+                y_norm: self.abs_y,
+            });
+        }
+        if let Some(ev) = decode_evdev(ev_type, code, value) {
+            self.handle_input_event_deferred(ev);
+        }
+    }
+
+    /// Processes one raw Linux evdev `(ev_type, code, value)` packet from `virtio-input-drv`,
+    /// batching `ABS_X` + `ABS_Y` across `EV_SYN` into single diagonal pointer moves.
+    pub fn handle_raw_evdev(&mut self, ev_type: u16, code: u16, value: u32) {
+        self.handle_raw_evdev_deferred(ev_type, code, value);
+        self.render_and_blit();
+    }
+
+    fn record_closed_event(&mut self, win_id: WindowId, owner_pid: u64, ev: ActionEvent) {
+        if !self.closed_events.contains_key(&win_id)
+            && self.closed_events.len() >= MAX_CLOSED_EVENT_WINDOWS
+        {
+            let oldest_id = self.closed_events.keys().next().copied();
+            if let Some(oldest_id) = oldest_id {
+                self.closed_events.remove(&oldest_id);
+            }
+        }
+        let entry = self
+            .closed_events
+            .entry(win_id)
+            .or_insert_with(|| (owner_pid, VecDeque::new()));
+        if entry.1.len() < MAX_EVENTS_PER_WINDOW {
+            entry.1.push_back(ev);
+        }
+    }
+
+    /// Borrows the underlying [`Desktop`] (primarily for host unit tests).
+    pub fn desktop(&self) -> &Desktop {
+        &self.desktop
+    }
+
+    /// Borrows the output [`BlitSink`] (primarily for host unit tests).
+    pub fn sink(&self) -> &S {
+        &self.sink
+    }
+
+    /// Number of dirty-rect blit passes pushed to the hardware GOP or VirtIO-GPU framebuffer.
+    pub fn blits(&self) -> u64 {
+        self.blits
+    }
+
+    /// Gracefully shuts down any attached hardware display driver sink.
+    pub fn shutdown_sink(&mut self) {
+        self.sink.shutdown();
+    }
+
+    /// Renders pending desktop damage and blits dirty rects into the display sink when present.
+    pub fn render_and_blit(&mut self) {
+        let (surface, dirty) = self.desktop.render();
+        if dirty.is_empty() || !self.sink.is_gop() {
+            return;
+        }
+        let fmt = self.sink.pixel_format();
+        let bpp = usize::from(fmt.bytes_per_pixel);
+        let pitch = self.sink.pitch() as usize;
+        let fb_w = self.sink.fb_width();
+        let fb_h = self.sink.fb_height();
+        if bpp == 0 || pitch == 0 || fb_w == 0 || fb_h == 0 {
+            return;
+        }
+        let fb_bounds = Rect::new(0, 0, fb_w, fb_h);
+        let surf_bounds = surface.bounds();
+        let surf_w = surface.width() as usize;
+        let pixels = surface.pixels();
+
+        let mut blitted_any = false;
+        for &rect in dirty {
+            let Some(vis) = rect
+                .intersect(surf_bounds)
+                .and_then(|r| r.intersect(fb_bounds))
+            else {
+                continue;
+            };
+            if let Some(presented) = self.sink.present_rect(vis, surface) {
+                if presented {
+                    blitted_any = true;
+                }
+                continue;
+            }
+            let cols = vis.w as usize;
+            let x0 = vis.x as usize;
+
+            if bpp == 4 {
+                self.row_u32.clear();
+                self.row_u32.reserve(cols);
+                for row in 0..(vis.h as usize) {
+                    let y = vis.y as usize + row;
+                    let src_start = y * surf_w + x0;
+                    self.row_u32.clear();
+                    for &argb in &pixels[src_start..src_start + cols] {
+                        self.row_u32.push(fmt.pack_u32(Color::from_argb_u32(argb)));
+                    }
+                    let Some(byte_off) = y
+                        .checked_mul(pitch)
+                        .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
+                    else {
+                        break;
+                    };
+                    self.sink.write_row_u32(byte_off, &self.row_u32);
+                }
+                blitted_any = true;
+            } else if bpp == 3 {
+                self.row_bytes.clear();
+                self.row_bytes.reserve(cols * 3);
+                for row in 0..(vis.h as usize) {
+                    let y = vis.y as usize + row;
+                    let src_start = y * surf_w + x0;
+                    self.row_bytes.clear();
+                    for &argb in &pixels[src_start..src_start + cols] {
+                        let packed = fmt.pack_u32(Color::from_argb_u32(argb)).to_le_bytes();
+                        self.row_bytes.extend_from_slice(&packed[..3]);
+                    }
+                    let Some(byte_off) = y
+                        .checked_mul(pitch)
+                        .and_then(|r| x0.checked_mul(3).and_then(|x| r.checked_add(x)))
+                    else {
+                        break;
+                    };
+                    self.sink.write_row_bytes(byte_off, &self.row_bytes);
+                }
+                blitted_any = true;
+            }
+        }
+
+        if blitted_any {
+            self.blits = self.blits.saturating_add(1);
+        }
+    }
+
+    /// Dispatches one decoded IPC [`Request`] (excluding `AttachVmo` and `Exit`)
+    /// against this service and an optional attached shared VMO slice.
+    pub fn dispatch(&mut self, request: Request, vmo: Option<&mut [u8]>) -> Reply {
+        match request {
+            Request::Info => {
+                let ts = self.desktop.typography_stats();
+                Reply::info_with_typography(
+                    self.desktop.width(),
+                    self.desktop.height(),
+                    self.sink.bpp(),
+                    self.sink.is_gop(),
+                    self.sink.is_gpu_accel(),
+                    ts.ttf_enabled,
+                    ts.entries as u64,
+                    ts.misses,
+                    ts.hits,
+                    self.desktop.list_windows().len() as u64,
+                    self.blits,
+                )
+            }
+            Request::OpenWindow {
+                owner_pid,
+                title_offset,
+                title_len,
+                bounds,
+            } => self.handle_open_window(owner_pid, title_offset, title_len, bounds, vmo),
+            Request::ActivateWindow { window_id } => {
+                match self.desktop.activate_window(window_id) {
+                    Ok(()) => {
+                        self.render_and_blit();
+                        Reply::ok()
+                    }
+                    Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
+                    Err(_) => Reply::error(UI_STATUS_INVALID),
+                }
+            }
+            Request::CloseWindow {
+                window_id,
+                caller_pid,
+                is_admin,
+            } => {
+                let Some(win) = self.desktop.window(window_id) else {
+                    return Reply::error(UI_STATUS_NOT_FOUND);
+                };
+                if !is_admin && win.owner_pid != caller_pid {
+                    return Reply::error(UI_STATUS_UNAUTHORIZED);
+                }
+                match self.desktop.close_window(window_id) {
+                    Ok(()) => {
+                        self.events.remove(&window_id);
+                        self.closed_events.remove(&window_id);
+                        self.window_owners.remove(&window_id);
+                        self.render_and_blit();
+                        Reply::ok()
+                    }
+                    Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
+                    Err(_) => Reply::error(UI_STATUS_INVALID),
+                }
+            }
+            Request::ListWindows {
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let windows = self.desktop.list_windows();
+                let encoded = match encode_windows(&windows) {
+                    Ok(bytes) => bytes,
+                    Err(status) => return Reply::error(status),
+                };
+                if encoded.len() > cap {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
+                Reply::list_ok(encoded.len() as u64, windows.len() as u64)
+            }
+            Request::SetScene {
+                window_id,
+                caller_pid,
+                is_admin,
+                in_offset,
+                in_len,
+            } => self.handle_set_scene(window_id, caller_pid, is_admin, in_offset, in_len, vmo),
+            Request::GetTree {
+                window_id,
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let Some(win) = self.desktop.window(window_id) else {
+                    return Reply::error(UI_STATUS_NOT_FOUND);
+                };
+                let (encoded, count) = match encode_tree(&win.tree) {
+                    Ok(res) => res,
+                    Err(status) => return Reply::error(status),
+                };
+                if encoded.len() > cap {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
+                Reply::list_ok(encoded.len() as u64, count as u64)
+            }
+            Request::DispatchAction {
+                window_id,
+                node_id,
+                in_offset,
+                in_len,
+            } => self.handle_dispatch_action(window_id, node_id, in_offset, in_len, vmo),
+            Request::PollEvent {
+                window_id,
+                caller_pid,
+                is_admin,
+                out_offset,
+                out_cap,
+            } => self.handle_poll_event(window_id, caller_pid, is_admin, out_offset, out_cap, vmo),
+            Request::Capture {
+                window_id,
+                auth_rect,
+                req_rect,
+            } => {
+                self.render_and_blit();
+                match self
+                    .desktop
+                    .capture_authorized_region(window_id, auth_rect, req_rect)
+                {
+                    Ok(cap) => Reply::capture_ok(
+                        cap.fnv1a_hash,
+                        u64::from(cap.non_bg_pixels),
+                        u64::from(cap.distinct_colors),
+                        u64::from(cap.rect.w),
+                        u64::from(cap.rect.h),
+                    ),
+                    Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
+                    Err(UiError::Unauthorized) => Reply::error(UI_STATUS_UNAUTHORIZED),
+                    Err(UiError::OutOfBounds) => Reply::error(UI_STATUS_OUT_OF_BOUNDS),
+                    Err(_) => Reply::error(UI_STATUS_INVALID),
+                }
+            }
+            Request::Cursor => {
+                let p = self.desktop.pointer();
+                Reply::cursor(
+                    p.x,
+                    p.y,
+                    p.left_down,
+                    p.visible,
+                    self.input_devices,
+                    self.events_received,
+                )
+            }
+            Request::ResizeWindow { window_id, w, h } => self.handle_resize_window(window_id, w, h),
+            Request::PollLaunch {
+                out_offset,
+                out_cap,
+            } => self.handle_poll_launch(out_offset, out_cap, vmo),
+            Request::ClipboardSet { in_offset, in_len } => {
+                if in_len == 0 {
+                    self.desktop.set_clipboard("");
+                    return Reply::ok();
+                }
+                if in_len > rustic_ui::MAX_CLIPBOARD_BYTES as u64 {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let Ok(text) = core::str::from_utf8(&buf[start..start + len]) else {
+                    return Reply::error(UI_STATUS_INVALID);
+                };
+                self.desktop.set_clipboard(text);
+                Reply::list_ok(self.desktop.clipboard().len() as u64, 1)
+            }
+            Request::ClipboardGet {
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let bytes = self.desktop.clipboard().as_bytes();
+                if bytes.len() > cap {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                buf[start..start + bytes.len()].copy_from_slice(bytes);
+                Reply::list_ok(bytes.len() as u64, 1)
+            }
+            Request::PresentSurface {
+                window_id,
+                caller_pid,
+                is_admin,
+                in_offset,
+                in_len,
+                width,
+                height,
+                stride_pixels,
+                scale,
+            } => self.handle_present_surface(
+                window_id,
+                caller_pid,
+                is_admin,
+                in_offset,
+                in_len,
+                width,
+                height,
+                stride_pixels,
+                scale,
+                vmo,
+            ),
+            Request::SetKeymap { mode } => {
+                match mode {
+                    0 => {}
+                    1 => self.desktop.set_keymap(Keymap::Us),
+                    2 => self.desktop.set_keymap(Keymap::Es),
+                    _ => return Reply::error(UI_STATUS_INVALID),
+                }
+                let code = match self.desktop.keymap() {
+                    Keymap::Us => 1,
+                    Keymap::Es => 2,
+                };
+                Reply::list_ok(code, 0)
+            }
+            Request::SetTheme { mode } => {
+                match mode {
+                    0 => {}
+                    1 => {
+                        self.desktop.set_theme(rustic_ui::ThemeMode::Dark);
+                        self.render_and_blit();
+                    }
+                    2 => {
+                        self.desktop.set_theme(rustic_ui::ThemeMode::Light);
+                        self.render_and_blit();
+                    }
+                    _ => return Reply::error(UI_STATUS_INVALID),
+                }
+                let code = match self.desktop.theme() {
+                    rustic_ui::ThemeMode::Dark => 1,
+                    rustic_ui::ThemeMode::Light => 2,
+                };
+                Reply::list_ok(code, self.blits)
+            }
+            Request::Notify { in_offset, in_len } => {
+                if in_len == 0 {
+                    self.desktop.clear_notifications();
+                    self.render_and_blit();
+                    return Reply::list_ok(0, self.blits);
+                }
+                if in_len > 512 {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let Ok(raw) = core::str::from_utf8(&buf[start..start + len]) else {
+                    return Reply::error(UI_STATUS_INVALID);
+                };
+                let (title, body) = raw.split_once('\n').unwrap_or((raw, ""));
+                let id = self
+                    .desktop
+                    .push_notification(String::from(title), String::from(body));
+                self.render_and_blit();
+                Reply::list_ok(id, self.desktop.notifications().len() as u64)
+            }
+            Request::SetStatus {
+                in_offset,
+                in_len,
+                volume_tagged,
+                packed_ymd,
+            } => {
+                let vol_opt = if (volume_tagged & 0x8000_0000) != 0 {
+                    Some((volume_tagged & 0x7F).min(100) as u8)
+                } else {
+                    None
+                };
+                let ymd_opt = if packed_ymd != 0 {
+                    let y = ((packed_ymd >> 16) & 0xFFFF) as u16;
+                    let m = ((packed_ymd >> 8) & 0xFF) as u8;
+                    let d = (packed_ymd & 0xFF) as u8;
+                    Some((y, m, d))
+                } else {
+                    None
+                };
+                self.desktop.set_tray_telemetry(vol_opt, ymd_opt);
+                if in_len == 0 {
+                    self.desktop.set_status_text("");
+                    self.render_and_blit();
+                    return Reply::list_ok(0, self.blits);
+                }
+                if in_len > 128 {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                let Ok(raw) = core::str::from_utf8(&buf[start..start + len]) else {
+                    return Reply::error(UI_STATUS_INVALID);
+                };
+                self.desktop.set_status_text(raw);
+                self.render_and_blit();
+                Reply::list_ok(self.desktop.status_text().len() as u64, self.blits)
+            }
+            Request::Screenshot {
+                out_offset,
+                out_cap,
+            } => {
+                let Some(buf) = vmo else {
+                    return Reply::error(UI_STATUS_NO_VMO);
+                };
+                let (start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                    Ok(r) => r,
+                    Err(status) => return Reply::error(status),
+                };
+                self.render_and_blit();
+                let Some((w, h, png)) =
+                    rustic_ui::encode_surface_png(self.desktop.surface(), Some(cap))
+                else {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                };
+                buf[start..start + png.len()].copy_from_slice(&png);
+                Reply::screenshot_ok(w, h, png.len() as u64)
+            }
+            Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
+        }
+    }
+
+    fn handle_open_window(
+        &mut self,
+        owner_pid: u64,
+        title_offset: u64,
+        title_len: u64,
+        bounds: Rect,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        if bounds.w > MAX_DESKTOP_WIDTH || bounds.h > MAX_DESKTOP_HEIGHT {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let title = if title_len == 0 {
+            String::new()
+        } else {
+            if title_len > MAX_TITLE_BYTES as u64 {
+                return Reply::error(UI_STATUS_INVALID);
+            }
+            let Some(buf) = vmo else {
+                return Reply::error(UI_STATUS_NO_VMO);
+            };
+            let (start, len) = match validate_vmo_range(title_offset, title_len, buf.len()) {
+                Ok(r) => r,
+                Err(status) => return Reply::error(status),
+            };
+            let Ok(text) = core::str::from_utf8(&buf[start..start + len]) else {
+                return Reply::error(UI_STATUS_INVALID);
+            };
+            String::from(text)
+        };
+
+        match self.desktop.open_window(owner_pid, title, bounds) {
+            Ok(id) => {
+                self.window_owners.insert(id, owner_pid);
+                self.closed_events.remove(&id);
+                self.render_and_blit();
+                Reply::window_opened(id)
+            }
+            Err(UiError::TooManyWindows) => Reply::error(UI_STATUS_FULL),
+            Err(_) => Reply::error(UI_STATUS_INVALID),
+        }
+    }
+
+    fn handle_set_scene(
+        &mut self,
+        window_id: WindowId,
+        caller_pid: u64,
+        is_admin: bool,
+        in_offset: u64,
+        in_len: u64,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        let Some(win) = self.desktop.window(window_id) else {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        };
+        if !is_admin && win.owner_pid != caller_pid {
+            return Reply::error(UI_STATUS_UNAUTHORIZED);
+        }
+        let client_rect = win.client_rect();
+        let win_title = win.title.clone();
+
+        let Some(buf) = vmo else {
+            return Reply::error(UI_STATUS_NO_VMO);
+        };
+        let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+            Ok(r) => r,
+            Err(status) => return Reply::error(status),
+        };
+        let (nodes, cmds) = match decode_scene(&buf[start..start + len]) {
+            Ok(parsed) => parsed,
+            Err(status) => return Reply::error(status),
+        };
+
+        let mut tree = if nodes.is_empty() {
+            SemanticTree::for_window(win_title, client_rect)
+        } else {
+            let root = nodes
+                .iter()
+                .find(|n| n.id == 0)
+                .map_or(nodes[0].id, |n| n.id);
+            SemanticTree { root, nodes }
+        };
+
+        // Preserve live `TextInput` buffers and keyboard focus while the app still has unconsumed
+        // `focus`, `click`, or `set_value` events queued, preventing a stale `set_scene` from
+        // overwriting newer keystrokes or stealing focus back to the previous field (e.g. from
+        // password -> user or notes -> password after a mouse click).
+        if let Some(pending) = self.events.get(&window_id)
+            && let Some(old_win) = self.desktop.window(window_id)
+        {
+            let mut preserve_focus = false;
+            for ev in pending {
+                if ev.action == "focus" || ev.action == "click" {
+                    preserve_focus = true;
+                } else if ev.action == "set_value" {
+                    preserve_focus = true;
+                    if let Some(old_node) = old_win.tree.get(ev.node_id)
+                        && old_node.role == rustic_ui::Role::TextInput
+                        && let Some(new_node) = tree.get_mut(ev.node_id)
+                        && new_node.role == rustic_ui::Role::TextInput
+                    {
+                        new_node.value = old_node.value.clone();
+                    }
+                }
+            }
+            if preserve_focus
+                && let Some(old_focused) = old_win.tree.focused_node()
+                && tree.get(old_focused).is_some()
+            {
+                tree.set_focus(old_focused);
+            }
+        }
+
+        let mut replaced_chars: u64 = 0;
+        if !cmds.is_empty() {
+            let mut surface = Surface::new(client_rect.w, client_rect.h, Color::WHITE);
+            for cmd in cmds {
+                match cmd {
+                    SceneCmd::FillRect { x, y, w, h, color } => {
+                        surface.fill_rect(Rect::new(x, y, w, h), Color::from_argb_u32(color));
+                    }
+                    SceneCmd::Border { x, y, w, h, color } => {
+                        surface.draw_rect_outline(
+                            Rect::new(x, y, w, h),
+                            1,
+                            Color::from_argb_u32(color),
+                        );
+                    }
+                    SceneCmd::Text { x, y, color, text } => {
+                        let stats = self.desktop.draw_scene_text(
+                            &mut surface,
+                            FontFamily::Sans,
+                            DEFAULT_UI_FONT_PX,
+                            x,
+                            y,
+                            Color::from_argb_u32(color),
+                            &text,
+                            None,
+                        );
+                        replaced_chars =
+                            replaced_chars.saturating_add(u64::from(stats.replaced_count));
+                    }
+                    SceneCmd::TextScaled {
+                        x,
+                        y,
+                        color,
+                        scale,
+                        text,
+                    } => {
+                        let stats = self.desktop.draw_scene_text(
+                            &mut surface,
+                            FontFamily::Sans,
+                            scaled_px_size(scale),
+                            x,
+                            y,
+                            Color::from_argb_u32(color),
+                            &text,
+                            None,
+                        );
+                        replaced_chars =
+                            replaced_chars.saturating_add(u64::from(stats.replaced_count));
+                    }
+                    SceneCmd::TextMono { x, y, color, text } => {
+                        let stats = self.desktop.draw_scene_text(
+                            &mut surface,
+                            FontFamily::Mono,
+                            DEFAULT_MONO_FONT_PX,
+                            x,
+                            y,
+                            Color::from_argb_u32(color),
+                            &text,
+                            None,
+                        );
+                        replaced_chars =
+                            replaced_chars.saturating_add(u64::from(stats.replaced_count));
+                    }
+                    SceneCmd::Image { x, y, w, h, argb } => {
+                        surface.blit_argb_slice(x, y, w, h, &argb, None);
+                    }
+                }
+            }
+            if self.desktop.set_window_surface(window_id, surface).is_err() {
+                return Reply::error(UI_STATUS_NOT_FOUND);
+            }
+        }
+
+        if self.desktop.set_window_tree(window_id, tree).is_err() {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        }
+        self.render_and_blit();
+        Reply::scene_ok(replaced_chars, self.blits)
+    }
+
+    /// Presents a VMO-backed raw little-endian `0xAARRGGBB` offscreen pixel surface into
+    /// `window_id` without disturbing its `RBus` semantic tree (`Gate G4` WebRender substrate).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_present_surface(
+        &mut self,
+        window_id: WindowId,
+        caller_pid: u64,
+        is_admin: bool,
+        in_offset: u64,
+        in_len: u64,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        scale: u32,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        let Some(win) = self.desktop.window(window_id) else {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        };
+        if !is_admin && win.owner_pid != caller_pid {
+            return Reply::error(UI_STATUS_UNAUTHORIZED);
+        }
+        let client_rect = win.client_rect();
+        if client_rect.is_empty() {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        if width == 0 || height == 0 || width > MAX_DESKTOP_WIDTH || height > MAX_DESKTOP_HEIGHT {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let stride = if stride_pixels == 0 {
+            width
+        } else {
+            stride_pixels
+        };
+        if stride < width || stride > MAX_DESKTOP_WIDTH {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let Some(buf) = vmo else {
+            return Reply::error(UI_STATUS_NO_VMO);
+        };
+        let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+            Ok(r) => r,
+            Err(status) => return Reply::error(status),
+        };
+        let Some(required_bytes) = (stride as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+        if len < required_bytes {
+            return Reply::error(UI_STATUS_BOUNDS);
+        }
+        let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+
+        let raw = &buf[start..start + required_bytes];
+        let mut argb = Vec::with_capacity(pixel_count);
+        let row_stride_bytes = (stride as usize) * 4;
+        for row in 0..(height as usize) {
+            let row_off = row * row_stride_bytes;
+            for col in 0..(width as usize) {
+                let off = row_off + col * 4;
+                argb.push(u32::from_le_bytes([
+                    raw[off],
+                    raw[off + 1],
+                    raw[off + 2],
+                    raw[off + 3],
+                ]));
+            }
+        }
+
+        let mut surface = Surface::new(
+            client_rect.w,
+            client_rect.h,
+            Color::from_argb_u32(0xFF14_1922),
+        );
+        let factor = if scale <= 1 { 1 } else { scale.min(4) };
+        if factor == 1 {
+            surface.blit_argb_slice(0, 0, width, height, &argb, None);
+        } else {
+            let sw = width.saturating_mul(factor);
+            let sh = height.saturating_mul(factor);
+            if sw <= MAX_DESKTOP_WIDTH
+                && sh <= MAX_DESKTOP_HEIGHT
+                && let Some(total) = (sw as usize).checked_mul(sh as usize)
+            {
+                let mut scaled = Vec::with_capacity(total);
+                for sy in 0..sh {
+                    let src_row = ((sy / factor) as usize) * (width as usize);
+                    for sx in 0..sw {
+                        let px = argb[src_row + (sx / factor) as usize];
+                        scaled.push(px);
+                    }
+                }
+                surface.blit_argb_slice(0, 0, sw, sh, &scaled, None);
+            } else {
+                surface.blit_argb_slice(0, 0, width, height, &argb, None);
+            }
+        }
+        if self.desktop.set_window_surface(window_id, surface).is_err() {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        }
+        self.render_and_blit();
+        Reply::scene_ok(pixel_count as u64, self.blits)
+    }
+
+    fn handle_dispatch_action(
+        &mut self,
+        window_id: WindowId,
+        node_id: u32,
+        in_offset: u64,
+        in_len: u64,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        if self.desktop.window(window_id).is_none() {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        }
+        let Some(buf) = vmo else {
+            return Reply::error(UI_STATUS_NO_VMO);
+        };
+        let (start, len) = match validate_vmo_range(in_offset, in_len, buf.len()) {
+            Ok(r) => r,
+            Err(status) => return Reply::error(status),
+        };
+        let (action, arg) = match decode_action_payload(&buf[start..start + len]) {
+            Ok(parsed) => parsed,
+            Err(status) => return Reply::error(status),
+        };
+        if self
+            .events
+            .get(&window_id)
+            .is_some_and(|q| q.len() >= MAX_EVENTS_PER_WINDOW)
+        {
+            return Reply::error(UI_STATUS_FULL);
+        }
+
+        let event = if action == "close" && node_id == 0 {
+            ActionEvent {
+                window_id,
+                node_id: 0,
+                action,
+                arg,
+            }
+        } else {
+            match self
+                .desktop
+                .dispatch_action(window_id, node_id, &action, &arg)
+            {
+                Ok(ev) => ev,
+                Err(UiError::WindowNotFound | UiError::NodeNotFound) => {
+                    return Reply::error(UI_STATUS_NOT_FOUND);
+                }
+                Err(UiError::UnsupportedAction) => return Reply::error(UI_STATUS_UNSUPPORTED),
+                Err(_) => return Reply::error(UI_STATUS_INVALID),
+            }
+        };
+
+        let queue = self.events.entry(window_id).or_default();
+        queue.push_back(event);
+        let queued = queue.len() as u64;
+        self.render_and_blit();
+        Reply::action_ok(queued)
+    }
+
+    fn handle_poll_event(
+        &mut self,
+        window_id: WindowId,
+        caller_pid: u64,
+        is_admin: bool,
+        out_offset: u64,
+        out_cap: u64,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        if let Some(win) = self.desktop.window(window_id) {
+            if !is_admin && win.owner_pid != caller_pid {
+                return Reply::error(UI_STATUS_UNAUTHORIZED);
+            }
+            let Some(buf) = vmo else {
+                return Reply::error(UI_STATUS_NO_VMO);
+            };
+            let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                Ok(r) => r,
+                Err(status) => return Reply::error(status),
+            };
+
+            let Some(front) = self.events.get(&window_id).and_then(VecDeque::front) else {
+                return Reply::poll_empty();
+            };
+            let encoded = match encode_action_payload(&front.action, &front.arg) {
+                Ok(bytes) => bytes,
+                Err(status) => return Reply::error(status),
+            };
+            if encoded.len() > cap {
+                return Reply::error(UI_STATUS_BOUNDS);
+            }
+            let node_id = front.node_id;
+            buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
+            if let Some(queue) = self.events.get_mut(&window_id) {
+                let _ = queue.pop_front();
+            }
+            return Reply::poll_event(node_id, encoded.len() as u64);
+        }
+
+        if let Some(owner_pid) = self.closed_events.get(&window_id).map(|(pid, _)| *pid) {
+            if !is_admin && owner_pid != caller_pid {
+                return Reply::error(UI_STATUS_UNAUTHORIZED);
+            }
+            let Some(buf) = vmo else {
+                return Reply::error(UI_STATUS_NO_VMO);
+            };
+            let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+                Ok(r) => r,
+                Err(status) => return Reply::error(status),
+            };
+            let Some(front) = self
+                .closed_events
+                .get(&window_id)
+                .and_then(|(_, q)| q.front())
+            else {
+                self.closed_events.remove(&window_id);
+                return Reply::error(UI_STATUS_NOT_FOUND);
+            };
+            let encoded = match encode_action_payload(&front.action, &front.arg) {
+                Ok(bytes) => bytes,
+                Err(status) => return Reply::error(status),
+            };
+            if encoded.len() > cap {
+                return Reply::error(UI_STATUS_BOUNDS);
+            }
+            let node_id = front.node_id;
+            buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
+            let remove_entry = if let Some((_, queue)) = self.closed_events.get_mut(&window_id) {
+                let _ = queue.pop_front();
+                queue.is_empty()
+            } else {
+                true
+            };
+            if remove_entry {
+                self.closed_events.remove(&window_id);
+            }
+            return Reply::poll_event(node_id, encoded.len() as u64);
+        }
+
+        Reply::error(UI_STATUS_NOT_FOUND)
+    }
+
+    fn handle_resize_window(&mut self, window_id: WindowId, w: u32, h: u32) -> Reply {
+        match self.desktop.resize_window(window_id, w, h) {
+            Ok(bounds) => {
+                let client = WindowChrome::client_rect(bounds);
+                let q = self.events.entry(window_id).or_default();
+                if q.len() >= MAX_EVENTS_PER_WINDOW {
+                    let _ = q.pop_front();
+                }
+                q.push_back(ActionEvent {
+                    window_id,
+                    node_id: 0,
+                    action: String::from("resize"),
+                    arg: format!("{}x{}", client.w, client.h),
+                });
+                self.render_and_blit();
+                Reply::resized(bounds.w, bounds.h)
+            }
+            Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
+            Err(_) => Reply::error(UI_STATUS_INVALID),
+        }
+    }
+
+    fn handle_poll_launch(
+        &mut self,
+        out_offset: u64,
+        out_cap: u64,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        let Some(buf) = vmo else {
+            return Reply::error(UI_STATUS_NO_VMO);
+        };
+        let (out_start, cap) = match validate_vmo_range(out_offset, out_cap, buf.len()) {
+            Ok(r) => r,
+            Err(status) => return Reply::error(status),
+        };
+        let Some(front) = self.launch_queue.front() else {
+            return Reply::poll_launch_empty();
+        };
+        let bytes = front.as_bytes();
+        if bytes.len() > cap {
+            return Reply::error(UI_STATUS_BOUNDS);
+        }
+        buf[out_start..out_start + bytes.len()].copy_from_slice(bytes);
+        let written = bytes.len() as u64;
+        let _ = self.launch_queue.pop_front();
+        Reply::poll_launch(written)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod guest;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use guest::run;
+
+#[cfg(test)]
+mod tests;

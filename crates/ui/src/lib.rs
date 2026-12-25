@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod color;
 pub mod compositor;
 pub mod font;
+pub mod glyph_atlas;
 pub mod input;
 pub mod png_enc;
 pub mod ps2;
@@ -27,6 +28,10 @@ pub use compositor::{
 pub use font::{
     GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, draw_text_aa, lookup_glyph,
     measure_text,
+};
+pub use glyph_atlas::{
+    AtlasStats, DEFAULT_ATLAS_CAPACITY, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, FontFamily,
+    GlyphAtlas, TypographyEngine, scaled_px_size,
 };
 pub use input::{
     ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, DeadKey, EV_ABS,

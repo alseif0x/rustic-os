@@ -16,7 +16,7 @@ native = []
 
 [dependencies]
 rustic-sdk = { path = "../../crates/sdk" }
-rustic-ui = { path = "../../crates/ui" }
+rustic-ui = { path = "../../crates/ui", default-features = false }
 
 [[bin]]
 name = "desktop-term"

@@ -1,0 +1,788 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Guest Ring-3 IPC + shared-VMO `CompositorClient` implementation.
+
+use super::*;
+use rustic_sdk::{
+    Error as SdkError,
+    abi::{ipc as ipc_abi, runtime as rt_abi},
+    ipc::{Endpoint, Message},
+    runtime,
+    vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
+};
+
+/// 64 pages = 256 KiB shared VMO split into 64 KiB IN and 192 KiB OUT regions
+/// (supporting full-desktop 1280x800 PNG screenshots over Ring-3 IPC).
+const VMO_PAGES: u64 = 64;
+const VMO_BYTES: usize = (VMO_PAGES as usize) * (PAGE_SIZE as usize);
+const IN_OFF: usize = 0;
+const IN_CAP: usize = 65_536;
+const OUT_OFF: usize = IN_CAP;
+const OUT_CAP: usize = VMO_BYTES - OUT_OFF;
+
+const CONNECT_TIMEOUT_TICKS: u64 = 300;
+const RPC_TIMEOUT_TICKS: u64 = 1000;
+const EXIT_TIMEOUT_TICKS: u64 = 150;
+
+/// Ring-3 IPC + 128 KiB shared-VMO client to isolated `apps/compositor`.
+///
+/// Dropping this client sends `UI_OP_EXIT` to `compositor` (allowing clean
+/// framebuffer/VMO teardown), unmaps/closes the shared VMO, and closes the IPC endpoint.
+pub struct CompositorClient {
+    endpoint: Option<Endpoint>,
+    vmo: Option<Vmo>,
+    mapping: Option<VmoMapping>,
+    expected_pid: u64,
+    next_corr: u64,
+    shut_down: bool,
+}
+
+impl CompositorClient {
+    pub fn connect(channel_token: u64, expected_pid: u64) -> Result<Self, UiCallError> {
+        if channel_token == 0 {
+            return Err(UiCallError::new(RBusError::Invalid, "invalid_endpoint"));
+        }
+        let endpoint = Endpoint::from_bootstrap(channel_token);
+        let Ok(vmo) = Vmo::create(VMO_PAGES) else {
+            let _ = endpoint.close();
+            return Err(UiCallError::new(RBusError::Full, "vmo_alloc_failed"));
+        };
+        let Ok(mapping) = vmo.map(true) else {
+            let _ = vmo.close();
+            let _ = endpoint.close();
+            return Err(UiCallError::new(RBusError::Io, "vmo_map_failed"));
+        };
+        if mapping.len() < VMO_BYTES {
+            let _ = mapping.unmap();
+            let _ = vmo.close();
+            let _ = endpoint.close();
+            return Err(UiCallError::new(RBusError::Io, "vmo_size_mismatch"));
+        }
+        let Ok(peer_handle) = vmo.share(&endpoint, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) else {
+            let _ = mapping.unmap();
+            let _ = vmo.close();
+            let _ = endpoint.close();
+            return Err(UiCallError::new(RBusError::Io, "vmo_share_failed"));
+        };
+
+        let mut client = Self {
+            endpoint: Some(endpoint),
+            vmo: Some(vmo),
+            mapping: Some(mapping),
+            expected_pid,
+            next_corr: 1,
+            shut_down: false,
+        };
+
+        let attach = client.rpc(
+            [
+                UI_OP_ATTACH_VMO,
+                peer_handle,
+                VMO_BYTES as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            CONNECT_TIMEOUT_TICKS,
+        )?;
+        if attach[0] != UI_STATUS_OK {
+            return Err(map_ui_status(attach[0]));
+        }
+
+        let info = client.rpc([UI_OP_INFO, 0, 0, 0, 0, 0, 0, 0], CONNECT_TIMEOUT_TICKS)?;
+        if info[0] != UI_STATUS_OK {
+            return Err(map_ui_status(info[0]));
+        }
+
+        Ok(client)
+    }
+
+    fn write_in(&mut self, data: &[u8]) -> Result<(u64, u64), UiCallError> {
+        if data.len() > IN_CAP {
+            return Err(UiCallError::new(RBusError::TooLarge, "payload_too_large"));
+        }
+        let buf = self
+            .mapping
+            .as_mut()
+            .and_then(VmoMapping::as_mut_slice)
+            .ok_or(UiCallError::new(RBusError::Io, "no_vmo"))?;
+        buf[IN_OFF..IN_OFF + data.len()].copy_from_slice(data);
+        Ok((IN_OFF as u64, data.len() as u64))
+    }
+
+    fn read_out(&self, len: usize) -> Result<Vec<u8>, UiCallError> {
+        if len > OUT_CAP {
+            return Err(UiCallError::new(RBusError::TooLarge, "bounds"));
+        }
+        let buf = self
+            .mapping
+            .as_ref()
+            .map(VmoMapping::as_slice)
+            .ok_or(UiCallError::new(RBusError::Io, "no_vmo"))?;
+        Ok(buf[OUT_OFF..OUT_OFF + len].to_vec())
+    }
+
+    fn rpc(&mut self, words: [u64; 8], timeout_ticks: u64) -> Result<[u64; 8], UiCallError> {
+        let corr = self.next_corr;
+        self.next_corr = corr.wrapping_add(1).max(1);
+        let encoded = rt_abi::encode(words);
+        let msg = Message::new(corr, &encoded)
+            .map_err(|_| UiCallError::new(RBusError::Io, "ipc_encode"))?;
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .ok_or(UiCallError::new(RBusError::Io, "ui_closed"))?;
+        let deadline = runtime::clock().saturating_add(timeout_ticks);
+
+        loop {
+            match endpoint.send(&msg) {
+                Ok(()) => break,
+                Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if runtime::clock() >= deadline {
+                        return Err(UiCallError::new(RBusError::Io, "timeout"));
+                    }
+                    runtime::wait_set(&[endpoint.token()], 5)
+                        .map_err(|_| UiCallError::new(RBusError::Io, "ui_closed"))?;
+                }
+                Err(_) => return Err(UiCallError::new(RBusError::Io, "ui_closed")),
+            }
+        }
+
+        loop {
+            match endpoint.receive() {
+                Ok(reply) => {
+                    if reply.correlation() != corr {
+                        return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
+                    }
+                    if self.expected_pid != 0 && reply.sender() != self.expected_pid {
+                        return Err(UiCallError::new(RBusError::Denied, "ui_sender_mismatch"));
+                    }
+                    return rt_abi::decode(reply.payload())
+                        .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"));
+                }
+                Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if runtime::clock() >= deadline {
+                        return Err(UiCallError::new(RBusError::Io, "timeout"));
+                    }
+                    runtime::wait_set(&[endpoint.token()], 10)
+                        .map_err(|_| UiCallError::new(RBusError::Io, "ui_closed"))?;
+                }
+                Err(_) => return Err(UiCallError::new(RBusError::Io, "ui_closed")),
+            }
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(mapping) = self.mapping.take() {
+            let _ = mapping.unmap();
+        }
+        if let Some(vmo) = self.vmo.take() {
+            let _ = vmo.close();
+        }
+        if let Some(endpoint) = self.endpoint.take() {
+            let _ = endpoint.close();
+        }
+    }
+}
+
+impl UiBackend for CompositorClient {
+    fn info(&mut self) -> Result<UiInfo, UiCallError> {
+        let reply = self.rpc([UI_OP_INFO, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let width =
+            u32::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let height =
+            u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let bpp =
+            u8::try_from(reply[3]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        Ok(UiInfo {
+            width,
+            height,
+            bpp,
+            gop: (reply[4] & 1) != 0,
+            gpu_accel: (reply[4] & 2) != 0,
+            ttf_enabled: (reply[4] & 4) != 0,
+            atlas_entries: (reply[4] >> 8) & 0xFFF,
+            atlas_misses: (reply[4] >> 20) & 0xF_FFFF,
+            atlas_hits: (reply[4] >> 40) & 0xFF_FFFF,
+            windows: reply[5],
+            blits: reply[6],
+        })
+    }
+
+    fn list_windows(&mut self) -> Result<Vec<UiWindowSummary>, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_LIST_WINDOWS,
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let byte_len = usize::try_from(reply[1])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let raw = self.read_out(byte_len)?;
+        decode_windows_payload(&raw)
+    }
+
+    fn open_window(
+        &mut self,
+        owner_pid: u64,
+        title: &str,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<u32, UiCallError> {
+        let (off, len) = if title.is_empty() {
+            (0, 0)
+        } else {
+            if title.len() > MAX_TITLE_BYTES {
+                return Err(UiCallError::new(RBusError::TooLarge, "title_too_large"));
+            }
+            self.write_in(title.as_bytes())?
+        };
+        let reply = self.rpc(
+            [
+                UI_OP_OPEN_WINDOW,
+                owner_pid,
+                off,
+                len,
+                pack_i32_pair(x, y),
+                pack_u32_pair(w, h),
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        u32::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))
+    }
+
+    fn activate_window(&mut self, window_id: u32) -> Result<(), UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_ACTIVATE_WINDOW,
+                u64::from(window_id),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(())
+    }
+
+    fn close_window(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+    ) -> Result<(), UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_CLOSE_WINDOW,
+                u64::from(window_id),
+                caller_pid,
+                u64::from(is_admin),
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(())
+    }
+
+    fn set_scene(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        nodes: &[UiNode],
+        cmds: &[UiSceneCmd],
+    ) -> Result<UiSceneResult, UiCallError> {
+        let encoded = encode_scene_payload(nodes, cmds)?;
+        let (off, len) = self.write_in(&encoded)?;
+        let reply = self.rpc(
+            [
+                UI_OP_SET_SCENE,
+                u64::from(window_id),
+                caller_pid,
+                u64::from(is_admin),
+                off,
+                len,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(UiSceneResult {
+            replaced_chars: reply[1],
+            blits: reply[2],
+        })
+    }
+
+    fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_GET_TREE,
+                u64::from(window_id),
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let byte_len = usize::try_from(reply[1])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let raw = self.read_out(byte_len)?;
+        decode_tree_payload(&raw)
+    }
+
+    fn dispatch_action(
+        &mut self,
+        window_id: u32,
+        node_id: u32,
+        action: &str,
+        arg: &str,
+    ) -> Result<u64, UiCallError> {
+        let encoded = encode_action_payload(action, arg)?;
+        let (off, len) = self.write_in(&encoded)?;
+        let reply = self.rpc(
+            [
+                UI_OP_DISPATCH_ACTION,
+                u64::from(window_id),
+                u64::from(node_id),
+                off,
+                len,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(reply[1])
+    }
+
+    fn poll_event(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+    ) -> Result<UiEvent, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_POLL_EVENT,
+                u64::from(window_id),
+                caller_pid,
+                u64::from(is_admin),
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        if reply[1] == 0 {
+            return Ok(UiEvent {
+                has_event: false,
+                node_id: 0,
+                action: String::new(),
+                arg: String::new(),
+            });
+        }
+        let node_id =
+            u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let byte_len = usize::try_from(reply[3])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let raw = self.read_out(byte_len)?;
+        let (action, arg) = decode_event_payload(&raw)?;
+        Ok(UiEvent {
+            has_event: true,
+            node_id,
+            action,
+            arg,
+        })
+    }
+
+    fn capture(
+        &mut self,
+        window_id: u32,
+        auth_x: i32,
+        auth_y: i32,
+        auth_w: u32,
+        auth_h: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<UiCapture, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_CAPTURE,
+                u64::from(window_id),
+                pack_i32_pair(auth_x, auth_y),
+                pack_u32_pair(auth_w, auth_h),
+                pack_i32_pair(x, y),
+                pack_u32_pair(w, h),
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_capture_status(reply[0]));
+        }
+        let non_bg_pixels =
+            u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let distinct_colors =
+            u32::try_from(reply[3]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let width =
+            u32::try_from(reply[4]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let height =
+            u32::try_from(reply[5]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        Ok(UiCapture {
+            width,
+            height,
+            hash: reply[1],
+            non_bg_pixels,
+            distinct_colors,
+        })
+    }
+
+    fn cursor(&mut self) -> Result<CursorInfo, UiCallError> {
+        let reply = self.rpc([UI_OP_CURSOR, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let x =
+            i32::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let y =
+            i32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let flags = reply[3];
+        Ok(CursorInfo {
+            x,
+            y,
+            left_down: (flags & (1 << 0)) != 0,
+            visible: (flags & (1 << 1)) != 0,
+            input_devices: reply[4],
+            events_received: reply[5],
+        })
+    }
+
+    fn resize_window(&mut self, window_id: u32, w: u32, h: u32) -> Result<(u32, u32), UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_RESIZE_WINDOW,
+                u64::from(window_id),
+                pack_u32_pair(w, h),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let actual_w =
+            u32::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let actual_h =
+            u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        Ok((actual_w, actual_h))
+    }
+
+    fn poll_launch(&mut self) -> Result<Option<String>, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_POLL_LAUNCH,
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        if reply[2] == 0 {
+            return Ok(None);
+        }
+        let byte_len = usize::try_from(reply[1])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let raw = self.read_out(byte_len)?;
+        let app = core::str::from_utf8(&raw)
+            .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        Ok(Some(String::from(app)))
+    }
+
+    fn clipboard_set(&mut self, text: &str) -> Result<u64, UiCallError> {
+        let bytes = text.as_bytes();
+        if bytes.len() > IN_CAP {
+            return Err(UiCallError::new(RBusError::TooLarge, "bounds"));
+        }
+        if !bytes.is_empty() {
+            self.write_in(bytes)?;
+        }
+        let reply = self.rpc(
+            [
+                UI_OP_CLIPBOARD_SET,
+                IN_OFF as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(reply[1])
+    }
+
+    fn clipboard_get(&mut self) -> Result<String, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_CLIPBOARD_GET,
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let byte_len = usize::try_from(reply[1])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        if byte_len == 0 {
+            return Ok(String::new());
+        }
+        let raw = self.read_out(byte_len)?;
+        let text = core::str::from_utf8(&raw)
+            .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        Ok(String::from(text))
+    }
+
+    fn present_surface(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        scale: u32,
+        argb_bytes: &[u8],
+    ) -> Result<u64, UiCallError> {
+        let (off, len) = self.write_in(argb_bytes)?;
+        let reply = self.rpc(
+            [
+                UI_OP_PRESENT_SURFACE,
+                u64::from(window_id),
+                caller_pid,
+                u64::from(is_admin),
+                off,
+                len,
+                pack_u32_pair(width, height),
+                pack_u32_pair(stride_pixels, if scale <= 1 { 0 } else { scale.min(4) }),
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(reply[2])
+    }
+
+    fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
+        let mode = match layout {
+            None => 0,
+            Some(s) if s.eq_ignore_ascii_case("us") => 1,
+            Some(s) if s.eq_ignore_ascii_case("es") => 2,
+            Some(_) => return Err(UiCallError::new(RBusError::Invalid, "invalid_keymap")),
+        };
+        let reply = self.rpc(
+            [UI_OP_SET_KEYMAP, mode, 0, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        match reply[1] {
+            1 => Ok(String::from("us")),
+            2 => Ok(String::from("es")),
+            _ => Err(UiCallError::new(RBusError::Io, "ipc_protocol")),
+        }
+    }
+
+    fn theme(&mut self, mode: Option<&str>) -> Result<(String, u64), UiCallError> {
+        let code = match mode {
+            None => 0,
+            Some(s) if s.eq_ignore_ascii_case("dark") => 1,
+            Some(s) if s.eq_ignore_ascii_case("light") => 2,
+            Some(_) => return Err(UiCallError::new(RBusError::Invalid, "invalid_theme")),
+        };
+        let reply = self.rpc([UI_OP_SET_THEME, code, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let name = match reply[1] {
+            1 => String::from("dark"),
+            2 => String::from("light"),
+            _ => return Err(UiCallError::new(RBusError::Io, "ipc_protocol")),
+        };
+        Ok((name, reply[2]))
+    }
+
+    fn notify(&mut self, title: &str, body: &str) -> Result<(u64, u64), UiCallError> {
+        let (in_off, in_len) = if !title.is_empty() || !body.is_empty() {
+            let mut payload = Vec::with_capacity(title.len() + 1 + body.len());
+            payload.extend_from_slice(title.as_bytes());
+            payload.push(b'\n');
+            payload.extend_from_slice(body.as_bytes());
+            if payload.len() > 512 {
+                return Err(UiCallError::new(RBusError::TooLarge, "notify_too_large"));
+            }
+            self.write_in(&payload)?
+        } else {
+            (0, 0)
+        };
+        let reply = self.rpc(
+            [UI_OP_NOTIFY, in_off, in_len, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok((reply[1], reply[2]))
+    }
+
+    fn set_status_text(&mut self, text: &str) -> Result<u64, UiCallError> {
+        self.set_status_text_with_telemetry(text, None, None)
+    }
+
+    fn set_status_text_with_telemetry(
+        &mut self,
+        text: &str,
+        volume: Option<u8>,
+        ymd: Option<(u16, u8, u8)>,
+    ) -> Result<u64, UiCallError> {
+        let (in_off, in_len) = if !text.is_empty() {
+            if text.len() > 128 {
+                return Err(UiCallError::new(RBusError::TooLarge, "status_too_large"));
+            }
+            self.write_in(text.as_bytes())?
+        } else {
+            (0, 0)
+        };
+        let volume_tagged = volume.map_or(0, |v| 0x8000_0000u64 | u64::from(v.min(100)));
+        let packed_ymd = ymd.map_or(0, |(y, m, d)| {
+            (u64::from(y) << 16) | (u64::from(m) << 8) | u64::from(d)
+        });
+        let reply = self.rpc(
+            [
+                UI_OP_SET_STATUS,
+                in_off,
+                in_len,
+                volume_tagged,
+                packed_ymd,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(reply[2])
+    }
+
+    fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_SCREENSHOT,
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let width = reply[1] as u32;
+        let height = reply[2] as u32;
+        let png_len = usize::try_from(reply[3])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let png = self.read_out(png_len)?;
+        Ok((width, height, png))
+    }
+}
+
+impl Drop for CompositorClient {
+    fn drop(&mut self) {
+        if !self.shut_down && self.endpoint.is_some() {
+            self.shut_down = true;
+            let _ = self.rpc([UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0], EXIT_TIMEOUT_TICKS);
+        }
+        self.cleanup();
+    }
+}
