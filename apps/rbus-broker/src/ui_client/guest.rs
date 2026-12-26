@@ -630,24 +630,17 @@ impl UiBackend for CompositorClient {
         scale: u32,
         argb_bytes: &[u8],
     ) -> Result<u64, UiCallError> {
-        let (off, len) = self.write_in(argb_bytes)?;
-        let reply = self.rpc(
-            [
-                UI_OP_PRESENT_SURFACE,
-                u64::from(window_id),
-                caller_pid,
-                u64::from(is_admin),
-                off,
-                len,
-                pack_u32_pair(width, height),
-                pack_u32_pair(stride_pixels, if scale <= 1 { 0 } else { scale.min(4) }),
-            ],
-            RPC_TIMEOUT_TICKS,
-        )?;
-        if reply[0] != UI_STATUS_OK {
-            return Err(map_ui_status(reply[0]));
-        }
-        Ok(reply[2])
+        self.present_surface_zc(
+            window_id,
+            caller_pid,
+            is_admin,
+            width,
+            height,
+            stride_pixels,
+            scale,
+            argb_bytes,
+        )
+        .map(|(blits, _)| blits)
     }
 
     fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
@@ -825,6 +818,183 @@ impl UiBackend for CompositorClient {
         let actual_h =
             u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
         Ok((actual_w, actual_h, reply[3]))
+    }
+
+    fn a11y_status(&mut self) -> Result<UiA11yStatus, UiCallError> {
+        let reply = self.rpc([UI_OP_A11Y_STATUS, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        decode_a11y_status_reply(reply)
+    }
+
+    fn a11y_config(
+        &mut self,
+        high_contrast: Option<bool>,
+        screen_reader: Option<bool>,
+        magnifier_pct: Option<u16>,
+        focus_ring: Option<bool>,
+    ) -> Result<UiA11yStatus, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_A11Y_CONFIG,
+                tri_state_mode(high_contrast),
+                tri_state_mode(screen_reader),
+                u64::from(magnifier_pct.unwrap_or(0)),
+                tri_state_mode(focus_ring),
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        decode_a11y_status_reply(reply)
+    }
+
+    fn a11y_log(&mut self, limit: u32) -> Result<Vec<UiA11yEntry>, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_A11Y_LOG,
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                u64::from(limit),
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let byte_len = usize::try_from(reply[1])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let raw = self.read_out(byte_len)?;
+        decode_a11y_log_payload(&raw)
+    }
+
+    fn focus_cycle(&mut self, window_id: u32, reverse: bool) -> Result<UiFocusResult, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_FOCUS_CYCLE,
+                u64::from(window_id),
+                u64::from(reverse),
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let has_node = reply[1] != 0;
+        let node_id =
+            u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let byte_len = usize::try_from(reply[3])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let announcement = if byte_len == 0 {
+            String::new()
+        } else {
+            let raw = self.read_out(byte_len)?;
+            let s = core::str::from_utf8(&raw)
+                .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+            String::from(s)
+        };
+        Ok(UiFocusResult {
+            has_node,
+            node_id,
+            announcement,
+            blits: reply[4],
+        })
+    }
+
+    fn monitors(
+        &mut self,
+        secondary: Option<bool>,
+        width: u32,
+        height: u32,
+        scale_pct: u16,
+    ) -> Result<Vec<UiMonitorDesc>, UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_MONITORS,
+                OUT_OFF as u64,
+                OUT_CAP as u64,
+                tri_state_mode(secondary),
+                pack_u32_pair(width, height),
+                u64::from(scale_pct),
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let byte_len = usize::try_from(reply[1])
+            .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let raw = self.read_out(byte_len)?;
+        decode_monitors_payload(&raw)
+    }
+
+    fn set_scale(&mut self, scale_pct: Option<u16>) -> Result<(u16, u64), UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_SET_SCALE,
+                u64::from(scale_pct.unwrap_or(0)),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let active =
+            u16::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        Ok((active, reply[2]))
+    }
+
+    fn present_surface_zc(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        scale: u32,
+        argb_bytes: &[u8],
+    ) -> Result<(u64, u64), UiCallError> {
+        let (off, len) = self.write_in(argb_bytes)?;
+        let reply = self.rpc(
+            [
+                UI_OP_PRESENT_SURFACE_ZC,
+                u64::from(window_id),
+                caller_pid,
+                u64::from(is_admin),
+                off,
+                len,
+                pack_u32_pair(width, height),
+                pack_u32_pair(stride_pixels, if scale <= 1 { 0 } else { scale.min(4) }),
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok((reply[2], reply[3]))
     }
 }
 

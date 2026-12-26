@@ -11,17 +11,17 @@ use rustic_sdk::{
 };
 
 use crate::protocol::{
-    BDL_OFFSET, CORB_OFFSET, CORBCTL_RUN, CORBRP_RST, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE,
-    DEFAULT_VOLUME_PCT, GCTL_CRST, HDA_DMA_PAGES, HDA_FMT_48K_S16_STEREO, HdaCaps, ICS_ICB,
-    ICS_IRV, MAX_PCI_SCAN_INDEX, MAX_PCM_VMO_BYTES, MAX_TONE_DURATION_MS, MAX_TONE_FREQ_HZ,
-    MIN_TONE_DURATION_MS, MIN_TONE_FREQ_HZ, PARAM_VENDOR_ID, PCI_CLASS_HDA, PCM_BUF_BYTES,
-    PCM_BUF0_OFFSET, PCM_BUF1_OFFSET, PCM_TOTAL_BYTES, REG_CORBCTL, REG_CORBLBASE, REG_CORBRP,
-    REG_CORBSIZE, REG_CORBUBASE, REG_CORBWP, REG_GCAP, REG_GCTL, REG_ICS, REG_ICW, REG_INTCTL,
-    REG_IRR, REG_RINTCNT, REG_RIRBCTL, REG_RIRBLBASE, REG_RIRBSIZE, REG_RIRBUBASE, REG_RIRBWP,
-    REG_STATESTS, RIRB_OFFSET, RIRBCTL_DMAEN, RIRBWP_RST, Reply, Request, SD_BDPL, SD_BDPU, SD_CBL,
-    SD_CTL, SD_FMT, SD_LVI, SD_STS, SDCTL_IOCE, SDCTL_RUN, SDCTL_SRST, SDSTS_CLEAR_ALL,
-    STATUS_INVALID, STATUS_IO, VERB_GET_PARAMETER, VERB_SET_POWER_STATE, encode_bdl_entry,
-    encode_verb, scale_pcm_s16_volume, synthesize_tone_s16_stereo,
+    BDL_OFFSET, CORB_OFFSET, CORBCTL_RUN, CORBRP_RST, CaptureInfo, CaptureRing, DEFAULT_CHANNELS,
+    DEFAULT_SAMPLE_RATE, DEFAULT_VOLUME_PCT, GCTL_CRST, HDA_DMA_PAGES, HDA_FMT_48K_S16_STEREO,
+    HdaCaps, ICS_ICB, ICS_IRV, MAX_PCI_SCAN_INDEX, MAX_PCM_VMO_BYTES, MAX_TONE_DURATION_MS,
+    MAX_TONE_FREQ_HZ, MIN_TONE_DURATION_MS, MIN_TONE_FREQ_HZ, PARAM_VENDOR_ID, PCI_CLASS_HDA,
+    PCM_BUF_BYTES, PCM_BUF0_OFFSET, PCM_BUF1_OFFSET, PCM_TOTAL_BYTES, REG_CORBCTL, REG_CORBLBASE,
+    REG_CORBRP, REG_CORBSIZE, REG_CORBUBASE, REG_CORBWP, REG_GCAP, REG_GCTL, REG_ICS, REG_ICW,
+    REG_INTCTL, REG_IRR, REG_RINTCNT, REG_RIRBCTL, REG_RIRBLBASE, REG_RIRBSIZE, REG_RIRBUBASE,
+    REG_RIRBWP, REG_STATESTS, RIRB_OFFSET, RIRBCTL_DMAEN, RIRBWP_RST, Reply, Request, SD_BDPL,
+    SD_BDPU, SD_CBL, SD_CTL, SD_FMT, SD_LVI, SD_STS, SDCTL_IOCE, SDCTL_RUN, SDCTL_SRST,
+    SDSTS_CLEAR_ALL, STATUS_INVALID, STATUS_IO, VERB_GET_PARAMETER, VERB_SET_POWER_STATE,
+    encode_bdl_entry, encode_verb, scale_pcm_s16_volume, synthesize_tone_s16_stereo,
 };
 
 const POLL_BUDGET: usize = 200_000;
@@ -40,6 +40,10 @@ pub struct HdaDriver {
     rirb_rp: u16,
     volume_pct: u8,
     tones_played: u64,
+    capturing: bool,
+    capture_loopback: bool,
+    frames_captured: u64,
+    capture_ring: CaptureRing,
     pcm_vmo: Option<(Vmo, VmoMapping)>,
 }
 
@@ -144,6 +148,10 @@ impl HdaDriver {
             rirb_rp: 0,
             volume_pct: DEFAULT_VOLUME_PCT,
             tones_played: 0,
+            capturing: false,
+            capture_loopback: false,
+            frames_captured: 0,
+            capture_ring: CaptureRing::new(),
             pcm_vmo: None,
         };
 
@@ -327,6 +335,9 @@ impl HdaDriver {
         let _ = self.bar.write32(base + SD_CTL, 1u32 << 20);
         let _ = self.bar.write8(base + SD_STS, SDSTS_CLEAR_ALL);
 
+        if self.capturing && self.capture_loopback {
+            self.capture_ring.push_bytes(&samples);
+        }
         self.tones_played = self.tones_played.saturating_add(1);
         Ok(frames as u64)
     }
@@ -336,7 +347,7 @@ impl HdaDriver {
             return Err(STATUS_INVALID);
         }
         let vmo = Vmo::from_handle(handle);
-        let mapping = match vmo.map(false) {
+        let mapping = match vmo.map(true).or_else(|_| vmo.map(false)) {
             Ok(m) => m,
             Err(_) => return Err(STATUS_IO),
         };
@@ -405,12 +416,77 @@ impl HdaDriver {
             let _ = self.bar.write32(base + SD_CTL, 1u32 << 20);
             let _ = self.bar.write8(base + SD_STS, SDSTS_CLEAR_ALL);
 
+            if self.capturing && self.capture_loopback {
+                self.capture_ring.push_bytes(&chunk_buf[..chunk]);
+            }
             cursor += chunk;
             total_frames += (chunk / 4) as u64;
         }
 
         self.tones_played = self.tones_played.saturating_add(1);
         Ok(total_frames)
+    }
+
+    fn capture_info(&self) -> CaptureInfo {
+        CaptureInfo {
+            input_stream_id: 0,
+            hw_capture_present: self.caps.iss > 0,
+            capturing: self.capturing,
+            loopback: self.capture_loopback,
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            channels: DEFAULT_CHANNELS,
+            frames_captured: self.frames_captured,
+            available_bytes: self.capture_ring.available_bytes() as u32,
+        }
+    }
+
+    fn capture_start(&mut self, loopback: bool) -> Result<CaptureInfo, u64> {
+        if !loopback && self.caps.iss == 0 {
+            return Err(STATUS_IO);
+        }
+        self.capture_ring.clear();
+        self.capturing = true;
+        self.capture_loopback = loopback;
+        Ok(self.capture_info())
+    }
+
+    fn capture_read(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
+        if !self.capturing {
+            return Err(STATUS_INVALID);
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Err(STATUS_INVALID);
+        };
+        let Ok(len) = usize::try_from(byte_len) else {
+            return Err(STATUS_INVALID);
+        };
+        if len == 0 || !len.is_multiple_of(4) || len > MAX_PCM_VMO_BYTES {
+            return Err(STATUS_INVALID);
+        }
+        let end = off.checked_add(len).ok_or(STATUS_INVALID)?;
+        let Some((_, ref mut map)) = self.pcm_vmo else {
+            return Err(STATUS_INVALID);
+        };
+        if !map.writable() || end > map.len() {
+            return Err(STATUS_INVALID);
+        }
+        let to_read = self.capture_ring.available_bytes().min(len) & !3;
+        if to_read == 0 {
+            return Ok((0, self.frames_captured));
+        }
+        let Some(dst) = map.as_mut_slice() else {
+            return Err(STATUS_IO);
+        };
+        let written = self.capture_ring.read_bytes(&mut dst[off..off + to_read]);
+        fence(Ordering::Release);
+        self.frames_captured = self.frames_captured.saturating_add((written / 4) as u64);
+        Ok((written as u64, self.frames_captured))
+    }
+
+    fn capture_stop(&mut self) -> Result<CaptureInfo, u64> {
+        self.capturing = false;
+        self.capture_loopback = false;
+        Ok(self.capture_info())
     }
 
     fn shutdown(mut self) {
@@ -532,6 +608,41 @@ pub fn run(client_channel: u64, client_pid: u64) -> u64 {
             Request::PlayPcm { offset, byte_len } => {
                 let reply = match driver.play_pcm(offset, byte_len) {
                     Ok(frames) => Reply::tone_played(frames, driver.tones_played),
+                    Err(st) => Reply::error(st),
+                };
+                if send_reply(&endpoint, corr, reply).is_err() {
+                    break;
+                }
+            }
+            Request::CaptureInfo => {
+                let reply = Reply::capture_info(driver.capture_info());
+                if send_reply(&endpoint, corr, reply).is_err() {
+                    break;
+                }
+            }
+            Request::CaptureStart { loopback } => {
+                let reply = match driver.capture_start(loopback) {
+                    Ok(info) => Reply::capture_info(info),
+                    Err(st) => Reply::error(st),
+                };
+                if send_reply(&endpoint, corr, reply).is_err() {
+                    break;
+                }
+            }
+            Request::CaptureRead { offset, byte_len } => {
+                let reply = match driver.capture_read(offset, byte_len) {
+                    Ok((bytes_written, frames_captured)) => {
+                        Reply::capture_read(bytes_written, frames_captured)
+                    }
+                    Err(st) => Reply::error(st),
+                };
+                if send_reply(&endpoint, corr, reply).is_err() {
+                    break;
+                }
+            }
+            Request::CaptureStop => {
+                let reply = match driver.capture_stop() {
+                    Ok(info) => Reply::capture_info(info),
                     Err(st) => Reply::error(st),
                 };
                 if send_reply(&endpoint, corr, reply).is_err() {

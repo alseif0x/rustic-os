@@ -21,25 +21,28 @@ use crate::protocol::{
     COMMON_QUEUE_DESC_HI, COMMON_QUEUE_DESC_LO, COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO,
     COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF,
     COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, CTRL_REQ_MAX, CTRL_REQ_OFFSET, CTRL_RESP_MAX,
-    CTRL_RESP_OFFSET, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, DEFAULT_VOLUME_PCT,
-    DEVICE_CFG_MIN_LEN, DEVICE_CFG_STREAMS, MAX_PCI_SCAN_INDEX, MAX_PCM_VMO_BYTES,
-    MAX_QUERY_STREAMS, PCM_INFO_ENTRY_BYTES, PERIOD_FRAMES, QUEUE_CONTROL, QUEUE_DMA_PAGES,
-    QUEUE_TX, QueueLayout, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED,
-    STATUS_FEATURES_OK, STATUS_INVALID, STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, TX_DATA_MAX,
-    TX_DATA_OFFSET, TX_HDR_BYTES, TX_HDR_OFFSET, TX_STATUS_BYTES, TX_STATUS_OFFSET,
-    VIRTIO_SND_DEVICE_ID, VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000,
+    CTRL_RESP_OFFSET, CaptureInfo, CaptureRing, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE,
+    DEFAULT_VOLUME_PCT, DEVICE_CFG_MIN_LEN, DEVICE_CFG_STREAMS, MAX_PCI_SCAN_INDEX,
+    MAX_PCM_VMO_BYTES, MAX_QUERY_STREAMS, PCM_INFO_ENTRY_BYTES, PERIOD_FRAMES, QUEUE_CONTROL,
+    QUEUE_DMA_PAGES, QUEUE_RX, QUEUE_TX, QueueLayout, RX_DATA_MAX, RX_DATA_OFFSET, RX_HDR_BYTES,
+    RX_HDR_OFFSET, RX_STATUS_BYTES, RX_STATUS_OFFSET, STATUS_ACKNOWLEDGE, STATUS_DRIVER,
+    STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK, STATUS_INVALID, STATUS_IO, STATUS_RESET,
+    STATUS_TIMEOUT, TX_DATA_MAX, TX_DATA_OFFSET, TX_HDR_BYTES, TX_HDR_OFFSET, TX_STATUS_BYTES,
+    TX_STATUS_OFFSET, VIRTIO_SND_DEVICE_ID, VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000,
     VIRTIO_SND_R_PCM_PREPARE, VIRTIO_SND_R_PCM_RELEASE, VIRTIO_SND_R_PCM_START,
     VIRTIO_SND_R_PCM_STOP, VIRTIO_SND_S_OK, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT,
     VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, decode_pcm_info_list, decode_status_code,
     encode_pcm_cmd, encode_pcm_info, encode_pcm_set_params, negotiate_features,
-    notify_doorbell_offset, scale_pcm_s16_volume, select_output_stream, select_queue_size,
-    synthesize_pcm_period,
+    notify_doorbell_offset, scale_pcm_s16_volume, select_input_stream, select_output_stream,
+    select_queue_size, synthesize_pcm_period,
 };
 
 const RESET_POLL_BUDGET: usize = 500_000;
 const CMD_SPIN_BUDGET: usize = 250_000;
 const CMD_WAIT_TICKS: u64 = 250;
 const TX_WAIT_TICKS: u64 = 400;
+const RX_WAIT_TICKS: u64 = 150;
+const MAX_RX_PERIODS_PER_READ: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverError {
@@ -64,14 +67,24 @@ pub struct VirtioSndDriver {
     notify_bar_idx: usize,
     ctrl: VirtQueueState,
     tx: VirtQueueState,
+    rx: Option<VirtQueueState>,
     streams: u32,
     output_stream_id: u32,
     channels: u8,
     rate_code: u8,
     sample_rate: u32,
+    input_stream_id: Option<u32>,
+    hw_capture_present: bool,
+    in_channels: u8,
+    in_rate_code: u8,
+    in_sample_rate: u32,
     volume_pct: u8,
     tones_played: u64,
     frames_sent: u64,
+    capturing: bool,
+    capture_loopback: bool,
+    frames_captured: u64,
+    capture_ring: CaptureRing,
     pcm_vmo: Option<(Vmo, VmoMapping)>,
 }
 
@@ -143,7 +156,8 @@ impl VirtioSndDriver {
         let common_offset = common_cap.offset as usize;
         let device_offset = device_cap.offset as usize;
 
-        let setup = (|| -> Result<(VirtQueueState, VirtQueueState, u32), DriverError> {
+        type SetupTuple = (VirtQueueState, VirtQueueState, Option<VirtQueueState>, u32);
+        let setup = (|| -> Result<SetupTuple, DriverError> {
             let common_bar = bars[common_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
             let notify_bar = bars[notify_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
             let device_bar = bars[device_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
@@ -201,11 +215,10 @@ impl VirtioSndDriver {
                 return Err(DriverError::Protocol);
             }
 
-            if common_bar
+            let num_queues = common_bar
                 .read16(common_offset + COMMON_NUM_QUEUES)
-                .map_err(|_| DriverError::Hardware)?
-                < 3
-            {
+                .map_err(|_| DriverError::Hardware)?;
+            if num_queues < 3 {
                 return Err(DriverError::Protocol);
             }
 
@@ -224,16 +237,21 @@ impl VirtioSndDriver {
                 QUEUE_CONTROL,
             )?;
             let tx = setup_queue(common_bar, common_offset, notify_bar, notify_cap, QUEUE_TX)?;
+            let rx = if num_queues >= 4 {
+                setup_queue(common_bar, common_offset, notify_bar, notify_cap, QUEUE_RX).ok()
+            } else {
+                None
+            };
 
             let driver_ok = features_ok | STATUS_DRIVER_OK;
             common_bar
                 .write8(common_offset + COMMON_DEVICE_STATUS, driver_ok)
                 .map_err(|_| DriverError::Hardware)?;
 
-            Ok((ctrl, tx, streams))
+            Ok((ctrl, tx, rx, streams))
         })();
 
-        let (ctrl, tx, streams) = match setup {
+        let (ctrl, tx, rx, streams) = match setup {
             Ok(v) => v,
             Err(err) => {
                 if let Some(common_bar) = bars[common_bar_idx].as_ref() {
@@ -252,18 +270,28 @@ impl VirtioSndDriver {
             notify_bar_idx,
             ctrl,
             tx,
+            rx,
             streams,
             output_stream_id: 0,
             channels: DEFAULT_CHANNELS,
             rate_code: VIRTIO_SND_PCM_RATE_48000,
             sample_rate: DEFAULT_SAMPLE_RATE,
+            input_stream_id: None,
+            hw_capture_present: false,
+            in_channels: DEFAULT_CHANNELS,
+            in_rate_code: VIRTIO_SND_PCM_RATE_48000,
+            in_sample_rate: DEFAULT_SAMPLE_RATE,
             volume_pct: DEFAULT_VOLUME_PCT,
             tones_played: 0,
             frames_sent: 0,
+            capturing: false,
+            capture_loopback: false,
+            frames_captured: 0,
+            capture_ring: CaptureRing::new(),
             pcm_vmo: None,
         };
 
-        if let Err(err) = driver.probe_output_stream() {
+        if let Err(err) = driver.probe_streams() {
             driver.shutdown();
             return Err(err);
         }
@@ -349,6 +377,9 @@ impl VirtioSndDriver {
                 tx_result = Err(err);
                 break;
             }
+            if self.capturing && self.capture_loopback {
+                self.capture_ring.push_bytes(&pcm_buf[..period_bytes]);
+            }
             sent_frames += PERIOD_FRAMES as u64;
         }
 
@@ -373,7 +404,7 @@ impl VirtioSndDriver {
             return Err(STATUS_INVALID);
         }
         let vmo = Vmo::from_handle(handle);
-        let mapping = match vmo.map(false) {
+        let mapping = match vmo.map(true).or_else(|_| vmo.map(false)) {
             Ok(m) => m,
             Err(_) => return Err(STATUS_IO),
         };
@@ -457,6 +488,9 @@ impl VirtioSndDriver {
                 tx_result = Err(err);
                 break;
             }
+            if self.capturing && self.capture_loopback {
+                self.capture_ring.push_bytes(&pcm_buf[..chunk]);
+            }
             cursor += chunk;
             sent_frames += (chunk / 4) as u64;
         }
@@ -476,7 +510,152 @@ impl VirtioSndDriver {
         Ok((sent_frames, self.tones_played))
     }
 
+    pub fn capture_info(&self) -> CaptureInfo {
+        let (sample_rate, channels) = if self.capture_loopback || !self.hw_capture_present {
+            (self.sample_rate, self.channels)
+        } else {
+            (self.in_sample_rate, self.in_channels)
+        };
+        CaptureInfo {
+            input_stream_id: self.input_stream_id.unwrap_or(0),
+            hw_capture_present: self.hw_capture_present,
+            capturing: self.capturing,
+            loopback: self.capture_loopback,
+            sample_rate,
+            channels,
+            frames_captured: self.frames_captured,
+            available_bytes: self.capture_ring.available_bytes() as u32,
+        }
+    }
+
+    pub fn capture_start(&mut self, loopback: bool) -> Result<CaptureInfo, u64> {
+        if self.capturing && !self.capture_loopback {
+            let _ = self.capture_stop();
+        }
+        if loopback {
+            self.capture_ring.clear();
+            self.capturing = true;
+            self.capture_loopback = true;
+            return Ok(self.capture_info());
+        }
+
+        let Some(stream_id) = self.input_stream_id else {
+            return Err(STATUS_IO);
+        };
+        if self.rx.is_none() || !self.hw_capture_present {
+            return Err(STATUS_IO);
+        }
+        let frame_bytes = usize::from(self.in_channels) * 2;
+        let period_bytes = PERIOD_FRAMES * frame_bytes;
+        if period_bytes == 0 || period_bytes > RX_DATA_MAX {
+            return Err(STATUS_IO);
+        }
+        let buffer_bytes = (period_bytes * 4) as u32;
+        let set_params = encode_pcm_set_params(
+            stream_id,
+            buffer_bytes,
+            period_bytes as u32,
+            self.in_channels,
+            VIRTIO_SND_PCM_FMT_S16,
+            self.in_rate_code,
+        );
+        self.send_ctrl_ok(&set_params)?;
+        self.send_ctrl_ok(&encode_pcm_cmd(VIRTIO_SND_R_PCM_PREPARE, stream_id))?;
+        if let Err(err) = self.send_ctrl_ok(&encode_pcm_cmd(VIRTIO_SND_R_PCM_START, stream_id)) {
+            let _ = self.send_ctrl_ok(&encode_pcm_cmd(VIRTIO_SND_R_PCM_RELEASE, stream_id));
+            return Err(err);
+        }
+        self.capture_ring.clear();
+        self.capturing = true;
+        self.capture_loopback = false;
+        Ok(self.capture_info())
+    }
+
+    pub fn capture_read(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
+        if !self.capturing {
+            return Err(STATUS_INVALID);
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Err(STATUS_INVALID);
+        };
+        let Ok(len) = usize::try_from(byte_len) else {
+            return Err(STATUS_INVALID);
+        };
+        if len == 0 || !len.is_multiple_of(4) || len > MAX_PCM_VMO_BYTES {
+            return Err(STATUS_INVALID);
+        }
+        let end = off.checked_add(len).ok_or(STATUS_INVALID)?;
+        {
+            let Some((_, ref map)) = self.pcm_vmo else {
+                return Err(STATUS_INVALID);
+            };
+            if !map.writable() || end > map.len() {
+                return Err(STATUS_INVALID);
+            }
+        }
+
+        if !self.capture_loopback
+            && let Some(stream_id) = self.input_stream_id
+            && self.rx.is_some()
+        {
+            let frame_bytes = (usize::from(self.in_channels) * 2).max(2);
+            let period_bytes = (PERIOD_FRAMES * frame_bytes).min(RX_DATA_MAX);
+            if period_bytes > 0 {
+                let mut rx_buf = [0u8; RX_DATA_MAX];
+                let max_periods = len.div_ceil(period_bytes).min(MAX_RX_PERIODS_PER_READ);
+                for _ in 0..max_periods {
+                    if self.capture_ring.available_bytes() >= len {
+                        break;
+                    }
+                    match self.submit_rx_period(stream_id, &mut rx_buf[..period_bytes]) {
+                        Ok(()) => self.capture_ring.push_bytes(&rx_buf[..period_bytes]),
+                        Err(STATUS_TIMEOUT) => break,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+
+        let to_read = self.capture_ring.available_bytes().min(len) & !3;
+        if to_read == 0 {
+            return Ok((0, self.frames_captured));
+        }
+        let Some((_, ref mut map)) = self.pcm_vmo else {
+            return Err(STATUS_INVALID);
+        };
+        let Some(dst) = map.as_mut_slice() else {
+            return Err(STATUS_IO);
+        };
+        let written = self.capture_ring.read_bytes(&mut dst[off..off + to_read]);
+        fence(Ordering::Release);
+        let frame_bytes = if self.capture_loopback || !self.hw_capture_present {
+            (usize::from(self.channels) * 2).max(4)
+        } else {
+            (usize::from(self.in_channels) * 2).max(2)
+        };
+        self.frames_captured = self
+            .frames_captured
+            .saturating_add((written / frame_bytes) as u64);
+        Ok((written as u64, self.frames_captured))
+    }
+
+    pub fn capture_stop(&mut self) -> Result<CaptureInfo, u64> {
+        if self.capturing
+            && !self.capture_loopback
+            && let Some(stream_id) = self.input_stream_id
+        {
+            let _ = self.send_ctrl_ok(&encode_pcm_cmd(VIRTIO_SND_R_PCM_STOP, stream_id));
+            let _ = self.send_ctrl_ok(&encode_pcm_cmd(VIRTIO_SND_R_PCM_RELEASE, stream_id));
+        }
+        self.capturing = false;
+        self.capture_loopback = false;
+        Ok(self.capture_info())
+    }
+
     pub fn shutdown(mut self) {
+        if self.capturing && !self.capture_loopback {
+            let _ = self.capture_stop();
+        }
         if let Some((vmo, map)) = self.pcm_vmo.take() {
             let _ = map.unmap();
             let _ = vmo.close();
@@ -489,7 +668,7 @@ impl VirtioSndDriver {
         let _ = self.dev.release();
     }
 
-    fn probe_output_stream(&mut self) -> Result<(), DriverError> {
+    fn probe_streams(&mut self) -> Result<(), DriverError> {
         let count = self.streams.min(MAX_QUERY_STREAMS);
         let req = encode_pcm_info(0, count);
         let resp_len = 4 + (count as usize) * PCM_INFO_ENTRY_BYTES;
@@ -504,6 +683,19 @@ impl VirtioSndDriver {
         self.channels = channels;
         self.rate_code = rate_code;
         self.sample_rate = sample_rate;
+        if let Some((in_id, in_ch, in_rate_code, in_rate)) = select_input_stream(&list) {
+            self.input_stream_id = Some(in_id);
+            self.hw_capture_present = self.rx.is_some();
+            self.in_channels = in_ch;
+            self.in_rate_code = in_rate_code;
+            self.in_sample_rate = in_rate;
+        } else {
+            self.input_stream_id = None;
+            self.hw_capture_present = false;
+            self.in_channels = self.channels;
+            self.in_rate_code = self.rate_code;
+            self.in_sample_rate = self.sample_rate;
+        }
         Ok(())
     }
 
@@ -632,6 +824,67 @@ impl VirtioSndDriver {
         if status != VIRTIO_SND_S_OK {
             return Err(STATUS_IO);
         }
+        Ok(())
+    }
+
+    fn submit_rx_period(&mut self, stream_id: u32, pcm_out: &mut [u8]) -> Result<(), u64> {
+        let rx = self.rx.as_mut().ok_or(STATUS_IO)?;
+        let hdr = stream_id.to_le_bytes();
+        dma_copy_to(&rx.dma, RX_HDR_OFFSET, &hdr)?;
+        dma_copy_to(&rx.dma, RX_STATUS_OFFSET, &[0u8; RX_STATUS_BYTES])?;
+
+        let dma_phys = rx.dma.phys();
+        write_desc(
+            &rx.dma,
+            rx.layout,
+            0,
+            dma_phys + RX_HDR_OFFSET as u64,
+            RX_HDR_BYTES as u32,
+            VRING_DESC_F_NEXT,
+            1,
+        )?;
+        write_desc(
+            &rx.dma,
+            rx.layout,
+            1,
+            dma_phys + RX_DATA_OFFSET as u64,
+            pcm_out.len() as u32,
+            VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
+            2,
+        )?;
+        write_desc(
+            &rx.dma,
+            rx.layout,
+            2,
+            dma_phys + RX_STATUS_OFFSET as u64,
+            RX_STATUS_BYTES as u32,
+            VRING_DESC_F_WRITE,
+            0,
+        )?;
+
+        let ring_off = rx.layout.avail_ring_offset(rx.avail_idx);
+        rx.dma.write16(ring_off, 0).map_err(|_| STATUS_IO)?;
+        fence(Ordering::Release);
+        rx.avail_idx = rx.avail_idx.wrapping_add(1);
+        rx.dma
+            .write16(rx.layout.avail_idx_offset(), rx.avail_idx)
+            .map_err(|_| STATUS_IO)?;
+        fence(Ordering::SeqCst);
+
+        let notify_bar = self.bars[self.notify_bar_idx].as_ref().ok_or(STATUS_IO)?;
+        notify_bar
+            .write16(rx.doorbell, QUEUE_RX)
+            .map_err(|_| STATUS_IO)?;
+
+        wait_used(rx, RX_WAIT_TICKS)?;
+
+        let mut status_buf = [0u8; RX_STATUS_BYTES];
+        dma_copy_from(&rx.dma, RX_STATUS_OFFSET, &mut status_buf)?;
+        let status = decode_status_code(&status_buf).map_err(|_| STATUS_IO)?;
+        if status != VIRTIO_SND_S_OK {
+            return Err(STATUS_IO);
+        }
+        dma_copy_from(&rx.dma, RX_DATA_OFFSET, pcm_out)?;
         Ok(())
     }
 }

@@ -28,15 +28,16 @@ fn parse_bool_toggle(raw: &str) -> Result<bool, String> {
     }
 }
 
-fn call_audio(
+fn call_audio_with_resource(
     rbus: &mut impl ShellRBus,
     action: &str,
+    resource: &str,
     args: Vec<(String, Value)>,
 ) -> Result<CallResponse, String> {
     let req = CallRequest {
         service: String::from("audio"),
         action: String::from(action),
-        resource: String::from("service:audio"),
+        resource: String::from(resource),
         args,
         expected_version: None,
         idempotency_key: None,
@@ -51,6 +52,189 @@ fn call_audio(
     Ok(resp)
 }
 
+fn call_audio(
+    rbus: &mut impl ShellRBus,
+    action: &str,
+    args: Vec<(String, Value)>,
+) -> Result<CallResponse, String> {
+    call_audio_with_resource(rbus, action, "service:audio", args)
+}
+
+fn call_audio_capture(
+    rbus: &mut impl ShellRBus,
+    action: &str,
+    args: Vec<(String, Value)>,
+) -> Result<CallResponse, String> {
+    call_audio_with_resource(rbus, action, "service:audio_capture", args)
+}
+
+fn cmd_audio_capture(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: audio capture <info|start [loopback]|read [bytes]|stop>",
+        ));
+    }
+    match args[0].as_str() {
+        "info" => {
+            if args.len() != 1 {
+                return Err(String::from("usage: audio capture info"));
+            }
+            let resp = call_audio_capture(rbus, "capture_info", Vec::new())?;
+            let hw = u8::from(
+                resp.payload
+                    .get("hw_present")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let stream = resp
+                .payload
+                .get("input_stream")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let active = u8::from(
+                resp.payload
+                    .get("active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let loopback = u8::from(
+                resp.payload
+                    .get("loopback")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let rate = resp
+                .payload
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(48_000);
+            let ch = resp
+                .payload
+                .get("channels")
+                .and_then(Value::as_u64)
+                .unwrap_or(2);
+            let avail = resp
+                .payload
+                .get("available_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let frames = resp
+                .payload
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.extend_from_slice(
+                format!(
+                    "audio capture hw={hw} stream={stream} active={active} loopback={loopback} rate={rate}Hz ch={ch} avail={avail} frames={frames}\n"
+                )
+                .as_bytes(),
+            );
+            Ok(())
+        }
+        "start" => {
+            let loopback = match args.len() {
+                1 => false,
+                2 if args[1] == "loopback" => true,
+                _ => return Err(String::from("usage: audio capture start [loopback]")),
+            };
+            let resp = call_audio_capture(
+                rbus,
+                "capture_start",
+                vec![(String::from("loopback"), Value::Bool(loopback))],
+            )?;
+            let lb = u8::from(
+                resp.payload
+                    .get("loopback")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(loopback),
+            );
+            let hw = u8::from(
+                resp.payload
+                    .get("hw_present")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let rate = resp
+                .payload
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(48_000);
+            out.extend_from_slice(
+                format!("audio capture started loopback={lb} hw={hw} rate={rate}Hz\n").as_bytes(),
+            );
+            Ok(())
+        }
+        "read" => {
+            if args.len() > 2 {
+                return Err(String::from("usage: audio capture read [bytes]"));
+            }
+            let mut call_args = Vec::new();
+            if args.len() == 2 {
+                call_args.push((
+                    String::from("bytes"),
+                    Value::U64(parse_u64_arg(&args[1], "bytes")?),
+                ));
+            }
+            let resp = call_audio_capture(rbus, "capture_read", call_args)?;
+            let bytes = resp
+                .payload
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let frames = resp
+                .payload
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let nz = resp
+                .payload
+                .get("nonzero_samples")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let peak = resp
+                .payload
+                .get("peak_sample")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rms = resp
+                .payload
+                .get("rms_level")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = resp
+                .payload
+                .get("total_frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.extend_from_slice(
+                format!(
+                    "audio capture read bytes={bytes} frames={frames} nonzero={nz} peak={peak} rms={rms} total_frames={total}\n"
+                )
+                .as_bytes(),
+            );
+            Ok(())
+        }
+        "stop" => {
+            if args.len() != 1 {
+                return Err(String::from("usage: audio capture stop"));
+            }
+            let resp = call_audio_capture(rbus, "capture_stop", Vec::new())?;
+            let frames = resp
+                .payload
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.extend_from_slice(format!("audio capture stopped frames={frames}\n").as_bytes());
+            Ok(())
+        }
+        other => Err(format!("audio capture: unknown subcommand '{other}'")),
+    }
+}
+
 /// Manages the Ring-3 4-channel PCM mixer & VirtIO/HDA audio service:
 /// `audio <info|mixer|volume [0..100]|mute [on|off]|chvol <0..3> [0..100]|chmute <0..3> [on|off]|tone [freq] [ms]|play <path.wav>|mix <a.wav> <b.wav> ...>`.
 pub fn cmd_audio(
@@ -62,7 +246,7 @@ pub fn cmd_audio(
     require_rbus(rbus)?;
     if args.is_empty() {
         return Err(String::from(
-            "usage: audio <info|mixer|volume [0..100]|mute [on|off]|chvol <0..3> [0..100]|chmute <0..3> [on|off]|tone [freq_hz] [ms]|play <path.wav>|mix <a.wav> <b.wav> ...>",
+            "usage: audio <info|mixer|volume [0..100]|mute [on|off]|chvol <0..3> [0..100]|chmute <0..3> [on|off]|tone [freq_hz] [ms]|play <path.wav>|mix <a.wav> <b.wav> ...|capture <info|start [loopback]|read [bytes]|stop>>",
         ));
     }
     match args[0].as_str() {
@@ -439,6 +623,7 @@ pub fn cmd_audio(
             );
             Ok(())
         }
+        "capture" => cmd_audio_capture(&args[1..], rbus, out),
         other => Err(format!("audio: unknown subcommand '{other}'")),
     }
 }
@@ -452,16 +637,22 @@ mod tests {
 
     struct MockAudioRBus {
         last_action: String,
+        last_resource: String,
         muted: bool,
         ch_vols: [u64; 4],
+        capture_active: bool,
+        capture_loopback: bool,
     }
 
     impl MockAudioRBus {
         fn new() -> Self {
             Self {
                 last_action: String::new(),
+                last_resource: String::new(),
                 muted: false,
                 ch_vols: [100, 100, 100, 100],
+                capture_active: false,
+                capture_loopback: false,
             }
         }
     }
@@ -499,6 +690,7 @@ mod tests {
         }
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
             self.last_action = req.action.clone();
+            self.last_resource = req.resource.clone();
             let payload = match req.action.as_str() {
                 "mute" => {
                     self.muted = req
@@ -556,6 +748,48 @@ mod tests {
                         ])]),
                     ),
                 ]),
+                "capture_info" => Value::Map(vec![
+                    (String::from("input_stream"), Value::U64(1)),
+                    (String::from("hw_present"), Value::Bool(true)),
+                    (String::from("active"), Value::Bool(self.capture_active)),
+                    (String::from("loopback"), Value::Bool(self.capture_loopback)),
+                    (String::from("sample_rate"), Value::U64(48_000)),
+                    (String::from("channels"), Value::U64(2)),
+                    (String::from("available_bytes"), Value::U64(1024)),
+                    (String::from("frames"), Value::U64(256)),
+                ]),
+                "capture_start" => {
+                    self.capture_active = true;
+                    self.capture_loopback = req
+                        .arg("loopback")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Value::Map(vec![
+                        (String::from("hw_present"), Value::Bool(true)),
+                        (String::from("active"), Value::Bool(true)),
+                        (String::from("loopback"), Value::Bool(self.capture_loopback)),
+                        (String::from("sample_rate"), Value::U64(48_000)),
+                    ])
+                }
+                "capture_read" => {
+                    let bytes = req.arg("bytes").and_then(Value::as_u64).unwrap_or(4096);
+                    Value::Map(vec![
+                        (String::from("bytes"), Value::U64(bytes)),
+                        (String::from("frames"), Value::U64(bytes / 4)),
+                        (String::from("nonzero_samples"), Value::U64(bytes / 2)),
+                        (String::from("peak_sample"), Value::U64(12_000)),
+                        (String::from("rms_level"), Value::U64(9_500)),
+                        (String::from("total_frames"), Value::U64(bytes / 4)),
+                    ])
+                }
+                "capture_stop" => {
+                    self.capture_active = false;
+                    self.capture_loopback = false;
+                    Value::Map(vec![
+                        (String::from("active"), Value::Bool(false)),
+                        (String::from("frames"), Value::U64(512)),
+                    ])
+                }
                 _ => Value::Map(Vec::new()),
             };
             Ok(CallResponse {
@@ -614,5 +848,88 @@ mod tests {
         let mtext = core::str::from_utf8(&out).unwrap();
         assert!(mtext.contains("mixer rate=48000Hz master=80% muted=1"));
         assert!(mtext.contains("ch0 label=a.wav"));
+    }
+
+    #[test]
+    fn audio_capture_cli_targets_isolated_resource_and_formats_output() {
+        let mut bus = MockAudioRBus::new();
+        let mut out = Vec::new();
+
+        cmd_audio(
+            "/work",
+            &[String::from("capture"), String::from("info")],
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(bus.last_resource, "service:audio_capture");
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "audio capture hw=1 stream=1 active=0 loopback=0 rate=48000Hz ch=2 avail=1024 frames=256\n"
+        );
+
+        out.clear();
+        cmd_audio(
+            "/work",
+            &[
+                String::from("capture"),
+                String::from("start"),
+                String::from("loopback"),
+            ],
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(bus.last_resource, "service:audio_capture");
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "audio capture started loopback=1 hw=1 rate=48000Hz\n"
+        );
+
+        out.clear();
+        cmd_audio(
+            "/work",
+            &[
+                String::from("capture"),
+                String::from("read"),
+                String::from("1024"),
+            ],
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(bus.last_resource, "service:audio_capture");
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "audio capture read bytes=1024 frames=256 nonzero=512 peak=12000 rms=9500 total_frames=256\n"
+        );
+
+        out.clear();
+        cmd_audio(
+            "/work",
+            &[String::from("capture"), String::from("stop")],
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(bus.last_resource, "service:audio_capture");
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "audio capture stopped frames=512\n"
+        );
+
+        assert!(
+            cmd_audio(
+                "/work",
+                &[
+                    String::from("capture"),
+                    String::from("start"),
+                    String::from("bogus"),
+                ],
+                &mut bus,
+                &mut out,
+            )
+            .is_err()
+        );
     }
 }

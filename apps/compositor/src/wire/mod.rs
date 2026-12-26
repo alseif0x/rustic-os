@@ -2,6 +2,9 @@
 //! 64-byte `[u64; 8]` IPC control-frame codec and bounded shared-VMO payload codecs
 //! for `apps/compositor` (`rustic-compositor`).
 
+pub mod ext;
+pub use ext::*;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -262,6 +265,7 @@ pub enum Request {
         width: u32,
         height: u32,
     },
+    Ext(ExtRequest),
     Exit,
 }
 
@@ -463,6 +467,7 @@ impl Request {
                 0,
                 0,
             ],
+            Self::Ext(ext) => ext.encode_words(),
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -666,7 +671,10 @@ impl Request {
                 3,
             ),
             UI_OP_EXIT => (Self::Exit, 1),
-            _ => return Err(WireError::Invalid),
+            _ => {
+                let (ext, ts) = ExtRequest::decode_words(words)?;
+                (Self::Ext(ext), ts)
+            }
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
             return Err(WireError::Invalid);

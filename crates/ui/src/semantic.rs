@@ -290,6 +290,23 @@ impl SemanticTree {
         Some(next)
     }
 
+    /// Moves focus cyclically to the previous focusable node and returns its ID.
+    pub fn focus_prev(&mut self) -> Option<NodeId> {
+        let ids = self.focusable_ids();
+        if ids.is_empty() {
+            return None;
+        }
+        let prev = match self
+            .focused_node()
+            .and_then(|cur| ids.iter().position(|&id| id == cur))
+        {
+            Some(idx) => ids[(idx + ids.len() - 1) % ids.len()],
+            None => ids[ids.len() - 1],
+        };
+        self.set_focus(prev);
+        Some(prev)
+    }
+
     /// Encodes a compact, deterministic, line-oriented summary for human and `RBus` inspection.
     pub fn encode_summary(&self) -> String {
         let mut out = String::new();

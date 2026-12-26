@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` compositor service state machine and Ring-3 IPC event loop.
 
+mod a11y_display;
+
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
@@ -104,6 +106,7 @@ pub struct CompositorService<S: BlitSink> {
     desktop: Desktop,
     sink: S,
     blits: u64,
+    zero_copy_presents: u64,
     input_devices: u64,
     events_received: u64,
     events: BTreeMap<WindowId, VecDeque<ActionEvent>>,
@@ -124,6 +127,7 @@ impl<S: BlitSink> CompositorService<S> {
             desktop: Desktop::new(width, height),
             sink,
             blits: 0,
+            zero_copy_presents: 0,
             input_devices: 0,
             events_received: 0,
             events: BTreeMap::new(),
@@ -740,6 +744,7 @@ impl<S: BlitSink> CompositorService<S> {
                     Err(status) => Reply::error(status),
                 }
             }
+            Request::Ext(ext) => self.dispatch_ext(ext, vmo),
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
     }

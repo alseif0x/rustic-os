@@ -2,10 +2,12 @@
 //! Multi-window semantic-first compositor, window chrome rendering, action dispatch,
 //! and strictly bounded authorized visual capture (`ADR-0006`, `R09`).
 
+mod a11y;
 mod input;
 mod render;
 mod types;
 
+pub use a11y::*;
 pub use types::*;
 
 use alloc::string::String;
@@ -52,6 +54,11 @@ pub struct Desktop {
     active_workspace: u8,
     snap_preview: Option<WindowSnap>,
     power_status: Option<PowerStatus>,
+    a11y: A11yConfig,
+    scale_pct: u16,
+    monitors: Vec<MonitorDesc>,
+    sr_log: Vec<ScreenReaderEntry>,
+    next_sr_seq: u64,
 }
 
 impl Desktop {
@@ -89,6 +96,11 @@ impl Desktop {
             active_workspace: 0,
             snap_preview: None,
             power_status: None,
+            a11y: A11yConfig::default(),
+            scale_pct: 100,
+            monitors: Self::default_monitors(width, height),
+            sr_log: Vec::new(),
+            next_sr_seq: 1,
         }
     }
 
@@ -99,11 +111,8 @@ impl Desktop {
 
     /// Measures `(width, height)` in pixels of single-line UI chrome text (`FontFamily::Sans`).
     pub fn measure_ui_text(&self, text: &str) -> (u32, u32) {
-        self.typography.measure_text(
-            FontFamily::Sans,
-            crate::glyph_atlas::DEFAULT_UI_FONT_PX,
-            text,
-        )
+        self.typography
+            .measure_text(FontFamily::Sans, self.ui_font_px(), text)
     }
 
     /// Renders app scene text onto an offscreen client `surface` using the shared LRU glyph atlas.
@@ -453,6 +462,7 @@ impl Desktop {
             win.bounds.y = win.bounds.y.clamp(0, max_y.max(0));
         }
 
+        self.sync_primary_monitor(width, height);
         self.damage.clear();
         self.damage.mark_dirty(self.surface.bounds());
         true
@@ -1001,6 +1011,91 @@ impl Desktop {
         Ok(())
     }
 
+    /// Zero-copy presentation of raw little-endian `0xAARRGGBB` bytes directly into `window_id`'s
+    /// client surface without allocating an intermediate `Vec<u32>` pixel copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_surface_zero_copy(
+        &mut self,
+        window_id: WindowId,
+        raw: &[u8],
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        scale: u32,
+    ) -> Result<usize, UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == window_id)
+            .ok_or(UiError::WindowNotFound)?;
+        let client_rect = self.windows[pos].client_rect();
+        if client_rect.is_empty() || width == 0 || height == 0 || stride_pixels < width {
+            return Err(UiError::InvalidGeometry);
+        }
+        let required = (stride_pixels as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(UiError::OutOfBounds)?;
+        if raw.len() < required {
+            return Err(UiError::OutOfBounds);
+        }
+        let bg = Color::from_argb_u32(0xFF14_1922);
+        let reuse = self.windows[pos]
+            .client_surface
+            .as_ref()
+            .is_some_and(|s| s.width() == client_rect.w && s.height() == client_rect.h);
+        if !reuse {
+            self.windows[pos].client_surface = Some(Surface::new(client_rect.w, client_rect.h, bg));
+        } else if let Some(ref mut s) = self.windows[pos].client_surface {
+            s.clear(bg);
+        }
+        let factor = if scale <= 1 { 1 } else { scale.min(4) } as usize;
+        let row_stride_bytes = (stride_pixels as usize) * 4;
+        let (surf_w, surf_h) = (client_rect.w as usize, client_rect.h as usize);
+        if let Some(ref mut surf) = self.windows[pos].client_surface {
+            let dst = surf.pixels_mut();
+            for sy in 0..(height as usize) {
+                let dy_base = sy.saturating_mul(factor);
+                if dy_base >= surf_h {
+                    break;
+                }
+                let max_fy = factor.min(surf_h - dy_base);
+                let src_row_off = sy * row_stride_bytes;
+                for sx in 0..(width as usize) {
+                    let dx_base = sx.saturating_mul(factor);
+                    if dx_base >= surf_w {
+                        break;
+                    }
+                    let off = src_row_off + sx * 4;
+                    let argb =
+                        u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    let alpha = (argb >> 24) & 0xFF;
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let max_fx = factor.min(surf_w - dx_base);
+                    let src_c = Color::from_argb_u32(argb);
+                    for fy in 0..max_fy {
+                        let dst_row = (dy_base + fy) * surf_w + dx_base;
+                        for fx in 0..max_fx {
+                            let idx = dst_row + fx;
+                            dst[idx] = if alpha == 255 {
+                                argb
+                            } else {
+                                src_c
+                                    .blend_over(Color::from_argb_u32(dst[idx]))
+                                    .to_argb_u32()
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let bounds = self.windows[pos].bounds;
+        self.mark_clamped_dirty(bounds);
+        Ok((width as usize).saturating_mul(height as usize))
+    }
+
     /// Advances keyboard focus to the next focusable node inside `window_id`.
     pub fn focus_next(&mut self, window_id: WindowId) -> Result<Option<NodeId>, UiError> {
         let win = self
@@ -1099,10 +1194,20 @@ impl Desktop {
             return (&self.surface, &self.last_damage);
         }
 
-        self.surface.clear(self.theme.desktop_bg());
+        self.surface.clear(self.a11y.desktop_bg(self.theme));
+        let a11y = self.a11y;
+        let scale_pct = self.scale_pct;
         for win in &self.windows {
             if win.visible && win.workspace == self.active_workspace {
-                render_window_into(&mut self.surface, &mut self.typography, win, 0, 0);
+                render_window_into(
+                    &mut self.surface,
+                    &mut self.typography,
+                    win,
+                    0,
+                    0,
+                    a11y,
+                    scale_pct,
+                );
             }
         }
         self.render_snap_preview();
@@ -1111,6 +1216,8 @@ impl Desktop {
         self.render_context_menu();
         self.render_tray_popup();
         self.render_status_bar();
+        self.render_a11y_pill();
+        self.render_magnifier_lens();
         self.render_file_drag_ghost();
         if self.pointer.visible {
             draw_cursor(&mut self.surface, self.pointer.x, self.pointer.y);
@@ -1162,6 +1269,8 @@ impl Desktop {
 
         // Render ONLY the authorized window into a cropped surface for strict pixel isolation.
         let mut isolated = Surface::new(requested_rect.w, requested_rect.h, Color::DESKTOP_BG);
+        let a11y = self.a11y;
+        let scale_pct = self.scale_pct;
         let win = &self.windows[win_pos];
         render_window_into(
             &mut isolated,
@@ -1169,6 +1278,8 @@ impl Desktop {
             win,
             requested_rect.x.saturating_neg(),
             requested_rect.y.saturating_neg(),
+            a11y,
+            scale_pct,
         );
 
         let local = Rect::new(0, 0, requested_rect.w, requested_rect.h);
