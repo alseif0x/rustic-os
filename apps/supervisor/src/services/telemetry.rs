@@ -33,6 +33,7 @@ pub(super) fn driver_short_name(driver_id: u64) -> &'static str {
         abi::I2C_HID_DRV => "i2c-hid-drv",
         abi::PS2_DRV => "ps2-drv",
         abi::VIRTIO_GPU_DRV => "virtio-gpu-drv",
+        abi::DRIVER_VM_SRV => "driver-vm-srv",
         _ => "none",
     }
 }
@@ -485,6 +486,7 @@ pub(super) fn builtin_program_name(prog: u64) -> &'static str {
         abi::RAMDISK_DRV => "ramdisk-drv",
         abi::PS2_DRV => "ps2-drv",
         abi::I2C_HID_DRV => "i2c-hid-drv",
+        abi::DRIVER_VM_SRV => "driver-vm-srv",
         _ => "user-elf",
     }
 }

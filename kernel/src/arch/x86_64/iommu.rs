@@ -47,10 +47,17 @@ static IOMMU_UNITS: AtomicU64 = AtomicU64::new(0);
 static IOMMU_ENABLED: AtomicBool = AtomicBool::new(false);
 static IOMMU_MMIO_VA: AtomicU64 = AtomicU64::new(0);
 static IOMMU_IOTLB_OFF: AtomicU64 = AtomicU64::new(0);
+static IOMMU_ROOT_PHYS: AtomicU64 = AtomicU64::new(0);
+static IOMMU_SHARED_CTX_PHYS: AtomicU64 = AtomicU64::new(0);
 static IOMMU_SLPT_ROOT_PHYS: AtomicU64 = AtomicU64::new(0);
 static IOMMU_LEVELS: AtomicU8 = AtomicU8::new(0);
 static IOMMU_MAPPED_PAGES: AtomicU64 = AtomicU64::new(0);
 static IOMMU_IOTLB_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static IOMMU_PASSTHROUGH_DEVS: AtomicU64 = AtomicU64::new(0);
+
+/// Per-bus dedicated VT-d Context Table slots for isolated Driver-Domain VM passthrough (`M72`).
+/// Protected exclusively by `IOMMU_LOCK`: `(in_use, bus, ctx_phys, active_dev_count)`.
+static mut PASSTHROUGH_BUSES: [(bool, u8, u64, u16); 8] = [(false, 0, 0, 0); 8];
 
 /// Live status summary reported in `RUSTIC SMP` / `RUSTIC HARDWARE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +292,8 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
 
     IOMMU_MMIO_VA.store(va, Ordering::Release);
     IOMMU_IOTLB_OFF.store(iotlb_off as u64, Ordering::Release);
+    IOMMU_ROOT_PHYS.store(root_phys, Ordering::Release);
+    IOMMU_SHARED_CTX_PHYS.store(ctx_phys, Ordering::Release);
     IOMMU_SLPT_ROOT_PHYS.store(slpt_root_phys, Ordering::Release);
     IOMMU_LEVELS.store(levels, Ordering::Release);
     IOMMU_ENABLED.store(true, Ordering::Release);
@@ -371,6 +380,140 @@ pub(crate) fn unmap_dma_range(memory: &mut Memory, phys_base: u64, pages: u64) {
     }
     fence(Ordering::SeqCst);
     let _ = flush_iotlb_global(va, iotlb_off);
+    unlock_iommu();
+}
+
+/// Assigns a single PCIe `(bus, device, function)` strictly to an isolated Driver-Domain VM's
+/// Second-Level Page Table (`ept_root_phys`) under distinct VT-d `vm_domain_id` (`>= 2`).
+///
+/// Allocates a dedicated per-bus Context Table copy on demand so sibling devices on the same
+/// PCIe bus remain safely isolated in host `DOMAIN_ID = 1`.
+pub(crate) fn assign_device_to_vm_domain(
+    memory: &mut Memory,
+    bus: u8,
+    device: u8,
+    function: u8,
+    vm_domain_id: u64,
+    ept_root_phys: u64,
+) -> Result<(), ()> {
+    if !IOMMU_ENABLED.load(Ordering::Acquire) || vm_domain_id <= DOMAIN_ID {
+        return Err(());
+    }
+    lock_iommu();
+    let res = assign_device_locked(memory, bus, device, function, vm_domain_id, ept_root_phys);
+    unlock_iommu();
+    res
+}
+
+fn assign_device_locked(
+    memory: &mut Memory,
+    bus: u8,
+    device: u8,
+    function: u8,
+    vm_domain_id: u64,
+    ept_root_phys: u64,
+) -> Result<(), ()> {
+    let levels = IOMMU_LEVELS.load(Ordering::Relaxed);
+    let root_phys = IOMMU_ROOT_PHYS.load(Ordering::Relaxed);
+    let shared_ctx = IOMMU_SHARED_CTX_PHYS.load(Ordering::Relaxed);
+    let va = IOMMU_MMIO_VA.load(Ordering::Relaxed);
+    let iotlb_off = IOMMU_IOTLB_OFF.load(Ordering::Relaxed) as usize;
+    let hhdm = memory.hhdm();
+
+    // 4-level VT-d shares EPT PML4 directly; 3-level (39-bit) VT-d uses EPT PML4[0] (PDPT).
+    let (vm_slpt_phys, aw_code) = if levels == 4 {
+        (ept_root_phys & SLPT_ADDR_MASK, 0b010u64)
+    } else if levels == 3 {
+        let pml4e0 = read_table_u64(hhdm, ept_root_phys, 0);
+        if pml4e0 & SLPT_RW == 0 {
+            return Err(());
+        }
+        (pml4e0 & SLPT_ADDR_MASK, 0b001u64)
+    } else {
+        return Err(());
+    };
+
+    // SAFETY: Caller holds `IOMMU_LOCK`, serializing all accesses to `PASSTHROUGH_BUSES`.
+    let ctx_phys = unsafe {
+        let table = &mut *core::ptr::addr_of_mut!(PASSTHROUGH_BUSES);
+        if let Some(slot) = table.iter_mut().find(|s| s.0 && s.1 == bus) {
+            slot.3 = slot.3.saturating_add(1);
+            slot.2
+        } else {
+            let free = table.iter_mut().find(|s| !s.0).ok_or(())?;
+            let new_ctx = memory.alloc_zeroed_frame().map_err(|_| ())?;
+            for idx in 0..512 {
+                let v = read_table_u64(hhdm, shared_ctx, idx);
+                write_table_u64(hhdm, new_ctx, idx, v);
+            }
+            *free = (true, bus, new_ctx, 1);
+            write_table_u64(
+                hhdm,
+                root_phys,
+                usize::from(bus) * 2,
+                (new_ctx & SLPT_ADDR_MASK) | 1,
+            );
+            new_ctx
+        }
+    };
+
+    let devfn = usize::from(((device & 0x1F) << 3) | (function & 0x07));
+    let ctx_lo = (vm_slpt_phys & SLPT_ADDR_MASK) | 1; // P=1, TT=00 (SLPT translated)
+    let ctx_hi = (vm_domain_id << 8) | aw_code;
+    write_table_u64(hhdm, ctx_phys, devfn * 2, ctx_lo);
+    write_table_u64(hhdm, ctx_phys, devfn * 2 + 1, ctx_hi);
+    fence(Ordering::SeqCst);
+    let _ = flush_context_global(va);
+    let _ = flush_iotlb_global(va, iotlb_off);
+    IOMMU_PASSTHROUGH_DEVS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Detaches a passthrough PCIe `(bus, device, function)` back to the host default-deny
+/// VT-d domain (`DOMAIN_ID = 1`), reclaiming the per-bus Context Table frame when unused.
+pub(crate) fn detach_device_to_host_domain(memory: &mut Memory, bus: u8, device: u8, function: u8) {
+    if !IOMMU_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    lock_iommu();
+    let levels = IOMMU_LEVELS.load(Ordering::Relaxed);
+    let root_phys = IOMMU_ROOT_PHYS.load(Ordering::Relaxed);
+    let shared_ctx = IOMMU_SHARED_CTX_PHYS.load(Ordering::Relaxed);
+    let host_slpt = IOMMU_SLPT_ROOT_PHYS.load(Ordering::Relaxed);
+    let va = IOMMU_MMIO_VA.load(Ordering::Relaxed);
+    let iotlb_off = IOMMU_IOTLB_OFF.load(Ordering::Relaxed) as usize;
+    let hhdm = memory.hhdm();
+    let aw_code = if levels == 4 { 0b010u64 } else { 0b001u64 };
+
+    let mut freed_ctx: Option<u64> = None;
+    // SAFETY: Caller holds `IOMMU_LOCK`, serializing all accesses to `PASSTHROUGH_BUSES`.
+    unsafe {
+        let table = &mut *core::ptr::addr_of_mut!(PASSTHROUGH_BUSES);
+        if let Some(slot) = table.iter_mut().find(|s| s.0 && s.1 == bus) {
+            let ctx_phys = slot.2;
+            let devfn = usize::from(((device & 0x1F) << 3) | (function & 0x07));
+            write_table_u64(hhdm, ctx_phys, devfn * 2, (host_slpt & SLPT_ADDR_MASK) | 1);
+            write_table_u64(hhdm, ctx_phys, devfn * 2 + 1, (DOMAIN_ID << 8) | aw_code);
+            slot.3 = slot.3.saturating_sub(1);
+            if slot.3 == 0 {
+                write_table_u64(
+                    hhdm,
+                    root_phys,
+                    usize::from(bus) * 2,
+                    (shared_ctx & SLPT_ADDR_MASK) | 1,
+                );
+                freed_ctx = Some(ctx_phys);
+                *slot = (false, 0, 0, 0);
+            }
+        }
+    }
+    fence(Ordering::SeqCst);
+    let _ = flush_context_global(va);
+    let _ = flush_iotlb_global(va, iotlb_off);
+    if let Some(ctx_phys) = freed_ctx {
+        memory.free_frame(ctx_phys);
+    }
+    IOMMU_PASSTHROUGH_DEVS.fetch_sub(1, Ordering::Relaxed);
     unlock_iommu();
 }
 

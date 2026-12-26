@@ -171,6 +171,7 @@ impl Manager {
                         | RAMDISK_DRV
                         | PS2_DRV
                         | I2C_HID_DRV
+                        | DRIVER_VM_SRV
                 ) {
                     return Err(Error::Invalid);
                 }

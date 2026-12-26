@@ -60,6 +60,7 @@ pub const HDA_DRV: u64 = 19;
 pub const RAMDISK_DRV: u64 = 20;
 pub const PS2_DRV: u64 = 21;
 pub const I2C_HID_DRV: u64 = 22;
+pub const DRIVER_VM_SRV: u64 = 23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

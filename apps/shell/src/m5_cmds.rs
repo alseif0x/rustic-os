@@ -1581,6 +1581,10 @@ pub fn cmd_settings(
                 ResourceScope::service("sys").expect("valid sys scope"),
                 ActionMask::READ | ActionMask::WRITE,
             ),
+            (
+                ResourceScope::service("net").expect("valid net scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
+            ),
         ],
         jobs,
         sup,

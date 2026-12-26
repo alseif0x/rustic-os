@@ -5,6 +5,7 @@
 
 mod desktop;
 mod disk_probe;
+mod driver_vm;
 mod drivers;
 mod launchers;
 mod telemetry;
@@ -719,6 +720,10 @@ pub fn run() -> u64 {
     let llm_drv_pid = rbus
         .as_mut()
         .and_then(|broker| start_llm_bridge(me, broker));
+
+    if let Some(rbus_stack) = rbus.as_mut() {
+        driver_vm::run_driver_vm_probe(vfs.as_mut(), rbus_stack);
+    }
 
     if let Some(vfs_stack) = vfs.as_ref()
         && let Some(rbus_stack) = rbus.as_mut()

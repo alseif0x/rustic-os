@@ -7,18 +7,20 @@
 
 use super::super::record::Process;
 use crate::arch::{
+    iommu,
     memory::{Memory, UserSpace},
     vmx,
 };
 use rustic_abi::runtime::Error;
 use rustic_abi::vm as abi;
-use rustic_kernel::{memory::vmo::VmoTable, vm::VmTable};
+use rustic_kernel::{hw::HwTable, memory::vmo::VmoTable, vm::VmTable};
 
 pub(in super::super) fn dispatch(
     number: u64,
     process: &mut Process,
     owner: u64,
     vmos: &mut VmoTable,
+    hw: &HwTable,
     vms: &mut VmTable,
     memory: &mut Memory,
 ) -> u64 {
@@ -33,6 +35,7 @@ pub(in super::super) fn dispatch(
         abi::VM_MAP_EPT => vm_map_ept(args, owner, vmos, vms, memory),
         abi::VM_RUN => vm_run(args, owner, space, vms, memory),
         abi::VM_DESTROY => vm_destroy(args, owner, vmos, vms, memory),
+        abi::VM_ATTACH_PCI => vm_attach_pci(args, owner, hw, vms, memory),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -187,11 +190,49 @@ fn vm_destroy(
     Ok(0)
 }
 
+fn vm_attach_pci(
+    args: [u64; 3],
+    owner: u64,
+    hw: &HwTable,
+    vms: &mut VmTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [vm_handle, pci_dev_handle, reserved] = args;
+    if reserved != 0 {
+        return Err(Error::Invalid);
+    }
+    let bdf = hw.resolve_bdf(owner, pci_dev_handle).map_err(Error::from)?;
+    let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    let tuple = (bdf.bus, bdf.device, bdf.function);
+    if vm.attached_pci_bdfs.contains(&tuple) {
+        return Ok(0);
+    }
+    if iommu::assign_device_to_vm_domain(
+        memory,
+        bdf.bus,
+        bdf.device,
+        bdf.function,
+        vm.iommu_domain_id(),
+        vm.ept_root_phys,
+    )
+    .is_err()
+    {
+        return Err(Error::NotFound);
+    }
+    vm.attached_pci_bdfs.push(tuple);
+    Ok(0)
+}
+
 pub(in super::super) fn reclaim_vm_teardown(
     teardown: rustic_kernel::vm::VmTeardown,
     vmos: &mut VmoTable,
     memory: &mut Memory,
 ) {
+    // Detach passthrough PCIe devices back to host default-deny VT-d domain FIRST
+    // so hardware DMA stops before EPT page tables or guest VMO frames are released.
+    for (bus, device, function) in teardown.detached_pci_bdfs {
+        iommu::detach_device_to_host_domain(memory, bus, device, function);
+    }
     for frame in teardown.frames {
         memory.free_frame(frame);
     }

@@ -17,6 +17,7 @@ pub const NODE_BTN_CLOSE: u64 = 9;
 pub const NODE_CPU: u64 = 10;
 pub const NODE_POWER: u64 = 11;
 pub const NODE_BTN_EXPORT_USB: u64 = 12;
+pub const NODE_WIFI: u64 = 13;
 
 const COLOR_BG: u64 = 0xFF0E_1620;
 const COLOR_CARD: u64 = 0xFF16_2230;
@@ -42,7 +43,7 @@ impl Default for HwDiagConfig {
             x: 96,
             y: 56,
             w: 600,
-            h: 430,
+            h: 460,
             max_idle_polls: 0,
         }
     }
@@ -84,6 +85,7 @@ pub struct DiagReport {
     pub net_line: String,
     pub storage_line: String,
     pub power_line: String,
+    pub wifi_line: String,
     pub status_line: String,
     pub passed_count: u32,
 }
@@ -302,11 +304,61 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         _ => String::from("[WARN] Power: ACPI telemetry unavailable"),
     };
 
+    let wifi_line = match bus.call(&rbus_req("net", "wifi_status", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            passed += 1;
+            let vtx = u8::from(
+                r.payload
+                    .get("vtx_supported")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let vtd = u8::from(
+                r.payload
+                    .get("vtd_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let vm_run = r
+                .payload
+                .get("vm_running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exits = r
+                .payload
+                .get("guest_exits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let backend = r
+                .payload
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or("standby");
+            let connected = r
+                .payload
+                .get("connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ssid = r.payload.get("ssid").and_then(Value::as_str).unwrap_or("");
+            if vm_run {
+                let link = if connected && !ssid.is_empty() {
+                    ssid
+                } else {
+                    "ready"
+                };
+                format!("[OK] DriverVM: {backend} VT-x={vtx} VT-d={vtd} exits={exits} Wi-Fi={link}")
+            } else {
+                format!("[OK] DriverVM: {backend} VT-x={vtx} VT-d={vtd} (standby)")
+            }
+        }
+        _ => String::from("[WARN] DriverVM: net.wifi_status unavailable"),
+    };
+
     let ticks = bus.clock_ticks();
     let status_line = if run_tone {
-        format!("Self-Test PASS ({passed}/7 subsystems) @ tick={ticks}")
+        format!("Self-Test PASS ({passed}/8 subsystems) @ tick={ticks}")
     } else {
-        format!("Diagnostics ready ({passed}/7 subsystems online) @ tick={ticks}")
+        format!("Diagnostics ready ({passed}/8 subsystems online) @ tick={ticks}")
     };
 
     DiagReport {
@@ -317,6 +369,7 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         net_line,
         storage_line,
         power_line,
+        wifi_line,
         status_line,
         passed_count: passed,
     }
@@ -342,7 +395,8 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
     let content = format!(
         "=== RusticOS Bare-Metal Hardware Diagnostic Report ===\n\
          tick={ticks}\n\
-         passed={}/7\n\
+         passed={}/8\n\
+         {}\n\
          {}\n\
          {}\n\
          {}\n\
@@ -360,6 +414,7 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
         rep.net_line,
         rep.storage_line,
         rep.power_line,
+        rep.wifi_line,
         hw_summary
     );
     let byte_len = content.len();
@@ -404,6 +459,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
                 NODE_NET,
                 NODE_STORAGE,
                 NODE_POWER,
+                NODE_WIFI,
                 NODE_SELFTEST_STATUS,
                 NODE_BTN_SELFTEST,
                 NODE_BTN_EXPORT_USB,
@@ -499,13 +555,24 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &[],
         ),
         node(
+            NODE_WIFI,
+            "label",
+            "DriverVmDiag",
+            &rep.wifi_line,
+            "",
+            false,
+            (22, 256, card_w.saturating_sub(16), 22),
+            &[],
+            &[],
+        ),
+        node(
             NODE_SELFTEST_STATUS,
             "label",
             "DiagStatus",
             &rep.status_line,
             "",
             false,
-            (14, 270, card_w, 22),
+            (14, 300, card_w, 22),
             &[],
             &[],
         ),
@@ -516,7 +583,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Run Self-Test",
             "",
             false,
-            (14, 306, 136, 32),
+            (14, 336, 136, 32),
             &["focus", "click"],
             &[],
         ),
@@ -527,7 +594,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Export USB Report",
             "",
             false,
-            (158, 306, 166, 32),
+            (158, 336, 166, 32),
             &["focus", "click"],
             &[],
         ),
@@ -538,7 +605,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Close",
             "",
             false,
-            (332, 306, 96, 32),
+            (332, 336, 96, 32),
             &["focus", "click"],
             &[],
         ),
@@ -558,8 +625,8 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
     let cmds = vec![
         cmd_rect("fill_rect", 0, 0, cw, ch, COLOR_BG),
         cmd_text(14, 12, COLOR_TEXT, "RusticOS Hardware Diagnostics"),
-        cmd_rect("fill_rect", 14, 40, card_w, 218, COLOR_CARD),
-        cmd_rect("border", 14, 40, card_w, 218, COLOR_BORDER),
+        cmd_rect("fill_rect", 14, 40, card_w, 248, COLOR_CARD),
+        cmd_rect("border", 14, 40, card_w, 248, COLOR_BORDER),
         cmd_text(22, 48, COLOR_OK_TEXT, &fit(&rep.cpu_line)),
         cmd_text(22, 78, COLOR_TEXT, &fit(&rep.display_line)),
         cmd_text(22, 108, COLOR_TEXT, &fit(&rep.input_line)),
@@ -567,13 +634,14 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
         cmd_text(22, 168, COLOR_TEXT, &fit(&rep.net_line)),
         cmd_text(22, 198, COLOR_TEXT, &fit(&rep.storage_line)),
         cmd_text(22, 228, COLOR_OK_TEXT, &fit(&rep.power_line)),
-        cmd_text(14, 272, COLOR_OK_TEXT, &rep.status_line),
-        cmd_rect("fill_rect", 14, 306, 136, 32, COLOR_GREEN),
-        cmd_text(28, 315, COLOR_TEXT, "Run Self-Test"),
-        cmd_rect("fill_rect", 158, 306, 166, 32, COLOR_ACCENT),
-        cmd_text(172, 315, COLOR_TEXT, "Export USB Report"),
-        cmd_rect("fill_rect", 332, 306, 96, 32, COLOR_DANGER),
-        cmd_text(358, 315, COLOR_TEXT, "Close"),
+        cmd_text(22, 258, COLOR_OK_TEXT, &fit(&rep.wifi_line)),
+        cmd_text(14, 302, COLOR_OK_TEXT, &rep.status_line),
+        cmd_rect("fill_rect", 14, 336, 136, 32, COLOR_GREEN),
+        cmd_text(28, 345, COLOR_TEXT, "Run Self-Test"),
+        cmd_rect("fill_rect", 158, 336, 166, 32, COLOR_ACCENT),
+        cmd_text(172, 345, COLOR_TEXT, "Export USB Report"),
+        cmd_rect("fill_rect", 332, 336, 96, 32, COLOR_DANGER),
+        cmd_text(358, 345, COLOR_TEXT, "Close"),
     ];
 
     (nodes, cmds)
@@ -823,6 +891,18 @@ mod tests {
                         Value::Str(String::from("52:54:00:12:34:56")),
                     ),
                 ]),
+                ("net", "wifi_status") => Value::Map(vec![
+                    (String::from("vtx_supported"), Value::Bool(true)),
+                    (String::from("vtd_enabled"), Value::Bool(true)),
+                    (String::from("vm_running"), Value::Bool(true)),
+                    (String::from("guest_exits"), Value::U64(12)),
+                    (
+                        String::from("backend"),
+                        Value::Str(String::from("vtx-driver-vm")),
+                    ),
+                    (String::from("connected"), Value::Bool(false)),
+                    (String::from("ssid"), Value::Str(String::new())),
+                ]),
                 ("vfs", "vault_status") => Value::Map(vec![
                     (String::from("unlocked"), Value::Bool(false)),
                     (String::from("exists"), Value::Bool(true)),
@@ -924,8 +1004,9 @@ mod tests {
         bus.usb_mounted = false;
         bus.exported_path.clear();
         let rep = probe_all(&mut bus, false);
-        assert_eq!(rep.passed_count, 7);
+        assert_eq!(rep.passed_count, 8);
         assert!(rep.net_line.contains("usb-cdc-ecm"));
+        assert!(rep.wifi_line.contains("vtx-driver-vm"));
         assert!(rep.power_line.contains("AC 100%") && rep.power_line.contains("38.0C"));
         let msg = export_diagnostic_report(&mut bus, &rep);
         assert_eq!(bus.exported_path, "/tmp/rustic-hw-report.txt");

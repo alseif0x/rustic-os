@@ -803,6 +803,10 @@ fn execute_stage(
             crate::m58_cmds::cmd_power(args, rbus, out)?;
             Ok(false)
         }
+        "wifi" => {
+            crate::m58_cmds::cmd_wifi(args, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
@@ -1000,6 +1004,7 @@ fn program_name(program: u64) -> &'static str {
         runtime::RAMDISK_DRV => "ramdisk-drv",
         runtime::PS2_DRV => "ps2-drv",
         runtime::I2C_HID_DRV => "i2c-hid-drv",
+        runtime::DRIVER_VM_SRV => "driver-vm-srv",
         supervisor::PROGRAM_DISK_APP => "disk-app",
         _ => "unknown",
     }

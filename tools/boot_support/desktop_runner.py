@@ -1879,9 +1879,10 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         lambda nodes: (
             any(n["name"] == "CpuDiag" and "[OK] CPU:" in n["text"] for n in nodes)
             and any(n["name"] == "PowerDiag" and "[OK] Power:" in n["text"] for n in nodes)
-            and any("Self-Test PASS (7/7 subsystems)" in n["text"] for n in nodes)
+            and any(n["name"] == "DriverVmDiag" and "[OK] DriverVM:" in n["text"] for n in nodes)
+            and any("Self-Test PASS (8/8 subsystems)" in n["text"] for n in nodes)
         ),
-        "M16/M41/M60 Hardware Diagnostics CPUID + Power + 7/7 self-test pass",
+        "M16/M41/M60/M72 Hardware Diagnostics CPUID + Power + DriverVM + 8/8 self-test pass",
         deadline,
     )
     shell.run_command(f"ui action {hd_win['id']} 0 close", deadline)

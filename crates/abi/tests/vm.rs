@@ -2,9 +2,16 @@
 use rustic_abi::vm::*;
 
 #[test]
-fn vm_syscall_numbers_occupy_52_to_56_without_colliding() {
-    let vm_nums = [VM_CAPS, VM_CREATE, VM_MAP_EPT, VM_RUN, VM_DESTROY];
-    assert_eq!(vm_nums, [52, 53, 54, 55, 56]);
+fn vm_syscall_numbers_occupy_52_to_57_without_colliding() {
+    let vm_nums = [
+        VM_CAPS,
+        VM_CREATE,
+        VM_MAP_EPT,
+        VM_RUN,
+        VM_DESTROY,
+        VM_ATTACH_PCI,
+    ];
+    assert_eq!(vm_nums, [52, 53, 54, 55, 56, 57]);
     for num in vm_nums {
         assert!(num > rustic_abi::hw::PORT_OUT8);
     }

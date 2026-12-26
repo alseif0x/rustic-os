@@ -198,6 +198,189 @@ pub(crate) fn cmd_power(
     Ok(())
 }
 
+/// Manages VT-d Driver Domain Wi-Fi / Bluetooth status, scanning, and association (`wifi`).
+pub(crate) fn cmd_wifi(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let usage = "usage: wifi <status|scan|connect <ssid> [passphrase]|disconnect>";
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            if args.len() > 1 {
+                return Err(String::from(usage));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("wifi_status"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("wifi status: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("wifi status: {}", call_error_detail(&resp, err)));
+            }
+            let b = |k: &str| {
+                u8::from(
+                    resp.payload
+                        .get(k)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )
+            };
+            let u = |k: &str| resp.payload.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let s = |k: &str, d: &'static str| {
+                resp.payload
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(d)
+            };
+            let line = format!(
+                "vtx={} ept={} vtd={} vm={} pkg={} bt={} exits={} backend={} pci={} guest_log={} connected={} ssid={} sec={} rssi={} networks={}\n",
+                b("vtx_supported"),
+                b("ept_supported"),
+                b("vtd_enabled"),
+                b("vm_running"),
+                b("driver_domain_pkg"),
+                b("bt_enabled"),
+                u("guest_exits"),
+                s("backend", "standby"),
+                s("pci_device", "none"),
+                s("guest_log", "none"),
+                b("connected"),
+                s("ssid", "none"),
+                s("security", "none"),
+                s("rssi_dbm", "0"),
+                u("networks_count"),
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "scan" => {
+            if args.len() != 1 {
+                return Err(String::from(usage));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("wifi_scan"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("wifi scan: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("wifi scan: {}", call_error_detail(&resp, err)));
+            }
+            let count = resp
+                .payload
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let backend = resp
+                .payload
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or("standby");
+            out.extend_from_slice(
+                format!("wifi scan count={count} backend={backend}\n").as_bytes(),
+            );
+            if let Some(Value::List(items)) = resp.payload.get("networks") {
+                for item in items {
+                    let ssid = item.get("ssid").and_then(Value::as_str).unwrap_or("");
+                    let bssid = item.get("bssid").and_then(Value::as_str).unwrap_or("");
+                    let ch = item.get("channel").and_then(Value::as_u64).unwrap_or(0);
+                    let rssi = item.get("rssi_dbm").and_then(Value::as_str).unwrap_or("0");
+                    let sec = item.get("security").and_then(Value::as_str).unwrap_or("");
+                    out.extend_from_slice(
+                        format!("  {ssid} bssid={bssid} ch={ch} rssi={rssi}dBm sec={sec}\n")
+                            .as_bytes(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        "connect" => {
+            if args.len() != 2 && args.len() != 3 {
+                return Err(String::from(usage));
+            }
+            let mut call_args = vec![(String::from("ssid"), Value::Str(args[1].clone()))];
+            if let Some(pass) = args.get(2) {
+                call_args.push((String::from("passphrase"), Value::Str(pass.clone())));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("wifi_connect"),
+                resource: String::from("service:net"),
+                args: call_args,
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus.call(&req).map_err(|e| format!("wifi connect: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!("wifi connect: {}", call_error_detail(&resp, err)));
+            }
+            let ssid = resp
+                .payload
+                .get("ssid")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let sec = resp
+                .payload
+                .get("security")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ch = resp
+                .payload
+                .get("channel")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rssi = resp
+                .payload
+                .get("rssi_dbm")
+                .and_then(Value::as_str)
+                .unwrap_or("0");
+            out.extend_from_slice(
+                format!("wifi connected ssid={ssid} sec={sec} ch={ch} rssi={rssi}dBm\n").as_bytes(),
+            );
+            Ok(())
+        }
+        "disconnect" => {
+            if args.len() != 1 {
+                return Err(String::from(usage));
+            }
+            let req = CallRequest {
+                service: String::from("net"),
+                action: String::from("wifi_disconnect"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let resp = rbus
+                .call(&req)
+                .map_err(|e| format!("wifi disconnect: {e}"))?;
+            if let Err(err) = resp.status {
+                return Err(format!(
+                    "wifi disconnect: {}",
+                    call_error_detail(&resp, err)
+                ));
+            }
+            out.extend_from_slice(b"wifi disconnected\n");
+            Ok(())
+        }
+        _ => Err(String::from(usage)),
+    }
+}
+
 /// Launches the standalone Ring-3 Hardware Diagnostics app (`/bin/hwdiag.elf`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_hwdiag(
@@ -278,6 +461,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  inspector                    Launch Live RBus Inspector GUI app\n",
         "  audit [limit]                Inspect append-only RBus audit log\n",
         "  net <info|load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
+        "  wifi <status|scan|connect|disconnect>  VT-d Driver Domain VM Wi-Fi/BT bridge\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
         "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
         "  ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture>  Semantic GUI compositor\n",

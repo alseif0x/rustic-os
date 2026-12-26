@@ -144,6 +144,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-driver-vm-srv"
+version = "2.0.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-e1000e-drv"
 version = "2.0.0"
 dependencies = [

@@ -1327,7 +1327,7 @@ pub(super) fn launch_hwdiag_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/hwdiag.elf",
-            args: "win_x=110 win_y=56 win_w=600 win_h=430",
+            args: "win_x=110 win_y=56 win_w=600 win_h=460",
             grants: &grants,
             admin_rbus: false,
         },

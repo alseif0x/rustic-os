@@ -9,6 +9,7 @@ mod pkg_ops;
 mod schema;
 mod ui_ops;
 mod vfs_ops;
+mod wifi_ops;
 
 #[cfg(test)]
 pub(crate) mod mock_fs;
@@ -210,6 +211,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) js: JsJobQueue,
     pub(crate) missions: MissionManager,
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
+    pub(crate) wifi: wifi_ops::WifiDomainState,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -256,6 +258,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             js: JsJobQueue::new(),
             missions: MissionManager::new(),
             net_stream_owners: BTreeMap::new(),
+            wifi: wifi_ops::WifiDomainState::new(),
         }
     }
 
@@ -817,6 +820,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "stats") => self.exec_net_stats(),
             ("net", "https_stream_start") => self.exec_net_https_stream_start(caller, req),
             ("net", "https_stream_poll") => self.exec_net_https_stream_poll(caller, req),
+            ("net", "wifi_status") => self.exec_net_wifi_status(),
+            ("net", "wifi_scan") => self.exec_net_wifi_scan(),
+            ("net", "wifi_connect") => self.exec_net_wifi_connect(req),
+            ("net", "wifi_disconnect") => self.exec_net_wifi_disconnect(),
+            ("net", "set_wifi_domain") => self.exec_net_set_wifi_domain(req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),
