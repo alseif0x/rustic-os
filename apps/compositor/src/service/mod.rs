@@ -39,6 +39,15 @@ pub trait BlitSink {
     fn is_gpu_accel(&self) -> bool {
         false
     }
+    fn is_virgl(&self) -> bool {
+        false
+    }
+    fn vsync_hz(&self) -> u32 {
+        60
+    }
+    fn set_display_mode(&mut self, _width: u32, _height: u32) -> Result<(u32, u32), u64> {
+        Err(UI_STATUS_UNSUPPORTED)
+    }
     fn bpp(&self) -> u8;
     fn pitch(&self) -> u32;
     fn fb_width(&self) -> u32;
@@ -366,12 +375,14 @@ impl<S: BlitSink> CompositorService<S> {
         match request {
             Request::Info => {
                 let ts = self.desktop.typography_stats();
-                Reply::info_with_typography(
+                Reply::info_with_gpu_caps(
                     self.desktop.width(),
                     self.desktop.height(),
                     self.sink.bpp(),
                     self.sink.is_gop(),
                     self.sink.is_gpu_accel(),
+                    self.sink.is_virgl(),
+                    self.sink.vsync_hz(),
                     ts.ttf_enabled,
                     ts.entries as u64,
                     ts.misses,
@@ -709,6 +720,25 @@ impl<S: BlitSink> CompositorService<S> {
                 };
                 buf[start..start + png.len()].copy_from_slice(&png);
                 Reply::screenshot_ok(w, h, png.len() as u64)
+            }
+            Request::SetDisplayMode { width, height } => {
+                if !(640..=MAX_DESKTOP_WIDTH).contains(&width)
+                    || !(480..=MAX_DESKTOP_HEIGHT).contains(&height)
+                    || !width.is_multiple_of(8)
+                    || !height.is_multiple_of(8)
+                {
+                    return Reply::error(UI_STATUS_BOUNDS);
+                }
+                match self.sink.set_display_mode(width, height) {
+                    Ok((actual_w, actual_h)) => {
+                        let clamped_w = actual_w.min(MAX_DESKTOP_WIDTH);
+                        let clamped_h = actual_h.min(MAX_DESKTOP_HEIGHT);
+                        let _ = self.desktop.resize_desktop(clamped_w, clamped_h);
+                        self.render_and_blit();
+                        Reply::display_mode_ok(clamped_w, clamped_h, self.blits)
+                    }
+                    Err(status) => Reply::error(status),
+                }
             }
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }

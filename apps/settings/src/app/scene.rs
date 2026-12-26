@@ -195,6 +195,14 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Account: {} ({}) — Update Shadow Password:",
         state.username, state.home
     );
+    let disp_text = format!(
+        "Display: {}x{} @ {}Hz ({} | VirGL: {})",
+        state.display_width,
+        state.display_height,
+        state.display_vsync_hz,
+        state.display_backend,
+        if state.display_virgl { "3D" } else { "2D" }
+    );
 
     let masked_vault = if state.passphrase.is_empty() {
         String::from("(vault passphrase)")
@@ -248,6 +256,10 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
             NODE_OLD_PASS_INPUT,
             NODE_NEW_PASS_INPUT,
             NODE_BTN_PASSWD,
+            NODE_DISPLAY_LABEL,
+            NODE_BTN_DISP_1024,
+            NODE_BTN_DISP_1280,
+            NODE_BTN_DISP_1920,
             NODE_STATUS,
             NODE_BTN_CLOSE,
         ],
@@ -479,6 +491,51 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
             &["focus", "click"],
             &[],
         ),
+        // Card 6: Display Resolution & GPU
+        node(
+            NODE_DISPLAY_LABEL,
+            "label",
+            "DisplayLabel",
+            &disp_text,
+            "",
+            false,
+            (22, 404, card_w.saturating_sub(16), 20),
+            &[],
+            &[],
+        ),
+        node(
+            NODE_BTN_DISP_1024,
+            "button",
+            "Disp1024",
+            "1024x768",
+            "",
+            false,
+            (22, 428, 104, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_DISP_1280,
+            "button",
+            "Disp1280",
+            "1280x800",
+            "",
+            false,
+            (134, 428, 104, 26),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_BTN_DISP_1920,
+            "button",
+            "Disp1920",
+            "1920x1080",
+            "",
+            false,
+            (246, 428, 112, 26),
+            &["focus", "click"],
+            &[],
+        ),
         // Footer
         node(
             NODE_STATUS,
@@ -526,6 +583,13 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     };
     let tz_col = |id: &str| {
         if state.timezone == id {
+            pal.green
+        } else {
+            pal.accent
+        }
+    };
+    let disp_col = |dw: u64, dh: u64| {
+        if state.display_width == dw && state.display_height == dh {
             pal.green
         } else {
             pal.accent
@@ -660,6 +724,21 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         ),
         cmd_rect("fill_rect", 386, 356, 148, 26, pal.green),
         cmd_text(398, 362, pal.btn_text, "Update Password"),
+        // Card 6: Display Resolution & GPU
+        cmd_rect("fill_rect", 14, 398, card_w, 64, pal.card),
+        cmd_rect("border", 14, 398, card_w, 64, pal.border),
+        cmd_text(
+            22,
+            404,
+            pal.text,
+            &fit_line(&disp_text, card_w.saturating_sub(16)),
+        ),
+        cmd_rect("fill_rect", 22, 428, 104, 26, disp_col(1024, 768)),
+        cmd_text(36, 434, pal.btn_text, "1024x768"),
+        cmd_rect("fill_rect", 134, 428, 104, 26, disp_col(1280, 800)),
+        cmd_text(148, 434, pal.btn_text, "1280x800"),
+        cmd_rect("fill_rect", 246, 428, 112, 26, disp_col(1920, 1080)),
+        cmd_text(260, 434, pal.btn_text, "1920x1080"),
         // Footer
         cmd_text(
             14,

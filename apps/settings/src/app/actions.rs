@@ -40,6 +40,50 @@ pub(super) fn set_theme(bus: &mut impl SettingsBus, state: &mut SettingsState, m
     }
 }
 
+pub(super) fn set_display_mode(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    width: u64,
+    height: u64,
+) {
+    match bus.call(&rbus_req(
+        "ui",
+        "set_display_mode",
+        "service:ui",
+        vec![
+            (String::from("width"), Value::U64(width)),
+            (String::from("height"), Value::U64(height)),
+        ],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            let aw = resp
+                .payload
+                .get("width")
+                .and_then(Value::as_u64)
+                .unwrap_or(width);
+            let ah = resp
+                .payload
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(height);
+            state.display_width = aw;
+            state.display_height = ah;
+            state.status_line = format!("Display resolution switched to {aw}x{ah}");
+        }
+        Ok(resp) => {
+            let detail = resp
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("requires virtio-gpu");
+            state.status_line = format!("Display mode unchanged ({detail})");
+        }
+        Err(_) => {
+            state.status_line = String::from("Display mode IPC error");
+        }
+    }
+}
+
 pub(super) fn set_timezone(
     bus: &mut impl SettingsBus,
     state: &mut SettingsState,

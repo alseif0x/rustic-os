@@ -1019,6 +1019,16 @@ impl BlitSink for MockVirtioGpuSink {
     fn shutdown(&mut self) {
         self.shut_down = true;
     }
+
+    fn is_virgl(&self) -> bool {
+        true
+    }
+
+    fn set_display_mode(&mut self, width: u32, height: u32) -> Result<(u32, u32), u64> {
+        self.width = width;
+        self.height = height;
+        Ok((width, height))
+    }
 }
 
 #[test]
@@ -1048,6 +1058,28 @@ fn virtio_gpu_2d_accelerated_sink_presents_dirty_rects_and_reports_gpu_accel() {
     assert!(svc.blits() >= 2);
     assert_eq!(svc.sink().row_writes, 0);
     assert!(svc.sink().presented.len() >= 2);
+
+    // Dynamic VirtIO-GPU modeset to 1920x1080 resizes desktop surface and presents full frame.
+    let mode_rep = svc.dispatch(
+        Request::SetDisplayMode {
+            width: 1920,
+            height: 1080,
+        },
+        None,
+    );
+    assert_eq!(mode_rep.status, UI_STATUS_OK);
+    assert_eq!((mode_rep.w1, mode_rep.w2), (1920, 1080));
+    assert_eq!(
+        (svc.desktop().width(), svc.desktop().height()),
+        (1920, 1080)
+    );
+    assert_eq!(
+        *svc.sink().presented.last().unwrap(),
+        Rect::new(0, 0, 1920, 1080)
+    );
+    let info2 = svc.dispatch(Request::Info, None);
+    assert_eq!((info2.w1, info2.w2), (1920, 1080));
+    assert_ne!(info2.w4 & (1 << 3), 0, "expected virgl capability bit set");
 
     svc.shutdown_sink();
     assert!(svc.sink().shut_down);

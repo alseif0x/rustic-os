@@ -25,6 +25,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("bpp"), Value::U64(u64::from(info.bpp))),
             (String::from("gop"), Value::Bool(info.gop)),
             (String::from("gpu_accel"), Value::Bool(info.gpu_accel)),
+            (String::from("virgl"), Value::Bool(info.virgl)),
+            (
+                String::from("vsync_hz"),
+                Value::U64(u64::from(info.vsync_hz)),
+            ),
             (
                 String::from("backend"),
                 Value::Str(String::from(if info.gpu_accel {
@@ -87,6 +92,37 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("h"), Value::U64(u64::from(actual_h))),
         ]);
         Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
+    pub(super) fn exec_ui_set_display_mode(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let width = require_u32_arg(req, "width")?;
+        let height = require_u32_arg(req, "height")?;
+        if !(640..=1920).contains(&width)
+            || !(480..=1200).contains(&height)
+            || !width.is_multiple_of(8)
+            || !height.is_multiple_of(8)
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_display_mode",
+            ));
+        }
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let (actual_w, actual_h, blits) = ui
+            .set_display_mode(width, height)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("width"), Value::U64(u64::from(actual_w))),
+            (String::from("height"), Value::U64(u64::from(actual_h))),
+            (String::from("blits"), Value::U64(blits)),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
     }
 
     pub(super) fn exec_ui_poll_launch(

@@ -838,6 +838,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "notify") => self.exec_ui_notify(req),
             ("ui", "status_bar") => self.exec_ui_status_bar(req),
             ("ui", "screenshot") => self.exec_ui_screenshot(caller, req, tick),
+            ("ui", "set_display_mode") => self.exec_ui_set_display_mode(req),
             ("keyring", "set") => self.exec_keyring_set(req),
             ("keyring", "get") => self.exec_keyring_get(req),
             ("keyring", "list") => self.exec_keyring_list(req),

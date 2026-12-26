@@ -22,9 +22,13 @@ const GPU_OP_ATTACH_VMO: u64 = 1;
 const GPU_OP_INFO: u64 = 2;
 const GPU_OP_PRESENT: u64 = 3;
 const GPU_OP_EXIT: u64 = 4;
+const GPU_OP_SET_MODE: u64 = 5;
 const GPU_STATUS_OK: u64 = 0;
-const GPU_STAGING_PAGES: u64 = 64;
+/// 256 pages = 1 MiB staging VMO (4x fewer IPC strips per 1920x1080 full-frame present).
+const GPU_STAGING_PAGES: u64 = 256;
 const GPU_RPC_TIMEOUT_TICKS: u64 = 250;
+/// Cooperative VSync pacing cadence (~60 Hz at 100 Hz kernel tick -> 1-2 ticks per frame).
+const VSYNC_PACING_TICKS: u64 = 2;
 
 struct InputClient {
     endpoint: Endpoint,
@@ -108,6 +112,8 @@ struct VirtioGpuClient {
     width: u32,
     height: u32,
     stride: u32,
+    virgl: bool,
+    vsync_hz: u32,
     next_corr: u64,
 }
 
@@ -121,6 +127,8 @@ impl VirtioGpuClient {
             width: 0,
             height: 0,
             stride: 0,
+            virgl: false,
+            vsync_hz: 60,
             next_corr: 1,
         };
         let Ok(info) = client.rpc([GPU_OP_INFO, 0, 0, 0, 0, 0, 0, 0]) else {
@@ -187,7 +195,38 @@ impl VirtioGpuClient {
         client.width = width;
         client.height = height;
         client.stride = stride;
+        client.virgl = (info[6] & 1) != 0;
+        let hz = ((info[6] >> 8) & 0xFFFF) as u32;
+        client.vsync_hz = if hz == 0 { 60 } else { hz };
         Some(client)
+    }
+
+    fn set_mode(&mut self, width: u32, height: u32) -> Result<(u32, u32), u64> {
+        let reply = self
+            .rpc([
+                GPU_OP_SET_MODE,
+                u64::from(width),
+                u64::from(height),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ])
+            .map_err(|()| UI_STATUS_INVALID)?;
+        if reply[0] != GPU_STATUS_OK {
+            return Err(UI_STATUS_BOUNDS);
+        }
+        let new_w = u32::try_from(reply[1]).map_err(|_| UI_STATUS_INVALID)?;
+        let new_h = u32::try_from(reply[2]).map_err(|_| UI_STATUS_INVALID)?;
+        let new_stride = u32::try_from(reply[3]).map_err(|_| UI_STATUS_INVALID)?;
+        if new_w == 0 || new_h == 0 || new_stride != new_w.saturating_mul(4) {
+            return Err(UI_STATUS_INVALID);
+        }
+        self.width = new_w;
+        self.height = new_h;
+        self.stride = new_stride;
+        Ok((new_w, new_h))
     }
 
     fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], ()> {
@@ -258,12 +297,14 @@ impl VirtioGpuClient {
                     let y = rect.y as usize + y_off + row;
                     let src_start = y * surf_w + x0;
                     let dst_row_start = row * row_bytes;
-                    for (col, &argb) in pixels[src_start..src_start + cols].iter().enumerate() {
-                        let packed = PixelFormat::BGRX32
-                            .pack_u32(Color::from_argb_u32(argb))
-                            .to_le_bytes();
-                        let off = dst_row_start + col * 4;
-                        dst[off..off + 4].copy_from_slice(&packed);
+                    // Surface pixels are `0xAARRGGBB`; little-endian `0x00RRGGBB` is native BGRX32.
+                    let dst_row = &mut dst[dst_row_start..dst_row_start + row_bytes];
+                    let (dst_chunks, _) = dst_row.as_chunks_mut::<4>();
+                    for (dst_px, &argb) in dst_chunks
+                        .iter_mut()
+                        .zip(&pixels[src_start..src_start + cols])
+                    {
+                        *dst_px = (argb & 0x00FF_FFFF).to_le_bytes();
                     }
                 }
             }
@@ -322,6 +363,27 @@ impl BlitSink for GuestSink {
 
     fn is_gpu_accel(&self) -> bool {
         matches!(self, Self::VirtioGpu(_))
+    }
+
+    fn is_virgl(&self) -> bool {
+        match self {
+            Self::VirtioGpu(gpu) => gpu.virgl,
+            Self::Gop(_) | Self::Headless => false,
+        }
+    }
+
+    fn vsync_hz(&self) -> u32 {
+        match self {
+            Self::VirtioGpu(gpu) => gpu.vsync_hz,
+            Self::Gop(_) | Self::Headless => 60,
+        }
+    }
+
+    fn set_display_mode(&mut self, width: u32, height: u32) -> Result<(u32, u32), u64> {
+        match self {
+            Self::VirtioGpu(gpu) => gpu.set_mode(width, height),
+            Self::Gop(_) | Self::Headless => Err(UI_STATUS_UNSUPPORTED),
+        }
     }
 
     fn bpp(&self) -> u8 {
@@ -530,10 +592,13 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         None
     };
     let mut vmo_state: Option<AttachedVmo> = None;
+    let mut pending_input_blit = false;
+    let mut last_blit_tick = sdk_runtime::clock();
 
     loop {
         let mut input_dead = false;
         let mut got_input = false;
+        let mut discrete_input = false;
         if let Some(ref mut input) = input_client {
             for _ in 0..8 {
                 match input.poll() {
@@ -544,6 +609,9 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                             let ev_type = (raw & 0xffff) as u16;
                             let code = ((raw >> 16) & 0xffff) as u16;
                             let value = (raw >> 32) as u32;
+                            if ev_type == rustic_ui::EV_KEY {
+                                discrete_input = true;
+                            }
                             service.handle_raw_evdev_deferred(ev_type, code, value);
                         }
                         if count < 6 {
@@ -558,7 +626,15 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             }
         }
         if got_input {
+            pending_input_blit = true;
+        }
+        let now_tick = sdk_runtime::clock();
+        if pending_input_blit
+            && (discrete_input || now_tick.saturating_sub(last_blit_tick) >= VSYNC_PACING_TICKS)
+        {
             service.render_and_blit();
+            pending_input_blit = false;
+            last_blit_tick = now_tick;
         }
         if input_dead && let Some(dead) = input_client.take() {
             let _ = dead.endpoint.close();

@@ -80,6 +80,10 @@ fn request_reply_and_scene_codecs_round_trip() {
             scale: 3,
         },
         Request::SetKeymap { mode: 2 },
+        Request::SetDisplayMode {
+            width: 1920,
+            height: 1080,
+        },
         Request::Exit,
     ];
     for req in cases {
@@ -101,6 +105,7 @@ fn request_reply_and_scene_codecs_round_trip() {
         Reply::resized(480, 320),
         Reply::poll_launch_empty(),
         Reply::poll_launch(5),
+        Reply::display_mode_ok(1920, 1080, 12),
     ];
     for rep in replies {
         assert_eq!(Reply::decode(&rep.encode()), Ok(rep));

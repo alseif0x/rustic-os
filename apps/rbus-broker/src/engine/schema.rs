@@ -986,6 +986,17 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 )],
             },
             ActionDesc {
+                name: String::from("set_display_mode"),
+                description: String::from(
+                    "Dynamically switch VirtIO-GPU desktop display resolution (e.g. 1280x800 or 1920x1080)",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("width", ParamType::U64, true, "Display width in pixels (640..=1920)"),
+                    param("height", ParamType::U64, true, "Display height in pixels (480..=1200)"),
+                ],
+            },
+            ActionDesc {
                 name: String::from("notify"),
                 description: String::from(
                     "Push an on-screen desktop toast notification (empty clears all)",

@@ -198,12 +198,15 @@ impl UiBackend for CompositorClient {
             u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
         let bpp =
             u8::try_from(reply[3]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let hz_step = ((reply[4] >> 4) & 0x0F) as u32;
         Ok(UiInfo {
             width,
             height,
             bpp,
             gop: (reply[4] & 1) != 0,
             gpu_accel: (reply[4] & 2) != 0,
+            virgl: (reply[4] & 8) != 0,
+            vsync_hz: if hz_step == 0 { 60 } else { hz_step * 15 },
             ttf_enabled: (reply[4] & 4) != 0,
             atlas_entries: (reply[4] >> 8) & 0xFFF,
             atlas_misses: (reply[4] >> 20) & 0xF_FFFF,
@@ -794,6 +797,34 @@ impl UiBackend for CompositorClient {
             .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
         let png = self.read_out(png_len)?;
         Ok((width, height, png))
+    }
+
+    fn set_display_mode(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, u64), UiCallError> {
+        let reply = self.rpc(
+            [
+                UI_OP_SET_DISPLAY_MODE,
+                u64::from(width),
+                u64::from(height),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        let actual_w =
+            u32::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        let actual_h =
+            u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+        Ok((actual_w, actual_h, reply[3]))
     }
 }
 
