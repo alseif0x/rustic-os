@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod app;
 pub mod i18n;
 pub mod scene;
+mod scene_steps;
 
 use alloc::string::String;
 

@@ -1,56 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Theme palette, shared widgets, and General tab scene renderer for RusticOS Settings.
+//! Aurora Forge v5 layout shell (188px sidebar + footer) and General tab renderer for
+//! RusticOS Settings.
 
-use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::Value;
+use alloc::{format, string::String, vec::Vec};
+use rustic_sdk::{
+    rbus::Value,
+    ui_kit::{
+        ButtonStyle, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD, WEIGHT_REGULAR,
+        center_text_y, icon,
+    },
+};
 
+use super::scene_appearance::build_appearance_scene;
 use super::scene_tabs::{build_network_scene, build_users_scene};
 use super::scene_wifi::build_wifi_scene;
 use super::*;
 
-pub(super) struct Palette {
-    pub(super) bg: u64,
-    pub(super) card: u64,
-    pub(super) border: u64,
-    pub(super) accent: u64,
-    pub(super) green: u64,
-    pub(super) warn: u64,
-    pub(super) danger: u64,
-    pub(super) input: u64,
-    pub(super) text: u64,
-    pub(super) muted: u64,
-    pub(super) btn_text: u64,
+pub(super) struct SettingsLayout {
+    pub(super) cw: u64,
+    pub(super) ch: u64,
+    pub(super) sidebar_w: u64,
+    pub(super) main_x: u64,
+    pub(super) main_w: u64,
+    pub(super) footer_y: u64,
 }
 
-pub(super) fn palette_for(theme: &str) -> Palette {
-    if theme == "light" {
-        Palette {
-            bg: 0xFFF2_F5FA,
-            card: 0xFFFF_FFFF,
-            border: 0xFFB8_C7DC,
-            accent: 0xFF2B_6CB0,
-            green: 0xFF1F_8A5B,
-            warn: 0xFFA6_6A1E,
-            danger: 0xFFC5_3030,
-            input: 0xFFF8_FAFC,
-            text: 0xFF14_2030,
-            muted: 0xFF4A_607A,
-            btn_text: 0xFFFF_FFFF,
+impl SettingsLayout {
+    pub(super) fn compute(w: u64, h: u64) -> Self {
+        let cw = w.saturating_sub(4).max(460);
+        let ch = h.saturating_sub(28).max(460);
+        let sidebar_w = if cw >= 680 { 188 } else { 118 };
+        let main_x = sidebar_w + 10;
+        let main_w = cw.saturating_sub(main_x + 12);
+        let footer_y = ch.saturating_sub(38);
+        Self {
+            cw,
+            ch,
+            sidebar_w,
+            main_x,
+            main_w,
+            footer_y,
         }
+    }
+}
+
+pub(super) fn active_palette(state: &SettingsState) -> ThemePalette {
+    let dark = !state.theme.eq_ignore_ascii_case("light");
+    ThemePalette::for_theme(dark, state.shell_theme.accent)
+}
+
+pub(super) fn choice_style(active: bool) -> ButtonStyle {
+    if active {
+        ButtonStyle::ActivePill
     } else {
-        Palette {
-            bg: 0xFF10_1822,
-            card: 0xFF17_2331,
-            border: 0xFF2D_4660,
-            accent: 0xFF2E_7AD1,
-            green: 0xFF25_7A4F,
-            warn: 0xFFA6_6A1E,
-            danger: 0xFFB8_3B4A,
-            input: 0xFF0C_121A,
-            text: 0xFFE8_F1FA,
-            muted: 0xFF8F_A9C4,
-            btn_text: 0xFFFF_FFFF,
-        }
+        ButtonStyle::Secondary
     }
 }
 
@@ -64,8 +67,244 @@ pub(super) fn fit_line(text: &str, max_px: u64) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_input(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    id: u64,
+    name: &str,
+    role: &str,
+    node_text: &str,
+    node_value: &str,
+    display_text: &str,
+    is_placeholder: bool,
+    focused: bool,
+    bounds: (u64, u64, u64, u64),
+) {
+    let (x, y, w, h) = bounds;
+    sb.rounded_rect(x, y, w, h, 8, pal.bg_input);
+    let (border, thick) = if focused {
+        (pal.accent, 2)
+    } else {
+        (pal.border_subtle, 1)
+    };
+    sb.rounded_border(x, y, w, h, 8, thick, border);
+    let fg = if is_placeholder {
+        pal.text_muted
+    } else {
+        pal.text_primary
+    };
+    let shown = fit_line(display_text, w.saturating_sub(14));
+    sb.text_px(
+        x + 8,
+        center_text_y(y, h, 12),
+        12,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        fg,
+        &shown,
+    );
+    sb.push_node(
+        id,
+        role,
+        name,
+        node_text,
+        node_value,
+        focused,
+        bounds,
+        &["focus", "click", "set_value", "submit"],
+    );
+}
+
+/// Renders the shared Aurora Forge Settings chrome: translucent left sidebar + page title + footer.
+pub(super) fn begin_settings_shell(
+    state: &SettingsState,
+    w: u64,
+    h: u64,
+    section_title: &str,
+) -> (SceneBuilder, ThemePalette, SettingsLayout) {
+    let pal = active_palette(state);
+    let lay = SettingsLayout::compute(w, h);
+    let mut sb = SceneBuilder::new();
+
+    sb.window_bg(&pal, lay.cw, lay.ch);
+    sb.sidebar(&pal, lay.sidebar_w, lay.ch);
+
+    // Sidebar brand header.
+    sb.icon(14, 14, 18, icon::SETTINGS, pal.accent);
+    let brand_lbl = if lay.sidebar_w >= 160 {
+        "Settings"
+    } else {
+        "Config"
+    };
+    sb.text_px(
+        38,
+        15,
+        14,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        brand_lbl,
+    );
+    sb.divider(&pal, 12, 42, lay.sidebar_w.saturating_sub(24));
+
+    // Translucent sidebar navigation with vector icons.
+    let item_x = 10u64;
+    let item_w = lay.sidebar_w.saturating_sub(20);
+    let nav_items: [(u64, &str, u16, &str, SettingsTab); 5] = [
+        (
+            NODE_TAB_APPEARANCE,
+            "TabAppearance",
+            icon::SLIDERS,
+            if lay.sidebar_w >= 160 {
+                "Appearance"
+            } else {
+                "Look"
+            },
+            SettingsTab::Appearance,
+        ),
+        (
+            NODE_TAB_GENERAL,
+            "TabGeneral",
+            icon::SETTINGS,
+            "General",
+            SettingsTab::General,
+        ),
+        (
+            NODE_TAB_USERS,
+            "TabUsers",
+            icon::LOGIN,
+            "Users",
+            SettingsTab::Users,
+        ),
+        (
+            NODE_TAB_NETWORK,
+            "TabNetwork",
+            icon::ETHERNET,
+            "Network",
+            SettingsTab::Network,
+        ),
+        (
+            NODE_TAB_WIFI,
+            "TabWifi",
+            icon::WIFI,
+            "Wi-Fi",
+            SettingsTab::Wifi,
+        ),
+    ];
+    for (idx, (id, name, ico, label, tab)) in nav_items.into_iter().enumerate() {
+        let ny = 52 + (idx as u64) * 38;
+        sb.sidebar_item(
+            id,
+            name,
+            ico,
+            label,
+            state.active_tab == tab,
+            item_x,
+            ny,
+            item_w,
+            32,
+            &pal,
+        );
+    }
+
+    // Bottom sidebar action: Switch User.
+    let sw_y = lay.ch.saturating_sub(42);
+    sb.divider(
+        &pal,
+        12,
+        sw_y.saturating_sub(10),
+        lay.sidebar_w.saturating_sub(24),
+    );
+    sb.sidebar_item(
+        NODE_BTN_SWITCH_USER,
+        "SwitchUser",
+        icon::LOCK,
+        if lay.sidebar_w >= 160 {
+            "Switch User"
+        } else {
+            "Switch"
+        },
+        false,
+        item_x,
+        sw_y,
+        item_w,
+        32,
+        &pal,
+    );
+
+    // Page title in main content header.
+    let title_fit = fit_line(section_title, lay.main_w);
+    sb.text_px(
+        lay.main_x,
+        10,
+        15,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &title_fit,
+    );
+    sb.push_node(
+        NODE_HEADING,
+        "heading",
+        "Title",
+        "RusticOS Settings",
+        "",
+        false,
+        (lay.main_x, 8, lay.main_w, 20),
+        &[],
+    );
+
+    (sb, pal, lay)
+}
+
+pub(super) fn finish_settings_shell(
+    mut sb: SceneBuilder,
+    pal: &ThemePalette,
+    lay: &SettingsLayout,
+    state: &SettingsState,
+) -> (Vec<Value>, Vec<Value>) {
+    sb.divider(pal, lay.main_x, lay.footer_y.saturating_sub(6), lay.main_w);
+    let close_w = 84u64;
+    let close_x = lay.cw.saturating_sub(close_w + 12);
+    let status_w = close_x.saturating_sub(lay.main_x + 10);
+    let status_fit = fit_line(&state.status_line, status_w);
+    sb.text_px(
+        lay.main_x,
+        lay.footer_y + 6,
+        12,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        pal.text_muted,
+        &status_fit,
+    );
+    sb.push_node(
+        NODE_STATUS,
+        "label",
+        "Status",
+        &state.status_line,
+        "",
+        false,
+        (lay.main_x, lay.footer_y + 4, status_w, 20),
+        &[],
+    );
+    sb.button(
+        NODE_BTN_CLOSE,
+        "Close",
+        "Close",
+        ButtonStyle::Danger,
+        close_x,
+        lay.footer_y,
+        close_w,
+        28,
+        pal,
+    );
+    sb.finish("Settings", lay.cw, lay.ch)
+}
+
 pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
     match state.active_tab {
+        SettingsTab::Appearance => build_appearance_scene(state, w, h),
         SettingsTab::General => build_general_scene(state, w, h),
         SettingsTab::Users => build_users_scene(state, w, h),
         SettingsTab::Network => build_network_scene(state, w, h),
@@ -73,133 +312,145 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
     }
 }
 
-pub(super) fn header_nodes_and_cmds(
-    state: &SettingsState,
-    cw: u64,
-    pal: &Palette,
-) -> (Vec<Value>, Vec<Value>) {
-    let gen_col = if state.active_tab == SettingsTab::General {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let usr_col = if state.active_tab == SettingsTab::Users {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let net_col = if state.active_tab == SettingsTab::Network {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let wifi_col = if state.active_tab == SettingsTab::Wifi {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let switch_x = cw.saturating_sub(114);
-    let wifi_x = switch_x.saturating_sub(62);
-    let net_x = wifi_x.saturating_sub(76);
-    let users_x = net_x.saturating_sub(62);
-    let gen_x = users_x.saturating_sub(76);
-    let title = fit_line("RusticOS Settings", gen_x.saturating_sub(20));
-    let nodes = vec![
-        node(
-            NODE_HEADING,
-            "heading",
-            "Title",
-            "RusticOS Settings",
-            "",
-            false,
-            (14, 10, gen_x.saturating_sub(20), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_TAB_GENERAL,
-            "button",
-            "TabGeneral",
-            "General",
-            "",
-            false,
-            (gen_x, 7, 70, 24),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_TAB_USERS,
-            "button",
-            "TabUsers",
-            "Users",
-            "",
-            false,
-            (users_x, 7, 56, 24),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_TAB_NETWORK,
-            "button",
-            "TabNetwork",
-            "Network",
-            "",
-            false,
-            (net_x, 7, 70, 24),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_TAB_WIFI,
-            "button",
-            "TabWifi",
-            "Wi-Fi",
-            "",
-            false,
-            (wifi_x, 7, 56, 24),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_SWITCH_USER,
-            "button",
-            "SwitchUser",
-            "Switch User",
-            "",
-            false,
-            (switch_x, 7, 100, 24),
-            &["focus", "click"],
-            &[],
-        ),
-    ];
-    let cmds = vec![
-        cmd_text(14, 12, pal.text, &title),
-        cmd_rect("fill_rect", gen_x, 7, 70, 24, gen_col),
-        cmd_text(gen_x + 7, 12, pal.btn_text, "General"),
-        cmd_rect("fill_rect", users_x, 7, 56, 24, usr_col),
-        cmd_text(users_x + 8, 12, pal.btn_text, "Users"),
-        cmd_rect("fill_rect", net_x, 7, 70, 24, net_col),
-        cmd_text(net_x + 7, 12, pal.btn_text, "Network"),
-        cmd_rect("fill_rect", wifi_x, 7, 56, 24, wifi_col),
-        cmd_text(wifi_x + 8, 12, pal.btn_text, "Wi-Fi"),
-        cmd_rect("fill_rect", switch_x, 7, 100, 24, pal.warn),
-        cmd_text(switch_x + 6, 12, pal.btn_text, "Switch User"),
-    ];
-    (nodes, cmds)
-}
-
 fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4).max(500);
-    let ch = h.saturating_sub(28).max(420);
-    let card_w = cw.saturating_sub(28);
-    let pal = palette_for(&state.theme);
+    let (mut sb, pal, lay) = begin_settings_shell(state, w, h, "General");
+    let x = lay.main_x;
+    let cw = lay.main_w;
+    let inner_x = x + 12;
+    let inner_w = cw.saturating_sub(24);
 
+    // Card 1: Keyboard + Theme (y = 34..100).
+    sb.card(&pal, x, 34, cw, 66, 10);
     let keymap_text = format!(
         "Keyboard: {}   |   Theme: {}",
         state.keymap.to_ascii_uppercase(),
         state.theme.to_ascii_uppercase()
     );
+    sb.text_px(
+        inner_x,
+        40,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_line(&keymap_text, inner_w),
+    );
+    sb.push_node(
+        NODE_KEYMAP_LABEL,
+        "label",
+        "KeymapLabel",
+        &keymap_text,
+        "",
+        false,
+        (inner_x, 40, inner_w, 18),
+        &[],
+    );
+    let k_bw = (inner_w.saturating_sub(24)) / 4;
+    sb.button(
+        NODE_BTN_US,
+        "KeymapUS",
+        "US Layout",
+        choice_style(state.keymap == "us"),
+        inner_x,
+        64,
+        k_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_ES,
+        "KeymapES",
+        "ES ISO-ES",
+        choice_style(state.keymap == "es"),
+        inner_x + k_bw + 8,
+        64,
+        k_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_THEME_DARK,
+        "ThemeDark",
+        "Dark",
+        choice_style(state.theme == "dark"),
+        inner_x + 2 * (k_bw + 8),
+        64,
+        k_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_THEME_LIGHT,
+        "ThemeLight",
+        "Light",
+        choice_style(state.theme == "light"),
+        inner_x + 3 * (k_bw + 8),
+        64,
+        k_bw,
+        26,
+        &pal,
+    );
+
+    // Card 2: Timezone (y = 108..172).
+    sb.card(&pal, x, 108, cw, 64, 10);
     let tz_text = format!("Timezone (RTC Clock): {}", state.timezone);
+    sb.text_px(
+        inner_x,
+        114,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_line(&tz_text, inner_w),
+    );
+    let tz_bw = (inner_w.saturating_sub(24)) / 4;
+    sb.button(
+        NODE_BTN_TZ_UTC,
+        "TzUTC",
+        "UTC",
+        choice_style(state.timezone == "UTC"),
+        inner_x,
+        138,
+        tz_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_TZ_MADRID,
+        "TzMadrid",
+        "Madrid",
+        choice_style(state.timezone == "Europe/Madrid"),
+        inner_x + tz_bw + 8,
+        138,
+        tz_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_TZ_NY,
+        "TzNewYork",
+        "New York",
+        choice_style(state.timezone == "America/New_York"),
+        inner_x + 2 * (tz_bw + 8),
+        138,
+        tz_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_TZ_TOKYO,
+        "TzTokyo",
+        "Tokyo",
+        choice_style(state.timezone == "Asia/Tokyo"),
+        inner_x + 3 * (tz_bw + 8),
+        138,
+        tz_bw,
+        26,
+        &pal,
+    );
+
+    // Card 3: Audio Mixer (y = 180..244).
+    sb.card(&pal, x, 180, cw, 64, 10);
     let audio_text = if state.audio_available {
         format!(
             "Audio Mixer: Volume {}% | Tones played: {}",
@@ -208,29 +459,147 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     } else {
         String::from("Audio Mixer: Audio device unavailable")
     };
+    sb.text_px(
+        inner_x,
+        186,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_line(&audio_text, inner_w),
+    );
+    sb.push_node(
+        NODE_AUDIO_LABEL,
+        "label",
+        "AudioLabel",
+        &audio_text,
+        "",
+        false,
+        (inner_x, 186, inner_w, 18),
+        &[],
+    );
+    sb.button(
+        NODE_BTN_VOL_DOWN,
+        "VolDown",
+        "Vol -",
+        ButtonStyle::Secondary,
+        inner_x,
+        210,
+        82,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_VOL_UP,
+        "VolUp",
+        "Vol +",
+        ButtonStyle::Secondary,
+        inner_x + 90,
+        210,
+        82,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_TONE,
+        "TestTone",
+        "Test Tone",
+        ButtonStyle::Primary,
+        inner_x + 180,
+        210,
+        112,
+        26,
+        &pal,
+    );
+
+    // Card 4: Encrypted Vault (y = 252..318).
+    sb.card(&pal, x, 252, cw, 66, 10);
     let vault_text = if state.vault_unlocked {
         String::from("Encrypted Vault (/vault): UNLOCKED")
     } else {
         String::from("Encrypted Vault (/vault): LOCKED")
     };
-    let acct_text = format!(
-        "Account: {} ({}) — Update Shadow Password:",
-        state.username, state.home
+    sb.text_px(
+        inner_x,
+        258,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        if state.vault_unlocked {
+            pal.success
+        } else {
+            pal.text_primary
+        },
+        &fit_line(&vault_text, inner_w),
     );
-    let disp_text = format!(
-        "Display: {}x{} @ {}Hz ({} | VirGL: {})",
-        state.display_width,
-        state.display_height,
-        state.display_vsync_hz,
-        state.display_backend,
-        if state.display_virgl { "3D" } else { "2D" }
+    sb.push_node(
+        NODE_VAULT_LABEL,
+        "label",
+        "VaultLabel",
+        &vault_text,
+        "",
+        false,
+        (inner_x, 258, inner_w, 18),
+        &[],
     );
-
     let masked_vault = if state.passphrase.is_empty() {
         String::from("(vault passphrase)")
     } else {
         "*".repeat(state.passphrase.len().min(24))
     };
+    let v_btn_w = 94u64;
+    let v_in_w = inner_w.saturating_sub(v_btn_w * 2 + 16).max(140);
+    draw_input(
+        &mut sb,
+        &pal,
+        NODE_VAULT_INPUT,
+        "VaultPassphrase",
+        "text_input",
+        "",
+        &state.passphrase,
+        &masked_vault,
+        state.passphrase.is_empty(),
+        state.focused_input == NODE_VAULT_INPUT,
+        (inner_x, 282, v_in_w, 26),
+    );
+    sb.button(
+        NODE_BTN_VAULT_UNLOCK,
+        "UnlockVault",
+        "Unlock",
+        ButtonStyle::Success,
+        inner_x + v_in_w + 8,
+        282,
+        v_btn_w,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_VAULT_LOCK,
+        "LockVault",
+        "Lock",
+        ButtonStyle::Warning,
+        inner_x + v_in_w + v_btn_w + 16,
+        282,
+        v_btn_w,
+        26,
+        &pal,
+    );
+
+    // Card 5: Account Shadow Password (y = 326..394).
+    sb.card(&pal, x, 326, cw, 68, 10);
+    let acct_text = format!(
+        "Account: {} ({}) — Update Shadow Password:",
+        state.username, state.home
+    );
+    sb.text_px(
+        inner_x,
+        332,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_line(&acct_text, inner_w),
+    );
     let masked_old = if state.old_pass.is_empty() {
         String::from("(current pass)")
     } else {
@@ -241,605 +610,109 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     } else {
         "*".repeat(state.new_pass.len().min(18))
     };
-
-    let (hdr_nodes, hdr_cmds) = header_nodes_and_cmds(state, cw, &pal);
-    let mut nodes = vec![node(
-        NODE_WINDOW,
-        "window",
-        "Settings",
+    let pw_btn_w = 116u64;
+    let pw_in_w = (inner_w.saturating_sub(pw_btn_w + 16)) / 2;
+    draw_input(
+        &mut sb,
+        &pal,
+        NODE_OLD_PASS_INPUT,
+        "OldPassInput",
+        "text_input",
         "",
+        &state.old_pass,
+        &masked_old,
+        state.old_pass.is_empty(),
+        state.focused_input == NODE_OLD_PASS_INPUT,
+        (inner_x, 358, pw_in_w, 26),
+    );
+    draw_input(
+        &mut sb,
+        &pal,
+        NODE_NEW_PASS_INPUT,
+        "NewPassInput",
+        "text_input",
+        "",
+        &state.new_pass,
+        &masked_new,
+        state.new_pass.is_empty(),
+        state.focused_input == NODE_NEW_PASS_INPUT,
+        (inner_x + pw_in_w + 8, 358, pw_in_w, 26),
+    );
+    sb.button(
+        NODE_BTN_PASSWD,
+        "UpdatePassword",
+        "Save Pass",
+        ButtonStyle::Primary,
+        inner_x + 2 * pw_in_w + 16,
+        358,
+        pw_btn_w,
+        26,
+        &pal,
+    );
+
+    // Card 6: Display Resolution & GPU (y = 402..468).
+    sb.card(&pal, x, 402, cw, 66, 10);
+    let disp_text = format!(
+        "Display: {}x{} @ {}Hz ({} | VirGL: {})",
+        state.display_width,
+        state.display_height,
+        state.display_vsync_hz,
+        state.display_backend,
+        if state.display_virgl { "3D" } else { "2D" }
+    );
+    sb.text_px(
+        inner_x,
+        408,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_line(&disp_text, inner_w),
+    );
+    sb.push_node(
+        NODE_DISPLAY_LABEL,
+        "label",
+        "DisplayLabel",
+        &disp_text,
         "",
         false,
-        (0, 0, cw, ch),
+        (inner_x, 408, inner_w, 18),
         &[],
-        &[
-            NODE_HEADING,
-            NODE_TAB_GENERAL,
-            NODE_TAB_USERS,
-            NODE_TAB_NETWORK,
-            NODE_TAB_WIFI,
-            NODE_BTN_SWITCH_USER,
-            NODE_KEYMAP_LABEL,
-            NODE_BTN_US,
-            NODE_BTN_ES,
-            NODE_BTN_THEME_DARK,
-            NODE_BTN_THEME_LIGHT,
-            NODE_BTN_TZ_UTC,
-            NODE_BTN_TZ_MADRID,
-            NODE_BTN_TZ_NY,
-            NODE_BTN_TZ_TOKYO,
-            NODE_AUDIO_LABEL,
-            NODE_BTN_VOL_DOWN,
-            NODE_BTN_VOL_UP,
-            NODE_BTN_TONE,
-            NODE_VAULT_LABEL,
-            NODE_VAULT_INPUT,
-            NODE_BTN_VAULT_UNLOCK,
-            NODE_BTN_VAULT_LOCK,
-            NODE_OLD_PASS_INPUT,
-            NODE_NEW_PASS_INPUT,
-            NODE_BTN_PASSWD,
-            NODE_DISPLAY_LABEL,
-            NODE_BTN_DISP_1024,
-            NODE_BTN_DISP_1280,
-            NODE_BTN_DISP_1920,
-            NODE_STATUS,
-            NODE_BTN_CLOSE,
-        ],
-    )];
-    nodes.extend(hdr_nodes);
-    nodes.extend(vec![
-        // Card 1: Keyboard + Theme
-        node(
-            NODE_KEYMAP_LABEL,
-            "label",
-            "KeymapLabel",
-            &keymap_text,
-            "",
-            false,
-            (22, 42, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_BTN_US,
-            "button",
-            "KeymapUS",
-            "US Layout",
-            "",
-            false,
-            (22, 66, 98, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_ES,
-            "button",
-            "KeymapES",
-            "ES ISO-ES",
-            "",
-            false,
-            (128, 66, 102, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_THEME_DARK,
-            "button",
-            "ThemeDark",
-            "Dark Theme",
-            "",
-            false,
-            (256, 66, 104, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_THEME_LIGHT,
-            "button",
-            "ThemeLight",
-            "Light Theme",
-            "",
-            false,
-            (368, 66, 112, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        // Card 2: Timezone
-        node(
-            NODE_BTN_TZ_UTC,
-            "button",
-            "TzUTC",
-            "UTC",
-            "",
-            false,
-            (22, 136, 74, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_TZ_MADRID,
-            "button",
-            "TzMadrid",
-            "Madrid (+1)",
-            "",
-            false,
-            (104, 136, 112, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_TZ_NY,
-            "button",
-            "TzNewYork",
-            "New York (-5)",
-            "",
-            false,
-            (224, 136, 128, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_TZ_TOKYO,
-            "button",
-            "TzTokyo",
-            "Tokyo (+9)",
-            "",
-            false,
-            (360, 136, 108, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        // Card 3: Audio
-        node(
-            NODE_AUDIO_LABEL,
-            "label",
-            "AudioLabel",
-            &audio_text,
-            "",
-            false,
-            (22, 182, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_BTN_VOL_DOWN,
-            "button",
-            "VolDown",
-            "Vol -",
-            "",
-            false,
-            (22, 206, 76, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_VOL_UP,
-            "button",
-            "VolUp",
-            "Vol +",
-            "",
-            false,
-            (106, 206, 76, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_TONE,
-            "button",
-            "TestTone",
-            "Test Tone",
-            "",
-            false,
-            (190, 206, 108, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        // Card 4: Vault
-        node(
-            NODE_VAULT_LABEL,
-            "label",
-            "VaultLabel",
-            &vault_text,
-            "",
-            false,
-            (22, 252, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_VAULT_INPUT,
-            "text_input",
-            "VaultPassphrase",
-            "",
-            &state.passphrase,
-            state.focused_input == NODE_VAULT_INPUT,
-            (22, 276, card_w.saturating_sub(260).max(160), 26),
-            &["focus", "set_value", "submit"],
-            &[],
-        ),
-        node(
-            NODE_BTN_VAULT_UNLOCK,
-            "button",
-            "UnlockVault",
-            "Unlock",
-            "",
-            false,
-            (cw.saturating_sub(246), 276, 108, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_VAULT_LOCK,
-            "button",
-            "LockVault",
-            "Lock Vault",
-            "",
-            false,
-            (cw.saturating_sub(130), 276, 106, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        // Card 5: Account Password
-        node(
-            NODE_OLD_PASS_INPUT,
-            "text_input",
-            "OldPassInput",
-            "",
-            &state.old_pass,
-            state.focused_input == NODE_OLD_PASS_INPUT,
-            (22, 356, 174, 26),
-            &["focus", "set_value", "submit"],
-            &[],
-        ),
-        node(
-            NODE_NEW_PASS_INPUT,
-            "text_input",
-            "NewPassInput",
-            "",
-            &state.new_pass,
-            state.focused_input == NODE_NEW_PASS_INPUT,
-            (204, 356, 174, 26),
-            &["focus", "set_value", "submit"],
-            &[],
-        ),
-        node(
-            NODE_BTN_PASSWD,
-            "button",
-            "UpdatePassword",
-            "Update Password",
-            "",
-            false,
-            (386, 356, 148, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        // Card 6: Display Resolution & GPU
-        node(
-            NODE_DISPLAY_LABEL,
-            "label",
-            "DisplayLabel",
-            &disp_text,
-            "",
-            false,
-            (22, 404, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_BTN_DISP_1024,
-            "button",
-            "Disp1024",
-            "1024x768",
-            "",
-            false,
-            (22, 428, 104, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_DISP_1280,
-            "button",
-            "Disp1280",
-            "1280x800",
-            "",
-            false,
-            (134, 428, 104, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_DISP_1920,
-            "button",
-            "Disp1920",
-            "1920x1080",
-            "",
-            false,
-            (246, 428, 112, 26),
-            &["focus", "click"],
-            &[],
-        ),
-        // Footer
-        node(
-            NODE_STATUS,
-            "label",
-            "Status",
-            &state.status_line,
-            "",
-            false,
-            (14, ch.saturating_sub(36), card_w.saturating_sub(100), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_BTN_CLOSE,
-            "button",
-            "Close",
-            "Close",
-            "",
-            false,
-            (cw.saturating_sub(102), ch.saturating_sub(40), 88, 28),
-            &["focus", "click"],
-            &[],
-        ),
-    ]);
+    );
+    let d_bw = (inner_w.saturating_sub(16)) / 3;
+    sb.button(
+        NODE_BTN_DISP_1024,
+        "Disp1024",
+        "1024x768",
+        choice_style(state.display_width == 1024 && state.display_height == 768),
+        inner_x,
+        434,
+        d_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_DISP_1280,
+        "Disp1280",
+        "1280x800",
+        choice_style(state.display_width == 1280 && state.display_height == 800),
+        inner_x + d_bw + 8,
+        434,
+        d_bw,
+        26,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_DISP_1920,
+        "Disp1920",
+        "1920x1080",
+        choice_style(state.display_width == 1920 && state.display_height == 1080),
+        inner_x + 2 * (d_bw + 8),
+        434,
+        d_bw,
+        26,
+        &pal,
+    );
 
-    let us_col = if state.keymap == "us" {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let es_col = if state.keymap == "es" {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let dark_col = if state.theme == "dark" {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let light_col = if state.theme == "light" {
-        pal.green
-    } else {
-        pal.accent
-    };
-    let tz_col = |id: &str| {
-        if state.timezone == id {
-            pal.green
-        } else {
-            pal.accent
-        }
-    };
-    let disp_col = |dw: u64, dh: u64| {
-        if state.display_width == dw && state.display_height == dh {
-            pal.green
-        } else {
-            pal.accent
-        }
-    };
-
-    let vault_in_w = card_w.saturating_sub(260).max(160);
-    let footer_y = ch.saturating_sub(40);
-
-    let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
-    cmds.extend(hdr_cmds);
-    cmds.extend(vec![
-        // Card 1: Keyboard + Theme
-        cmd_rect("fill_rect", 14, 36, card_w, 64, pal.card),
-        cmd_rect("border", 14, 36, card_w, 64, pal.border),
-        cmd_text(22, 42, pal.text, &keymap_text),
-        cmd_rect("fill_rect", 22, 66, 98, 26, us_col),
-        cmd_text(32, 72, pal.btn_text, "US Layout"),
-        cmd_rect("fill_rect", 128, 66, 102, 26, es_col),
-        cmd_text(138, 72, pal.btn_text, "ES ISO-ES"),
-        cmd_rect("fill_rect", 256, 66, 104, 26, dark_col),
-        cmd_text(266, 72, pal.btn_text, "Dark Theme"),
-        cmd_rect("fill_rect", 368, 66, 112, 26, light_col),
-        cmd_text(378, 72, pal.btn_text, "Light Theme"),
-        // Card 2: Timezone
-        cmd_rect("fill_rect", 14, 108, card_w, 62, pal.card),
-        cmd_rect("border", 14, 108, card_w, 62, pal.border),
-        cmd_text(22, 114, pal.text, &tz_text),
-        cmd_rect("fill_rect", 22, 136, 74, 26, tz_col("UTC")),
-        cmd_text(44, 142, pal.btn_text, "UTC"),
-        cmd_rect("fill_rect", 104, 136, 112, 26, tz_col("Europe/Madrid")),
-        cmd_text(114, 142, pal.btn_text, "Madrid (+1)"),
-        cmd_rect("fill_rect", 224, 136, 128, 26, tz_col("America/New_York")),
-        cmd_text(234, 142, pal.btn_text, "New York (-5)"),
-        cmd_rect("fill_rect", 360, 136, 108, 26, tz_col("Asia/Tokyo")),
-        cmd_text(370, 142, pal.btn_text, "Tokyo (+9)"),
-        // Card 3: Audio
-        cmd_rect("fill_rect", 14, 176, card_w, 64, pal.card),
-        cmd_rect("border", 14, 176, card_w, 64, pal.border),
-        cmd_text(22, 182, pal.text, &audio_text),
-        cmd_rect("fill_rect", 22, 206, 76, 26, pal.accent),
-        cmd_text(40, 212, pal.btn_text, "Vol -"),
-        cmd_rect("fill_rect", 106, 206, 76, 26, pal.accent),
-        cmd_text(124, 212, pal.btn_text, "Vol +"),
-        cmd_rect("fill_rect", 190, 206, 108, 26, pal.green),
-        cmd_text(204, 212, pal.btn_text, "Test Tone"),
-        // Card 4: Vault
-        cmd_rect("fill_rect", 14, 246, card_w, 66, pal.card),
-        cmd_rect("border", 14, 246, card_w, 66, pal.border),
-        cmd_text(22, 252, pal.text, &vault_text),
-        cmd_rect("fill_rect", 22, 276, vault_in_w, 26, pal.input),
-        cmd_rect(
-            "border",
-            22,
-            276,
-            vault_in_w,
-            26,
-            if state.focused_input == NODE_VAULT_INPUT {
-                pal.accent
-            } else {
-                pal.border
-            },
-        ),
-        cmd_text(
-            30,
-            282,
-            if state.passphrase.is_empty() {
-                pal.muted
-            } else {
-                pal.text
-            },
-            &fit_line(&masked_vault, vault_in_w.saturating_sub(16)),
-        ),
-        cmd_rect("fill_rect", cw.saturating_sub(246), 276, 108, 26, pal.green),
-        cmd_text(cw.saturating_sub(222), 282, pal.btn_text, "Unlock"),
-        cmd_rect("fill_rect", cw.saturating_sub(130), 276, 106, 26, pal.warn),
-        cmd_text(cw.saturating_sub(118), 282, pal.btn_text, "Lock Vault"),
-        // Card 5: Account & Shadow Password
-        cmd_rect("fill_rect", 14, 320, card_w, 72, pal.card),
-        cmd_rect("border", 14, 320, card_w, 72, pal.border),
-        cmd_text(
-            22,
-            330,
-            pal.text,
-            &fit_line(&acct_text, card_w.saturating_sub(16)),
-        ),
-        cmd_rect("fill_rect", 22, 356, 174, 26, pal.input),
-        cmd_rect(
-            "border",
-            22,
-            356,
-            174,
-            26,
-            if state.focused_input == NODE_OLD_PASS_INPUT {
-                pal.accent
-            } else {
-                pal.border
-            },
-        ),
-        cmd_text(
-            30,
-            362,
-            if state.old_pass.is_empty() {
-                pal.muted
-            } else {
-                pal.text
-            },
-            &fit_line(&masked_old, 158),
-        ),
-        cmd_rect("fill_rect", 204, 356, 174, 26, pal.input),
-        cmd_rect(
-            "border",
-            204,
-            356,
-            174,
-            26,
-            if state.focused_input == NODE_NEW_PASS_INPUT {
-                pal.accent
-            } else {
-                pal.border
-            },
-        ),
-        cmd_text(
-            212,
-            362,
-            if state.new_pass.is_empty() {
-                pal.muted
-            } else {
-                pal.text
-            },
-            &fit_line(&masked_new, 158),
-        ),
-        cmd_rect("fill_rect", 386, 356, 148, 26, pal.green),
-        cmd_text(398, 362, pal.btn_text, "Update Password"),
-        // Card 6: Display Resolution & GPU
-        cmd_rect("fill_rect", 14, 398, card_w, 64, pal.card),
-        cmd_rect("border", 14, 398, card_w, 64, pal.border),
-        cmd_text(
-            22,
-            404,
-            pal.text,
-            &fit_line(&disp_text, card_w.saturating_sub(16)),
-        ),
-        cmd_rect("fill_rect", 22, 428, 104, 26, disp_col(1024, 768)),
-        cmd_text(36, 434, pal.btn_text, "1024x768"),
-        cmd_rect("fill_rect", 134, 428, 104, 26, disp_col(1280, 800)),
-        cmd_text(148, 434, pal.btn_text, "1280x800"),
-        cmd_rect("fill_rect", 246, 428, 112, 26, disp_col(1920, 1080)),
-        cmd_text(260, 434, pal.btn_text, "1920x1080"),
-        // Footer
-        cmd_text(
-            14,
-            footer_y + 6,
-            pal.muted,
-            &fit_line(&state.status_line, card_w.saturating_sub(100)),
-        ),
-        cmd_rect(
-            "fill_rect",
-            cw.saturating_sub(102),
-            footer_y,
-            88,
-            28,
-            pal.danger,
-        ),
-        cmd_text(cw.saturating_sub(78), footer_y + 6, pal.btn_text, "Close"),
-    ]);
-
-    (nodes, cmds)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    value: &str,
-    focused: bool,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: &[u64],
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::from(value))),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(focused)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (
-            String::from("children"),
-            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
-        ),
-    ])
-}
-
-pub(super) fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-pub(super) fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(color)),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
+    finish_settings_shell(sb, &pal, &lay, state)
 }

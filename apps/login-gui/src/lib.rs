@@ -55,6 +55,10 @@ mod guest {
                 thread::yield_now();
             }
         }
+
+        fn wall_secs(&self) -> u64 {
+            rustic_sdk::time::wall_secs()
+        }
     }
 
     pub fn run(rbus_ep: u64, arg_vmo_handle: u64, arg_len: u64) -> u64 {

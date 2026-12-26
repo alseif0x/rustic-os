@@ -8,7 +8,13 @@
 //! over scoped `RBus`.
 
 use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::{
+    rbus::{CallRequest, CallResponse, RBusError, Value},
+    ui_kit::{
+        AccentKind, ShellThemeSnapshot, WIN_FLAG_CENTERED, open_window_request, parse_shell_config,
+        query_shell_config_request,
+    },
+};
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -83,10 +89,28 @@ pub const NODE_BT_ROW_BASE: u64 = 96;
 pub const MAX_VISIBLE_BT_DEVICES: usize = 3;
 pub const NODE_SSH_STATUS: u64 = 100;
 pub const NODE_BTN_SSH_TOGGLE: u64 = 101;
+pub const NODE_TAB_APPEARANCE: u64 = 110;
+pub const NODE_BTN_ACCENT_COPPER: u64 = 111;
+pub const NODE_BTN_ACCENT_AZURE: u64 = 112;
+pub const NODE_BTN_ACCENT_EMERALD: u64 = 113;
+pub const NODE_BTN_ACCENT_AMETHYST: u64 = 114;
+pub const NODE_BTN_ACCENT_GRAPHITE: u64 = 115;
+pub const NODE_BTN_WP_EMBER: u64 = 116;
+pub const NODE_BTN_WP_FJORD: u64 = 117;
+pub const NODE_BTN_WP_ALABASTER: u64 = 118;
+pub const NODE_BTN_WP_CARBON: u64 = 119;
+pub const NODE_BTN_LAYOUT_DOCK: u64 = 120;
+pub const NODE_BTN_LAYOUT_TASKBAR: u64 = 121;
+pub const NODE_BTN_TOPBAR_ADAPTIVE: u64 = 122;
+pub const NODE_BTN_TOPBAR_DOCKED: u64 = 123;
+pub const NODE_BTN_TOPBAR_FLOATING: u64 = 124;
+pub const NODE_BTN_CTRL_RIGHT: u64 = 125;
+pub const NODE_BTN_CTRL_LEFT: u64 = 126;
 pub const MAX_VISIBLE_NET_RULES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
+    Appearance,
     General,
     Users,
     Network,
@@ -120,6 +144,7 @@ pub struct UserAccount {
 
 mod actions;
 mod scene;
+mod scene_appearance;
 mod scene_tabs;
 mod scene_wifi;
 #[cfg(test)]
@@ -128,7 +153,8 @@ mod tests;
 use actions::{
     add_net_rule, apply_static_net, bt_disconnect, bt_pair, bt_scan, clear_net_rules, create_user,
     delete_selected_user, eject_usb, lock_vault, logout_session, play_test_tone, renew_dhcp_net,
-    set_display_mode, set_keymap, set_net_profile, set_theme, set_timezone, set_volume,
+    set_display_mode, set_keymap, set_net_profile, set_shell_accent, set_shell_controls,
+    set_shell_layout, set_shell_topbar, set_shell_wallpaper, set_theme, set_timezone, set_volume,
     sync_ntp_clock, toggle_ssh, unlock_vault, update_password, wifi_connect, wifi_disconnect,
     wifi_scan,
 };
@@ -148,8 +174,8 @@ impl Default for SettingsConfig {
         Self {
             x: 112,
             y: 44,
-            w: 600,
-            h: 548,
+            w: 800,
+            h: 588,
             max_idle_polls: 0,
         }
     }
@@ -165,8 +191,8 @@ impl SettingsConfig {
                 match k {
                     "win_x" => cfg.x = n,
                     "win_y" => cfg.y = n,
-                    "win_w" => cfg.w = n.clamp(500, 1024),
-                    "win_h" => cfg.h = n.clamp(440, 740),
+                    "win_w" => cfg.w = n.clamp(560, 1920),
+                    "win_h" => cfg.h = n.clamp(460, 1200),
                     "max_polls" => cfg.max_idle_polls = n,
                     _ => {}
                 }
@@ -186,6 +212,7 @@ pub struct SettingsState {
     pub active_tab: SettingsTab,
     pub keymap: String,
     pub theme: String,
+    pub shell_theme: ShellThemeSnapshot,
     pub timezone: String,
     pub username: String,
     pub role: String,
@@ -276,6 +303,7 @@ impl Default for SettingsState {
             active_tab: SettingsTab::General,
             keymap: String::from("us"),
             theme: String::from("dark"),
+            shell_theme: ShellThemeSnapshot::default(),
             timezone: String::from("UTC"),
             username: String::from("user"),
             role: String::from("admin"),
@@ -434,6 +462,7 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             state.usb_mounted = u;
         }
     }
+    refresh_shell_config(bus, state);
     refresh_users(bus, state);
     if let Ok(resp) = bus.call(&rbus_req("audio", "info", "service:audio", Vec::new()))
         && resp.status.is_ok()
@@ -838,6 +867,43 @@ pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
 }
 
+pub fn refresh_shell_config(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let mut snap = ShellThemeSnapshot::default();
+    let mut theme_from_shell = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        snap = parse_shell_config(&resp.payload);
+        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
+            theme_from_shell = true;
+        }
+        if let Some(layout) = resp.payload.get("layout").and_then(Value::as_str) {
+            snap.layout_mode = String::from(layout);
+        }
+        if let Some(topbar) = resp.payload.get("topbar").and_then(Value::as_str) {
+            snap.top_bar_mode = String::from(topbar);
+        }
+        if let Some(ctrl) = resp.payload.get("controls").and_then(Value::as_str) {
+            snap.controls_side = String::from(ctrl);
+        }
+    }
+    if !theme_from_shell {
+        if let Ok(resp) = bus.call(&rbus_req("ui", "theme", "service:ui", Vec::new()))
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            state.theme = String::from(t);
+            snap.dark = !t.eq_ignore_ascii_case("light");
+        } else {
+            snap.dark = !state.theme.eq_ignore_ascii_case("light");
+        }
+    } else {
+        state.theme = String::from(if snap.dark { "dark" } else { "light" });
+    }
+    state.shell_theme = snap;
+}
+
 pub fn refresh_users(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     let Ok(resp) = bus.call(&rbus_req("session", "users", "service:session", Vec::new())) else {
         return;
@@ -883,20 +949,13 @@ pub fn refresh_users(bus: &mut impl SettingsBus, state: &mut SettingsState) {
 
 pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &'static str> {
     let open = bus
-        .call(&rbus_req(
-            "ui",
-            "open",
-            "service:ui",
-            vec![
-                (
-                    String::from("title"),
-                    Value::Str(String::from("RusticOS Settings")),
-                ),
-                (String::from("x"), Value::U64(cfg.x)),
-                (String::from("y"), Value::U64(cfg.y)),
-                (String::from("w"), Value::U64(cfg.w)),
-                (String::from("h"), Value::U64(cfg.h)),
-            ],
+        .call(&open_window_request(
+            "RusticOS Settings",
+            cfg.x,
+            cfg.y,
+            cfg.w,
+            cfg.h,
+            WIN_FLAG_CENTERED,
         ))
         .map_err(|_| "open_failed")?;
     if open.status.is_err() {
@@ -974,10 +1033,46 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     if let Some((rw, rh)) = arg.split_once('x')
                         && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                     {
-                        w = nw.clamp(500, 1024);
-                        h = nh.clamp(440, 740);
+                        w = nw.clamp(560, 1920);
+                        h = nh.clamp(460, 1200);
                     }
                 }
+                (NODE_TAB_APPEARANCE, "click") => {
+                    state.active_tab = SettingsTab::Appearance;
+                    refresh_shell_config(bus, &mut state);
+                }
+                (NODE_BTN_ACCENT_COPPER, "click") => {
+                    set_shell_accent(bus, &mut state, AccentKind::Copper);
+                }
+                (NODE_BTN_ACCENT_AZURE, "click") => {
+                    set_shell_accent(bus, &mut state, AccentKind::Azure);
+                }
+                (NODE_BTN_ACCENT_EMERALD, "click") => {
+                    set_shell_accent(bus, &mut state, AccentKind::Emerald);
+                }
+                (NODE_BTN_ACCENT_AMETHYST, "click") => {
+                    set_shell_accent(bus, &mut state, AccentKind::Amethyst);
+                }
+                (NODE_BTN_ACCENT_GRAPHITE, "click") => {
+                    set_shell_accent(bus, &mut state, AccentKind::Graphite);
+                }
+                (NODE_BTN_WP_EMBER, "click") => set_shell_wallpaper(bus, &mut state, "ember"),
+                (NODE_BTN_WP_FJORD, "click") => set_shell_wallpaper(bus, &mut state, "fjord"),
+                (NODE_BTN_WP_ALABASTER, "click") => {
+                    set_shell_wallpaper(bus, &mut state, "alabaster");
+                }
+                (NODE_BTN_WP_CARBON, "click") => set_shell_wallpaper(bus, &mut state, "carbon"),
+                (NODE_BTN_LAYOUT_DOCK, "click") => set_shell_layout(bus, &mut state, "dock"),
+                (NODE_BTN_LAYOUT_TASKBAR, "click") => set_shell_layout(bus, &mut state, "taskbar"),
+                (NODE_BTN_TOPBAR_ADAPTIVE, "click") => {
+                    set_shell_topbar(bus, &mut state, "adaptive");
+                }
+                (NODE_BTN_TOPBAR_DOCKED, "click") => set_shell_topbar(bus, &mut state, "docked"),
+                (NODE_BTN_TOPBAR_FLOATING, "click") => {
+                    set_shell_topbar(bus, &mut state, "floating");
+                }
+                (NODE_BTN_CTRL_RIGHT, "click") => set_shell_controls(bus, &mut state, "right"),
+                (NODE_BTN_CTRL_LEFT, "click") => set_shell_controls(bus, &mut state, "left"),
                 (NODE_BTN_US, "click") => set_keymap(bus, &mut state, "us"),
                 (NODE_BTN_ES, "click") => set_keymap(bus, &mut state, "es"),
                 (NODE_BTN_THEME_DARK, "click") => set_theme(bus, &mut state, "dark"),

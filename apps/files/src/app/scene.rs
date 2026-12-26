@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Split-pane semantic scene builder and 2D draw-command encoder for RusticOS Files.
+//! Aurora Forge v5 semantic scene builder and 2D draw-command encoder for RusticOS Files.
 
 use alloc::format;
 use alloc::string::String;
@@ -7,21 +7,30 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{RBusError, Value};
+use rustic_sdk::ui_kit::{
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SHADOW_FLOATING, SceneBuilder, ThemePalette,
+    WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+};
 
-use super::paths::{file_badge_color, is_tar_gz_path, truncate_chars};
+use super::paths::{file_badge_color, file_icon_id, is_tar_gz_path, truncate_chars};
 use super::*;
 
 impl FilesState {
-    /// Encodes the split-pane file manager semantic tree and draw commands for `ui.set_scene`.
+    /// Encodes the Aurora Forge v5 file manager semantic tree and draw commands for `ui.set_scene`.
     pub fn encode_scene(&self) -> (Vec<Value>, Vec<Value>) {
+        let pal = self.theme.palette();
+        let cw = u64::from(self.client_w);
+        let ch = u64::from(self.client_h);
+        let sidebar_w = u64::from(self.sidebar_width());
         let (split_y, left_w, right_x, right_w) = self.split_metrics();
-        let pane_h = split_y.saturating_sub(38).max(40);
-        let bottom_y = split_y.saturating_add(6);
-        let bottom_w = self.client_w.saturating_sub(12).max(80);
-        let bottom_h = self
-            .client_h
-            .saturating_sub(bottom_y.saturating_add(6))
-            .max(48);
+
+        let main_x = sidebar_w + 10;
+        let main_w = cw.saturating_sub(sidebar_w + 20).max(120);
+        let tb_h = u64::from(TOOLBAR_HEIGHT);
+        let pane_y = tb_h + 10;
+        let pane_h = u64::from(split_y).saturating_sub(pane_y).max(48);
+        let bottom_y = u64::from(split_y) + 10;
+        let bottom_h = ch.saturating_sub(bottom_y + 10).max(52);
 
         let max_vis = self.max_visible_entries();
         let dir_scroll = self
@@ -31,171 +40,322 @@ impl FilesState {
         let visible_preview = self.preview_lines.len().min(MAX_PREVIEW_LINES);
         let snaps = self.visible_snapshots();
 
-        let mut child_ids = Vec::with_capacity(8 + visible_entries + visible_preview + snaps.len());
-        child_ids.push(Value::U64(NODE_UP));
-        child_ids.push(Value::U64(NODE_REFRESH));
-        child_ids.push(Value::U64(NODE_SNAP_CREATE));
-        child_ids.push(Value::U64(NODE_HOME));
-        child_ids.push(Value::U64(NODE_USB));
-        child_ids.push(Value::U64(NODE_PATH));
-        child_ids.push(Value::U64(NODE_PREVIEW_TITLE));
-        if self.preview_path.is_some() {
-            child_ids.push(Value::U64(NODE_OPEN_FILE));
-        }
-        for slot in 0..visible_entries {
-            child_ids.push(Value::U64(NODE_ENTRY_BASE + (dir_scroll + slot) as u64));
-        }
-        for idx in 0..visible_preview {
-            child_ids.push(Value::U64(NODE_PREVIEW_BASE + idx as u64));
-        }
-        child_ids.push(Value::U64(NODE_STATUS));
-        for idx in 0..snaps.len() {
-            child_ids.push(Value::U64(NODE_SNAP_BASE + idx as u64));
-        }
-        if self.context_menu.is_some() {
-            child_ids.push(Value::U64(NODE_CTX_OPEN));
-            child_ids.push(Value::U64(NODE_CTX_COPY_PATH));
-            child_ids.push(Value::U64(NODE_CTX_DUPLICATE));
-            child_ids.push(Value::U64(NODE_CTX_ARCHIVE));
-            child_ids.push(Value::U64(NODE_CTX_DELETE));
+        let mut sb = SceneBuilder::new();
+        sb.window_bg(&pal, cw, ch);
+
+        // Translucent-feel Places sidebar (164px wide on desktop/split panes).
+        self.render_sidebar(&mut sb, &pal, sidebar_w, ch, snaps.len());
+
+        // Top rounded toolbar with Up, Refresh, + Snap copper pill, and breadcrumb path bar.
+        self.render_toolbar(&mut sb, &pal, sidebar_w, cw, tb_h);
+
+        // Center-left rounded file list card with vector file icons and subtle alternating rows.
+        self.render_file_list(
+            &mut sb,
+            &pal,
+            main_x,
+            pane_y,
+            u64::from(left_w),
+            pane_h,
+            dir_scroll,
+            visible_entries,
+            max_vis,
+        );
+
+        // Right elevated preview card.
+        self.render_preview_pane(
+            &mut sb,
+            &pal,
+            u64::from(right_x),
+            pane_y,
+            u64::from(right_w),
+            pane_h,
+            visible_preview,
+        );
+
+        // Bottom RusticFS CoW snapshot status strip.
+        self.render_cow_strip(&mut sb, &pal, main_x, bottom_y, main_w, bottom_h, snaps);
+
+        // Optional floating right-click context menu.
+        if let Some(menu) = self.context_menu {
+            self.render_context_menu(&mut sb, &pal, menu);
         }
 
-        let mut nodes = Vec::with_capacity(child_ids.len() + 1);
-        let mut cmds =
-            Vec::with_capacity(24 + visible_entries * 3 + visible_preview + snaps.len() * 3);
+        sb.finish(&self.title, cw, ch)
+    }
 
-        // Root document node.
-        nodes.push(semantic_node(
-            0,
-            "document",
-            &self.title,
-            "",
-            (0, 0, u64::from(self.client_w), u64::from(self.client_h)),
-            &[],
-            child_ids,
-        ));
+    fn render_sidebar(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        sidebar_w: u64,
+        ch: u64,
+        snap_count: usize,
+    ) {
+        if sidebar_w == 0 {
+            // Preserve Places semantic buttons in ultra-narrow windows.
+            sb.push_node(
+                NODE_HOME,
+                "button",
+                "home",
+                "Home",
+                "",
+                false,
+                (0, 0, 1, 1),
+                &["focus", "click"],
+            );
+            sb.push_node(
+                NODE_USB,
+                "button",
+                "usb",
+                "USB",
+                "",
+                false,
+                (0, 0, 1, 1),
+                &["focus", "click"],
+            );
+            return;
+        }
+        sb.sidebar(pal, sidebar_w, ch);
+        let item_w = sidebar_w.saturating_sub(20);
+        sb.text_px(
+            14,
+            15,
+            11,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_muted,
+            "PLACES",
+        );
 
-        // Background + toolbar chrome.
-        cmds.push(cmd_fill_rect(
-            0,
-            0,
-            u64::from(self.client_w),
-            u64::from(self.client_h),
-            BG_COLOR,
-        ));
-        cmds.push(cmd_fill_rect(
-            0,
-            0,
-            u64::from(self.client_w),
-            u64::from(TOOLBAR_HEIGHT),
-            TOOLBAR_BG_COLOR,
-        ));
-        cmds.push(cmd_fill_rect(
-            0,
-            u64::from(TOOLBAR_HEIGHT.saturating_sub(1)),
-            u64::from(self.client_w),
-            1,
-            BORDER_COLOR,
-        ));
+        let home_active = self.cwd == "/" || self.cwd.starts_with("/home");
+        let work_active = self.cwd == "/work" || self.cwd.starts_with("/work/");
+        let usb_active = self.cwd.starts_with("/mnt/usb");
 
-        // Toolbar buttons: Up (10), Refresh (11), + Snap (12), Path heading (13).
-        push_button_widget(
-            &mut nodes,
-            &mut cmds,
+        sb.sidebar_item(
+            NODE_HOME,
+            "home",
+            icon::FOLDER,
+            "Home",
+            home_active,
+            10,
+            38,
+            item_w,
+            32,
+            pal,
+        );
+        sb.sidebar_item(
+            NODE_PLACE_WORK,
+            "place_work",
+            icon::FOLDER,
+            "/work",
+            work_active,
+            10,
+            76,
+            item_w,
+            32,
+            pal,
+        );
+        sb.sidebar_item(
+            NODE_USB,
+            "usb",
+            icon::USB,
+            "USB",
+            usb_active,
+            10,
+            114,
+            item_w,
+            32,
+            pal,
+        );
+
+        sb.divider(pal, 14, 158, sidebar_w.saturating_sub(28));
+        sb.text_px(
+            14,
+            170,
+            11,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_muted,
+            "RUSTICFS",
+        );
+        let snap_label = if sidebar_w >= 150 {
+            "CoW Snapshots"
+        } else {
+            "Snapshots"
+        };
+        sb.sidebar_item(
+            NODE_PLACE_SNAPS,
+            "place_snapshots",
+            icon::SNAPSHOT,
+            snap_label,
+            false,
+            10,
+            192,
+            item_w,
+            32,
+            pal,
+        );
+        if ch >= 264 {
+            let count_lbl = format!("{snap_count} snaps");
+            sb.badge(
+                &count_lbl,
+                if snap_count > 0 {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Neutral
+                },
+                14,
+                232,
+                74,
+                20,
+                pal,
+            );
+        }
+    }
+
+    fn render_toolbar(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        sidebar_w: u64,
+        cw: u64,
+        tb_h: u64,
+    ) {
+        let area_w = cw.saturating_sub(sidebar_w);
+        sb.fill_rect(sidebar_w, 0, area_w, tb_h, pal.bg_surface);
+        sb.divider(pal, sidebar_w, tb_h.saturating_sub(1), area_w);
+
+        let mut cx = sidebar_w + 10;
+        let btn_y = 8u64;
+        let btn_h = 28u64;
+
+        sb.button(
             NODE_UP,
             "up",
             "Up",
-            (6, 4, 44, 24),
-            BTN_BG_COLOR,
-            TEXT_PRIMARY_COLOR,
+            ButtonStyle::Secondary,
+            cx,
+            btn_y,
+            46,
+            btn_h,
+            pal,
         );
-        push_button_widget(
-            &mut nodes,
-            &mut cmds,
+        cx += 52;
+        sb.button(
             NODE_REFRESH,
             "refresh",
             "Refresh",
-            (56, 4, 72, 24),
-            BTN_BG_COLOR,
-            TEXT_PRIMARY_COLOR,
+            ButtonStyle::Secondary,
+            cx,
+            btn_y,
+            66,
+            btn_h,
+            pal,
         );
-        push_button_widget(
-            &mut nodes,
-            &mut cmds,
+        cx += 72;
+        sb.button(
             NODE_SNAP_CREATE,
             "snap_create",
             "+ Snap",
-            (134, 4, 68, 24),
-            BTN_PRIMARY_BG_COLOR,
-            TEXT_PRIMARY_COLOR,
+            ButtonStyle::Primary,
+            cx,
+            btn_y,
+            72,
+            btn_h,
+            pal,
         );
-        push_button_widget(
-            &mut nodes,
-            &mut cmds,
-            NODE_HOME,
-            "home",
-            "Home",
-            (208, 4, 52, 24),
-            BTN_BG_COLOR,
-            TEXT_PRIMARY_COLOR,
-        );
-        push_button_widget(
-            &mut nodes,
-            &mut cmds,
-            NODE_USB,
-            "usb",
-            "USB",
-            (264, 4, 44, 24),
-            0xFF0D_9488,
-            TEXT_PRIMARY_COLOR,
-        );
+        cx += 80;
 
-        let path_w = self.client_w.saturating_sub(322).max(40);
+        let path_w = cw.saturating_sub(cx + 10).max(48);
         let path_text = format!("Path: {}", self.cwd);
-        nodes.push(semantic_node(
+        sb.rounded_rect(cx, btn_y, path_w, btn_h, 8, pal.bg_input);
+        sb.rounded_border(cx, btn_y, path_w, btn_h, 8, 1, pal.border_subtle);
+        sb.icon(cx + 8, btn_y + 7, 14, icon::FOLDER, pal.accent);
+        let crumb_chars = (path_w.saturating_sub(32) / u64::from(CHAR_WIDTH)).max(4) as usize;
+        let crumb_draw = truncate_chars(&self.cwd, crumb_chars);
+        sb.text_px(
+            cx + 26,
+            center_text_y(btn_y, btn_h, 12),
+            12,
+            WEIGHT_MEDIUM,
+            FAMILY_MONO,
+            pal.text_primary,
+            &crumb_draw,
+        );
+        sb.push_node(
             NODE_PATH,
             "heading",
             "path",
             &path_text,
-            (314, 8, u64::from(path_w), u64::from(LINE_HEIGHT)),
+            "",
+            false,
+            (cx, btn_y, path_w, btn_h),
             &[],
-            Vec::new(),
-        ));
-        let path_draw = truncate_chars(&path_text, (path_w / CHAR_WIDTH).max(4) as usize);
-        cmds.push(cmd_text(314, 8, TEXT_ACCENT_COLOR, &path_draw));
-
-        // Left pane: directory listing.
-        cmds.push(cmd_fill_rect(
-            6,
-            38,
-            u64::from(left_w),
-            u64::from(pane_h),
-            PANE_BG_COLOR,
-        ));
-        cmds.push(cmd_border(
-            6,
-            38,
-            u64::from(left_w),
-            u64::from(pane_h),
-            BORDER_COLOR,
-        ));
-        let files_hdr = truncate_chars(
-            "Files & Directories",
-            (left_w.saturating_sub(12) / CHAR_WIDTH).max(4) as usize,
         );
-        cmds.push(cmd_text(12, 42, TEXT_MUTED_COLOR, &files_hdr));
-        cmds.push(cmd_fill_rect(6, 60, u64::from(left_w), 1, BORDER_COLOR));
+    }
 
-        let has_dir_scrollbar = self.entries.len() > max_vis;
-        let row_w = if has_dir_scrollbar {
-            left_w.saturating_sub(16).max(40)
+    #[allow(clippy::too_many_arguments)]
+    fn render_file_list(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        dir_scroll: usize,
+        visible_entries: usize,
+        max_vis: usize,
+    ) {
+        sb.card(pal, x, y, w, h, 10);
+        let hdr_text = truncate_chars(
+            "Files & Directories",
+            (w.saturating_sub(72) / u64::from(CHAR_WIDTH)).max(6) as usize,
+        );
+        sb.text_px(
+            x + 12,
+            y + 9,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &hdr_text,
+        );
+        if w >= 180 {
+            let count_lbl = format!("{}", self.entries.len());
+            sb.badge(
+                &count_lbl,
+                BadgeTone::Neutral,
+                x + w.saturating_sub(42),
+                y + 6,
+                32,
+                18,
+                pal,
+            );
+        }
+        sb.divider(pal, x + 1, y + 30, w.saturating_sub(2));
+
+        let has_scrollbar = self.entries.len() > max_vis;
+        let row_w = if has_scrollbar {
+            w.saturating_sub(24).max(40)
         } else {
-            left_w.saturating_sub(8).max(40)
+            w.saturating_sub(14).max(40)
         };
-        let row_max_chars = (row_w.saturating_sub(22) / CHAR_WIDTH).max(6) as usize;
+        let row_x = x + 7;
+        let row_max_chars = (row_w.saturating_sub(34) / u64::from(CHAR_WIDTH)).max(6) as usize;
+
         if self.entries.is_empty() {
             let empty_dir = truncate_chars("(empty directory)", row_max_chars);
-            cmds.push(cmd_text(14, 68, TEXT_MUTED_COLOR, &empty_dir));
+            sb.text_px(
+                x + 14,
+                y + 42,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                &empty_dir,
+            );
         } else {
             for (slot, entry) in self
                 .entries
@@ -205,7 +365,11 @@ impl FilesState {
                 .enumerate()
             {
                 let idx = dir_scroll + slot;
-                let row_y = 64 + (slot as u64) * u64::from(ROW_STRIDE);
+                let row_y = y + 35 + (slot as u64) * u64::from(ROW_STRIDE);
+                let row_h = u64::from(ROW_HEIGHT);
+                if row_y + row_h > y + h.saturating_sub(4) {
+                    break;
+                }
                 let label = if entry.is_dir {
                     format!("[DIR] {}", entry.name)
                 } else {
@@ -213,431 +377,379 @@ impl FilesState {
                 };
                 let full_path = join_path(&self.cwd, &entry.name);
                 let selected = self.preview_path.as_deref() == Some(full_path.as_str());
-                let bg = if selected {
-                    ROW_SELECTED_BG_COLOR
-                } else {
-                    ROW_BG_COLOR
-                };
-                let fg = if entry.is_dir {
-                    TEXT_DIR_COLOR
-                } else {
-                    TEXT_PRIMARY_COLOR
-                };
 
-                if entry.is_dir {
-                    nodes.push(semantic_node(
-                        NODE_ENTRY_BASE + idx as u64,
-                        "button",
-                        &entry.name,
-                        &label,
-                        (10, row_y, u64::from(row_w), u64::from(ROW_HEIGHT)),
-                        &["focus", "click"],
-                        Vec::new(),
-                    ));
-                } else {
-                    nodes.push(Value::Map(vec![
-                        (String::from("id"), Value::U64(NODE_ENTRY_BASE + idx as u64)),
-                        (String::from("role"), Value::Str(String::from("button"))),
-                        (String::from("name"), Value::Str(entry.name.clone())),
-                        (String::from("text"), Value::Str(label.clone())),
-                        (String::from("value"), Value::Str(String::new())),
-                        (String::from("href"), Value::Str(full_path)),
-                        (String::from("focused"), Value::Bool(false)),
-                        (String::from("x"), Value::U64(10)),
-                        (String::from("y"), Value::U64(row_y)),
-                        (String::from("w"), Value::U64(u64::from(row_w))),
-                        (String::from("h"), Value::U64(u64::from(ROW_HEIGHT))),
-                        (
-                            String::from("actions"),
-                            Value::List(vec![
-                                Value::Str(String::from("focus")),
-                                Value::Str(String::from("click")),
-                                Value::Str(String::from("drag_file")),
-                            ]),
-                        ),
-                        (String::from("children"), Value::List(Vec::new())),
-                    ]));
+                if selected {
+                    sb.rounded_rect(row_x, row_y, row_w, row_h, 6, pal.accent_soft);
+                    sb.rounded_border(row_x, row_y, row_w, row_h, 6, 1, pal.accent);
+                } else if slot % 2 == 1 {
+                    sb.rounded_rect(row_x, row_y, row_w, row_h, 6, pal.bg_row_alt);
                 }
-                cmds.push(cmd_fill_rect(
-                    10,
-                    row_y,
-                    u64::from(row_w),
-                    u64::from(ROW_HEIGHT),
-                    bg,
-                ));
-                cmds.push(cmd_border(
-                    10,
-                    row_y,
-                    u64::from(row_w),
-                    u64::from(ROW_HEIGHT),
-                    BORDER_COLOR,
-                ));
-                // Crisp vector file-type badge on the left edge of each entry row.
-                let badge = file_badge_color(entry);
-                if entry.is_dir {
-                    cmds.push(cmd_fill_rect(14, row_y + 4, 4, 2, badge));
-                    cmds.push(cmd_fill_rect(14, row_y + 6, 9, 9, badge));
+
+                let icon_color = icon_tint(entry, pal);
+                sb.icon(row_x + 8, row_y + 5, 14, file_icon_id(entry), icon_color);
+                let fg = if selected {
+                    pal.text_primary
+                } else if entry.is_dir {
+                    pal.accent
                 } else {
-                    cmds.push(cmd_fill_rect(15, row_y + 4, 8, 11, badge));
-                    cmds.push(cmd_fill_rect(20, row_y + 4, 3, 3, bg));
+                    pal.text_primary
+                };
+                let display_name = if entry.is_dir {
+                    format!("{}/", entry.name)
+                } else {
+                    format!("{} ({} B)", entry.name, entry.size)
+                };
+                let drawn = truncate_chars(&display_name, row_max_chars);
+                let weight = if entry.is_dir || selected {
+                    WEIGHT_MEDIUM
+                } else {
+                    WEIGHT_REGULAR
+                };
+                sb.text_px(
+                    row_x + 28,
+                    center_text_y(row_y, row_h, 12),
+                    12,
+                    weight,
+                    FAMILY_SANS,
+                    fg,
+                    &drawn,
+                );
+
+                let actions: &[&str] = if entry.is_dir {
+                    &["focus", "click"]
+                } else {
+                    &["focus", "click", "drag_file"]
+                };
+                sb.push_node(
+                    NODE_ENTRY_BASE + idx as u64,
+                    "button",
+                    &entry.name,
+                    &label,
+                    "",
+                    selected,
+                    (row_x, row_y, row_w, row_h),
+                    actions,
+                );
+                if !entry.is_dir {
+                    set_last_node_href(sb, full_path);
                 }
-                let drawn = truncate_chars(&label, row_max_chars);
-                cmds.push(cmd_text(27, row_y + 2, fg, &drawn));
             }
         }
-        if has_dir_scrollbar && pane_h > 36 {
-            let track_x = 6 + u64::from(left_w.saturating_sub(9));
-            let track_y = 62u64;
-            let track_h = u64::from(pane_h.saturating_sub(26));
-            cmds.push(cmd_fill_rect(
-                track_x,
-                track_y,
-                7,
-                track_h,
-                TOOLBAR_BG_COLOR,
-            ));
+
+        if has_scrollbar && h > 44 {
+            let track_x = x + w.saturating_sub(11);
+            let track_y = y + 36;
+            let track_h = h.saturating_sub(42);
+            sb.rounded_rect(track_x, track_y, 6, track_h, 3, pal.bg_elevated);
             let max_scroll = self.entries.len().saturating_sub(max_vis).max(1) as u64;
             let thumb_h = ((track_h * (max_vis as u64)) / (self.entries.len() as u64))
                 .max(18)
                 .min(track_h);
             let thumb_y =
                 track_y + ((track_h.saturating_sub(thumb_h)) * (dir_scroll as u64)) / max_scroll;
-            cmds.push(cmd_fill_rect(
-                track_x + 1,
-                thumb_y,
-                5,
-                thumb_h,
-                BTN_PRIMARY_BG_COLOR,
-            ));
+            sb.rounded_rect(track_x, thumb_y, 6, thumb_h, 3, pal.accent);
         }
+    }
 
-        // Right pane: file preview.
-        cmds.push(cmd_fill_rect(
-            u64::from(right_x),
-            38,
-            u64::from(right_w),
-            u64::from(pane_h),
-            PANE_BG_COLOR,
-        ));
-        cmds.push(cmd_border(
-            u64::from(right_x),
-            38,
-            u64::from(right_w),
-            u64::from(pane_h),
-            BORDER_COLOR,
-        ));
-        cmds.push(cmd_fill_rect(
-            u64::from(right_x),
-            60,
-            u64::from(right_w),
-            1,
-            BORDER_COLOR,
-        ));
+    #[allow(clippy::too_many_arguments)]
+    fn render_preview_pane(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        visible_preview: usize,
+    ) {
+        sb.card(pal, x, y, w, h, 10);
+        sb.divider(pal, x + 1, y + 30, w.saturating_sub(2));
 
         let preview_heading = match &self.preview_path {
             Some(path) => format!("Preview: {path}"),
             None => String::from("Preview: (select a file)"),
         };
-        let preview_inner_w = right_w.saturating_sub(12).max(40);
+        let inner_w = w.saturating_sub(20).max(40);
         let heading_w = if self.preview_path.is_some() {
-            preview_inner_w.saturating_sub(62).max(40)
+            inner_w.saturating_sub(62).max(40)
         } else {
-            preview_inner_w
+            inner_w
         };
-        let preview_max_chars = (preview_inner_w / CHAR_WIDTH).max(6) as usize;
-        let heading_max_chars = (heading_w / CHAR_WIDTH).max(6) as usize;
-        nodes.push(semantic_node(
+        let preview_max_chars = (inner_w / u64::from(CHAR_WIDTH)).max(6) as usize;
+        let heading_max_chars = (heading_w / u64::from(CHAR_WIDTH)).max(6) as usize;
+
+        let heading_draw = truncate_chars(&preview_heading, heading_max_chars);
+        sb.text_px(
+            x + 10,
+            y + 9,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            if self.preview_path.is_some() {
+                pal.accent
+            } else {
+                pal.text_secondary
+            },
+            &heading_draw,
+        );
+        sb.push_node(
             NODE_PREVIEW_TITLE,
             "heading",
             "preview_title",
             &preview_heading,
-            (
-                u64::from(right_x + 6),
-                42,
-                u64::from(heading_w),
-                u64::from(LINE_HEIGHT),
-            ),
+            "",
+            false,
+            (x + 10, y + 6, heading_w, u64::from(LINE_HEIGHT)),
             &[],
-            Vec::new(),
-        ));
-        let heading_draw = truncate_chars(&preview_heading, heading_max_chars);
-        cmds.push(cmd_text(
-            u64::from(right_x + 6),
-            42,
-            TEXT_ACCENT_COLOR,
-            &heading_draw,
-        ));
+        );
+
         if self.preview_path.is_some() {
-            let open_x = u64::from(right_x + right_w.saturating_sub(58));
-            push_button_widget(
-                &mut nodes,
-                &mut cmds,
+            let open_x = x + w.saturating_sub(62);
+            sb.button(
                 NODE_OPEN_FILE,
                 "open_file",
                 "Open",
-                (open_x, 40, 54, 18),
-                BTN_PRIMARY_BG_COLOR,
-                TEXT_PRIMARY_COLOR,
+                ButtonStyle::Primary,
+                open_x,
+                y + 4,
+                54,
+                22,
+                pal,
             );
         }
 
         if self.preview_lines.is_empty() {
             let hint = truncate_chars("Click a file to preview.", preview_max_chars);
-            cmds.push(cmd_text(
-                u64::from(right_x + 6),
-                66,
-                TEXT_MUTED_COLOR,
+            sb.text_px(
+                x + 12,
+                y + 42,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
                 &hint,
-            ));
+            );
         } else {
+            let bottom_limit = y + h.saturating_sub(6);
             for (idx, line) in self.preview_lines.iter().take(visible_preview).enumerate() {
-                let line_y = 64 + (idx as u64) * u64::from(LINE_HEIGHT);
+                let line_y = y + 38 + (idx as u64) * u64::from(LINE_HEIGHT);
                 let name = format!("preview_{idx}");
-                nodes.push(semantic_node(
+                sb.push_node(
                     NODE_PREVIEW_BASE + idx as u64,
                     "paragraph",
                     &name,
                     line,
-                    (
-                        u64::from(right_x + 6),
-                        line_y,
-                        u64::from(preview_inner_w),
-                        u64::from(LINE_HEIGHT),
-                    ),
+                    "",
+                    false,
+                    (x + 10, line_y, inner_w, u64::from(LINE_HEIGHT)),
                     &[],
-                    Vec::new(),
-                ));
-                if line_y + u64::from(LINE_HEIGHT) <= u64::from(split_y.saturating_sub(2))
-                    && !line.is_empty()
-                {
+                );
+                if line_y + u64::from(LINE_HEIGHT) <= bottom_limit && !line.is_empty() {
                     let drawn = truncate_chars(line, preview_max_chars);
-                    cmds.push(cmd_text(
-                        u64::from(right_x + 6),
+                    sb.text_px(
+                        x + 10,
                         line_y,
-                        TEXT_PRIMARY_COLOR,
+                        12,
+                        WEIGHT_REGULAR,
+                        FAMILY_MONO,
+                        pal.text_primary,
                         &drawn,
-                    ));
+                    );
                 }
             }
         }
+    }
 
-        // Bottom pane: RusticFS CoW snapshots.
-        cmds.push(cmd_fill_rect(
-            6,
-            u64::from(bottom_y),
-            u64::from(bottom_w),
-            u64::from(bottom_h),
-            PANE_BG_COLOR,
-        ));
-        cmds.push(cmd_border(
-            6,
-            u64::from(bottom_y),
-            u64::from(bottom_w),
-            u64::from(bottom_h),
-            BORDER_COLOR,
-        ));
-
-        let status_w = bottom_w.saturating_sub(12).max(60);
-        let status_y = u64::from(bottom_y.saturating_add(6));
-        nodes.push(semantic_node(
+    #[allow(clippy::too_many_arguments)]
+    fn render_cow_strip(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        snaps: &[SnapRow],
+    ) {
+        sb.card(pal, x, y, w, h, 10);
+        let status_y = y + 8;
+        let status_w = w.saturating_sub(36).max(60);
+        sb.icon(x + 10, status_y + 1, 14, icon::SNAPSHOT, pal.accent);
+        let status_draw = truncate_chars(
+            &self.status,
+            (status_w / u64::from(CHAR_WIDTH)).max(8) as usize,
+        );
+        let status_color = if self.status.contains("error") || self.status.contains("Cannot") {
+            pal.danger
+        } else {
+            pal.success
+        };
+        sb.text_px(
+            x + 30,
+            status_y + 1,
+            12,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            status_color,
+            &status_draw,
+        );
+        sb.push_node(
             NODE_STATUS,
             "label",
             "status",
             &self.status,
-            (12, status_y, u64::from(status_w), u64::from(LINE_HEIGHT)),
+            "",
+            false,
+            (x + 10, status_y, status_w, u64::from(LINE_HEIGHT)),
             &[],
-            Vec::new(),
-        ));
-        let status_draw = truncate_chars(&self.status, (status_w / CHAR_WIDTH).max(8) as usize);
-        cmds.push(cmd_text(12, status_y, TEXT_STATUS_COLOR, &status_draw));
+        );
 
         if snaps.is_empty() {
             let hint = truncate_chars(
                 "No CoW snapshots yet. Click '+ Snap' to create one.",
-                (status_w / CHAR_WIDTH).max(8) as usize,
+                (w.saturating_sub(24) / u64::from(CHAR_WIDTH)).max(8) as usize,
             );
-            cmds.push(cmd_text(12, status_y + 24, TEXT_MUTED_COLOR, &hint));
+            sb.text_px(
+                x + 12,
+                status_y + 26,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                &hint,
+            );
         } else {
-            let col_w = bottom_w.saturating_sub(20) / 2;
-            let btn_w = col_w.max(80);
+            let cols = if w >= 520 { 4 } else { 2 };
+            let gap = 8u64;
+            let btn_w = (w.saturating_sub(20 + gap * (cols - 1)) / cols).max(76);
             for (idx, snap) in snaps.iter().enumerate() {
-                let col = (idx % 2) as u64;
-                let row = (idx / 2) as u64;
-                let bx = 12 + col * (u64::from(btn_w) + 8);
-                let by = status_y + 22 + row * 28;
+                let col = (idx as u64) % cols;
+                let row = (idx as u64) / cols;
+                let bx = x + 10 + col * (btn_w + gap);
+                let by = status_y + 24 + row * 28;
                 let name = format!("rollback:{}", snap.name);
                 let label = format!("Rollback: {}", snap.name);
-                push_button_widget(
-                    &mut nodes,
-                    &mut cmds,
+                let drawn = truncate_chars(
+                    &label,
+                    (btn_w.saturating_sub(14) / u64::from(CHAR_WIDTH)).max(6) as usize,
+                );
+                sb.button(
                     NODE_SNAP_BASE + idx as u64,
                     &name,
-                    &label,
-                    (bx, by, u64::from(btn_w), 24),
-                    BTN_SNAP_BG_COLOR,
-                    TEXT_PRIMARY_COLOR,
+                    &drawn,
+                    ButtonStyle::Secondary,
+                    bx,
+                    by,
+                    btn_w,
+                    24,
+                    pal,
                 );
+                // Preserve full semantic button label for tests/accessibility.
+                set_last_node_text(sb, label);
             }
         }
+    }
 
-        if let Some(menu) = self.context_menu {
-            let is_archive = self
-                .entries
-                .get(menu.entry_idx)
-                .is_some_and(|e| !e.is_dir && is_tar_gz_path(&e.name));
-            let (arch_name, arch_label) = if is_archive {
-                ("ctx_extract", "Extract here")
-            } else {
-                ("ctx_compress", "Compress (.tar.gz)")
-            };
-            cmds.push(cmd_fill_rect(
-                menu.x,
-                menu.y,
-                CTX_MENU_W,
-                CTX_MENU_H,
-                CTX_MENU_BG_COLOR,
-            ));
-            cmds.push(cmd_border(
-                menu.x,
-                menu.y,
-                CTX_MENU_W,
-                CTX_MENU_H,
-                TEXT_ACCENT_COLOR,
-            ));
-            let items: [(u64, &str, &str, u32); 5] = [
-                (NODE_CTX_OPEN, "ctx_open", "Open", BTN_PRIMARY_BG_COLOR),
-                (
-                    NODE_CTX_COPY_PATH,
-                    "ctx_copy_path",
-                    "Copy Path",
-                    ROW_BG_COLOR,
-                ),
-                (
-                    NODE_CTX_DUPLICATE,
-                    "ctx_duplicate",
-                    "Duplicate",
-                    ROW_BG_COLOR,
-                ),
-                (NODE_CTX_ARCHIVE, arch_name, arch_label, BADGE_PKG_COLOR),
-                (NODE_CTX_DELETE, "ctx_delete", "Delete", CTX_DANGER_BG_COLOR),
-            ];
-            for (slot, (id, name, label, bg)) in items.into_iter().enumerate() {
-                let by = menu.y + 4 + (slot as u64) * 24;
-                push_button_widget(
-                    &mut nodes,
-                    &mut cmds,
-                    id,
-                    name,
-                    label,
-                    (menu.x + 4, by, CTX_MENU_W - 8, 22),
-                    bg,
-                    TEXT_PRIMARY_COLOR,
-                );
-            }
+    fn render_context_menu(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        menu: FilesContextMenu,
+    ) {
+        let is_archive = self
+            .entries
+            .get(menu.entry_idx)
+            .is_some_and(|e| !e.is_dir && is_tar_gz_path(&e.name));
+        let (arch_name, arch_label) = if is_archive {
+            ("ctx_extract", "Extract here")
+        } else {
+            ("ctx_compress", "Compress (.tar.gz)")
+        };
+        sb.shadow(menu.x, menu.y, CTX_MENU_W, CTX_MENU_H, 10, SHADOW_FLOATING);
+        sb.rounded_rect(menu.x, menu.y, CTX_MENU_W, CTX_MENU_H, 10, pal.bg_elevated);
+        sb.rounded_border(
+            menu.x,
+            menu.y,
+            CTX_MENU_W,
+            CTX_MENU_H,
+            10,
+            1,
+            pal.border_strong,
+        );
+        let items: [(u64, &str, &str, ButtonStyle); 5] = [
+            (NODE_CTX_OPEN, "ctx_open", "Open", ButtonStyle::Primary),
+            (
+                NODE_CTX_COPY_PATH,
+                "ctx_copy_path",
+                "Copy Path",
+                ButtonStyle::Secondary,
+            ),
+            (
+                NODE_CTX_DUPLICATE,
+                "ctx_duplicate",
+                "Duplicate",
+                ButtonStyle::Secondary,
+            ),
+            (
+                NODE_CTX_ARCHIVE,
+                arch_name,
+                arch_label,
+                ButtonStyle::Warning,
+            ),
+            (NODE_CTX_DELETE, "ctx_delete", "Delete", ButtonStyle::Danger),
+        ];
+        for (slot, (id, name, label, style)) in items.into_iter().enumerate() {
+            let by = menu.y + 4 + (slot as u64) * 24;
+            sb.button(
+                id,
+                name,
+                label,
+                style,
+                menu.x + 4,
+                by,
+                CTX_MENU_W - 8,
+                22,
+                pal,
+            );
         }
-
-        (nodes, cmds)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_button_widget(
-    nodes: &mut Vec<Value>,
-    cmds: &mut Vec<Value>,
-    id: u64,
-    name: &str,
-    label: &str,
-    bounds: (u64, u64, u64, u64),
-    bg: u32,
-    fg: u32,
-) {
-    nodes.push(semantic_node(
-        id,
-        "button",
-        name,
-        label,
-        bounds,
-        &["focus", "click"],
-        Vec::new(),
-    ));
-    cmds.push(cmd_fill_rect(bounds.0, bounds.1, bounds.2, bounds.3, bg));
-    cmds.push(cmd_border(
-        bounds.0,
-        bounds.1,
-        bounds.2,
-        bounds.3,
-        BORDER_COLOR,
-    ));
-    let max_chars = (bounds.2.saturating_sub(10) / u64::from(CHAR_WIDTH)).max(1) as usize;
-    let drawn = truncate_chars(label, max_chars);
-    let text_y = bounds.1 + bounds.3.saturating_sub(u64::from(LINE_HEIGHT)) / 2;
-    cmds.push(cmd_text(bounds.0 + 6, text_y, fg, &drawn));
+fn icon_tint(entry: &DirRow, pal: &ThemePalette) -> u32 {
+    if entry.is_dir {
+        pal.accent
+    } else if pal.dark {
+        file_badge_color(entry)
+    } else {
+        match file_icon_id(entry) {
+            icon::CODE => pal.info,
+            icon::PACKAGE => pal.warning,
+            icon::VIEWER => pal.accent,
+            _ => pal.text_secondary,
+        }
+    }
 }
 
-fn semantic_node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: Vec<Value>,
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::new())),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(false)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (String::from("children"), Value::List(children)),
-    ])
+fn set_last_node_href(sb: &mut SceneBuilder, href: String) {
+    if let Some(Value::Map(fields)) = sb.nodes.last_mut() {
+        for (k, v) in fields.iter_mut() {
+            if k == "href" {
+                *v = Value::Str(href);
+                return;
+            }
+        }
+    }
 }
 
-fn cmd_fill_rect(x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("fill_rect"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
-}
-
-fn cmd_border(x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("border"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(u64::from(color))),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
+fn set_last_node_text(sb: &mut SceneBuilder, text: String) {
+    if let Some(Value::Map(fields)) = sb.nodes.last_mut() {
+        for (k, v) in fields.iter_mut() {
+            if k == "text" {
+                *v = Value::Str(text);
+                return;
+            }
+        }
+    }
 }
 
 pub(super) fn push_files_scene(

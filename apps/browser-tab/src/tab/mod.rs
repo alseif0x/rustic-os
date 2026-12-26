@@ -44,11 +44,11 @@ pub const DEFAULT_TIMEOUT_TICKS: u64 = 2500;
 pub(super) const MAX_INLINE_IMAGE_BYTES: usize = 24_576;
 /// Minimum valid browser window dimension in pixels.
 pub(super) const MIN_WIN_DIM: u64 = 48;
-/// Height in pixels of the top multi-tab strip (`y = 0..24`).
-pub const TAB_BAR_HEIGHT: u32 = 24;
-/// Height in pixels of the navigation toolbar (`y = 24..56`).
-pub const TOOLBAR_HEIGHT: u32 = 32;
-/// Total browser chrome height (`TAB_BAR_HEIGHT + TOOLBAR_HEIGHT = 56`).
+/// Height in pixels of the top multi-tab strip (`y = 0..28`).
+pub const TAB_BAR_HEIGHT: u32 = 28;
+/// Height in pixels of the navigation toolbar (`y = 28..64`).
+pub const TOOLBAR_HEIGHT: u32 = 36;
+/// Total browser chrome height (`TAB_BAR_HEIGHT + TOOLBAR_HEIGHT = 64`).
 pub const CHROME_HEIGHT: u32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
 /// Height in pixels of the optional in-page Find Bar (`y = 56..84`).
 pub const FIND_BAR_HEIGHT: u32 = 28;
@@ -72,17 +72,6 @@ pub const NODE_FIND_CLOSE: u64 = 9014;
 pub const NODE_TAB_BASE: u64 = 9100;
 
 pub(super) const MAX_HISTORY_BACK: usize = 32;
-/// Toolbar palette (ARGB8888).
-pub(super) const TOOLBAR_BG_COLOR: u32 = 0xFFE2_E8F0;
-pub(super) const TOOLBAR_BORDER_COLOR: u32 = 0xFF94_A3B8;
-pub(super) const TOOLBAR_BTN_BG_COLOR: u32 = 0xFFCB_D5E1;
-pub(super) const TOOLBAR_BTN_BORDER_COLOR: u32 = 0xFF64_748B;
-pub(super) const TOOLBAR_GO_BG_COLOR: u32 = 0xFF25_63EB;
-pub(super) const TOOLBAR_GO_BORDER_COLOR: u32 = 0xFF1D_4ED8;
-pub(super) const TOOLBAR_INPUT_BG_COLOR: u32 = 0xFFFF_FFFF;
-pub(super) const TOOLBAR_INPUT_FOCUS_BORDER: u32 = 0xFF25_63EB;
-pub(super) const TOOLBAR_TEXT_COLOR: u32 = 0xFF0F_172A;
-pub(super) const TOOLBAR_GO_TEXT_COLOR: u32 = 0xFFFF_FFFF;
 
 /// Sensitive VFS path probed when `probe_vfs_denied=1` to verify tab isolation.
 pub const VFS_ISOLATION_PROBE_PATH: &str = "/etc/ssl/ca.der";
@@ -408,6 +397,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         home_dir,
         origin_storage,
     );
+    browser.sync_theme(bus);
     if !is_about_url(&config.url) {
         browser.record_visit(&config.url, bus);
     }
@@ -509,6 +499,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
             .then(|| loop_start_ticks.saturating_add(config.timeout_ticks));
         let mut closed_cleanly = false;
         let mut pending_redraw = false;
+        let mut idle_polls = 0u32;
 
         while config.max_events == 0 || events_handled < config.max_events {
             let poll_req = CallRequest {
@@ -543,6 +534,13 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !has_event {
+                idle_polls = idle_polls.saturating_add(1);
+                if idle_polls >= 24 {
+                    idle_polls = 0;
+                    if browser.sync_theme(bus) {
+                        pending_redraw = true;
+                    }
+                }
                 let elapsed_ms = bus
                     .clock_ticks()
                     .saturating_sub(loop_start_ticks)
@@ -569,6 +567,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 continue;
             }
 
+            idle_polls = 0;
             events_handled += 1;
             let node_id = poll_resp
                 .payload
@@ -1005,6 +1004,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                         ok
                     }
                     NODE_RELOAD => {
+                        browser.sync_theme(bus);
                         let bms = browser.bookmarks.clone();
                         let hist = browser.recent_history.clone();
                         let home = browser.home_dir.clone();

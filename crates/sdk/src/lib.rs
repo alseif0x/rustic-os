@@ -30,6 +30,8 @@ pub mod sync;
 pub mod thread;
 pub mod time;
 #[forbid(unsafe_code)]
+pub mod ui_kit;
+#[forbid(unsafe_code)]
 pub mod vfs;
 pub mod vm;
 pub mod vmo;

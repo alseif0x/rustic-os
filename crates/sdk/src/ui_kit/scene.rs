@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compact Aurora Forge v5 RBus scene builder (`nodes` + v5 `cmds`) for native GUI apps.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::rbus::Value;
+
+use super::tokens::ThemePalette;
+
+/// Semantic button emphasis styles in Aurora Forge v5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Primary,
+    Secondary,
+    Ghost,
+    ActivePill,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// Semantic pill/badge tones in Aurora Forge v5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeTone {
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Info,
+    Neutral,
+}
+
+/// Gradient direction constants matching `apps/rbus-broker/src/engine/ui_ops.rs`.
+pub const GRADIENT_VERTICAL: u64 = 0;
+pub const GRADIENT_HORIZONTAL: u64 = 1;
+pub const GRADIENT_DIAGONAL: u64 = 2;
+
+/// Drop shadow elevation constants matching `apps/rbus-broker/src/engine/ui_ops.rs`.
+pub const SHADOW_CARD: u64 = 0;
+pub const SHADOW_WINDOW: u64 = 1;
+pub const SHADOW_ACTIVE: u64 = 2;
+pub const SHADOW_FLOATING: u64 = 3;
+
+/// Font weight constants matching `apps/rbus-broker/src/engine/ui_ops.rs`.
+pub const WEIGHT_REGULAR: u64 = 0;
+pub const WEIGHT_MEDIUM: u64 = 1;
+pub const WEIGHT_BOLD: u64 = 2;
+
+/// Font family constants matching `apps/rbus-broker/src/engine/ui_ops.rs`.
+pub const FAMILY_SANS: u64 = 0;
+pub const FAMILY_MONO: u64 = 1;
+
+/// Builder accumulating semantic accessibility nodes and Aurora Forge v5 draw commands.
+#[derive(Clone, Debug, Default)]
+pub struct SceneBuilder {
+    pub nodes: Vec<Value>,
+    pub cmds: Vec<Value>,
+    root_children: Vec<Value>,
+}
+
+impl SceneBuilder {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec::with_capacity(32),
+            cmds: Vec::with_capacity(96),
+            root_children: Vec::with_capacity(32),
+        }
+    }
+
+    /// Finalizes the scene by inserting root document node `id=0` at index 0 and returning
+    /// `(nodes, cmds)` ready for `ui.set_scene`.
+    pub fn finish(mut self, title: &str, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+        let root = Self::make_node(
+            0,
+            "document",
+            title,
+            "",
+            "",
+            false,
+            (0, 0, w, h),
+            Vec::new(),
+            self.root_children,
+        );
+        self.nodes.insert(0, root);
+        (self.nodes, self.cmds)
+    }
+
+    /// Appends a raw semantic node and registers its `id` as a child of the root document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_node(
+        &mut self,
+        id: u64,
+        role: &str,
+        name: &str,
+        text: &str,
+        value: &str,
+        focused: bool,
+        bounds: (u64, u64, u64, u64),
+        actions: &[&str],
+    ) {
+        self.root_children.push(Value::U64(id));
+        let act_vals = actions
+            .iter()
+            .map(|a| Value::Str(String::from(*a)))
+            .collect();
+        self.nodes.push(Self::make_node(
+            id,
+            role,
+            name,
+            text,
+            value,
+            focused,
+            bounds,
+            act_vals,
+            Vec::new(),
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_node(
+        id: u64,
+        role: &str,
+        name: &str,
+        text: &str,
+        value: &str,
+        focused: bool,
+        bounds: (u64, u64, u64, u64),
+        actions: Vec<Value>,
+        children: Vec<Value>,
+    ) -> Value {
+        Value::Map(vec![
+            (String::from("id"), Value::U64(id)),
+            (String::from("role"), Value::Str(String::from(role))),
+            (String::from("name"), Value::Str(String::from(name))),
+            (String::from("text"), Value::Str(String::from(text))),
+            (String::from("value"), Value::Str(String::from(value))),
+            (String::from("href"), Value::Str(String::new())),
+            (String::from("focused"), Value::Bool(focused)),
+            (String::from("x"), Value::U64(bounds.0)),
+            (String::from("y"), Value::U64(bounds.1)),
+            (String::from("w"), Value::U64(bounds.2)),
+            (String::from("h"), Value::U64(bounds.3)),
+            (String::from("actions"), Value::List(actions)),
+            (String::from("children"), Value::List(children)),
+        ])
+    }
+
+    /// Low-level `fill_rect` command.
+    pub fn fill_rect(&mut self, x: u64, y: u64, w: u64, h: u64, color: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.cmds.push(Value::Map(vec![
+            (String::from("kind"), Value::Str(String::from("fill_rect"))),
+            (String::from("x"), Value::U64(x)),
+            (String::from("y"), Value::U64(y)),
+            (String::from("w"), Value::U64(w)),
+            (String::from("h"), Value::U64(h)),
+            (String::from("color"), Value::U64(u64::from(color))),
+        ]));
+    }
+
+    /// Low-level v5 `rounded_rect` command.
+    pub fn rounded_rect(&mut self, x: u64, y: u64, w: u64, h: u64, radius: u16, color: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.cmds.push(Value::Map(vec![
+            (
+                String::from("kind"),
+                Value::Str(String::from("rounded_rect")),
+            ),
+            (String::from("x"), Value::U64(x)),
+            (String::from("y"), Value::U64(y)),
+            (String::from("w"), Value::U64(w)),
+            (String::from("h"), Value::U64(h)),
+            (String::from("radius"), Value::U64(u64::from(radius))),
+            (String::from("color"), Value::U64(u64::from(color))),
+        ]));
+    }
+
+    /// Low-level v5 `rounded_border` command.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rounded_border(
+        &mut self,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        radius: u16,
+        thickness: u8,
+        color: u32,
+    ) {
+        if w == 0 || h == 0 || thickness == 0 {
+            return;
+        }
+        self.cmds.push(Value::Map(vec![
+            (
+                String::from("kind"),
+                Value::Str(String::from("rounded_border")),
+            ),
+            (String::from("x"), Value::U64(x)),
+            (String::from("y"), Value::U64(y)),
+            (String::from("w"), Value::U64(w)),
+            (String::from("h"), Value::U64(h)),
+            (String::from("radius"), Value::U64(u64::from(radius))),
+            (String::from("thickness"), Value::U64(u64::from(thickness))),
+            (String::from("color"), Value::U64(u64::from(color))),
+        ]));
+    }
+
+    /// Low-level v5 `gradient` command.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gradient(
+        &mut self,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        radius: u16,
+        dir: u64,
+        c0: u32,
+        c1: u32,
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.cmds.push(Value::Map(vec![
+            (String::from("kind"), Value::Str(String::from("gradient"))),
+            (String::from("x"), Value::U64(x)),
+            (String::from("y"), Value::U64(y)),
+            (String::from("w"), Value::U64(w)),
+            (String::from("h"), Value::U64(h)),
+            (String::from("radius"), Value::U64(u64::from(radius))),
+            (String::from("dir"), Value::U64(dir.min(2))),
+            (String::from("c0"), Value::U64(u64::from(c0))),
+            (String::from("c1"), Value::U64(u64::from(c1))),
+        ]));
+    }
+
+    /// Low-level v5 `shadow` command.
+    pub fn shadow(&mut self, x: u64, y: u64, w: u64, h: u64, radius: u16, elevation: u64) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.cmds.push(Value::Map(vec![
+            (String::from("kind"), Value::Str(String::from("shadow"))),
+            (String::from("x"), Value::U64(x)),
+            (String::from("y"), Value::U64(y)),
+            (String::from("w"), Value::U64(w)),
+            (String::from("h"), Value::U64(h)),
+            (String::from("radius"), Value::U64(u64::from(radius))),
+            (String::from("elevation"), Value::U64(elevation.min(3))),
+        ]));
+    }
+
+    /// Low-level v5 `icon` command (`icon_id` from [`super::tokens::icon`]).
+    pub fn icon(&mut self, x: u64, y: u64, size: u16, icon_id: u16, color: u32) {
+        if size == 0 || icon_id == 0 {
+            return;
+        }
+        self.cmds.push(Value::Map(vec![
+            (String::from("kind"), Value::Str(String::from("icon"))),
+            (String::from("x"), Value::U64(x)),
+            (String::from("y"), Value::U64(y)),
+            (String::from("size"), Value::U64(u64::from(size))),
+            (String::from("icon_id"), Value::U64(u64::from(icon_id))),
+            (String::from("color"), Value::U64(u64::from(color))),
+        ]));
+    }
+
+    /// Low-level v5 `text_px` command with explicit size, weight, and family.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_px(
+        &mut self,
+        x: u64,
+        y: u64,
+        px_size: u16,
+        weight: u64,
+        family: u64,
+        color: u32,
+        text: &str,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.cmds.push(Value::Map(vec![
+            (String::from("kind"), Value::Str(String::from("text_px"))),
+            (String::from("x"), Value::U64(x)),
+            (String::from("y"), Value::U64(y)),
+            (String::from("px_size"), Value::U64(u64::from(px_size))),
+            (String::from("weight"), Value::U64(weight.min(2))),
+            (String::from("family"), Value::U64(family.min(1))),
+            (String::from("color"), Value::U64(u64::from(color))),
+            (String::from("text"), Value::Str(String::from(text))),
+        ]));
+    }
+
+    /// Legacy crisp `text` command (13px regular sans).
+    pub fn text(&mut self, x: u64, y: u64, color: u32, text: &str) {
+        self.text_px(x, y, 13, WEIGHT_REGULAR, FAMILY_SANS, color, text);
+    }
+
+    /// Legacy crisp `text_mono` command (13px regular mono).
+    pub fn text_mono(&mut self, x: u64, y: u64, color: u32, text: &str) {
+        self.text_px(x, y, 13, WEIGHT_REGULAR, FAMILY_MONO, color, text);
+    }
+
+    /// Draws the clean Aurora Forge window background canvas.
+    pub fn window_bg(&mut self, pal: &ThemePalette, w: u64, h: u64) {
+        self.fill_rect(0, 0, w, h, pal.bg_window);
+    }
+
+    /// Draws a translucent-feel Aurora Forge left sidebar with a 1px right divider.
+    pub fn sidebar(&mut self, pal: &ThemePalette, w: u64, h: u64) {
+        self.fill_rect(0, 0, w, h, pal.bg_sidebar);
+        if w > 0 {
+            self.fill_rect(w.saturating_sub(1), 0, 1, h, pal.border_subtle);
+        }
+    }
+
+    /// Draws an interactive sidebar navigation row with icon, active accent pill, and semantic button node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sidebar_item(
+        &mut self,
+        id: u64,
+        name: &str,
+        icon_id: u16,
+        label: &str,
+        active: bool,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        pal: &ThemePalette,
+    ) {
+        if active {
+            self.rounded_rect(x, y, w, h, 8, pal.accent_soft);
+            self.rounded_border(x, y, w, h, 8, 1, pal.accent);
+        }
+        let fg = if active {
+            if pal.dark {
+                pal.text_primary
+            } else {
+                pal.accent
+            }
+        } else {
+            pal.text_secondary
+        };
+        let icon_sz: u16 = 16;
+        let iy = y + h.saturating_sub(u64::from(icon_sz)) / 2;
+        self.icon(x + 10, iy, icon_sz, icon_id, fg);
+        let ty = center_text_y(y, h, 13);
+        let weight = if active { WEIGHT_BOLD } else { WEIGHT_MEDIUM };
+        self.text_px(x + 34, ty, 13, weight, FAMILY_SANS, fg, label);
+        self.push_node(
+            id,
+            "button",
+            name,
+            label,
+            "",
+            active,
+            (x, y, w, h),
+            &["click"],
+        );
+    }
+
+    /// Draws an elevated Aurora Forge surface card with `radius` corners and a 1px subtle border.
+    pub fn card(&mut self, pal: &ThemePalette, x: u64, y: u64, w: u64, h: u64, radius: u16) {
+        self.rounded_rect(x, y, w, h, radius, pal.bg_surface);
+        self.rounded_border(x, y, w, h, radius, 1, pal.border_subtle);
+    }
+
+    /// Draws a horizontal 1px hairline divider.
+    pub fn divider(&mut self, pal: &ThemePalette, x: u64, y: u64, w: u64) {
+        self.fill_rect(x, y, w, 1, pal.border_subtle);
+    }
+
+    /// Draws an interactive rounded Aurora Forge button and registers its semantic `"button"` node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn button(
+        &mut self,
+        id: u64,
+        name: &str,
+        label: &str,
+        style: ButtonStyle,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        pal: &ThemePalette,
+    ) {
+        let (bg, border, fg, weight) = match style {
+            ButtonStyle::Primary => (pal.accent, pal.accent, pal.text_on_accent, WEIGHT_BOLD),
+            ButtonStyle::Secondary => (
+                pal.bg_elevated,
+                pal.border_subtle,
+                pal.text_primary,
+                WEIGHT_MEDIUM,
+            ),
+            ButtonStyle::Ghost => (
+                pal.bg_surface,
+                pal.border_subtle,
+                pal.text_secondary,
+                WEIGHT_MEDIUM,
+            ),
+            ButtonStyle::ActivePill => (pal.accent_soft, pal.accent, pal.text_primary, WEIGHT_BOLD),
+            ButtonStyle::Success => (pal.success_soft, pal.success, pal.success, WEIGHT_BOLD),
+            ButtonStyle::Warning => (pal.warning_soft, pal.warning, pal.warning, WEIGHT_BOLD),
+            ButtonStyle::Danger => (pal.danger_soft, pal.danger, pal.danger, WEIGHT_BOLD),
+        };
+        let radius = if h <= 24 { 6 } else { 8 };
+        self.rounded_rect(x, y, w, h, radius, bg);
+        self.rounded_border(x, y, w, h, radius, 1, border);
+        let px: u16 = if h <= 24 { 12 } else { 13 };
+        let approx_w = (label.chars().count() as u64).saturating_mul(u64::from(px) * 58 / 100);
+        let tx = x + w.saturating_sub(approx_w) / 2;
+        let ty = center_text_y(y, h, px);
+        self.text_px(tx.max(x + 6), ty, px, weight, FAMILY_SANS, fg, label);
+        self.push_node(
+            id,
+            "button",
+            name,
+            label,
+            "",
+            style == ButtonStyle::Primary || style == ButtonStyle::ActivePill,
+            (x, y, w, h),
+            &["click"],
+        );
+    }
+
+    /// Draws an icon-only rounded button and registers its semantic `"button"` node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_button(
+        &mut self,
+        id: u64,
+        name: &str,
+        label: &str,
+        icon_id: u16,
+        active: bool,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        pal: &ThemePalette,
+    ) {
+        let (bg, border, fg) = if active {
+            (pal.accent_soft, pal.accent, pal.accent)
+        } else {
+            (pal.bg_elevated, pal.border_subtle, pal.text_primary)
+        };
+        self.rounded_rect(x, y, w, h, 8, bg);
+        self.rounded_border(x, y, w, h, 8, 1, border);
+        let sz = (h.min(w).saturating_sub(10)).clamp(12, 20) as u16;
+        let ix = x + w.saturating_sub(u64::from(sz)) / 2;
+        let iy = y + h.saturating_sub(u64::from(sz)) / 2;
+        self.icon(ix, iy, sz, icon_id, fg);
+        self.push_node(
+            id,
+            "button",
+            name,
+            label,
+            "",
+            active,
+            (x, y, w, h),
+            &["click"],
+        );
+    }
+
+    /// Draws a rounded text input field with accent focus ring and registers its semantic `"input"` node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn input_field(
+        &mut self,
+        id: u64,
+        name: &str,
+        value: &str,
+        placeholder: &str,
+        focused: bool,
+        masked: bool,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        pal: &ThemePalette,
+    ) {
+        self.rounded_rect(x, y, w, h, 8, pal.bg_input);
+        let (border, thick) = if focused {
+            (pal.accent, 2)
+        } else {
+            (pal.border_subtle, 1)
+        };
+        self.rounded_border(x, y, w, h, 8, thick, border);
+        let display: String = if value.is_empty() {
+            String::from(placeholder)
+        } else if masked {
+            let mut s = String::new();
+            for _ in value.chars() {
+                s.push('*');
+            }
+            if focused {
+                s.push('|');
+            }
+            s
+        } else if focused {
+            let mut s = String::from(value);
+            s.push('|');
+            s
+        } else {
+            String::from(value)
+        };
+        let fg = if value.is_empty() {
+            pal.text_muted
+        } else {
+            pal.text_primary
+        };
+        let ty = center_text_y(y, h, 13);
+        self.text_px(x + 12, ty, 13, WEIGHT_REGULAR, FAMILY_SANS, fg, &display);
+        self.push_node(
+            id,
+            "text_input",
+            name,
+            &display,
+            value,
+            focused,
+            (x, y, w, h),
+            &["focus", "click", "set_value", "submit"],
+        );
+    }
+
+    /// Draws a soft semantic status pill badge (non-interactive).
+    #[allow(clippy::too_many_arguments)]
+    pub fn badge(
+        &mut self,
+        label: &str,
+        tone: BadgeTone,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        pal: &ThemePalette,
+    ) {
+        let (bg, fg) = match tone {
+            BadgeTone::Accent => (pal.accent_soft, pal.accent),
+            BadgeTone::Success => (pal.success_soft, pal.success),
+            BadgeTone::Warning => (pal.warning_soft, pal.warning),
+            BadgeTone::Danger => (pal.danger_soft, pal.danger),
+            BadgeTone::Info => (pal.info_soft, pal.info),
+            BadgeTone::Neutral => (pal.bg_elevated, pal.text_secondary),
+        };
+        let r = (h / 2).min(12) as u16;
+        self.rounded_rect(x, y, w, h, r, bg);
+        let approx_w = (label.chars().count() as u64).saturating_mul(7);
+        let tx = x + w.saturating_sub(approx_w) / 2;
+        let ty = center_text_y(y, h, 11);
+        self.text_px(tx.max(x + 6), ty, 11, WEIGHT_BOLD, FAMILY_SANS, fg, label);
+    }
+
+    /// Draws a rounded progress bar (`pct` clamped to `0..=100`).
+    pub fn progress_bar(&mut self, pct: u8, x: u64, y: u64, w: u64, h: u64, pal: &ThemePalette) {
+        let r = (h / 2).min(8) as u16;
+        self.rounded_rect(x, y, w, h, r, pal.bg_elevated);
+        let clamped = u64::from(pct.min(100));
+        let fill_w = (w.saturating_mul(clamped)) / 100;
+        if fill_w > 0 {
+            self.rounded_rect(x, y, fill_w.max(h.min(w)), h, r, pal.accent);
+        }
+    }
+}
+
+/// Computes the vertical top `y` to center `px_size` text inside a box `[y, y + h)`.
+pub const fn center_text_y(y: u64, h: u64, px_size: u16) -> u64 {
+    let px = px_size as u64;
+    if h <= px { y } else { y + (h - px) / 2 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_kit::tokens::{AccentKind, icon, parse_shell_config};
+
+    #[test]
+    fn dark_and_light_palettes_contrast_and_accent_sync() {
+        let dark = ThemePalette::dark();
+        let light = ThemePalette::light();
+        assert!(dark.dark && !light.dark);
+        assert_ne!(dark.bg_window, light.bg_window);
+        assert_ne!(dark.text_primary, light.text_primary);
+        assert_eq!(dark.accent, 0xFFE8_703A);
+
+        let payload = Value::Map(vec![
+            (String::from("theme"), Value::Str(String::from("light"))),
+            (String::from("accent"), Value::Str(String::from("emerald"))),
+            (
+                String::from("layout_mode"),
+                Value::Str(String::from("taskbar")),
+            ),
+            (
+                String::from("controls_side"),
+                Value::Str(String::from("left")),
+            ),
+        ]);
+        let snap = parse_shell_config(&payload);
+        assert!(!snap.dark);
+        assert_eq!(snap.accent, AccentKind::Emerald);
+        assert_eq!(snap.layout_mode, "taskbar");
+        assert_eq!(snap.controls_side, "left");
+        assert_eq!(snap.palette().accent, 0xFF22_C55E);
+    }
+
+    #[test]
+    fn scene_builder_emits_valid_v5_commands_and_semantic_nodes() {
+        let pal = ThemePalette::dark();
+        let mut sb = SceneBuilder::new();
+        sb.window_bg(&pal, 800, 600);
+        sb.sidebar(&pal, 180, 600);
+        sb.sidebar_item(
+            10,
+            "nav_app",
+            icon::SETTINGS,
+            "Appearance",
+            true,
+            12,
+            16,
+            156,
+            34,
+            &pal,
+        );
+        sb.card(&pal, 196, 16, 588, 220, 12);
+        sb.button(
+            11,
+            "apply",
+            "Apply",
+            ButtonStyle::Primary,
+            212,
+            180,
+            100,
+            32,
+            &pal,
+        );
+        sb.input_field(
+            12,
+            "search",
+            "hello",
+            "Search...",
+            true,
+            false,
+            212,
+            120,
+            260,
+            34,
+            &pal,
+        );
+        sb.badge("Active", BadgeTone::Success, 340, 186, 72, 22, &pal);
+        sb.progress_bar(64, 212, 80, 260, 8, &pal);
+        let (nodes, cmds) = sb.finish("Test App", 800, 600);
+
+        assert_eq!(nodes.len(), 4); // root + 3 interactive widgets
+        assert_eq!(
+            nodes[0].get("role").and_then(Value::as_str),
+            Some("document")
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("rounded_rect"))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("icon"))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_px"))
+        );
+    }
+}

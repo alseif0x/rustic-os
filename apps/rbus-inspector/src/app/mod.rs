@@ -3,10 +3,10 @@
 //! (`/bin/rbus-inspector.elf`).
 //!
 //! Layout:
-//! - `mod.rs`: public config/report types, IPC event loop, and UI scene helpers
-//! - `state.rs`: live RBus polling, subject aggregation, PID revocation, and offline workflow runs
-//! - `render.rs`: 4-tab observability UI (`Subjects`, `Events`, `Services`, `UI Trees`)
-//! - `tests.rs`: unit tests exercising all 4 tabs and interactive actions
+//! - `mod.rs`: public config/report types, IPC event loop, and UI request helpers
+//! - `state.rs`: live RBus polling, theme/accent sync, filtering, and administrative actions
+//! - `render.rs`: Aurora Forge v5 4-view observability UI (`Subjects`, `Events`, `Services`, `UI Trees`)
+//! - `tests.rs`: unit tests exercising all 4 tabs, theme/accent sync, filtering, resize, and actions
 
 mod render;
 mod state;
@@ -28,11 +28,18 @@ pub(super) const DEFAULT_WIN_Y: u64 = 48;
 pub(super) const DEFAULT_WIN_W: u64 = 760;
 pub(super) const DEFAULT_WIN_H: u64 = 480;
 
+pub(super) const MIN_CLIENT_W: u32 = 320;
+pub(super) const MIN_CLIENT_H: u32 = 240;
+pub(super) const MAX_CLIENT_W: u32 = 3840;
+pub(super) const MAX_CLIENT_H: u32 = 2160;
+
 pub(super) const NODE_REFRESH: u64 = 1;
 pub(super) const NODE_TAB_SUBJECTS: u64 = 2;
 pub(super) const NODE_TAB_EVENTS: u64 = 3;
 pub(super) const NODE_TAB_SERVICES: u64 = 4;
 pub(super) const NODE_TAB_TREES: u64 = 5;
+pub(super) const NODE_FILTER_INPUT: u64 = 6;
+pub(super) const NODE_FILTER_CLEAR: u64 = 7;
 pub(super) const NODE_SUMMARY_LABEL: u64 = 10;
 pub(super) const NODE_STATUS_LABEL: u64 = 11;
 pub(super) const NODE_REVOKE_BASE: u64 = 100;
@@ -42,29 +49,12 @@ pub(super) const NODE_TREE_ROW_BASE: u64 = 400;
 
 pub(super) const MAX_VISIBLE_SUBJECTS: usize = 6;
 pub(super) const MAX_VISIBLE_MISSIONS: usize = 4;
-pub(super) const MAX_VISIBLE_EVENTS: usize = 14;
+pub(super) const MAX_VISIBLE_EVENTS: usize = 12;
 pub(super) const MAX_VISIBLE_WF_DEFS: usize = 5;
 pub(super) const MAX_VISIBLE_FW: usize = 4;
 pub(super) const MAX_VISIBLE_WINDOWS: usize = 10;
 pub(super) const MAX_VISIBLE_TREE_NODES: usize = 14;
-
-pub(super) const BG_COLOR: u32 = 0xFF0F_172A;
-pub(super) const HEADER_BG: u32 = 0xFF1E_293B;
-pub(super) const PANEL_BG: u32 = 0xFF16_2032;
-pub(super) const ROW_BG: u32 = 0xFF1C_283B;
-pub(super) const ROW_SEL_BG: u32 = 0xFF1D_4ED8;
-pub(super) const BORDER_COLOR: u32 = 0xFF33_4155;
-pub(super) const TAB_ACTIVE_BG: u32 = 0xFF25_63EB;
-pub(super) const TAB_INACTIVE_BG: u32 = 0xFF33_4155;
-pub(super) const STATUS_BG: u32 = 0xFF09_0E1A;
-pub(super) const TEXT_PRIMARY: u32 = 0xFFF8_FAFC;
-pub(super) const TEXT_MUTED: u32 = 0xFF94_A3B8;
-pub(super) const CYAN_TEXT: u32 = 0xFF38_BDF8;
-pub(super) const EMERALD_TEXT: u32 = 0xFF4A_DE80;
-pub(super) const EMERALD_BG: u32 = 0xFF15_803D;
-pub(super) const CRIMSON_TEXT: u32 = 0xFFF8_7171;
-pub(super) const CRIMSON_BG: u32 = 0xFFB9_1C1C;
-pub(super) const AMBER_TEXT: u32 = 0xFFFB_BF24;
+const MAX_FILTER_LEN: usize = 48;
 
 /// Abstract `RBus` backend consumed by [`execute`].
 pub trait InspectorBus {
@@ -193,7 +183,12 @@ pub fn execute(
             exit_code: 2,
         })?;
 
-    let mut state = InspectorState::new(client.w.max(320), client.h.max(200), window_id);
+    let mut state = InspectorState::new(
+        client.w.clamp(MIN_CLIENT_W, MAX_CLIENT_W),
+        client.h.clamp(MIN_CLIENT_H, MAX_CLIENT_H),
+        window_id,
+    );
+    state.sync_theme(bus);
     state.refresh(bus);
     push_scene(window_id, &state, bus)?;
 
@@ -224,8 +219,11 @@ pub fn execute(
             idle_polls += 1;
             if idle_polls.is_multiple_of(15) {
                 let prev_fp = state.fingerprint();
+                let theme_changed = state.sync_theme(bus);
                 state.refresh(bus);
-                if state.fingerprint() != prev_fp && push_scene(window_id, &state, bus).is_err() {
+                if (theme_changed || state.fingerprint() != prev_fp)
+                    && push_scene(window_id, &state, bus).is_err()
+                {
                     break;
                 }
             }
@@ -259,8 +257,22 @@ pub fn execute(
                 if let Some((w_s, h_s)) = arg.trim().split_once('x')
                     && let (Ok(nw), Ok(nh)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
                 {
-                    state.client_w = nw.max(320);
-                    state.client_h = nh.max(200);
+                    state.client_w = nw.clamp(MIN_CLIENT_W, MAX_CLIENT_W);
+                    state.client_h = nh.clamp(MIN_CLIENT_H, MAX_CLIENT_H);
+                    let _ = push_scene(window_id, &state, bus);
+                }
+            }
+            "focus" => {
+                state.filter_focused = node_id == NODE_FILTER_INPUT;
+                let _ = push_scene(window_id, &state, bus);
+            }
+            "set_value" | "submit" if node_id == NODE_FILTER_INPUT => {
+                state.filter_query = truncate_raw(arg.trim(), MAX_FILTER_LEN);
+                state.filter_focused = action == "set_value";
+                let _ = push_scene(window_id, &state, bus);
+            }
+            "key" if state.filter_focused => {
+                if handle_filter_key(&mut state, arg) {
                     let _ = push_scene(window_id, &state, bus);
                 }
             }
@@ -279,8 +291,37 @@ pub fn execute(
     })
 }
 
+fn handle_filter_key(state: &mut InspectorState, key: &str) -> bool {
+    match key {
+        "Backspace" => state.filter_query.pop().is_some(),
+        "Escape" | "Enter" => {
+            state.filter_focused = false;
+            true
+        }
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if (0x20..=0x7E).contains(&b) && state.filter_query.len() < MAX_FILTER_LEN {
+                state.filter_query.push(b as char);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn handle_click(state: &mut InspectorState, node_id: u64, bus: &mut impl InspectorBus) {
-    if node_id == NODE_TAB_SUBJECTS {
+    if node_id == NODE_FILTER_INPUT {
+        state.filter_focused = true;
+        return;
+    }
+    state.filter_focused = false;
+
+    if node_id == NODE_FILTER_CLEAR {
+        state.filter_query.clear();
+        state.status_line = String::from("Filter cleared");
+    } else if node_id == NODE_TAB_SUBJECTS {
         state.tab = InspectorTab::Subjects;
         state.refresh(bus);
     } else if node_id == NODE_TAB_EVENTS {
@@ -293,16 +334,17 @@ fn handle_click(state: &mut InspectorState, node_id: u64, bus: &mut impl Inspect
         state.tab = InspectorTab::Trees;
         state.refresh(bus);
     } else if node_id == NODE_REFRESH {
+        state.sync_theme(bus);
         state.refresh(bus);
     } else if (NODE_REVOKE_BASE..NODE_REVOKE_BASE + MAX_VISIBLE_SUBJECTS as u64).contains(&node_id)
     {
         let idx = (node_id - NODE_REVOKE_BASE) as usize;
-        if let Some(pid) = state.subjects.get(idx).map(|s| s.pid) {
+        if let Some(pid) = state.filtered_subjects().get(idx).map(|s| s.pid) {
             state.revoke_pid(pid, bus);
         }
     } else if (NODE_WF_RUN_BASE..NODE_WF_RUN_BASE + MAX_VISIBLE_WF_DEFS as u64).contains(&node_id) {
         let idx = (node_id - NODE_WF_RUN_BASE) as usize;
-        if let Some(name) = state.workflows.get(idx).map(|w| w.name.clone()) {
+        if let Some(name) = state.filtered_workflows().get(idx).map(|w| w.name.clone()) {
             state.run_workflow_offline(&name, bus);
         }
     } else if (NODE_WIN_SEL_BASE..NODE_WIN_SEL_BASE + MAX_VISIBLE_WINDOWS as u64).contains(&node_id)
@@ -362,64 +404,19 @@ pub(super) fn ui_req(action: &str, args: Vec<(String, Value)>) -> CallRequest {
     }
 }
 
-pub(super) fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
-}
-
-pub(super) fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(u64::from(color))),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
-pub(super) fn make_node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: Vec<Value>,
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::new())),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(false)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (String::from("children"), Value::List(children)),
-    ])
+fn truncate_raw(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 pub(super) fn truncate_ascii(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     if s.chars().count() <= max_chars {
         return String::from(s);
+    }
+    if max_chars <= 2 {
+        return s.chars().take(max_chars).collect();
     }
     let keep = max_chars.saturating_sub(2);
     let mut out: String = s.chars().take(keep).collect();

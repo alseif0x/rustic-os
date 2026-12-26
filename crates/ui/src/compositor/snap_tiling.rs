@@ -382,6 +382,8 @@ impl Desktop {
         for (wid, rect) in targets {
             let _ = self.resize_window_bounds(wid, rect);
         }
+        self.hovered_dock_idx = None;
+        self.dock_edge_reveal = false;
         self.mark_full_dirty();
     }
 

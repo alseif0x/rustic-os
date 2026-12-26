@@ -1,606 +1,736 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Semantic tree and 2D draw-command renderer for `/bin/viewer.elf`.
+//! Aurora Forge v5 semantic tree and 2D draw-command renderer for `/bin/viewer.elf`.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
-
-use crate::app::{
-    MediaContent, NODE_BTN_MUTE, NODE_BTN_PRIMARY, NODE_BTN_RELOAD, NODE_BTN_SECONDARY,
-    NODE_BTN_TERTIARY, NODE_HEADING, NODE_META, NODE_STATUS, NODE_WINDOW, ViewerState,
-    scale_image_for_scene,
+use rustic_sdk::ui_kit::{
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SHADOW_CARD, SceneBuilder, ThemePalette,
+    WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
 };
 
-struct Palette {
-    bg: u64,
-    toolbar: u64,
-    canvas: u64,
-    card: u64,
-    border: u64,
-    accent: u64,
-    active: u64,
-    danger: u64,
-    text: u64,
-    muted: u64,
-    btn_text: u64,
-    wave_hi: u64,
-    wave_lo: u64,
-}
+use crate::app::{
+    MediaContent, NODE_BTN_MUTE, NODE_BTN_NEXT, NODE_BTN_OPEN, NODE_BTN_PREV, NODE_BTN_PRIMARY,
+    NODE_BTN_RELOAD, NODE_BTN_SECONDARY, NODE_BTN_TERTIARY, NODE_HEADING, NODE_META,
+    NODE_PATH_INPUT, NODE_STATUS, ViewerState, WavMetadata, scale_image_for_scene,
+};
 
-fn palette_for(theme: &str) -> Palette {
-    if theme == "light" {
-        Palette {
-            bg: 0xFFF2_F5FA,
-            toolbar: 0xFFE6_EDF7,
-            canvas: 0xFFDF_E7F2,
-            card: 0xFFFF_FFFF,
-            border: 0xFFB8_C7DC,
-            accent: 0xFF2B_6CB0,
-            active: 0xFF1F_8A5B,
-            danger: 0xFFC5_3030,
-            text: 0xFF14_2030,
-            muted: 0xFF4A_607A,
-            btn_text: 0xFFFF_FFFF,
-            wave_hi: 0xFF25_63EB,
-            wave_lo: 0xFF93_C5FD,
-        }
-    } else {
-        Palette {
-            bg: 0xFF0E_1622,
-            toolbar: 0xFF16_2232,
-            canvas: 0xFF0B_111B,
-            card: 0xFF15_2234,
-            border: 0xFF2E_4663,
-            accent: 0xFF2D_74C4,
-            active: 0xFF24_8256,
-            danger: 0xFFB8_3B4A,
-            text: 0xFFEA_F2FB,
-            muted: 0xFF8F_A8C4,
-            btn_text: 0xFFFF_FFFF,
-            wave_hi: 0xFF38_BDF8,
-            wave_lo: 0xFF1E_3A5F,
-        }
+fn fit_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
     }
-}
-
-fn fit_line(text: &str, max_px: u64) -> String {
-    let max_chars = (max_px / 8) as usize;
-    if max_chars <= 3 || text.chars().count() <= max_chars {
+    if text.chars().count() <= max_chars {
         return String::from(text);
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
     }
     let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    value: &str,
-    focused: bool,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: &[u64],
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::from(value))),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(focused)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (
-            String::from("children"),
-            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
-        ),
-    ])
-}
-
-fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, text: &str, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_button(
-    nodes: &mut Vec<Value>,
-    cmds: &mut Vec<Value>,
-    children: &mut Vec<u64>,
-    id: u64,
-    name: &str,
-    label: &str,
-    bounds: (u64, u64, u64, u64),
-    bg: u64,
-    fg: u64,
-) {
-    let (x, y, w, h) = bounds;
-    cmds.push(cmd_rect("fill_rect", x, y, w, h, bg));
-    cmds.push(cmd_text(x + 8, y + 6, label, fg));
-    nodes.push(node(
-        id,
-        "button",
-        name,
-        label,
-        "",
-        false,
-        bounds,
-        &["focus", "click"],
-        &[],
-    ));
-    children.push(id);
+fn format_badge(state: &ViewerState) -> (&'static str, BadgeTone) {
+    match &state.content {
+        MediaContent::Image { format, .. } => (*format, BadgeTone::Info),
+        MediaContent::Audio(_) => {
+            if state.master_muted {
+                ("MUTED", BadgeTone::Danger)
+            } else {
+                ("WAV", BadgeTone::Success)
+            }
+        }
+        MediaContent::Error(_) => ("ERR", BadgeTone::Danger),
+    }
 }
 
 pub fn build_scene(state: &ViewerState, win_w: u64, win_h: u64) -> (Vec<Value>, Vec<Value>) {
-    let pal = palette_for(&state.theme);
-    let cw = win_w.saturating_sub(4).max(320);
-    let ch = win_h.saturating_sub(28).max(220);
+    let pal = state.shell_theme.palette();
+    let cw = win_w.saturating_sub(4).clamp(320, 3840);
+    let ch = win_h.saturating_sub(28).clamp(240, 2160);
 
-    let mut cmds = Vec::new();
-    let mut nodes = Vec::new();
-    let mut children = Vec::new();
+    let mut sb = SceneBuilder::new();
+    sb.window_bg(&pal, cw, ch);
 
-    // Background + toolbar
-    cmds.push(cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg));
-    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 40, pal.toolbar));
-    cmds.push(cmd_rect("border", 0, 39, cw, 1, pal.border));
+    // 1. Sleek Aurora Forge rounded top header bar.
+    let bar_x = 10u64;
+    let bar_y = 8u64;
+    let bar_w = cw.saturating_sub(20);
+    let bar_h = 38u64;
+    render_header_bar(&mut sb, &pal, state, cw, bar_x, bar_y, bar_w, bar_h);
 
-    let title_str = fit_line(&state.path, cw.saturating_sub(396));
-    cmds.push(cmd_text(12, 12, &title_str, pal.text));
-    nodes.push(node(
-        NODE_HEADING,
-        "heading",
-        "MediaPath",
-        &state.path,
-        "",
-        false,
-        (12, 8, cw.saturating_sub(396).max(80), 24),
-        &[],
-        &[],
-    ));
-    children.push(NODE_HEADING);
-
-    // Right-aligned toolbar action buttons
-    let btn_y = 7u64;
-    let reload_x = cw.saturating_sub(74);
-    let b3_x = reload_x.saturating_sub(68);
-    let b2_x = b3_x.saturating_sub(70);
-    let mute_x = b2_x.saturating_sub(76);
-    let b1_x = if state.is_audio() {
-        mute_x.saturating_sub(86)
-    } else {
-        b2_x.saturating_sub(86)
-    };
-
-    if state.is_audio() {
-        push_button(
-            &mut nodes,
-            &mut cmds,
-            &mut children,
-            NODE_BTN_PRIMARY,
-            "PlayWav",
-            "Play WAV",
-            (b1_x, btn_y, 80, 26),
-            pal.active,
-            pal.btn_text,
+    // Optional rounded Open path input bar below header.
+    let mut content_top = bar_y + bar_h + 8;
+    if state.open_bar_visible {
+        sb.input_field(
+            NODE_PATH_INPUT,
+            "MediaPathInput",
+            &state.open_path_input,
+            "/home/joe/image.png or /home/joe/chime.wav",
+            true,
+            false,
+            bar_x,
+            content_top,
+            bar_w,
+            28,
+            &pal,
         );
-        let mute_lbl = if state.master_muted { "Unmute" } else { "Mute" };
-        let mute_bg = if state.master_muted {
-            pal.danger
-        } else {
-            pal.border
-        };
-        let mute_fg = if state.master_muted {
-            pal.btn_text
-        } else {
-            pal.text
-        };
-        push_button(
-            &mut nodes,
-            &mut cmds,
-            &mut children,
-            NODE_BTN_MUTE,
-            "ToggleMute",
-            mute_lbl,
-            (mute_x, btn_y, 70, 26),
-            mute_bg,
-            mute_fg,
-        );
-        push_button(
-            &mut nodes,
-            &mut cmds,
-            &mut children,
-            NODE_BTN_SECONDARY,
-            "VolDown",
-            "Vol -",
-            (b2_x, btn_y, 64, 26),
-            pal.accent,
-            pal.btn_text,
-        );
-        push_button(
-            &mut nodes,
-            &mut cmds,
-            &mut children,
-            NODE_BTN_TERTIARY,
-            "VolUp",
-            "Vol +",
-            (b3_x, btn_y, 62, 26),
-            pal.accent,
-            pal.btn_text,
-        );
-    } else {
-        push_button(
-            &mut nodes,
-            &mut cmds,
-            &mut children,
-            NODE_BTN_PRIMARY,
-            "ZoomOut",
-            "Zoom -",
-            (b1_x, btn_y, 80, 26),
-            pal.accent,
-            pal.btn_text,
-        );
-        push_button(
-            &mut nodes,
-            &mut cmds,
-            &mut children,
-            NODE_BTN_SECONDARY,
-            "ZoomIn",
-            "Zoom +",
-            (b2_x, btn_y, 64, 26),
-            pal.accent,
-            pal.btn_text,
-        );
-        push_button(
-            &mut nodes,
-            &mut cmds,
-            &mut children,
-            NODE_BTN_TERTIARY,
-            "ZoomFit",
-            "100%",
-            (b3_x, btn_y, 62, 26),
-            pal.active,
-            pal.btn_text,
-        );
+        content_top += 34;
     }
-    push_button(
-        &mut nodes,
-        &mut cmds,
-        &mut children,
-        NODE_BTN_RELOAD,
-        "Reload",
-        "Reload",
-        (reload_x, btn_y, 64, 26),
-        pal.border,
-        pal.text,
-    );
 
-    // Main viewport canvas
-    let canvas_x = 12u64;
-    let canvas_y = 50u64;
-    let canvas_w = cw.saturating_sub(24);
-    let canvas_h = ch.saturating_sub(104).max(120);
-    cmds.push(cmd_rect(
-        "fill_rect",
-        canvas_x,
-        canvas_y,
-        canvas_w,
-        canvas_h,
-        pal.canvas,
-    ));
-    cmds.push(cmd_rect(
-        "border", canvas_x, canvas_y, canvas_w, canvas_h, pal.border,
-    ));
+    // 2. Maximized responsive full-canvas viewport area.
+    let status_h = 22u64;
+    let status_y = ch.saturating_sub(status_h);
+    let meta_h = 16u64;
+    let meta_y = status_y.saturating_sub(meta_h + 4);
+    let viewport_h = meta_y.saturating_sub(content_top + 4).max(80);
 
     let meta_text = match &state.content {
         MediaContent::Image {
             format,
             image,
             file_bytes,
-        } => {
-            let max_img_w = canvas_w.saturating_sub(24).min(240) as u32;
-            let max_img_h = canvas_h.saturating_sub(42).min(180) as u32;
-            let (vw, vh, argb) =
-                scale_image_for_scene(image, state.zoom_pct(), max_img_w, max_img_h);
-            let ix = canvas_x + canvas_w.saturating_sub(u64::from(vw)) / 2;
-            let iy = canvas_y + canvas_h.saturating_sub(u64::from(vh) + 20) / 2;
-            cmds.push(cmd_rect(
-                "border",
-                ix.saturating_sub(2),
-                iy.saturating_sub(2),
-                u64::from(vw) + 4,
-                u64::from(vh) + 4,
-                pal.accent,
-            ));
-            cmds.push(Value::Map(vec![
-                (String::from("kind"), Value::Str(String::from("image"))),
-                (String::from("x"), Value::U64(ix)),
-                (String::from("y"), Value::U64(iy)),
-                (String::from("w"), Value::U64(u64::from(vw))),
-                (String::from("h"), Value::U64(u64::from(vh))),
-                (String::from("argb"), Value::Bytes(argb)),
-            ]));
-            format!(
-                "{format} | Orig: {}x{} | View: {vw}x{vh} | Zoom: {}% | {file_bytes} B",
-                image.width,
-                image.height,
-                state.zoom_pct()
-            )
-        }
-        MediaContent::Audio(meta) => {
-            let card_w = canvas_w.saturating_sub(28).min(520);
-            let card_h = canvas_h.saturating_sub(18).min(290);
-            let card_x = canvas_x + canvas_w.saturating_sub(card_w) / 2;
-            let card_y = canvas_y + canvas_h.saturating_sub(card_h) / 2;
-            cmds.push(cmd_rect(
-                "fill_rect",
-                card_x,
-                card_y,
-                card_w,
-                card_h,
-                pal.card,
-            ));
-            cmds.push(cmd_rect(
-                "border",
-                card_x,
-                card_y,
-                card_w,
-                card_h,
-                if state.master_muted {
-                    pal.danger
-                } else {
-                    pal.accent
-                },
-            ));
-            let state_tag = if state.master_muted { "MUTED" } else { "LIVE" };
-            let badge = format!(
-                "4-Ch 48 kHz PCM Mixer  |  Master: {}% [{}]",
-                state.volume_pct, state_tag
-            );
-            cmds.push(cmd_text(
-                card_x + 14,
-                card_y + 10,
-                &fit_line(&badge, card_w.saturating_sub(28)),
-                if state.master_muted {
-                    pal.danger
-                } else {
-                    pal.text
-                },
-            ));
-
-            // Real peak-amplitude waveform bars computed from WAV samples (fallback if empty).
-            let bars = 24u64;
-            let bar_area_w = card_w.saturating_sub(28);
-            let bar_step = (bar_area_w / bars).max(10);
-            let bar_w = bar_step.saturating_sub(4).max(4);
-            let wave_mid_y = card_y + 66;
-            for i in 0..bars {
-                let amp_pct = meta
-                    .waveform
-                    .get(i as usize)
-                    .copied()
-                    .map(u64::from)
-                    .unwrap_or_else(|| {
-                        ((i.wrapping_mul(17) ^ meta.source_frames.wrapping_add(i * 7)) % 70) + 15
-                    });
-                let half_h = 5 + ((amp_pct * 26) / 100);
-                let bar_color = if state.master_muted {
-                    pal.border
-                } else if meta.play_count > 0 {
-                    pal.wave_hi
-                } else {
-                    pal.wave_lo
-                };
-                cmds.push(cmd_rect(
-                    "fill_rect",
-                    card_x + 14 + i * bar_step,
-                    wave_mid_y.saturating_sub(half_h),
-                    bar_w,
-                    half_h * 2,
-                    bar_color,
-                ));
-            }
-
-            let details = format!(
-                "{} Hz | {} ch | {}-bit PCM | {} ms ({} B)",
-                meta.sample_rate, meta.channels, meta.bits_per_sample, meta.duration_ms, meta.bytes
-            );
-            cmds.push(cmd_text(
-                card_x + 14,
-                card_y + 104,
-                &fit_line(&details, card_w.saturating_sub(28)),
-                pal.muted,
-            ));
-
-            let plays = if meta.play_count > 0 || state.streams_mixed > 0 {
-                format!(
-                    "Plays: {} | Mixed: {} frames ({} passes, {} multi-ch)",
-                    meta.play_count,
-                    state.mixed_frames,
-                    state.streams_mixed,
-                    state.multi_stream_mixes
-                )
-            } else {
-                String::from("Press [Play WAV] or Space to stream via 4-ch PCM mixer")
-            };
-            cmds.push(cmd_text(
-                card_x + 14,
-                card_y + 124,
-                &fit_line(&plays, card_w.saturating_sub(28)),
-                pal.text,
-            ));
-
-            // 4-Channel Mixer Strip rendered inside the lower half of the audio card.
-            if card_h >= 210 {
-                let strip_y = card_y + 148;
-                let strip_w = card_w.saturating_sub(28);
-                cmds.push(cmd_rect(
-                    "border",
-                    card_x + 14,
-                    strip_y,
-                    strip_w,
-                    1,
-                    pal.border,
-                ));
-                let col_w = (strip_w / 4).max(80);
-                for idx in 0..4u64 {
-                    let cx = card_x + 14 + idx * col_w;
-                    let cw_inner = col_w.saturating_sub(8);
-                    let ch = state.mixer_channels.get(idx as usize);
-                    let (lbl, vol, muted, written) = match ch {
-                        Some(c) => (c.label.as_str(), c.volume, c.muted, c.frames_written),
-                        None => ("ch", 100, false, 0),
-                    };
-                    let head = format!("CH{idx} {}%", vol);
-                    cmds.push(cmd_text(
-                        cx,
-                        strip_y + 8,
-                        &fit_line(&head, cw_inner),
-                        if muted { pal.danger } else { pal.text },
-                    ));
-                    // Level bar background + filled meter
-                    let bar_y = strip_y + 28;
-                    cmds.push(cmd_rect("fill_rect", cx, bar_y, cw_inner, 10, pal.canvas));
-                    let fill_w = (cw_inner * vol) / 100;
-                    if fill_w > 0 {
-                        cmds.push(cmd_rect(
-                            "fill_rect",
-                            cx,
-                            bar_y,
-                            fill_w,
-                            10,
-                            if muted || state.master_muted {
-                                pal.border
-                            } else if written > 0 {
-                                pal.active
-                            } else {
-                                pal.accent
-                            },
-                        ));
-                    }
-                    let tag = if muted {
-                        String::from("[MUTE]")
-                    } else {
-                        String::from(lbl)
-                    };
-                    cmds.push(cmd_text(
-                        cx,
-                        strip_y + 44,
-                        &fit_line(&tag, cw_inner),
-                        pal.muted,
-                    ));
-                    let f_line = format!("{written}f");
-                    cmds.push(cmd_text(
-                        cx,
-                        strip_y + 62,
-                        &fit_line(&f_line, cw_inner),
-                        pal.muted,
-                    ));
-                }
-            }
-            details
-        }
+        } => render_image_viewport(
+            &mut sb,
+            &pal,
+            state,
+            format,
+            image,
+            *file_bytes,
+            bar_x,
+            content_top,
+            bar_w,
+            viewport_h,
+        ),
+        MediaContent::Audio(meta) => render_audio_workspace(
+            &mut sb,
+            &pal,
+            state,
+            meta,
+            cw,
+            bar_x,
+            content_top,
+            bar_w,
+            viewport_h,
+        ),
         MediaContent::Error(err) => {
-            cmds.push(cmd_text(
-                canvas_x + 20,
-                canvas_y + canvas_h / 2,
-                &fit_line(err, canvas_w.saturating_sub(40)),
-                pal.danger,
-            ));
+            render_error_viewport(&mut sb, &pal, err, bar_x, content_top, bar_w, viewport_h);
             err.clone()
         }
     };
 
-    // Metadata line + footer status bar
-    let meta_y = canvas_y + canvas_h + 6;
-    cmds.push(cmd_text(
-        14,
+    // 3. Compact metadata line + Aurora Forge status footer.
+    let max_meta_chars = (bar_w / 6).max(20) as usize;
+    sb.text_px(
+        bar_x + 2,
         meta_y,
-        &fit_line(&meta_text, cw.saturating_sub(28)),
-        pal.muted,
-    ));
-    nodes.push(node(
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_MONO,
+        pal.text_muted,
+        &fit_chars(&meta_text, max_meta_chars),
+    );
+    sb.push_node(
         NODE_META,
         "label",
         "MediaMeta",
         &meta_text,
         "",
         false,
-        (14, meta_y, cw.saturating_sub(28), 18),
+        (bar_x, meta_y, bar_w, meta_h),
         &[],
-        &[],
-    ));
-    children.push(NODE_META);
+    );
 
-    let status_y = ch.saturating_sub(24);
-    cmds.push(cmd_rect("fill_rect", 0, status_y, cw, 24, pal.toolbar));
+    sb.fill_rect(0, status_y, cw, status_h, pal.bg_surface);
+    sb.divider(&pal, 0, status_y, cw);
     let status_color = if state.status_is_error {
         pal.danger
     } else {
-        pal.text
+        pal.text_secondary
     };
-    cmds.push(cmd_text(
-        12,
-        status_y + 4,
-        &fit_line(&state.status_line, cw.saturating_sub(24)),
+    let max_status_chars = (bar_w / 7).max(20) as usize;
+    sb.text_px(
+        bar_x + 2,
+        center_text_y(status_y, status_h, 11),
+        11,
+        WEIGHT_MEDIUM,
+        FAMILY_SANS,
         status_color,
-    ));
-    nodes.push(node(
+        &fit_chars(&state.status_line, max_status_chars),
+    );
+    sb.push_node(
         NODE_STATUS,
         "status_bar",
         "ViewerStatus",
         &state.status_line,
         "",
         false,
-        (0, status_y, cw, 24),
+        (0, status_y, cw, status_h),
         &[],
-        &[],
-    ));
-    children.push(NODE_STATUS);
+    );
 
-    let mut all_nodes = Vec::with_capacity(nodes.len() + 1);
-    all_nodes.push(node(
-        NODE_WINDOW,
-        "window",
-        "Viewer",
+    sb.finish("Viewer", cw, ch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_header_bar(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &ViewerState,
+    cw: u64,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+) {
+    sb.card(pal, x, y, w, h, 10);
+    sb.icon(x + 10, y + (h - 18) / 2, 18, icon::VIEWER, pal.accent);
+
+    let compact = cw < 440;
+    let btn_sz: u64 = if compact { 24 } else { 28 };
+    let gap: u64 = if compact { 3 } else { 5 };
+    let by = y + (h.saturating_sub(btn_sz)) / 2;
+
+    // Right-to-left header action controls: Reload, Open, Next, Prev (+ Zoom controls for images).
+    let mut cursor = x + w.saturating_sub(8);
+
+    cursor = cursor.saturating_sub(btn_sz);
+    sb.icon_button(
+        NODE_BTN_RELOAD,
+        "Reload",
+        "Reload",
+        icon::REFRESH,
+        false,
+        cursor,
+        by,
+        btn_sz,
+        btn_sz,
+        pal,
+    );
+
+    cursor = cursor.saturating_sub(gap + btn_sz);
+    sb.icon_button(
+        NODE_BTN_OPEN,
+        "OpenMedia",
+        "Open",
+        icon::FOLDER,
+        state.open_bar_visible,
+        cursor,
+        by,
+        btn_sz,
+        btn_sz,
+        pal,
+    );
+
+    cursor = cursor.saturating_sub(gap + btn_sz);
+    sb.icon_button(
+        NODE_BTN_NEXT,
+        "NextMedia",
+        "Next",
+        icon::CHEVRON_RIGHT,
+        false,
+        cursor,
+        by,
+        btn_sz,
+        btn_sz,
+        pal,
+    );
+
+    cursor = cursor.saturating_sub(gap + btn_sz);
+    sb.icon_button(
+        NODE_BTN_PREV,
+        "PrevMedia",
+        "Prev",
+        icon::CHEVRON_LEFT,
+        false,
+        cursor,
+        by,
+        btn_sz,
+        btn_sz,
+        pal,
+    );
+
+    if !state.is_audio() {
+        let fit_w: u64 = if compact { 38 } else { 46 };
+        cursor = cursor.saturating_sub(gap + fit_w);
+        let zoom_lbl = format!("{}%", state.zoom_pct());
+        sb.button(
+            NODE_BTN_TERTIARY,
+            "ZoomFit",
+            &zoom_lbl,
+            if state.zoom_idx == 1 {
+                ButtonStyle::ActivePill
+            } else {
+                ButtonStyle::Secondary
+            },
+            cursor,
+            by,
+            fit_w,
+            btn_sz,
+            pal,
+        );
+
+        cursor = cursor.saturating_sub(gap + btn_sz);
+        sb.icon_button(
+            NODE_BTN_SECONDARY,
+            "ZoomIn",
+            "Zoom +",
+            icon::PLUS,
+            false,
+            cursor,
+            by,
+            btn_sz,
+            btn_sz,
+            pal,
+        );
+
+        cursor = cursor.saturating_sub(gap + btn_sz);
+        sb.icon_button(
+            NODE_BTN_PRIMARY,
+            "ZoomOut",
+            "Zoom -",
+            icon::MINUS,
+            false,
+            cursor,
+            by,
+            btn_sz,
+            btn_sz,
+            pal,
+        );
+    }
+
+    // Left filename + format badge cleanly clipped before buttons.
+    let title_x = x + 34;
+    let avail = cursor.saturating_sub(title_x + 8);
+    let (fmt_lbl, fmt_tone) = format_badge(state);
+    let show_badge = avail >= 112;
+    let badge_w = if show_badge { 48u64 } else { 0 };
+    let name_w = avail.saturating_sub(badge_w + if show_badge { 8 } else { 0 });
+
+    let display_name = state.path.rsplit('/').next().unwrap_or(&state.path);
+    let name_chars = (name_w / 8).max(4) as usize;
+    if name_w >= 28 {
+        sb.text_px(
+            title_x,
+            center_text_y(y, h, 13),
+            13,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_primary,
+            &fit_chars(display_name, name_chars),
+        );
+    }
+    if show_badge {
+        let bx = cursor.saturating_sub(badge_w + 8);
+        sb.badge(fmt_lbl, fmt_tone, bx, y + (h - 20) / 2, badge_w, 20, pal);
+    }
+    sb.push_node(
+        NODE_HEADING,
+        "heading",
+        "MediaPath",
         &state.path,
         "",
         false,
-        (0, 0, cw, ch),
+        (title_x, y + 4, avail.max(40), h.saturating_sub(8)),
         &[],
-        &children,
-    ));
-    all_nodes.extend(nodes);
-    (all_nodes, cmds)
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_image_viewport(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &ViewerState,
+    format: &'static str,
+    image: &rustic_web::DecodedImage,
+    file_bytes: usize,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+) -> String {
+    sb.rounded_rect(x, y, w, h, 12, pal.bg_input);
+    sb.rounded_border(x, y, w, h, 12, 1, pal.border_subtle);
+
+    let max_img_w = w.saturating_sub(24).max(32) as u32;
+    let max_img_h = h.saturating_sub(24).max(32) as u32;
+    let (vw, vh, argb) = scale_image_for_scene(image, state.zoom_pct(), max_img_w, max_img_h);
+    let ix = x + w.saturating_sub(u64::from(vw)) / 2;
+    let iy = y + h.saturating_sub(u64::from(vh)) / 2;
+
+    sb.shadow(
+        ix.saturating_sub(2),
+        iy.saturating_sub(2),
+        u64::from(vw) + 4,
+        u64::from(vh) + 4,
+        4,
+        SHADOW_CARD,
+    );
+    sb.rounded_border(
+        ix.saturating_sub(2),
+        iy.saturating_sub(2),
+        u64::from(vw) + 4,
+        u64::from(vh) + 4,
+        4,
+        1,
+        pal.accent,
+    );
+    sb.cmds.push(Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("image"))),
+        (String::from("x"), Value::U64(ix)),
+        (String::from("y"), Value::U64(iy)),
+        (String::from("w"), Value::U64(u64::from(vw))),
+        (String::from("h"), Value::U64(u64::from(vh))),
+        (String::from("argb"), Value::Bytes(argb)),
+    ]));
+
+    format!(
+        "{format} | Orig: {}x{} | View: {vw}x{vh} | Zoom: {}% | {file_bytes} B",
+        image.width,
+        image.height,
+        state.zoom_pct()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_audio_workspace(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &ViewerState,
+    meta: &WavMetadata,
+    cw: u64,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+) -> String {
+    let ctrl_h: u64 = if h >= 148 { 70 } else { 58 };
+    let wave_h = h.saturating_sub(ctrl_h + 8).max(52);
+    let ctrl_y = y + wave_h + 8;
+
+    // Upper elevated waveform & 4-channel mixer card.
+    sb.card(pal, x, y, w, wave_h, 12);
+    let show_badge = w >= 340;
+    let title_max = (w.saturating_sub(if show_badge { 112 } else { 32 }) / 8).max(12) as usize;
+    let track_hdr = format!(
+        "4-Ch PCM Mixer | {} Hz {}ch {}-bit",
+        meta.sample_rate, meta.channels, meta.bits_per_sample
+    );
+    sb.text_px(
+        x + 14,
+        y + 10,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_chars(&track_hdr, title_max),
+    );
+    if show_badge {
+        let (lbl, tone) = if state.master_muted {
+            ("MUTED", BadgeTone::Danger)
+        } else if meta.play_count > 0 {
+            ("PLAYED", BadgeTone::Accent)
+        } else {
+            ("READY", BadgeTone::Success)
+        };
+        sb.badge(lbl, tone, x + w.saturating_sub(74), y + 8, 60, 20, pal);
+    }
+
+    // Peak-amplitude rounded waveform bars.
+    let bars: u64 = if w >= 500 {
+        20
+    } else if w >= 360 {
+        14
+    } else {
+        10
+    };
+    let bar_area_w = w.saturating_sub(28);
+    let bar_step = (bar_area_w / bars).max(10);
+    let bar_w = bar_step.saturating_sub(4).max(4);
+    let wave_max_half: u64 = if wave_h >= 140 { 22 } else { 12 };
+    let wave_mid_y = y + 34 + wave_max_half;
+    for i in 0..bars {
+        let sample_idx = ((i as usize) * meta.waveform.len().max(1)) / (bars as usize);
+        let amp_pct = meta
+            .waveform
+            .get(sample_idx)
+            .copied()
+            .map(u64::from)
+            .unwrap_or_else(|| {
+                ((i.wrapping_mul(17) ^ meta.source_frames.wrapping_add(i * 7)) % 70) + 15
+            });
+        let half_h = 3 + ((amp_pct * wave_max_half) / 100);
+        let bar_color = if state.master_muted {
+            pal.border_strong
+        } else if meta.play_count > 0 {
+            pal.accent
+        } else {
+            pal.info
+        };
+        sb.rounded_rect(
+            x + 14 + i * bar_step,
+            wave_mid_y.saturating_sub(half_h),
+            bar_w,
+            half_h * 2,
+            2,
+            bar_color,
+        );
+    }
+
+    // Compact 4-channel mixer strip when height permits.
+    let strip_y = wave_mid_y + wave_max_half + 12;
+    if strip_y + 52 <= y + wave_h {
+        sb.divider(pal, x + 14, strip_y, w.saturating_sub(28));
+        let strip_w = w.saturating_sub(28);
+        let cols: u64 = if w >= 420 { 4 } else { 2 };
+        let col_w = (strip_w / cols).max(80);
+        for idx in 0..cols {
+            let cx = x + 14 + idx * col_w;
+            let cw_inner = col_w.saturating_sub(10);
+            let ch = state.mixer_channels.get(idx as usize);
+            let (vol, muted, written) = match ch {
+                Some(c) => (c.volume, c.muted, c.frames_written),
+                None => (100, false, 0),
+            };
+            let head = format!("CH{idx} {vol}%");
+            sb.text_px(
+                cx,
+                strip_y + 8,
+                11,
+                WEIGHT_MEDIUM,
+                FAMILY_MONO,
+                if muted { pal.danger } else { pal.text_primary },
+                &fit_chars(&head, (cw_inner / 7).max(6) as usize),
+            );
+            let meter_y = strip_y + 26;
+            sb.rounded_rect(cx, meter_y, cw_inner, 6, 3, pal.bg_elevated);
+            let fill_w = (cw_inner * vol.min(100)) / 100;
+            if fill_w > 0 {
+                let meter_col = if muted || state.master_muted {
+                    pal.border_strong
+                } else if written > 0 {
+                    pal.success
+                } else {
+                    pal.accent
+                };
+                sb.rounded_rect(cx, meter_y, fill_w.max(4), 6, 3, meter_col);
+            }
+            let f_line = if muted {
+                String::from("muted")
+            } else {
+                format!("{written}f")
+            };
+            sb.text_px(
+                cx,
+                strip_y + 36,
+                10,
+                WEIGHT_REGULAR,
+                FAMILY_MONO,
+                pal.text_muted,
+                &fit_chars(&f_line, (cw_inner / 6).max(5) as usize),
+            );
+        }
+    } else if strip_y + 16 <= y + wave_h {
+        let play_hint = if meta.play_count > 0 || state.streams_mixed > 0 {
+            format!(
+                "Plays: {} | Mixed: {} frames ({} passes)",
+                meta.play_count, state.mixed_frames, state.streams_mixed
+            )
+        } else {
+            String::from("Press Play WAV or Space to stream via 4-ch PCM mixer")
+        };
+        sb.text_px(
+            x + 14,
+            strip_y,
+            11,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &fit_chars(&play_hint, (w.saturating_sub(28) / 7).max(16) as usize),
+        );
+    }
+
+    // Bottom sleek audio waveform/mixer control card.
+    render_audio_control_card(sb, pal, state, meta, cw, x, ctrl_y, w, ctrl_h);
+
+    format!(
+        "{} Hz | {} ch | {}-bit PCM | {} ms ({} B) | Plays: {}",
+        meta.sample_rate,
+        meta.channels,
+        meta.bits_per_sample,
+        meta.duration_ms,
+        meta.bytes,
+        meta.play_count
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_audio_control_card(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &ViewerState,
+    meta: &WavMetadata,
+    cw: u64,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+) {
+    sb.card(pal, x, y, w, h, 12);
+
+    // Rounded progress bar row.
+    let prog_pct: u8 = if meta.play_count == 0 {
+        0
+    } else {
+        meta.last_played_frames
+            .saturating_mul(100)
+            .checked_div(meta.source_frames)
+            .map_or(100, |pct| pct.clamp(15, 100) as u8)
+    };
+    let time_lbl = format!("{} ms", meta.duration_ms);
+    let time_w = 54u64;
+    let prog_w = w.saturating_sub(28 + time_w + 8).max(80);
+    sb.progress_bar(prog_pct, x + 14, y + 12, prog_w, 6, pal);
+    sb.text_px(
+        x + 14 + prog_w + 8,
+        y + 8,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_MONO,
+        pal.text_muted,
+        &fit_chars(&time_lbl, 8),
+    );
+
+    // Transport + volume rounded controls row.
+    let compact = cw < 420;
+    let btn_h: u64 = if h >= 68 { 28 } else { 24 };
+    let btn_y = y + h.saturating_sub(btn_h + 9);
+    let play_w: u64 = if compact { 68 } else { 96 };
+    let play_lbl = if compact { "Play" } else { "Play WAV" };
+    sb.button(
+        NODE_BTN_PRIMARY,
+        "PlayWav",
+        play_lbl,
+        ButtonStyle::Primary,
+        x + 14,
+        btn_y,
+        play_w,
+        btn_h,
+        pal,
+    );
+
+    let gap: u64 = if compact { 4 } else { 6 };
+    let vol_btn_w: u64 = if compact { 46 } else { 56 };
+    let mute_w: u64 = if compact { 52 } else { 66 };
+    let mut rx = x + w.saturating_sub(14);
+
+    rx = rx.saturating_sub(vol_btn_w);
+    sb.button(
+        NODE_BTN_TERTIARY,
+        "VolUp",
+        "Vol +",
+        ButtonStyle::Secondary,
+        rx,
+        btn_y,
+        vol_btn_w,
+        btn_h,
+        pal,
+    );
+
+    rx = rx.saturating_sub(gap + vol_btn_w);
+    sb.button(
+        NODE_BTN_SECONDARY,
+        "VolDown",
+        "Vol -",
+        ButtonStyle::Secondary,
+        rx,
+        btn_y,
+        vol_btn_w,
+        btn_h,
+        pal,
+    );
+
+    rx = rx.saturating_sub(gap + mute_w);
+    let mute_lbl = if state.master_muted { "Unmute" } else { "Mute" };
+    sb.button(
+        NODE_BTN_MUTE,
+        "ToggleMute",
+        mute_lbl,
+        if state.master_muted {
+            ButtonStyle::Danger
+        } else {
+            ButtonStyle::Secondary
+        },
+        rx,
+        btn_y,
+        mute_w,
+        btn_h,
+        pal,
+    );
+
+    // Volume icon + numeric readout beside volume buttons.
+    let vol_icon = if state.master_muted {
+        icon::VOLUME_MUTE
+    } else {
+        icon::VOLUME
+    };
+    let vol_icon_color = if state.master_muted {
+        pal.danger
+    } else {
+        pal.accent
+    };
+    let vol_text_w: u64 = if cw >= 460 { 38 } else { 0 };
+    if vol_text_w > 0 && rx > x + 14 + play_w + 64 {
+        rx = rx.saturating_sub(vol_text_w + 4);
+        let v_lbl = format!("{}%", state.volume_pct);
+        sb.text_px(
+            rx,
+            center_text_y(btn_y, btn_h, 12),
+            12,
+            WEIGHT_MEDIUM,
+            FAMILY_MONO,
+            pal.text_secondary,
+            &v_lbl,
+        );
+    }
+    if rx > x + 14 + play_w + 26 {
+        let icon_x = rx.saturating_sub(22);
+        sb.icon(
+            icon_x,
+            btn_y + (btn_h - 16) / 2,
+            16,
+            vol_icon,
+            vol_icon_color,
+        );
+    }
+}
+
+fn render_error_viewport(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    err: &str,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+) {
+    sb.card(pal, x, y, w, h, 12);
+    let cy = y + h / 2;
+    sb.badge(
+        "Media Error",
+        BadgeTone::Danger,
+        x + 18,
+        cy.saturating_sub(28),
+        92,
+        20,
+        pal,
+    );
+    sb.text_px(
+        x + 18,
+        cy + 2,
+        13,
+        WEIGHT_MEDIUM,
+        FAMILY_SANS,
+        pal.danger,
+        &fit_chars(err, (w.saturating_sub(36) / 8).max(16) as usize),
+    );
 }

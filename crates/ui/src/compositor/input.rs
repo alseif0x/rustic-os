@@ -1192,7 +1192,9 @@ impl Desktop {
             if let Some(r) = dock_hover_dirty_rect(self) {
                 self.mark_clamped_dirty(r);
             } else {
-                self.mark_shell_bars_dirty();
+                let h = dp(116, u32::from(self.scale_pct)).min(self.surface.height());
+                let y = self.surface.height().saturating_sub(h) as i32;
+                self.mark_clamped_dirty(Rect::new(0, y, self.surface.width(), h));
             }
         }
 

@@ -1,68 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Semantic tree and 2D draw-command renderer for `/bin/launcher.elf` (Spotlight).
+//! Aurora Forge v5 Spotlight command palette renderer for `/bin/launcher.elf`.
 
-use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::Value;
+use alloc::{format, string::String, vec::Vec};
+use rustic_sdk::{
+    rbus::Value,
+    ui_kit::{
+        BadgeTone, ButtonStyle, FAMILY_SANS, SHADOW_FLOATING, SceneBuilder, WEIGHT_BOLD,
+        WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+    },
+};
 
 use crate::app::{
     LauncherState, NODE_BTN_CLOSE, NODE_BTN_LAUNCH, NODE_HEADING, NODE_QUERY, NODE_RESULT_BASE,
-    NODE_STATUS, NODE_WINDOW,
+    NODE_STATUS, ResultTarget, SearchResult,
 };
 
-struct Palette {
-    bg: u64,
-    panel: u64,
-    input: u64,
-    row_bg: u64,
-    row_sel: u64,
-    border: u64,
-    accent: u64,
-    badge_app: u64,
-    badge_pkg: u64,
-    badge_file: u64,
-    text: u64,
-    muted: u64,
-    btn_text: u64,
-}
-
-fn palette_for(theme: &str) -> Palette {
-    if theme == "light" {
-        Palette {
-            bg: 0xFFF2_F5FA,
-            panel: 0xFFE6_EDF7,
-            input: 0xFFFF_FFFF,
-            row_bg: 0xFFFF_FFFF,
-            row_sel: 0xFFDB_EBFE,
-            border: 0xFFB8_C7DC,
-            accent: 0xFF25_63EB,
-            badge_app: 0xFF1D_4ED8,
-            badge_pkg: 0xFF04_7857,
-            badge_file: 0xFF0F_766E,
-            text: 0xFF0F_172A,
-            muted: 0xFF47_5569,
-            btn_text: 0xFFFF_FFFF,
-        }
-    } else {
-        Palette {
-            bg: 0xFF0F_172A,
-            panel: 0xFF1E_293B,
-            input: 0xFF0A_101C,
-            row_bg: 0xFF16_2032,
-            row_sel: 0xFF1E_3A5F,
-            border: 0xFF33_4155,
-            accent: 0xFF25_63EB,
-            badge_app: 0xFF25_63EB,
-            badge_pkg: 0xFF05_9669,
-            badge_file: 0xFF0D_9488,
-            text: 0xFFF8_FAFC,
-            muted: 0xFF94_A3B8,
-            btn_text: 0xFFFF_FFFF,
-        }
-    }
-}
-
-fn fit_line(text: &str, max_px: u64) -> String {
-    let max_chars = (max_px / 8) as usize;
+fn fit_line(text: &str, max_px: u64, px_size: u16) -> String {
+    let char_w = ((u64::from(px_size) * 58) / 100).max(6);
+    let max_chars = (max_px / char_w) as usize;
     if max_chars <= 3 || text.chars().count() <= max_chars {
         return String::from(text);
     }
@@ -71,260 +26,267 @@ fn fit_line(text: &str, max_px: u64) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    value: &str,
-    focused: bool,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: &[u64],
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::from(value))),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(focused)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (
-            String::from("children"),
-            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
-        ),
-    ])
+fn result_icon(item: &SearchResult) -> u16 {
+    match &item.target {
+        ResultTarget::App(id) => match id.as_str() {
+            "terminal" => icon::TERMINAL,
+            "browser" => icon::BROWSER,
+            "files" => icon::FILES,
+            "editor" => icon::EDITOR,
+            "sysmon" => icon::SYSMON,
+            "settings" => icon::SETTINGS,
+            "store" => icon::STORE,
+            "ai" => icon::COPILOT,
+            "guard" => icon::SHIELD_CHECK,
+            "hwdiag" => icon::HWDIAG,
+            "inspector" => icon::INSPECTOR,
+            "install-gui" => icon::INSTALLER,
+            "demo3d" => icon::BOLT,
+            _ => icon::HEX_LOGO,
+        },
+        ResultTarget::File(path) => {
+            if item.badge == "PKG" {
+                icon::PACKAGE
+            } else if path.ends_with(".rs")
+                || path.ends_with(".c")
+                || path.ends_with(".py")
+                || path.ends_with(".html")
+                || path.ends_with(".js")
+            {
+                icon::CODE
+            } else {
+                icon::FILE
+            }
+        }
+    }
 }
 
-fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, text: &str, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-fn cmd_text_scaled(x: u64, y: u64, text: &str, color: u64, scale: u64) -> Value {
-    Value::Map(vec![
-        (
-            String::from("kind"),
-            Value::Str(String::from("text_scaled")),
-        ),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("color"), Value::U64(color)),
-        (String::from("scale"), Value::U64(scale)),
-    ])
+fn result_shortcut_or_badge(item: &SearchResult) -> (&'static str, BadgeTone) {
+    match &item.target {
+        ResultTarget::App(id) => match id.as_str() {
+            "terminal" => ("Ctrl+Alt+T", BadgeTone::Neutral),
+            "browser" => ("Super+B", BadgeTone::Neutral),
+            "files" => ("Super+E", BadgeTone::Neutral),
+            "settings" => ("Super+I", BadgeTone::Neutral),
+            "store" => ("Super+S", BadgeTone::Neutral),
+            "ai" => ("Super+A", BadgeTone::Accent),
+            _ => ("APP", BadgeTone::Accent),
+        },
+        ResultTarget::File(_) => match item.badge {
+            "PKG" => ("PKG", BadgeTone::Success),
+            "IDX" => ("IDX", BadgeTone::Info),
+            _ => ("FILE", BadgeTone::Neutral),
+        },
+    }
 }
 
 pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>, Vec<Value>) {
-    let pal = palette_for(&state.theme);
-    let cw = win_w.saturating_sub(4).max(360);
-    let ch = win_h.saturating_sub(28).max(240);
+    // Frameless overlay exposes full `(win_w, win_h)` client coordinates.
+    let cw = win_w.max(440);
+    let ch = win_h.max(300);
+    let pal = state.shell_theme.palette();
 
-    let mut cmds = Vec::new();
-    let mut nodes = Vec::new();
-    let mut children = Vec::new();
+    let mut sb = SceneBuilder::new();
 
-    cmds.push(cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg));
-    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 78, pal.panel));
-    cmds.push(cmd_rect("border", 0, 77, cw, 1, pal.border));
+    // Floating rounded Spotlight surface with drop shadow & accent focus border.
+    sb.shadow(0, 0, cw, ch, 16, SHADOW_FLOATING);
+    sb.rounded_rect(0, 0, cw, ch, 16, pal.bg_surface);
+    sb.rounded_border(0, 0, cw, ch, 16, 2, pal.accent);
 
-    cmds.push(cmd_text_scaled(14, 5, "Spotlight", pal.text, 2));
-    cmds.push(cmd_text(
-        172,
-        15,
-        &fit_line("Alt+Space | Apps, Packages & Files", cw.saturating_sub(186)),
-        pal.muted,
-    ));
-    nodes.push(node(
+    // Compact top eyebrow header (no duplicate window titlebar).
+    sb.icon(16, 12, 16, icon::HEX_LOGO, pal.accent);
+    sb.text_px(
+        38,
+        13,
+        13,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        "Spotlight",
+    );
+    let hint = "Super+Space · Ctrl+K";
+    let hint_w = (hint.len() as u64) * 7;
+    sb.text_px(
+        cw.saturating_sub(hint_w + 18),
+        14,
+        11,
+        WEIGHT_MEDIUM,
+        FAMILY_SANS,
+        pal.text_muted,
+        hint,
+    );
+    sb.push_node(
         NODE_HEADING,
         "heading",
         "SpotlightHeading",
         "Spotlight — Apps, Packages & Files",
         "",
         false,
-        (14, 4, cw.saturating_sub(28), 32),
+        (16, 10, cw.saturating_sub(32), 20),
         &[],
-        &[],
-    ));
-    children.push(NODE_HEADING);
+    );
 
-    // Search bar input + Launch + Esc buttons
-    let close_x = cw.saturating_sub(68);
-    let launch_x = close_x.saturating_sub(78);
-    let query_w = launch_x.saturating_sub(22).max(160);
+    // Rounded search bar with `icon::SEARCH` + Open + Esc pills.
+    let bar_y = 36u64;
+    let bar_h = 38u64;
+    let close_w = 54u64;
+    let launch_w = 68u64;
+    let close_x = cw.saturating_sub(close_w + 16);
+    let launch_x = close_x.saturating_sub(launch_w + 8);
+    let query_x = 16u64;
+    let query_w = launch_x.saturating_sub(query_x + 8).max(180);
 
-    cmds.push(cmd_rect("fill_rect", 14, 42, query_w, 28, pal.input));
-    cmds.push(cmd_rect("border", 14, 42, query_w, 28, pal.accent));
-    let display_q = if state.query.is_empty() {
-        String::from("Search apps, installed packages or files...")
+    sb.rounded_rect(query_x, bar_y, query_w, bar_h, 10, pal.bg_input);
+    sb.rounded_border(query_x, bar_y, query_w, bar_h, 10, 2, pal.accent);
+    sb.icon(query_x + 12, bar_y + 11, 16, icon::SEARCH, pal.accent);
+
+    let (display_q, q_col) = if state.query.is_empty() {
+        (
+            fit_line(
+                "Search apps, installed packages, or files...",
+                query_w.saturating_sub(44),
+                14,
+            ),
+            pal.text_muted,
+        )
     } else {
-        fit_line(&state.query, query_w.saturating_sub(16))
+        let mut with_caret = state.query.clone();
+        with_caret.push('|');
+        (
+            fit_line(&with_caret, query_w.saturating_sub(44), 14),
+            pal.text_primary,
+        )
     };
-    let q_color = if state.query.is_empty() {
-        pal.muted
-    } else {
-        pal.text
-    };
-    cmds.push(cmd_text(22, 49, &display_q, q_color));
-    nodes.push(node(
+    sb.text_px(
+        query_x + 36,
+        center_text_y(bar_y, bar_h, 14),
+        14,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        q_col,
+        &display_q,
+    );
+    sb.push_node(
         NODE_QUERY,
         "text_input",
         "SpotlightQuery",
         "",
         &state.query,
         true,
-        (14, 42, query_w, 28),
-        &["focus", "set_value", "submit"],
-        &[],
-    ));
-    children.push(NODE_QUERY);
+        (query_x, bar_y, query_w, bar_h),
+        &["focus", "click", "set_value", "submit"],
+    );
 
-    cmds.push(cmd_rect("fill_rect", launch_x, 42, 70, 28, pal.accent));
-    cmds.push(cmd_text(launch_x + 12, 49, "Open", pal.btn_text));
-    nodes.push(node(
+    sb.button(
         NODE_BTN_LAUNCH,
-        "button",
         "LaunchTop",
         "Open",
-        "",
-        false,
-        (launch_x, 42, 70, 28),
-        &["focus", "click"],
-        &[],
-    ));
-    children.push(NODE_BTN_LAUNCH);
-
-    cmds.push(cmd_rect("fill_rect", close_x, 42, 54, 28, pal.border));
-    cmds.push(cmd_text(close_x + 12, 49, "Esc", pal.text));
-    nodes.push(node(
+        ButtonStyle::Primary,
+        launch_x,
+        bar_y,
+        launch_w,
+        bar_h,
+        &pal,
+    );
+    sb.button(
         NODE_BTN_CLOSE,
-        "button",
         "CloseSpotlight",
         "Esc",
-        "",
-        false,
-        (close_x, 42, 54, 28),
-        &["focus", "click"],
-        &[],
-    ));
-    children.push(NODE_BTN_CLOSE);
+        ButtonStyle::Ghost,
+        close_x,
+        bar_y,
+        close_w,
+        bar_h,
+        &pal,
+    );
 
-    // Filtered result rows
-    let row_y0 = 86u64;
-    let row_h = 28u64;
-    let row_stride = 30u64;
-    let row_w = cw.saturating_sub(28);
-    let max_rows = ((ch.saturating_sub(116)) / row_stride) as usize;
+    sb.divider(&pal, 16, 82, cw.saturating_sub(32));
+
+    // Rounded result rows with per-app vector icons and right shortcut badges.
+    let status_h = 30u64;
+    let status_y = ch.saturating_sub(status_h);
+    let row_y0 = 90u64;
+    let row_h = 34u64;
+    let row_stride = 36u64;
+    let row_x = 16u64;
+    let row_w = cw.saturating_sub(32);
+    let max_rows = (status_y.saturating_sub(row_y0 + 6) / row_stride) as usize;
 
     for (idx, item) in state.results.iter().take(max_rows).enumerate() {
         let ry = row_y0 + (idx as u64) * row_stride;
         let is_sel = idx == state.selected;
-        cmds.push(cmd_rect(
-            "fill_rect",
-            14,
-            ry,
-            row_w,
-            row_h,
-            if is_sel { pal.row_sel } else { pal.row_bg },
-        ));
         if is_sel {
-            cmds.push(cmd_rect("border", 14, ry, row_w, row_h, pal.accent));
+            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.accent_soft);
+            sb.rounded_border(row_x, ry, row_w, row_h, 10, 1, pal.accent);
+        } else if idx % 2 == 1 {
+            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.bg_row_alt);
         }
-        let badge_bg = match item.badge {
-            "APP" => pal.badge_app,
-            "PKG" => pal.badge_pkg,
-            _ => pal.badge_file,
-        };
-        cmds.push(cmd_rect("fill_rect", 20, ry + 5, 42, 18, badge_bg));
-        cmds.push(cmd_text(25, ry + 6, item.badge, pal.btn_text));
 
-        let label_line = format!("{}  -  {}", item.label, item.detail);
-        cmds.push(cmd_text(
-            70,
-            ry + 6,
-            &fit_line(&label_line, row_w.saturating_sub(68)),
-            pal.text,
-        ));
+        let ico = result_icon(item);
+        let icon_fg = if is_sel {
+            pal.accent
+        } else {
+            pal.text_secondary
+        };
+        sb.icon(row_x + 10, ry + 8, 18, ico, icon_fg);
+
+        let (right_lbl, right_tone) = result_shortcut_or_badge(item);
+        let badge_w = ((right_lbl.len() as u64) * 8 + 18).clamp(46, 100);
+        let badge_x = row_x + row_w.saturating_sub(badge_w + 8);
+        sb.badge(right_lbl, right_tone, badge_x, ry + 7, badge_w, 20, &pal);
+
+        let text_max = badge_x.saturating_sub(row_x + 44);
+        let label_line = format!("{}  ·  {}", item.label, item.detail);
+        let shown = fit_line(&label_line, text_max, 13);
+        sb.text_px(
+            row_x + 36,
+            center_text_y(ry, row_h, 13),
+            13,
+            if is_sel { WEIGHT_BOLD } else { WEIGHT_MEDIUM },
+            FAMILY_SANS,
+            if is_sel {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            &shown,
+        );
+
         let nid = NODE_RESULT_BASE + idx as u64;
-        nodes.push(node(
+        sb.push_node(
             nid,
             "button",
             &format!("Result:{}:{}", item.badge, item.label),
             &label_line,
             "",
-            false,
-            (14, ry, row_w, row_h),
+            is_sel,
+            (row_x, ry, row_w, row_h),
             &["focus", "click"],
-            &[],
-        ));
-        children.push(nid);
+        );
     }
 
-    // Status bar
-    let status_y = ch.saturating_sub(24);
-    cmds.push(cmd_rect("fill_rect", 0, status_y, cw, 24, pal.panel));
-    cmds.push(cmd_text(
-        14,
-        status_y + 4,
-        &fit_line(&state.status_line, cw.saturating_sub(28)),
-        pal.muted,
-    ));
-    nodes.push(node(
+    // Compact footer status bar.
+    sb.divider(&pal, 16, status_y, cw.saturating_sub(32));
+    let status_fit = fit_line(&state.status_line, cw.saturating_sub(32), 11);
+    sb.text_px(
+        16,
+        center_text_y(status_y, status_h, 11),
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        pal.text_muted,
+        &status_fit,
+    );
+    sb.push_node(
         NODE_STATUS,
         "status_bar",
         "SpotlightStatus",
         &state.status_line,
         "",
         false,
-        (0, status_y, cw, 24),
+        (16, status_y, cw.saturating_sub(32), status_h),
         &[],
-        &[],
-    ));
-    children.push(NODE_STATUS);
+    );
 
-    let mut all_nodes = Vec::with_capacity(nodes.len() + 1);
-    all_nodes.push(node(
-        NODE_WINDOW,
-        "window",
-        "Spotlight",
-        "Quick Spotlight Launcher",
-        "",
-        false,
-        (0, 0, cw, ch),
-        &[],
-        &children,
-    ));
-    all_nodes.extend(nodes);
-    (all_nodes, cmds)
+    sb.finish("Spotlight", cw, ch)
 }

@@ -2,7 +2,10 @@
 //! Interactive Settings action handlers over scoped `RBus`.
 
 use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::Value;
+use rustic_sdk::{
+    rbus::Value,
+    ui_kit::{AccentKind, parse_shell_config, set_shell_config_request},
+};
 
 use super::{
     SettingsBus, SettingsState, apply_bt_scan_payload, apply_bt_status_payload, rbus_req,
@@ -26,19 +29,173 @@ pub(super) fn set_keymap(bus: &mut impl SettingsBus, state: &mut SettingsState, 
     }
 }
 
+fn accent_wire_name(accent: AccentKind) -> &'static str {
+    match accent {
+        AccentKind::Copper => "ember",
+        AccentKind::Azure => "azure",
+        AccentKind::Emerald => "emerald",
+        AccentKind::Amethyst => "amethyst",
+        AccentKind::Graphite => "graphite",
+    }
+}
+
+fn apply_shell_config_payload(state: &mut SettingsState, payload: &Value) {
+    if payload.as_map().is_none() {
+        return;
+    }
+    let dark = state.shell_theme.dark;
+    let mut snap = parse_shell_config(payload);
+    if payload.get("theme").and_then(Value::as_str).is_none() {
+        snap.dark = dark;
+    }
+    if let Some(layout) = payload.get("layout").and_then(Value::as_str) {
+        snap.layout_mode = String::from(layout);
+    }
+    if let Some(topbar) = payload.get("topbar").and_then(Value::as_str) {
+        snap.top_bar_mode = String::from(topbar);
+    }
+    if let Some(ctrl) = payload.get("controls").and_then(Value::as_str) {
+        snap.controls_side = String::from(ctrl);
+    }
+    state.shell_theme = snap;
+}
+
 pub(super) fn set_theme(bus: &mut impl SettingsBus, state: &mut SettingsState, mode: &str) {
-    match bus.call(&rbus_req(
+    let theme_resp = bus.call(&rbus_req(
         "ui",
         "theme",
         "service:ui",
         vec![(String::from("mode"), Value::Str(String::from(mode)))],
-    )) {
+    ));
+    let shell_resp = bus.call(&set_shell_config_request(vec![(
+        String::from("theme"),
+        Value::Str(String::from(mode)),
+    )]));
+    if matches!(&theme_resp, Ok(r) if r.status.is_ok())
+        || matches!(&shell_resp, Ok(r) if r.status.is_ok())
+    {
+        state.theme = String::from(mode);
+        state.shell_theme.dark = !mode.eq_ignore_ascii_case("light");
+        if let Ok(r) = &shell_resp
+            && r.status.is_ok()
+        {
+            apply_shell_config_payload(state, &r.payload);
+        }
+        state.status_line = format!("Theme switched to {} & saved", mode.to_ascii_uppercase());
+    } else {
+        state.status_line = String::from("Failed to switch theme");
+    }
+}
+
+pub(super) fn set_shell_accent(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    accent: AccentKind,
+) {
+    let wire = accent_wire_name(accent);
+    match bus.call(&set_shell_config_request(vec![(
+        String::from("accent"),
+        Value::Str(String::from(wire)),
+    )])) {
         Ok(resp) if resp.status.is_ok() => {
-            state.theme = String::from(mode);
-            state.status_line = format!("Theme switched to {} & saved", mode.to_ascii_uppercase());
+            state.shell_theme.accent = accent;
+            apply_shell_config_payload(state, &resp.payload);
+            state.shell_theme.accent = accent;
+            state.status_line = format!("Accent set to {}", accent.label());
         }
         _ => {
-            state.status_line = String::from("Failed to switch theme");
+            state.status_line = String::from("Failed to update accent");
+        }
+    }
+}
+
+pub(super) fn set_shell_wallpaper(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    wallpaper: &str,
+) {
+    match bus.call(&set_shell_config_request(vec![(
+        String::from("wallpaper"),
+        Value::Str(String::from(wallpaper)),
+    )])) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.shell_theme.wallpaper = String::from(wallpaper);
+            apply_shell_config_payload(state, &resp.payload);
+            state.shell_theme.wallpaper = String::from(wallpaper);
+            state.status_line = format!("Wallpaper set to {}", wallpaper.to_ascii_uppercase());
+        }
+        _ => {
+            state.status_line = String::from("Failed to update wallpaper");
+        }
+    }
+}
+
+pub(super) fn set_shell_layout(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    layout: &str,
+) {
+    match bus.call(&set_shell_config_request(vec![(
+        String::from("layout"),
+        Value::Str(String::from(layout)),
+    )])) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.shell_theme.layout_mode = String::from(layout);
+            apply_shell_config_payload(state, &resp.payload);
+            state.shell_theme.layout_mode = String::from(layout);
+            state.status_line = format!(
+                "Shell layout: {}",
+                if layout == "taskbar" {
+                    "Full Taskbar"
+                } else {
+                    "Floating Dock"
+                }
+            );
+        }
+        _ => {
+            state.status_line = String::from("Failed to update shell layout");
+        }
+    }
+}
+
+pub(super) fn set_shell_topbar(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    topbar: &str,
+) {
+    match bus.call(&set_shell_config_request(vec![(
+        String::from("topbar"),
+        Value::Str(String::from(topbar)),
+    )])) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.shell_theme.top_bar_mode = String::from(topbar);
+            apply_shell_config_payload(state, &resp.payload);
+            state.shell_theme.top_bar_mode = String::from(topbar);
+            state.status_line = format!("Top bar mode: {topbar}");
+        }
+        _ => {
+            state.status_line = String::from("Failed to update top bar mode");
+        }
+    }
+}
+
+pub(super) fn set_shell_controls(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    controls: &str,
+) {
+    match bus.call(&set_shell_config_request(vec![(
+        String::from("controls"),
+        Value::Str(String::from(controls)),
+    )])) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.shell_theme.controls_side = String::from(controls);
+            apply_shell_config_payload(state, &resp.payload);
+            state.shell_theme.controls_side = String::from(controls);
+            state.status_line = format!("Window controls: {controls}");
+        }
+        _ => {
+            state.status_line = String::from("Failed to update window controls");
         }
     }
 }

@@ -33,6 +33,12 @@ struct MockSettingsBus {
     bt_hci_events: u64,
     display_w: u64,
     display_h: u64,
+    shell_accent: String,
+    shell_wallpaper: String,
+    shell_layout: String,
+    shell_topbar: String,
+    shell_controls: String,
+    shell_config_calls: u64,
     ejected_usb: bool,
     logged_out: bool,
     events: Vec<(u64, &'static str, &'static str)>,
@@ -76,6 +82,12 @@ impl Default for MockSettingsBus {
             bt_hci_events: 6,
             display_w: 1024,
             display_h: 768,
+            shell_accent: String::from("ember"),
+            shell_wallpaper: String::from("ember"),
+            shell_layout: String::from("dock"),
+            shell_topbar: String::from("adaptive"),
+            shell_controls: String::from("right"),
+            shell_config_calls: 0,
             ejected_usb: false,
             logged_out: false,
             events: Vec::new(),
@@ -136,6 +148,71 @@ impl SettingsBus for MockSettingsBus {
                     String::from("theme"),
                     Value::Str(self.theme.clone()),
                 )])
+            }
+            ("ui", "shell_config") => Value::Map(vec![
+                (
+                    String::from("accent"),
+                    Value::Str(self.shell_accent.clone()),
+                ),
+                (
+                    String::from("wallpaper"),
+                    Value::Str(self.shell_wallpaper.clone()),
+                ),
+                (
+                    String::from("layout"),
+                    Value::Str(self.shell_layout.clone()),
+                ),
+                (
+                    String::from("topbar"),
+                    Value::Str(self.shell_topbar.clone()),
+                ),
+                (
+                    String::from("controls"),
+                    Value::Str(self.shell_controls.clone()),
+                ),
+            ]),
+            ("ui", "set_shell_config") => {
+                self.shell_config_calls += 1;
+                if let Some(a) = req.arg("accent").and_then(Value::as_str) {
+                    self.shell_accent = String::from(a);
+                }
+                if let Some(wp) = req.arg("wallpaper").and_then(Value::as_str) {
+                    self.shell_wallpaper = String::from(wp);
+                }
+                if let Some(l) = req.arg("layout").and_then(Value::as_str) {
+                    self.shell_layout = String::from(l);
+                }
+                if let Some(tb) = req.arg("topbar").and_then(Value::as_str) {
+                    self.shell_topbar = String::from(tb);
+                }
+                if let Some(c) = req.arg("controls").and_then(Value::as_str) {
+                    self.shell_controls = String::from(c);
+                }
+                if let Some(t) = req.arg("theme").and_then(Value::as_str) {
+                    self.theme = String::from(t);
+                }
+                Value::Map(vec![
+                    (
+                        String::from("accent"),
+                        Value::Str(self.shell_accent.clone()),
+                    ),
+                    (
+                        String::from("wallpaper"),
+                        Value::Str(self.shell_wallpaper.clone()),
+                    ),
+                    (
+                        String::from("layout"),
+                        Value::Str(self.shell_layout.clone()),
+                    ),
+                    (
+                        String::from("topbar"),
+                        Value::Str(self.shell_topbar.clone()),
+                    ),
+                    (
+                        String::from("controls"),
+                        Value::Str(self.shell_controls.clone()),
+                    ),
+                ])
             }
             ("ui", "info") => Value::Map(vec![
                 (String::from("width"), Value::U64(self.display_w)),
@@ -806,7 +883,12 @@ fn settings_wifi_dataplane_bluetooth_flow_and_non_overlapping_scene_bounds() {
     let (nodes, cmds) = build_scene(&full_state, cfg.w, cfg.h);
     let texts: Vec<&str> = cmds
         .iter()
-        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))
+        .filter(|c| {
+            matches!(
+                c.get("kind").and_then(Value::as_str),
+                Some("text" | "text_px" | "text_mono")
+            )
+        })
         .filter_map(|c| c.get("text").and_then(Value::as_str))
         .collect();
     assert!(
@@ -880,7 +962,12 @@ fn settings_wifi_dataplane_bluetooth_flow_and_non_overlapping_scene_bounds() {
     // Verify all text commands (16px glyph height) do not vertically overlap within overlapping X spans.
     let text_boxes: Vec<(u64, u64, u64, &str)> = cmds
         .iter()
-        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))
+        .filter(|c| {
+            matches!(
+                c.get("kind").and_then(Value::as_str),
+                Some("text" | "text_px" | "text_mono")
+            )
+        })
         .map(|c| {
             let x = c.get("x").and_then(Value::as_u64).unwrap();
             let y = c.get("y").and_then(Value::as_u64).unwrap();
@@ -1072,7 +1159,12 @@ fn settings_network_tab_ssh_toggle_and_non_overlapping_bounds() {
 
     let text_boxes: Vec<(u64, u64, u64, &str)> = cmds
         .iter()
-        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))
+        .filter(|c| {
+            matches!(
+                c.get("kind").and_then(Value::as_str),
+                Some("text" | "text_px" | "text_mono")
+            )
+        })
         .map(|c| {
             let x = c.get("x").and_then(Value::as_u64).unwrap();
             let y = c.get("y").and_then(Value::as_u64).unwrap();
@@ -1093,6 +1185,90 @@ fn settings_network_tab_ssh_toggle_and_non_overlapping_bounds() {
                 !overlap,
                 "text '{as_str}' ({ax},{ay},w={aw}) overlaps '{bs_str}' ({bx},{by},w={bw})"
             );
+        }
+    }
+}
+
+#[test]
+fn settings_appearance_studio_updates_shell_config_and_renders_cleanly() {
+    let mut bus = MockSettingsBus {
+        events: vec![
+            (NODE_TAB_APPEARANCE, "click", ""),
+            (NODE_BTN_THEME_LIGHT, "click", ""),
+            (NODE_BTN_ACCENT_EMERALD, "click", ""),
+            (NODE_BTN_WP_FJORD, "click", ""),
+            (NODE_BTN_LAYOUT_TASKBAR, "click", ""),
+            (NODE_BTN_TOPBAR_FLOATING, "click", ""),
+            (NODE_BTN_CTRL_LEFT, "click", ""),
+            (NODE_BTN_ACCENT_COPPER, "click", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        ..MockSettingsBus::default()
+    };
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert_eq!(bus.theme, "light");
+    assert_eq!(bus.shell_accent, "ember");
+    assert_eq!(bus.shell_wallpaper, "fjord");
+    assert_eq!(bus.shell_layout, "taskbar");
+    assert_eq!(bus.shell_topbar, "floating");
+    assert_eq!(bus.shell_controls, "left");
+    assert!(bus.shell_config_calls >= 7);
+    assert!(bus.closed);
+
+    let cfg = SettingsConfig::default();
+    for tab in [
+        SettingsTab::Appearance,
+        SettingsTab::General,
+        SettingsTab::Users,
+        SettingsTab::Network,
+        SettingsTab::Wifi,
+    ] {
+        for theme in ["dark", "light"] {
+            let state = SettingsState {
+                active_tab: tab,
+                theme: String::from(theme),
+                ..SettingsState::default()
+            };
+            let (nodes, cmds) = build_scene(&state, cfg.w, cfg.h);
+            assert!(!nodes.is_empty());
+            assert!(
+                cmds.len() < 160,
+                "settings tab {tab:?} ({theme}) emitted {} cmds >= 160",
+                cmds.len()
+            );
+            // Verify zero semantic node overlaps on every tab.
+            let win = &nodes[0];
+            let win_w = win.get("w").and_then(Value::as_u64).unwrap();
+            let win_h = win.get("h").and_then(Value::as_u64).unwrap();
+            let rects: Vec<(u64, u64, u64, u64, u64)> = nodes
+                .iter()
+                .skip(1)
+                .map(|n| {
+                    (
+                        n.get("id").and_then(Value::as_u64).unwrap(),
+                        n.get("x").and_then(Value::as_u64).unwrap(),
+                        n.get("y").and_then(Value::as_u64).unwrap(),
+                        n.get("w").and_then(Value::as_u64).unwrap(),
+                        n.get("h").and_then(Value::as_u64).unwrap(),
+                    )
+                })
+                .collect();
+            for &(id, x, y, w, h) in &rects {
+                assert!(
+                    x + w <= win_w && y + h <= win_h,
+                    "tab {tab:?} node {id} ({x},{y},{w},{h}) exceeds ({win_w}x{win_h})"
+                );
+            }
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (ia, ax, ay, aw, ah) = rects[i];
+                    let (ib, bx, by, bw, bh) = rects[j];
+                    assert!(
+                        !(ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah),
+                        "tab {tab:?} nodes {ia} ({ax},{ay},{aw},{ah}) and {ib} ({bx},{by},{bw},{bh}) overlap"
+                    );
+                }
+            }
         }
     }
 }

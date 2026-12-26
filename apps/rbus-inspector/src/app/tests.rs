@@ -7,10 +7,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{AccentKind, ThemePalette, icon};
 
 use super::{
-    InspectorBus, InspectorConfig, NODE_REVOKE_BASE, NODE_TAB_EVENTS, NODE_TAB_SERVICES,
-    NODE_TAB_TREES, NODE_WF_RUN_BASE, NODE_WIN_SEL_BASE, execute,
+    InspectorBus, InspectorConfig, NODE_FILTER_CLEAR, NODE_FILTER_INPUT, NODE_REVOKE_BASE,
+    NODE_TAB_EVENTS, NODE_TAB_SERVICES, NODE_TAB_SUBJECTS, NODE_TAB_TREES, NODE_WF_RUN_BASE,
+    NODE_WIN_SEL_BASE, execute,
 };
 
 struct MockInspectorBus {
@@ -20,6 +22,9 @@ struct MockInspectorBus {
     inspected_windows: Vec<u64>,
     last_nodes: Vec<Value>,
     last_cmds: Vec<Value>,
+    max_cmds_seen: usize,
+    shell_config: Option<Value>,
+    ui_theme: Option<&'static str>,
 }
 
 impl MockInspectorBus {
@@ -31,6 +36,9 @@ impl MockInspectorBus {
             inspected_windows: Vec::new(),
             last_nodes: Vec::new(),
             last_cmds: Vec::new(),
+            max_cmds_seen: 0,
+            shell_config: None,
+            ui_theme: None,
         }
     }
 }
@@ -64,6 +72,23 @@ impl InspectorBus for MockInspectorBus {
 
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
         match (req.service.as_str(), req.action.as_str()) {
+            ("ui", "shell_config") => {
+                if let Some(cfg) = self.shell_config.clone() {
+                    Ok(ok_resp(cfg))
+                } else {
+                    Err(RBusError::NotFound)
+                }
+            }
+            ("ui", "theme") => {
+                if let Some(theme) = self.ui_theme {
+                    Ok(ok_resp(Value::Map(vec![(
+                        String::from("theme"),
+                        Value::Str(String::from(theme)),
+                    )])))
+                } else {
+                    Err(RBusError::NotFound)
+                }
+            }
             ("ui", "open") => Ok(ok_resp(Value::Map(vec![(
                 String::from("window_id"),
                 Value::U64(10),
@@ -84,10 +109,17 @@ impl InspectorBus for MockInspectorBus {
                                     | "text_mono"
                                     | "text_scaled"
                                     | "image"
+                                    | "rounded_rect"
+                                    | "rounded_border"
+                                    | "gradient"
+                                    | "shadow"
+                                    | "icon"
+                                    | "text_px"
                             ),
                             "invalid compositor cmd kind: {kind}"
                         );
                     }
+                    self.max_cmds_seen = self.max_cmds_seen.max(cmds.len());
                     self.last_cmds = cmds.clone();
                 }
                 Ok(ok_resp(Value::Null))
@@ -137,17 +169,30 @@ impl InspectorBus for MockInspectorBus {
             }
             ("audit", "tail") => Ok(ok_resp(Value::Map(vec![(
                 String::from("entries"),
-                Value::List(vec![Value::Map(vec![
-                    (String::from("seq"), Value::U64(42)),
-                    (String::from("pid"), Value::U64(77)),
-                    (String::from("service"), Value::Str(String::from("vfs"))),
-                    (String::from("action"), Value::Str(String::from("read"))),
-                    (
-                        String::from("resource"),
-                        Value::Str(String::from("/work/app.rs")),
-                    ),
-                    (String::from("outcome"), Value::Str(String::from("allowed"))),
-                ])]),
+                Value::List(vec![
+                    Value::Map(vec![
+                        (String::from("seq"), Value::U64(42)),
+                        (String::from("pid"), Value::U64(77)),
+                        (String::from("service"), Value::Str(String::from("vfs"))),
+                        (String::from("action"), Value::Str(String::from("read"))),
+                        (
+                            String::from("resource"),
+                            Value::Str(String::from("/work/app.rs")),
+                        ),
+                        (String::from("outcome"), Value::Str(String::from("allowed"))),
+                    ]),
+                    Value::Map(vec![
+                        (String::from("seq"), Value::U64(43)),
+                        (String::from("pid"), Value::U64(88)),
+                        (String::from("service"), Value::Str(String::from("net"))),
+                        (String::from("action"), Value::Str(String::from("fetch"))),
+                        (
+                            String::from("resource"),
+                            Value::Str(String::from("https://blocked.example")),
+                        ),
+                        (String::from("outcome"), Value::Str(String::from("denied"))),
+                    ]),
+                ]),
             )]))),
             ("mission", "list") => Ok(ok_resp(Value::Map(vec![(
                 String::from("missions"),
@@ -290,5 +335,91 @@ fn inspector_exercises_all_four_tabs_revocation_workflow_and_ui_tree() {
             .iter()
             .any(|n| n.get("name").and_then(Value::as_str) == Some("tree_node_2")),
         "UI Trees tab must expose inspected window semantic nodes"
+    );
+    assert!(
+        bus.max_cmds_seen < 160,
+        "scene cmd count must stay < 160, got {}",
+        bus.max_cmds_seen
+    );
+}
+
+#[test]
+fn inspector_syncs_light_theme_accent_sidebar_icons_filter_and_resize() {
+    let cfg = InspectorConfig::parse("win_w=760 win_h=480").unwrap();
+    let mut bus = MockInspectorBus::new(vec![
+        (NODE_FILTER_INPUT, "set_value", "denied"),
+        (NODE_TAB_EVENTS, "click", ""),
+        (NODE_FILTER_CLEAR, "click", ""),
+        (NODE_TAB_SUBJECTS, "click", ""),
+        (0, "resize", "320x240"),
+        (0, "resize", "3840x2160"),
+        (NODE_TAB_EVENTS, "click", ""),
+    ]);
+    bus.shell_config = Some(Value::Map(vec![(
+        String::from("accent"),
+        Value::Str(String::from("azure")),
+    )]));
+    bus.ui_theme = Some("light");
+
+    execute(&cfg, &mut bus).unwrap();
+
+    let expected_pal = ThemePalette::for_theme(false, AccentKind::Azure);
+    assert_eq!(
+        bus.last_cmds[0].get("color").and_then(Value::as_u64),
+        Some(u64::from(expected_pal.bg_window)),
+        "window background must track Alabaster Mist Light theme via ui.theme"
+    );
+    assert!(
+        bus.last_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("icon")
+                && c.get("icon_id").and_then(Value::as_u64) == Some(u64::from(icon::INSPECTOR))
+        }),
+        "180px sidebar must render icon::INSPECTOR"
+    );
+    assert!(
+        bus.last_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("icon")
+                && c.get("icon_id").and_then(Value::as_u64) == Some(u64::from(icon::SHIELD))
+        }),
+        "180px sidebar must render icon::SHIELD"
+    );
+    assert!(
+        bus.last_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("icon")
+                && c.get("icon_id").and_then(Value::as_u64) == Some(u64::from(icon::CODE))
+        }),
+        "180px sidebar must render icon::CODE"
+    );
+    assert!(
+        bus.last_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("rounded_rect")
+                && c.get("color").and_then(Value::as_u64) == Some(u64::from(expected_pal.accent))
+        }),
+        "primary action must adopt synced Azure accent"
+    );
+
+    let filter_node = bus
+        .last_nodes
+        .iter()
+        .find(|n| n.get("name").and_then(Value::as_str) == Some("filter_input"))
+        .expect("filter_input semantic node must exist");
+    assert_eq!(
+        filter_node.get("role").and_then(Value::as_str),
+        Some("text_input")
+    );
+    let has_text = |needle: &str| {
+        bus.last_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("text_px")
+                && c.get("text").and_then(Value::as_str) == Some(needle)
+        })
+    };
+    assert!(
+        has_text("OK") && has_text("Denied"),
+        "Events tab must emit OK and Denied semantic BadgeTone pills"
+    );
+    assert!(
+        bus.max_cmds_seen < 160,
+        "all frames including 320x240 and 4K must stay < 160 cmds, got {}",
+        bus.max_cmds_seen
     );
 }

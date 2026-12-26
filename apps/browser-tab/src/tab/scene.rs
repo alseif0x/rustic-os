@@ -7,6 +7,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::Value;
+use rustic_sdk::ui_kit::{
+    FAMILY_SANS, ThemePalette, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+};
 use rustic_ui::{Color, Surface, draw_text};
 use rustic_web::{DrawCmd, WebPage, WebSemanticNode};
 
@@ -134,6 +137,7 @@ pub fn encode_browser_scene(
     client_h: u32,
     scroll_y: i32,
 ) -> (Vec<Value>, Vec<Value>) {
+    let pal = ThemePalette::dark();
     encode_browser_scene_v6(
         page,
         tab_titles,
@@ -148,6 +152,7 @@ pub fn encode_browser_scene(
         client_w,
         client_h,
         scroll_y,
+        &pal,
     )
 }
 
@@ -166,6 +171,7 @@ pub(super) fn encode_browser_scene_v6(
     client_w: u32,
     client_h: u32,
     scroll_y: i32,
+    pal: &ThemePalette,
 ) -> (Vec<Value>, Vec<Value>) {
     let top_chrome = CHROME_HEIGHT + if find_open { FIND_BAR_HEIGHT } else { 0 };
     let sem_nodes = page.semantic_nodes();
@@ -219,14 +225,15 @@ pub(super) fn encode_browser_scene_v6(
         (String::from("children"), Value::List(child_ids)),
     ]));
 
-    // Tab strip semantic nodes (`y = 2..22`).
+    // Tab strip semantic nodes (`y = 3..25`).
     let has_other_focus = url_focused || find_focused || page.focused_node().is_some();
-    let ctrl_reserve = 188u32;
+    let ctrl_reserve = 194u32;
     let avail_tab_w = client_w.saturating_sub(ctrl_reserve).max(48);
-    let pill_w = (avail_tab_w / (tab_titles.len().max(1) as u32)).clamp(44, 140);
-    let mut tab_x = 4u64;
+    let pill_w = (avail_tab_w / (tab_titles.len().max(1) as u32)).clamp(48, 152);
+    let mut tab_x = 6u64;
     for (idx, ttitle) in tab_titles.iter().enumerate() {
-        let label = sanitize_and_truncate(ttitle, ((pill_w.saturating_sub(8)) / 8).max(3) as usize);
+        let label =
+            sanitize_and_truncate(ttitle, ((pill_w.saturating_sub(14)) / 7).max(3) as usize);
         let name = format!("tab_{}", idx + 1);
         nodes.push(toolbar_node(
             NODE_TAB_BASE + idx as u64,
@@ -235,12 +242,12 @@ pub(super) fn encode_browser_scene_v6(
             &label,
             "",
             idx == active_tab && !has_other_focus,
-            (tab_x, 2, u64::from(pill_w), 20),
+            (tab_x, 3, u64::from(pill_w), 22),
             &["focus", "click"],
         ));
         tab_x += u64::from(pill_w) + 4;
     }
-    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(184)));
+    let new_tab_x = tab_x.min(u64::from(client_w.saturating_sub(186)));
     let close_tab_x = new_tab_x + 26;
     let bookmark_x = close_tab_x + 26;
     let download_x = bookmark_x + 36;
@@ -258,7 +265,7 @@ pub(super) fn encode_browser_scene_v6(
         "+",
         "",
         false,
-        (new_tab_x, 2, 22, 20),
+        (new_tab_x, 3, 22, 22),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -268,7 +275,7 @@ pub(super) fn encode_browser_scene_v6(
         "x",
         "",
         false,
-        (close_tab_x, 2, 22, 20),
+        (close_tab_x, 3, 22, 22),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -278,7 +285,7 @@ pub(super) fn encode_browser_scene_v6(
         &bm_label,
         "",
         false,
-        (bookmark_x, 2, 32, 20),
+        (bookmark_x, 3, 32, 22),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -288,7 +295,7 @@ pub(super) fn encode_browser_scene_v6(
         "DL",
         "",
         false,
-        (download_x, 2, 28, 20),
+        (download_x, 3, 28, 22),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -298,7 +305,7 @@ pub(super) fn encode_browser_scene_v6(
         "Lib",
         "",
         false,
-        (library_x, 2, 32, 20),
+        (library_x, 3, 32, 22),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -308,11 +315,13 @@ pub(super) fn encode_browser_scene_v6(
         "F",
         "",
         false,
-        (find_btn_x, 2, 24, 20),
+        (find_btn_x, 3, 24, 22),
         &["focus", "click"],
     ));
 
-    // Navigation toolbar semantic nodes (`y = 28..52`).
+    // Navigation toolbar semantic nodes (`y = tb_y + 5`, `h = 26`).
+    let nav_y = tb_y + 5;
+    let nav_h = 26u64;
     nodes.push(toolbar_node(
         NODE_BACK,
         "button",
@@ -320,7 +329,7 @@ pub(super) fn encode_browser_scene_v6(
         "<",
         "",
         false,
-        (4, tb_y + 4, 28, 24),
+        (4, nav_y, 28, nav_h),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -330,7 +339,7 @@ pub(super) fn encode_browser_scene_v6(
         ">",
         "",
         false,
-        (36, tb_y + 4, 28, 24),
+        (36, nav_y, 28, nav_h),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -340,7 +349,7 @@ pub(super) fn encode_browser_scene_v6(
         "R",
         "",
         false,
-        (68, tb_y + 4, 28, 24),
+        (68, nav_y, 28, nav_h),
         &["focus", "click"],
     ));
     nodes.push(toolbar_node(
@@ -350,7 +359,7 @@ pub(super) fn encode_browser_scene_v6(
         "",
         url_input,
         url_focused,
-        (100, tb_y + 4, u64::from(url_w), 24),
+        (100, nav_y, u64::from(url_w), nav_h),
         &["focus", "click", "set_value", "submit"],
     ));
     nodes.push(toolbar_node(
@@ -360,7 +369,7 @@ pub(super) fn encode_browser_scene_v6(
         "Go",
         "",
         false,
-        (go_x_u64, tb_y + 4, 40, 24),
+        (go_x_u64, nav_y, 40, nav_h),
         &["focus", "click"],
     ));
 
@@ -427,9 +436,18 @@ pub(super) fn encode_browser_scene_v6(
         }
     }
 
+    let page_h = client_h.saturating_sub(top_chrome).max(32);
     let mut cmds = Vec::with_capacity(
-        page.layout().display_list.len() + matches.len() + tab_titles.len() * 3 + 36,
+        page.layout().display_list.len() + matches.len() + tab_titles.len() * 3 + 40,
     );
+    cmds.push(cmd_rect(
+        "fill_rect",
+        0,
+        u64::from(top_chrome),
+        u64::from(client_w),
+        u64::from(page_h),
+        pal.bg_window,
+    ));
     let visible_img_count = page
         .layout()
         .display_list
@@ -488,8 +506,20 @@ pub(super) fn encode_browser_scene_v6(
         }
     }
 
+    // Subtle rounded viewport frame around the rendered web canvas.
+    if client_w > 12 && page_h > 12 {
+        cmds.push(cmd_rounded_border(
+            1,
+            u64::from(top_chrome) + 1,
+            u64::from(client_w.saturating_sub(2)),
+            u64::from(page_h.saturating_sub(2)),
+            8,
+            1,
+            pal.border_subtle,
+        ));
+    }
+
     // Crisp right-edge visual scrollbar track & thumb whenever page exceeds viewport height.
-    let page_h = client_h.saturating_sub(top_chrome).max(32);
     let content_h = page.layout().content_height;
     if content_h > page_h && client_w > 16 {
         let track_x = u64::from(client_w.saturating_sub(8));
@@ -501,7 +531,7 @@ pub(super) fn encode_browser_scene_v6(
             track_y,
             8,
             track_h,
-            0xFFE2_E8F0,
+            pal.bg_elevated,
         ));
         let max_scroll = content_h.saturating_sub(page_h).max(1);
         let thumb_h = ((track_h * u64::from(page_h)) / u64::from(content_h))
@@ -521,135 +551,115 @@ pub(super) fn encode_browser_scene_v6(
         ));
     }
 
-    // Paint the 24px multi-tab strip (`y = 0..24`).
+    // Paint the Aurora Forge v5 adaptive multi-tab strip (`y = 0..TAB_BAR_HEIGHT`).
     cmds.push(cmd_rect(
         "fill_rect",
         0,
         0,
         u64::from(client_w),
         tb_y,
-        0xFFCB_D5E1,
+        pal.bg_sidebar,
     ));
-    let mut draw_tx = 4u64;
+    let mut draw_tx = 6u64;
     for (idx, ttitle) in tab_titles.iter().enumerate() {
         let is_active = idx == active_tab;
         let bg = if is_active {
-            TOOLBAR_INPUT_BG_COLOR
+            pal.bg_surface
         } else {
-            TOOLBAR_BG_COLOR
+            pal.bg_elevated
         };
         let border = if is_active {
-            TOOLBAR_GO_BG_COLOR
+            pal.accent
         } else {
-            TOOLBAR_BORDER_COLOR
+            pal.border_subtle
         };
-        let label = sanitize_and_truncate(ttitle, ((pill_w.saturating_sub(8)) / 8).max(3) as usize);
-        cmds.push(cmd_rect("fill_rect", draw_tx, 2, u64::from(pill_w), 20, bg));
-        cmds.push(cmd_rect(
-            "border",
+        let fg = if is_active {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+        let label =
+            sanitize_and_truncate(ttitle, ((pill_w.saturating_sub(14)) / 7).max(3) as usize);
+        cmds.push(cmd_rounded_rect(draw_tx, 3, u64::from(pill_w), 22, 8, bg));
+        cmds.push(cmd_rounded_border(
             draw_tx,
-            2,
+            3,
             u64::from(pill_w),
-            20,
+            22,
+            8,
+            1,
             border,
         ));
         if !label.is_empty() {
-            cmds.push(cmd_text(draw_tx + 4, 4, TOOLBAR_TEXT_COLOR, &label));
+            cmds.push(cmd_text_px(
+                draw_tx + 8,
+                center_text_y(3, 22, 12),
+                12,
+                if is_active {
+                    WEIGHT_BOLD
+                } else {
+                    WEIGHT_MEDIUM
+                },
+                FAMILY_SANS,
+                fg,
+                &label,
+            ));
         }
         draw_tx += u64::from(pill_w) + 4;
     }
-    // [+] New tab, [x] Close tab, [*] Bookmark, [DL], [Lib], [F] Find controls
-    cmds.push(cmd_rect(
-        "fill_rect",
-        new_tab_x,
-        2,
-        22,
-        20,
-        TOOLBAR_BTN_BG_COLOR,
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        new_tab_x,
-        2,
-        22,
-        20,
-        TOOLBAR_BTN_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(new_tab_x + 7, 4, TOOLBAR_TEXT_COLOR, "+"));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        close_tab_x,
-        2,
-        22,
-        20,
-        TOOLBAR_BTN_BG_COLOR,
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        close_tab_x,
-        2,
-        22,
-        20,
-        TOOLBAR_BTN_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(close_tab_x + 7, 4, TOOLBAR_TEXT_COLOR, "x"));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        bookmark_x,
-        2,
-        32,
-        20,
-        if bookmark_count > 0 {
-            0xFFFE_F08A
-        } else {
-            TOOLBAR_BTN_BG_COLOR
-        },
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        bookmark_x,
-        2,
-        32,
-        20,
-        TOOLBAR_BTN_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(bookmark_x + 4, 4, TOOLBAR_TEXT_COLOR, &bm_label));
-    cmds.push(cmd_rect("fill_rect", download_x, 2, 28, 20, 0xFFD1_FAE5));
-    cmds.push(cmd_rect("border", download_x, 2, 28, 20, 0xFF05_9669));
-    cmds.push(cmd_text(download_x + 6, 4, 0xFF06_5F46, "DL"));
-    cmds.push(cmd_rect("fill_rect", library_x, 2, 32, 20, 0xFFDB_EAFE));
-    cmds.push(cmd_rect("border", library_x, 2, 32, 20, 0xFF25_63EB));
-    cmds.push(cmd_text(library_x + 4, 4, 0xFF1E_3A8A, "Lib"));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        find_btn_x,
-        2,
-        24,
-        20,
-        if find_open {
-            0xFFFE_F08A
-        } else {
-            TOOLBAR_BTN_BG_COLOR
-        },
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        find_btn_x,
-        2,
-        24,
-        20,
-        TOOLBAR_BTN_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(find_btn_x + 8, 4, TOOLBAR_TEXT_COLOR, "F"));
 
-    // Paint the 32px toolbar chrome (`y = 24..56`) on top so it remains crisp across resizes.
+    // Tab strip right-side vector & pill controls: [+], [x], [*], [DL], [Lib], [Search].
+    push_chrome_icon_btn(&mut cmds, new_tab_x, 3, 22, 22, icon::PLUS, false, pal);
+    push_chrome_icon_btn(&mut cmds, close_tab_x, 3, 22, 22, icon::CLOSE, false, pal);
+    let (bm_bg, bm_bd, bm_fg) = if bookmark_count > 0 {
+        (pal.warning_soft, pal.warning, pal.warning)
+    } else {
+        (pal.bg_elevated, pal.border_subtle, pal.text_secondary)
+    };
+    push_chrome_pill_btn(
+        &mut cmds, bookmark_x, 3, 32, 22, bm_bg, bm_bd, bm_fg, &bm_label,
+    );
+    push_chrome_pill_btn(
+        &mut cmds,
+        download_x,
+        3,
+        28,
+        22,
+        pal.success_soft,
+        pal.success,
+        pal.success,
+        "DL",
+    );
+    push_chrome_pill_btn(
+        &mut cmds,
+        library_x,
+        3,
+        32,
+        22,
+        pal.info_soft,
+        pal.info,
+        pal.info,
+        "Lib",
+    );
+    push_chrome_icon_btn(
+        &mut cmds,
+        find_btn_x,
+        3,
+        24,
+        22,
+        icon::SEARCH,
+        find_open,
+        pal,
+    );
+
+    // Paint the Aurora Forge v5 adaptive navigation toolbar (`y = TAB_BAR_HEIGHT..CHROME_HEIGHT`).
     cmds.push(cmd_rect(
         "fill_rect",
         0,
         tb_y,
         u64::from(client_w),
         u64::from(TOOLBAR_HEIGHT),
-        TOOLBAR_BG_COLOR,
+        pal.bg_surface,
     ));
     cmds.push(cmd_rect(
         "fill_rect",
@@ -657,113 +667,70 @@ pub(super) fn encode_browser_scene_v6(
         u64::from(CHROME_HEIGHT.saturating_sub(1)),
         u64::from(client_w),
         1,
-        TOOLBAR_BORDER_COLOR,
+        pal.border_subtle,
     ));
-    // [<] Back button
-    cmds.push(cmd_rect(
-        "fill_rect",
-        4,
-        tb_y + 4,
-        28,
-        24,
-        TOOLBAR_BTN_BG_COLOR,
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        4,
-        tb_y + 4,
-        28,
-        24,
-        TOOLBAR_BTN_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(14, tb_y + 8, TOOLBAR_TEXT_COLOR, "<"));
-    // [>] Forward button
-    cmds.push(cmd_rect(
-        "fill_rect",
-        36,
-        tb_y + 4,
-        28,
-        24,
-        TOOLBAR_BTN_BG_COLOR,
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        36,
-        tb_y + 4,
-        28,
-        24,
-        TOOLBAR_BTN_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(46, tb_y + 8, TOOLBAR_TEXT_COLOR, ">"));
-    // [R] Reload button
-    cmds.push(cmd_rect(
-        "fill_rect",
-        68,
-        tb_y + 4,
-        28,
-        24,
-        TOOLBAR_BTN_BG_COLOR,
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        68,
-        tb_y + 4,
-        28,
-        24,
-        TOOLBAR_BTN_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(78, tb_y + 8, TOOLBAR_TEXT_COLOR, "R"));
-    // URL text input bar
-    cmds.push(cmd_rect(
-        "fill_rect",
+    // Crisp vector navigation buttons: Back, Forward, Reload.
+    push_chrome_icon_btn(&mut cmds, 4, nav_y, 28, nav_h, icon::BACK, false, pal);
+    push_chrome_icon_btn(&mut cmds, 36, nav_y, 28, nav_h, icon::FORWARD, false, pal);
+    push_chrome_icon_btn(&mut cmds, 68, nav_y, 28, nav_h, icon::REFRESH, false, pal);
+
+    // Rounded URL omnibox with security lock/shield icon and accent focus ring.
+    cmds.push(cmd_rounded_rect(
         100,
-        tb_y + 4,
+        nav_y,
         u64::from(url_w),
-        24,
-        TOOLBAR_INPUT_BG_COLOR,
+        nav_h,
+        10,
+        pal.bg_input,
     ));
-    cmds.push(cmd_rect(
-        "border",
+    cmds.push(cmd_rounded_border(
         100,
-        tb_y + 4,
+        nav_y,
         u64::from(url_w),
-        24,
+        nav_h,
+        10,
+        if url_focused { 2 } else { 1 },
         if url_focused {
-            TOOLBAR_INPUT_FOCUS_BORDER
+            pal.accent
         } else {
-            TOOLBAR_BORDER_COLOR
+            pal.border_subtle
         },
     ));
-    let max_url_chars = (url_w.saturating_sub(12) / 8).max(4) as usize;
+    let is_https = url_input.trim().starts_with("https://");
+    let (sec_icon, sec_color) = if is_https {
+        (icon::LOCK, pal.success)
+    } else {
+        (icon::SHIELD, pal.accent)
+    };
+    cmds.push(cmd_icon(108, nav_y + 6, 14, sec_icon, sec_color));
+    let max_url_chars = (url_w.saturating_sub(32) / 7).max(4) as usize;
     let url_draw = sanitize_and_truncate(url_input, max_url_chars);
     if !url_draw.is_empty() {
-        cmds.push(cmd_text(106, tb_y + 8, TOOLBAR_TEXT_COLOR, &url_draw));
+        cmds.push(cmd_text_px(
+            126,
+            center_text_y(nav_y, nav_h, 12),
+            12,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_primary,
+            &url_draw,
+        ));
     }
-    // [Go] button
-    cmds.push(cmd_rect(
-        "fill_rect",
-        go_x_u64,
-        tb_y + 4,
-        40,
-        24,
-        TOOLBAR_GO_BG_COLOR,
-    ));
-    cmds.push(cmd_rect(
-        "border",
-        go_x_u64,
-        tb_y + 4,
-        40,
-        24,
-        TOOLBAR_GO_BORDER_COLOR,
-    ));
-    cmds.push(cmd_text(
-        go_x_u64 + 12,
-        tb_y + 8,
-        TOOLBAR_GO_TEXT_COLOR,
-        "Go",
-    ));
 
-    // Optional 28px interactive Find Bar (`y = 56..84`) when Ctrl+F or [F] is active.
+    // Copper/accent primary [Go] pill button.
+    push_chrome_pill_btn(
+        &mut cmds,
+        go_x_u64,
+        nav_y,
+        40,
+        nav_h,
+        pal.accent,
+        pal.accent,
+        pal.text_on_accent,
+        "Go",
+    );
+
+    // Optional 28px interactive Find Bar (`y = CHROME_HEIGHT..CHROME_HEIGHT + FIND_BAR_HEIGHT`).
     if find_open {
         let fb_y = u64::from(CHROME_HEIGHT);
         let find_w = client_w.saturating_sub(196).max(80);
@@ -776,7 +743,7 @@ pub(super) fn encode_browser_scene_v6(
             fb_y,
             u64::from(client_w),
             u64::from(FIND_BAR_HEIGHT),
-            0xFFF1_F5F9,
+            pal.bg_elevated,
         ));
         cmds.push(cmd_rect(
             "fill_rect",
@@ -784,55 +751,74 @@ pub(super) fn encode_browser_scene_v6(
             fb_y + u64::from(FIND_BAR_HEIGHT - 1),
             u64::from(client_w),
             1,
-            TOOLBAR_BORDER_COLOR,
+            pal.border_subtle,
         ));
-        cmds.push(cmd_text(6, fb_y + 6, TOOLBAR_TEXT_COLOR, "Find:"));
-        cmds.push(cmd_rect(
-            "fill_rect",
+        cmds.push(cmd_text_px(
+            8,
+            center_text_y(fb_y, u64::from(FIND_BAR_HEIGHT), 12),
+            12,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_secondary,
+            "Find:",
+        ));
+        cmds.push(cmd_rounded_rect(
             52,
             fb_y + 3,
             u64::from(find_w),
             22,
-            TOOLBAR_INPUT_BG_COLOR,
+            6,
+            pal.bg_input,
         ));
-        cmds.push(cmd_rect(
-            "border",
+        cmds.push(cmd_rounded_border(
             52,
             fb_y + 3,
             u64::from(find_w),
             22,
+            6,
+            if find_focused { 2 } else { 1 },
             if find_focused {
-                TOOLBAR_INPUT_FOCUS_BORDER
+                pal.accent
             } else {
-                TOOLBAR_BORDER_COLOR
+                pal.border_subtle
             },
         ));
-        let max_q = (find_w.saturating_sub(10) / 8).max(4) as usize;
+        let max_q = (find_w.saturating_sub(12) / 7).max(4) as usize;
         let q_draw = sanitize_and_truncate(find_query, max_q);
         if !q_draw.is_empty() {
-            cmds.push(cmd_text(58, fb_y + 6, TOOLBAR_TEXT_COLOR, &q_draw));
+            cmds.push(cmd_text_px(
+                58,
+                center_text_y(fb_y + 3, 22, 12),
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_primary,
+                &q_draw,
+            ));
         }
-        cmds.push(cmd_text(count_x, fb_y + 6, 0xFF33_4155, &count_lbl));
-        cmds.push(cmd_rect(
-            "fill_rect",
+        cmds.push(cmd_text(count_x, fb_y + 6, pal.text_secondary, &count_lbl));
+        push_chrome_pill_btn(
+            &mut cmds,
             next_x,
             fb_y + 3,
             44,
             22,
-            TOOLBAR_BTN_BG_COLOR,
-        ));
-        cmds.push(cmd_rect(
-            "border",
-            next_x,
+            pal.bg_surface,
+            pal.border_subtle,
+            pal.text_primary,
+            "Next",
+        );
+        push_chrome_pill_btn(
+            &mut cmds,
+            close_x,
             fb_y + 3,
-            44,
+            24,
             22,
-            TOOLBAR_BTN_BORDER_COLOR,
-        ));
-        cmds.push(cmd_text(next_x + 6, fb_y + 6, TOOLBAR_TEXT_COLOR, "Next"));
-        cmds.push(cmd_rect("fill_rect", close_x, fb_y + 3, 24, 22, 0xFFFEE2E2));
-        cmds.push(cmd_rect("border", close_x, fb_y + 3, 24, 22, 0xFFDC_2626));
-        cmds.push(cmd_text(close_x + 8, fb_y + 6, 0xFF99_1B1B, "X"));
+            pal.danger_soft,
+            pal.danger,
+            pal.danger,
+            "X",
+        );
     }
 
     (nodes, cmds)
@@ -893,6 +879,130 @@ fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
         (String::from("color"), Value::U64(u64::from(color))),
         (String::from("text"), Value::Str(String::from(text))),
     ])
+}
+
+fn cmd_rounded_rect(x: u64, y: u64, w: u64, h: u64, radius: u16, color: u32) -> Value {
+    Value::Map(vec![
+        (
+            String::from("kind"),
+            Value::Str(String::from("rounded_rect")),
+        ),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("w"), Value::U64(w)),
+        (String::from("h"), Value::U64(h)),
+        (String::from("radius"), Value::U64(u64::from(radius))),
+        (String::from("color"), Value::U64(u64::from(color))),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_rounded_border(
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    radius: u16,
+    thickness: u8,
+    color: u32,
+) -> Value {
+    Value::Map(vec![
+        (
+            String::from("kind"),
+            Value::Str(String::from("rounded_border")),
+        ),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("w"), Value::U64(w)),
+        (String::from("h"), Value::U64(h)),
+        (String::from("radius"), Value::U64(u64::from(radius))),
+        (String::from("thickness"), Value::U64(u64::from(thickness))),
+        (String::from("color"), Value::U64(u64::from(color))),
+    ])
+}
+
+fn cmd_icon(x: u64, y: u64, size: u16, icon_id: u16, color: u32) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("icon"))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("size"), Value::U64(u64::from(size))),
+        (String::from("icon_id"), Value::U64(u64::from(icon_id))),
+        (String::from("color"), Value::U64(u64::from(color))),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_text_px(
+    x: u64,
+    y: u64,
+    px_size: u16,
+    weight: u64,
+    family: u64,
+    color: u32,
+    text: &str,
+) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("text_px"))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("px_size"), Value::U64(u64::from(px_size))),
+        (String::from("weight"), Value::U64(weight.min(2))),
+        (String::from("family"), Value::U64(family.min(1))),
+        (String::from("color"), Value::U64(u64::from(color))),
+        (String::from("text"), Value::Str(String::from(text))),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_chrome_icon_btn(
+    cmds: &mut Vec<Value>,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    icon_id: u16,
+    active: bool,
+    pal: &ThemePalette,
+) {
+    let (bg, border, fg) = if active {
+        (pal.accent_soft, pal.accent, pal.accent)
+    } else {
+        (pal.bg_elevated, pal.border_subtle, pal.text_primary)
+    };
+    cmds.push(cmd_rounded_rect(x, y, w, h, 7, bg));
+    cmds.push(cmd_rounded_border(x, y, w, h, 7, 1, border));
+    let sz = (h.min(w).saturating_sub(8)).clamp(12, 16) as u16;
+    let ix = x + w.saturating_sub(u64::from(sz)) / 2;
+    let iy = y + h.saturating_sub(u64::from(sz)) / 2;
+    cmds.push(cmd_icon(ix, iy, sz, icon_id, fg));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_chrome_pill_btn(
+    cmds: &mut Vec<Value>,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    bg: u32,
+    border: u32,
+    fg: u32,
+    label: &str,
+) {
+    cmds.push(cmd_rounded_rect(x, y, w, h, 7, bg));
+    cmds.push(cmd_rounded_border(x, y, w, h, 7, 1, border));
+    let approx_w = (label.chars().count() as u64).saturating_mul(7);
+    let tx = (x + w.saturating_sub(approx_w) / 2).max(x + 4);
+    cmds.push(cmd_text_px(
+        tx,
+        center_text_y(y, h, 11),
+        11,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        fg,
+        label,
+    ));
 }
 
 fn sanitize_and_truncate(text: &str, max_chars: usize) -> String {
