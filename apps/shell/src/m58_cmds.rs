@@ -350,7 +350,7 @@ pub(crate) fn cmd_wifi(
                     .unwrap_or(d)
             };
             let line = format!(
-                "vtx={} ept={} vtd={} vm={} pkg={} bt={} exits={} backend={} pci={} guest_log={} connected={} ssid={} sec={} rssi={} networks={}\n",
+                "vtx={} ept={} vtd={} vm={} pkg={} bt={} exits={} backend={} pci={} guest_log={} connected={} ssid={} sec={} rssi={} networks={} kind={} mmio={} tx={} rx={} vmresume={} mac={}\n",
                 b("vtx_supported"),
                 b("ept_supported"),
                 b("vtd_enabled"),
@@ -366,6 +366,12 @@ pub(crate) fn cmd_wifi(
                 s("security", "none"),
                 s("rssi_dbm", "0"),
                 u("networks_count"),
+                s("guest_kind", "none"),
+                u("virtio_mmio_exits"),
+                u("tx_frames"),
+                u("rx_frames"),
+                u("vmresume_count"),
+                s("virtio_mac", "none"),
             );
             out.extend_from_slice(line.as_bytes());
             Ok(())
@@ -690,12 +696,14 @@ mod tests {
 
     struct MockPowerBus {
         mode: String,
+        wifi_m79: bool,
     }
 
     impl MockPowerBus {
         fn new() -> Self {
             Self {
                 mode: String::from("balanced"),
+                wifi_m79: true,
             }
         }
     }
@@ -763,6 +771,51 @@ mod tests {
                         Value::Str(String::from("ready_dry_run")),
                     ),
                 ]),
+                ("net", "wifi_status") => {
+                    let mut fields = vec![
+                        (String::from("vtx_supported"), Value::Bool(true)),
+                        (String::from("ept_supported"), Value::Bool(true)),
+                        (String::from("vtd_enabled"), Value::Bool(true)),
+                        (String::from("vm_running"), Value::Bool(true)),
+                        (String::from("driver_domain_pkg"), Value::Bool(true)),
+                        (String::from("bt_enabled"), Value::Bool(false)),
+                        (String::from("guest_exits"), Value::U64(19)),
+                        (
+                            String::from("backend"),
+                            Value::Str(String::from("vtx-driver-vm")),
+                        ),
+                        (
+                            String::from("pci_device"),
+                            Value::Str(String::from("virtio-mmio-net")),
+                        ),
+                        (
+                            String::from("guest_log"),
+                            Value::Str(String::from("DRVVM:OK")),
+                        ),
+                        (String::from("connected"), Value::Bool(false)),
+                        (String::from("ssid"), Value::Str(String::new())),
+                        (String::from("security"), Value::Str(String::from("none"))),
+                        (String::from("rssi_dbm"), Value::Str(String::from("0"))),
+                        (String::from("networks_count"), Value::U64(2)),
+                    ];
+                    if self.wifi_m79 {
+                        fields.extend([
+                            (
+                                String::from("guest_kind"),
+                                Value::Str(String::from("linux-bzimage")),
+                            ),
+                            (String::from("virtio_mmio_exits"), Value::U64(42)),
+                            (String::from("tx_frames"), Value::U64(3)),
+                            (String::from("rx_frames"), Value::U64(5)),
+                            (String::from("vmresume_count"), Value::U64(18)),
+                            (
+                                String::from("virtio_mac"),
+                                Value::Str(String::from("52:54:00:79:01:02")),
+                            ),
+                        ]);
+                    }
+                    Value::Map(fields)
+                }
                 _ => return Err(RBusError::NotFound),
             };
             Ok(CallResponse {
@@ -841,5 +894,27 @@ mod tests {
         let help = core::str::from_utf8(&out).unwrap();
         assert!(help.contains("power [status|mode <...>|sleep]"));
         assert!(help.contains("tpm [status|seal-check]"));
+    }
+
+    #[test]
+    fn wifi_status_formats_m79_virtio_mmio_and_guest_kind_fields() {
+        let mut bus = MockPowerBus::new();
+        let mut out = Vec::new();
+        cmd_wifi(&[String::from("status")], &mut bus, &mut out).unwrap();
+        let s = core::str::from_utf8(&out).unwrap();
+        assert_eq!(
+            s,
+            "vtx=1 ept=1 vtd=1 vm=1 pkg=1 bt=0 exits=19 backend=vtx-driver-vm pci=virtio-mmio-net guest_log=DRVVM:OK connected=0 ssid=none sec=none rssi=0 networks=2 kind=linux-bzimage mmio=42 tx=3 rx=5 vmresume=18 mac=52:54:00:79:01:02\n"
+        );
+
+        // Safe defaults when older payloads omit the M79 keys.
+        bus.wifi_m79 = false;
+        out.clear();
+        cmd_wifi(&[], &mut bus, &mut out).unwrap();
+        let fallback = core::str::from_utf8(&out).unwrap();
+        assert!(
+            fallback.ends_with("networks=2 kind=none mmio=0 tx=0 rx=0 vmresume=0 mac=none\n"),
+            "got: {fallback}"
+        );
     }
 }

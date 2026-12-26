@@ -9,5 +9,8 @@
 
 extern crate alloc;
 
+pub mod devices;
+pub mod linux_boot;
 pub mod protocol;
+pub mod virtio_mmio;
 pub mod vmm;

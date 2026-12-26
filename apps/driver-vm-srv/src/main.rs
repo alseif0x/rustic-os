@@ -26,15 +26,31 @@ fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
         return 1;
     }
 
-    let driver_domain_pkg = if vfs_ep != 0 {
-        VfsClient::connect(vfs_ep)
-            .ok()
-            .is_some_and(|mut vfs| vfs.stat("/var/pkg/driver-domain.rpkg").is_ok())
-    } else {
-        false
-    };
+    let mut driver_domain_pkg = false;
+    let mut external_bz: Option<alloc::vec::Vec<u8>> = None;
+    let mut external_initrd: Option<alloc::vec::Vec<u8>> = None;
+    if vfs_ep != 0
+        && let Ok(mut vfs) = VfsClient::connect(vfs_ep)
+    {
+        driver_domain_pkg = vfs.stat("/var/pkg/driver-domain.rpkg").is_ok();
+        if let Ok(bz) = vfs.read_to_vec("/var/pkg/bzImage")
+            && !bz.is_empty()
+        {
+            external_bz = Some(bz);
+            if let Ok(initrd) = vfs.read_to_vec("/var/pkg/initramfs.cpio.gz")
+                && !initrd.is_empty()
+            {
+                external_initrd = Some(initrd);
+            }
+        }
+    }
 
-    let report = probe_and_boot_driver_domain(driver_domain_pkg);
+    let report = probe_and_boot_driver_domain(
+        external_bz
+            .as_deref()
+            .map(|bz| (bz, external_initrd.as_deref())),
+        driver_domain_pkg,
+    );
 
     let Ok(mut rbus) = RBusClient::connect(rbus_ep) else {
         return 2;
@@ -67,6 +83,18 @@ fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
                 String::from("networks"),
                 Value::Str(report.networks_encoded),
             ),
+            (String::from("guest_kind"), Value::Str(report.guest_kind)),
+            (
+                String::from("virtio_mmio_exits"),
+                Value::U64(report.virtio_mmio_exits),
+            ),
+            (String::from("tx_frames"), Value::U64(report.tx_frames)),
+            (String::from("rx_frames"), Value::U64(report.rx_frames)),
+            (
+                String::from("vmresume_count"),
+                Value::U64(report.vmresume_count),
+            ),
+            (String::from("virtio_mac"), Value::Str(report.virtio_mac)),
         ],
         expected_version: None,
         idempotency_key: None,

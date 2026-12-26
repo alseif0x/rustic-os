@@ -342,13 +342,42 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let ssid = r.payload.get("ssid").and_then(Value::as_str).unwrap_or("");
+            let kind = r
+                .payload
+                .get("guest_kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
+            let mmio = r
+                .payload
+                .get("virtio_mmio_exits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tx = r
+                .payload
+                .get("tx_frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rx = r
+                .payload
+                .get("rx_frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             if vm_run {
-                let link = if connected && !ssid.is_empty() {
-                    ssid
+                if kind != "none" {
+                    format!(
+                        "[OK] DriverVM: {backend} [{kind}] VT-x={vtx} VT-d={vtd} mmio={mmio} tx/rx={tx}/{rx}"
+                    )
                 } else {
-                    "ready"
-                };
-                format!("[OK] DriverVM: {backend} VT-x={vtx} VT-d={vtd} exits={exits} Wi-Fi={link}")
+                    let link = if connected && !ssid.is_empty() {
+                        ssid
+                    } else {
+                        "ready"
+                    };
+                    format!(
+                        "[OK] DriverVM: {backend} VT-x={vtx} VT-d={vtd} exits={exits} Wi-Fi={link}"
+                    )
+                }
             } else {
                 format!("[OK] DriverVM: {backend} VT-x={vtx} VT-d={vtd} (standby)")
             }
@@ -917,6 +946,12 @@ mod tests {
         tones: u64,
         usb_mounted: bool,
         tpm_hw_present: bool,
+        guest_kind: &'static str,
+        virtio_mmio_exits: u64,
+        tx_frames: u64,
+        rx_frames: u64,
+        vmresume_count: u64,
+        virtio_mac: &'static str,
         exported_path: String,
         exported_body: String,
         closed: bool,
@@ -968,6 +1003,24 @@ mod tests {
                     ),
                     (String::from("connected"), Value::Bool(false)),
                     (String::from("ssid"), Value::Str(String::new())),
+                    (
+                        String::from("guest_kind"),
+                        Value::Str(String::from(self.guest_kind)),
+                    ),
+                    (
+                        String::from("virtio_mmio_exits"),
+                        Value::U64(self.virtio_mmio_exits),
+                    ),
+                    (String::from("tx_frames"), Value::U64(self.tx_frames)),
+                    (String::from("rx_frames"), Value::U64(self.rx_frames)),
+                    (
+                        String::from("vmresume_count"),
+                        Value::U64(self.vmresume_count),
+                    ),
+                    (
+                        String::from("virtio_mac"),
+                        Value::Str(String::from(self.virtio_mac)),
+                    ),
                 ]),
                 ("vfs", "vault_status") => Value::Map(vec![
                     (String::from("unlocked"), Value::Bool(false)),
@@ -1079,6 +1132,12 @@ mod tests {
             tones: 0,
             usb_mounted: true,
             tpm_hw_present: true,
+            guest_kind: "linux-bzimage",
+            virtio_mmio_exits: 42,
+            tx_frames: 3,
+            rx_frames: 5,
+            vmresume_count: 18,
+            virtio_mac: "52:54:00:79:01:02",
             exported_path: String::new(),
             exported_body: String::new(),
             closed: false,
@@ -1093,6 +1152,9 @@ mod tests {
         );
         assert!(bus.exported_body.contains("usb-cdc-ecm"));
         assert!(bus.exported_body.contains("disk=nvme"));
+        assert!(bus.exported_body.contains(
+            "[OK] DriverVM: vtx-driver-vm [linux-bzimage] VT-x=1 VT-d=1 mmio=42 tx/rx=3/5"
+        ));
         assert!(
             bus.exported_body
                 .contains("[OK] TPM 2.0: crb vendor=0x1014")
@@ -1104,7 +1166,10 @@ mod tests {
         let rep = probe_all(&mut bus, false);
         assert_eq!(rep.passed_count, 9);
         assert!(rep.net_line.contains("usb-cdc-ecm"));
-        assert!(rep.wifi_line.contains("vtx-driver-vm"));
+        assert_eq!(
+            rep.wifi_line,
+            "[OK] DriverVM: vtx-driver-vm [linux-bzimage] VT-x=1 VT-d=1 mmio=42 tx/rx=3/5"
+        );
         assert!(rep.power_line.contains("AC 100%") && rep.power_line.contains("38.0C"));
         assert!(
             rep.tpm_line
@@ -1120,10 +1185,15 @@ mod tests {
         assert_eq!(bus.exported_path, "/tmp/rustic-hw-report.txt");
         assert!(msg.contains("/tmp/rustic-hw-report.txt"));
 
-        // Honest degradation when no hardware/swtpm TPM 2.0 is attached.
+        // Honest degradation when no hardware/swtpm TPM 2.0 is attached and legacy DriverVM kind="none".
         bus.tpm_hw_present = false;
+        bus.guest_kind = "none";
         let rep_no_tpm = probe_all(&mut bus, false);
         assert_eq!(rep_no_tpm.passed_count, 9);
+        assert_eq!(
+            rep_no_tpm.wifi_line,
+            "[OK] DriverVM: vtx-driver-vm VT-x=1 VT-d=1 exits=12 Wi-Fi=ready"
+        );
         assert!(
             rep_no_tpm
                 .tpm_line

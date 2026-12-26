@@ -56,6 +56,12 @@ pub struct DriverDomainReport {
     pub pci_device: String,
     pub guest_log: String,
     pub networks_encoded: String,
+    pub guest_kind: String,
+    pub virtio_mmio_exits: u64,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub vmresume_count: u64,
+    pub virtio_mac: String,
 }
 
 /// Encodes one AP row in the line-delimited wire format parsed by `rbus-broker`.

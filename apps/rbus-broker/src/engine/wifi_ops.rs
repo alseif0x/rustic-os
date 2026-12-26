@@ -29,6 +29,12 @@ pub(crate) struct WifiDomainState {
     pub backend: String,
     pub pci_device: String,
     pub guest_log: String,
+    pub guest_kind: String,
+    pub virtio_mmio_exits: u64,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub vmresume_count: u64,
+    pub virtio_mac: String,
     pub connected: bool,
     pub ssid: String,
     pub bssid: String,
@@ -43,6 +49,8 @@ impl WifiDomainState {
         Self {
             backend: String::from("standby"),
             pci_device: String::from("none"),
+            guest_kind: String::from("none"),
+            virtio_mac: String::from("none"),
             security: String::from("none"),
             ..Self::default()
         }
@@ -74,6 +82,24 @@ impl WifiDomainState {
             (
                 String::from("guest_log"),
                 Value::Str(self.guest_log.clone()),
+            ),
+            (
+                String::from("guest_kind"),
+                Value::Str(self.guest_kind.clone()),
+            ),
+            (
+                String::from("virtio_mmio_exits"),
+                Value::U64(self.virtio_mmio_exits),
+            ),
+            (String::from("tx_frames"), Value::U64(self.tx_frames)),
+            (String::from("rx_frames"), Value::U64(self.rx_frames)),
+            (
+                String::from("vmresume_count"),
+                Value::U64(self.vmresume_count),
+            ),
+            (
+                String::from("virtio_mac"),
+                Value::Str(self.virtio_mac.clone()),
             ),
             (String::from("connected"), Value::Bool(self.connected)),
             (String::from("ssid"), Value::Str(self.ssid.clone())),
@@ -310,6 +336,28 @@ impl<F: BrokerFs> BrokerEngine<F> {
         {
             self.wifi.guest_log = String::from(s);
         }
+        if let Some(s) = req.arg("guest_kind").and_then(Value::as_str)
+            && s.len() <= 48
+        {
+            self.wifi.guest_kind = String::from(s);
+        }
+        if let Some(v) = req.arg("virtio_mmio_exits").and_then(Value::as_u64) {
+            self.wifi.virtio_mmio_exits = v;
+        }
+        if let Some(v) = req.arg("tx_frames").and_then(Value::as_u64) {
+            self.wifi.tx_frames = v;
+        }
+        if let Some(v) = req.arg("rx_frames").and_then(Value::as_u64) {
+            self.wifi.rx_frames = v;
+        }
+        if let Some(v) = req.arg("vmresume_count").and_then(Value::as_u64) {
+            self.wifi.vmresume_count = v;
+        }
+        if let Some(s) = req.arg("virtio_mac").and_then(Value::as_str)
+            && s.len() <= 32
+        {
+            self.wifi.virtio_mac = String::from(s);
+        }
         if let Some(aps) = req.arg("networks").and_then(Value::as_str) {
             self.wifi.networks = parse_ap_lines(aps);
         }
@@ -330,6 +378,74 @@ mod tests {
     #[test]
     fn net_wifi_driver_domain_status_scan_connect_disconnect_and_validation() {
         let mut engine = BrokerEngine::new(MockFs::new());
+
+        // Verify schema exposes all 6 optional M79 telemetry parameters on net.set_wifi_domain.
+        let set_desc = engine
+            .schema
+            .find_action("net", "set_wifi_domain")
+            .expect("net.set_wifi_domain schema");
+        for (name, expected_kind) in [
+            ("guest_kind", rustic_rbus::ParamType::Str),
+            ("virtio_mmio_exits", rustic_rbus::ParamType::U64),
+            ("tx_frames", rustic_rbus::ParamType::U64),
+            ("rx_frames", rustic_rbus::ParamType::U64),
+            ("vmresume_count", rustic_rbus::ParamType::U64),
+            ("virtio_mac", rustic_rbus::ParamType::Str),
+        ] {
+            let p = set_desc
+                .params
+                .iter()
+                .find(|p| p.name == name)
+                .expect("M79 param registered");
+            assert_eq!(p.kind, expected_kind);
+            assert!(!p.required);
+        }
+
+        // 0. Initial wifi_status reports safe M79 defaults before any Driver Domain update.
+        let initial = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("net"),
+                action: String::from("wifi_status"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            9,
+        );
+        assert_eq!(initial.status, Ok(()));
+        assert_eq!(
+            initial.payload.get("guest_kind").and_then(Value::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            initial
+                .payload
+                .get("virtio_mmio_exits")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            initial.payload.get("tx_frames").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            initial.payload.get("rx_frames").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            initial
+                .payload
+                .get("vmresume_count")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            initial.payload.get("virtio_mac").and_then(Value::as_str),
+            Some("none")
+        );
 
         // 1. Unprivileged caller cannot mutate Driver Domain telemetry (`ADMIN` required).
         let set_req = CallRequest {
@@ -355,6 +471,18 @@ mod tests {
                 (
                     String::from("guest_log"),
                     Value::Str(String::from("DRVVM:OK")),
+                ),
+                (
+                    String::from("guest_kind"),
+                    Value::Str(String::from("linux-bzimage")),
+                ),
+                (String::from("virtio_mmio_exits"), Value::U64(42)),
+                (String::from("tx_frames"), Value::U64(3)),
+                (String::from("rx_frames"), Value::U64(5)),
+                (String::from("vmresume_count"), Value::U64(18)),
+                (
+                    String::from("virtio_mac"),
+                    Value::Str(String::from("52:54:00:79:01:02")),
                 ),
                 (
                     String::from("networks"),
@@ -387,6 +515,111 @@ mod tests {
         assert_eq!(
             published.payload.get("guest_log").and_then(Value::as_str),
             Some("DRVVM:OK")
+        );
+        assert_eq!(
+            published.payload.get("guest_kind").and_then(Value::as_str),
+            Some("linux-bzimage")
+        );
+        assert_eq!(
+            published
+                .payload
+                .get("virtio_mmio_exits")
+                .and_then(Value::as_u64),
+            Some(42)
+        );
+        assert_eq!(
+            published.payload.get("tx_frames").and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            published.payload.get("rx_frames").and_then(Value::as_u64),
+            Some(5)
+        );
+        assert_eq!(
+            published
+                .payload
+                .get("vmresume_count")
+                .and_then(Value::as_u64),
+            Some(18)
+        );
+        assert_eq!(
+            published.payload.get("virtio_mac").and_then(Value::as_str),
+            Some("52:54:00:79:01:02")
+        );
+
+        // 2b. Over-length guest_kind (>48) and virtio_mac (>32) are ignored; status reads back intact.
+        let overlong = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("net"),
+                action: String::from("set_wifi_domain"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (String::from("guest_kind"), Value::Str("k".repeat(49))),
+                    (String::from("virtio_mac"), Value::Str("m".repeat(33))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            11,
+        );
+        assert_eq!(overlong.status, Ok(()));
+        let status_after = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("net"),
+                action: String::from("wifi_status"),
+                resource: String::from("service:net"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            11,
+        );
+        assert_eq!(status_after.status, Ok(()));
+        assert_eq!(
+            status_after
+                .payload
+                .get("guest_kind")
+                .and_then(Value::as_str),
+            Some("linux-bzimage")
+        );
+        assert_eq!(
+            status_after
+                .payload
+                .get("virtio_mmio_exits")
+                .and_then(Value::as_u64),
+            Some(42)
+        );
+        assert_eq!(
+            status_after
+                .payload
+                .get("tx_frames")
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            status_after
+                .payload
+                .get("rx_frames")
+                .and_then(Value::as_u64),
+            Some(5)
+        );
+        assert_eq!(
+            status_after
+                .payload
+                .get("vmresume_count")
+                .and_then(Value::as_u64),
+            Some(18)
+        );
+        assert_eq!(
+            status_after
+                .payload
+                .get("virtio_mac")
+                .and_then(Value::as_str),
+            Some("52:54:00:79:01:02")
         );
 
         // 3. Scan returns the parsed AP catalog.
