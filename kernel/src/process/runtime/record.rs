@@ -88,6 +88,9 @@ pub(super) struct Process {
     pub(super) relocations_applied: usize,
     /// Optional `PT_TLS` template cloned onto newly spawned worker thread stacks.
     pub(super) tls_template: Option<TlsTemplate>,
+    /// Optional page-aligned `(start_page, pages)` span from `PT_GNU_RELRO` eligible for
+    /// one-way read-only locking (`PROTECT(..., READ)`).
+    pub(super) relro_range: Option<(u64, u64)>,
     /// Heap window pages this process owns; dropped with the record on reap.
     pub(super) heap: Region,
     /// Live register frame of `threads[active_thread]`.

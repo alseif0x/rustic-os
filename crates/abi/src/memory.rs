@@ -40,6 +40,8 @@ pub const PROTECT: u64 = 58;
 pub const READ: u64 = 0;
 /// Readable and writable pages.
 pub const WRITE: u64 = 1;
+/// Readable and executable pages (valid ONLY on [`PROTECT`], strictly disjoint from [`WRITE`]).
+pub const EXEC: u64 = 2;
 
 /// Pages currently mapped by the caller.
 pub const MAPPED_PAGES: u64 = 0;
@@ -50,9 +52,15 @@ pub const WINDOW_BASE: u64 = 2;
 /// Size of the heap window in pages.
 pub const WINDOW_PAGES: u64 = 3;
 
-/// Only the documented flag bits are accepted; any other bit is `Invalid`.
+/// Only the documented `MAP` flag bits are accepted; any other bit is `Invalid`.
 pub const fn flags_valid(flags: u64) -> bool {
     flags & !WRITE == 0
+}
+
+/// Only strict `W^X` [`PROTECT`] permissions (`READ`, `WRITE`, or `EXEC`) are accepted.
+/// `WRITE | EXEC` is unconditionally rejected.
+pub const fn protect_flags_valid(flags: u64) -> bool {
+    flags == READ || flags == WRITE || flags == EXEC
 }
 
 /// Selectors outside the documented set are `Invalid`.

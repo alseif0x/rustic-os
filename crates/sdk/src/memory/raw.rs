@@ -72,6 +72,16 @@ pub fn protect(address: u64, pages: u64, writable: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Transitions an owned heap run `address .. address + pages` to hardware read+execute (`RX`),
+/// clearing `WRITABLE` atomically so `W^X` is never violated.
+pub fn protect_exec(address: u64, pages: u64) -> Result<(), Error> {
+    // SAFETY: PROTECT takes three integers; no pointer or borrow crosses the call.
+    if Error::decode(unsafe { arch::call(abi::PROTECT, address, pages, abi::EXEC) })? != 0 {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
 pub fn query(what: Query) -> Result<u64, Error> {
     // SAFETY: QUERY takes one integer selector and two reserved zero words.
     Error::decode(unsafe { arch::call(abi::QUERY, what.selector(), 0, 0) })

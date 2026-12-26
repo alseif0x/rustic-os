@@ -791,6 +791,17 @@ mod guest {
                 }
             }
         }
+        /// Unmaps and closes this client's transfer VMO while leaving the underlying
+        /// bootstrap VFS endpoint open for subsequent handoff (e.g. `ld-rustic.so` -> app).
+        pub fn disconnect_keep_endpoint(mut self) {
+            if let Some(mapping) = self.mapping.take() {
+                let _ = mapping.unmap();
+            }
+            if let Some(vmo) = self.vmo.take() {
+                let _ = vmo.close();
+            }
+            let _ = self.endpoint.take();
+        }
     }
 
     impl Drop for VfsClient {

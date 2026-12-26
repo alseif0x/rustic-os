@@ -98,7 +98,8 @@ fn unmap(
     Ok(0)
 }
 
-/// Update hardware PTE write permissions on a strictly owned heap page range.
+/// Update hardware PTE `W^X` permissions on a strictly owned heap page range
+/// (`READ`, `WRITE`, or `EXEC`), or lock the process's `PT_GNU_RELRO` range read-only (`READ`).
 fn protect(
     process: &mut Process,
     memory: &mut Memory,
@@ -106,26 +107,47 @@ fn protect(
     pages: u64,
     flags: u64,
 ) -> Result<u64, Error> {
-    if !abi::flags_valid(flags) {
+    if !abi::protect_flags_valid(flags) {
         return Err(Error::Invalid);
     }
-    if pages == 0 || pages > heap::PROCESS_PAGES {
+    if pages == 0 {
         return Err(Error::Size);
     }
     let byte_len = pages.checked_mul(PAGE_SIZE).ok_or(Error::Address)?;
-    if !address.is_multiple_of(PAGE_SIZE)
-        || address < heap::WINDOW_BASE
-        || address
-            .checked_add(byte_len)
-            .is_none_or(|end| end > heap::WINDOW_END)
+    let end = address.checked_add(byte_len).ok_or(Error::Address)?;
+    if !address.is_multiple_of(PAGE_SIZE) {
+        return Err(Error::Address);
+    }
+
+    // Permit dynamic linker (`ld-rustic`) to lock the main executable's `PT_GNU_RELRO`
+    // pages hardware read-only (`READ` only; `WRITE` and `EXEC` remain forbidden).
+    if flags == abi::READ
+        && let Some((r_base, r_pages)) = process.relro_range
     {
+        let r_end = r_pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|len| r_base.checked_add(len));
+        if r_end.is_some_and(|relro_end| address >= r_base && end <= relro_end) {
+            memory
+                .protect_user_pages(&mut process.space, address, pages, false)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(0);
+        }
+    }
+
+    if pages > heap::PROCESS_PAGES {
+        return Err(Error::Size);
+    }
+    if address < heap::WINDOW_BASE || end > heap::WINDOW_END {
         return Err(Error::Address);
     }
     if !process.heap.owns(address, pages) {
         return Err(Error::Invalid);
     }
+    let writable = flags == abi::WRITE;
+    let executable = flags == abi::EXEC;
     memory
-        .protect_user_pages(&mut process.space, address, pages, flags & abi::WRITE != 0)
+        .protect_user_pages_wx(&mut process.space, address, pages, writable, executable)
         .map_err(|_| Error::Invalid)?;
     Ok(0)
 }

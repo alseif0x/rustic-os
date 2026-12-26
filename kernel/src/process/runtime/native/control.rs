@@ -54,13 +54,13 @@ impl Manager {
         Action::Return(result.unwrap_or_else(Error::code))
     }
 
-    fn spawn_elf_from_vmo(
-        &mut self,
-        memory: &mut Memory,
+    fn read_vmo_elf_bytes(
+        &self,
+        memory: &Memory,
         owner: u64,
         vmo_handle: u64,
         byte_len: usize,
-    ) -> Result<Pid, Error> {
+    ) -> Result<Vec<u8>, Error> {
         if byte_len == 0 || byte_len > elf::MAX_BYTES {
             return Err(Error::Size);
         }
@@ -92,9 +92,59 @@ impl Manager {
             }
             copied += chunk;
         }
-        elf::Image::parse(&elf_bytes).map_err(|_| Error::Invalid)?;
+        Ok(elf_bytes)
+    }
+
+    fn spawn_elf_from_vmo(
+        &mut self,
+        memory: &mut Memory,
+        owner: u64,
+        vmo_handle: u64,
+        byte_len: usize,
+    ) -> Result<Pid, Error> {
+        let elf_bytes = self.read_vmo_elf_bytes(memory, owner, vmo_handle, byte_len)?;
+        let parsed = elf::Image::parse(&elf_bytes).map_err(|_| Error::Invalid)?;
+        if parsed.interp().is_some() {
+            return Err(Error::Invalid);
+        }
         let child = self
             .create(memory, &elf_bytes, [0; 3])
+            .map_err(|error| match error {
+                super::super::Error::Elf(_) => Error::Invalid,
+                _ => Error::Full,
+            })?;
+        self.table.hold(child).map_err(|_| Error::Busy)?;
+        let slot = self.table.slot(child).unwrap();
+        let process = self.processes[slot].as_mut().unwrap();
+        process.parent = owner;
+        process.program = u64::MAX;
+        Ok(child)
+    }
+
+    fn spawn_dyn_elf_from_vmo(
+        &mut self,
+        memory: &mut Memory,
+        owner: u64,
+        app_vmo: u64,
+        app_len: usize,
+        interp_vmo: u64,
+        interp_len: usize,
+    ) -> Result<Pid, Error> {
+        let app_bytes = self.read_vmo_elf_bytes(memory, owner, app_vmo, app_len)?;
+        let interp_bytes = self.read_vmo_elf_bytes(memory, owner, interp_vmo, interp_len)?;
+        let parsed_app = elf::Image::parse(&app_bytes).map_err(|_| Error::Invalid)?;
+        if parsed_app.interp().is_none() {
+            return Err(Error::Invalid);
+        }
+        elf::Image::parse_interpreter_with_bias(
+            &interp_bytes,
+            elf::MAX_BYTES,
+            elf::MAX_PAGES,
+            elf::INTERP_LOAD_BASE,
+        )
+        .map_err(|_| Error::Invalid)?;
+        let child = self
+            .create_dynamic(memory, &app_bytes, &interp_bytes, [0; 3])
             .map_err(|error| match error {
                 super::super::Error::Elf(_) => Error::Invalid,
                 _ => Error::Full,
@@ -187,6 +237,19 @@ impl Manager {
                 let byte_len = usize::try_from(w[2]).map_err(|_| Error::Size)?;
                 let child =
                     self.spawn_elf_from_vmo(memory, self.session.supervisor, w[1], byte_len)?;
+                r[0] = child.0;
+            }
+            SPAWN_DYN_ELF_VMO => {
+                let app_len = usize::try_from(w[2]).map_err(|_| Error::Size)?;
+                let interp_len = usize::try_from(w[4]).map_err(|_| Error::Size)?;
+                let child = self.spawn_dyn_elf_from_vmo(
+                    memory,
+                    self.session.supervisor,
+                    w[1],
+                    app_len,
+                    w[3],
+                    interp_len,
+                )?;
                 r[0] = child.0;
             }
             START => {

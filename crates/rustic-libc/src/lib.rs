@@ -12,6 +12,8 @@
 extern crate alloc;
 
 pub mod alloc_shim;
+pub mod dlfcn;
+mod dlfcn_elf;
 pub mod fd;
 pub mod math;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -70,6 +72,10 @@ pub fn set_errno(val: c_int) {
 }
 
 pub use alloc_shim::{rustic_calloc, rustic_free, rustic_malloc, rustic_realloc};
+pub use dlfcn::{
+    RTLD_GLOBAL, RTLD_LAZY, RTLD_LOCAL, RTLD_NOW, rustic_dlclose, rustic_dlerror, rustic_dlopen,
+    rustic_dlopen_bytes, rustic_dlsym,
+};
 pub use fd::{
     FD_BASE, FdTable, MAX_FDS, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END,
     SEEK_SET,
@@ -1123,6 +1129,50 @@ pub(crate) mod c_abi {
             Ok(()) => 0,
             Err(_) => -1,
         }
+    }
+
+    /// POSIX `dlopen(filename, flags)` loading an `ET_DYN` shared object under strict `W^X`.
+    ///
+    /// # Safety
+    /// If non-null, `filename` must point to a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void {
+        // SAFETY: Caller guarantees `filename` is null or a valid NUL-terminated C string.
+        let Some(path) = (unsafe { c_str_bounded(filename, 256) }) else {
+            return core::ptr::null_mut();
+        };
+        rustic_dlopen(path, flags)
+    }
+
+    /// POSIX `dlsym(handle, symbol)` resolving an exported symbol from `handle`.
+    ///
+    /// # Safety
+    /// `symbol` must point to a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+        // SAFETY: Caller guarantees `symbol` is a valid NUL-terminated C string.
+        let Some(name) = (unsafe { c_str_bounded(symbol, 256) }) else {
+            return core::ptr::null_mut();
+        };
+        rustic_dlsym(handle, name)
+    }
+
+    /// POSIX `dlclose(handle)` releasing and unmapping a loaded shared object.
+    ///
+    /// # Safety
+    /// Caller must ensure no live references or code pointers into `handle` remain.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
+        rustic_dlclose(handle)
+    }
+
+    /// POSIX `dlerror()` returning and clearing the latest dynamic-loader error string.
+    ///
+    /// # Safety
+    /// Returned pointer is null or a static NUL-terminated ASCII C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dlerror() -> *const c_char {
+        rustic_dlerror()
     }
 }
 

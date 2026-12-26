@@ -437,7 +437,7 @@ mod session {
 
             let sup_ep = Endpoint::from_bootstrap(sup_token);
             let peer_elf_vmo = elf_vmo
-                .share(&sup_ep, vmo::RIGHT_READ)
+                .share(&sup_ep, vmo::RIGHT_READ | vmo::RIGHT_MAP)
                 .map_err(|_| VfsError::Io)?;
             let peer_arg_vmo = match arg_vmo_opt {
                 Some(arg_vmo) => {

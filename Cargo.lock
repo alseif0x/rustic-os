@@ -249,6 +249,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-ld-rustic"
+version = "3.0.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-libc"
 version = "3.0.0"
 dependencies = [

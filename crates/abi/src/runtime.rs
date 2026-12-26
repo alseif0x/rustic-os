@@ -40,6 +40,8 @@ pub const POWER_INFO: u64 = 19;
 pub const POWER_CONTROL: u64 = 20;
 /// Query kernel-probed TPM 2.0 CRB/TIS status and PCR0 boot digest.
 pub const TPM_INFO: u64 = 21;
+/// Spawn a dormant dynamically linked ELF64 process (`PT_INTERP`) from app + interpreter VMOs.
+pub const SPAWN_DYN_ELF_VMO: u64 = 22;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
@@ -123,6 +125,12 @@ pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
                 return Err(Error::Invalid);
             }
             4
+        }
+        SPAWN_DYN_ELF_VMO => {
+            if w[1] == 0 || w[2] == 0 || w[3] == 0 || w[4] == 0 {
+                return Err(Error::Invalid);
+            }
+            5
         }
         START | BLOCK_GRANT | MOVE_ENDPOINT => 5,
         _ => return Err(Error::Invalid),

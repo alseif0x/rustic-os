@@ -126,16 +126,21 @@ impl Memory {
         Ok(())
     }
 
-    /// Update hardware 4-level PTE write permissions on an already-mapped run of
-    /// user pages in an inactive space. Pages remain strictly non-executable (`W^X`).
-    /// Validates every page before mutating any PTE so failures are atomic.
-    pub(crate) fn protect_user_pages(
+    /// Update hardware 4-level PTE permissions on an already-mapped run of user pages
+    /// in an inactive space while strictly enforcing hardware `W^X` (`!(writable && executable)`).
+    /// Validates every page before mutating any PTE so failures are atomic, and shoots down
+    /// remote CPU TLBs when SMP is active.
+    pub(crate) fn protect_user_pages_wx(
         &mut self,
         space: &mut UserSpace,
         base: u64,
         pages: u64,
         writable: bool,
+        executable: bool,
     ) -> Result<(), Error> {
+        if writable && executable {
+            return Err(Error::InvalidAddress);
+        }
         if space.inner.is_active() {
             return Err(Error::ActiveSpace);
         }
@@ -150,7 +155,7 @@ impl Memory {
         }
         let permissions = PagePermissions {
             writable,
-            executable: false,
+            executable,
             user: true,
         };
         let root = space.inner.root();
@@ -169,6 +174,18 @@ impl Memory {
             }
         }
         Ok(())
+    }
+
+    /// Update hardware 4-level PTE write permissions on an already-mapped run of
+    /// user pages in an inactive space. Pages remain strictly non-executable (`W^X`).
+    pub(crate) fn protect_user_pages(
+        &mut self,
+        space: &mut UserSpace,
+        base: u64,
+        pages: u64,
+        writable: bool,
+    ) -> Result<(), Error> {
+        self.protect_user_pages_wx(space, base, pages, writable, false)
     }
 
     pub(crate) fn destroy_user(&mut self, space: &mut UserSpace) -> Result<(), Error> {
