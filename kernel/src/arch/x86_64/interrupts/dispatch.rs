@@ -51,6 +51,12 @@ pub(crate) fn msix_total() -> u64 {
 // preserves all GPRs, DF, IF and the target's no-SIMD ABI. User transitions use the scoped exchange bridge.
 #[unsafe(no_mangle)]
 extern "C" fn rustic_interrupt(frame: &mut Frame) {
+    if arch::memory::hardening_status().smap {
+        // SAFETY: Ring 0 interrupt/exception entry; CPUID leaf 7 EBX[20] confirmed
+        // SMAP support so `clac` is valid. Hardware IDT delivery does not clear
+        // `RFLAGS.AC`, so clear it here in case Ring 3 set AC=1 before trapping.
+        unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
+    }
     // Handle LAPIC IPI and spurious vectors first so APs never touch PIC or BSP user bridge state.
     if frame.vector == u64::from(VECTOR_PING) {
         if let Some(cpu) = super::super::percpu::current() {

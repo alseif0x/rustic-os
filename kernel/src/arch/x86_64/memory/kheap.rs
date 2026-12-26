@@ -16,12 +16,12 @@ use rustic_kernel::memory::kheap::{self, KHeap, Stats};
 /// Immediate static `.bss` arena available before `Memory::initialize` runs.
 pub(super) const BOOTSTRAP_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound on additional HHDM-mapped RAM added via `Memory::grow_kernel_heap`.
-pub(super) const MAX_GROW_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_GROW_BYTES: usize = 64 * 1024 * 1024;
 /// Largest single contiguous frame run requested from `FrameAllocator`.
 pub(super) const MAX_CONTIGUOUS_PAGES: usize = 128;
 
-const MAX_RANGES: usize = 4096;
-const MAX_REGIONS: usize = 32;
+const MAX_RANGES: usize = 8192;
+const MAX_REGIONS: usize = 128;
 
 #[repr(C, align(4096))]
 struct BootstrapArena(UnsafeCell<[u8; BOOTSTRAP_BYTES]>);

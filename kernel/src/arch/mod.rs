@@ -4,8 +4,8 @@ mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86_64::{
-    Serial, apic, entropy, halt, interrupts, iommu, memory, msr, panic_bytes, pci, pcie, percpu,
-    power, ps2_read_u8, ps2_write_u8, rtc, smp, test_exit, vmx,
+    Serial, apic, entropy, fpu, halt, interrupts, iommu, memory, msr, panic_bytes, pci, pcie,
+    percpu, power, ps2_read_u8, ps2_write_u8, rtc, smp, test_exit, vmx,
 };
 
 #[cfg(not(target_arch = "x86_64"))]

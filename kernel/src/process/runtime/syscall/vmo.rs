@@ -9,7 +9,10 @@ use crate::arch::memory::{Error as MemoryError, Memory, UserSpace};
 use rustic_abi::ipc;
 use rustic_abi::runtime::Error;
 use rustic_abi::vmo as abi;
-use rustic_kernel::{ipc::Broker, memory::vmo::VmoTable};
+use rustic_kernel::{
+    ipc::Broker,
+    memory::vmo::{MemoryQuotas, VmoTable},
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn dispatch(
@@ -45,10 +48,11 @@ fn create(
     if reserved1 != 0 || reserved2 != 0 {
         return Err(Error::Invalid);
     }
-    vmos.can_create_with_heap(owner, pages, heap_pages)
+    let quotas = MemoryQuotas::for_ram_bytes(memory.usable_bytes());
+    vmos.can_create_with_quotas(owner, pages, heap_pages, quotas)
         .map_err(Error::from)?;
     let frames = memory.alloc_vmo_frames(pages).map_err(|_| Error::Full)?;
-    match vmos.create_or_return(owner, frames) {
+    match vmos.create_or_return_with_quotas(owner, frames, heap_pages, quotas) {
         Ok(handle) => Ok(handle),
         Err((error, frames)) => {
             memory.release_vmo_frames(&frames);

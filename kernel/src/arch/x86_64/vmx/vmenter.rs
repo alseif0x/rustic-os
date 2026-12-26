@@ -27,6 +27,7 @@ pub(super) struct GuestGprs {
 }
 
 global_asm!(
+    ".pushsection .text.rustic_vmx, \"ax\", @progbits",
     ".global rustic_vmx_launch_trampoline",
     ".type rustic_vmx_launch_trampoline, @function",
     "rustic_vmx_launch_trampoline:",
@@ -95,6 +96,7 @@ global_asm!(
     "pop rbp",
     "pop rbx",
     "ret",
+    ".popsection",
 );
 
 unsafe extern "C" {

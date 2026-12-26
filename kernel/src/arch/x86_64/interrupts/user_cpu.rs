@@ -7,8 +7,9 @@ const EFER_SCE: u64 = 1 << 0;
 // - [47:32] SYSCALL CS = 0x08 (SS = 0x10)
 // - [63:48] SYSRET base = 0x18 | 3 (64-bit SS = 0x23, CS = 0x2b)
 const STAR_VALUE: u64 = ((0x18u64 | 3) << 48) | (0x08u64 << 32);
-// Clear TF (bit 8), IF (bit 9), DF (bit 10), and NT (bit 14) on SYSCALL entry.
-const FMASK_VALUE: u64 = 0x4700;
+// Clear TF (bit 8), IF (bit 9), DF (bit 10), NT (bit 14), and AC (bit 18) on SYSCALL entry
+// so Ring-3 cannot smuggle RFLAGS.AC=1 past SMAP into Ring-0 syscall handlers.
+const FMASK_VALUE: u64 = 0x4_4700;
 
 unsafe extern "C" {
     fn rustic_syscall_entry();

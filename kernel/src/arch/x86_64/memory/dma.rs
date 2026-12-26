@@ -43,11 +43,13 @@ impl Memory {
         }
     }
 
-    /// Allocates `pages` (`1..=64`) contiguous zeroed physical frames and maps them
-    /// read-write, non-executable into an inactive `UserSpace` at `va_base`.
+    /// Allocates `pages` (`1..=64`) contiguous zeroed physical frames, maps them
+    /// read-write, non-executable into an inactive `UserSpace` at `va_base`, and
+    /// maps them exclusively into `owner`'s isolated Intel VT-d driver domain.
     /// Atomic on error: any installed PTEs are unmapped and all frames are released.
-    pub(crate) fn alloc_user_dma(
+    pub(crate) fn alloc_user_dma_for_owner(
         &mut self,
+        owner: u64,
         space: &mut UserSpace,
         va_base: u64,
         pages: u64,
@@ -107,7 +109,7 @@ impl Memory {
             }
             return Err(error);
         }
-        if crate::arch::iommu::map_dma_range(self, phys_base, pages).is_err() {
+        if crate::arch::iommu::map_owner_dma_range(self, owner, phys_base, pages).is_err() {
             self.unmap_vmo_pages(space, va_base, pages)
                 .expect("rollback user DMA pages after IOMMU map failure");
             for page in 0..pages {
@@ -120,13 +122,15 @@ impl Memory {
         Ok(phys_base)
     }
 
-    /// Unmaps Ring-3 DMA pages from an inactive `UserSpace` and releases all `pages`
-    /// contiguous physical frames starting at `phys_base`.
+    /// Unmaps Ring-3 DMA pages from `owner`'s isolated VT-d driver domain and inactive
+    /// `UserSpace`, then releases all `pages` contiguous physical frames starting at
+    /// `phys_base`.
     ///
     /// Caller must ensure Bus Master DMA has already been disabled on any device
     /// programmed with these physical addresses.
-    pub(crate) fn free_user_dma(
+    pub(crate) fn free_user_dma_for_owner(
         &mut self,
+        owner: u64,
         space: &mut UserSpace,
         va_base: u64,
         phys_base: u64,
@@ -139,7 +143,7 @@ impl Memory {
         if phys_base.checked_add(byte_len).is_none() {
             return Err(Error::InvalidAddress);
         }
-        crate::arch::iommu::unmap_dma_range(self, phys_base, pages);
+        crate::arch::iommu::unmap_owner_dma_range(self, owner, phys_base, pages);
         self.unmap_vmo_pages(space, va_base, pages)?;
         for page in 0..pages {
             self.physical

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure ACPI table parsers (`RSDP`, `RSDT`, `XSDT`, `MADT`, `MCFG`).
+//! Pure ACPI table parsers (`RSDP`, `RSDT`, `XSDT`, `MADT`, `MCFG`, `DMAR`, `IVRS`).
 //!
 //! Operates exclusively on validated byte slices with zero `unsafe` code;
 //! physical-to-virtual mapping belongs to the architecture memory owner.
@@ -7,6 +7,7 @@
 mod dmar;
 mod ec;
 mod fadt;
+mod ivrs;
 mod madt;
 mod mcfg;
 mod power;
@@ -26,6 +27,10 @@ pub use ec::{
 pub use fadt::{
     AcpiPowerInfo, FADT_FLAG_RESET_REG_SUP, Fadt, GAS_SPACE_SYSTEM_IO, GAS_SPACE_SYSTEM_MEMORY,
     GenericAddress, PM1_CNT_SLP_EN, S5SleepType, parse_aml_s5, parse_dsdt_s5, parse_fadt,
+};
+pub use ivrs::{
+    IVRS_HEADER_LEN, IVRS_TYPE_IVHD_10, IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, IvhdUnit, Ivrs,
+    parse_ivrs,
 };
 pub use madt::{IoApicEntry, IsoEntry, LocalApicEntry, LocalX2ApicEntry, Madt, parse_madt};
 pub use mcfg::{McfgEntry, parse_mcfg};

@@ -169,7 +169,7 @@ pub(super) fn run() -> Result<u64, Error> {
 fn verify_vmo_quota() -> Result<(), Error> {
     let mut held = Vec::new();
     let mut hit_full = false;
-    for _ in 0..8 {
+    for _ in 0..20 {
         match Vmo::create(vmo_abi::MAX_PAGES) {
             Ok(vmo) => held.push(vmo),
             Err(runtime::Error::Full) => {

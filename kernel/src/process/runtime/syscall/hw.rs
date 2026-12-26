@@ -10,6 +10,7 @@ use super::super::record::Process;
 use crate::arch::{
     apic,
     interrupts::dispatch as irq_dispatch,
+    iommu,
     memory::{Error as MemoryError, Memory, UserSpace},
     pcie,
 };
@@ -35,7 +36,7 @@ pub(in super::super) fn dispatch(
     let args = process.frame.arguments();
     let space = &mut process.space;
     let result = match number {
-        abi::PCI_FIND => pci_find(args, owner, hw),
+        abi::PCI_FIND => pci_find(args, owner, hw, memory),
         abi::PCI_INFO => pci_info(args, owner, space, hw, memory),
         abi::PCI_ENABLE => pci_enable(args, owner, hw, mcfg, memory),
         abi::MMIO_MAP => mmio_map(args, owner, space, hw, memory),
@@ -52,15 +53,27 @@ pub(in super::super) fn dispatch(
     result.unwrap_or_else(Error::code)
 }
 
-fn pci_find(args: [u64; 3], owner: u64, hw: &mut HwTable) -> Result<u64, Error> {
+fn pci_find(
+    args: [u64; 3],
+    owner: u64,
+    hw: &mut HwTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
     let [packed_id, index_raw, reserved] = args;
     if reserved != 0 {
         return Err(Error::Invalid);
     }
     let (vendor_id, device_id) = abi::unpack_vendor_device(packed_id).ok_or(Error::Invalid)?;
     let index = usize::try_from(index_raw).map_err(|_| Error::NotFound)?;
-    hw.find_and_claim(owner, vendor_id, device_id, index)
-        .map_err(Error::from)
+    let handle = hw
+        .find_and_claim(owner, vendor_id, device_id, index)
+        .map_err(Error::from)?;
+    let bdf = hw.resolve_bdf(owner, handle).map_err(Error::from)?;
+    if iommu::bind_owner_device(memory, owner, bdf.bus, bdf.device, bdf.function).is_err() {
+        let _ = hw.release_device(owner, handle);
+        return Err(Error::Full);
+    }
+    Ok(handle)
 }
 
 fn pci_info(
@@ -156,7 +169,7 @@ fn dma_alloc(
         .map_err(|_| Error::Address)?;
     let va_base = hw.reserve_dma(owner, pages).map_err(Error::from)?;
     let phys_base = memory
-        .alloc_user_dma(space, va_base, pages)
+        .alloc_user_dma_for_owner(owner, space, va_base, pages)
         .map_err(|error| match error {
             MemoryError::InvalidAddress | MemoryError::AlreadyMapped => Error::Address,
             _ => Error::Full,
@@ -164,13 +177,13 @@ fn dma_alloc(
     let copied = memory.copy_to_user(space, out_phys_va, &phys_base.to_le_bytes());
     if copied.is_err() {
         memory
-            .free_user_dma(space, va_base, phys_base, pages)
+            .free_user_dma_for_owner(owner, space, va_base, phys_base, pages)
             .expect("rollback user DMA after failed physical address copy");
         return Err(Error::Address);
     }
     if let Err(error) = hw.commit_dma(owner, va_base, phys_base, pages) {
         memory
-            .free_user_dma(space, va_base, phys_base, pages)
+            .free_user_dma_for_owner(owner, space, va_base, phys_base, pages)
             .expect("rollback user DMA after failed table commit");
         return Err(error.into());
     }
@@ -196,6 +209,7 @@ fn device_release(
         irq_dispatch::reset_msix_slot(vector_slot);
     }
     pcie::set_command_bits(memory, mcfg, bdf, 0, PCI_CMD_BUS_MASTER);
+    iommu::unbind_owner_device(memory, owner, bdf.bus, bdf.device, bdf.function);
     for (va_base, pages) in mmio_ranges {
         memory
             .unmap_user_mmio(space, va_base, pages)
