@@ -7,19 +7,23 @@
 
 extern crate alloc;
 
+pub mod blur;
 pub mod color;
 pub mod compositor;
+pub mod draw;
 pub mod font;
 pub mod glyph_atlas;
+pub mod gradient;
 pub mod hid_report;
 pub mod input;
 pub mod png_enc;
 pub mod ps2;
 pub mod semantic;
+pub mod shadow;
 pub mod surface;
 pub mod ttf;
 
-pub use color::{Color, PixelFormat};
+pub use color::{Color, PixelFormat, blend_argb_over_opaque};
 pub use compositor::{
     ActionEvent, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem, DesktopNotification,
     DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS,
