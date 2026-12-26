@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Aurora Forge v5 Shared Design System & RBus Scene Builder Kit (`M93`).
+//!
+//! Pure `#![no_std]` `#![forbid(unsafe_code)]` design tokens, live theme/accent sync helpers,
+//! and reusable v5 rounded/vector-icon/typography widgets shared across all 15 RusticOS GUI apps.
+
+pub mod scene;
+pub mod tokens;
+
+pub use scene::{
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, GRADIENT_DIAGONAL, GRADIENT_HORIZONTAL,
+    GRADIENT_VERTICAL, SHADOW_ACTIVE, SHADOW_CARD, SHADOW_FLOATING, SHADOW_WINDOW, SceneBuilder,
+    WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
+};
+pub use tokens::{
+    AccentKind, ShellThemeSnapshot, ThemePalette, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED,
+    WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, icon, open_window_request,
+    parse_shell_config, query_shell_config_request, set_shell_config_request,
+};
