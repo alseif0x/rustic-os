@@ -995,6 +995,22 @@ fn dispatch_fine_syscall(
             ))
         }
         44..=45 => syscall::time::dispatch(sysno, process),
+        52..=56 => {
+            let _vmo = VMO_LOCK.lock();
+            let _hw = HW_LOCK.lock();
+            let _mem = MEM_LOCK.lock();
+            // SAFETY: Locks `1, 3, 4, 5` held in strict ascending order (`process`, `vmos`, `vms`, `memory`).
+            let (vmos, vms, memory) = unsafe {
+                (
+                    &mut (*ctx.manager).vmos,
+                    &mut (*ctx.manager).vms,
+                    &mut *ctx.memory,
+                )
+            };
+            Action::Return(syscall::vm::dispatch(
+                sysno, process, owner, vmos, vms, memory,
+            ))
+        }
         _ => Action::Return(core_abi::NOT_SUPPORTED),
     }
 }

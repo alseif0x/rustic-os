@@ -24,6 +24,7 @@ use rustic_kernel::{
         lifecycle::{CAPACITY, Error as LifecycleError, Exit, Pid, State, Table},
         threads::StackPool,
     },
+    vm::VmTable,
 };
 
 pub(super) struct Manager {
@@ -34,6 +35,7 @@ pub(super) struct Manager {
     pub(super) block: super::block::Service,
     pub(super) vmos: VmoTable,
     pub(super) hw: HwTable,
+    pub(super) vms: VmTable,
     pub(super) mcfg: Vec<McfgEntry>,
     pub(super) text_cache: SharedTextCache,
 }
@@ -48,6 +50,7 @@ impl Manager {
             block: super::block::Service::new(),
             vmos: VmoTable::new(),
             hw: HwTable::new(),
+            vms: VmTable::new(),
             mcfg: Vec::new(),
             text_cache: SharedTextCache::new(),
         }
@@ -207,6 +210,7 @@ impl Manager {
                 &mut self.block,
                 &mut self.vmos,
                 &mut self.hw,
+                &mut self.vms,
                 &self.mcfg,
                 pid.0,
                 memory,
@@ -301,6 +305,10 @@ impl Manager {
         }
         let slot = self.table.slot(pid)?;
         let process = self.processes[slot].as_mut().expect("exited process");
+        // Tear down any hardware VT-x VMs owned by this process BEFORE closing VMOs
+        // so EPT table frames, VMCS/VMXON frames, and pinned VMO refs reclaim cleanly.
+        let vm_teardown = self.vms.close_owner(pid.0);
+        syscall::vm::reclaim_vm_teardown(vm_teardown, &mut self.vmos, memory);
         // Tear down hardware capabilities BEFORE `destroy_user`: disable Bus Master
         // first so devices cease DMA before frames are released, unmap MMIO BAR PTEs
         // without releasing physical device addresses, and free contiguous DMA frames.

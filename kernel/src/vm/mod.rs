@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure `#![no_std]` `#![forbid(unsafe_code)]` Intel VT-x / EPT policy and capability
+//! table (`M71`).
+//!
+//! Tracks per-process `VmHandle` ownership (handle domain `5`), EPT 4-level entry
+//! encoding, VMCS control bit clamping, and every allocated physical frame (`vmxon`,
+//! `vmcs`, EPT page-table pages, and pinned VMO IDs) so `VM_DESTROY` and process
+//! teardown reclaim 100% of frames with zero leaks.
+
+use alloc::vec::Vec;
+use rustic_abi::vm::{
+    EPT_EXEC, EPT_READ, EPT_RWX, EPT_WRITE, MAX_GUEST_PHYS_ADDR, MAX_VMS, VM_HANDLE_DOMAIN,
+};
+
+/// 4 KiB page size in bytes.
+pub const EPT_PAGE_SIZE: u64 = 4096;
+/// Write-Back memory type (`6`) for 4 KiB EPT leaf entries (Intel SDM Table 28-6).
+pub const EPT_MEMTYPE_WB: u64 = 6;
+/// Uncacheable memory type (`0`) fallback when WB is unavailable.
+pub const EPT_MEMTYPE_UC: u64 = 0;
+/// 48-bit physical address mask for EPT entries (bits `51:12`).
+pub const EPT_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Single right bit gating `VmHandle` operations inside `handles::Table`.
+const RIGHT_VM: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmError {
+    Handle,
+    Denied,
+    Invalid,
+    Full,
+    Address,
+}
+
+impl From<crate::handles::Error> for VmError {
+    fn from(error: crate::handles::Error) -> Self {
+        match error {
+            crate::handles::Error::Handle => Self::Handle,
+            crate::handles::Error::Denied => Self::Denied,
+            crate::handles::Error::Quota => Self::Full,
+        }
+    }
+}
+
+impl From<VmError> for rustic_abi::runtime::Error {
+    fn from(error: VmError) -> Self {
+        match error {
+            VmError::Handle => Self::NotFound,
+            VmError::Denied => Self::Denied,
+            VmError::Invalid => Self::Invalid,
+            VmError::Full => Self::Full,
+            VmError::Address => Self::Address,
+        }
+    }
+}
+
+/// Decomposes a 48-bit guest physical address into 4-level EPT table indices `[pml4, pdpt, pd, pt]`.
+pub const fn ept_indices(gpa: u64) -> [usize; 4] {
+    [
+        ((gpa >> 39) & 0x1FF) as usize,
+        ((gpa >> 30) & 0x1FF) as usize,
+        ((gpa >> 21) & 0x1FF) as usize,
+        ((gpa >> 12) & 0x1FF) as usize,
+    ]
+}
+
+/// Encodes the 64-bit VMCS EPT Pointer (`EPTP`) for a 4-level EPT rooted at `pml4_phys`.
+pub const fn encode_eptp(pml4_phys: u64, use_wb: bool) -> u64 {
+    let memtype = if use_wb {
+        EPT_MEMTYPE_WB
+    } else {
+        EPT_MEMTYPE_UC
+    };
+    // Bits 2:0 = memory type (6 = WB, 0 = UC); bits 5:3 = walk length - 1 (3 => 4 levels).
+    (pml4_phys & EPT_ADDR_MASK) | (3 << 3) | memtype
+}
+
+/// Encodes a non-leaf 4-level EPT table pointer entry (PML4E / PDPTE / PDE).
+///
+/// Intel SDM requires memory-type bits `5:3` to be `0` on non-leaf entries.
+pub const fn encode_ept_table_entry(child_phys: u64) -> u64 {
+    (child_phys & EPT_ADDR_MASK) | EPT_RWX
+}
+
+/// Encodes a 4 KiB leaf EPT PTE mapping one guest page to `host_phys` with `rights` (`R|W|X`).
+pub const fn encode_ept_leaf_entry(host_phys: u64, rights: u64, use_wb: bool) -> u64 {
+    let memtype = if use_wb {
+        EPT_MEMTYPE_WB
+    } else {
+        EPT_MEMTYPE_UC
+    };
+    let perms = rights & (EPT_READ | EPT_WRITE | EPT_EXEC);
+    (host_phys & EPT_ADDR_MASK) | (memtype << 3) | perms
+}
+
+/// Clamps a desired 32-bit VMCS execution/entry/exit control mask against an Intel
+/// `IA32_VMX_*_CTLS` MSR (`low32 = allowed0`, `high32 = allowed1`).
+pub const fn adjust_vmx_ctrl(desired: u32, capability_msr: u64) -> u32 {
+    let allowed0 = capability_msr as u32;
+    let allowed1 = (capability_msr >> 32) as u32;
+    (desired | allowed0) & allowed1
+}
+
+/// Adjusts a CR0 or CR4 value against Intel `IA32_VMX_CR*_FIXED0` / `FIXED1` MSRs.
+pub const fn adjust_vmx_cr(value: u64, fixed0: u64, fixed1: u64) -> u64 {
+    (value | fixed0) & fixed1
+}
+
+/// Decodes a VMX I/O exit qualification (`EXIT_IO = 30`) into `(port, size_bytes, is_in)`.
+pub const fn decode_io_qualification(qual: u64) -> (u16, u8, bool) {
+    let size = match qual & 0x7 {
+        0 => 1,
+        1 => 2,
+        3 => 4,
+        _ => 1,
+    };
+    let is_in = ((qual >> 3) & 1) != 0;
+    let port = ((qual >> 16) & 0xFFFF) as u16;
+    (port, size, is_in)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VmId(u64);
+
+/// Physical frames and pinned VMO IDs owned by one hardware VM instance.
+#[derive(Clone, Debug)]
+pub struct VmRecord {
+    id: VmId,
+    pub vmxon_phys: u64,
+    pub vmcs_phys: u64,
+    pub ept_root_phys: u64,
+    pub ept_table_frames: Vec<u64>,
+    pub pinned_vmos: Vec<u64>,
+    pub mapped_guest_pages: u64,
+}
+
+/// Reclaimed kernel resources returned when a VM is destroyed or its owner exits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VmTeardown {
+    pub frames: Vec<u64>,
+    pub pinned_vmos: Vec<u64>,
+}
+
+/// Pure owner-scoped capability and resource table for hardware VT-x VMs (`domain = 5`).
+pub struct VmTable {
+    vms: Vec<Option<VmRecord>>,
+    handles: crate::handles::Table<VmId, MAX_VMS, MAX_VMS>,
+    next_id: u64,
+}
+
+impl Default for VmTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VmTable {
+    pub const fn new() -> Self {
+        Self {
+            vms: Vec::new(),
+            handles: crate::handles::Table::new(VM_HANDLE_DOMAIN, RIGHT_VM, 0),
+            next_id: 1,
+        }
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.vms.iter().flatten().count()
+    }
+
+    /// Pre-checks capacity before allocating physical VMXON/VMCS/EPT root frames.
+    pub fn can_create(&self) -> Result<(), VmError> {
+        if self.live_count() >= MAX_VMS
+            || self.handles.count() >= MAX_VMS
+            || self.next_id == u64::MAX
+        {
+            return Err(VmError::Full);
+        }
+        Ok(())
+    }
+
+    /// Registers a newly allocated VM and grants its domain-5 capability handle to `owner`.
+    pub fn register(
+        &mut self,
+        owner: u64,
+        vmxon_phys: u64,
+        vmcs_phys: u64,
+        ept_root_phys: u64,
+    ) -> Result<u64, VmError> {
+        self.can_create()?;
+        let id = VmId(self.next_id);
+        let handle = self.handles.grant(owner, id, RIGHT_VM)?;
+        self.next_id += 1;
+        let record = VmRecord {
+            id,
+            vmxon_phys,
+            vmcs_phys,
+            ept_root_phys,
+            ept_table_frames: Vec::new(),
+            pinned_vmos: Vec::new(),
+            mapped_guest_pages: 0,
+        };
+        if let Some(slot) = self.vms.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(record);
+        } else {
+            self.vms.push(Some(record));
+        }
+        Ok(handle)
+    }
+
+    pub fn get_mut(&mut self, owner: u64, handle: u64) -> Result<&mut VmRecord, VmError> {
+        let id = self.handles.resolve(owner, handle, RIGHT_VM)?;
+        self.vms
+            .iter_mut()
+            .flatten()
+            .find(|v| v.id == id)
+            .ok_or(VmError::Handle)
+    }
+
+    /// Validates that `[gpa, gpa + pages * 4096)` fits within [`MAX_GUEST_PHYS_ADDR`].
+    pub fn validate_guest_range(gpa: u64, pages: u64) -> Result<(), VmError> {
+        if (gpa & 0xFFF) != 0 || pages == 0 {
+            return Err(VmError::Address);
+        }
+        let len = pages.checked_mul(EPT_PAGE_SIZE).ok_or(VmError::Address)?;
+        let end = gpa.checked_add(len).ok_or(VmError::Address)?;
+        if end > MAX_GUEST_PHYS_ADDR {
+            return Err(VmError::Address);
+        }
+        Ok(())
+    }
+
+    /// Destroys a single VM owned by `owner`, returning all physical frames and pinned VMO IDs.
+    pub fn destroy(&mut self, owner: u64, handle: u64) -> Result<VmTeardown, VmError> {
+        let id = self.handles.remove(owner, handle)?;
+        let mut teardown = VmTeardown::default();
+        if let Some(slot) = self
+            .vms
+            .iter_mut()
+            .find(|s| s.as_ref().is_some_and(|v| v.id == id))
+            && let Some(vm) = slot.take()
+        {
+            Self::collect_teardown(vm, &mut teardown);
+        }
+        Ok(teardown)
+    }
+
+    /// Reclaims every VM owned by `owner` on process exit/kill.
+    pub fn close_owner(&mut self, owner: u64) -> VmTeardown {
+        let mut teardown = VmTeardown::default();
+        while let Some(handle) = self.handles.first(owner) {
+            if let Ok(id) = self.handles.remove(owner, handle)
+                && let Some(slot) = self
+                    .vms
+                    .iter_mut()
+                    .find(|s| s.as_ref().is_some_and(|v| v.id == id))
+                && let Some(vm) = slot.take()
+            {
+                Self::collect_teardown(vm, &mut teardown);
+            }
+        }
+        teardown
+    }
+
+    fn collect_teardown(vm: VmRecord, out: &mut VmTeardown) {
+        out.frames.push(vm.vmxon_phys);
+        out.frames.push(vm.vmcs_phys);
+        out.frames.push(vm.ept_root_phys);
+        out.frames.extend(vm.ept_table_frames);
+        out.pinned_vmos.extend(vm.pinned_vmos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ept_encoding_and_indices_match_intel_sdm() {
+        // GPA = 0x0000_0080_4020_3000 -> PML4=1, PDPT=1, PD=1, PT=3
+        let gpa = (1u64 << 39) | (1u64 << 30) | (1u64 << 21) | (3u64 << 12);
+        assert_eq!(ept_indices(gpa), [1, 1, 1, 3]);
+
+        let eptp = encode_eptp(0x0012_3000, true);
+        assert_eq!(eptp, 0x0012_3000 | (3 << 3) | 6);
+        let eptp_uc = encode_eptp(0x0012_3000, false);
+        assert_eq!(eptp_uc, 0x0012_3000 | (3 << 3));
+
+        // Non-leaf entries must have bits 5:3 = 0 and bits 2:0 = 7 (RWX).
+        let pde = encode_ept_table_entry(0x0045_6000);
+        assert_eq!(pde & 0x38, 0);
+        assert_eq!(pde & 0x7, 0x7);
+
+        // Leaf entries encode WB memory type in bits 5:3 and requested R/W/X in bits 2:0.
+        let pte = encode_ept_leaf_entry(0x0078_9000, EPT_READ | EPT_EXEC, true);
+        assert_eq!(pte, 0x0078_9000 | (6 << 3) | 0x5);
+    }
+
+    #[test]
+    fn vmx_control_and_io_qualification_helpers_are_exact() {
+        // allowed0 = 0x0000_0016 (bits 1,2,4 must be 1), allowed1 = 0x8000_00FF
+        let msr = (0x8000_00FFu64 << 32) | 0x0000_0016u64;
+        assert_eq!(adjust_vmx_ctrl(0x8000_0080, msr), 0x8000_0096);
+        // Desired unsupported bit 20 gets cleared by allowed1.
+        assert_eq!(adjust_vmx_ctrl(0x0010_0000, msr), 0x0000_0016);
+
+        assert_eq!(adjust_vmx_cr(0x1, 0x21, 0xFFFF_FFFF), 0x21);
+        // Port 0x3F8, 1-byte OUT (size=0, dir=0)
+        assert_eq!(decode_io_qualification(0x03F8 << 16), (0x3F8, 1, false));
+        // Port 0x64, 4-byte IN (size=3, dir=1)
+        assert_eq!(
+            decode_io_qualification((0x0064 << 16) | (1 << 3) | 3),
+            (0x64, 4, true)
+        );
+    }
+
+    #[test]
+    fn vm_table_enforces_owner_isolation_quota_and_full_teardown() {
+        let mut table = VmTable::new();
+        let h1 = table.register(10, 0x1000, 0x2000, 0x3000).unwrap();
+        assert_eq!((h1 >> 56) as u8, VM_HANDLE_DOMAIN);
+
+        // Cross-owner access is strictly rejected.
+        assert_eq!(table.get_mut(20, h1).err(), Some(VmError::Handle));
+        assert_eq!(table.destroy(20, h1).err(), Some(VmError::Handle));
+
+        {
+            let vm = table.get_mut(10, h1).unwrap();
+            vm.ept_table_frames.push(0x4000);
+            vm.ept_table_frames.push(0x5000);
+            vm.pinned_vmos.push(77);
+        }
+
+        // Fill remaining quota.
+        for i in 1..MAX_VMS {
+            let base = (i as u64 + 1) * 0x1_0000;
+            table
+                .register(10, base, base + 0x1000, base + 0x2000)
+                .unwrap();
+        }
+        assert_eq!(
+            table.register(10, 0x9_0000, 0x9_1000, 0x9_2000),
+            Err(VmError::Full)
+        );
+
+        let td = table.destroy(10, h1).unwrap();
+        assert_eq!(
+            td.frames,
+            alloc::vec![0x1000, 0x2000, 0x3000, 0x4000, 0x5000]
+        );
+        assert_eq!(td.pinned_vmos, alloc::vec![77]);
+        assert_eq!(table.live_count(), MAX_VMS - 1);
+
+        let all = table.close_owner(10);
+        assert_eq!(all.frames.len(), (MAX_VMS - 1) * 3);
+        assert_eq!(table.live_count(), 0);
+    }
+}

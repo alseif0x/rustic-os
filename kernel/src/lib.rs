@@ -16,3 +16,4 @@ pub mod pci;
 pub mod process;
 pub mod sync;
 pub mod time;
+pub mod vm;
