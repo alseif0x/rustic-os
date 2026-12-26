@@ -1320,6 +1320,49 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 "Optional destination PNG path (defaults to /home/<user>/Pictures/screenshot-N.png)",
             )],
         },
+        ActionDesc {
+            name: String::from("shell_config"),
+            description: String::from(
+                "Query active Aurora Forge v5 shell accent, wallpaper, layout, topbar, and controls",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("set_shell_config"),
+            description: String::from(
+                "Update Aurora Forge v5 shell accent, wallpaper, layout, topbar, controls, or theme",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param(
+                    "accent",
+                    ParamType::Str,
+                    false,
+                    "Accent preset: ember|azure|emerald|amethyst|graphite",
+                ),
+                param(
+                    "wallpaper",
+                    ParamType::Str,
+                    false,
+                    "Wallpaper preset: ember|fjord|alabaster|carbon",
+                ),
+                param("layout", ParamType::Str, false, "Layout mode: dock|taskbar"),
+                param(
+                    "topbar",
+                    ParamType::Str,
+                    false,
+                    "Top bar mode: adaptive|docked|floating",
+                ),
+                param(
+                    "controls",
+                    ParamType::Str,
+                    false,
+                    "Window controls side: right|left",
+                ),
+                param("theme", ParamType::Str, false, "Visual theme: dark|light"),
+            ],
+        },
     ];
     ui_actions.extend(super::ui_a11y_ops::ui_a11y_action_descs());
     registry.register(ServiceDesc {

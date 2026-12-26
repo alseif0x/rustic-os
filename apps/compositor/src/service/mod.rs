@@ -121,6 +121,7 @@ pub struct CompositorService<S: BlitSink> {
     row_u32: Vec<u32>,
     row_bytes: Vec<u8>,
     scene_v5: scene_v5::SceneV5State,
+    shell_cfg_packed: u64,
 }
 
 impl<S: BlitSink> CompositorService<S> {
@@ -144,6 +145,7 @@ impl<S: BlitSink> CompositorService<S> {
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
             scene_v5: scene_v5::SceneV5State::new(),
+            shell_cfg_packed: 0,
         };
         service.render_and_blit();
         service
@@ -294,6 +296,11 @@ impl<S: BlitSink> CompositorService<S> {
     /// Number of dirty-rect blit passes pushed to the hardware GOP or VirtIO-GPU framebuffer.
     pub fn blits(&self) -> u64 {
         self.blits
+    }
+
+    /// Returns the active packed M91 shell configuration bitfield (`bits 0..40`).
+    pub const fn shell_config_packed(&self) -> u64 {
+        self.shell_cfg_packed
     }
 
     /// Gracefully shuts down any attached hardware display driver sink.

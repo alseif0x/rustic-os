@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! M84 extended compositor IPC opcodes (`25..=31`), types, and VMO binary decoders
+//! M84/M91 extended compositor IPC opcodes (`25..=33`), types, and VMO binary decoders
 //! (must stay in lockstep with `apps/compositor/src/wire/ext.rs`).
 
 use alloc::string::String;
@@ -17,6 +17,25 @@ pub const UI_OP_FOCUS_CYCLE: u64 = 28;
 pub const UI_OP_MONITORS: u64 = 29;
 pub const UI_OP_SET_SCALE: u64 = 30;
 pub const UI_OP_PRESENT_SURFACE_ZC: u64 = 31;
+/// M91 extended shell configuration opcodes (`32..=33`).
+pub const UI_OP_SET_SHELL_CONFIG: u64 = 32;
+pub const UI_OP_GET_SHELL_CONFIG: u64 = 33;
+
+/// Partial-update bitmask flags in `bits 48..56` of `UI_OP_SET_SHELL_CONFIG` word 1.
+pub const SHELL_CFG_MASK_ACCENT: u8 = 1 << 0;
+pub const SHELL_CFG_MASK_WALLPAPER: u8 = 1 << 1;
+pub const SHELL_CFG_MASK_LAYOUT: u8 = 1 << 2;
+pub const SHELL_CFG_MASK_TOPBAR: u8 = 1 << 3;
+pub const SHELL_CFG_MASK_CONTROLS: u8 = 1 << 4;
+pub const SHELL_CFG_MASK_THEME: u8 = 1 << 5;
+pub const SHELL_CFG_MASK_ALL: u8 = 0x3F;
+
+pub const SHELL_CFG_ACCENT_MAX: u8 = 4;
+pub const SHELL_CFG_WALLPAPER_MAX: u8 = 3;
+pub const SHELL_CFG_LAYOUT_MAX: u8 = 1;
+pub const SHELL_CFG_TOPBAR_MAX: u8 = 2;
+pub const SHELL_CFG_CONTROLS_MAX: u8 = 1;
+pub const SHELL_CFG_THEME_MAX: u8 = 2;
 
 /// Flag bits packed into word 1 of `UI_OP_A11Y_STATUS` / `UI_OP_A11Y_CONFIG` replies.
 pub const A11Y_FLAG_HIGH_CONTRAST: u64 = 1 << 0;
@@ -95,6 +114,247 @@ pub struct UiFocusResult {
     pub node_id: u32,
     pub announcement: String,
     pub blits: u64,
+}
+
+/// M91 Aurora Forge v5 desktop shell appearance and layout configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiShellConfig {
+    pub accent: u8,
+    pub wallpaper: u8,
+    pub layout_mode: u8,
+    pub top_bar_mode: u8,
+    pub controls_side: u8,
+}
+
+/// Packs M91 shell configuration fields, optional theme update (`0=unchanged, 1=dark, 2=light`),
+/// and partial `update_mask` (`bits 48..56`) bit-for-bit with `apps/compositor/src/wire/ext.rs`.
+pub const fn pack_shell_config_patch(
+    accent: u8,
+    wallpaper: u8,
+    layout_mode: u8,
+    top_bar_mode: u8,
+    controls_side: u8,
+    theme_opt: u8,
+    update_mask: u8,
+) -> u64 {
+    (accent as u64)
+        | ((wallpaper as u64) << 8)
+        | ((layout_mode as u64) << 16)
+        | ((top_bar_mode as u64) << 24)
+        | ((controls_side as u64) << 32)
+        | ((theme_opt as u64) << 40)
+        | ((update_mask as u64) << 48)
+}
+
+impl UiShellConfig {
+    /// Packs all five persisted shell configuration fields into `bits 0..40`.
+    pub const fn pack(self) -> u64 {
+        pack_shell_config_patch(
+            self.accent,
+            self.wallpaper,
+            self.layout_mode,
+            self.top_bar_mode,
+            self.controls_side,
+            0,
+            0,
+        )
+    }
+
+    /// Packs fields with an explicit `theme_opt` and partial `update_mask` (`bits 48..56`).
+    pub const fn pack_patch(self, theme_opt: u8, update_mask: u8) -> u64 {
+        pack_shell_config_patch(
+            self.accent,
+            self.wallpaper,
+            self.layout_mode,
+            self.top_bar_mode,
+            self.controls_side,
+            theme_opt,
+            update_mask,
+        )
+    }
+
+    /// Unpacks and validates a packed `u64` word returned by `UI_OP_GET_SHELL_CONFIG`
+    /// or `UI_OP_SET_SHELL_CONFIG`.
+    pub fn unpack(packed: u64) -> Result<Self, UiCallError> {
+        let accent = (packed & 0xFF) as u8;
+        let wallpaper = ((packed >> 8) & 0xFF) as u8;
+        let layout_mode = ((packed >> 16) & 0xFF) as u8;
+        let top_bar_mode = ((packed >> 24) & 0xFF) as u8;
+        let controls_side = ((packed >> 32) & 0xFF) as u8;
+        let theme_opt = ((packed >> 40) & 0xFF) as u8;
+        let mask = ((packed >> 48) & 0xFF) as u8;
+        let reserved = ((packed >> 56) & 0xFF) as u8;
+        if reserved != 0
+            || (mask & !SHELL_CFG_MASK_ALL) != 0
+            || accent > SHELL_CFG_ACCENT_MAX
+            || wallpaper > SHELL_CFG_WALLPAPER_MAX
+            || layout_mode > SHELL_CFG_LAYOUT_MAX
+            || top_bar_mode > SHELL_CFG_TOPBAR_MAX
+            || controls_side > SHELL_CFG_CONTROLS_MAX
+            || theme_opt > SHELL_CFG_THEME_MAX
+        {
+            return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
+        }
+        Ok(Self {
+            accent,
+            wallpaper,
+            layout_mode,
+            top_bar_mode,
+            controls_side,
+        })
+    }
+
+    /// Applies a masked `UI_OP_SET_SHELL_CONFIG` patch onto `self` without clobbering unmasked fields.
+    pub fn apply_patch(self, packed: u64) -> Result<Self, UiCallError> {
+        let patch = Self::unpack(packed)
+            .map_err(|_| UiCallError::new(RBusError::Invalid, "invalid_shell_config"))?;
+        let mask = ((packed >> 48) & 0xFF) as u8;
+        Ok(Self {
+            accent: if (mask & SHELL_CFG_MASK_ACCENT) != 0 {
+                patch.accent
+            } else {
+                self.accent
+            },
+            wallpaper: if (mask & SHELL_CFG_MASK_WALLPAPER) != 0 {
+                patch.wallpaper
+            } else {
+                self.wallpaper
+            },
+            layout_mode: if (mask & SHELL_CFG_MASK_LAYOUT) != 0 {
+                patch.layout_mode
+            } else {
+                self.layout_mode
+            },
+            top_bar_mode: if (mask & SHELL_CFG_MASK_TOPBAR) != 0 {
+                patch.top_bar_mode
+            } else {
+                self.top_bar_mode
+            },
+            controls_side: if (mask & SHELL_CFG_MASK_CONTROLS) != 0 {
+                patch.controls_side
+            } else {
+                self.controls_side
+            },
+        })
+    }
+
+    pub const fn accent_str(self) -> &'static str {
+        match self.accent {
+            0 => "ember",
+            1 => "azure",
+            2 => "emerald",
+            3 => "amethyst",
+            4 => "graphite",
+            _ => "ember",
+        }
+    }
+
+    pub const fn wallpaper_str(self) -> &'static str {
+        match self.wallpaper {
+            0 => "ember",
+            1 => "fjord",
+            2 => "alabaster",
+            3 => "carbon",
+            _ => "ember",
+        }
+    }
+
+    pub const fn layout_str(self) -> &'static str {
+        match self.layout_mode {
+            0 => "dock",
+            1 => "taskbar",
+            _ => "dock",
+        }
+    }
+
+    pub const fn topbar_str(self) -> &'static str {
+        match self.top_bar_mode {
+            0 => "adaptive",
+            1 => "docked",
+            2 => "floating",
+            _ => "adaptive",
+        }
+    }
+
+    pub const fn controls_str(self) -> &'static str {
+        match self.controls_side {
+            0 => "right",
+            1 => "left",
+            _ => "right",
+        }
+    }
+}
+
+pub fn parse_shell_accent(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("ember") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("azure") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("emerald") {
+        Some(2)
+    } else if raw.eq_ignore_ascii_case("amethyst") {
+        Some(3)
+    } else if raw.eq_ignore_ascii_case("graphite") {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+pub fn parse_shell_wallpaper(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("ember") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("fjord") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("alabaster") {
+        Some(2)
+    } else if raw.eq_ignore_ascii_case("carbon") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+pub fn parse_shell_layout(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("dock") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("taskbar") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+pub fn parse_shell_topbar(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("adaptive") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("docked") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("floating") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+pub fn parse_shell_controls(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("right") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("left") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+pub fn parse_shell_theme_opt(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("dark") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("light") {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 /// Encodes an optional boolean toggle into `0 = keep`, `1 = off`, `2 = on`.
@@ -250,5 +510,67 @@ mod tests {
             ("Primary-0", 150)
         );
         assert!(mons[0].primary && mons[0].active);
+    }
+
+    #[test]
+    fn shell_config_bitfield_pack_unpack_patch_and_enum_validation() {
+        let cfg = UiShellConfig {
+            accent: 3,
+            wallpaper: 2,
+            layout_mode: 1,
+            top_bar_mode: 2,
+            controls_side: 1,
+        };
+        let packed = cfg.pack();
+        assert_eq!(
+            packed,
+            3u64 | (2u64 << 8) | (1u64 << 16) | (2u64 << 24) | (1u64 << 32)
+        );
+        assert_eq!(UiShellConfig::unpack(packed), Ok(cfg));
+        assert_eq!(
+            (
+                cfg.accent_str(),
+                cfg.wallpaper_str(),
+                cfg.layout_str(),
+                cfg.topbar_str(),
+                cfg.controls_str(),
+            ),
+            ("amethyst", "alabaster", "taskbar", "floating", "left")
+        );
+
+        let patch = pack_shell_config_patch(
+            4,
+            1,
+            0,
+            1,
+            0,
+            2,
+            SHELL_CFG_MASK_ACCENT | SHELL_CFG_MASK_TOPBAR,
+        );
+        let merged = cfg.apply_patch(patch).unwrap();
+        assert_eq!(
+            merged,
+            UiShellConfig {
+                accent: 4,
+                wallpaper: 2,
+                layout_mode: 1,
+                top_bar_mode: 1,
+                controls_side: 1,
+            }
+        );
+
+        for bad in [
+            pack_shell_config_patch(5, 0, 0, 0, 0, 0, SHELL_CFG_MASK_ACCENT),
+            pack_shell_config_patch(0, 4, 0, 0, 0, 0, SHELL_CFG_MASK_WALLPAPER),
+            pack_shell_config_patch(0, 0, 2, 0, 0, 0, SHELL_CFG_MASK_LAYOUT),
+            pack_shell_config_patch(0, 0, 0, 3, 0, 0, SHELL_CFG_MASK_TOPBAR),
+            pack_shell_config_patch(0, 0, 0, 0, 2, 0, SHELL_CFG_MASK_CONTROLS),
+            pack_shell_config_patch(0, 0, 0, 0, 0, 3, SHELL_CFG_MASK_THEME),
+            pack_shell_config_patch(0, 0, 0, 0, 0, 0, 1 << 7),
+            1u64 << 56,
+        ] {
+            assert!(UiShellConfig::unpack(bad).is_err());
+            assert!(cfg.apply_patch(bad).is_err());
+        }
     }
 }

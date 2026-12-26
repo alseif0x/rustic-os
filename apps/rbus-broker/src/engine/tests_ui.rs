@@ -19,6 +19,7 @@ pub(super) struct MockUi {
     launches: Vec<String>,
     clipboard: String,
     keymap_mode: u8,
+    shell_cfg: crate::ui_client::UiShellConfig,
     next_id: u32,
     blits: u64,
 }
@@ -32,6 +33,7 @@ impl MockUi {
             launches: Vec::new(),
             clipboard: String::new(),
             keymap_mode: 0,
+            shell_cfg: crate::ui_client::UiShellConfig::default(),
             next_id: 1,
             blits: 1,
         }
@@ -335,6 +337,19 @@ impl UiBackend for MockUi {
             })),
             Some(_) => Err(UiCallError::new(RBusError::Invalid, "invalid_keymap")),
         }
+    }
+
+    fn get_shell_config(&mut self) -> Result<crate::ui_client::UiShellConfig, UiCallError> {
+        Ok(self.shell_cfg)
+    }
+
+    fn set_shell_config(
+        &mut self,
+        packed: u64,
+    ) -> Result<crate::ui_client::UiShellConfig, UiCallError> {
+        self.shell_cfg = self.shell_cfg.apply_patch(packed)?;
+        self.blits += 1;
+        Ok(self.shell_cfg)
     }
 }
 
@@ -1265,5 +1280,179 @@ fn ui_open_accepts_optional_flags_and_set_scene_accepts_v5_commands() {
             ("color", u(0)),
         ]))
         .is_err()
+    );
+}
+
+#[test]
+fn ui_shell_config_actions_partial_updates_authority_and_validation() {
+    let req = |action: &str, args: &[(&str, &str)]| CallRequest {
+        service: String::from("ui"),
+        action: String::from(action),
+        resource: String::from("service:ui"),
+        args: args
+            .iter()
+            .map(|(k, v)| (String::from(*k), Value::Str(String::from(*v))))
+            .collect(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+
+    let mut engine = seeded_engine();
+    assert_eq!(
+        engine
+            .handle_call(ADMIN, &req("shell_config", &[]), 1)
+            .status,
+        Err(RBusError::Unsupported)
+    );
+
+    engine.attach_ui(Box::new(MockUi::new()));
+
+    // Default query returns all default shell preset names.
+    let get0 = engine.handle_call(ADMIN, &req("shell_config", &[]), 2);
+    assert_eq!(get0.status, Ok(()));
+    assert_eq!(
+        (
+            get0.payload.get("accent").and_then(Value::as_str),
+            get0.payload.get("wallpaper").and_then(Value::as_str),
+            get0.payload.get("layout").and_then(Value::as_str),
+            get0.payload.get("topbar").and_then(Value::as_str),
+            get0.payload.get("controls").and_then(Value::as_str),
+        ),
+        (
+            Some("ember"),
+            Some("ember"),
+            Some("dock"),
+            Some("adaptive"),
+            Some("right"),
+        )
+    );
+
+    // Partial update 1: accent + layout; other fields remain at defaults.
+    let set1 = engine.handle_call(
+        ADMIN,
+        &req(
+            "set_shell_config",
+            &[("accent", "azure"), ("layout", "taskbar")],
+        ),
+        3,
+    );
+    assert_eq!(set1.status, Ok(()));
+    assert_eq!(
+        (
+            set1.payload.get("accent").and_then(Value::as_str),
+            set1.payload.get("wallpaper").and_then(Value::as_str),
+            set1.payload.get("layout").and_then(Value::as_str),
+            set1.payload.get("topbar").and_then(Value::as_str),
+            set1.payload.get("controls").and_then(Value::as_str),
+        ),
+        (
+            Some("azure"),
+            Some("ember"),
+            Some("taskbar"),
+            Some("adaptive"),
+            Some("right"),
+        )
+    );
+
+    // Partial update 2: wallpaper + topbar + controls + theme=light preserves accent & layout.
+    let set2 = engine.handle_call(
+        ADMIN,
+        &req(
+            "set_shell_config",
+            &[
+                ("wallpaper", "fjord"),
+                ("topbar", "floating"),
+                ("controls", "left"),
+                ("theme", "light"),
+            ],
+        ),
+        4,
+    );
+    assert_eq!(set2.status, Ok(()));
+    assert_eq!(engine.theme, "light");
+    assert_eq!(
+        (
+            set2.payload.get("accent").and_then(Value::as_str),
+            set2.payload.get("wallpaper").and_then(Value::as_str),
+            set2.payload.get("layout").and_then(Value::as_str),
+            set2.payload.get("topbar").and_then(Value::as_str),
+            set2.payload.get("controls").and_then(Value::as_str),
+        ),
+        (
+            Some("azure"),
+            Some("fjord"),
+            Some("taskbar"),
+            Some("floating"),
+            Some("left"),
+        )
+    );
+
+    // Invalid enum values are rejected cleanly with Invalid without mutating state.
+    for (k, bad_v) in [
+        ("accent", "neon"),
+        ("wallpaper", "sunset"),
+        ("layout", "panel"),
+        ("topbar", "hidden"),
+        ("controls", "center"),
+        ("theme", "sepia"),
+    ] {
+        let resp = engine.handle_call(ADMIN, &req("set_shell_config", &[(k, bad_v)]), 5);
+        assert_eq!(
+            resp.status,
+            Err(RBusError::Invalid),
+            "expected reject for {k}={bad_v}"
+        );
+    }
+    assert_eq!(engine.theme, "light");
+
+    // Authority enforcement: ungranted AGENT denied; READ allows query only; WRITE allows set.
+    assert_eq!(
+        engine
+            .handle_call(AGENT, &req("shell_config", &[]), 6)
+            .status,
+        Err(RBusError::Denied)
+    );
+    let read_grant = GrantIssuePayload {
+        subject: AGENT.subject,
+        scope: ResourceScope::service("ui").unwrap(),
+        actions: ActionMask::READ,
+        autonomy: AutonomyMode::Delegated,
+        confirmation: ConfirmationPolicy::None,
+        expires_tick: Some(1000),
+        snapshot_name: None,
+    };
+    engine.handle_grant_issue(ADMIN, read_grant, 7).unwrap();
+    assert_eq!(
+        engine
+            .handle_call(AGENT, &req("shell_config", &[]), 8)
+            .status,
+        Ok(())
+    );
+    assert_eq!(
+        engine
+            .handle_call(AGENT, &req("set_shell_config", &[("accent", "emerald")]), 9)
+            .status,
+        Err(RBusError::Denied)
+    );
+    let write_grant = GrantIssuePayload {
+        subject: AGENT.subject,
+        scope: ResourceScope::service("ui").unwrap(),
+        actions: ActionMask::WRITE,
+        autonomy: AutonomyMode::Delegated,
+        confirmation: ConfirmationPolicy::None,
+        expires_tick: Some(1000),
+        snapshot_name: None,
+    };
+    engine.handle_grant_issue(ADMIN, write_grant, 10).unwrap();
+    let ok_agent = engine.handle_call(
+        AGENT,
+        &req("set_shell_config", &[("accent", "emerald")]),
+        11,
+    );
+    assert_eq!(ok_agent.status, Ok(()));
+    assert_eq!(
+        ok_agent.payload.get("accent").and_then(Value::as_str),
+        Some("emerald")
     );
 }

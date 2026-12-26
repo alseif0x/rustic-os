@@ -11,7 +11,7 @@ use crate::{
     fs_cmds::{ShellVfs, resolve_path},
     jobs::JobTable,
     m4_cmds::call_error_detail,
-    m5_cmds::launch_scoped_gui_app,
+    m5_cmds::{launch_scoped_gui_app, ui_error_detail},
     rbus_cmds::ShellRBus,
 };
 
@@ -658,6 +658,76 @@ pub(crate) fn cmd_demo3d(
     )
 }
 
+const UI_SHELL_USAGE: &str = "usage: ui shell [accent=ember|azure|emerald|amethyst|graphite] [wallpaper=ember|fjord|alabaster|carbon] [layout=dock|taskbar] [topbar=adaptive|docked|floating] [controls=right|left] [theme=dark|light]";
+
+fn normalize_shell_opt(key: &str, raw: &str) -> Result<&'static str, String> {
+    let valid: &[&'static str] = match key {
+        "accent" => &["ember", "azure", "emerald", "amethyst", "graphite"],
+        "wallpaper" => &["ember", "fjord", "alabaster", "carbon"],
+        "layout" => &["dock", "taskbar"],
+        "topbar" => &["adaptive", "docked", "floating"],
+        "controls" => &["right", "left"],
+        "theme" => &["dark", "light"],
+        _ => return Err(format!("ui shell: unknown option '{key}'")),
+    };
+    valid
+        .iter()
+        .copied()
+        .find(|cand| raw.eq_ignore_ascii_case(cand))
+        .ok_or_else(|| format!("ui shell: invalid {key} '{raw}'"))
+}
+
+/// Queries or updates Aurora Forge v5 shell configuration (`ui shell [key=val ...]`) over `RBus`.
+pub(crate) fn cmd_ui_shell(
+    rest: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (action, call_args) = if rest.is_empty() {
+        ("shell_config", Vec::new())
+    } else {
+        let mut args = Vec::with_capacity(rest.len());
+        for tok in rest {
+            let Some((k, v)) = tok.split_once('=') else {
+                return Err(String::from(UI_SHELL_USAGE));
+            };
+            let canon = normalize_shell_opt(k, v)?;
+            args.push((String::from(k), Value::Str(String::from(canon))));
+        }
+        ("set_shell_config", args)
+    };
+    let req = CallRequest {
+        service: String::from("ui"),
+        action: String::from(action),
+        resource: String::from("service:ui"),
+        args: call_args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("ui shell: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!("ui shell: {}", ui_error_detail(&resp, err)));
+    }
+    let s = |k: &str, d: &'static str| {
+        resp.payload
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(d)
+    };
+    let line = format!(
+        "shell accent={} wallpaper={} layout={} topbar={} controls={}\n",
+        s("accent", "ember"),
+        s("wallpaper", "ember"),
+        s("layout", "dock"),
+        s("topbar", "adaptive"),
+        s("controls", "right"),
+    );
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
 pub(crate) fn write_help(out: &mut Vec<u8>) {
     let text = concat!(
         "Commands:\n",
@@ -732,6 +802,12 @@ mod tests {
     struct MockPowerBus {
         mode: String,
         wifi_m79: bool,
+        shell_accent: String,
+        shell_wallpaper: String,
+        shell_layout: String,
+        shell_topbar: String,
+        shell_controls: String,
+        shell_theme: String,
     }
 
     impl MockPowerBus {
@@ -739,6 +815,12 @@ mod tests {
             Self {
                 mode: String::from("balanced"),
                 wifi_m79: true,
+                shell_accent: String::from("ember"),
+                shell_wallpaper: String::from("ember"),
+                shell_layout: String::from("dock"),
+                shell_topbar: String::from("adaptive"),
+                shell_controls: String::from("right"),
+                shell_theme: String::from("dark"),
             }
         }
     }
@@ -851,6 +933,70 @@ mod tests {
                     }
                     Value::Map(fields)
                 }
+                ("ui", "shell_config") => Value::Map(vec![
+                    (
+                        String::from("accent"),
+                        Value::Str(self.shell_accent.clone()),
+                    ),
+                    (
+                        String::from("wallpaper"),
+                        Value::Str(self.shell_wallpaper.clone()),
+                    ),
+                    (
+                        String::from("layout"),
+                        Value::Str(self.shell_layout.clone()),
+                    ),
+                    (
+                        String::from("topbar"),
+                        Value::Str(self.shell_topbar.clone()),
+                    ),
+                    (
+                        String::from("controls"),
+                        Value::Str(self.shell_controls.clone()),
+                    ),
+                ]),
+                ("ui", "set_shell_config") => {
+                    if let Some(v) = req.arg("accent").and_then(Value::as_str) {
+                        self.shell_accent = String::from(v);
+                    }
+                    if let Some(v) = req.arg("wallpaper").and_then(Value::as_str) {
+                        self.shell_wallpaper = String::from(v);
+                    }
+                    if let Some(v) = req.arg("layout").and_then(Value::as_str) {
+                        self.shell_layout = String::from(v);
+                    }
+                    if let Some(v) = req.arg("topbar").and_then(Value::as_str) {
+                        self.shell_topbar = String::from(v);
+                    }
+                    if let Some(v) = req.arg("controls").and_then(Value::as_str) {
+                        self.shell_controls = String::from(v);
+                    }
+                    if let Some(v) = req.arg("theme").and_then(Value::as_str) {
+                        self.shell_theme = String::from(v);
+                    }
+                    Value::Map(vec![
+                        (
+                            String::from("accent"),
+                            Value::Str(self.shell_accent.clone()),
+                        ),
+                        (
+                            String::from("wallpaper"),
+                            Value::Str(self.shell_wallpaper.clone()),
+                        ),
+                        (
+                            String::from("layout"),
+                            Value::Str(self.shell_layout.clone()),
+                        ),
+                        (
+                            String::from("topbar"),
+                            Value::Str(self.shell_topbar.clone()),
+                        ),
+                        (
+                            String::from("controls"),
+                            Value::Str(self.shell_controls.clone()),
+                        ),
+                    ])
+                }
                 _ => return Err(RBusError::NotFound),
             };
             Ok(CallResponse {
@@ -956,5 +1102,64 @@ mod tests {
             fallback.ends_with("networks=2 kind=none mmio=0 tx=0 rx=0 vmresume=0 mac=none\n"),
             "got: {fallback}"
         );
+    }
+
+    #[test]
+    fn ui_shell_command_queries_updates_partially_and_rejects_invalid_enums() {
+        let mut bus = MockPowerBus::new();
+        let mut out = Vec::new();
+        let av = |args: &[&str]| args.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+
+        crate::m5_cmds::cmd_ui(&av(&["shell"]), &mut bus, &mut out).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "shell accent=ember wallpaper=ember layout=dock topbar=adaptive controls=right\n"
+        );
+
+        out.clear();
+        crate::m5_cmds::cmd_ui(
+            &av(&["shell", "accent=azure", "controls=left", "theme=light"]),
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "shell accent=azure wallpaper=ember layout=dock topbar=adaptive controls=left\n"
+        );
+        assert_eq!(bus.shell_theme, "light");
+
+        out.clear();
+        crate::m5_cmds::cmd_ui(
+            &av(&[
+                "shell",
+                "wallpaper=carbon",
+                "layout=taskbar",
+                "topbar=floating",
+            ]),
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "shell accent=azure wallpaper=carbon layout=taskbar topbar=floating controls=left\n"
+        );
+
+        for bad in [
+            &["shell", "accent=neon"][..],
+            &["shell", "wallpaper=lava"][..],
+            &["shell", "layout=grid"][..],
+            &["shell", "topbar=none"][..],
+            &["shell", "controls=top"][..],
+            &["shell", "theme=retro"][..],
+            &["shell", "unknown=1"][..],
+            &["shell", "missing_equals"][..],
+        ] {
+            assert!(
+                crate::m5_cmds::cmd_ui(&av(bad), &mut bus, &mut out).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

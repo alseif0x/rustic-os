@@ -367,3 +367,92 @@ fn v5_scene_golden_bytes_invalid_discriminants_and_open_window_flags() {
     ]);
     assert_eq!(Request::decode(&bad), Err(WireError::Invalid));
 }
+
+#[test]
+fn m91_shell_config_wire_round_trip_partial_mask_and_invalid_rejections() {
+    let packed_all = pack_shell_config(
+        4,
+        3,
+        1,
+        2,
+        1,
+        2,
+        SHELL_CFG_MASK_ACCENT
+            | SHELL_CFG_MASK_WALLPAPER
+            | SHELL_CFG_MASK_LAYOUT
+            | SHELL_CFG_MASK_TOPBAR
+            | SHELL_CFG_MASK_CONTROLS
+            | SHELL_CFG_MASK_THEME,
+    );
+    assert_eq!(
+        packed_all,
+        4u64 | (3u64 << 8)
+            | (1u64 << 16)
+            | (2u64 << 24)
+            | (1u64 << 32)
+            | (2u64 << 40)
+            | (0x3Fu64 << 48)
+    );
+
+    let set_req = Request::Ext(ExtRequest::SetShellConfig(packed_all));
+    assert_eq!(Request::decode(&set_req.encode()), Ok(set_req));
+    let get_req = Request::Ext(ExtRequest::GetShellConfig);
+    assert_eq!(Request::decode(&get_req.encode()), Ok(get_req));
+
+    // Reply::shell_config encodes to [UI_STATUS_OK, packed, 0, 0, 0, 0, 0, 0].
+    let stored = pack_shell_config(2, 1, 1, 2, 1, 0, 0);
+    let rep = Reply::shell_config(stored);
+    assert_eq!(
+        runtime::decode(&rep.encode()),
+        Ok([UI_STATUS_OK, stored, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(Reply::decode(&rep.encode()), Ok(rep));
+
+    // Partial update masks preserve untouched fields.
+    let step1 = apply_shell_config_patch(
+        0,
+        pack_shell_config(
+            1,
+            3,
+            1,
+            2,
+            1,
+            0,
+            SHELL_CFG_MASK_ACCENT | SHELL_CFG_MASK_LAYOUT,
+        ),
+    );
+    assert_eq!(step1, pack_shell_config(1, 0, 1, 0, 0, 0, 0));
+    let step2 = apply_shell_config_patch(
+        step1,
+        pack_shell_config(
+            4,
+            2,
+            0,
+            2,
+            1,
+            2,
+            SHELL_CFG_MASK_WALLPAPER | SHELL_CFG_MASK_CONTROLS,
+        ),
+    );
+    assert_eq!(step2, pack_shell_config(1, 2, 1, 0, 1, 0, 0));
+
+    // Reject out-of-range enums, unknown mask bits, reserved top byte, and non-zero trailing words.
+    for bad_packed in [
+        pack_shell_config(5, 0, 0, 0, 0, 0, SHELL_CFG_MASK_ACCENT),
+        pack_shell_config(0, 4, 0, 0, 0, 0, SHELL_CFG_MASK_WALLPAPER),
+        pack_shell_config(0, 0, 2, 0, 0, 0, SHELL_CFG_MASK_LAYOUT),
+        pack_shell_config(0, 0, 0, 3, 0, 0, SHELL_CFG_MASK_TOPBAR),
+        pack_shell_config(0, 0, 0, 0, 2, 0, SHELL_CFG_MASK_CONTROLS),
+        pack_shell_config(0, 0, 0, 0, 0, 3, SHELL_CFG_MASK_THEME),
+        pack_shell_config(0, 0, 0, 0, 0, 0, 1 << 6),
+        1u64 << 56,
+    ] {
+        assert!(!is_valid_shell_config_packed(bad_packed));
+        let frame = runtime::encode([UI_OP_SET_SHELL_CONFIG, bad_packed, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(Request::decode(&frame), Err(WireError::Invalid));
+    }
+    let bad_get = runtime::encode([UI_OP_GET_SHELL_CONFIG, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(Request::decode(&bad_get), Err(WireError::Invalid));
+    let bad_set_trailing = runtime::encode([UI_OP_SET_SHELL_CONFIG, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(Request::decode(&bad_set_trailing), Err(WireError::Invalid));
+}
