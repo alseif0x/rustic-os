@@ -20,9 +20,9 @@ use crate::vt100::Vt100Screen;
 pub const DEFAULT_TITLE: &str = "RusticOS Terminal";
 /// Default window geometry in desktop pixels.
 pub const DEFAULT_WIN_X: u64 = 40;
-pub const DEFAULT_WIN_Y: u64 = 36;
+pub const DEFAULT_WIN_Y: u64 = 48;
 pub const DEFAULT_WIN_W: u64 = 640;
-pub const DEFAULT_WIN_H: u64 = 420;
+pub const DEFAULT_WIN_H: u64 = 440;
 /// `0` means interactive unlimited mode until `exit` or window `[X]` close.
 pub const DEFAULT_MAX_EVENTS: usize = 0;
 

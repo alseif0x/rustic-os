@@ -912,6 +912,38 @@ def _wait_for_cursor(shell, predicate, desc, deadline):
     raise RuntimeError(f"timed out waiting for ui cursor ({desc}); last output:\n{last_out}")
 
 
+def _dock_launcher_center(fb_w: int, fb_h: int, index: int) -> tuple[int, int]:
+    """Return the `(cx, cy)` center of pinned Floating Dock tile `index` (`0..8`) at 100% scale."""
+    n_pin = 8
+    tile = 40
+    gap = 6
+    pad_x = 10
+    dock_h = 56
+    bottom_margin = 8
+    content_w = pad_x * 2 + n_pin * tile + (n_pin - 1) * gap
+    bar_x = (fb_w - content_w) // 2
+    bar_y = fb_h - dock_h - bottom_margin
+    tile_x = bar_x + pad_x + index * (tile + gap)
+    tile_y = bar_y + (dock_h - tile) // 2 - 1
+    return tile_x + tile // 2, tile_y + tile // 2
+
+
+def _click_dock_launcher(
+    qmp: "QmpClient",
+    fb_w: int,
+    fb_h: int,
+    index: int,
+    *,
+    deadline: float,
+    pump=None,
+) -> None:
+    """Reveal the Floating Dock if auto-hidden by Intelligent Dodge, then click pinned tile `index`."""
+    cx, cy = _dock_launcher_center(fb_w, fb_h, index)
+    qmp.move_abs(cx, fb_h - 2, fb_w, fb_h, deadline=deadline, pump=pump)
+    time.sleep(0.08)
+    qmp.click(cx, cy, fb_w, fb_h, deadline=deadline, pump=pump)
+
+
 def _wait_for_windows(shell, predicate, desc, deadline):
     last_out = ""
     while time.monotonic() < deadline:
@@ -1126,9 +1158,9 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     drag_win = next(w for w in moved_wins if w["id"] == drag_win_id)
     checks["i1_window_drag"] = True
 
-    # M6: Drag DragMe bottom-right 14x14 resize grip by (+60, +40) before closing via [X].
-    grip_x = drag_win["x"] + drag_win["w"] - 7
-    grip_y = drag_win["y"] + drag_win["h"] - 7
+    # M6/M91: Drag DragMe bottom-right corner (within 6dp perimeter resize band) by (+60, +40).
+    grip_x = drag_win["x"] + drag_win["w"] - 3
+    grip_y = drag_win["y"] + drag_win["h"] - 3
     qmp.drag(grip_x, grip_y, grip_x + 60, grip_y + 40, fb_w, fb_h, deadline=deadline, pump=pump)
     resized_wins, _ = _wait_for_windows(
         shell,
@@ -1187,8 +1219,8 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         )
     checks["i1_term_clean_exit"] = True
 
-    # --- M6: Real taskbar [Files] launcher click + graphical Files/CoW snapshot & rollback ---
-    qmp.click(196, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    # --- M6/M91: Real Floating Dock [Files] (tile 2) click + graphical Files/CoW snapshot & rollback ---
+    _click_dock_launcher(qmp, fb_w, fb_h, 2, deadline=deadline, pump=pump)
     files_wins, _ = _wait_for_windows(
         shell,
         lambda wins: any(w["title"] == "RusticOS Files" for w in wins),
@@ -1300,7 +1332,7 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         raise RuntimeError(f"M10 ui clip get failed:\n{clip_get}")
     checks["m10_clipboard_ok"] = True
 
-    qmp.click(324, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    _click_dock_launcher(qmp, fb_w, fb_h, 6, deadline=deadline, pump=pump)
     guard_wins, _ = _wait_for_windows(
         shell,
         lambda wins: any(w["title"] == "Agent Guard" for w in wins),
@@ -1603,9 +1635,9 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if bad_served != 0:
         raise RuntimeError(f"W5 bad-cert servers unexpectedly served {bad_served} HTTP requests")
 
-    # --- M14: End-to-End AI-Native Copilot ([AI]) + Agent Guard Approve / Visual Diff / Rollback ---
+    # --- M14: End-to-End AI-Native Copilot ([AI], dock tile 5) + Agent Guard Approve / Visual Diff / Rollback ---
     pump = shell.drain_nonblocking
-    qmp.click(378, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    _click_dock_launcher(qmp, fb_w, fb_h, 5, deadline=deadline, pump=pump)
     ai_wins, _ = _wait_for_windows(
         shell,
         lambda wins: any(w["title"] == "RusticOS Copilot" for w in wins),
@@ -1641,8 +1673,8 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if "Welcome to RusticOS Interactive Desktop!" not in before_approve:
         raise RuntimeError(f"M14 unapproved write mutated welcome.txt prematurely:\n{before_approve}")
 
-    # Open Agent Guard via taskbar [Guard], approve ticket #1, apply in Copilot, then Diff & Rollback!
-    qmp.click(324, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    # Open Agent Guard via Floating Dock [Guard] (tile 6), approve ticket #1, apply in Copilot, then Diff & Rollback!
+    _click_dock_launcher(qmp, fb_w, fb_h, 6, deadline=deadline, pump=pump)
     guard2_wins, _ = _wait_for_windows(
         shell,
         lambda wins: any(w["title"] == "Agent Guard" for w in wins),
@@ -2032,8 +2064,8 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if "conflict" not in br_conf_merge.lower():
         raise RuntimeError(f"M19 branch merge did not refuse conflicted branch:\n{br_conf_merge}")
 
-    # Open Agent Guard via taskbar [Guard], inspect diff & 1-click Merge ai-draft, and Discard ai-conflict.
-    qmp.click(324, fb_h - 12, fb_w, fb_h, deadline=deadline, pump=pump)
+    # Open Agent Guard via Floating Dock [Guard] (tile 6), inspect diff & 1-click Merge ai-draft, and Discard ai-conflict.
+    _click_dock_launcher(qmp, fb_w, fb_h, 6, deadline=deadline, pump=pump)
     m19_guard_wins, _ = _wait_for_windows(
         shell,
         lambda wins: any(w["title"] == "Agent Guard" for w in wins),

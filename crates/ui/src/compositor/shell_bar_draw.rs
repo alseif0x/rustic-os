@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Aurora Forge v5 frosted shell bar widget painters (`M91`): glass surfaces, workspace dots,
+//! monochrome vector tray icons + live battery bar, squircle app tiles, and hover tooltips.
+
+use alloc::format;
+use alloc::string::String;
+
+use crate::color::Color;
+use crate::draw::{
+    fill_circle, fill_rounded_rect_clipped, fill_rounded_rect_corners, stroke_rounded_rect,
+    stroke_rounded_rect_corners,
+};
+use crate::glyph_atlas::{FontFamily, FontWeight};
+use crate::icons::{IconId, MAX_ICON_SIZE_PX, MIN_ICON_SIZE_PX};
+use crate::shadow::{ShadowCache, ShadowElevation};
+use crate::surface::Rect;
+
+use super::render::{month_short_name, split_status_clock};
+use super::shell_bar::{
+    DOCK_PINNED_APPS, DockTiles, FloatingDockLayout, TRAY_COUNT, pinned_index_for_window,
+};
+use super::shell_theme::{ShellPalette, dp};
+use super::{Desktop, PowerStatus, TrayPopup, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WindowChrome};
+
+pub(super) fn draw_centered_icon(
+    desktop: &mut Desktop,
+    rect: Rect,
+    icon: IconId,
+    sz: u32,
+    fg: Color,
+) {
+    let sz = sz.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
+    let ix = rect.x + (rect.w.saturating_sub(sz) / 2) as i32;
+    let iy = rect.y + (rect.h.saturating_sub(sz) / 2) as i32;
+    let clip = desktop.surface.bounds();
+    desktop
+        .icon_atlas
+        .draw_icon(&mut desktop.surface, icon, ix, iy, sz, fg, clip);
+}
+
+pub(super) fn draw_glass_surface(
+    desktop: &mut Desktop,
+    rect: Rect,
+    radii: [u32; 4],
+    shadow: Option<ShadowElevation>,
+    palette: &ShellPalette,
+) {
+    let clip = desktop.surface.bounds();
+    if let Some(elev) = shadow
+        && !desktop.a11y.high_contrast
+    {
+        let r = radii[0].min(64);
+        if desktop.shadow_cache.elevation() != elev || desktop.shadow_cache.corner_radius() != r {
+            desktop.shadow_cache = ShadowCache::new(r, elev);
+        }
+        desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
+    }
+    if !desktop.a11y.high_contrast
+        && let Some(ref blur) = desktop.wallpaper_blur
+    {
+        blur.blit_glass_region(
+            &mut desktop.surface,
+            rect,
+            radii,
+            palette.glass_tint,
+            palette.specular_top,
+            clip,
+        );
+    } else {
+        fill_rounded_rect_corners(&mut desktop.surface, rect, radii, palette.glass_tint, clip);
+    }
+    let bw = if desktop.a11y.high_contrast { 2 } else { 1 };
+    stroke_rounded_rect_corners(
+        &mut desktop.surface,
+        rect,
+        radii,
+        bw,
+        palette.glass_border,
+        clip,
+    );
+}
+
+pub(super) fn draw_ws_dots(desktop: &mut Desktop, dots: [Rect; 4], palette: &ShellPalette, s: u32) {
+    let clip = desktop.surface.bounds();
+    let dot_h = dp(6, s).max(2);
+    let dot_r = (dot_h / 2).max(1);
+    for (ws, rect) in dots.into_iter().enumerate() {
+        if rect.is_empty() {
+            continue;
+        }
+        let cy = rect.y + (rect.h / 2) as i32;
+        if ws as u8 == desktop.active_workspace {
+            let pill = Rect::new(rect.x, cy - (dot_h / 2) as i32, rect.w, dot_h);
+            fill_rounded_rect_clipped(&mut desktop.surface, pill, dot_r, palette.accent, clip);
+        } else {
+            let has_win = desktop.windows.iter().any(|w| w.workspace == ws as u8);
+            let fg = if has_win {
+                palette.text_secondary
+            } else {
+                palette.text_muted.with_alpha(130)
+            };
+            fill_circle(
+                &mut desktop.surface,
+                rect.x + (rect.w / 2) as i32,
+                cy,
+                dot_r,
+                fg,
+                clip,
+            );
+        }
+    }
+}
+
+fn draw_battery_icon(
+    desktop: &mut Desktop,
+    rect: Rect,
+    power: Option<PowerStatus>,
+    pal: &ShellPalette,
+    s: u32,
+) {
+    let Some(pwr) = power else {
+        draw_centered_icon(
+            desktop,
+            rect,
+            IconId::Battery,
+            dp(15, s),
+            pal.text_secondary,
+        );
+        return;
+    };
+    let clip = desktop.surface.bounds();
+    let bw = dp(18, s).min(rect.w.saturating_sub(4).max(8));
+    let bh = dp(10, s).min(rect.h.saturating_sub(4).max(6));
+    let (cw, ch) = (dp(2, s).max(1), (bh / 2).max(2));
+    let bx = rect.x + (rect.w.saturating_sub(bw + cw + 1) / 2) as i32;
+    let by = rect.y + (rect.h.saturating_sub(bh) / 2) as i32;
+    let body = Rect::new(bx, by, bw, bh);
+    stroke_rounded_rect(
+        &mut desktop.surface,
+        body,
+        dp(2, s),
+        1,
+        pal.text_primary,
+        clip,
+    );
+    desktop.surface.fill_rect(
+        Rect::new(body.right() + 1, by + (bh - ch) as i32 / 2, cw, ch),
+        pal.text_primary,
+    );
+    let fill = if pwr.ac_online || pwr.battery_pct >= 50 {
+        pal.success
+    } else if pwr.battery_pct >= 20 {
+        pal.warn
+    } else {
+        pal.danger
+    };
+    let (iw, ih) = (bw.saturating_sub(4), bh.saturating_sub(4));
+    if iw > 0 && ih > 0 {
+        let pct = u32::from(pwr.battery_pct.min(100));
+        let fw = if pct > 0 {
+            (((pct * iw) + 50) / 100).clamp(1, iw)
+        } else {
+            0
+        };
+        if fw > 0 {
+            desktop
+                .surface
+                .fill_rect(Rect::new(bx + 2, by + 2, fw, ih), fill);
+        }
+        if pwr.ac_online && bw >= 10 && bh >= 6 {
+            let d = dp(2, s).max(2);
+            desktop.surface.fill_rect(
+                Rect::new(bx + (bw - d) as i32 / 2, by + (bh - d) as i32 / 2, d, d),
+                pal.telemetry_cyan,
+            );
+        }
+    }
+}
+
+pub(super) fn draw_tray_icons(
+    desktop: &mut Desktop,
+    tray: [Rect; TRAY_COUNT],
+    pal: &ShellPalette,
+    s: u32,
+) {
+    let clip = desktop.surface.bounds();
+    let (sz, pill_r) = (dp(15, s), dp(6, s));
+    for (idx, rect) in tray.into_iter().enumerate() {
+        if rect.is_empty() {
+            continue;
+        }
+        let open_vol = idx == 2 && desktop.tray_popup == Some(TrayPopup::Volume);
+        let hovered = rect.contains_point(desktop.pointer.x, desktop.pointer.y);
+        if open_vol || hovered {
+            let bg = if open_vol {
+                pal.accent_subtle
+            } else {
+                pal.capsule_hover
+            };
+            fill_rounded_rect_clipped(&mut desktop.surface, rect, pill_r, bg, clip);
+        }
+        if idx == 3 {
+            draw_battery_icon(desktop, rect, desktop.power_status, pal, s);
+            continue;
+        }
+        let icon = match idx {
+            0 => IconId::ShieldCheck,
+            1 => IconId::Wifi,
+            2 if desktop.volume_pct == 0 => IconId::VolumeMute,
+            2 => IconId::Volume,
+            4 => IconId::Sliders,
+            _ => IconId::MoreDots,
+        };
+        let fg = if open_vol {
+            pal.accent
+        } else if idx == 0 || hovered {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+        draw_centered_icon(desktop, rect, icon, sz, fg);
+        if idx == 0 {
+            let r = dp(2, s).max(2);
+            let clamped = sz.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
+            let ix = rect.x + (rect.w.saturating_sub(clamped) / 2) as i32;
+            let iy = rect.y + (rect.h.saturating_sub(clamped) / 2) as i32;
+            fill_circle(
+                &mut desktop.surface,
+                ix + clamped as i32 - r as i32 / 2,
+                iy + clamped as i32 - r as i32 / 2,
+                r,
+                pal.success,
+                clip,
+            );
+        }
+    }
+}
+
+pub(super) fn draw_clock_pill(
+    desktop: &mut Desktop,
+    rect: Rect,
+    compact: bool,
+    pal: &ShellPalette,
+    s: u32,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let clip = desktop.surface.bounds();
+    let is_open = desktop.tray_popup == Some(TrayPopup::Calendar);
+    if is_open {
+        fill_rounded_rect_clipped(
+            &mut desktop.surface,
+            rect,
+            dp(6, s),
+            pal.accent_subtle,
+            clip,
+        );
+    }
+    let (_, tok) = split_status_clock(&desktop.status_text);
+    let time = tok.unwrap_or("--:--");
+    let label = if compact {
+        String::from(time)
+    } else {
+        format!(
+            "{} {}  {}",
+            month_short_name(desktop.cal_month),
+            desktop.cal_day,
+            time
+        )
+    };
+    let px = dp(12, s).min(rect.h.saturating_sub(4).max(8));
+    let (tw, _) = desktop
+        .typography
+        .measure_text(FontFamily::Sans, px, &label);
+    let tx = rect.x + (rect.w.saturating_sub(tw) / 2) as i32;
+    let ty = rect.y
+        + desktop
+            .typography
+            .vertical_center_y(FontFamily::Sans, px, 0, rect.h) as i32;
+    let fg = if is_open {
+        pal.accent
+    } else {
+        pal.text_primary
+    };
+    let _ = desktop.typography.draw_text_weighted(
+        &mut desktop.surface,
+        FontFamily::Sans,
+        FontWeight::Medium,
+        px,
+        tx,
+        ty,
+        &label,
+        fg,
+        Some(rect),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tile(
+    desktop: &mut Desktop,
+    rect: Rect,
+    r: u32,
+    icon: IconId,
+    hovered: bool,
+    running: bool,
+    active: bool,
+    bar: Rect,
+    full_tb: bool,
+    pal: &ShellPalette,
+    s: u32,
+) {
+    let clip = desktop.surface.bounds();
+    let fill = if hovered {
+        pal.accent_subtle
+    } else if active {
+        pal.capsule_hover
+    } else {
+        pal.capsule_bg
+    };
+    fill_rounded_rect_clipped(&mut desktop.surface, rect, r, fill, clip);
+    if hovered || active {
+        let b = if hovered {
+            pal.accent
+        } else {
+            pal.glass_border
+        };
+        stroke_rounded_rect(&mut desktop.surface, rect, r, 1, b, clip);
+    }
+    let fg = if active || hovered {
+        pal.accent
+    } else {
+        pal.text_primary
+    };
+    draw_centered_icon(desktop, rect, icon, (rect.w * 56) / 100, fg);
+    if !running {
+        return;
+    }
+    let iy = (rect.bottom() + dp(2, s) as i32).min(bar.bottom() - dp(3, s) as i32);
+    if full_tb {
+        let (w, h) = (dp(if active { 16 } else { 6 }, s), dp(2, s).max(2));
+        let ix = rect.x + (rect.w.saturating_sub(w) / 2) as i32;
+        let c = if active { pal.accent } else { pal.text_muted };
+        fill_rounded_rect_clipped(&mut desktop.surface, Rect::new(ix, iy, w, h), 1, c, clip);
+    } else if active {
+        let (w, h) = (dp(8, s), dp(3, s).max(2));
+        let ix = rect.x + (rect.w.saturating_sub(w) / 2) as i32;
+        fill_rounded_rect_clipped(
+            &mut desktop.surface,
+            Rect::new(ix, iy, w, h),
+            1,
+            pal.accent,
+            clip,
+        );
+    } else {
+        let dr = dp(2, s).max(2);
+        fill_circle(
+            &mut desktop.surface,
+            rect.x + (rect.w / 2) as i32,
+            iy + dr as i32 / 2,
+            dr,
+            pal.accent,
+            clip,
+        );
+    }
+}
+
+pub(super) fn draw_app_tiles(
+    desktop: &mut Desktop,
+    tiles: &DockTiles,
+    bar: Rect,
+    full_tb: bool,
+    pal: &ShellPalette,
+    s: u32,
+) {
+    let r = dp(if full_tb { 8 } else { 10 }, s);
+    let ws = desktop.active_workspace;
+    for (idx, &rect) in tiles.pinned.iter().enumerate() {
+        if rect.is_empty() {
+            continue;
+        }
+        let (mut run, mut act) = (false, false);
+        for w in &desktop.windows {
+            if w.workspace == ws
+                && (w.flags & (WIN_FLAG_OVERLAY | WIN_FLAG_FULLSCREEN)) == 0
+                && pinned_index_for_window(&w.title) == Some(idx)
+            {
+                run = true;
+                act |= w.active && w.visible;
+            }
+        }
+        let hov = desktop.hovered_dock_idx == Some(idx);
+        draw_tile(
+            desktop,
+            rect,
+            r,
+            DOCK_PINNED_APPS[idx].icon,
+            hov,
+            run,
+            act,
+            bar,
+            full_tb,
+            pal,
+            s,
+        );
+    }
+    if let Some(dx) = tiles.divider_x {
+        let py = dp(10, s).min(bar.h / 3);
+        desktop.surface.fill_rect(
+            Rect::new(dx, bar.y + py as i32, 1, bar.h.saturating_sub(py * 2)),
+            pal.glass_border,
+        );
+    }
+    for (j, &(wid, rect)) in tiles.unpinned.iter().enumerate() {
+        if rect.is_empty() {
+            continue;
+        }
+        let Some((icon, act)) = desktop.window(wid).map(|w| {
+            (
+                WindowChrome::app_icon_for_title(&w.title),
+                w.active && w.visible,
+            )
+        }) else {
+            continue;
+        };
+        let hov = desktop.hovered_dock_idx == Some(DOCK_PINNED_APPS.len() + j);
+        draw_tile(desktop, rect, r, icon, hov, true, act, bar, full_tb, pal, s);
+    }
+}
+
+pub(super) fn render_dock_tooltip(
+    desktop: &mut Desktop,
+    layout: &FloatingDockLayout,
+    pal: &ShellPalette,
+) {
+    let Some(idx) = desktop.hovered_dock_idx else {
+        return;
+    };
+    let (tr, label) = if idx < DOCK_PINNED_APPS.len() {
+        (
+            layout.tiles.pinned[idx],
+            String::from(DOCK_PINNED_APPS[idx].label),
+        )
+    } else {
+        let Some(&(wid, r)) = layout.tiles.unpinned.get(idx - DOCK_PINNED_APPS.len()) else {
+            return;
+        };
+        let Some(t) = desktop.window(wid).map(|w| w.title.clone()) else {
+            return;
+        };
+        (r, t)
+    };
+    if tr.is_empty() || label.is_empty() {
+        return;
+    }
+    let s = u32::from(desktop.scale_pct);
+    let px = dp(12, s);
+    let (tw, th) = desktop
+        .typography
+        .measure_text(FontFamily::Sans, px, &label);
+    let (pad_x, pad_y) = (dp(10, s), dp(5, s));
+    let (pw, ph) = (
+        tw.saturating_add(pad_x * 2)
+            .min(desktop.width().saturating_sub(8)),
+        th.saturating_add(pad_y * 2),
+    );
+    let max_x = desktop.width().saturating_sub(pw + 4) as i32;
+    let rx = (tr.x + (tr.w / 2) as i32 - (pw / 2) as i32).clamp(4, max_x.max(4));
+    let ry = layout
+        .bar
+        .y
+        .saturating_sub(ph as i32 + dp(6, s) as i32)
+        .max(4);
+    let rect = Rect::new(rx, ry, pw, ph);
+    draw_glass_surface(
+        desktop,
+        rect,
+        [dp(8, s); 4],
+        Some(ShadowElevation::Card),
+        pal,
+    );
+    let ty = rect.y
+        + desktop
+            .typography
+            .vertical_center_y(FontFamily::Sans, px, 0, rect.h) as i32;
+    let _ = desktop.typography.draw_text_weighted(
+        &mut desktop.surface,
+        FontFamily::Sans,
+        FontWeight::Medium,
+        px,
+        rect.x + pad_x as i32,
+        ty,
+        &label,
+        pal.text_primary,
+        Some(rect),
+    );
+}

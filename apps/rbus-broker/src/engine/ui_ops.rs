@@ -8,7 +8,12 @@ use alloc::vec::Vec;
 
 use rustic_rbus::{CallRequest, RBusError, Value};
 
-use crate::ui_client::{UiNode, UiSceneCmd};
+use crate::ui_client::{
+    SHELL_CFG_MASK_ACCENT, SHELL_CFG_MASK_CONTROLS, SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME,
+    SHELL_CFG_MASK_TOPBAR, SHELL_CFG_MASK_WALLPAPER, UiNode, UiSceneCmd, UiShellConfig,
+    pack_shell_config_patch, parse_shell_accent, parse_shell_controls, parse_shell_layout,
+    parse_shell_theme_opt, parse_shell_topbar, parse_shell_wallpaper,
+};
 
 use super::*;
 
@@ -420,6 +425,92 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:ui")))
     }
 
+    pub(super) fn exec_ui_shell_config(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let cfg = ui.get_shell_config().map_err(ExecFailure::from_ui)?;
+        Ok((None, shell_config_payload(cfg), String::from("service:ui")))
+    }
+
+    pub(super) fn exec_ui_set_shell_config(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let mut mask = 0u8;
+        let accent = match optional_str_arg(req, "accent")? {
+            None => 0,
+            Some(s) => {
+                mask |= SHELL_CFG_MASK_ACCENT;
+                parse_shell_accent(s)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_accent"))?
+            }
+        };
+        let wallpaper = match optional_str_arg(req, "wallpaper")? {
+            None => 0,
+            Some(s) => {
+                mask |= SHELL_CFG_MASK_WALLPAPER;
+                parse_shell_wallpaper(s).ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Invalid, "invalid_wallpaper")
+                })?
+            }
+        };
+        let layout_mode = match optional_str_arg(req, "layout")? {
+            None => 0,
+            Some(s) => {
+                mask |= SHELL_CFG_MASK_LAYOUT;
+                parse_shell_layout(s)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_layout"))?
+            }
+        };
+        let top_bar_mode = match optional_str_arg(req, "topbar")? {
+            None => 0,
+            Some(s) => {
+                mask |= SHELL_CFG_MASK_TOPBAR;
+                parse_shell_topbar(s)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_topbar"))?
+            }
+        };
+        let controls_side = match optional_str_arg(req, "controls")? {
+            None => 0,
+            Some(s) => {
+                mask |= SHELL_CFG_MASK_CONTROLS;
+                parse_shell_controls(s).ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Invalid, "invalid_controls")
+                })?
+            }
+        };
+        let theme_opt = match optional_str_arg(req, "theme")? {
+            None => 0,
+            Some(s) => {
+                mask |= SHELL_CFG_MASK_THEME;
+                parse_shell_theme_opt(s)
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_theme"))?
+            }
+        };
+        let packed = pack_shell_config_patch(
+            accent,
+            wallpaper,
+            layout_mode,
+            top_bar_mode,
+            controls_side,
+            theme_opt,
+            mask,
+        );
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let cfg = ui.set_shell_config(packed).map_err(ExecFailure::from_ui)?;
+        if theme_opt == 1 || theme_opt == 2 {
+            let name = if theme_opt == 1 { "dark" } else { "light" };
+            self.theme = String::from(name);
+            self.persist_settings_kv("theme", name);
+        }
+        Ok((None, shell_config_payload(cfg), String::from("service:ui")))
+    }
+
     pub(super) fn exec_ui_tree(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
         let window_id = require_window_id_arg(req)?;
         let ui = self
@@ -560,6 +651,31 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ]);
         Ok((None, payload, format!("ui:window:{window_id}")))
     }
+}
+
+fn shell_config_payload(cfg: UiShellConfig) -> Value {
+    Value::Map(vec![
+        (
+            String::from("accent"),
+            Value::Str(String::from(cfg.accent_str())),
+        ),
+        (
+            String::from("wallpaper"),
+            Value::Str(String::from(cfg.wallpaper_str())),
+        ),
+        (
+            String::from("layout"),
+            Value::Str(String::from(cfg.layout_str())),
+        ),
+        (
+            String::from("topbar"),
+            Value::Str(String::from(cfg.topbar_str())),
+        ),
+        (
+            String::from("controls"),
+            Value::Str(String::from(cfg.controls_str())),
+        ),
+    ])
 }
 
 pub(super) fn require_window_id_arg(req: &CallRequest) -> Result<u32, ExecFailure> {

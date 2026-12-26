@@ -7,7 +7,8 @@ use rustic_ui::{UiError, WindowId};
 use crate::wire::{
     ExtRequest, PresentZcArgs, Reply, UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO,
     UI_STATUS_NOT_FOUND, UI_STATUS_UNAUTHORIZED, encode_a11y_log, encode_monitors,
-    reply_a11y_status, reply_focus_cycle, reply_present_zc, reply_set_scale, validate_vmo_range,
+    is_valid_shell_config_packed, reply_a11y_status, reply_focus_cycle, reply_present_zc,
+    reply_set_scale, validate_vmo_range,
 };
 
 use super::{BlitSink, CompositorService, MAX_DESKTOP_HEIGHT, MAX_DESKTOP_WIDTH};
@@ -46,7 +47,7 @@ impl<S: BlitSink> CompositorService<S> {
         )
     }
 
-    /// Dispatches M84 extended IPC requests (opcodes `25..=31`).
+    /// Dispatches M84/M91 extended IPC requests (opcodes `25..=33`).
     pub(super) fn dispatch_ext(&mut self, request: ExtRequest, vmo: Option<&mut [u8]>) -> Reply {
         match request {
             ExtRequest::A11yStatus => self.a11y_status_reply(),
@@ -93,7 +94,27 @@ impl<S: BlitSink> CompositorService<S> {
                 reply_set_scale(self.desktop.scale_pct(), self.blits)
             }
             ExtRequest::PresentSurfaceZc(args) => self.handle_present_surface_zc(args, vmo),
+            ExtRequest::SetShellConfig(packed) => self.handle_set_shell_config(packed),
+            ExtRequest::GetShellConfig => {
+                self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
+                Reply::shell_config(self.shell_cfg_packed)
+            }
         }
+    }
+
+    fn handle_set_shell_config(&mut self, packed: u64) -> Reply {
+        if !is_valid_shell_config_packed(packed) {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let mask = ((packed >> 48) & 0xFF) as u8;
+        if mask != 0 {
+            self.desktop.set_shell_config_packed(packed);
+            self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
+            self.render_and_blit();
+        } else {
+            self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
+        }
+        Reply::shell_config(self.shell_cfg_packed)
     }
 
     fn handle_focus_cycle(

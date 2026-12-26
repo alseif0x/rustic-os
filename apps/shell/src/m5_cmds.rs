@@ -659,8 +659,9 @@ pub fn cmd_ui(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
         "a11y" | "monitors" | "scale" | "focus" => {
             crate::ui_a11y_cmds::cmd_ui_a11y(sub, rest, rbus, out)
         }
+        "shell" => crate::m58_cmds::cmd_ui_shell(rest, rbus, out),
         _ => Err(format!(
-            "ui: unknown subcommand '{sub}' (use info|cursor|clip|keymap|a11y|monitors|scale|focus|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture)"
+            "ui: unknown subcommand '{sub}' (use info|cursor|clip|keymap|shell|a11y|monitors|scale|focus|windows|open|activate|resize|close|demo|surface-demo|tree|action|capture)"
         )),
     }
 }

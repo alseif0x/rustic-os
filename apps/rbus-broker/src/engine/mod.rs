@@ -885,6 +885,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "focus_next") => self.exec_ui_focus_next(req),
             ("ui", "monitors") => self.exec_ui_monitors(req),
             ("ui", "set_scale") => self.exec_ui_set_scale(req),
+            ("ui", "shell_config") => self.exec_ui_shell_config(),
+            ("ui", "set_shell_config") => self.exec_ui_set_shell_config(req),
             ("keyring", "set") => self.exec_keyring_set(req),
             ("keyring", "get") => self.exec_keyring_get(req),
             ("keyring", "list") => self.exec_keyring_list(req),

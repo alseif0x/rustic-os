@@ -5,12 +5,20 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::icons::CursorShape;
 use crate::input::{
     ABS_MAX, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT,
     KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, MouseButton, translate_key,
 };
 use crate::semantic::{NodeId, Role, SemanticTree};
 
+use super::shell_bar::{
+    DOCK_EDGE_REVEAL_PX, dock_hover_dirty_rect, dock_nominal_top_y, dock_pinned_id,
+    full_taskbar_clock_rect, full_taskbar_overview_rect, full_taskbar_search_rect,
+    has_active_fullscreen, hit_dock_tile_index, is_window_maximized, pinned_index_for_window,
+    unpinned_tile_rects,
+};
+use super::shell_theme::{ShellLayoutMode, dp};
 use super::*;
 
 impl Desktop {
@@ -110,7 +118,7 @@ impl Desktop {
                                         }
                                     }
                                     self.mark_clamped_dirty(popup_rect);
-                                    self.mark_clamped_dirty(self.status_bar_rect());
+                                    self.mark_shell_bars_dirty();
                                     outcomes.push(DesktopOutcome::LaunchRequested(String::from(
                                         btn_id,
                                     )));
@@ -122,7 +130,7 @@ impl Desktop {
                     }
                     // Dismiss popup when clicking outside (unless toggling the same tray anchor below).
                     let clicked_vol_anchor = self
-                        .tray_button_rect("volume")
+                        .tray_icon_rect(2)
                         .is_some_and(|r| r.contains_point(px, py));
                     let clicked_cal_anchor =
                         self.clock_rect().is_some_and(|r| r.contains_point(px, py));
@@ -131,80 +139,16 @@ impl Desktop {
                     }
                 }
 
-                // 1. Check taskbar launcher buttons, right system tray buttons, clock, and window pills.
-                if self.status_bar_rect().contains_point(px, py) {
-                    for btn in LAUNCHER_BUTTONS {
-                        if let Some(btn_rect) = self.launcher_button_rect(btn.id)
-                            && btn_rect.contains_point(px, py)
-                        {
-                            self.dismiss_tray_popup();
-                            outcomes.push(DesktopOutcome::LaunchRequested(String::from(btn.id)));
-                            return outcomes;
-                        }
-                    }
-                    for btn in SYSTEM_TRAY_BUTTONS {
-                        if let Some(btn_rect) = self.tray_button_rect(btn.id)
-                            && btn_rect.contains_point(px, py)
-                        {
-                            if btn.id == "volume" {
-                                if self.tray_popup == Some(TrayPopup::Volume) {
-                                    self.dismiss_tray_popup();
-                                } else {
-                                    self.dismiss_tray_popup();
-                                    self.tray_popup = Some(TrayPopup::Volume);
-                                    if let Some(pr) = self.volume_popup_rect() {
-                                        self.mark_clamped_dirty(pr);
-                                    }
-                                    self.mark_clamped_dirty(self.status_bar_rect());
-                                }
-                                return outcomes;
-                            }
-                            self.dismiss_tray_popup();
-                            outcomes.push(DesktopOutcome::LaunchRequested(String::from(btn.id)));
-                            return outcomes;
-                        }
-                    }
-                    if let Some(clock_rect) = self.clock_rect()
-                        && clock_rect.contains_point(px, py)
-                    {
-                        if self.tray_popup == Some(TrayPopup::Calendar) {
-                            self.dismiss_tray_popup();
-                        } else {
-                            self.dismiss_tray_popup();
-                            self.tray_popup = Some(TrayPopup::Calendar);
-                            if let Some(pr) = self.calendar_popup_rect() {
-                                self.mark_clamped_dirty(pr);
-                            }
-                            self.mark_clamped_dirty(self.status_bar_rect());
-                        }
-                        return outcomes;
-                    }
-                    for ws in 0..WORKSPACE_COUNT {
-                        if let Some(ws_rect) = self.workspace_button_rect(ws)
-                            && ws_rect.contains_point(px, py)
-                        {
-                            self.dismiss_tray_popup();
-                            if self.switch_workspace(ws)
-                                && let Some(active_id) = self.active_window_id()
-                            {
-                                outcomes.push(DesktopOutcome::WindowActivated(active_id));
-                            }
-                            return outcomes;
-                        }
-                    }
-                    for (win_id, pill_rect) in self.taskbar_pills() {
-                        if pill_rect.contains_point(px, py) {
-                            self.dismiss_tray_popup();
-                            if self.activate_window(win_id).is_ok() {
-                                outcomes.push(DesktopOutcome::WindowActivated(win_id));
-                            }
-                            return outcomes;
-                        }
-                    }
+                // 1. Check Aurora Forge v5 Top Bar and Floating Dock / Full Taskbar.
+                if self.handle_top_bar_click(px, py, &mut outcomes)
+                    || self.handle_dock_click(px, py, &mut outcomes)
+                {
                     return outcomes;
                 }
 
                 // 2. Hit-test visible windows top-to-bottom.
+                let scale = u32::from(self.scale_pct);
+                let side = self.shell_config.controls_side;
                 let hit = self
                     .windows
                     .iter()
@@ -214,58 +158,74 @@ impl Desktop {
                             && w.workspace == self.active_workspace
                             && w.bounds.contains_point(px, py)
                     })
-                    .map(|w| (w.id, w.bounds, w.flags, w.client_rect()));
+                    .map(|w| {
+                        (
+                            w.id,
+                            w.bounds,
+                            w.flags,
+                            chrome::v5_client_rect(w.bounds, w.flags, scale),
+                            is_window_maximized(self, w),
+                        )
+                    });
 
-                if let Some((win_id, win_bounds, win_flags, win_client)) = hit {
-                    let frameless = (win_flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0;
+                if let Some((win_id, win_bounds, win_flags, win_client, is_max)) = hit {
+                    let frameless = (win_flags
+                        & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY))
+                        != 0;
                     if !frameless
-                        && WindowChrome::close_button_rect(win_bounds).contains_point(px, py)
+                        && let Some(btn) =
+                            WindowChrome::v5_hit_button(win_bounds, px, py, side, scale)
                     {
-                        if self.close_window(win_id).is_ok() {
-                            outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                window_id: win_id,
-                                node_id: 0,
-                                action: String::from("close"),
-                                arg: String::new(),
-                            }));
-                            outcomes.push(DesktopOutcome::WindowClosed(win_id));
+                        match btn {
+                            ChromeButton::Close => {
+                                if self.close_window(win_id).is_ok() {
+                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: 0,
+                                        action: String::from("close"),
+                                        arg: String::new(),
+                                    }));
+                                    outcomes.push(DesktopOutcome::WindowClosed(win_id));
+                                }
+                            }
+                            ChromeButton::Maximize => {
+                                if let Ok(bounds) = self.toggle_maximize_window(win_id) {
+                                    let client = WindowChrome::client_rect(bounds);
+                                    outcomes.push(DesktopOutcome::WindowResized {
+                                        id: win_id,
+                                        w: bounds.w,
+                                        h: bounds.h,
+                                    });
+                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: 0,
+                                        action: String::from("resize"),
+                                        arg: format!("{}x{}", client.w, client.h),
+                                    }));
+                                }
+                            }
+                            ChromeButton::Minimize => {
+                                let _ = self.minimize_window(win_id);
+                            }
                         }
                     } else if !frameless
-                        && WindowChrome::maximize_button_rect(win_bounds).contains_point(px, py)
-                    {
-                        if let Ok(bounds) = self.toggle_maximize_window(win_id) {
-                            let client = WindowChrome::client_rect(bounds);
-                            outcomes.push(DesktopOutcome::WindowResized {
-                                id: win_id,
-                                w: bounds.w,
-                                h: bounds.h,
-                            });
-                            outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                window_id: win_id,
-                                node_id: 0,
-                                action: String::from("resize"),
-                                arg: format!("{}x{}", client.w, client.h),
-                            }));
-                        }
-                    } else if !frameless
-                        && WindowChrome::minimize_button_rect(win_bounds).contains_point(px, py)
-                    {
-                        let _ = self.minimize_window(win_id);
-                    } else if !frameless
-                        && WindowChrome::resize_handle_rect(win_bounds).contains_point(px, py)
+                        && !is_max
+                        && let Some(edge) =
+                            WindowChrome::v5_hit_resize_edge(win_bounds, px, py, scale)
                     {
                         if self.activate_window(win_id).is_ok() {
                             self.drag = Some(DragMode::Resize {
                                 id: win_id,
+                                edge,
                                 start_px: px,
                                 start_py: py,
-                                start_w: win_bounds.w,
-                                start_h: win_bounds.h,
+                                start_bounds: win_bounds,
                             });
+                            self.set_cursor_shape(edge.cursor_shape());
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
                     } else if !frameless
-                        && WindowChrome::title_bar_rect(win_bounds).contains_point(px, py)
+                        && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
                     {
                         if self.activate_window(win_id).is_ok() {
                             self.drag = Some(DragMode::Move {
@@ -273,6 +233,9 @@ impl Desktop {
                                 off_x: px.saturating_sub(win_bounds.x),
                                 off_y: py.saturating_sub(win_bounds.y),
                                 origin_bounds: win_bounds,
+                                start_px: px,
+                                start_py: py,
+                                started_maximized: is_max,
                             });
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
@@ -392,6 +355,7 @@ impl Desktop {
                                 arg: format!("{}x{}", client.w, client.h),
                             }));
                         }
+                        self.update_hover_states(self.pointer.x, self.pointer.y);
                     }
                     Some(DragMode::FileDrop {
                         source_win,
@@ -443,9 +407,14 @@ impl Desktop {
                     self.mark_clamped_dirty(prev.rect);
                 }
                 self.dismiss_tray_popup();
-                if self.status_bar_rect().contains_point(px, py) {
+                if self
+                    .top_bar_rect()
+                    .is_some_and(|r| r.contains_point(px, py))
+                    || self.dock_rect().is_some_and(|r| r.contains_point(px, py))
+                {
                     return outcomes;
                 }
+                let scale = u32::from(self.scale_pct);
                 let hit = self
                     .windows
                     .iter()
@@ -455,7 +424,7 @@ impl Desktop {
                             && w.workspace == self.active_workspace
                             && w.bounds.contains_point(px, py)
                     })
-                    .map(|w| (w.id, w.client_rect()));
+                    .map(|w| (w.id, chrome::v5_client_rect(w.bounds, w.flags, scale)));
                 if let Some((win_id, client)) = hit {
                     let was_active = self.active_window_id() == Some(win_id);
                     if self.activate_window(win_id).is_ok() && !was_active {
@@ -476,8 +445,7 @@ impl Desktop {
                         }));
                     }
                 } else {
-                    let menu =
-                        DesktopContextMenu::at(px, py, self.surface.width(), self.surface.height());
+                    let menu = DesktopContextMenu::at(px, py, self.work_area());
                     self.mark_clamped_dirty(menu.rect);
                     self.context_menu = Some(menu);
                 }
@@ -675,38 +643,14 @@ impl Desktop {
                         }
                     }
                     KeyKind::Backspace => {
-                        let mut dirty_bounds = None;
-                        let event =
-                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
-                                let focused = win.tree.focused_node();
-                                if let Some(node_id) = focused
-                                    && let Some(node) = win.tree.get_mut(node_id)
-                                    && node.role == Role::TextInput
-                                {
-                                    node.value.pop();
-                                    let new_val = node.value.clone();
-                                    dirty_bounds = Some(win.bounds);
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id,
-                                        action: String::from("set_value"),
-                                        arg: new_val,
-                                    })
-                                } else {
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id: focused.unwrap_or(0),
-                                        action: String::from("key"),
-                                        arg: String::from("Backspace"),
-                                    })
-                                }
-                            } else {
-                                None
-                            };
-                        if let Some(bounds) = dirty_bounds {
-                            self.mark_clamped_dirty(bounds);
-                        }
-                        if let Some(ev) = event {
+                        if let Some(ev) = self.edit_focused_text_input(
+                            win_id,
+                            |v| {
+                                v.pop();
+                            },
+                            "key",
+                            String::from("Backspace"),
+                        ) {
                             outcomes.push(DesktopOutcome::Action(ev));
                         }
                     }
@@ -769,78 +713,31 @@ impl Desktop {
                     }
                     KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'v' | 'V') => {
                         let clip_text = self.clipboard.clone();
-                        let mut dirty_bounds = None;
-                        let event =
-                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
-                                let focused = win.tree.focused_node();
-                                if let Some(node_id) = focused
-                                    && let Some(node) = win.tree.get_mut(node_id)
-                                    && node.role == Role::TextInput
-                                {
-                                    node.value.push_str(&clip_text);
-                                    let new_val = node.value.clone();
-                                    dirty_bounds = Some(win.bounds);
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id,
-                                        action: String::from("set_value"),
-                                        arg: new_val,
-                                    })
-                                } else {
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id: focused.unwrap_or(0),
-                                        action: String::from("clipboard_paste"),
-                                        arg: clip_text,
-                                    })
-                                }
-                            } else {
-                                None
-                            };
-                        if let Some(bounds) = dirty_bounds {
-                            self.mark_clamped_dirty(bounds);
-                        }
-                        if let Some(ev) = event {
+                        let fallback = clip_text.clone();
+                        if let Some(ev) = self.edit_focused_text_input(
+                            win_id,
+                            |v| v.push_str(&clip_text),
+                            "clipboard_paste",
+                            fallback,
+                        ) {
                             outcomes.push(DesktopOutcome::Action(ev));
                         }
                     }
                     KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'x' | 'X') => {
-                        let mut dirty_bounds = None;
                         let mut cut_text: Option<String> = None;
-                        let event =
-                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
-                                let focused = win.tree.focused_node();
-                                if let Some(node_id) = focused
-                                    && let Some(node) = win.tree.get_mut(node_id)
-                                    && node.role == Role::TextInput
-                                {
-                                    cut_text = Some(node.value.clone());
-                                    node.value.clear();
-                                    dirty_bounds = Some(win.bounds);
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id,
-                                        action: String::from("set_value"),
-                                        arg: String::new(),
-                                    })
-                                } else {
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id: focused.unwrap_or(0),
-                                        action: String::from("clipboard_cut"),
-                                        arg: String::new(),
-                                    })
-                                }
-                            } else {
-                                None
-                            };
+                        let ev = self.edit_focused_text_input(
+                            win_id,
+                            |v| {
+                                cut_text = Some(v.clone());
+                                v.clear();
+                            },
+                            "clipboard_cut",
+                            String::new(),
+                        );
                         if let Some(text) = cut_text {
                             self.set_clipboard(&text);
                         }
-                        if let Some(bounds) = dirty_bounds {
-                            self.mark_clamped_dirty(bounds);
-                        }
-                        if let Some(ev) = event {
+                        if let Some(ev) = ev {
                             outcomes.push(DesktopOutcome::Action(ev));
                         }
                     }
@@ -849,30 +746,18 @@ impl Desktop {
                             && !self.modifiers.alt
                             && !self.modifiers.altgr
                             && matches!(
-                                ch,
-                                'a' | 'A'
-                                    | 's'
-                                    | 'S'
+                                ch.to_ascii_lowercase(),
+                                'a' | 's'
                                     | 'f'
-                                    | 'F'
                                     | 'w'
-                                    | 'W'
                                     | 'r'
-                                    | 'R'
                                     | 'n'
-                                    | 'N'
                                     | 't'
-                                    | 'T'
                                     | 'l'
-                                    | 'L'
                                     | 'q'
-                                    | 'Q'
                                     | 'd'
-                                    | 'D'
                                     | 'z'
-                                    | 'Z'
                                     | 'y'
-                                    | 'Y'
                             ) =>
                     {
                         let focused = self
@@ -901,40 +786,11 @@ impl Desktop {
                         }));
                     }
                     KeyKind::Char(ch) => {
-                        let mut dirty_bounds = None;
-                        let event =
-                            if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
-                                let focused = win.tree.focused_node();
-                                if let Some(node_id) = focused
-                                    && let Some(node) = win.tree.get_mut(node_id)
-                                    && node.role == Role::TextInput
-                                {
-                                    node.value.push(ch);
-                                    let new_val = node.value.clone();
-                                    dirty_bounds = Some(win.bounds);
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id,
-                                        action: String::from("set_value"),
-                                        arg: new_val,
-                                    })
-                                } else {
-                                    let mut s = String::new();
-                                    s.push(ch);
-                                    Some(ActionEvent {
-                                        window_id: win_id,
-                                        node_id: focused.unwrap_or(0),
-                                        action: String::from("key"),
-                                        arg: s,
-                                    })
-                                }
-                            } else {
-                                None
-                            };
-                        if let Some(bounds) = dirty_bounds {
-                            self.mark_clamped_dirty(bounds);
-                        }
-                        if let Some(ev) = event {
+                        let mut s = String::new();
+                        s.push(ch);
+                        if let Some(ev) =
+                            self.edit_focused_text_input(win_id, |v| v.push(ch), "key", s)
+                        {
                             outcomes.push(DesktopOutcome::Action(ev));
                         }
                     }
@@ -995,6 +851,300 @@ impl Desktop {
         outcomes
     }
 
+    fn edit_focused_text_input<F: FnOnce(&mut String)>(
+        &mut self,
+        win_id: WindowId,
+        mutate: F,
+        fallback_action: &'static str,
+        fallback_arg: String,
+    ) -> Option<ActionEvent> {
+        let mut dirty_bounds = None;
+        let ev = if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
+            let focused = win.tree.focused_node();
+            if let Some(node_id) = focused
+                && let Some(node) = win.tree.get_mut(node_id)
+                && node.role == Role::TextInput
+            {
+                mutate(&mut node.value);
+                let new_val = node.value.clone();
+                dirty_bounds = Some(win.bounds);
+                Some(ActionEvent {
+                    window_id: win_id,
+                    node_id,
+                    action: String::from("set_value"),
+                    arg: new_val,
+                })
+            } else {
+                Some(ActionEvent {
+                    window_id: win_id,
+                    node_id: focused.unwrap_or(0),
+                    action: String::from(fallback_action),
+                    arg: fallback_arg,
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(bounds) = dirty_bounds {
+            self.mark_clamped_dirty(bounds);
+        }
+        ev
+    }
+
+    fn toggle_tray_popup(&mut self, popup: TrayPopup) {
+        if self.tray_popup == Some(popup) {
+            self.dismiss_tray_popup();
+            return;
+        }
+        self.dismiss_tray_popup();
+        self.tray_popup = Some(popup);
+        if let Some(pr) = self.active_tray_popup_rect() {
+            self.mark_clamped_dirty(pr);
+        }
+        self.mark_shell_bars_dirty();
+    }
+
+    fn dispatch_tray_icon_click(&mut self, idx: usize, outcomes: &mut Vec<DesktopOutcome>) {
+        match idx {
+            0 => {
+                self.dismiss_tray_popup();
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from("approvals")));
+            }
+            1 | 3 | 4 => {
+                self.dismiss_tray_popup();
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from("settings")));
+            }
+            2 => self.toggle_tray_popup(TrayPopup::Volume),
+            5 => {
+                self.dismiss_tray_popup();
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from("power")));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_ws_and_tray_click(
+        &mut self,
+        px: i32,
+        py: i32,
+        clock: Option<Rect>,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) -> bool {
+        for ws in 0..WORKSPACE_COUNT as usize {
+            if self
+                .workspace_dot_rect(ws)
+                .is_some_and(|r| r.contains_point(px, py))
+            {
+                self.dismiss_tray_popup();
+                if self.switch_workspace(ws as u8)
+                    && let Some(aid) = self.active_window_id()
+                {
+                    outcomes.push(DesktopOutcome::WindowActivated(aid));
+                }
+                return true;
+            }
+        }
+        if clock.is_some_and(|r| r.contains_point(px, py)) {
+            self.toggle_tray_popup(TrayPopup::Calendar);
+            return true;
+        }
+        for idx in 0..6 {
+            if self
+                .tray_icon_rect(idx)
+                .is_some_and(|r| r.contains_point(px, py))
+            {
+                self.dispatch_tray_icon_click(idx, outcomes);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_top_bar_click(
+        &mut self,
+        px: i32,
+        py: i32,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) -> bool {
+        if !self
+            .top_bar_rect()
+            .is_some_and(|b| b.contains_point(px, py))
+        {
+            return false;
+        }
+        if self
+            .top_bar_overview_rect()
+            .is_some_and(|r| r.contains_point(px, py))
+        {
+            self.dismiss_tray_popup();
+            outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+            return true;
+        }
+        let clk = self.top_bar_clock_rect();
+        let _ = self.handle_ws_and_tray_click(px, py, clk, outcomes);
+        true
+    }
+
+    fn handle_dock_click(&mut self, px: i32, py: i32, outcomes: &mut Vec<DesktopOutcome>) -> bool {
+        if !self.dock_rect().is_some_and(|d| d.contains_point(px, py)) {
+            return false;
+        }
+        if self.shell_config.layout_mode == ShellLayoutMode::FullTaskbar {
+            if full_taskbar_overview_rect(self).is_some_and(|r| r.contains_point(px, py))
+                || full_taskbar_search_rect(self).is_some_and(|r| r.contains_point(px, py))
+            {
+                self.dismiss_tray_popup();
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+                return true;
+            }
+            let clk = full_taskbar_clock_rect(self);
+            if self.handle_ws_and_tray_click(px, py, clk, outcomes) {
+                return true;
+            }
+        }
+        for idx in 0..DOCK_PINNED_APPS.len() {
+            if self
+                .dock_launcher_rect(idx)
+                .is_some_and(|r| r.contains_point(px, py))
+            {
+                self.dismiss_tray_popup();
+                let minimized = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| {
+                        !w.visible
+                            && w.workspace == self.active_workspace
+                            && (w.flags & (WIN_FLAG_OVERLAY | WIN_FLAG_FULLSCREEN)) == 0
+                            && pinned_index_for_window(&w.title) == Some(idx)
+                    })
+                    .map(|w| w.id);
+                if let Some(wid) = minimized {
+                    if self.activate_window(wid).is_ok() {
+                        outcomes.push(DesktopOutcome::WindowActivated(wid));
+                    }
+                } else {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from(
+                        dock_pinned_id(idx),
+                    )));
+                }
+                return true;
+            }
+        }
+        for (wid, rect) in unpinned_tile_rects(self) {
+            if rect.contains_point(px, py) {
+                self.dismiss_tray_popup();
+                if self.activate_window(wid).is_ok() {
+                    outcomes.push(DesktopOutcome::WindowActivated(wid));
+                }
+                return true;
+            }
+        }
+        true
+    }
+
+    fn update_hover_states(&mut self, px: i32, py: i32) {
+        let scale = u32::from(self.scale_pct);
+
+        // 1. Intelligent Dodge bottom-edge reveal for FloatingDock.
+        if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
+            && !has_active_fullscreen(self)
+        {
+            let edge_y = self.height().saturating_sub(DOCK_EDGE_REVEAL_PX as u32) as i32;
+            let keep_y = dock_nominal_top_y(self).saturating_sub(dp(8, scale) as i32);
+            if py >= edge_y {
+                if !self.dock_edge_reveal {
+                    self.dock_edge_reveal = true;
+                    self.mark_shell_bars_dirty();
+                }
+            } else if self.dock_edge_reveal && py < keep_y {
+                self.dock_edge_reveal = false;
+                self.mark_shell_bars_dirty();
+            }
+        } else if self.dock_edge_reveal {
+            self.dock_edge_reveal = false;
+            self.mark_shell_bars_dirty();
+        }
+
+        // 2. Dock/Taskbar tile hover transition (repaints only on transition).
+        let next_dock_hover = hit_dock_tile_index(self, px, py);
+        if next_dock_hover != self.hovered_dock_idx {
+            self.hovered_dock_idx = next_dock_hover;
+            if let Some(r) = dock_hover_dirty_rect(self) {
+                self.mark_clamped_dirty(r);
+            } else {
+                self.mark_shell_bars_dirty();
+            }
+        }
+
+        let over_shell_bar = self
+            .top_bar_rect()
+            .is_some_and(|r| r.contains_point(px, py))
+            || self.dock_rect().is_some_and(|r| r.contains_point(px, py));
+
+        // 3. Forge Capsules hover + dynamic 8-edge/4-corner resize CursorShape.
+        let top_win = if over_shell_bar {
+            None
+        } else {
+            self.windows
+                .iter()
+                .rev()
+                .find(|w| {
+                    w.visible
+                        && w.workspace == self.active_workspace
+                        && w.bounds.contains_point(px, py)
+                })
+                .map(|w| (w.id, w.bounds, w.flags, is_window_maximized(self, w)))
+        };
+
+        let next_chrome_btn = top_win.and_then(|(wid, bounds, flags, _)| {
+            let decorated =
+                (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) == 0;
+            decorated
+                .then(|| {
+                    WindowChrome::v5_hit_button(
+                        bounds,
+                        px,
+                        py,
+                        self.shell_config.controls_side,
+                        scale,
+                    )
+                })
+                .flatten()
+                .map(|b| (wid, b))
+        });
+
+        if next_chrome_btn != self.hovered_chrome_btn {
+            let old = self.hovered_chrome_btn;
+            self.hovered_chrome_btn = next_chrome_btn;
+            for wid in [old.map(|(id, _)| id), next_chrome_btn.map(|(id, _)| id)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(bounds) = self.window(wid).map(|w| w.bounds) {
+                    let bar = WindowChrome::v5_title_bar_rect(bounds, scale);
+                    self.mark_clamped_dirty(bar);
+                }
+            }
+        }
+
+        let next_cursor = if next_chrome_btn.is_some() || over_shell_bar {
+            CursorShape::Arrow
+        } else if let Some((_, bounds, flags, is_max)) = top_win {
+            let decorated =
+                (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) == 0;
+            if decorated && !is_max {
+                WindowChrome::v5_hit_resize_edge(bounds, px, py, scale)
+                    .map_or(CursorShape::Arrow, ResizeEdge::cursor_shape)
+            } else {
+                CursorShape::Arrow
+            }
+        } else {
+            CursorShape::Arrow
+        };
+        self.set_cursor_shape(next_cursor);
+    }
+
     fn update_pointer_pos(&mut self, px: i32, py: i32, outcomes: &mut Vec<DesktopOutcome>) {
         let moved = !self.pointer.visible || self.pointer.x != px || self.pointer.y != py;
         self.pointer.x = px;
@@ -1015,8 +1165,69 @@ impl Desktop {
 
         match self.drag.clone() {
             Some(DragMode::Move {
-                id, off_x, off_y, ..
+                id,
+                off_x,
+                off_y,
+                origin_bounds,
+                start_px,
+                start_py,
+                started_maximized,
             }) => {
+                if started_maximized {
+                    if py.saturating_sub(start_py) <= 12 {
+                        return;
+                    }
+                    let scale = u32::from(self.scale_pct);
+                    let work = self.work_area();
+                    let saved = self
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.id == id)
+                        .and_then(|w| w.restore_bounds.take())
+                        .unwrap_or_else(|| {
+                            Rect::new(
+                                work.x + 60,
+                                work.y + 40,
+                                ((work.w * 2) / 3).max(MIN_WINDOW_WIDTH),
+                                ((work.h * 2) / 3).max(MIN_WINDOW_HEIGHT),
+                            )
+                        });
+                    let rel_x =
+                        (start_px - origin_bounds.x).clamp(0, origin_bounds.w as i32) as i64;
+                    let new_off_x = ((rel_x * saved.w as i64) / origin_bounds.w.max(1) as i64)
+                        .clamp(12, saved.w.saturating_sub(12).max(12) as i64)
+                        as i32;
+                    let title_h = dp(WindowChrome::V5_TITLE_BAR_HEIGHT, scale) as i32;
+                    let new_off_y = (start_py - origin_bounds.y).clamp(4, (title_h - 4).max(4));
+                    let max_x = self.width().saturating_sub(saved.w) as i32;
+                    let max_y = work.bottom().saturating_sub(40).max(work.y);
+                    let new_x = px.saturating_sub(new_off_x).clamp(0, max_x.max(0));
+                    let new_y = py.saturating_sub(new_off_y).clamp(work.y, max_y);
+                    let restored = Rect::new(new_x, new_y, saved.w, saved.h);
+                    if let Ok(actual) = self.resize_window_bounds(id, restored) {
+                        self.drag = Some(DragMode::Move {
+                            id,
+                            off_x: new_off_x,
+                            off_y: new_off_y,
+                            origin_bounds: actual,
+                            start_px,
+                            start_py,
+                            started_maximized: false,
+                        });
+                        self.mark_full_dirty();
+                        outcomes.push(DesktopOutcome::WindowResized {
+                            id,
+                            w: actual.w,
+                            h: actual.h,
+                        });
+                        outcomes.push(DesktopOutcome::WindowMoved {
+                            id,
+                            x: actual.x,
+                            y: actual.y,
+                        });
+                    }
+                    return;
+                }
                 let target_x = px.saturating_sub(off_x);
                 let target_y = py.saturating_sub(off_y);
                 if self.move_window(id, target_x, target_y).is_ok()
@@ -1028,14 +1239,7 @@ impl Desktop {
                         y: win.bounds.y,
                     });
                 }
-                let next_preview = edge_snap_at(
-                    px,
-                    py,
-                    self.surface.width(),
-                    self.surface
-                        .height()
-                        .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT),
-                );
+                let next_preview = edge_snap_at(px, py, self.work_area());
                 if next_preview != self.snap_preview {
                     self.snap_preview = next_preview;
                     self.mark_full_dirty();
@@ -1043,20 +1247,30 @@ impl Desktop {
             }
             Some(DragMode::Resize {
                 id,
+                edge,
                 start_px,
                 start_py,
-                start_w,
-                start_h,
+                start_bounds,
             }) => {
-                let delta_x = px.saturating_sub(start_px);
-                let delta_y = py.saturating_sub(start_py);
-                let new_w = (start_w as i32)
-                    .saturating_add(delta_x)
-                    .max(MIN_WINDOW_WIDTH as i32) as u32;
-                let new_h = (start_h as i32)
-                    .saturating_add(delta_y)
-                    .max(MIN_WINDOW_HEIGHT as i32) as u32;
-                if let Ok(actual) = self.resize_window(id, new_w, new_h) {
+                let Some(old_bounds) = self.window(id).map(|w| w.bounds) else {
+                    return;
+                };
+                let dx = px.saturating_sub(start_px);
+                let dy = py.saturating_sub(start_py);
+                let work = self.work_area();
+                let new_bounds =
+                    compute_edge_resize_bounds(start_bounds, edge, dx, dy, self.width(), work);
+                if let Ok(actual) = self.resize_window_bounds(id, new_bounds) {
+                    if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                        win.restore_bounds = None;
+                    }
+                    if actual.x != old_bounds.x || actual.y != old_bounds.y {
+                        outcomes.push(DesktopOutcome::WindowMoved {
+                            id,
+                            x: actual.x,
+                            y: actual.y,
+                        });
+                    }
                     outcomes.push(DesktopOutcome::WindowResized {
                         id,
                         w: actual.w,
@@ -1070,8 +1284,9 @@ impl Desktop {
                 last_cx,
                 last_cy,
             }) => {
+                let scale = u32::from(self.scale_pct);
                 if let Some(win) = self.window(id) {
-                    let client = win.client_rect();
+                    let client = chrome::v5_client_rect(win.bounds, win.flags, scale);
                     let cx = px.saturating_sub(client.x).clamp(0, client.w as i32);
                     let cy = py.saturating_sub(client.y).clamp(0, client.h as i32);
                     if (cx - last_cx).abs() >= 4 || (cy - last_cy).abs() >= 6 {
@@ -1109,22 +1324,66 @@ impl Desktop {
                     self.mark_full_dirty();
                 }
             }
-            None => {}
+            None => {
+                self.update_hover_states(px, py);
+            }
         }
     }
 }
 
-fn edge_snap_at(px: i32, py: i32, desk_w: u32, work_h: u32) -> Option<WindowSnap> {
-    let w = desk_w as i32;
-    let h = work_h as i32;
+fn compute_edge_resize_bounds(
+    start: Rect,
+    edge: ResizeEdge,
+    dx: i32,
+    dy: i32,
+    desk_w: u32,
+    work: Rect,
+) -> Rect {
+    let orig_l = start.x;
+    let orig_r = start.right();
+    let orig_t = start.y;
+    let orig_b = start.bottom();
+    let min_w = MIN_WINDOW_WIDTH.min(desk_w.max(1)) as i32;
+    let min_h = MIN_WINDOW_HEIGHT.min(work.h.max(1)) as i32;
+    let max_r = (desk_w as i32).max(orig_l + min_w);
+    let min_t = work.y.min(orig_t);
+    let max_b = work.bottom().max(orig_t + min_h);
+
+    let (left, right) = match edge {
+        ResizeEdge::East | ResizeEdge::NorthEast | ResizeEdge::SouthEast => (
+            orig_l,
+            orig_r.saturating_add(dx).clamp(orig_l + min_w, max_r),
+        ),
+        ResizeEdge::West | ResizeEdge::NorthWest | ResizeEdge::SouthWest => {
+            (orig_l.saturating_add(dx).clamp(0, orig_r - min_w), orig_r)
+        }
+        ResizeEdge::North | ResizeEdge::South => (orig_l, orig_r),
+    };
+    let (top, bottom) = match edge {
+        ResizeEdge::South | ResizeEdge::SouthEast | ResizeEdge::SouthWest => (
+            orig_t,
+            orig_b.saturating_add(dy).clamp(orig_t + min_h, max_b),
+        ),
+        ResizeEdge::North | ResizeEdge::NorthEast | ResizeEdge::NorthWest => (
+            orig_t.saturating_add(dy).clamp(min_t, orig_b - min_h),
+            orig_b,
+        ),
+        ResizeEdge::East | ResizeEdge::West => (orig_t, orig_b),
+    };
+    Rect::new(left, top, (right - left) as u32, (bottom - top) as u32)
+}
+
+fn edge_snap_at(px: i32, py: i32, work: Rect) -> Option<WindowSnap> {
+    let w = work.w as i32;
+    let h = work.h as i32;
     if w < 320 || h < 200 {
         return None;
     }
-    let at_left = px <= 10;
-    let at_right = px >= w - 11;
-    let at_top = py <= 6;
-    let near_top = py <= 44;
-    let near_bottom = py >= h - 44;
+    let at_left = px <= work.x + 10;
+    let at_right = px >= work.right() - 11;
+    let at_top = py <= work.y + 6;
+    let near_top = py <= work.y + 44;
+    let near_bottom = py >= work.bottom() - 44;
     if at_left && near_top {
         Some(WindowSnap::TopLeft)
     } else if at_right && near_top {

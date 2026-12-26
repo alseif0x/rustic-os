@@ -500,8 +500,18 @@ fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
     );
     assert_eq!((empty.status, empty.w1, empty.w2), (UI_STATUS_OK, 0, 0));
 
-    // Click "files" (x=196, y=468) then "browser" (x=125, y=468) on 640x480 taskbar.
-    for (px, py) in [(196u64, 468u64), (125u64, 468u64)] {
+    // Click pinned "files" then "browser" icons on the 640x480 Aurora Forge v5 Dock.
+    let files_r = svc
+        .desktop()
+        .dock_launcher_rect_by_id("files")
+        .expect("files dock icon");
+    let browser_r = svc
+        .desktop()
+        .dock_launcher_rect_by_id("browser")
+        .expect("browser dock icon");
+    for rect in [files_r, browser_r] {
+        let px = (rect.x + rect.w as i32 / 2) as u64;
+        let py = (rect.y + rect.h as i32 / 2) as u64;
         let x_norm = (px * u64::from(ABS_MAX)).div_ceil(639) as u32;
         let y_norm = (py * u64::from(ABS_MAX)).div_ceil(479) as u32;
         svc.handle_raw_evdev(EV_ABS, ABS_X, x_norm);
@@ -1196,4 +1206,80 @@ fn compositor_service_dispatches_open_flags_and_v5_scene_end_to_end() {
         .as_ref()
         .unwrap();
     assert_eq!(surf.get_pixel(100, 70), Some(Color::rgb(0x26, 0x32, 0x46)));
+}
+
+#[test]
+fn compositor_service_shell_config_partial_updates_theme_and_invalid_rejections() {
+    use crate::wire::{
+        ExtRequest, SHELL_CFG_MASK_ACCENT, SHELL_CFG_MASK_CONTROLS, SHELL_CFG_MASK_LAYOUT,
+        SHELL_CFG_MASK_THEME, SHELL_CFG_MASK_TOPBAR, SHELL_CFG_MASK_WALLPAPER, pack_shell_config,
+    };
+    use rustic_ui::ThemeMode;
+
+    let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+    assert_eq!(svc.shell_config_packed(), 0);
+    assert_eq!(svc.desktop().theme(), ThemeMode::Dark);
+
+    let initial = svc.dispatch(Request::Ext(ExtRequest::GetShellConfig), None);
+    assert_eq!((initial.status, initial.w1), (UI_STATUS_OK, 0));
+
+    // Partial update 1: set accent=azure (1) + layout=taskbar (1); theme bit unset so theme stays Dark.
+    let blits_before = svc.blits();
+    let patch1 = pack_shell_config(
+        1,
+        3,
+        1,
+        2,
+        1,
+        2,
+        SHELL_CFG_MASK_ACCENT | SHELL_CFG_MASK_LAYOUT,
+    );
+    let rep1 = svc.dispatch(Request::Ext(ExtRequest::SetShellConfig(patch1)), None);
+    let expected1 = pack_shell_config(1, 0, 1, 0, 0, 0, 0);
+    assert_eq!((rep1.status, rep1.w1), (UI_STATUS_OK, expected1));
+    assert_eq!(svc.shell_config_packed(), expected1);
+    assert_eq!(svc.desktop().theme(), ThemeMode::Dark);
+    assert!(svc.blits() > blits_before);
+
+    // Partial update 2: set wallpaper=alabaster (2), topbar=floating (2), controls=left (1), theme=light (2).
+    let blits_mid = svc.blits();
+    let patch2 = pack_shell_config(
+        4,
+        2,
+        0,
+        2,
+        1,
+        2,
+        SHELL_CFG_MASK_WALLPAPER
+            | SHELL_CFG_MASK_TOPBAR
+            | SHELL_CFG_MASK_CONTROLS
+            | SHELL_CFG_MASK_THEME,
+    );
+    let rep2 = svc.dispatch(Request::Ext(ExtRequest::SetShellConfig(patch2)), None);
+    let expected2 = pack_shell_config(1, 2, 1, 2, 1, 0, 0);
+    assert_eq!((rep2.status, rep2.w1), (UI_STATUS_OK, expected2));
+    assert_eq!(svc.shell_config_packed(), expected2);
+    assert_eq!(svc.desktop().theme(), ThemeMode::Light);
+    assert!(svc.blits() > blits_mid);
+
+    // Query reflects persisted packed state.
+    let get2 = svc.dispatch(Request::Ext(ExtRequest::GetShellConfig), None);
+    assert_eq!((get2.status, get2.w1), (UI_STATUS_OK, expected2));
+
+    // Invalid enum / mask / reserved bits are rejected without mutating state.
+    for bad in [
+        pack_shell_config(5, 0, 0, 0, 0, 0, SHELL_CFG_MASK_ACCENT),
+        pack_shell_config(0, 4, 0, 0, 0, 0, SHELL_CFG_MASK_WALLPAPER),
+        pack_shell_config(0, 0, 2, 0, 0, 0, SHELL_CFG_MASK_LAYOUT),
+        pack_shell_config(0, 0, 0, 3, 0, 0, SHELL_CFG_MASK_TOPBAR),
+        pack_shell_config(0, 0, 0, 0, 2, 0, SHELL_CFG_MASK_CONTROLS),
+        pack_shell_config(0, 0, 0, 0, 0, 3, SHELL_CFG_MASK_THEME),
+        pack_shell_config(0, 0, 0, 0, 0, 0, 0x80),
+        1u64 << 56,
+    ] {
+        let err = svc.dispatch(Request::Ext(ExtRequest::SetShellConfig(bad)), None);
+        assert_eq!(err.status, UI_STATUS_INVALID);
+    }
+    assert_eq!(svc.shell_config_packed(), expected2);
+    assert_eq!(svc.desktop().theme(), ThemeMode::Light);
 }

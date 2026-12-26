@@ -6,8 +6,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::color::Color;
+use crate::icons::{CursorShape, IconId};
 use crate::semantic::{NodeId, SemanticTree, WindowId};
 use crate::surface::{Rect, Surface};
+
+use super::shell_theme::{WindowControlsSide, dp};
 
 /// Minimum outer window width in pixels enforced during resizing.
 pub const MIN_WINDOW_WIDTH: u32 = 160;
@@ -137,8 +140,6 @@ pub const SYSTEM_TRAY_BUTTONS: [TrayButton; 6] = [
     },
 ];
 
-pub(super) const SYSTEM_TRAY_TOTAL_W: u32 = 244;
-
 /// On-screen desktop toast notification rendered in the top-right corner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopNotification {
@@ -199,18 +200,8 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 8] = [
     },
 ];
 
-pub(super) const TASKBAR_PILL_START_X: i32 = 528;
-pub(super) const TASKBAR_PILL_WIDTH: u32 = 116;
-pub(super) const TASKBAR_PILL_GAP: i32 = 4;
-
 /// Number of virtual desktops (workspaces `0..WORKSPACE_COUNT`) managed by [`Desktop`].
 pub const WORKSPACE_COUNT: u8 = 4;
-
-pub(super) const WORKSPACE_BTN_W: u32 = 20;
-pub(super) const WORKSPACE_BTN_GAP: i32 = 2;
-pub(super) const WORKSPACE_STRIP_W: u32 =
-    WORKSPACE_BTN_W * (WORKSPACE_COUNT as u32) + (WORKSPACE_BTN_GAP as u32) * 3;
-pub(super) const POWER_PILL_W: u32 = 84;
 
 /// Live ACPI AC/battery and thermal status rendered in the desktop taskbar power pill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,79 +362,35 @@ impl core::error::Error for UiError {}
 pub struct WindowChrome;
 
 impl WindowChrome {
-    /// Height in pixels of each window's title bar.
-    pub const TITLE_BAR_HEIGHT: u32 = 24;
-    /// Height in pixels of the bottom desktop status bar.
+    /// Height in pixels of each window's title bar (`34dp` at 100% scale).
+    pub const TITLE_BAR_HEIGHT: u32 = Self::V5_TITLE_BAR_HEIGHT;
+    /// Legacy constant retained for backwards compatibility (`24px`).
     pub const STATUS_BAR_HEIGHT: u32 = 24;
-    /// Width in pixels of each window's outer border.
-    pub const BORDER_WIDTH: u32 = 2;
+    /// Width in pixels of each window's outer border (`1px` Aurora Forge v5 hairline).
+    pub const BORDER_WIDTH: u32 = 1;
     /// Active close button fill color (`#D9534F`).
     pub const CLOSE_BUTTON_ACTIVE: Color = Color::rgb(0xD9, 0x53, 0x4F);
     /// Inactive close button fill color (muted gray).
     pub const CLOSE_BUTTON_INACTIVE: Color = Color::rgb(0x52, 0x5F, 0x6E);
 
-    /// Computes the title bar rectangle inside `window_bounds`.
+    /// Computes the title bar rectangle inside `window_bounds` (Aurora Forge v5 `34dp`).
     pub const fn title_bar_rect(window_bounds: Rect) -> Rect {
-        let bw = Self::BORDER_WIDTH;
-        let inner_w = window_bounds.w.saturating_sub(bw * 2);
-        let avail_h = window_bounds.h.saturating_sub(bw * 2);
-        let bar_h = if avail_h < Self::TITLE_BAR_HEIGHT {
-            avail_h
-        } else {
-            Self::TITLE_BAR_HEIGHT
-        };
-        Rect::new(
-            window_bounds.x.saturating_add_unsigned(bw),
-            window_bounds.y.saturating_add_unsigned(bw),
-            inner_w,
-            bar_h,
-        )
+        Self::v5_title_bar_rect(window_bounds, 100)
     }
 
-    /// Computes the `[X]` close button rectangle inside the window's title bar.
+    /// Computes the close Forge Capsule rectangle inside the window's title bar (`Right`, 100%).
     pub const fn close_button_rect(window_bounds: Rect) -> Rect {
-        let title_bar = Self::title_bar_rect(window_bounds);
-        if title_bar.w < 4 || title_bar.h < 4 {
-            return Rect::new(title_bar.x, title_bar.y, 0, 0);
-        }
-        let btn_w = if title_bar.w >= 22 {
-            18
-        } else {
-            title_bar.w.saturating_sub(2)
-        };
-        let btn_h = if title_bar.h >= 21 {
-            18
-        } else {
-            title_bar.h.saturating_sub(2)
-        };
-        let raw_x = title_bar.right().saturating_sub(btn_w as i32 + 2);
-        let x = if raw_x < title_bar.x {
-            title_bar.x
-        } else {
-            raw_x
-        };
-        let y = title_bar
-            .y
-            .saturating_add_unsigned(title_bar.h.saturating_sub(btn_h) / 2);
-        Rect::new(x, y, btn_w, btn_h)
+        Self::v5_button_rects(window_bounds, WindowControlsSide::Right, 100)[2].1
     }
 
-    /// Computes the title-bar maximize/restore button rectangle (`[+]`, 18x18) left of `[X]`.
+    /// Computes the maximize/restore Forge Capsule rectangle inside the window's title bar (`Right`, 100%).
     pub const fn maximize_button_rect(window_bounds: Rect) -> Rect {
-        let close = Self::close_button_rect(window_bounds);
-        if close.is_empty() || close.x < window_bounds.x + 26 {
-            return Rect::new(0, 0, 0, 0);
-        }
-        Rect::new(close.x - close.w as i32 - 4, close.y, close.w, close.h)
+        Self::v5_button_rects(window_bounds, WindowControlsSide::Right, 100)[1].1
     }
 
-    /// Computes the title-bar minimize button rectangle (`[_]`, 18x18) left of `[+]`.
+    /// Computes the minimize Forge Capsule rectangle inside the window's title bar (`Right`, 100%).
     pub const fn minimize_button_rect(window_bounds: Rect) -> Rect {
-        let max = Self::maximize_button_rect(window_bounds);
-        if max.is_empty() || max.x < window_bounds.x + 26 {
-            return Rect::new(0, 0, 0, 0);
-        }
-        Rect::new(max.x - max.w as i32 - 4, max.y, max.w, max.h)
+        Self::v5_button_rects(window_bounds, WindowControlsSide::Right, 100)[0].1
     }
 
     /// Computes the bottom-right interactive resize handle rectangle (`14x14`) inside `window_bounds`.
@@ -466,18 +413,207 @@ impl WindowChrome {
         )
     }
 
-    /// Computes the client content rectangle below the title bar and inside the border.
+    /// Computes the client content rectangle below the `34dp` title bar and inside the `1px` border.
     pub const fn client_rect(window_bounds: Rect) -> Rect {
-        let bw = Self::BORDER_WIDTH;
-        let top_inset = bw + Self::TITLE_BAR_HEIGHT;
-        let inner_w = window_bounds.w.saturating_sub(bw * 2);
-        let inner_h = window_bounds.h.saturating_sub(top_inset + bw);
+        Self::v5_client_rect(window_bounds, 100)
+    }
+
+    /// Aurora Forge v5 logical title bar (`34dp`), floating radius (`12dp`), and resize band (`6dp`).
+    pub const V5_TITLE_BAR_HEIGHT: u32 = 34;
+    pub const V5_CORNER_RADIUS: u32 = 12;
+    pub const V5_RESIZE_EDGE_PX: i32 = 6;
+    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 16;
+    pub const V5_CAPSULE_WIDTH: u32 = 26;
+    pub const V5_CAPSULE_HEIGHT: u32 = 22;
+    pub const V5_CAPSULE_RADIUS: u32 = 6;
+    pub const V5_CAPSULE_GAP: u32 = 4;
+    pub const V5_CAPSULE_PAD: u32 = 8;
+
+    /// Computes the Aurora Forge v5 `34dp` title bar strip rectangle inside `bounds`.
+    pub const fn v5_title_bar_rect(bounds: Rect, scale_pct: u32) -> Rect {
+        let h = dp(Self::V5_TITLE_BAR_HEIGHT, scale_pct);
         Rect::new(
-            window_bounds.x.saturating_add_unsigned(bw),
-            window_bounds.y.saturating_add_unsigned(top_inset),
-            inner_w,
-            inner_h,
+            bounds.x,
+            bounds.y,
+            bounds.w,
+            if bounds.h < h { bounds.h } else { h },
         )
+    }
+
+    /// Computes the 3 Proposal A (`Forge Capsules`, `26x22dp`, `4dp` gap, `8dp` outer pad) button
+    /// rectangles vertically centered inside [`Self::v5_title_bar_rect`]:
+    /// `Right` -> `[Minimize, Maximize, Close]`; `Left` -> `[Close, Minimize, Maximize]`.
+    pub const fn v5_button_rects(
+        bounds: Rect,
+        side: WindowControlsSide,
+        scale_pct: u32,
+    ) -> [(ChromeButton, Rect); 3] {
+        let bar = Self::v5_title_bar_rect(bounds, scale_pct);
+        let bw = dp(Self::V5_CAPSULE_WIDTH, scale_pct);
+        let raw_h = dp(Self::V5_CAPSULE_HEIGHT, scale_pct);
+        let bh = if bar.h < raw_h { bar.h } else { raw_h };
+        let step = bw.saturating_add(dp(Self::V5_CAPSULE_GAP, scale_pct));
+        let pad = dp(Self::V5_CAPSULE_PAD, scale_pct);
+        let y = bar.y.saturating_add_unsigned(bar.h.saturating_sub(bh) / 2);
+        match side {
+            WindowControlsSide::Right => {
+                let cx = bar.right().saturating_sub(pad.saturating_add(bw) as i32);
+                let mx = cx.saturating_sub(step as i32);
+                let nx = mx.saturating_sub(step as i32);
+                [
+                    (ChromeButton::Minimize, fit_capsule(bar, nx, y, bw, bh)),
+                    (ChromeButton::Maximize, fit_capsule(bar, mx, y, bw, bh)),
+                    (ChromeButton::Close, fit_capsule(bar, cx, y, bw, bh)),
+                ]
+            }
+            WindowControlsSide::Left => {
+                let cx = bar.x.saturating_add_unsigned(pad);
+                let nx = cx.saturating_add_unsigned(step);
+                let mx = nx.saturating_add_unsigned(step);
+                [
+                    (ChromeButton::Close, fit_capsule(bar, cx, y, bw, bh)),
+                    (ChromeButton::Minimize, fit_capsule(bar, nx, y, bw, bh)),
+                    (ChromeButton::Maximize, fit_capsule(bar, mx, y, bw, bh)),
+                ]
+            }
+        }
+    }
+
+    /// Hit-tests `(px, py)` against the 3 Proposal A Forge Capsules for `side` and `scale_pct`.
+    pub const fn v5_hit_button(
+        bounds: Rect,
+        px: i32,
+        py: i32,
+        side: WindowControlsSide,
+        scale_pct: u32,
+    ) -> Option<ChromeButton> {
+        let btns = Self::v5_button_rects(bounds, side, scale_pct);
+        let mut i = 0;
+        while i < 3 {
+            if btns[i].1.contains_point(px, py) {
+                return Some(btns[i].0);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Hit-tests `(px, py)` against all 4 perimeter edges (`6dp`) and 4 diagonal corners
+    /// (prioritized within `12dp` along the perimeter band).
+    pub const fn v5_hit_resize_edge(
+        bounds: Rect,
+        px: i32,
+        py: i32,
+        scale_pct: u32,
+    ) -> Option<ResizeEdge> {
+        if !bounds.contains_point(px, py) {
+            return None;
+        }
+        let max_band = (if bounds.w < bounds.h {
+            bounds.w
+        } else {
+            bounds.h
+        } / 2) as i32;
+        if max_band <= 0 {
+            return None;
+        }
+        let re = dp(Self::V5_RESIZE_EDGE_PX as u32, scale_pct) as i32;
+        let rc = dp((Self::V5_RESIZE_EDGE_PX as u32) * 2, scale_pct) as i32;
+        let edge = if re < max_band { re } else { max_band };
+        let corner = if rc < max_band { rc } else { max_band };
+        let (dl, dr) = (px - bounds.x, bounds.right() - 1 - px);
+        let (dt, db) = (py - bounds.y, bounds.bottom() - 1 - py);
+        let (nw, ne, nn, ns) = (dl < edge, dr < edge, dt < edge, db < edge);
+        if !(nw || ne || nn || ns) {
+            return None;
+        }
+        match (dt < corner, db < corner, dl < corner, dr < corner) {
+            (true, _, true, _) => Some(ResizeEdge::NorthWest),
+            (true, _, _, true) => Some(ResizeEdge::NorthEast),
+            (_, true, true, _) => Some(ResizeEdge::SouthWest),
+            (_, true, _, true) => Some(ResizeEdge::SouthEast),
+            _ if nn => Some(ResizeEdge::North),
+            _ if ns => Some(ResizeEdge::South),
+            _ if nw => Some(ResizeEdge::West),
+            _ => Some(ResizeEdge::East),
+        }
+    }
+
+    /// Maps a RusticOS window title to its matching Aurora Forge SDF [`IconId`].
+    pub fn app_icon_for_title(title: &str) -> IconId {
+        const TABLE: &[(&[&str], IconId)] = &[
+            (&["terminal", "shell", "console"], IconId::Terminal),
+            (&["browser", "web"], IconId::Browser),
+            (&["files", "file manager"], IconId::Files),
+            (&["store", "package"], IconId::Store),
+            (&["settings", "preferences"], IconId::Settings),
+            (&["guard", "approval", "security"], IconId::ShieldCheck),
+            (&["copilot", "assistant", "ai "], IconId::Copilot),
+            (&["editor", "notes", "code"], IconId::Editor),
+            (&["sysmon", "system monitor", "monitor"], IconId::SysMon),
+            (&["hwdiag", "hardware", "diag"], IconId::HwDiag),
+            (&["inspector", "rbus"], IconId::Inspector),
+            (&["viewer", "image", "3d"], IconId::Viewer),
+            (&["installer", "install"], IconId::Installer),
+            (&["login", "greeter"], IconId::Login),
+            (&["spotlight", "launcher"], IconId::Search),
+            (&["ssh"], IconId::Ssh),
+        ];
+        if title.eq_ignore_ascii_case("ai") {
+            return IconId::Copilot;
+        }
+        for &(keys, icon) in TABLE {
+            if keys.iter().any(|k| contains_ascii_ci(title, k)) {
+                return icon;
+            }
+        }
+        IconId::HexLogo
+    }
+}
+
+const fn fit_capsule(bar: Rect, x: i32, y: i32, w: u32, h: u32) -> Rect {
+    if w == 0 || h == 0 || x < bar.x || (x as i64) + (w as i64) > (bar.x as i64) + (bar.w as i64) {
+        Rect::new(0, 0, 0, 0)
+    } else {
+        Rect::new(x, y, w, h)
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    !n.is_empty() && n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Interactive Aurora Forge v5 title-bar window control button (`Proposal A: Forge Capsules`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChromeButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Interactive 8-way window perimeter resize edge or corner zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResizeEdge {
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+}
+
+impl ResizeEdge {
+    /// Maps this edge or corner to its directional HiDPI [`CursorShape`].
+    pub const fn cursor_shape(self) -> CursorShape {
+        match self {
+            Self::East | Self::West => CursorShape::ResizeEW,
+            Self::North | Self::South => CursorShape::ResizeNS,
+            Self::NorthWest | Self::SouthEast => CursorShape::ResizeNWSE,
+            Self::NorthEast | Self::SouthWest => CursorShape::ResizeNESW,
+        }
     }
 }
 
@@ -536,13 +672,16 @@ pub(super) enum DragMode {
         off_x: i32,
         off_y: i32,
         origin_bounds: Rect,
+        start_px: i32,
+        start_py: i32,
+        started_maximized: bool,
     },
     Resize {
         id: WindowId,
+        edge: ResizeEdge,
         start_px: i32,
         start_py: i32,
-        start_w: u32,
-        start_h: u32,
+        start_bounds: Rect,
     },
     CanvasSelect {
         id: WindowId,
@@ -594,11 +733,7 @@ impl Window {
     /// Frameless and fullscreen windows expose their full outer bounds as client space;
     /// standard decorated windows inset inside [`WindowChrome`].
     pub const fn client_rect(&self) -> Rect {
-        if (self.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0 {
-            self.bounds
-        } else {
-            WindowChrome::client_rect(self.bounds)
-        }
+        super::chrome::v5_client_rect(self.bounds, self.flags, 100)
     }
 
     /// Returns this window's [`WindowFlags`] bitmask wrapper.
@@ -657,12 +792,17 @@ pub(super) struct DesktopContextMenu {
 }
 
 impl DesktopContextMenu {
-    pub(super) fn at(px: i32, py: i32, desktop_w: u32, desktop_h: u32) -> Self {
+    pub(super) fn at(px: i32, py: i32, work: Rect) -> Self {
         let total_h = (DESKTOP_CONTEXT_ITEMS.len() as u32) * CTX_MENU_ROW_H + CTX_MENU_PAD * 2;
-        let max_x = desktop_w.saturating_sub(CTX_MENU_W + 4) as i32;
-        let max_y = desktop_h.saturating_sub(WindowChrome::STATUS_BAR_HEIGHT + total_h + 4) as i32;
-        let x = px.clamp(4, max_x.max(4));
-        let y = py.clamp(4, max_y.max(4));
+        let min_x = work.x + 4;
+        let min_y = work.y + 4;
+        let max_x = work
+            .right()
+            .saturating_sub(CTX_MENU_W as i32 + 4)
+            .max(min_x);
+        let max_y = work.bottom().saturating_sub(total_h as i32 + 4).max(min_y);
+        let x = px.clamp(min_x, max_x);
+        let y = py.clamp(min_y, max_y);
         Self {
             rect: Rect::new(x, y, CTX_MENU_W, total_h),
         }
@@ -704,4 +844,3 @@ pub(super) const VOL_POPUP_W: u32 = 212;
 pub(super) const VOL_POPUP_H: u32 = 114;
 pub(super) const CAL_POPUP_W: u32 = 236;
 pub(super) const CAL_POPUP_H: u32 = 216;
-pub(super) const CLOCK_PILL_W: u32 = 52;

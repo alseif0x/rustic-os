@@ -9,7 +9,7 @@ use crate::glyph_atlas::DEFAULT_UI_FONT_PX;
 use crate::semantic::{NodeId, WindowId};
 use crate::surface::{Rect, Surface};
 
-use super::{Desktop, ThemeMode, UiError, WindowChrome};
+use super::{Desktop, ThemeMode, UiError};
 
 /// Maximum entries retained in the bounded screen-reader announcement ring buffer.
 pub const MAX_SCREEN_READER_LOG: usize = 64;
@@ -211,7 +211,7 @@ impl Desktop {
     pub fn set_a11y_config(&mut self, mut cfg: A11yConfig) {
         cfg.magnifier_pct = A11yConfig::clamp_magnifier(cfg.magnifier_pct);
         self.a11y = cfg;
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
     }
 
     pub fn set_scale_pct(&mut self, scale_pct: u16) -> Result<u16, UiError> {
@@ -220,7 +220,7 @@ impl Desktop {
         if let Some(m) = self.monitors.iter_mut().find(|m| m.id == 0) {
             m.scale_pct = valid;
         }
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
         Ok(valid)
     }
 
@@ -323,16 +323,12 @@ impl Desktop {
     }
 
     pub fn magnifier_lens_rect(&self) -> Option<Rect> {
-        let dw = self.surface.width();
-        let uh = self
-            .surface
-            .height()
-            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT);
-        if dw < MAG_LENS_W + 16 || uh < MAG_LENS_H + 16 {
+        let work = self.work_area();
+        if work.w < MAG_LENS_W + 16 || work.h < MAG_LENS_H + 16 {
             return None;
         }
-        let x = (dw - MAG_LENS_W - 8) as i32;
-        let y = (uh - MAG_LENS_H - 8) as i32;
+        let x = work.right() - MAG_LENS_W as i32 - 8;
+        let y = work.bottom() - MAG_LENS_H as i32 - 8;
         Some(Rect::new(x, y, MAG_LENS_W, MAG_LENS_H))
     }
 
@@ -367,9 +363,9 @@ mod tests {
         assert_eq!(d.monitors().len(), 1);
 
         let wid = d
-            .open_window(1, "Demo".into(), Rect::new(20, 20, 300, 200))
+            .open_window(1, "Demo".into(), Rect::new(40, 100, 360, 260))
             .unwrap();
-        let mut tree = SemanticTree::for_window("Demo", Rect::new(0, 0, 296, 172));
+        let mut tree = SemanticTree::for_window("Demo", Rect::new(0, 0, 358, 225));
         let mut btn = SemanticNode::new(1, Role::Button, "Apply", Rect::new(12, 12, 96, 28));
         btn.text = "Apply".into();
         tree.add_node(0, btn);
@@ -393,19 +389,25 @@ mod tests {
             focus_ring: true,
         };
         d.set_a11y_config(cfg);
-        let bar = d.status_bar_rect();
-        let c = d.window(wid).unwrap().client_rect();
+        let top_bar = d.top_bar_rect().expect("top bar visible");
+        let c = crate::compositor::chrome::v5_client_rect(
+            d.window(wid).unwrap().bounds,
+            d.window(wid).unwrap().flags,
+            u32::from(d.scale_pct()),
+        );
         let lens = d.magnifier_lens_rect().unwrap();
         let (s, _) = d.render();
         let px = |x, y| s.get_pixel(x, y);
-        assert_eq!(px(5, 5), Some(HC_DESKTOP_BG));
-        assert_eq!(px(bar.x + 2, bar.y), Some(HC_STATUS_BORDER));
-        assert_eq!(px(bar.x + 2, bar.y + 22), Some(HC_STATUS_BG));
+        assert_eq!(px(2, 2), Some(HC_DESKTOP_BG));
         assert_eq!(
-            (px(20, 20), px(22, 22)),
+            px(top_bar.x + top_bar.w as i32 / 2, top_bar.y),
+            Some(HC_STATUS_BORDER)
+        );
+        assert_eq!(
+            (px(40, 100), px(42, 102)),
             (Some(HC_BORDER_ACTIVE), Some(HC_BORDER_ACTIVE))
         );
-        assert_eq!(px(25, 25), Some(HC_TITLE_ACTIVE));
+        assert_eq!(px(180, 120), Some(HC_TITLE_ACTIVE));
         assert_eq!(px(c.x + 12, c.y + 12), Some(HC_FOCUS_OUTER));
         assert_eq!(px(c.x + 15, c.y + 15), Some(HC_FOCUS_INNER));
         assert_eq!(px(lens.x, lens.y), Some(HC_MAG_BORDER));

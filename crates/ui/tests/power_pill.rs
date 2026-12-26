@@ -51,34 +51,36 @@ fn taskbar_renders_power_pill_with_distinct_colors_and_no_overlap() {
 
     let pill = desktop
         .power_pill_rect()
-        .expect("power pill visible on 1280x800");
-    let ws0 = desktop
-        .workspace_button_rect(0)
-        .expect("workspace 0 visible");
+        .expect("battery tray icon visible on 1280x800");
+    assert_eq!(Some(pill), desktop.tray_icon_rect(3));
+    let ws3 = desktop
+        .workspace_dot_rect(3)
+        .expect("workspace 3 dot visible");
+    let clock = desktop.top_bar_clock_rect().expect("top bar clock visible");
     assert!(
-        pill.right() < ws0.x,
-        "power pill must sit cleanly left of workspaces"
+        ws3.right() < clock.x && clock.right() < pill.x,
+        "battery tray icon must sit cleanly right of workspace dots and center clock"
     );
 
-    let pill_bg = Color::rgb(0x1E, 0x29, 0x3B);
     let emerald = Color::rgb(0x22, 0xC5, 0x5E);
     let crimson = Color::rgb(0xEF, 0x44, 0x44);
 
-    let mut non_bg = 0usize;
+    let mut distinct = std::collections::BTreeSet::new();
     let mut has_emerald = false;
     for y in pill.y..pill.bottom() {
         for x in pill.x..pill.right() {
             if let Some(c) = desktop.surface().get_pixel(x, y) {
-                if c != pill_bg {
-                    non_bg += 1;
-                }
+                distinct.insert(c.to_argb_u32());
                 if c == emerald {
                     has_emerald = true;
                 }
             }
         }
     }
-    assert!(non_bg > 40, "expected crisp battery icon + label pixels");
+    assert!(
+        distinct.len() >= 3,
+        "expected crisp vector battery icon + charge fill"
+    );
     assert!(has_emerald, "expected emerald charge fill on AC 100%");
 
     // Low battery switches fill color to crimson red.

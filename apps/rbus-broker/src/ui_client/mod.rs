@@ -404,6 +404,12 @@ pub trait UiBackend {
         )?;
         Ok((blits, 0))
     }
+    fn get_shell_config(&mut self) -> Result<UiShellConfig, UiCallError> {
+        Ok(UiShellConfig::default())
+    }
+    fn set_shell_config(&mut self, packed: u64) -> Result<UiShellConfig, UiCallError> {
+        UiShellConfig::default().apply_patch(packed)
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).

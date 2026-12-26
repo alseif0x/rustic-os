@@ -10,8 +10,8 @@ use rustic_ui::input::{
     KEY_UP, REL_X, REL_Y,
 };
 use rustic_ui::{
-    ABS_MAX, ActionEvent, BTN_LEFT, BTN_RIGHT, Color, DamageTracker, Desktop, DesktopOutcome,
-    EV_KEY, EV_REL, EV_SYN, GLYPH_HEIGHT, GLYPH_WIDTH, InputEvent, KeyKind, LAUNCHER_BUTTONS,
+    ABS_MAX, ActionEvent, BTN_LEFT, BTN_RIGHT, Color, DOCK_PINNED_APPS, DamageTracker, Desktop,
+    DesktopOutcome, EV_KEY, EV_REL, EV_SYN, GLYPH_HEIGHT, GLYPH_WIDTH, InputEvent, KeyKind,
     MAX_DAMAGE_RECTS, MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MouseButton, PixelFormat,
     Rect, Role, SemanticNode, SemanticTree, Surface, UiError, WindowChrome, decode_evdev,
     draw_text, evdev_key_to_kind, lookup_glyph, measure_text,
@@ -40,13 +40,13 @@ fn multi_window_z_order_activation_close_and_damage() {
     );
 
     let w1 = desktop
-        .open_window(10, String::from("Terminal"), Rect::new(20, 20, 200, 140))
+        .open_window(10, String::from("Terminal"), Rect::new(20, 84, 200, 140))
         .expect("open w1");
     let w2 = desktop
-        .open_window(11, String::from("Editor"), Rect::new(250, 20, 200, 140))
+        .open_window(11, String::from("Editor"), Rect::new(250, 84, 200, 140))
         .expect("open w2");
     let w3 = desktop
-        .open_window(12, String::from("Browser"), Rect::new(120, 200, 240, 160))
+        .open_window(12, String::from("Browser"), Rect::new(120, 230, 240, 160))
         .expect("open w3");
 
     let list = desktop.list_windows();
@@ -76,29 +76,28 @@ fn multi_window_z_order_activation_close_and_damage() {
     assert_eq!(desktop.active_window_id(), Some(w1));
 
     {
+        let pal = desktop.shell_palette();
         let (surf, dirty) = desktop.render();
         assert!(!dirty.is_empty());
-        // Check title-bar fill (left of close button avoids both title text and `[X]` pixels).
-        let w1_title = WindowChrome::title_bar_rect(Rect::new(20, 20, 200, 140));
-        let w3_title = WindowChrome::title_bar_rect(Rect::new(120, 200, 240, 160));
+        // Check Aurora Forge v5 title-bar fill (between title and Forge Capsules).
+        let w1_title = WindowChrome::title_bar_rect(Rect::new(20, 84, 200, 140));
+        let w3_title = WindowChrome::title_bar_rect(Rect::new(120, 230, 240, 160));
+        let w1_min = WindowChrome::minimize_button_rect(Rect::new(20, 84, 200, 140));
+        let w3_min = WindowChrome::minimize_button_rect(Rect::new(120, 230, 240, 160));
         assert_eq!(
-            surf.get_pixel(w1_title.right() - 24, w1_title.y + 4),
-            Some(Color::TITLE_ACTIVE)
+            surf.get_pixel(w1_min.x - 4, w1_title.y + 4),
+            Some(pal.title_active)
         );
         assert_eq!(
-            surf.get_pixel(w3_title.right() - 24, w3_title.y + 4),
-            Some(Color::TITLE_INACTIVE)
+            surf.get_pixel(w3_min.x - 4, w3_title.y + 4),
+            Some(pal.title_inactive)
         );
-        // Check `[X]` close button fill colors for active vs inactive windows.
-        let w1_close = WindowChrome::close_button_rect(Rect::new(20, 20, 200, 140));
-        let w3_close = WindowChrome::close_button_rect(Rect::new(120, 200, 240, 160));
-        assert_eq!(
-            surf.get_pixel(w1_close.x + 1, w1_close.y + 1),
-            Some(WindowChrome::CLOSE_BUTTON_ACTIVE)
-        );
-        assert_eq!(
-            surf.get_pixel(w3_close.x + 1, w3_close.y + 1),
-            Some(WindowChrome::CLOSE_BUTTON_INACTIVE)
+        // Active vs inactive Forge Capsules render distinct muted vs active surfaces.
+        let w1_close = WindowChrome::close_button_rect(Rect::new(20, 84, 200, 140));
+        let w3_close = WindowChrome::close_button_rect(Rect::new(120, 230, 240, 160));
+        assert_ne!(
+            surf.get_pixel(w1_close.x + 2, w1_close.y + 2),
+            surf.get_pixel(w3_close.x + 2, w3_close.y + 2)
         );
     }
 
@@ -109,10 +108,11 @@ fn multi_window_z_order_activation_close_and_damage() {
     assert_eq!(desktop.list_windows().len(), 2);
 
     {
+        let pal = desktop.shell_palette();
         let (surf, dirty) = desktop.render();
         assert!(!dirty.is_empty());
-        // Former w1 interior reverts cleanly to desktop backdrop.
-        assert_eq!(surf.get_pixel(40, 40), Some(Color::DESKTOP_BG));
+        // Former w1 interior reverts cleanly to Aurora Forge atmospheric wallpaper (no window body).
+        assert_ne!(surf.get_pixel(60, 100), Some(pal.window_bg));
     }
 
     // Verify MAX_WINDOWS limit enforcement.
@@ -940,34 +940,35 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         .expect("open w2");
     assert_eq!(desktop.active_window_id(), Some(w2));
 
-    // Render and confirm diagonal resize grip pixels and launcher buttons are painted.
+    // Render and confirm Aurora Forge v5 active/inactive borders and Dock launcher tiles paint cleanly.
     {
+        let pal = desktop.shell_palette();
         let w2_bounds = desktop.window(w2).unwrap().bounds;
-        let term_btn = desktop.launcher_button_rect("terminal").unwrap();
+        let term_btn = desktop.dock_launcher_rect_by_id("terminal").unwrap();
         let (surf, dirty) = desktop.render();
         assert!(!dirty.is_empty());
         let grip = WindowChrome::resize_handle_rect(w1_bounds);
         assert_eq!(grip, Rect::new(326, 226, 14, 14));
+        // Straight side borders reflect inactive vs active Aurora Forge border colors.
         assert_eq!(
-            surf.get_pixel(w1_bounds.right() - 3, w1_bounds.bottom() - 5),
-            Some(Color::BORDER_INACTIVE)
+            surf.get_pixel(w1_bounds.right() - 1, w1_bounds.y + 80),
+            Some(pal.border_inactive)
         );
-        // Active window grip uses active border accent.
         assert_eq!(
-            surf.get_pixel(w2_bounds.right() - 3, w2_bounds.bottom() - 5),
-            Some(Color::BORDER_ACTIVE)
+            surf.get_pixel(w2_bounds.right() - 1, w2_bounds.y + 80),
+            Some(pal.border_active)
         );
-        // Launcher button interior is filled with Color::BUTTON_BG.
-        assert_eq!(
-            surf.get_pixel(term_btn.x + 2, term_btn.y + 2),
-            Some(Color::BUTTON_BG)
-        );
+        // Floating Dock tile renders distinct frosted/icon pixels.
+        assert!(term_btn.w >= 32 && term_btn.h >= 32);
+        let cap = surf
+            .capture_region(term_btn, pal.canvas_bg)
+            .expect("dock tile capture");
+        assert!(cap.distinct_colors >= 2);
     }
 
-    // Drag w1's bottom-right resize handle by (+60, +40) and release -> emits "resize" with client dims.
-    let grip1 = WindowChrome::resize_handle_rect(w1_bounds);
-    let handle_cx = grip1.x + (grip1.w as i32) / 2;
-    let handle_cy = grip1.y + (grip1.h as i32) / 2;
+    // Drag w1's bottom-right corner (SouthEast resize edge) by (+60, +40) and release.
+    let handle_cx = w1_bounds.right() - 2;
+    let handle_cy = w1_bounds.bottom() - 2;
     let cur = desktop.pointer();
     let _ = desktop.handle_input(InputEvent::PointerMoveRel {
         dx: handle_cx - cur.x,
@@ -1012,33 +1013,23 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     );
 
     // Clamping: resize below minimum clamps to MIN_WINDOW_WIDTH x MIN_WINDOW_HEIGHT,
-    // and oversized height never overlaps the status bar!
+    // and oversized height clamps cleanly to work_area().bottom()!
     let tiny = desktop.resize_window(w1, 40, 20).expect("clamp min");
     assert_eq!((tiny.w, tiny.h), (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT));
     let huge = desktop.resize_window(w1, 4000, 4000).expect("clamp max");
     assert_eq!(huge.right(), 1280);
-    assert_eq!(
-        huge.bottom(),
-        (800 - WindowChrome::STATUS_BAR_HEIGHT) as i32
-    );
+    assert_eq!(huge.bottom(), desktop.work_area().bottom());
 
-    // Click each of the 8 locked taskbar launcher buttons at exact documented centers.
-    let expected_clicks = [
-        ("terminal", 44, 788),
-        ("browser", 125, 788),
-        ("files", 196, 788),
-        ("notes", 260, 788),
-        ("guard", 324, 788),
-        ("ai", 378, 788),
-        ("store", 429, 788),
-        ("sysmon", 490, 788),
-    ];
-    assert_eq!(LAUNCHER_BUTTONS.len(), expected_clicks.len());
-    for (expected_id, cx, cy) in expected_clicks {
+    // Shrink w1 clear of the Floating Dock so Intelligent Dodge reveals the 8 pinned Dock tiles.
+    let _ = desktop.resize_window(w1, 240, 160).expect("restore size");
+    assert_eq!(DOCK_PINNED_APPS.len(), 8);
+    for (idx, app) in DOCK_PINNED_APPS.iter().enumerate() {
+        let tile = desktop.dock_launcher_rect(idx).expect("pinned dock tile");
+        assert_eq!(desktop.dock_launcher_rect_by_id(app.id), Some(tile));
         let cur = desktop.pointer();
         let _ = desktop.handle_input(InputEvent::PointerMoveRel {
-            dx: cx - cur.x,
-            dy: cy - cur.y,
+            dx: (tile.x + tile.w as i32 / 2) - cur.x,
+            dy: (tile.y + tile.h as i32 / 2) - cur.y,
         });
         let clicked = desktop.handle_input(InputEvent::PointerButton {
             button: MouseButton::Left,
@@ -1046,7 +1037,7 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         });
         assert_eq!(
             clicked,
-            vec![DesktopOutcome::LaunchRequested(String::from(expected_id))]
+            vec![DesktopOutcome::LaunchRequested(String::from(app.id))]
         );
         let _ = desktop.handle_input(InputEvent::PointerButton {
             button: MouseButton::Left,
@@ -1054,18 +1045,18 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         });
     }
 
-    // Open window switcher pills start at x >= 528 and still activate windows cleanly.
-    let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 pill");
-    let pill2 = desktop.taskbar_pill_rect(w2).expect("w2 pill");
-    assert_eq!(pill1.x, 528);
-    assert_eq!(pill1.w, 116);
-    assert_eq!(pill2.x, 528 + 116 + 4);
+    // Unpinned running window tiles sit cleanly to the right of pinned tiles and activate windows.
+    let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 dock tile");
+    let pill2 = desktop.taskbar_pill_rect(w2).expect("w2 dock tile");
+    let last_pinned = desktop.dock_launcher_rect(7).expect("last pinned");
+    assert!(pill1.x > last_pinned.right());
+    assert!(pill2.x > pill1.right());
     assert_eq!(desktop.active_window_id(), Some(w1));
 
     let cur = desktop.pointer();
     let _ = desktop.handle_input(InputEvent::PointerMoveRel {
-        dx: (pill2.x + 20) - cur.x,
-        dy: (pill2.y + 8) - cur.y,
+        dx: (pill2.x + pill2.w as i32 / 2) - cur.x,
+        dy: (pill2.y + pill2.h as i32 / 2) - cur.y,
     });
     let activated = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
@@ -1177,12 +1168,9 @@ fn spanish_iso_es_keymap_alt_tab_maximize_minimize_and_ttf_vector_rasterizer() {
         pressed: false,
     });
 
-    // Maximize toggle expands w1 to full workspace, second toggle restores exact bounds.
+    // Maximize toggle expands w1 to full work_area, second toggle restores exact bounds.
     let max_b = desktop.toggle_maximize_window(w1).unwrap();
-    assert_eq!(
-        max_b,
-        Rect::new(0, 0, 800, 600 - WindowChrome::STATUS_BAR_HEIGHT)
-    );
+    assert_eq!(max_b, desktop.work_area());
     let restored = desktop.toggle_maximize_window(w1).unwrap();
     assert_eq!(restored, Rect::new(40, 40, 320, 220));
 
@@ -1278,10 +1266,16 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
     assert_eq!(desktop.status_text(), "joe | V:OK | 12:15 CET");
     let _ = desktop.render();
 
-    for expected in ["keymap", "volume", "eject_usb", "settings", "lock", "power"] {
-        let rect = desktop
-            .tray_button_rect(expected)
-            .expect("tray button rect");
+    let expected_tray = [
+        (0, "approvals"),
+        (1, "settings"),
+        (2, "volume"),
+        (3, "settings"),
+        (4, "settings"),
+        (5, "power"),
+    ];
+    for (idx, expected) in expected_tray {
+        let rect = desktop.tray_icon_rect(idx).expect("tray icon rect");
         let cx = rect.x + (rect.w as i32) / 2;
         let cy = rect.y + (rect.h as i32) / 2;
         let x_norm = ((cx as u64) * u64::from(ABS_MAX) / 1279) as u16;
@@ -1295,12 +1289,12 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
             assert_eq!(
                 desktop.active_tray_popup(),
                 Some("volume"),
-                "clicking tray button volume must open the interactive Volume popup"
+                "clicking Volume tray icon must open the interactive Volume popup"
             );
         } else {
             assert!(
                 out.contains(&DesktopOutcome::LaunchRequested(String::from(expected))),
-                "clicking tray button {expected} must request launch"
+                "clicking tray icon {idx} must request {expected}"
             );
         }
         let _ = desktop.handle_input(InputEvent::PointerButton {
@@ -1345,9 +1339,12 @@ fn fullhd_1920x1080_desktop_taskbar_and_tray_layout() {
     assert_eq!(desktop.list_windows().len(), 2);
     assert_eq!(desktop.active_window_id(), Some(w2));
 
-    // Clicking first taskbar pill (starting at x=528) activates w1 on a 1920x1080 screen.
-    let x_norm = (560u64 * u64::from(ABS_MAX) / 1919) as u16;
-    let y_norm = ((1080u64 - 12) * u64::from(ABS_MAX) / 1079) as u16;
+    // Clicking w1's unpinned Dock tile activates w1 on a 1920x1080 screen.
+    let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 dock tile");
+    let cx = pill1.x + (pill1.w as i32) / 2;
+    let cy = pill1.y + (pill1.h as i32) / 2;
+    let x_norm = ((cx as u64) * u64::from(ABS_MAX) / 1919) as u16;
+    let y_norm = ((cy as u64) * u64::from(ABS_MAX) / 1079) as u16;
     let _ = desktop.handle_input(InputEvent::PointerMoveAbs { x_norm, y_norm });
     let _ = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
@@ -1359,12 +1356,13 @@ fn fullhd_1920x1080_desktop_taskbar_and_tray_layout() {
     });
     assert_eq!(desktop.active_window_id(), Some(w1));
 
-    // All 6 tray buttons sit right-aligned inside 1920px with ample clearance past pills.
-    let kb_rect = desktop.tray_button_rect("keymap").expect("kb tray button");
-    let pwr_rect = desktop.tray_button_rect("power").expect("pwr tray button");
-    assert!(kb_rect.x > 1600);
-    assert!(pwr_rect.right() <= 1920);
-    assert_eq!(pwr_rect.y, 1080 - 22);
+    // All 6 monochrome tray icons sit right-aligned inside the Top Bar on 1920x1080.
+    let guard_rect = desktop.tray_icon_rect(0).expect("guard tray icon");
+    let pwr_rect = desktop.tray_icon_rect(5).expect("power tray icon");
+    let top_bar = desktop.top_bar_rect().expect("top bar rect");
+    assert!(guard_rect.x > 1650);
+    assert!(pwr_rect.right() <= top_bar.right());
+    assert!(pwr_rect.y >= top_bar.y && pwr_rect.bottom() <= top_bar.bottom());
 }
 
 #[test]
@@ -1375,7 +1373,7 @@ fn m32_window_snapping_alt_arrows_and_alt_space_launcher() {
         let wid = desktop
             .open_window(42, String::from("Viewer"), orig)
             .unwrap();
-        let work_h = h - WindowChrome::STATUS_BAR_HEIGHT;
+        let work = desktop.work_area();
 
         // Alt+Space triggers Quick Spotlight Launcher even when a window is focused.
         let _ = desktop.handle_input(InputEvent::Key {
@@ -1388,39 +1386,36 @@ fn m32_window_snapping_alt_arrows_and_alt_space_launcher() {
         });
         assert!(space_out.contains(&DesktopOutcome::LaunchRequested(String::from("launcher"))));
 
-        // Alt+Left snaps to left half and emits resize action.
+        // Alt+Left snaps to left half of work_area and emits resize action.
         let left_out = desktop.handle_input(InputEvent::Key {
             code: rustic_ui::input::KEY_LEFT,
             pressed: true,
         });
         assert_eq!(
             desktop.window(wid).unwrap().bounds,
-            Rect::new(0, 0, w / 2, work_h)
+            Rect::new(work.x, work.y, work.w / 2, work.h)
         );
         assert!(left_out.iter().any(|o| matches!(
             o,
             DesktopOutcome::Action(ev) if ev.window_id == wid && ev.action == "resize"
         )));
 
-        // Alt+Right snaps to right half.
+        // Alt+Right snaps to right half of work_area.
         let _ = desktop.handle_input(InputEvent::Key {
             code: rustic_ui::input::KEY_RIGHT,
             pressed: true,
         });
         assert_eq!(
             desktop.window(wid).unwrap().bounds,
-            Rect::new((w / 2) as i32, 0, w / 2, work_h)
+            Rect::new(work.x + (work.w / 2) as i32, work.y, work.w / 2, work.h)
         );
 
-        // Alt+Up maximizes to full work area.
+        // Alt+Up maximizes to full work_area.
         let _ = desktop.handle_input(InputEvent::Key {
             code: rustic_ui::input::KEY_UP,
             pressed: true,
         });
-        assert_eq!(
-            desktop.window(wid).unwrap().bounds,
-            Rect::new(0, 0, w, work_h)
-        );
+        assert_eq!(desktop.window(wid).unwrap().bounds, work);
 
         // Alt+Down restores original pre-snap bounds.
         let _ = desktop.handle_input(InputEvent::Key {

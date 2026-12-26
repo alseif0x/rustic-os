@@ -1009,6 +1009,28 @@ impl UiBackend for CompositorClient {
         }
         Ok((reply[2], reply[3]))
     }
+
+    fn get_shell_config(&mut self) -> Result<UiShellConfig, UiCallError> {
+        let reply = self.rpc(
+            [UI_OP_GET_SHELL_CONFIG, 0, 0, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        UiShellConfig::unpack(reply[1])
+    }
+
+    fn set_shell_config(&mut self, packed: u64) -> Result<UiShellConfig, UiCallError> {
+        let reply = self.rpc(
+            [UI_OP_SET_SHELL_CONFIG, packed, 0, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        UiShellConfig::unpack(reply[1])
+    }
 }
 
 impl Drop for CompositorClient {
