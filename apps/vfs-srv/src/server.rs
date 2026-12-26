@@ -597,6 +597,7 @@ mod guest {
             primary.close();
             return 2;
         };
+        let esp_dev = blk_client.esp_sector_device();
         let cached_blk = CachedBlockDevice::new(blk_client);
         let Ok(rusticfs) = RusticFs::mount(cached_blk) else {
             primary.close();
@@ -614,6 +615,11 @@ mod guest {
             drop(vfs);
             primary.close();
             return 4;
+        }
+        if let Some(esp) = esp_dev
+            && let Ok(fat) = Fat32::mount(esp)
+        {
+            let _ = vfs.mount("/boot/esp", Box::new(Fat32Backend::new(fat)));
         }
         let Ok(root_cap) = CapabilityRoot::new("/", VfsRights::ALL) else {
             drop(vfs);

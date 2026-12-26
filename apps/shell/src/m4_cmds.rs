@@ -1001,7 +1001,7 @@ fn write_http_response(resp: &CallResponse, out: &mut Vec<u8>) {
     }
 }
 
-/// Executes `pkg <install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback> ...` over `RBus`.
+/// Executes `pkg <install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback|check-update|sys-upgrade> ...` over `RBus`.
 pub fn cmd_pkg(
     cwd: &str,
     args: &[String],
@@ -1011,7 +1011,7 @@ pub fn cmd_pkg(
     require_rbus(rbus)?;
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: pkg <install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback> ...",
+            "usage: pkg <install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback|check-update|sys-upgrade> ...",
         ));
     };
     let rest = &args[1..];
@@ -1237,55 +1237,9 @@ pub fn cmd_pkg(
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
-        "slots" => {
-            if !rest.is_empty() {
-                return Err(String::from("usage: pkg slots"));
-            }
-            let req = CallRequest {
-                service: String::from("pkg"),
-                action: String::from("slots"),
-                resource: String::from("service:pkg"),
-                args: Vec::new(),
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
-            let resp = rbus.call(&req).map_err(|e| format!("pkg slots: {e}"))?;
-            if let Err(err) = resp.status {
-                return Err(format!("pkg slots: {}", call_error_detail(&resp, err)));
-            }
-            let active = resp
-                .payload
-                .get("active_slot")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let version = resp
-                .payload
-                .get("active_version")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let pending = resp
-                .payload
-                .get("pending_slot")
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            let snap = resp
-                .payload
-                .get("rollback_snapshot")
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            let healthy = resp
-                .payload
-                .get("health_confirmed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let health = if healthy { "confirmed" } else { "pending" };
-            let line = format!(
-                "slots active={active} version={version} health={health} pending={pending} rollback={snap}\n"
-            );
-            out.extend_from_slice(line.as_bytes());
-            Ok(())
-        }
+        "slots" => crate::ota_cmds::cmd_pkg_slots(rest, rbus, out),
+        "check-update" => crate::ota_cmds::cmd_pkg_check_update(cwd, rest, rbus, out),
+        "sys-upgrade" => crate::ota_cmds::cmd_pkg_sys_upgrade(cwd, rest, rbus, out),
         "upgrade" => {
             if rest.len() != 1 {
                 return Err(String::from("usage: pkg upgrade <rpkg_path>"));
@@ -1410,7 +1364,7 @@ pub fn cmd_pkg(
             Ok(())
         }
         _ => Err(format!(
-            "pkg: unknown subcommand '{sub}' (use install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback)"
+            "pkg: unknown subcommand '{sub}' (use install|rollback|list|repo-list|fetch|slots|upgrade|health-confirm|slot-rollback|check-update|sys-upgrade)"
         )),
     }
 }

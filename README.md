@@ -1,21 +1,21 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# RusticOS v4.0
+# RusticOS v4.1
 
 **An independent Rust operating system built from first principles for both people and AI agents.**
 
 [![CI](https://github.com/alseif0x/rustic-os/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/alseif0x/rustic-os/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release: v4.0](https://img.shields.io/badge/release-v4.0%20%28M0%E2%80%93M86%29-2ea44f.svg)](https://github.com/alseif0x/rustic-os/releases/tag/v4.0)
+[![Release: v4.1](https://img.shields.io/badge/release-v4.1%20%28M0%E2%80%93M89%29-2ea44f.svg)](https://github.com/alseif0x/rustic-os/releases/tag/v4.1)
 [![Target: x86_64 UEFI](https://img.shields.io/badge/target-x86__64%20UEFI-555.svg)](docs/BARE-METAL-GUIDE.md)
 
 [Architecture v2](docs/ARCHITECTURE-V2.md) · [Roadmap v4.0](docs/ROADMAP-V4.md) · [Roadmap v3.0](docs/ROADMAP-V3.md) · [Bare-Metal Guide](docs/BARE-METAL-GUIDE.md) · [External App SDK](docs/EXTERNAL-SDK.md) · [Get Started](#get-started) · [Contribute](CONTRIBUTING.md)
 
-RusticOS is an independent `x86_64` UEFI operating system written in `#![no_std]` Rust (69 workspace members, ~310k Rust LOC) where humans and AI agents operate the exact same first-party capabilities through typed, authority-checked `RBus` interfaces. **Every capability works 100% manually and offline without AI or internet access**; agent delegation is built atop explicit revocable `ADR-0002` capability grants, per-app egress firewalls, on-device quantized `Q8_0` offline inference, and transactional `RusticFS` Copy-on-Write mission sandboxes rather than screen scraping or ambient root privileges.
+RusticOS is an independent `x86_64` UEFI operating system written in `#![no_std]` Rust (71 workspace members, ~325k Rust LOC) where humans and AI agents operate the exact same first-party capabilities through typed, authority-checked `RBus` interfaces. **Every capability works 100% manually and offline without AI or internet access**; agent delegation is built atop explicit revocable `ADR-0002` capability grants, per-app egress firewalls, on-device quantized `Q8_0` offline inference, and transactional `RusticFS` Copy-on-Write mission sandboxes rather than screen scraping or ambient root privileges.
 
-## Highlights in RusticOS `v4.0` (`M0`–`M86`)
+## Highlights in RusticOS `v4.1` (`M0`–`M89`)
 
-| Subsystem | Verified Capabilities in `v4.0` |
+| Subsystem | Verified Capabilities in `v4.1` |
 | :--- | :--- |
 | **Hardened Capability Microkernel & Hypervisor v2** | Dynamic **256 GiB** HHDM physical RAM bitmap, **64 MiB** kernel heap ceiling, RAM-proportional process quotas, **SMEP/SMAP/UMIP**, **XSAVE64/AVX**, Ring-3 PIE/stack/heap ASLR (`RDRAND`+`RDTSC`), native `x2APIC` + fine-grained SMP locking + per-CPU idle `HLT`, **multi-DRHD per-driver Intel VT-d IOMMU** (`DOMAIN_ID 2..=17`) + AMD-Vi `IVRS` parser, pure-Rust **ACPI 6.5 AML interpreter** + HWP/S3 power modes + TPM 2.0 CRB/TIS & PCR0 sealing, hardware PTE `MEMORY_PROTECT`, OS-agnostic Ring-0 `SET_SYSCALL_TRAP`, and Ring-0 **Hypervisor ABI v2** (Intel VT-x `VMRESUME`/IRQ injection/Unrestricted Guest/`VM_MAP_PCI_BAR` + AMD-V `SVM`/`NPT`) |
 | **Universal Ring-3 Drivers & Linux Driver Micro-VM** | `#![forbid(unsafe_code)]` Ring-3 drivers: `nvme-drv` (`4Kn`, multi-NS, `CAP.TO`, `DSM`/TRIM), `ahci-drv` (`TRIM`), `e1000e-drv` (`I219`/`I225`/`I226`), `rtl8169-drv` (`RTL8125/8125B` 2.5GbE), `xhci-drv` (HID Report Descriptor parser, Mass Storage, `UAC 1.0`, `CDC-ECM`/`NCM`/`RNDIS`/`RTL8152`/`AX88179`), `i2c-hid-drv` (`PNP0C50`), `ps2-drv`, full-duplex `hda-drv` & `virtio-snd-drv` (bidirectional PCM audio capture + 4-ch playback), `virtio-gpu-drv` (dynamic resolutions, VSync, Gallium `VirGL` 3D pipeline + honest 2D fallback), and **`driver-vm-srv`** (Linux Boot Protocol `bzImage` loader + OASIS VirtIO 1.2 MMIO `virtio-net`/`virtio-console` + bidirectional Wi-Fi L2 data plane & Bluetooth 5.x H4 HCI codec) |
@@ -23,7 +23,8 @@ RusticOS is an independent `x86_64` UEFI operating system written in `#![no_std]
 | **Dynamic Linking, Self-Hosting & Linux Binary Sandbox** | Kernel `PT_INTERP`/`PT_PHDR`/`PT_GNU_RELRO` + SysV `AT_*` auxv + `#![forbid(unsafe_code)]` ELF64 dynamic linker **`/lib/ld-rustic.so`** (`dlopen`/`dlsym`/`dlclose`); **`rustic-std`** (`HashMap`/`HashSet`/`env`) + **`rustic-std-pal` v3** + `/bin/std-smoke.elf`; real `pthread_create`; typed **self-hosting Ring-3 C compiler `rcc` v2** (structs, pointers, arrays, `#include`, `.data`/`.bss` W^X); `#![forbid(unsafe_code)]` Ring-3 **static-PIE Linux x86_64 binary sandbox** (`/bin/linux-run.elf`, strict `ADR-0002` `/work` confinement); plus upstream C11 (`Lua 5.4`, `SQLite 3`, `QuickJS`, `CHIP-8`, `Rustic Doom3D`) and `wasm32-wasip1` apps |
 | **Zero-Copy HiDPI Compositor, A11y & 3D Graphics** | Ring-3 UEFI GOP compositor with **zero-copy shared-VMO surface presentation** (`UI_OP_PRESENT_SURFACE_ZC`), **HiDPI scaling (`100|150|200%`)**, **multi-monitor scanout table** (`Primary-0` + `Virtual-1`), and first-class **`SemanticTree` Accessibility suite** (WCAG AAA high-contrast, double focus ring, 180×110 magnifier lens, screen-reader log, `Tab`/`Shift+Tab`); proportional TrueType typography, 4 virtual desktops, snap tiling, interactive Ring-3 **3D Demo** (`/bin/demo3d.elf`), bidirectional PCM audio capture (`audio_capture` capability), `Settings` (Display + Net + Wi-Fi/BT + Users), `HwDiag` `8/8` + USB export, Editor v3 IDE, Terminal, Files, SysMon, Store, and Launcher |
 | **Modern Web (`Browser v9`) & Networking v2** | Pure `#![no_std]` Dual-Stack IPv4/IPv6 SLAAC + DHCPv4 + SNTPv4 + RFC 8484 DoH + RFC 8446 TLS 1.3 + RFC 9113 HTTP/2 & HPACK + WHATWG SSE streaming; process-per-tab **`RusticBrowser v9`** with QuickJS ES2023 (`W^X`), **`Canvas2D`** (`getContext("2d")`), **CSS layout v9** (`position`, `z-index`, `overflow`, `%`/`rem`/`vw`/`vh`), external `<script src>`, persistent **`setTimeout`/`requestAnimationFrame` event loop**, WebP/PNG/JPEG/SVG, and per-app egress firewall |
-| **Offline-First AI-Native OS (`RBus` + CoW Missions)** | **19 first-party `RBus` services** + external MCP over `virtio-vsock`; **on-device quantized `Q8_0` local AI engine** (`crates/ai-local`, `ai.info`/`ai.infer`/`ai.plan_mission`, zero-float `#![no_std]` MLP) with 100% offline `[Offline Q8]` fallback in `[AI]` Copilot alongside streaming multi-provider SSE (OpenAI, Anthropic, Gemini, Ollama); **CoW Mission Sandboxes** with side-by-side diff & 1-click merge/rollback in `Agent Guard`; standalone **Live `RBus` Inspector** with 1-click PID revocation; and deterministic offline workflows |
+| **Bare-Metal Diagnostics, Native OpenSSH & A/B OTA (`v4.1`)** | Ring-0 16 KiB `klog` ring (`dmesg`, verbose crimson crash tail) & `lspci` PCIe inventory (`KLOG_READ = 61`, `PCI_LIST = 62`) bundled into 1-click `HwDiag` USB reports + Live RAM Mode UX (`Try Live` + Spotlight re-open); pure-Rust `#![forbid(unsafe_code)]` **OpenSSH-compatible `sshd` server** (`crates/ssh` + `/bin/sshd.elf`, `curve25519-sha256`, `ssh-ed25519`, `chacha20-poly1305@openssh.com`, passive TCP under `service:net_listen`, `sshd` CLI & `Settings` toggle); automatic FAT32 ESP mount at `/boot/esp` + **streaming TLS 1.3 Ed25519 A/B OTA updates** (`pkg check-update`, `pkg sys-upgrade`, real `/boot/slot-a|b/kernel.elf` & `limine.conf` flashing, `App Store` OTA tab, and `tools/ota_server.py` LAN dev server) |
+| **Offline-First AI-Native OS (`RBus` + CoW Missions)** | **20 first-party `RBus` services** + external MCP over `virtio-vsock`; **on-device quantized `Q8_0` local AI engine** (`crates/ai-local`, `ai.info`/`ai.infer`/`ai.plan_mission`, zero-float `#![no_std]` MLP) with 100% offline `[Offline Q8]` fallback in `[AI]` Copilot alongside streaming multi-provider SSE (OpenAI, Anthropic, Gemini, Ollama); **CoW Mission Sandboxes** with side-by-side diff & 1-click merge/rollback in `Agent Guard`; standalone **Live `RBus` Inspector** with 1-click PID revocation; and deterministic offline workflows |
 
 > See **[docs/ROADMAP-V4.md](docs/ROADMAP-V4.md#honest-v40-verification-matrix)** for the explicit breakdown of capabilities verified live in QEMU/OVMF/nested-KVM vs host unit/wire tests vs physical hardware HCL horizons. Pre-redesign historical work (`v7-single-format`) is preserved permanently in Git tag `archive/pre-redesign-v7` (`b92e91e`).
 
@@ -52,11 +53,11 @@ python3 tools/boot.py vm-install --wizard --timeout 90
 python3 tools/boot.py gui
 
 # Build a reproducible UEFI Live ISO + raw GPT USB disk image + signed rcc-toolchain release kit:
-python3 tools/boot.py release --version v4.0
-python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v4.0 --version 4.0.0
+python3 tools/boot.py release --version v4.1
+python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v4.1 --version 4.1.0
 ```
 
-## Roadmap Summary (`v1.3` → `v4.0`)
+## Roadmap Summary (`v1.3` → `v4.1`)
 
 Full milestone specifications, honest verification evidence, and merged PR history live in **[docs/ROADMAP-V4.md](docs/ROADMAP-V4.md)** (`v3.1`–`v4.0`), **[docs/ROADMAP-V3.md](docs/ROADMAP-V3.md)** (`v2.1`–`v3.0`), and **[docs/ROADMAP-V2.md](docs/ROADMAP-V2.md)** (`v1.4`–`v2.0`).
 
@@ -70,6 +71,7 @@ Full milestone specifications, honest verification evidence, and merged PR histo
 | **`v2.0`** | `M61`–`M64` | CoW Mission Sandboxes & Agent Guard Side-by-Side Diff, Streaming Multi-Provider SSE Copilot & OS Tool Loop, Live `RBus` Inspector & Offline Workflows, Persistent Per-User Profiles/Vaults & Tier-3 Hardening | **Shipped** |
 | **`v3.0`** | `M65`–`M74` | Universal Ring-3 Generic Class Drivers (`NCM`/`RTL8152`/`AX88179`, HID Report Parser, `i2c-hid-drv`, `UAC 1.0`, `RTL8125`/`I225`, dynamic `VirtIO-GPU`), `x2APIC` + `HwDiag` USB export, Non-Destructive Dual-Boot GPT Installer v2, Ring-0 Intel VT-x/VT-d Driver Domain Wi-Fi/BT bridge, Native Ring-3 Self-Hosting C Compiler (`rcc`) + PAL v2 | **Shipped** |
 | **`v4.0`** | `M75`–`M86` | 256 GiB RAM + SMEP/SMAP/UMIP + XSAVE/AVX + per-driver VT-d/IVRS, RusticFS LRU cache/links/TRIM/mprotect/mmap/pthreads, ACPI AML interpreter + HWP/S3 + TPM 2.0, Hypervisor v2 (VMRESUME/IRQ/SVM) + Linux `bzImage`/VirtIO-MMIO Driver VM + Wi-Fi L2/BT H4, `ld-rustic.so` + `rustic-std` PAL v3 + typed `rcc` v2 + Ring-3 Linux static-PIE sandbox (`linux-run`), bidirectional audio capture + zero-copy HiDPI/multi-monitor/A11y compositor, `VirGL` 3D pipeline + `Demo3D` + `Browser v9` (`Canvas2D`/CSSv9/timers) + offline quantized `Q8_0` `ai.infer` | **Shipped** |
+| **`v4.1`** | `M87`–`M89` | Bare-metal diagnostics kit (`dmesg`, `lspci`, verbose panic trace, enriched `HwDiag` USB bundle & Live RAM Mode UX), passive TCP server (`service:net_listen`) & native OpenSSH-compatible `sshd` server (`crates/ssh` + `/bin/sshd.elf`, verified live against `/usr/bin/ssh`), automatic `/boot/esp` FAT32 mount & streaming TLS 1.3 Ed25519 A/B OTA updates (`pkg sys-upgrade`, real `/boot/slot-a|b/kernel.elf` & `limine.conf` flashing, `Store` OTA tab, `tools/ota_server.py`) | **Shipped** |
 
 ## Contributing
 

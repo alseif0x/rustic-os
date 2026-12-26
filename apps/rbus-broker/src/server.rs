@@ -234,6 +234,10 @@ mod guest {
             self.0.rename(old, new)
         }
 
+        fn sync_path(&mut self, path: &str) -> Result<(), VfsError> {
+            self.0.sync_path(path)
+        }
+
         fn snap_create(&mut self, path: &str, name: &str) -> Result<(u64, u64), VfsError> {
             self.0.snap_create(path, name)
         }

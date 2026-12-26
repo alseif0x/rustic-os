@@ -691,7 +691,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  sshd <status|start [port]|stop|add-key <key>|keys|rm-key <idx>>  SSHv2 server control\n",
         "  wifi <status|scan|connect|disconnect>  VT-d Driver Domain VM Wi-Fi/BT bridge\n",
         "  bt <status|scan|pair|disconnect>  Bluetooth LE / Audio HCI control plane\n",
-        "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
+        "  pkg <install|rollback|list|slots|check-update|sys-upgrade>  Signed packages & A/B OTA\n",
         "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
         "  ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture>  Semantic GUI compositor\n",
         "  browse <elf> [bg=1] <args>   Launch isolated Ring-3 browser tab over RBus\n",
@@ -932,6 +932,8 @@ mod tests {
         assert!(help.contains("dmesg [lines]"));
         assert!(help.contains("lspci"));
         assert!(help.contains("bt <status|scan|pair|disconnect>"));
+        assert!(help.contains("check-update"));
+        assert!(help.contains("sys-upgrade"));
     }
 
     #[test]

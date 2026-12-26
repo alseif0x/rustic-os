@@ -107,6 +107,14 @@ impl BootSlotMeta {
         self.attempts_remaining = 0;
     }
 
+    /// Immediately rolls back the active boot slot to the last confirmed healthy slot
+    /// and clears any pending unconfirmed upgrade state.
+    pub fn rollback_to_healthy(&mut self) {
+        self.active_slot = self.healthy_slot;
+        self.pending_slot = None;
+        self.attempts_remaining = 0;
+    }
+
     /// Renders a valid dual-slot Limine bootloader configuration (`limine.conf`) with
     /// `default_entry` automatically pointing to the active slot (1 = Slot A, 2 = Slot B).
     pub fn render_limine_conf(&self) -> String {
@@ -125,6 +133,38 @@ impl BootSlotMeta {
              /RusticOS Slot B\n\
                  protocol: limine\n\
                  path: boot():/boot/slot-b/kernel.elf\n"
+        )
+    }
+
+    /// Renders a valid dual-slot Limine bootloader configuration (`limine.conf`) with
+    /// `default_entry` pointing to the active slot (`1` = Slot A, `2` = Slot B) and
+    /// preserving the given kernel `cmdline` (sanitized to a single line, defaulting to
+    /// `"mode=desktop"` when empty).
+    pub fn render_limine_conf_with_cmdline(&self, cmdline: &str) -> String {
+        let default_entry = match self.active_slot {
+            SlotId::A => 1,
+            SlotId::B => 2,
+        };
+        let effective = cmdline
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mode=desktop");
+        format!(
+            "timeout: 2\n\
+             serial: yes\n\
+             default_entry: {default_entry}\n\
+             \n\
+             /RusticOS Slot A\n\
+                 protocol: limine\n\
+                 path: boot():/boot/slot-a/kernel.elf\n\
+                 cmdline: {effective}\n\
+             \n\
+             /RusticOS Slot B\n\
+                 protocol: limine\n\
+                 path: boot():/boot/slot-b/kernel.elf\n\
+                 cmdline: {effective}\n"
         )
     }
 
@@ -220,6 +260,23 @@ impl BootSlotMeta {
     }
 }
 
+/// Extracts the trimmed kernel command-line value from the first `cmdline:` entry in an
+/// existing Limine configuration, defaulting to `"mode=desktop"` when absent or empty.
+pub fn extract_limine_cmdline(existing_conf: &str) -> String {
+    for line in existing_conf.lines() {
+        let trimmed = line.trim();
+        if let Some((key, value)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("cmdline")
+        {
+            let val = value.trim();
+            if !val.is_empty() {
+                return String::from(val);
+            }
+        }
+    }
+    String::from("mode=desktop")
+}
+
 fn crc32c_bytes(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
@@ -274,5 +331,98 @@ mod tests {
             BootSlotMeta::decode(&encoded),
             Err(PkgError::DigestMismatch)
         );
+    }
+
+    #[test]
+    fn limine_cmdline_extraction_rendering_and_manual_rollback() {
+        let existing = "\
+timeout: 2
+serial: yes
+default_entry: 1
+
+/RusticOS Slot A
+    protocol: limine
+    path: boot():/boot/slot-a/kernel.elf
+    cmdline: mode=desktop console=serial
+";
+        assert_eq!(
+            extract_limine_cmdline(existing),
+            "mode=desktop console=serial"
+        );
+        assert_eq!(
+            extract_limine_cmdline("timeout: 2\n# cmdline: ignored\n"),
+            "mode=desktop"
+        );
+        assert_eq!(extract_limine_cmdline("    cmdline:   \n"), "mode=desktop");
+
+        let mut meta = BootSlotMeta::new_baseline(SHA_A);
+        let conf_a = meta.render_limine_conf_with_cmdline("mode=desktop console=serial");
+        assert!(conf_a.contains("default_entry: 1"));
+        assert!(conf_a.contains("/RusticOS Slot A"));
+        assert!(conf_a.contains("path: boot():/boot/slot-a/kernel.elf"));
+        assert!(conf_a.contains("/RusticOS Slot B"));
+        assert!(conf_a.contains("path: boot():/boot/slot-b/kernel.elf"));
+        assert_eq!(
+            conf_a
+                .matches("cmdline: mode=desktop console=serial")
+                .count(),
+            2
+        );
+
+        // Stage Slot B -> default_entry switches to 2.
+        assert_eq!(meta.stage_kernel_upgrade(SHA_B, 3), Ok(SlotId::B));
+        let conf_b = meta.render_limine_conf_with_cmdline(&extract_limine_cmdline(existing));
+        assert!(conf_b.contains("default_entry: 2"));
+        assert_eq!(
+            conf_b
+                .matches("cmdline: mode=desktop console=serial")
+                .count(),
+            2
+        );
+
+        // Manual rollback reverts immediately to healthy Slot A.
+        meta.rollback_to_healthy();
+        assert_eq!(meta.active_slot, SlotId::A);
+        assert_eq!(meta.healthy_slot, SlotId::A);
+        assert_eq!(meta.pending_slot, None);
+        assert_eq!(meta.attempts_remaining, 0);
+        assert!(
+            meta.render_limine_conf_with_cmdline("mode=desktop")
+                .contains("default_entry: 1")
+        );
+    }
+
+    #[test]
+    fn package_format_accepts_boot_kernel_and_etc_rustic_version_paths() {
+        use crate::format::{Package, PkgFile, validate_pkg_path};
+        use alloc::vec;
+
+        assert_eq!(validate_pkg_path("/boot/kernel.elf"), Ok(()));
+        assert_eq!(validate_pkg_path("/etc/rustic-version"), Ok(()));
+
+        let seed = [0x5Au8; 32];
+        let mut fake_elf = vec![0u8; 64];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        let pkg = Package::create_signed(
+            &seed,
+            "sys-update",
+            "4.2.0",
+            vec![
+                PkgFile {
+                    path: String::from("/boot/kernel.elf"),
+                    executable: false,
+                    bytes: fake_elf,
+                },
+                PkgFile {
+                    path: String::from("/etc/rustic-version"),
+                    executable: false,
+                    bytes: b"4.2.0\n".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+        let raw = pkg.encode();
+        let verified = Package::decode_and_verify(&raw, &[pkg.signer_pubkey]).unwrap();
+        assert_eq!(verified.files.len(), 2);
     }
 }

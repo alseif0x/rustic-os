@@ -21,6 +21,34 @@ pub trait SectorDevice {
     fn read_sector(&self, sector: u64, out: &mut [u8; SECTOR_SIZE]) -> Result<(), Error>;
     /// Writes one 512-byte sector from `data`.
     fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), Error>;
+    /// Reads one or more contiguous 512-byte sectors into `out` (`out.len()` must be a multiple of 512).
+    fn read_sectors(&self, start_sector: u64, out: &mut [u8]) -> Result<(), Error> {
+        let (chunks, rem) = out.as_chunks_mut::<SECTOR_SIZE>();
+        if !rem.is_empty() {
+            return Err(Error::InvalidArg);
+        }
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            let sec = start_sector
+                .checked_add(i as u64)
+                .ok_or(Error::OutOfBounds)?;
+            self.read_sector(sec, chunk)?;
+        }
+        Ok(())
+    }
+    /// Writes one or more contiguous 512-byte sectors from `data` (`data.len()` must be a multiple of 512).
+    fn write_sectors(&mut self, start_sector: u64, data: &[u8]) -> Result<(), Error> {
+        let (chunks, rem) = data.as_chunks::<SECTOR_SIZE>();
+        if !rem.is_empty() {
+            return Err(Error::InvalidArg);
+        }
+        for (i, chunk) in chunks.iter().enumerate() {
+            let sec = start_sector
+                .checked_add(i as u64)
+                .ok_or(Error::OutOfBounds)?;
+            self.write_sector(sec, chunk)?;
+        }
+        Ok(())
+    }
     /// Flushes all buffered writes to durable storage.
     fn flush(&mut self) -> Result<(), Error>;
 }

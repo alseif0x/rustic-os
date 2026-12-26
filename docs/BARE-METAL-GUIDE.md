@@ -1,26 +1,26 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# RusticOS v4.0 Bare-Metal Deployment & Hardware Guide
+# RusticOS v4.1 Bare-Metal Deployment & Hardware Guide
 
-This guide covers generating, verifying, flashing, and booting **RusticOS v4.0** on 64-bit `x86_64` UEFI PCs and laptops (as well as virtual machines simulating bare-metal hardware, including nested-KVM Intel VT-x + VT-d IOMMU).
+This guide covers generating, verifying, flashing, booting, remote-debugging over OpenSSH, and OTA-updating **RusticOS v4.1** on 64-bit `x86_64` UEFI PCs and laptops (as well as virtual machines simulating bare-metal hardware, including nested-KVM Intel VT-x + VT-d IOMMU).
 
 ---
 
-## 1. Building and Verifying the Reproducible v4.0 Release Kit
+## 1. Building and Verifying the Reproducible v4.1 Release Kit
 
 From a Linux build host with Rust (`1.98.1`, `x86_64-unknown-none`, `wasm32-wasip1`), `mtools`, `dosfstools`, and `xorriso` installed:
 
 ```bash
-python3 tools/boot.py release --version v4.0
-python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v4.0 --version 4.0.0
+python3 tools/boot.py release --version v4.1
+python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v4.1 --version 4.1.0
 ```
 
-This generates and independently verifies the UEFI media artifacts under `artifacts/release/v4.0/` (paired with the 8 Ed25519-signed `.rpkg` packages and signed repository index published in the official GitHub Release):
+This generates and independently verifies the UEFI media artifacts under `artifacts/release/v4.1/` (paired with the 8 Ed25519-signed `.rpkg` packages and signed repository index published in the official GitHub Release):
 
 | Artifact | Format | Purpose |
 | :--- | :--- | :--- |
-| `rustic-os-v4.0-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Live Desktop, `/lib/ld-rustic.so`, `/bin/std-smoke.elf`, self-hosting `/bin/rcc.elf` v2, `/bin/linux-run.elf`, `/bin/demo3d.elf`, offline `Q8_0` `ai.infer`, and Non-Destructive Dual-Boot Graphical Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
-| `rustic-os-v4.0-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots), and 64 MiB `RusticFS` root |
+| `rustic-os-v4.1-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Live RAM-Mode Desktop (`Try Live`), `/bin/sshd.elf`, `/lib/ld-rustic.so`, `/bin/std-smoke.elf`, `/bin/rcc.elf` v2, `/bin/linux-run.elf`, `/bin/demo3d.elf`, offline `Q8_0` `ai.infer`, and Non-Destructive Dual-Boot Graphical Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
+| `rustic-os-v4.1-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots auto-mounted at `/boot/esp`), and 64 MiB `RusticFS` root |
 | `*.rpkg` (8 signed packages) | Ed25519-signed `RUSTPKG1` | `rcc-toolchain`, `c11-chip8`, `wasm-synth`, `wasm-rust-notes`, `lua-5.4`, `sqlite3`, `quickjs`, and `rustic-doom3d` plus `index.sig` & `catalog.json` |
 | `SHA256SUMS` | GNU `sha256sum` manifest | Cryptographic integrity manifest covering every image, package, public key, and metadata file |
 | `release-manifest.json` | Structured build metadata | Commit SHA, byte sizes, ISO-9660/El-Torito verification, GPT CRC32, and packaged Ring-3 applications |
@@ -119,12 +119,47 @@ demo3d /bin/demo3d.elf bg=1
 
 ---
 
-## 6. Bare-Metal `v4.0` Certification Checklist & Recovery
+## 6. Bare-Metal `v4.1` Diagnostics, OpenSSH Remote Debugging & LAN A/B OTA Updates
 
-When testing RusticOS `v4.0` on a new physical PC or laptop (to contribute to the post-`v4.0` physical HCL):
+### Live Diagnostics (`dmesg`, `lspci` & Enriched USB Export)
+1. **Early Boot & Verbose Crash Screen:** Limine boots the kernel and the scrollable Ring-0 UEFI GOP console hands off cleanly to the Ring-3 desktop; on any Ring-0 panic, the crimson crash screen prints the trailing Ring-0 `klog` ring buffer directly on screen.
+2. **Terminal Diagnostics:** Run `dmesg 40` and `lspci` to inspect the 16 KiB kernel log ring and every discovered PCIe device (Vendor:Device, class/subclass, BAR0, claimed/free).
+3. **1-Click USB Diagnostic Bundle (`HwDiag`):** Insert a FAT32 USB drive, open **Hardware Diagnostics (`HwDiag`)**, and click **Export USB Report** to write `/mnt/usb/rustic-hw-report.txt` (containing all 9 subsystem self-tests, `sys.hw_info`, full `lspci` inventory, and `dmesg`).
 
-1. **Early Boot & Crash Console:** Confirm Limine loads the kernel and the scrollable Ring-0 UEFI GOP console hands off cleanly to the Ring-3 desktop without crimson fatal panic screens.
-2. **Hardware Diagnostics (`HwDiag` `8/8`) + USB Export:** Insert a FAT32 USB flash drive, open **Hardware Diagnostics (`HwDiag`)**, check all 8 subsystems (`Storage`, `Network`, `Audio`, `Input`, `Display`, `ACPI/Power`, `USB/Storage`, `DriverVmDiag`), and click **Export USB Report** (`/mnt/usb/rustic-hw-report.txt`).
-3. **Power, TPM & Virtualization Telemetry:** Run `power`, `tpm`, `wifi status`, and `bt status` in Terminal to record physical ACPI AML objects, TPM 2.0 CRB/TIS detection, and Intel VT-x/VT-d or AMD-V/AMD-Vi status.
-4. **Driver Fault Auto-Recovery:** Verify `driver restart audio` and `driver restart net` recover cleanly via `supervisor` without crashing the desktop.
-5. **Live Capability Audit & Revocation:** Open **Live `RBus` Inspector** or **Agent Guard (`[Guard]`) → Audit/Grants** to inspect active grants across all 19 `RBus` services and verify `/var/audit.log` recording.
+### Remote Debugging Over Real OpenSSH (`sshd`)
+On the RusticOS target PC (connected via Ethernet or USB-Ethernet):
+
+```text
+net info
+sshd add-key ssh-ed25519 AAAA... you@dev-pc
+sshd start 22
+sshd status
+```
+
+(Or toggle **SSH Remote Access** ON in `Settings → Network`.) Then from your development PC:
+
+```bash
+ssh -i ~/.ssh/id_ed25519 joe@<rusticos-ip> "uname && dmesg 30 && lspci"
+ssh -i ~/.ssh/id_ed25519 joe@<rusticos-ip>
+```
+
+### Atomic A/B OTA System Updates Over LAN (`tools/ota_server.py`)
+Installed GPT systems automatically mount their FAT32 EFI System Partition at `/boot/esp`. To push a freshly compiled kernel + userland update from your dev PC over TLS 1.3 HTTPS without reflashing USB media:
+
+```bash
+# On your Linux dev host:
+python3 tools/ota_server.py build --out-dir /tmp/rustic-ota --version 4.1.1 --kernel target/x86_64-unknown-none/release/rustic-os
+python3 tools/ota_server.py serve --dir /tmp/rustic-ota --host 0.0.0.0 --port 8443
+```
+
+On the RusticOS target PC (after trusting `ota-ca.der` and `ota-trusted.pub`):
+
+```text
+net load-trust /etc/ssl/ota-ca.der rtc
+net allow ota.rustic.local https 8443 <dev-pc-ip>
+pkg check-update https://ota.rustic.local:8443/repo/index.sig ip=<dev-pc-ip> pubkey=/etc/pkg/ota-trusted.pub
+pkg sys-upgrade https://ota.rustic.local:8443/repo/index.sig ip=<dev-pc-ip> pubkey=/etc/pkg/ota-trusted.pub
+reboot
+# After confirming the new slot boots cleanly (or revert in O(1) with `pkg slot-rollback`):
+pkg health-confirm
+```
