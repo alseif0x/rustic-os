@@ -67,6 +67,62 @@ impl Color {
         }
     }
 
+    /// Returns a copy of this color with alpha replaced by `a`.
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a,
+        }
+    }
+
+    /// Linearly interpolates all four channels from `self` (`t_u8 = 0`) to `other` (`t_u8 = 255`).
+    pub const fn lerp(self, other: Self, t_u8: u8) -> Self {
+        let t = t_u8 as u32;
+        let inv = 255 - t;
+        Self {
+            r: div255_round(self.r as u32 * inv + other.r as u32 * t),
+            g: div255_round(self.g as u32 * inv + other.g as u32 * t),
+            b: div255_round(self.b as u32 * inv + other.b as u32 * t),
+            a: div255_round(self.a as u32 * inv + other.a as u32 * t),
+        }
+    }
+
+    /// Darkens RGB channels toward black by `amount` (`0` = unchanged, `255` = black),
+    /// preserving the alpha channel.
+    pub const fn darken(self, amount: u8) -> Self {
+        let keep = 255 - amount as u32;
+        Self {
+            r: div255_round(self.r as u32 * keep),
+            g: div255_round(self.g as u32 * keep),
+            b: div255_round(self.b as u32 * keep),
+            a: self.a,
+        }
+    }
+
+    /// Lightens RGB channels toward white by `amount` (`0` = unchanged, `255` = white),
+    /// preserving the alpha channel.
+    pub const fn lighten(self, amount: u8) -> Self {
+        let t = amount as u32;
+        let inv = 255 - t;
+        let add = 255 * t;
+        Self {
+            r: div255_round(self.r as u32 * inv + add),
+            g: div255_round(self.g as u32 * inv + add),
+            b: div255_round(self.b as u32 * inv + add),
+            a: self.a,
+        }
+    }
+
+    /// Composites `self` over an opaque destination color using branchless integer SWAR math.
+    pub const fn blend_over_opaque(self, dst: Self) -> Self {
+        Self::from_argb_u32(blend_argb_over_opaque(
+            self.to_argb_u32(),
+            dst.to_argb_u32(),
+        ))
+    }
+
     /// Composites `self` (source) over `dst` (destination) using straight-alpha Porter-Duff
     /// source-over blending.
     pub const fn blend_over(self, dst: Self) -> Self {
@@ -76,23 +132,61 @@ impl Color {
         if self.a == 0 {
             return dst;
         }
+        if dst.a == 255 {
+            return self.blend_over_opaque(dst);
+        }
         let sa = self.a as u32;
         let inv_sa = 255 - sa;
-        if dst.a == 255 {
-            let r = (self.r as u32 * sa + dst.r as u32 * inv_sa + 127) / 255;
-            let g = (self.g as u32 * sa + dst.g as u32 * inv_sa + 127) / 255;
-            let b = (self.b as u32 * sa + dst.b as u32 * inv_sa + 127) / 255;
-            return Self::rgb(r as u8, g as u8, b as u8);
-        }
         let da = dst.a as u32;
         let out_a_255 = sa * 255 + da * inv_sa;
         let half = out_a_255 / 2;
         let r = (self.r as u32 * sa * 255 + dst.r as u32 * da * inv_sa + half) / out_a_255;
         let g = (self.g as u32 * sa * 255 + dst.g as u32 * da * inv_sa + half) / out_a_255;
         let b = (self.b as u32 * sa * 255 + dst.b as u32 * da * inv_sa + half) / out_a_255;
-        let a = (out_a_255 + 127) / 255;
-        Self::rgba(r as u8, g as u8, b as u8, a as u8)
+        let a = div255_round(out_a_255);
+        Self::rgba(r as u8, g as u8, b as u8, a)
     }
+}
+
+/// Division-free exact rounded division by 255 for `0 <= x <= 65_025`.
+#[inline]
+pub(crate) const fn div255_round(x: u32) -> u8 {
+    let xr = x + 127;
+    ((xr + 1 + (xr >> 8)) >> 8) as u8
+}
+
+/// Branchless integer SWAR source-over blend of `src` (`0xAARRGGBB`) over an opaque `dst`
+/// (`0xFFRRGGBB`), using `((x + 1 + (x >> 8)) >> 8)` with zero `/ 255` divisions.
+///
+/// Preserves exact identity at `a == 0` (returns opaque `dst`) and `a == 255` (returns `src`).
+#[inline]
+pub const fn blend_argb_over_opaque(src: u32, dst: u32) -> u32 {
+    let sa = src >> 24;
+    let inv = 255 - sa;
+    let rb_x = (src & 0x00FF_00FF) * sa + (dst & 0x00FF_00FF) * inv + 0x007F_007F;
+    let rb = ((rb_x + 0x0001_0001 + ((rb_x >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g_x = ((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * inv + 127;
+    let g = (g_x + 1 + (g_x >> 8)) & 0xFF00;
+    0xFF00_0000 | rb | g
+}
+
+/// Fast source-over blend of `src` (`0xAARRGGBB`) over `dst` (`0xAARRGGBB`), taking the
+/// branchless SWAR fast path whenever `dst` is opaque.
+#[inline]
+pub(crate) const fn blend_argb(src: u32, dst: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 0 {
+        return dst;
+    }
+    if sa == 255 {
+        return src;
+    }
+    if (dst >> 24) == 255 {
+        return blend_argb_over_opaque(src, dst);
+    }
+    Color::from_argb_u32(src)
+        .blend_over(Color::from_argb_u32(dst))
+        .to_argb_u32()
 }
 
 /// Linear framebuffer pixel encoding format (UEFI GOP / `virtio-gpu` compatible).

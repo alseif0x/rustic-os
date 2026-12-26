@@ -8,16 +8,20 @@
 extern crate alloc;
 
 pub mod anim;
+pub mod blur;
 pub mod color;
 pub mod compositor;
+pub mod draw;
 pub mod font;
 pub mod glyph_atlas;
+pub mod gradient;
 pub mod hid_report;
 pub mod icons;
 pub mod input;
 pub mod png_enc;
 pub mod ps2;
 pub mod semantic;
+pub mod shadow;
 pub mod surface;
 pub mod ttf;
 
@@ -25,10 +29,23 @@ pub use anim::{
     DEFAULT_SPRING_OMEGA_Q16, Q16_ONE, Spring1D, Tween, ease_in_out_cubic, ease_out_cubic,
     ease_out_quad, lerp_q16,
 };
-pub use color::{Color, PixelFormat};
+pub use blur::{
+    CachedBlurWallpaper, adaptive_blur_scale, box_blur_rgba_2pass, frosted_glass_panel,
+};
+pub use color::{Color, PixelFormat, blend_argb_over_opaque};
 pub use compositor::damage_render::{
     CursorSaveUnder, blit_surface_clipped, damage_union, rect_intersects_damage,
 };
+pub use draw::{
+    blit_rounded, draw_line_aa, fill_circle, fill_hexagon, fill_rounded_rect,
+    fill_rounded_rect_clipped, fill_rounded_rect_corners, stroke_rounded_rect,
+    stroke_rounded_rect_corners,
+};
+pub use gradient::{
+    GradientDir, GradientStop, LinearGradient, RadialGradient, WallpaperPreset, blend_radial_glow,
+    fill_linear_gradient, fill_radial_gradient, render_wallpaper,
+};
+pub use shadow::{ShadowCache, ShadowElevation, draw_drop_shadow};
 pub use compositor::{
     ActionEvent, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem, DesktopNotification,
     DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS,
