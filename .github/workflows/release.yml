@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.0)"
+        description: "Release version tag (e.g. v3.0)"
         required: true
-        default: "v2.0"
+        default: "v3.0"
       publish_release:
         description: "Publish GitHub Release on workflow_dispatch"
         required: false
@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           python3 tools/build_c11_smoke.py
           python3 tools/build_c11_gui.py
-      - name: Build reproducible v2.0 UEFI Release Kit (.iso + .img + 7 signed .rpkg + repo index + SHA256SUMS)
+      - name: Build reproducible v3.0 UEFI Release Kit (.iso + .img + 8 signed .rpkg + repo index + SHA256SUMS)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -66,6 +66,11 @@ jobs:
           KIT_DIR="artifacts/release/${RELEASE_VERSION}"
           SAMPLE_SEED="1313131313131313131313131313131313131313131313131313131313131313"
           python3 tools/boot.py release --version "$RELEASE_VERSION" --output "$KIT_DIR"
+          python3 tools/build_rcc_rpkg.py \
+            --out-dir "$KIT_DIR" \
+            --version "3.0.0" \
+            --seed-hex "$SAMPLE_SEED"
+          rm -f "${KIT_DIR}/rcc-toolchain.pub"
           python3 tools/build_c11_chip8.py \
             --sign-rpkg "${KIT_DIR}/c11-chip8.rpkg" \
             --seed-hex "$SAMPLE_SEED" \
@@ -104,6 +109,7 @@ jobs:
             sha256sum \
               "rustic-os-${RELEASE_VERSION}-x86_64.iso" \
               "rustic-os-${RELEASE_VERSION}-x86_64.img" \
+              rcc-toolchain.rpkg \
               c11-chip8.rpkg \
               wasm-synth.rpkg \
               wasm-rust-notes.rpkg \
@@ -136,6 +142,7 @@ jobs:
           ASSETS=(
             "${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.iso"
             "${KIT_DIR}/rustic-os-${RELEASE_VERSION}-x86_64.img"
+            "${KIT_DIR}/rcc-toolchain.rpkg"
             "${KIT_DIR}/c11-chip8.rpkg"
             "${KIT_DIR}/wasm-synth.rpkg"
             "${KIT_DIR}/wasm-rust-notes.rpkg"
