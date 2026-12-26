@@ -1,26 +1,26 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# RusticOS v3.0 Bare-Metal Deployment & Hardware Guide
+# RusticOS v4.0 Bare-Metal Deployment & Hardware Guide
 
-This guide covers generating, verifying, flashing, and booting **RusticOS v3.0** on 64-bit `x86_64` UEFI PCs and laptops (as well as virtual machines simulating bare-metal hardware, including nested-KVM Intel VT-x).
+This guide covers generating, verifying, flashing, and booting **RusticOS v4.0** on 64-bit `x86_64` UEFI PCs and laptops (as well as virtual machines simulating bare-metal hardware, including nested-KVM Intel VT-x + VT-d IOMMU).
 
 ---
 
-## 1. Building and Verifying the Reproducible v3.0 Release Kit
+## 1. Building and Verifying the Reproducible v4.0 Release Kit
 
 From a Linux build host with Rust (`1.98.1`, `x86_64-unknown-none`, `wasm32-wasip1`), `mtools`, `dosfstools`, and `xorriso` installed:
 
 ```bash
-python3 tools/boot.py release --version v3.0
-python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v3.0 --version 3.0.0
+python3 tools/boot.py release --version v4.0
+python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v4.0 --version 4.0.0
 ```
 
-This generates and independently verifies the UEFI media artifacts under `artifacts/release/v3.0/` (paired with the 8 Ed25519-signed `.rpkg` packages and signed repository index published in the official GitHub Release):
+This generates and independently verifies the UEFI media artifacts under `artifacts/release/v4.0/` (paired with the 8 Ed25519-signed `.rpkg` packages and signed repository index published in the official GitHub Release):
 
 | Artifact | Format | Purpose |
 | :--- | :--- | :--- |
-| `rustic-os-v3.0-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Live Desktop, self-hosting `/bin/rcc.elf`, and Non-Destructive Dual-Boot Graphical Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
-| `rustic-os-v3.0-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots), and 64 MiB `RusticFS` root |
+| `rustic-os-v4.0-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Live Desktop, `/lib/ld-rustic.so`, `/bin/std-smoke.elf`, self-hosting `/bin/rcc.elf` v2, `/bin/linux-run.elf`, `/bin/demo3d.elf`, offline `Q8_0` `ai.infer`, and Non-Destructive Dual-Boot Graphical Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
+| `rustic-os-v4.0-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots), and 64 MiB `RusticFS` root |
 | `*.rpkg` (8 signed packages) | Ed25519-signed `RUSTPKG1` | `rcc-toolchain`, `c11-chip8`, `wasm-synth`, `wasm-rust-notes`, `lua-5.4`, `sqlite3`, `quickjs`, and `rustic-doom3d` plus `index.sig` & `catalog.json` |
 | `SHA256SUMS` | GNU `sha256sum` manifest | Cryptographic integrity manifest covering every image, package, public key, and metadata file |
 | `release-manifest.json` | Structured build metadata | Commit SHA, byte sizes, ISO-9660/El-Torito verification, GPT CRC32, and packaged Ring-3 applications |
@@ -28,7 +28,7 @@ This generates and independently verifies the UEFI media artifacts under `artifa
 Verify checksums before flashing:
 
 ```bash
-cd artifacts/release/v3.0 && sha256sum -c SHA256SUMS
+cd artifacts/release/v4.0 && sha256sum -c SHA256SUMS
 ```
 
 ---
@@ -45,15 +45,15 @@ cd artifacts/release/v3.0 && sha256sum -c SHA256SUMS
 lsblk -o NAME,SIZE,MODEL,TRAN
 
 # Flash the Live Installer ISO (or raw GPT USB image)
-sudo dd if=artifacts/release/v3.0/rustic-os-v3.0-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
+sudo dd if=artifacts/release/v4.0/rustic-os-v4.0-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
 sync
 ```
 
 ### Windows (Rufus or BalenaEtcher)
 
-- **Rufus:** Select `rustic-os-v3.0-x86_64.iso` (or `.img`), choose **GPT / UEFI (non-CSM)**, and select **Write in DD Image mode** when prompted.
+- **Rufus:** Select `rustic-os-v4.0-x86_64.iso` (or `.img`), choose **GPT / UEFI (non-CSM)**, and select **Write in DD Image mode** when prompted.
 - **BalenaEtcher:** Select either `.iso` or `.img`, pick the target USB drive, and click **Flash**.
-- **Ventoy:** Copy `rustic-os-v3.0-x86_64.iso` directly onto the Ventoy data partition and choose it from the UEFI Ventoy boot menu.
+- **Ventoy:** Copy `rustic-os-v4.0-x86_64.iso` directly onto the Ventoy data partition and choose it from the UEFI Ventoy boot menu.
 
 ---
 
@@ -62,30 +62,29 @@ sync
 Before booting RusticOS on a physical PC or laptop, enter UEFI setup (`F2`, `F10`, `F12`, or `Del` at power-on) and confirm:
 
 1. **Boot Mode:** Pure **UEFI 64-bit** (Legacy/CSM is not required and should be disabled).
-2. **Secure Boot:** **Disabled** (RusticOS ships an unsigned open-source Limine UEFI loader and kernel).
+2. **Secure Boot:** **Disabled** (RusticOS `v4.0` ships an unsigned open-source Limine UEFI loader and kernel; `Shim`/MOK signing is tracked as a post-`v4.0` horizon).
 3. **Storage Controller Mode:** **AHCI** or **NVMe** (disable Intel RST / RAID / VMD mode if present on laptops so NVMe/SATA controllers expose standard PCIe BARs).
 4. **USB xHCI Handoff:** Enabled when available (`xhci-drv` also executes the xHCI 1.2 §7.1 `USBLEGSUP` BIOS-to-OS semaphore handoff automatically).
-5. **Virtualization (Optional, for VT-x/VT-d Driver Domain Wi-Fi):** Enable **Intel VT-x** and **Intel VT-d (IOMMU)** if using the isolated `driver-vm-srv` Wi-Fi/BT bridge.
+5. **Virtualization & IOMMU (Optional, for Driver Domain Wi-Fi/BT):** Enable **Intel VT-x + Intel VT-d** (or **AMD-V + AMD-Vi**) to run the isolated `driver-vm-srv` Linux `bzImage` driver micro-VM.
+6. **TPM 2.0 (Optional):** Enable firmware TPM (`fTPM` / `PTT` / discrete TPM 2.0 CRB/TIS) for TPM telemetry and PCR0 `/vault` sealing support.
 
 ---
 
-## 4. Supported Hardware Matrix (`v3.0`)
+## 4. Supported Hardware Matrix (`v4.0`)
 
-Every hardware driver in RusticOS runs **isolated in Ring-3 user space** under `#![forbid(unsafe_code)]` with capability-scoped MMIO/DMA/port grants and automatic supervisor watchdog recovery. Verification to date covers QEMU/OVMF/nested-KVM emulation (`x2APIC`, `VT-x`, `NVMe`, `AHCI`, `xHCI`, `e1000e`, `RTL8169`, `VirtIO-GPU`, `HDA`); physical bare-metal validation varies by motherboard firmware and can be captured directly via `HwDiag` USB export.
+Every hardware driver in RusticOS runs **isolated in Ring-3 user space** under `#![forbid(unsafe_code)]` with capability-scoped MMIO/DMA/port grants and automatic supervisor watchdog recovery. See [ROADMAP-V4.md](ROADMAP-V4.md#honest-v40-verification-matrix) for the explicit distinction between live QEMU/OVMF/nested-KVM verification and host-unit-tested / physical silicon paths.
 
 | Subsystem | Supported Hardware / Class Protocols | Ring-3 Driver / Service | Notes |
 | :--- | :--- | :--- | :--- |
-| **CPU & Interrupts** | 64-bit `x86_64` SMP with native **`x2APIC`** MSR mode + `xAPIC` fallback, Intel **VT-x** (`VMX` + EPT) & **VT-d** DMAR | `kernel` (`apic`, `vmx`, `iommu`) | Automatic `x2APIC` activation when advertised in CPUID; per-CPU idle `HLT` + KASLR |
-| **Display** | Any UEFI GOP framebuffer (up to `1920x1200@32bpp`), dynamic `VirtIO-GPU` (`1280x800` / `1920x1080`) + VSync + `VirGL` 3D command base | `compositor`, `virtio-gpu-drv` | Scrollable early Ring-0 GOP boot/crash console hands off cleanly to Ring-3 compositor; live resolution switcher in `Settings` |
-| **Storage (NVMe)** | PCIe NVMe 1.x/2.x SSDs (`512B` and `4Kn` `4096B` LBA, multi-namespace `CNS=2`, hardware `CAP.TO` timeout scaling) | `nvme-drv` | Supports installing to non-zero namespace IDs and `4Kn` drives |
-| **Storage (SATA & USB)** | PCIe AHCI 1.x SATA controllers; USB 3.x xHCI Mass Storage (`BOT`/`SCSI`, FAT32 hotplug at `/mnt/usb`); VirtIO-blk 1.0 | `ahci-drv`, `xhci-drv`, `virtio-blk-drv` | Safe flush & unmount via taskbar `[USB]` or `eject /mnt/usb` |
-| **Networking (PCIe)** | Intel `e1000e` (`82574L`, `I219`, `I225`, `I226`), Realtek `RTL8168`/`RTL8169`/`RTL8125`/`RTL8125B` 2.5GbE, VirtIO-Net 1.0 | `e1000e-drv`, `rtl8169-drv`, `virtio-net-drv` | Dual-Stack IPv4/IPv6 SLAAC, DHCPv4, RFC 8484 DoH, HTTP/2 + HPACK, TLS 1.3 (`X25519`, `ECDSA P-256`, `RSA`) |
-| **Networking (USB)** | Generic `CDC-ECM`, `CDC-NCM` (`NTB16`/`NTB32`), MS-`RNDIS` 1.0, Realtek `RTL8152/8153/8156`, ASIX `AX88179/178A` | `xhci-drv` | Universal multi-config USB-Ethernet fallback when no supported PCIe NIC is present |
-| **Wi-Fi / Bluetooth (VT-x Driver Domain)** | Isolated Ring-3 micro-VM bridge over Ring-0 Intel VT-x (`VMX` + EPT) & VT-d IOMMU (`VM_ATTACH_PCI = 57`) | `driver-vm-srv`, `rbus-broker` | Exposes `net.wifi_{status,scan,connect,disconnect}` (`Settings` Tab 4 `Wi-Fi`, `wifi` CLI, `HwDiag` `8/8`) with sanitized `/etc/net/wifi.cfg` and zero GPL code in kernel |
+| **CPU, Memory & Virtualization** | 64-bit `x86_64` SMP up to **256 GiB** RAM (dynamic HHDM bitmap), 64 MiB kernel heap, **SMEP/SMAP/UMIP**, **XSAVE64/AVX**, native **`x2APIC`** + `xAPIC`, multi-DRHD **Intel VT-d** per-driver IOMMU (`DOMAIN_ID 2..=17`), AMD-Vi `IVRS` parser, **Intel VT-x** (VMRESUME/IRQ/Unrestricted Guest/`VM_MAP_PCI_BAR`) & **AMD-V** (`SVM`/`NPT`) | `kernel` (`apic`, `mm`, `vmx`, `svm`, `iommu`) | Verified live under nested-KVM Intel VT-x + Intel VT-d; AMD-V/AMD-Vi verified via host unit tests (awaiting physical AMD silicon validation) |
+| **Display & 3D Graphics** | UEFI GOP framebuffer (up to `1920x1200@32bpp`), dynamic `VirtIO-GPU` (`1280x800` / `1920x1080`) + VSync + Gallium `VirGL` 3D pipeline (with honest 2D fallback), zero-copy VMO surfaces, HiDPI (`100|150|200%`), multi-monitor (`Primary-0` + `Virtual-1`), `SemanticTree` Accessibility suite | `compositor`, `virtio-gpu-drv`, `demo3d` | Scrollable early Ring-0 GOP boot/crash console hands off cleanly to Ring-3 compositor; live resolution, HiDPI, multi-monitor, and a11y controls |
+| **Storage (NVMe & SATA & USB)** | PCIe NVMe 1.x/2.x SSDs (`512B`/`4Kn`, multi-NS, `CAP.TO`, `DSM`/TRIM), PCIe AHCI 1.x (`TRIM`), USB 3.x xHCI Mass Storage (`BOT`/`SCSI`, FAT32 hotplug at `/mnt/usb`), VirtIO-blk 1.0 | `nvme-drv`, `ahci-drv`, `xhci-drv`, `virtio-blk-drv` | `RusticFS` 1 MiB LRU cache, symlinks/hardlinks, file-backed `mmap`, safe USB flush & unmount via `eject /mnt/usb` |
+| **Networking (PCIe & USB)** | Intel `e1000e` (`82574L`, `I219`, `I225`, `I226`), Realtek `RTL8168`/`RTL8169`/`RTL8125`/`RTL8125B` 2.5GbE, VirtIO-Net 1.0; USB `CDC-ECM`, `CDC-NCM`, `RNDIS`, `RTL8152/8153/8156`, `AX88179/178A` | `e1000e-drv`, `rtl8169-drv`, `virtio-net-drv`, `xhci-drv`, `net-srv` | Dual-Stack IPv4/IPv6 SLAAC, DHCPv4, RFC 8484 DoH, HTTP/2 + HPACK, TLS 1.3 (`X25519`, `ECDSA P-256`, `RSA`) |
+| **Wi-Fi / Bluetooth (Driver Micro-VM)** | Isolated Ring-3 **Linux `bzImage` + OASIS VirtIO 1.2 MMIO** (`virtio-net`/`virtio-console`) micro-VM with bidirectional L2 Wi-Fi bridge & Bluetooth 5.x H4 HCI codec (`hci-standby` when no BT controller attached) | `driver-vm-srv`, `rbus-broker` | Exposes `net.wifi_*` & `bt.*` (`Settings` Wi-Fi/BT tab, `wifi`/`bt` CLI, `HwDiag` `8/8`) with zero GPL code in kernel |
 | **Input (USB, I2C-HID & PS/2)** | xHCI USB HID (Boot + full Report Descriptor parser), **I2C-HID touchpads** (Intel LPSS / AMD DesignWare + ACPI `PNP0C50`), i8042 PS/2 (`US`/`ISO-ES` + IntelliMouse wheel) | `xhci-drv`, `i2c-hid-drv`, `ps2-drv`, `virtio-input-drv` | Modular Ring-3 input isolation with zero kernel input drivers |
-| **Audio** | Intel HDA, **USB Audio Class 1.0 (`UAC 1.0`)**, VirtIO-Snd | `hda-drv`, `xhci-drv`, `virtio-snd-drv` | 4-channel 48 kHz stereo `S16_LE` PCM VMO mixer + pure-Rust `.wav` decoder |
-| **Power & Thermal** | ACPI `FADT`/`ECDT`/`DSDT`/`SSDT` EC battery (`_BIF`/`_BST`), backlight, thermal + Intel CPU DTS MSR + ACPI `\_S5` Shutdown & Reset | `kernel`, `supervisor`, `hwdiag` | Live Taskbar AC/Battery + temperature indicator, `power` CLI, and `HwDiag` **8/8** self-test |
-| **Self-Hosting Toolchain** | Native Ring-3 C-to-x86_64-ELF64 compiler (`/bin/rcc.elf`) + freestanding `rustic-libc` v3 + `rustic-std-pal` v2 (`PAL_ABI_VERSION = 2`) | `rcc`, `shell` (`cc` / `rcc`) | Compiles C source directly into strict `W^X` ELF64 binaries inside RusticOS Ring 3 over least-privilege `RBus` VFS grants |
+| **Audio (Full-Duplex Playback & Capture)** | Intel HDA, USB Audio Class 1.0 (`UAC 1.0`), VirtIO-Snd (`QUEUE_TX` + `QUEUE_RX` capture ring) | `hda-drv`, `xhci-drv`, `virtio-snd-drv` | 4-channel 48 kHz stereo `S16_LE` PCM VMO playback + capability-gated `audio_capture` recording (`audio capture ...`) |
+| **Power, ACPI AML & TPM 2.0** | Pure-Rust **ACPI 6.5 AML bytecode interpreter**, EC battery/backlight/thermal, CPU HWP/P-state & S3 modes, ACPI `\_S5` Shutdown/Reset, **TPM 2.0 CRB/TIS** driver & PCR0 `/vault` sealing | `kernel`, `supervisor`, `hwdiag` | `power` & `tpm` CLI, live taskbar AC/Battery indicator, and `HwDiag` **8/8** self-test |
+| **Runtime, Toolchains, Web & Offline AI** | Dynamic linker `/lib/ld-rustic.so`, `rustic-std` PAL v3 + `pthreads`, typed self-hosted `/bin/rcc.elf` v2, Ring-3 static-PIE Linux binary sandbox (`/bin/linux-run.elf`), `RusticBrowser v9` (`Canvas2D`/CSSv9/timers), on-device quantized `Q8_0` local AI (`ai.infer`) | `ld-rustic`, `rcc`, `linux-compat`, `browser-tab`, `rbus-broker`, `assistant` | Works 100% offline with zero external network or AI API dependencies |
 
 ---
 
@@ -96,26 +95,36 @@ Every hardware driver in RusticOS runs **isolated in Ring-3 user space** under `
 3. Configure **Internet & Net** (DHCP + Public HTTPS, Static IPv4 + Custom DNS, or Offline Default-Deny).
 4. In **Target Disk & Partitioning**, choose:
    - **Erase Disk & Install:** Formats the target NVMe or AHCI disk with a fresh dual-slot A/B GPT layout (`FAT32 ESP` + `RusticFS`).
-   - **Dual-Boot Alongside Existing OS (`M70`):** Inspects existing GPT partitions, preserves every existing Windows/Linux/Data partition byte-for-byte, installs RusticOS into unallocated free space, and installs Limine onto the shared ESP at `/EFI/RusticOS/BOOTX64.EFI`.
+   - **Dual-Boot Alongside Existing OS:** Inspects existing GPT partitions, preserves every existing Windows/Linux/Data partition byte-for-byte, installs RusticOS into unallocated free space, and installs Limine onto the shared ESP at `/EFI/RusticOS/BOOTX64.EFI`.
 5. Configure hostname, user credentials, and optional ChaCha20-Poly1305 encrypted `/vault`, then click **Install**.
 6. After reaching **100%**, click **Power Off**, remove the USB stick, and select RusticOS in your UEFI boot menu.
 
-Post-install, manage wired networking, Wi-Fi Driver Domain, and native compilation right from `Settings` or Terminal:
+Post-install, exercise core `v4.0` subsystems right from `Settings` or Terminal:
 
 ```text
-net info
+power
+tpm
 wifi status
-wifi scan
-wifi connect RusticOS-VTx-Bridge <passphrase>
-cc /work/hello.c -o /work/hello.elf
-exec /work/hello.elf
+bt status
+exec /bin/std-smoke.elf
+cc /work/hello.c -o /work/hello.elf && exec /work/hello.elf
+audio capture info
+ui monitors
+ui scale 150
+ui a11y screen_reader=1
+ai info
+ai infer create a cow mission to audit /work
+demo3d /bin/demo3d.elf bg=1
 ```
 
 ---
 
-## 6. Bare-Metal Diagnostics & Recovery
+## 6. Bare-Metal `v4.0` Certification Checklist & Recovery
 
-- **Scrollable Early Boot & Fatal Crash Console (`M69`):** During UEFI startup before the desktop compositor maps the framebuffer, kernel boot milestones (`x2APIC`, `SMP`, `ACPI`, `PCIe`, `VT-x`, `VFS`) scroll directly on the GOP display; on an unrecoverable Ring-0 fault without a serial cable, RusticOS paints a high-contrast crimson diagnostic screen with the panic reason and CPU registers.
-- **1-Click USB Hardware Diagnostic Export (`HwDiag` `8/8`):** Insert a FAT32 USB drive, open **Hardware Diagnostics (`HwDiag`)**, verify all 8 subsystems (`Storage`, `Network`, `Audio`, `Input`, `Display`, `ACPI/Power`, `USB/Storage`, `DriverVmDiag`), and click **Export USB Report** to save `/mnt/usb/rustic-hw-report.txt` for offline inspection or issue reporting.
-- **Ring-3 Driver Auto-Recovery:** If an audio (`hda-drv` / `virtio-snd-drv`) or network (`e1000e-drv` / `rtl8169-drv` / `virtio-net-drv` / `net-srv`) driver crashes, `supervisor` reclaims its handles, respawns a fresh Ring-3 driver, hot-reattaches it to `rbus-broker`, and posts a `"Driver Recovered"` desktop notification without crashing the desktop (`driver restart <audio|net>`).
-- **Live Capability Audit & Revocation:** Open **Live `RBus` Inspector** or **Agent Guard (`[Guard]`) → Audit/Grants** to inspect every Ring-3 process's active `RBus` capabilities and revoke a process's authority in one click while monitoring `/var/audit.log` live.
+When testing RusticOS `v4.0` on a new physical PC or laptop (to contribute to the post-`v4.0` physical HCL):
+
+1. **Early Boot & Crash Console:** Confirm Limine loads the kernel and the scrollable Ring-0 UEFI GOP console hands off cleanly to the Ring-3 desktop without crimson fatal panic screens.
+2. **Hardware Diagnostics (`HwDiag` `8/8`) + USB Export:** Insert a FAT32 USB flash drive, open **Hardware Diagnostics (`HwDiag`)**, check all 8 subsystems (`Storage`, `Network`, `Audio`, `Input`, `Display`, `ACPI/Power`, `USB/Storage`, `DriverVmDiag`), and click **Export USB Report** (`/mnt/usb/rustic-hw-report.txt`).
+3. **Power, TPM & Virtualization Telemetry:** Run `power`, `tpm`, `wifi status`, and `bt status` in Terminal to record physical ACPI AML objects, TPM 2.0 CRB/TIS detection, and Intel VT-x/VT-d or AMD-V/AMD-Vi status.
+4. **Driver Fault Auto-Recovery:** Verify `driver restart audio` and `driver restart net` recover cleanly via `supervisor` without crashing the desktop.
+5. **Live Capability Audit & Revocation:** Open **Live `RBus` Inspector** or **Agent Guard (`[Guard]`) → Audit/Grants** to inspect active grants across all 19 `RBus` services and verify `/var/audit.log` recording.

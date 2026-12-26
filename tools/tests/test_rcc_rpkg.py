@@ -22,7 +22,7 @@ class RccToolchainPackageTests(unittest.TestCase):
             self.skipTest("no host C compiler available for c11-smoke.elf")
 
         with tempfile.TemporaryDirectory(prefix="rustic-test-rcc-pkg-") as tmp:
-            rpkg, pub = build_rcc_rpkg.build_rcc_rpkg(Path(tmp), version="3.0.0")
+            rpkg, pub = build_rcc_rpkg.build_rcc_rpkg(Path(tmp), version="4.0.0")
             self.assertTrue(rpkg.is_file())
             self.assertTrue(pub.is_file())
             self.assertGreater(rpkg.stat().st_size, 4096)

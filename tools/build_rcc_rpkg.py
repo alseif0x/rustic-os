@@ -42,7 +42,7 @@ int main(void) {
 
 def build_rcc_rpkg(
     out_dir: Path | None = None,
-    version: str = "3.0.0",
+    version: str = "4.0.0",
     seed_hex: str = DEFAULT_SEED_HEX,
 ) -> tuple[Path, Path]:
     """Build `/bin/rcc.elf`, `/bin/c11-smoke.elf`, and sign `rcc-toolchain.rpkg`."""
@@ -102,7 +102,7 @@ def build_rcc_rpkg(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=ROOT / "target/packages")
-    parser.add_argument("--version", default="3.0.0")
+    parser.add_argument("--version", default="4.0.0")
     parser.add_argument("--seed-hex", default=DEFAULT_SEED_HEX)
     args = parser.parse_args()
     rpkg, pub = build_rcc_rpkg(args.out_dir, args.version, args.seed_hex)
