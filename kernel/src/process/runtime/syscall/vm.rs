@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Ring-3 Intel VT-x hypervisor capability syscalls (`52..=56`, `M71`).
+//! Ring-3 Intel VT-x / AMD-V hypervisor capability syscalls (`52..=57`, `59`, `M71`/`M78`).
 //!
 //! Enforces the calling process's `allow_device` capability gate, pins VMO guest RAM
-//! frames in `VmoTable`, populates 4-level EPT entries in `arch::vmx::ept`, and runs
-//! bounded vCPU slices via `arch::vmx::run_vcpu` with zero frame leaks.
+//! frames in `VmoTable`, populates 4-level EPT/NPT entries (including UC PCIe MMIO BARs),
+//! and runs persistent `VMRESUME` / `VMRUN` vCPU slices with zero frame leaks.
 
 use super::super::record::Process;
 use crate::arch::{
     iommu,
     memory::{Memory, UserSpace},
-    vmx,
+    svm, vmx,
 };
 use rustic_abi::runtime::Error;
 use rustic_abi::vm as abi;
 use rustic_kernel::{hw::HwTable, memory::vmo::VmoTable, vm::VmTable};
+
+/// Maximum contiguous MMIO pages mapped per `VM_MAP_PCI_BAR` call (16 MiB).
+const MAX_PCI_BAR_EPT_PAGES: u64 = 4096;
 
 pub(in super::super) fn dispatch(
     number: u64,
@@ -36,6 +39,7 @@ pub(in super::super) fn dispatch(
         abi::VM_RUN => vm_run(args, owner, space, vms, memory),
         abi::VM_DESTROY => vm_destroy(args, owner, vmos, vms, memory),
         abi::VM_ATTACH_PCI => vm_attach_pci(args, owner, hw, vms, memory),
+        abi::VM_MAP_PCI_BAR => vm_map_pci_bar(args, owner, hw, vms, memory),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -45,7 +49,7 @@ fn vm_caps(args: [u64; 3]) -> Result<u64, Error> {
     if args != [0, 0, 0] {
         return Err(Error::Invalid);
     }
-    Ok(vmx::caps_bitmask())
+    Ok(vmx::caps_bitmask() | svm::caps_bitmask())
 }
 
 fn vm_create(
@@ -57,9 +61,13 @@ fn vm_create(
     if args != [0, 0, 0] {
         return Err(Error::Invalid);
     }
-    if !vmx::is_supported() {
+    let is_svm = if vmx::is_supported() {
+        false
+    } else if svm::is_supported() {
+        true
+    } else {
         return Err(Error::NotFound);
-    }
+    };
     vms.can_create().map_err(Error::from)?;
 
     let vmxon_phys = memory.alloc_zeroed_frame().map_err(|_| Error::Full)?;
@@ -79,7 +87,7 @@ fn vm_create(
         }
     };
 
-    match vms.register(owner, vmxon_phys, vmcs_phys, ept_root_phys) {
+    match vms.register_with_backend(owner, vmxon_phys, vmcs_phys, ept_root_phys, is_svm) {
         Ok(handle) => Ok(handle),
         Err(err) => {
             memory.free_frame(ept_root_phys);
@@ -116,17 +124,27 @@ fn vm_map_ept(
 
     let caps = vmx::regs::probe_caps();
     let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
-    if vmx::ept::map_ept_pages(
-        memory,
-        vm.ept_root_phys,
-        &mut vm.ept_table_frames,
-        gpa_base,
-        &host_frames,
-        rights,
-        caps.ept_wb,
-    )
-    .is_err()
-    {
+    let map_res = if vm.is_svm {
+        svm::npt::map_npt_pages(
+            memory,
+            vm.ept_root_phys,
+            &mut vm.ept_table_frames,
+            gpa_base,
+            &host_frames,
+            rights,
+        )
+    } else {
+        vmx::ept::map_ept_pages(
+            memory,
+            vm.ept_root_phys,
+            &mut vm.ept_table_frames,
+            gpa_base,
+            &host_frames,
+            rights,
+            caps.ept_wb,
+        )
+    };
+    if map_res.is_err() {
         if let Some(freed) = vmos.unpin_frames_for_ept(vmo_id) {
             memory.release_vmo_frames(&freed);
         }
@@ -134,10 +152,59 @@ fn vm_map_ept(
     }
 
     vm.pinned_vmos.push(vmo_id);
+    vm.ept_dirty = true;
     vm.mapped_guest_pages = vm
         .mapped_guest_pages
         .saturating_add(host_frames.len() as u64);
     Ok(0)
+}
+
+fn vm_map_pci_bar(
+    args: [u64; 3],
+    owner: u64,
+    hw: &HwTable,
+    vms: &mut VmTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [vm_handle, packed_gpa_bar, pci_dev_handle] = args;
+    let (gpa_base, bar_index) = abi::unpack_pci_bar_gpa(packed_gpa_bar).ok_or(Error::Invalid)?;
+    let dev_info = hw.device_info(owner, pci_dev_handle).map_err(Error::from)?;
+    let bar = dev_info.bars[usize::from(bar_index)];
+    if !bar.is_mmio() || bar.address == 0 || (bar.address & 0xFFF) != 0 {
+        return Err(Error::Invalid);
+    }
+    let pages = bar.size.div_ceil(4096);
+    if pages == 0 || pages > MAX_PCI_BAR_EPT_PAGES {
+        return Err(Error::Size);
+    }
+    VmTable::validate_guest_range(gpa_base, pages).map_err(Error::from)?;
+
+    let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    let map_res = if vm.is_svm {
+        svm::npt::map_npt_mmio_pages(
+            memory,
+            vm.ept_root_phys,
+            &mut vm.ept_table_frames,
+            gpa_base,
+            bar.address,
+            pages,
+        )
+    } else {
+        vmx::ept::map_ept_mmio_pages(
+            memory,
+            vm.ept_root_phys,
+            &mut vm.ept_table_frames,
+            gpa_base,
+            bar.address,
+            pages,
+        )
+    };
+    if map_res.is_err() {
+        return Err(Error::Full);
+    }
+    vm.ept_dirty = true;
+    vm.mapped_guest_pages = vm.mapped_guest_pages.saturating_add(pages);
+    Ok(pages * 4096)
 }
 
 fn vm_run(
@@ -151,22 +218,41 @@ fn vm_run(
     if state_len != abi::VmVcpuState::ENCODED_LEN as u64 {
         return Err(Error::Size);
     }
-    let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
-    let (vmxon_phys, vmcs_phys, ept_root_phys) = (vm.vmxon_phys, vm.vmcs_phys, vm.ept_root_phys);
-
     let mut wire = [0u8; abi::VmVcpuState::ENCODED_LEN];
     memory
         .copy_from_user(space, state_va, &mut wire)
         .map_err(|_| Error::Address)?;
     let mut state = abi::VmVcpuState::decode(&wire)?;
 
-    let exit_reason = vmx::run_vcpu(
-        memory.hhdm(),
-        vmxon_phys,
-        vmcs_phys,
-        ept_root_phys,
-        &mut state,
-    );
+    let hhdm = memory.hhdm();
+    let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    let exit_reason = if vm.is_svm {
+        svm::run_vcpu(
+            hhdm,
+            vm.vmxon_phys,
+            vm.vmcs_phys,
+            vm.ept_root_phys,
+            &mut vm.ept_dirty,
+            &mut state,
+        )
+    } else {
+        let mut ctx = vmx::VmxRunState {
+            vmxon_phys: vm.vmxon_phys,
+            vmcs_phys: vm.vmcs_phys,
+            ept_root_phys: vm.ept_root_phys,
+            launched: vm.vmcs_launched,
+            cpu: vm.vmcs_cpu,
+            ept_dirty: vm.ept_dirty,
+            vmresume_count: vm.vmresume_count,
+        };
+        let reason = vmx::run_vcpu_state(hhdm, &mut ctx, &mut state);
+        vm.vmcs_launched = ctx.launched;
+        vm.vmcs_cpu = ctx.cpu;
+        vm.ept_dirty = ctx.ept_dirty;
+        vm.vmresume_count = ctx.vmresume_count;
+        reason
+    };
+
     let updated = state.encode();
     memory
         .copy_to_user(space, state_va, &updated)
@@ -232,6 +318,10 @@ pub(in super::super) fn reclaim_vm_teardown(
     // so hardware DMA stops before EPT page tables or guest VMO frames are released.
     for (bus, device, function) in teardown.detached_pci_bdfs {
         iommu::detach_device_to_host_domain(memory, bus, device, function);
+    }
+    // Clear any persistent hardware VMCS state on owning/remote CPUs BEFORE freeing frames.
+    for (vmcs_phys, launched_cpu) in teardown.launched_vmcs {
+        vmx::teardown_vmcs(vmcs_phys, launched_cpu);
     }
     for frame in teardown.frames {
         memory.free_frame(frame);

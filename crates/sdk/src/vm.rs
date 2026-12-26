@@ -10,11 +10,13 @@ use crate::vmo::Vmo;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use rustic_abi::runtime::Error;
 pub use rustic_abi::vm::{
-    CAP_EPT, CAP_IOMMU, CAP_UNRESTRICTED_GUEST, CAP_VMX, CAP_VPID, EPT_EXEC, EPT_READ, EPT_RWX,
-    EPT_WRITE, EXIT_CPUID, EXIT_CR_ACCESS, EXIT_ENTRY_FAILED, EXIT_EPT_MISCONFIG,
-    EXIT_EPT_VIOLATION, EXIT_EXCEPTION_OR_NMI, EXIT_EXTERNAL_INTERRUPT, EXIT_HLT, EXIT_IO,
-    EXIT_MSR_READ, EXIT_MSR_WRITE, EXIT_PREEMPTION_TIMER, EXIT_TRIPLE_FAULT, EXIT_VMCALL,
-    VmVcpuState, pack_ept_gpa,
+    CAP_EPT, CAP_IOMMU, CAP_IRQ_INJECT, CAP_NPT, CAP_SVM, CAP_UNRESTRICTED_GUEST, CAP_VMRESUME,
+    CAP_VMX, CAP_VPID, EPT_EXEC, EPT_READ, EPT_RWX, EPT_WRITE, EXIT_CPUID, EXIT_CR_ACCESS,
+    EXIT_ENTRY_FAILED, EXIT_EPT_MISCONFIG, EXIT_EPT_VIOLATION, EXIT_EXCEPTION_OR_NMI,
+    EXIT_EXTERNAL_INTERRUPT, EXIT_HLT, EXIT_INTERRUPT_WINDOW, EXIT_IO, EXIT_MSR_READ,
+    EXIT_MSR_WRITE, EXIT_NMI_WINDOW, EXIT_PREEMPTION_TIMER, EXIT_TRIPLE_FAULT, EXIT_VMCALL,
+    EXIT_XSETBV, VCPU_FLAG_IRQ_WINDOW, VCPU_FLAG_RESUMED, VCPU_FLAG_SYNC_SREGS,
+    VCPU_FLAG_UNRESTRICTED_GUEST, VmVcpuState, pack_ept_gpa, pack_pci_bar_gpa,
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -113,6 +115,27 @@ impl Vm {
             )
         })?;
         Ok(())
+    }
+
+    /// Maps all 4 KiB pages of `pci_dev_handle`'s memory BAR `bar_index` (`0..6`) into this VM's
+    /// EPT/NPT at `guest_phys_addr` as Uncacheable MMIO (`VM_MAP_PCI_BAR = 59`). Returns mapped bytes.
+    pub fn map_pci_bar(
+        &self,
+        guest_phys_addr: u64,
+        bar_index: u8,
+        pci_dev_handle: u64,
+    ) -> Result<u64, Error> {
+        let packed = pack_pci_bar_gpa(guest_phys_addr, bar_index).ok_or(Error::Invalid)?;
+        // SAFETY: `VM_MAP_PCI_BAR` passes integer handles & packed GPA/BAR only; kernel verifies
+        // caller owns both `vm_handle` and `pci_dev_handle` and enforces MMIO BAR bounds.
+        Error::decode(unsafe {
+            crate::arch::call(
+                rustic_abi::vm::VM_MAP_PCI_BAR,
+                self.handle,
+                packed,
+                pci_dev_handle,
+            )
+        })
     }
 
     /// Runs the vCPU until its next hardware VM-Exit, updating `state` in place and returning

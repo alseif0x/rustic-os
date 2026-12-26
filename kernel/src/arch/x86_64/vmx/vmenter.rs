@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Narrow `unsafe` Intel VT-x instruction wrappers and `VMLAUNCH` / VM-Exit assembly trampoline.
+//! Narrow `unsafe` Intel VT-x instruction wrappers and `VMLAUNCH`/`VMRESUME` / VM-Exit trampoline.
 
 use core::arch::global_asm;
 
-/// Guest general-purpose register save/restore block shared with `rustic_vmx_launch_trampoline`.
+/// Guest general-purpose register save/restore block shared with `rustic_vmx_enter_trampoline`.
 ///
 /// Field order and offsets (`0..=112`) are fixed ABI with the assembly block below.
 #[repr(C)]
@@ -28,9 +28,9 @@ pub(super) struct GuestGprs {
 
 global_asm!(
     ".pushsection .text.rustic_vmx, \"ax\", @progbits",
-    ".global rustic_vmx_launch_trampoline",
-    ".type rustic_vmx_launch_trampoline, @function",
-    "rustic_vmx_launch_trampoline:",
+    ".global rustic_vmx_enter_trampoline",
+    ".type rustic_vmx_enter_trampoline, @function",
+    "rustic_vmx_enter_trampoline:",
     "push rbx",
     "push rbp",
     "push r12",
@@ -38,14 +38,17 @@ global_asm!(
     "push r14",
     "push r15",
     "push rdi",
-    // Program HOST_RSP (0x6C14) = current rsp (pointing to saved `regs` pointer)
+    // Program HOST_RSP (0x6C14) = current rsp (pointing to saved `regs` pointer; 16-byte aligned)
     "mov rcx, 0x6C14",
     "vmwrite rcx, rsp",
     // Program HOST_RIP (0x6C16) = label 2f
     "mov rcx, 0x6C16",
     "lea rdx, [rip + 2f]",
     "vmwrite rcx, rdx",
-    // Load all 15 guest GPRs from GuestGprs (`rdi`), loading guest `rax` last
+    // Inspect `resume` (`rsi`) BEFORE loading guest GPRs (which overwrites `rsi`).
+    "test rsi, rsi",
+    "jnz 4f",
+    // Cold VMLAUNCH path: load all 15 guest GPRs from GuestGprs (`rdi`), `rax` last
     "mov rax, rdi",
     "mov rbx, [rax + 8]",
     "mov rcx, [rax + 16]",
@@ -64,6 +67,28 @@ global_asm!(
     "mov rax, [rax + 0]",
     "vmlaunch",
     // VMLAUNCH failed (CF=1 or ZF=1): return 0 so Rust reads VM_INSTRUCTION_ERROR
+    "xor eax, eax",
+    "jmp 3f",
+    "4:",
+    // Warm VMRESUME path: load all 15 guest GPRs from GuestGprs (`rdi`), `rax` last
+    "mov rax, rdi",
+    "mov rbx, [rax + 8]",
+    "mov rcx, [rax + 16]",
+    "mov rdx, [rax + 24]",
+    "mov rsi, [rax + 32]",
+    "mov rdi, [rax + 40]",
+    "mov rbp, [rax + 48]",
+    "mov r8,  [rax + 56]",
+    "mov r9,  [rax + 64]",
+    "mov r10, [rax + 72]",
+    "mov r11, [rax + 80]",
+    "mov r12, [rax + 88]",
+    "mov r13, [rax + 96]",
+    "mov r14, [rax + 104]",
+    "mov r15, [rax + 112]",
+    "mov rax, [rax + 0]",
+    "vmresume",
+    // VMRESUME failed (CF=1 or ZF=1): return 0 so Rust reads VM_INSTRUCTION_ERROR
     "xor eax, eax",
     "jmp 3f",
     "2:",
@@ -100,7 +125,7 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    fn rustic_vmx_launch_trampoline(regs: *mut GuestGprs) -> u64;
+    fn rustic_vmx_enter_trampoline(regs: *mut GuestGprs, resume: u64) -> u64;
 }
 
 #[repr(C, packed)]
@@ -187,11 +212,6 @@ pub(super) unsafe fn vmxon(phys: u64) -> bool {
     ok == 0
 }
 
-pub(super) unsafe fn vmxoff() {
-    // SAFETY: Caller is in VMX root operation with IF=0 and active VMCS cleared.
-    unsafe { core::arch::asm!("vmxoff", options(nomem, nostack)) };
-}
-
 pub(super) unsafe fn vmclear(phys: u64) -> bool {
     let ok: u8;
     // SAFETY: Caller is in VMX root operation and `phys` is an owned 4 KiB VMCS frame.
@@ -252,7 +272,30 @@ pub(super) unsafe fn vmread(field: u64) -> u64 {
     value
 }
 
-pub(super) unsafe fn launch_guest(regs: &mut GuestGprs) -> bool {
+pub(super) unsafe fn invept(invept_type: u64, eptp: u64) -> bool {
+    #[repr(C, align(16))]
+    struct InveptDesc {
+        eptp: u64,
+        reserved: u64,
+    }
+    let desc = InveptDesc { eptp, reserved: 0 };
+    let ok: u8;
+    // SAFETY: Caller is in VMX root operation with IF=0 and verified INVEPT support
+    // via `IA32_VMX_EPT_VPID_CAP`; `desc` is a valid 16-byte stack descriptor.
+    unsafe {
+        core::arch::asm!(
+            "invept {ty}, [{desc}]",
+            "setna {ok}",
+            ty = in(reg) invept_type,
+            desc = in(reg) &desc,
+            ok = out(reg_byte) ok,
+            options(nostack),
+        );
+    }
+    ok == 0
+}
+
+pub(super) unsafe fn enter_guest(regs: &mut GuestGprs, resume: bool) -> bool {
     // SAFETY: Caller holds IF=0 with a fully configured VMCS and valid EPT hierarchy.
-    unsafe { rustic_vmx_launch_trampoline(regs as *mut GuestGprs) != 0 }
+    unsafe { rustic_vmx_enter_trampoline(regs as *mut GuestGprs, u64::from(resume)) != 0 }
 }

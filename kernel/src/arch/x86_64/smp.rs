@@ -27,6 +27,7 @@ const CPUID_7_ECX_UMIP: u32 = 1 << 2;
 const AP_WORK_ITERS: u64 = 1_024;
 const WAIT_TICKS: u64 = 200;
 const TLB_FLUSH_ALL: u64 = u64::MAX;
+const VMX_CLEAR_SENTINEL: u64 = u64::MAX - 1;
 
 static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
 static ONLINE_CPUS: AtomicUsize = AtomicUsize::new(1);
@@ -34,6 +35,7 @@ static CONCURRENT_WORK: AtomicU64 = AtomicU64::new(0);
 
 static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
 static SHOOTDOWN_ADDR: AtomicU64 = AtomicU64::new(TLB_FLUSH_ALL);
+static VMCLEAR_PHYS: AtomicU64 = AtomicU64::new(0);
 static AP_WORKER_FN: AtomicU64 = AtomicU64::new(0);
 static AP_ACTIVE_MASK: AtomicU64 = AtomicU64::new(0);
 static CPU_IDLE_MASK: AtomicU64 = AtomicU64::new(0);
@@ -303,9 +305,47 @@ pub(crate) fn tlb_shootdown(address: Option<u64>) -> u64 {
     acks
 }
 
-/// Execute the pending TLB invalidation requested by the current shootdown IPI.
+/// Broadcast a synchronous remote `VMCLEAR` shootdown IPI (`0xFE`) to all other online CPUs
+/// so any CPU caching `vmcs_phys` flushes and clears it before migration or frame teardown.
+pub(crate) fn vmclear_remote_cpus(vmcs_phys: u64) {
+    let remote = ONLINE_CPUS.load(Ordering::Acquire).saturating_sub(1);
+    if remote == 0 || vmcs_phys == 0 {
+        return;
+    }
+    while SHOOTDOWN_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    VMCLEAR_PHYS.store(vmcs_phys, Ordering::Release);
+    SHOOTDOWN_ADDR.store(VMX_CLEAR_SENTINEL, Ordering::Release);
+    let before = dispatch::SHOOTDOWN_ACKS.load(Ordering::Acquire);
+    let expected = before + remote as u64;
+    apic::broadcast_ipi_others(VECTOR_TLB_SHOOTDOWN);
+    let deadline = interrupts::ticks().saturating_add(WAIT_TICKS);
+    let mut spins = 0u32;
+    while dispatch::SHOOTDOWN_ACKS.load(Ordering::Acquire) < expected {
+        if interrupts::ticks() >= deadline || spins >= 10_000_000 {
+            break;
+        }
+        spins = spins.wrapping_add(1);
+        core::hint::spin_loop();
+    }
+    VMCLEAR_PHYS.store(0, Ordering::Release);
+    SHOOTDOWN_LOCK.store(false, Ordering::Release);
+}
+
+/// Execute the pending TLB invalidation or remote `VMCLEAR` requested by the current shootdown IPI.
 pub(crate) fn handle_tlb_shootdown_ipi() {
     let address = SHOOTDOWN_ADDR.load(Ordering::Acquire);
+    if address == VMX_CLEAR_SENTINEL {
+        let phys = VMCLEAR_PHYS.load(Ordering::Acquire);
+        if phys != 0 {
+            super::vmx::clear_if_loaded_on_current_cpu(phys);
+        }
+        return;
+    }
     if address == TLB_FLUSH_ALL {
         let cr3: u64;
         // SAFETY: Ring 0, IF=0; reloading the active CR3 flushes all non-global
