@@ -978,270 +978,333 @@ pub fn default_schema_registry() -> SchemaRegistry {
         actions: net_actions,
     });
 
+    let mut ui_actions = vec![
+        ActionDesc {
+            name: String::from("info"),
+            description: String::from(
+                "Query compositor resolution, GOP status, window count, and blits",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("windows"),
+            description: String::from("List open compositor windows in z-order"),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("open"),
+            description: String::from("Open a new top-most window owned by the caller PID"),
+            required_action: ActionMask::CREATE,
+            params: vec![
+                param("title", ParamType::Str, true, "Window title"),
+                param("x", ParamType::U64, true, "Desktop X origin in pixels"),
+                param("y", ParamType::U64, true, "Desktop Y origin in pixels"),
+                param("w", ParamType::U64, true, "Window width in pixels"),
+                param("h", ParamType::U64, true, "Window height in pixels"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("activate"),
+            description: String::from("Bring an open window to the front and mark it active"),
+            required_action: ActionMask::WRITE,
+            params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+        },
+        ActionDesc {
+            name: String::from("close"),
+            description: String::from("Close an open window (owner PID or admin only)"),
+            required_action: ActionMask::DELETE,
+            params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+        },
+        ActionDesc {
+            name: String::from("set_scene"),
+            description: String::from(
+                "Replace a window's semantic tree and optional draw command scene (owner PID or admin only)",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("window_id", ParamType::U64, true, "Target window ID"),
+                param("nodes", ParamType::Str, true, "List of semantic node maps"),
+                param(
+                    "cmds",
+                    ParamType::Str,
+                    false,
+                    "Optional list of draw command maps",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("tree"),
+            description: String::from("Inspect a window's semantic UI tree in deterministic order"),
+            required_action: ActionMask::READ,
+            params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+        },
+        ActionDesc {
+            name: String::from("action"),
+            description: String::from("Dispatch a semantic action to a window node"),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("window_id", ParamType::U64, true, "Target window ID"),
+                param(
+                    "node_id",
+                    ParamType::U64,
+                    true,
+                    "Target semantic node ID (0 for close)",
+                ),
+                param(
+                    "action",
+                    ParamType::Str,
+                    true,
+                    "Action name (click, set_value, submit, focus, close)",
+                ),
+                param("arg", ParamType::Str, false, "Optional action argument"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("poll_event"),
+            description: String::from(
+                "Pop the oldest queued action event for a window (owner PID or admin only)",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+        },
+        ActionDesc {
+            name: String::from("capture"),
+            description: String::from(
+                "Perform strictly bounded authorized visual capture for a window",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![
+                param("window_id", ParamType::U64, true, "Target window ID"),
+                param("auth_x", ParamType::U64, true, "Authorized rectangle X"),
+                param("auth_y", ParamType::U64, true, "Authorized rectangle Y"),
+                param("auth_w", ParamType::U64, true, "Authorized rectangle width"),
+                param(
+                    "auth_h",
+                    ParamType::U64,
+                    true,
+                    "Authorized rectangle height",
+                ),
+                param("x", ParamType::U64, true, "Requested capture X"),
+                param("y", ParamType::U64, true, "Requested capture Y"),
+                param("w", ParamType::U64, true, "Requested capture width"),
+                param("h", ParamType::U64, true, "Requested capture height"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("cursor"),
+            description: String::from(
+                "Query live pointer coordinates, button/visibility state, and VirtIO input counters",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("resize"),
+            description: String::from(
+                "Resize an open window and queue a resize event for its owner",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("window_id", ParamType::U64, true, "Target window ID"),
+                param(
+                    "w",
+                    ParamType::U64,
+                    true,
+                    "Requested window width in pixels",
+                ),
+                param(
+                    "h",
+                    ParamType::U64,
+                    true,
+                    "Requested window height in pixels",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("poll_launch"),
+            description: String::from(
+                "Pop the oldest queued taskbar launcher app request (admin only)",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("clipboard_set"),
+            description: String::from("Store UTF-8 text in the desktop clipboard"),
+            required_action: ActionMask::WRITE,
+            params: vec![param("text", ParamType::Str, true, "Clipboard UTF-8 text")],
+        },
+        ActionDesc {
+            name: String::from("clipboard_get"),
+            description: String::from("Read current UTF-8 text from the desktop clipboard"),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("present_surface"),
+            description: String::from(
+                "Present a VMO-backed offscreen little-endian 0xAARRGGBB pixel surface onto an owned window without replacing its semantic tree",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("window_id", ParamType::U64, true, "Target window ID"),
+                param("width", ParamType::U64, true, "Surface width in pixels"),
+                param("height", ParamType::U64, true, "Surface height in pixels"),
+                param(
+                    "stride",
+                    ParamType::U64,
+                    false,
+                    "Optional row stride in pixels (defaults to width)",
+                ),
+                param(
+                    "scale",
+                    ParamType::U64,
+                    false,
+                    "Optional integer pixel scale factor 1..=4 (defaults to 1)",
+                ),
+                param(
+                    "argb",
+                    ParamType::Bytes,
+                    true,
+                    "Little-endian 0xAARRGGBB pixel buffer bytes",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("keymap"),
+            description: String::from(
+                "Query or switch active desktop keyboard layout ('us' or 'es')",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![param(
+                "layout",
+                ParamType::Str,
+                false,
+                "Optional layout name: 'us' or 'es' (omit to query active layout)",
+            )],
+        },
+        ActionDesc {
+            name: String::from("theme"),
+            description: String::from(
+                "Switch or query desktop visual theme ('dark' or 'light'), persisted to /etc/settings.cfg",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![param(
+                "mode",
+                ParamType::Str,
+                false,
+                "Optional theme: 'dark' or 'light' (omit to query)",
+            )],
+        },
+        ActionDesc {
+            name: String::from("set_display_mode"),
+            description: String::from(
+                "Dynamically switch VirtIO-GPU desktop display resolution (e.g. 1280x800 or 1920x1080)",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param(
+                    "width",
+                    ParamType::U64,
+                    true,
+                    "Display width in pixels (640..=1920)",
+                ),
+                param(
+                    "height",
+                    ParamType::U64,
+                    true,
+                    "Display height in pixels (480..=1200)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("notify"),
+            description: String::from(
+                "Push an on-screen desktop toast notification (empty clears all)",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("title", ParamType::Str, false, "Notification title"),
+                param("body", ParamType::Str, false, "Notification body"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("status_bar"),
+            description: String::from(
+                "Admin: update right-side taskbar clock/user/vault status text",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param("text", ParamType::Str, true, "Status bar text"),
+                param(
+                    "volume",
+                    ParamType::U64,
+                    false,
+                    "Optional live volume 0..100",
+                ),
+                param(
+                    "year",
+                    ParamType::U64,
+                    false,
+                    "Optional local calendar year",
+                ),
+                param(
+                    "month",
+                    ParamType::U64,
+                    false,
+                    "Optional local calendar month",
+                ),
+                param("day", ParamType::U64, false, "Optional local calendar day"),
+                param(
+                    "ac_online",
+                    ParamType::Bool,
+                    false,
+                    "Optional AC mains online flag",
+                ),
+                param(
+                    "battery_present",
+                    ParamType::Bool,
+                    false,
+                    "Optional ACPI battery presence flag",
+                ),
+                param(
+                    "battery_pct",
+                    ParamType::U64,
+                    false,
+                    "Optional charge level 0..100",
+                ),
+                param(
+                    "temp_deci_c",
+                    ParamType::U64,
+                    false,
+                    "Optional thermal sensor reading in tenths of degrees C",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("screenshot"),
+            description: String::from(
+                "Capture the live desktop framebuffer to a standard PNG file in VFS",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![param(
+                "path",
+                ParamType::Str,
+                false,
+                "Optional destination PNG path (defaults to /home/<user>/Pictures/screenshot-N.png)",
+            )],
+        },
+    ];
+    ui_actions.extend(super::ui_a11y_ops::ui_a11y_action_descs());
     registry.register(ServiceDesc {
         name: String::from("ui"),
         version: String::from("0.1.0"),
         description: String::from(
             "Semantic-first desktop compositor, window scenes, actions, and bounded visual capture",
         ),
-        actions: vec![
-            ActionDesc {
-                name: String::from("info"),
-                description: String::from("Query compositor resolution, GOP status, window count, and blits"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("windows"),
-                description: String::from("List open compositor windows in z-order"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("open"),
-                description: String::from("Open a new top-most window owned by the caller PID"),
-                required_action: ActionMask::CREATE,
-                params: vec![
-                    param("title", ParamType::Str, true, "Window title"),
-                    param("x", ParamType::U64, true, "Desktop X origin in pixels"),
-                    param("y", ParamType::U64, true, "Desktop Y origin in pixels"),
-                    param("w", ParamType::U64, true, "Window width in pixels"),
-                    param("h", ParamType::U64, true, "Window height in pixels"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("activate"),
-                description: String::from("Bring an open window to the front and mark it active"),
-                required_action: ActionMask::WRITE,
-                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
-            },
-            ActionDesc {
-                name: String::from("close"),
-                description: String::from("Close an open window (owner PID or admin only)"),
-                required_action: ActionMask::DELETE,
-                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
-            },
-            ActionDesc {
-                name: String::from("set_scene"),
-                description: String::from(
-                    "Replace a window's semantic tree and optional draw command scene (owner PID or admin only)",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("window_id", ParamType::U64, true, "Target window ID"),
-                    param("nodes", ParamType::Str, true, "List of semantic node maps"),
-                    param(
-                        "cmds",
-                        ParamType::Str,
-                        false,
-                        "Optional list of draw command maps",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("tree"),
-                description: String::from("Inspect a window's semantic UI tree in deterministic order"),
-                required_action: ActionMask::READ,
-                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
-            },
-            ActionDesc {
-                name: String::from("action"),
-                description: String::from("Dispatch a semantic action to a window node"),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("window_id", ParamType::U64, true, "Target window ID"),
-                    param("node_id", ParamType::U64, true, "Target semantic node ID (0 for close)"),
-                    param("action", ParamType::Str, true, "Action name (click, set_value, submit, focus, close)"),
-                    param("arg", ParamType::Str, false, "Optional action argument"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("poll_event"),
-                description: String::from("Pop the oldest queued action event for a window (owner PID or admin only)"),
-                required_action: ActionMask::READ,
-                params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
-            },
-            ActionDesc {
-                name: String::from("capture"),
-                description: String::from("Perform strictly bounded authorized visual capture for a window"),
-                required_action: ActionMask::READ,
-                params: vec![
-                    param("window_id", ParamType::U64, true, "Target window ID"),
-                    param("auth_x", ParamType::U64, true, "Authorized rectangle X"),
-                    param("auth_y", ParamType::U64, true, "Authorized rectangle Y"),
-                    param("auth_w", ParamType::U64, true, "Authorized rectangle width"),
-                    param("auth_h", ParamType::U64, true, "Authorized rectangle height"),
-                    param("x", ParamType::U64, true, "Requested capture X"),
-                    param("y", ParamType::U64, true, "Requested capture Y"),
-                    param("w", ParamType::U64, true, "Requested capture width"),
-                    param("h", ParamType::U64, true, "Requested capture height"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("cursor"),
-                description: String::from(
-                    "Query live pointer coordinates, button/visibility state, and VirtIO input counters",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("resize"),
-                description: String::from(
-                    "Resize an open window and queue a resize event for its owner",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("window_id", ParamType::U64, true, "Target window ID"),
-                    param("w", ParamType::U64, true, "Requested window width in pixels"),
-                    param(
-                        "h",
-                        ParamType::U64,
-                        true,
-                        "Requested window height in pixels",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("poll_launch"),
-                description: String::from(
-                    "Pop the oldest queued taskbar launcher app request (admin only)",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("clipboard_set"),
-                description: String::from("Store UTF-8 text in the desktop clipboard"),
-                required_action: ActionMask::WRITE,
-                params: vec![param("text", ParamType::Str, true, "Clipboard UTF-8 text")],
-            },
-            ActionDesc {
-                name: String::from("clipboard_get"),
-                description: String::from("Read current UTF-8 text from the desktop clipboard"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("present_surface"),
-                description: String::from(
-                    "Present a VMO-backed offscreen little-endian 0xAARRGGBB pixel surface onto an owned window without replacing its semantic tree",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("window_id", ParamType::U64, true, "Target window ID"),
-                    param("width", ParamType::U64, true, "Surface width in pixels"),
-                    param("height", ParamType::U64, true, "Surface height in pixels"),
-                    param(
-                        "stride",
-                        ParamType::U64,
-                        false,
-                        "Optional row stride in pixels (defaults to width)",
-                    ),
-                    param(
-                        "scale",
-                        ParamType::U64,
-                        false,
-                        "Optional integer pixel scale factor 1..=4 (defaults to 1)",
-                    ),
-                    param(
-                        "argb",
-                        ParamType::Bytes,
-                        true,
-                        "Little-endian 0xAARRGGBB pixel buffer bytes",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("keymap"),
-                description: String::from(
-                    "Query or switch active desktop keyboard layout ('us' or 'es')",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![param(
-                    "layout",
-                    ParamType::Str,
-                    false,
-                    "Optional layout name: 'us' or 'es' (omit to query active layout)",
-                )],
-            },
-            ActionDesc {
-                name: String::from("theme"),
-                description: String::from(
-                    "Switch or query desktop visual theme ('dark' or 'light'), persisted to /etc/settings.cfg",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![param(
-                    "mode",
-                    ParamType::Str,
-                    false,
-                    "Optional theme: 'dark' or 'light' (omit to query)",
-                )],
-            },
-            ActionDesc {
-                name: String::from("set_display_mode"),
-                description: String::from(
-                    "Dynamically switch VirtIO-GPU desktop display resolution (e.g. 1280x800 or 1920x1080)",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("width", ParamType::U64, true, "Display width in pixels (640..=1920)"),
-                    param("height", ParamType::U64, true, "Display height in pixels (480..=1200)"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("notify"),
-                description: String::from(
-                    "Push an on-screen desktop toast notification (empty clears all)",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("title", ParamType::Str, false, "Notification title"),
-                    param("body", ParamType::Str, false, "Notification body"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("status_bar"),
-                description: String::from(
-                    "Admin: update right-side taskbar clock/user/vault status text",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param("text", ParamType::Str, true, "Status bar text"),
-                    param("volume", ParamType::U64, false, "Optional live volume 0..100"),
-                    param("year", ParamType::U64, false, "Optional local calendar year"),
-                    param("month", ParamType::U64, false, "Optional local calendar month"),
-                    param("day", ParamType::U64, false, "Optional local calendar day"),
-                    param("ac_online", ParamType::Bool, false, "Optional AC mains online flag"),
-                    param(
-                        "battery_present",
-                        ParamType::Bool,
-                        false,
-                        "Optional ACPI battery presence flag",
-                    ),
-                    param("battery_pct", ParamType::U64, false, "Optional charge level 0..100"),
-                    param(
-                        "temp_deci_c",
-                        ParamType::U64,
-                        false,
-                        "Optional thermal sensor reading in tenths of degrees C",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("screenshot"),
-                description: String::from(
-                    "Capture the live desktop framebuffer to a standard PNG file in VFS",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![param(
-                    "path",
-                    ParamType::Str,
-                    false,
-                    "Optional destination PNG path (defaults to /home/<user>/Pictures/screenshot-N.png)",
-                )],
-            },
-        ],
+        actions: ui_actions,
     });
 
     registry.register(ServiceDesc {
@@ -1278,186 +1341,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ],
     });
 
-    registry.register(ServiceDesc {
-        name: String::from("audio"),
-        version: String::from("0.1.0"),
-        description: String::from(
-            "Isolated Ring-3 VirtIO 1.0 Sound PCM playback and mixer service",
-        ),
-        actions: vec![
-            ActionDesc {
-                name: String::from("info"),
-                description: String::from(
-                    "Query active PCM output stream, volume, and playback counters",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("volume"),
-                description: String::from("Set or query master output volume percentage (0..=100)"),
-                required_action: ActionMask::WRITE,
-                params: vec![param(
-                    "level",
-                    ParamType::U64,
-                    false,
-                    "Volume level 0..=100 (omit to query current volume)",
-                )],
-            },
-            ActionDesc {
-                name: String::from("mute"),
-                description: String::from(
-                    "Mute, unmute, or toggle master output or one of the 4 mixer channels",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param(
-                        "muted",
-                        ParamType::Bool,
-                        false,
-                        "Explicit mute state (omit to toggle)",
-                    ),
-                    param(
-                        "channel",
-                        ParamType::U64,
-                        false,
-                        "Optional mixer channel index 0..=3 (omit for master mute)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("channel_volume"),
-                description: String::from(
-                    "Set or query per-channel mixer gain (0..=100) and optional label",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("channel", ParamType::U64, true, "Mixer channel index 0..=3"),
-                    param(
-                        "level",
-                        ParamType::U64,
-                        false,
-                        "Channel volume 0..=100 (omit to query)",
-                    ),
-                    param(
-                        "label",
-                        ParamType::Str,
-                        false,
-                        "Optional stream display label",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("mixer_info"),
-                description: String::from(
-                    "Inspect the 4-channel 48 kHz stereo PCM mixer state and counters",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("pcm_write"),
-                description: String::from(
-                    "Write 48 kHz 16-bit stereo S16_LE PCM bytes to a mixer channel and optionally mix/flush over shared VMO",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param(
-                        "pcm",
-                        ParamType::Bytes,
-                        true,
-                        "Raw 48 kHz stereo S16_LE PCM bytes (4-byte aligned, <=16 KiB)",
-                    ),
-                    param(
-                        "channel",
-                        ParamType::U64,
-                        false,
-                        "Mixer channel index 0..=3 (defaults to 0)",
-                    ),
-                    param(
-                        "flush",
-                        ParamType::Bool,
-                        false,
-                        "Mix and stream all queued channels immediately (defaults to true)",
-                    ),
-                    param(
-                        "label",
-                        ParamType::Str,
-                        false,
-                        "Optional stream label for mixer telemetry",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("mixer_flush"),
-                description: String::from(
-                    "Mix all queued mixer channels additively with saturating i16 clamping and stream over shared VMO",
-                ),
-                required_action: ActionMask::WRITE,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("tone"),
-                description: String::from(
-                    "Play a synthesized S16_LE PCM test tone on the output stream",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param(
-                        "freq_hz",
-                        ParamType::U64,
-                        false,
-                        "Tone frequency in Hz (60..=8000, defaults to 440)",
-                    ),
-                    param(
-                        "duration_ms",
-                        ParamType::U64,
-                        false,
-                        "Tone duration in milliseconds (10..=2000, defaults to 120)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("play_wav"),
-                description: String::from(
-                    "Decode a RIFF/WAVE PCM file from VFS and stream 48 kHz S16_LE audio over shared VMO",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![param(
-                    "path",
-                    ParamType::Str,
-                    true,
-                    "Absolute VFS path to an uncompressed PCM .wav file (caller requires VFS READ grant)",
-                )],
-            },
-            ActionDesc {
-                name: String::from("mix_wav"),
-                description: String::from(
-                    "Decode 1..=4 RIFF/WAVE PCM files from VFS, mix them simultaneously in 48 kHz stereo, and stream over shared VMO",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![param(
-                    "paths",
-                    ParamType::Str,
-                    true,
-                    "List (or comma-separated paths) of 1..=4 absolute VFS paths to uncompressed PCM .wav files",
-                )],
-            },
-            ActionDesc {
-                name: String::from("wav_info"),
-                description: String::from(
-                    "Inspect RIFF/WAVE PCM metadata (sample rate, channels, bit depth, duration) from VFS",
-                ),
-                required_action: ActionMask::READ,
-                params: vec![param(
-                    "path",
-                    ParamType::Str,
-                    true,
-                    "Absolute VFS path to a .wav file (caller requires VFS READ grant)",
-                )],
-            },
-        ],
-    });
+    registry.register(super::audio_capture_ops::audio_service_desc());
 
     register_m19_schemas(&mut registry);
     register_workflow_schema(&mut registry);

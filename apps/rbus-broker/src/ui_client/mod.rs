@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Abstract `compositor` backend trait and Ring-3 IPC + 128 KiB shared-VMO client for `rbus-broker`.
 
+pub mod ext;
+pub use ext::*;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -273,6 +276,67 @@ pub trait UiBackend {
             RBusError::Unsupported,
             "display_mode_unsupported",
         ))
+    }
+    fn a11y_status(&mut self) -> Result<UiA11yStatus, UiCallError> {
+        Ok(UiA11yStatus::default())
+    }
+    fn a11y_config(
+        &mut self,
+        _high_contrast: Option<bool>,
+        _screen_reader: Option<bool>,
+        _magnifier_pct: Option<u16>,
+        _focus_ring: Option<bool>,
+    ) -> Result<UiA11yStatus, UiCallError> {
+        Err(UiCallError::new(RBusError::Unsupported, "a11y_unsupported"))
+    }
+    fn a11y_log(&mut self, _limit: u32) -> Result<Vec<UiA11yEntry>, UiCallError> {
+        Ok(Vec::new())
+    }
+    fn focus_cycle(
+        &mut self,
+        _window_id: u32,
+        _reverse: bool,
+    ) -> Result<UiFocusResult, UiCallError> {
+        Err(UiCallError::new(
+            RBusError::Unsupported,
+            "focus_unsupported",
+        ))
+    }
+    fn monitors(
+        &mut self,
+        _secondary: Option<bool>,
+        _width: u32,
+        _height: u32,
+        _scale_pct: u16,
+    ) -> Result<Vec<UiMonitorDesc>, UiCallError> {
+        Ok(Vec::new())
+    }
+    fn set_scale(&mut self, _scale_pct: Option<u16>) -> Result<(u16, u64), UiCallError> {
+        Ok((100, 0))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn present_surface_zc(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        scale: u32,
+        argb_bytes: &[u8],
+    ) -> Result<(u64, u64), UiCallError> {
+        let blits = self.present_surface(
+            window_id,
+            caller_pid,
+            is_admin,
+            width,
+            height,
+            stride_pixels,
+            scale,
+            argb_bytes,
+        )?;
+        Ok((blits, 0))
     }
 }
 
@@ -600,13 +664,13 @@ fn write_node(out: &mut Vec<u8>, node: &UiNode) -> Result<(), UiCallError> {
     Ok(())
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    const fn new(buf: &'a [u8]) -> Self {
+    pub(super) const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
@@ -623,33 +687,33 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8, UiCallError> {
+    pub(super) fn read_u8(&mut self) -> Result<u8, UiCallError> {
         Ok(self.read_exact(1)?[0])
     }
 
-    fn read_u16(&mut self) -> Result<u16, UiCallError> {
+    pub(super) fn read_u16(&mut self) -> Result<u16, UiCallError> {
         let s = self.read_exact(2)?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
-    fn read_u32(&mut self) -> Result<u32, UiCallError> {
+    pub(super) fn read_u32(&mut self) -> Result<u32, UiCallError> {
         let s = self.read_exact(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    fn read_i32(&mut self) -> Result<i32, UiCallError> {
+    pub(super) fn read_i32(&mut self) -> Result<i32, UiCallError> {
         let s = self.read_exact(4)?;
         Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    fn read_u64(&mut self) -> Result<u64, UiCallError> {
+    pub(super) fn read_u64(&mut self) -> Result<u64, UiCallError> {
         let s = self.read_exact(8)?;
         Ok(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ]))
     }
 
-    fn read_str(&mut self, max_len: usize) -> Result<String, UiCallError> {
+    pub(super) fn read_str(&mut self, max_len: usize) -> Result<String, UiCallError> {
         let len = usize::from(self.read_u16()?);
         if len > max_len {
             return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
@@ -660,7 +724,7 @@ impl<'a> Reader<'a> {
         Ok(String::from(s))
     }
 
-    fn finish(self) -> Result<(), UiCallError> {
+    pub(super) fn finish(self) -> Result<(), UiCallError> {
         if self.pos != self.buf.len() {
             return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
         }

@@ -4,10 +4,12 @@
 //! and append-only audit logging persisted to `/var/audit.log`.
 
 mod audio_approval_ops;
+mod audio_capture_ops;
 mod bt_ops;
 mod net_ops;
 mod pkg_ops;
 mod schema;
+mod ui_a11y_ops;
 mod ui_ops;
 mod vfs_ops;
 mod wifi_ops;
@@ -858,6 +860,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "status_bar") => self.exec_ui_status_bar(req),
             ("ui", "screenshot") => self.exec_ui_screenshot(caller, req, tick),
             ("ui", "set_display_mode") => self.exec_ui_set_display_mode(req),
+            ("ui", "a11y_status") => self.exec_ui_a11y_status(),
+            ("ui", "a11y_config") => self.exec_ui_a11y_config(req),
+            ("ui", "a11y_log") => self.exec_ui_a11y_log(req),
+            ("ui", "focus_next") => self.exec_ui_focus_next(req),
+            ("ui", "monitors") => self.exec_ui_monitors(req),
+            ("ui", "set_scale") => self.exec_ui_set_scale(req),
             ("keyring", "set") => self.exec_keyring_set(req),
             ("keyring", "get") => self.exec_keyring_get(req),
             ("keyring", "list") => self.exec_keyring_list(req),
@@ -908,6 +916,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("audio", "play_wav") => self.exec_audio_play_wav(caller, req, tick),
             ("audio", "mix_wav") => self.exec_audio_mix_wav(caller, req, tick),
             ("audio", "wav_info") => self.exec_audio_wav_info(caller, req, tick),
+            ("audio", "capture_info") => self.exec_audio_capture_info(),
+            ("audio", "capture_start") => self.exec_audio_capture_start(req),
+            ("audio", "capture_read") => self.exec_audio_capture_read(req),
+            ("audio", "capture_stop") => self.exec_audio_capture_stop(),
             ("pty", "open") => self.exec_pty_open(caller, req),
             ("pty", "spawn") => self.exec_pty_spawn(caller, req),
             ("pty", "write") => self.exec_pty_write(caller, req),
@@ -1264,11 +1276,18 @@ pub(super) fn resolve_scope(
             String::from("service:approval"),
             String::new(),
         )),
-        "audio" => Ok((
-            ResourceScope::Service(String::from("audio")),
-            String::from("service:audio"),
-            String::new(),
-        )),
+        "audio" => match req.action.as_str() {
+            "capture_info" | "capture_start" | "capture_read" | "capture_stop" => Ok((
+                ResourceScope::Service(String::from("audio_capture")),
+                String::from("service:audio_capture"),
+                String::new(),
+            )),
+            _ => Ok((
+                ResourceScope::Service(String::from("audio")),
+                String::from("service:audio"),
+                String::new(),
+            )),
+        },
         "branch" => match req.action.as_str() {
             "merge" => Ok((
                 ResourceScope::Service(String::from("branch")),

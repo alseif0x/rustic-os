@@ -638,7 +638,17 @@ impl Desktop {
                                 action: String::from("key"),
                                 arg: String::from("Tab"),
                             }));
-                        } else if let Ok(Some(focused_id)) = self.focus_next(win_id) {
+                        } else if let Ok(Some(focused_id)) = if self.modifiers.shift {
+                            self.focus_prev(win_id)
+                        } else {
+                            self.focus_next(win_id)
+                        } {
+                            if self.a11y.screen_reader {
+                                let _ = self.record_screen_reader_focus(win_id, focused_id);
+                            }
+                            if self.a11y.magnifier_pct > 100 {
+                                self.mark_magnifier_dirty();
+                            }
                             outcomes.push(DesktopOutcome::Action(ActionEvent {
                                 window_id: win_id,
                                 node_id: focused_id,
@@ -992,6 +1002,9 @@ impl Desktop {
         }
         if let Some(popup_rect) = self.active_tray_popup_rect() {
             self.mark_clamped_dirty(popup_rect);
+        }
+        if self.a11y.magnifier_pct > 100 {
+            self.mark_magnifier_dirty();
         }
 
         match self.drag.clone() {

@@ -97,7 +97,22 @@ pub const SND_OP_PLAY_TONE: u64 = 3;
 pub const SND_OP_EXIT: u64 = 4;
 pub const SND_OP_ATTACH_VMO: u64 = 5;
 pub const SND_OP_PLAY_PCM: u64 = 6;
+pub const SND_OP_CAPTURE_INFO: u64 = 7;
+pub const SND_OP_CAPTURE_START: u64 = 8;
+pub const SND_OP_CAPTURE_READ: u64 = 9;
+pub const SND_OP_CAPTURE_STOP: u64 = 10;
 pub const MAX_PCM_VMO_BYTES: usize = 65_536;
+/// Bounded capture PCM ring buffer capacity (16 KiB = 4,096 stereo S16_LE frames).
+pub const CAPTURE_RING_BYTES: usize = 16_384;
+
+/// Bit layout of word 1 (`flags_and_stream`) in [`Reply::capture_info`]:
+/// - bits `0..32`: `input_stream_id` (`u32`)
+/// - bit `32`: `hw_capture_present`
+/// - bit `33`: `capturing`
+/// - bit `34`: `loopback`
+pub const CAPTURE_FLAG_HW_PRESENT: u64 = 1 << 32;
+pub const CAPTURE_FLAG_CAPTURING: u64 = 1 << 33;
+pub const CAPTURE_FLAG_LOOPBACK: u64 = 1 << 34;
 
 pub const STATUS_OK: u64 = 0;
 pub const STATUS_INVALID: u64 = 1;
@@ -188,6 +203,129 @@ pub fn scale_pcm_s16_volume(src: &[u8], volume_pct: u8, dst: &mut [u8]) {
     }
 }
 
+/// Live audio capture status matching `virtio-snd-drv` wire ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureInfo {
+    pub input_stream_id: u32,
+    pub hw_capture_present: bool,
+    pub capturing: bool,
+    pub loopback: bool,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frames_captured: u64,
+    pub available_bytes: u32,
+}
+
+impl CaptureInfo {
+    pub const fn pack_flags_and_stream(self) -> u64 {
+        (self.input_stream_id as u64)
+            | if self.hw_capture_present {
+                CAPTURE_FLAG_HW_PRESENT
+            } else {
+                0
+            }
+            | if self.capturing {
+                CAPTURE_FLAG_CAPTURING
+            } else {
+                0
+            }
+            | if self.loopback {
+                CAPTURE_FLAG_LOOPBACK
+            } else {
+                0
+            }
+    }
+
+    pub const fn from_reply_words(words: [u64; 8]) -> Self {
+        Self {
+            input_stream_id: (words[1] & 0xFFFF_FFFF) as u32,
+            hw_capture_present: (words[1] & CAPTURE_FLAG_HW_PRESENT) != 0,
+            capturing: (words[1] & CAPTURE_FLAG_CAPTURING) != 0,
+            loopback: (words[1] & CAPTURE_FLAG_LOOPBACK) != 0,
+            sample_rate: words[2] as u32,
+            channels: words[3] as u8,
+            frames_captured: words[4],
+            available_bytes: words[5] as u32,
+        }
+    }
+}
+
+/// Bounded FIFO S16_LE PCM capture ring buffer (`CAPTURE_RING_BYTES` = 16 KiB).
+pub struct CaptureRing {
+    buf: alloc::boxed::Box<[u8]>,
+    read_pos: usize,
+    len: usize,
+}
+
+impl CaptureRing {
+    pub fn new() -> Self {
+        Self {
+            buf: alloc::vec![0u8; CAPTURE_RING_BYTES].into_boxed_slice(),
+            read_pos: 0,
+            len: 0,
+        }
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) {
+        let cap = self.buf.len();
+        if data.is_empty() || cap == 0 {
+            return;
+        }
+        let slice = if data.len() >= cap {
+            self.read_pos = 0;
+            self.len = 0;
+            &data[data.len() - cap..]
+        } else {
+            let overflow = (self.len + data.len()).saturating_sub(cap);
+            if overflow > 0 {
+                self.read_pos = (self.read_pos + overflow) % cap;
+                self.len -= overflow;
+            }
+            data
+        };
+        let write_pos = (self.read_pos + self.len) % cap;
+        let first = (cap - write_pos).min(slice.len());
+        self.buf[write_pos..write_pos + first].copy_from_slice(&slice[..first]);
+        let rem = slice.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&slice[first..]);
+        }
+        self.len += slice.len();
+    }
+
+    pub fn read_bytes(&mut self, dst: &mut [u8]) -> usize {
+        let cap = self.buf.len();
+        let to_read = dst.len().min(self.len);
+        if to_read == 0 || cap == 0 {
+            return 0;
+        }
+        let first = (cap - self.read_pos).min(to_read);
+        dst[..first].copy_from_slice(&self.buf[self.read_pos..self.read_pos + first]);
+        let rem = to_read - first;
+        if rem > 0 {
+            dst[first..to_read].copy_from_slice(&self.buf[..rem]);
+        }
+        self.read_pos = (self.read_pos + to_read) % cap;
+        self.len -= to_read;
+        to_read
+    }
+
+    pub const fn available_bytes(&self) -> usize {
+        self.len
+    }
+
+    pub fn clear(&mut self) {
+        self.read_pos = 0;
+        self.len = 0;
+    }
+}
+
+impl Default for CaptureRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Decoded 64-byte Audio IPC request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -196,6 +334,10 @@ pub enum Request {
     PlayTone { freq_hz: u32, duration_ms: u32 },
     AttachVmo { handle: u64, bytes: u64 },
     PlayPcm { offset: u64, byte_len: u64 },
+    CaptureInfo,
+    CaptureStart { loopback: bool },
+    CaptureRead { offset: u64, byte_len: u64 },
+    CaptureStop,
     Exit,
 }
 
@@ -235,6 +377,39 @@ impl Request {
                     offset: words[1],
                     byte_len: words[2],
                 })
+            }
+            SND_OP_CAPTURE_INFO => {
+                if words[1..].iter().any(|&w| w != 0) {
+                    return Err(STATUS_INVALID);
+                }
+                Ok(Self::CaptureInfo)
+            }
+            SND_OP_CAPTURE_START => {
+                if words[1] > 1 || words[2..].iter().any(|&w| w != 0) {
+                    return Err(STATUS_INVALID);
+                }
+                Ok(Self::CaptureStart {
+                    loopback: words[1] != 0,
+                })
+            }
+            SND_OP_CAPTURE_READ => {
+                if words[3..].iter().any(|&w| w != 0)
+                    || words[2] == 0
+                    || words[2] > MAX_PCM_VMO_BYTES as u64
+                    || !words[2].is_multiple_of(4)
+                {
+                    return Err(STATUS_INVALID);
+                }
+                Ok(Self::CaptureRead {
+                    offset: words[1],
+                    byte_len: words[2],
+                })
+            }
+            SND_OP_CAPTURE_STOP => {
+                if words[1..].iter().any(|&w| w != 0) {
+                    return Err(STATUS_INVALID);
+                }
+                Ok(Self::CaptureStop)
             }
             SND_OP_EXIT => Ok(Self::Exit),
             _ => Err(STATUS_INVALID),
@@ -296,6 +471,27 @@ impl Reply {
         }
     }
 
+    pub const fn capture_info(info: CaptureInfo) -> Self {
+        Self {
+            words: [
+                STATUS_OK,
+                info.pack_flags_and_stream(),
+                info.sample_rate as u64,
+                info.channels as u64,
+                info.frames_captured,
+                info.available_bytes as u64,
+                0,
+                0,
+            ],
+        }
+    }
+
+    pub const fn capture_read(bytes_written: u64, frames_captured: u64) -> Self {
+        Self {
+            words: [STATUS_OK, bytes_written, frames_captured, 0, 0, 0, 0, 0],
+        }
+    }
+
     pub fn encode(self) -> [u8; 64] {
         runtime::encode(self.words)
     }
@@ -327,5 +523,69 @@ mod tests {
         let pcm = synthesize_tone_s16_stereo(440, 48_000, 256, 80);
         assert_eq!(pcm.len(), 256 * 4);
         assert!(pcm.iter().any(|&b| b != 0));
+
+        assert_eq!(
+            Request::decode(&runtime::encode([SND_OP_CAPTURE_INFO, 0, 0, 0, 0, 0, 0, 0])),
+            Ok(Request::CaptureInfo)
+        );
+        assert_eq!(
+            Request::decode(&runtime::encode([
+                SND_OP_CAPTURE_START,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ])),
+            Ok(Request::CaptureStart { loopback: true })
+        );
+        assert_eq!(
+            Request::decode(&runtime::encode([
+                SND_OP_CAPTURE_READ,
+                0,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                0
+            ])),
+            Ok(Request::CaptureRead {
+                offset: 0,
+                byte_len: 4096,
+            })
+        );
+        assert_eq!(
+            Request::decode(&runtime::encode([SND_OP_CAPTURE_READ, 0, 3, 0, 0, 0, 0, 0])),
+            Err(STATUS_INVALID)
+        );
+        assert_eq!(
+            Request::decode(&runtime::encode([SND_OP_CAPTURE_STOP, 0, 0, 0, 0, 0, 0, 0])),
+            Ok(Request::CaptureStop)
+        );
+
+        let mut ring = CaptureRing::new();
+        ring.push_bytes(&pcm);
+        assert_eq!(ring.available_bytes(), 1024);
+        let mut out = [0u8; 1024];
+        assert_eq!(ring.read_bytes(&mut out), 1024);
+        assert_eq!(out.as_slice(), pcm.as_slice());
+
+        let cinfo = CaptureInfo {
+            input_stream_id: 0,
+            hw_capture_present: caps.iss > 0,
+            capturing: true,
+            loopback: true,
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            channels: DEFAULT_CHANNELS,
+            frames_captured: 256,
+            available_bytes: 0,
+        };
+        assert_eq!(
+            CaptureInfo::from_reply_words(Reply::capture_info(cinfo).words),
+            cinfo
+        );
     }
 }

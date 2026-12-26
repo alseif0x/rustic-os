@@ -189,6 +189,12 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "notify",
             "status_bar",
             "screenshot",
+            "a11y_status",
+            "a11y_config",
+            "a11y_log",
+            "focus_next",
+            "monitors",
+            "set_scale",
         ]
     );
 
@@ -208,6 +214,10 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "play_wav",
             "mix_wav",
             "wav_info",
+            "capture_info",
+            "capture_start",
+            "capture_read",
+            "capture_stop",
         ]
     );
 }

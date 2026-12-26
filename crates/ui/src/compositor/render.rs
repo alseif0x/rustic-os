@@ -12,6 +12,40 @@ use crate::surface::{Rect, Surface};
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+fn draw_ui_text_px(
+    surface: &mut Surface,
+    typography: &mut TypographyEngine,
+    px: u32,
+    x: i32,
+    y: i32,
+    color: Color,
+    text: &str,
+    clip: Option<Rect>,
+) -> TextStats {
+    typography.draw_text(surface, FontFamily::Sans, px, x, y, color, text, clip)
+}
+
+fn measure_ui_text_px(typography: &TypographyEngine, px: u32, text: &str) -> (u32, u32) {
+    typography.measure_text(FontFamily::Sans, px, text)
+}
+
+fn fit_ui_font_px(
+    typography: &TypographyEngine,
+    desired_px: u32,
+    text: &str,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, u32) {
+    let mut px = desired_px;
+    let (mut w, mut h) = measure_ui_text_px(typography, px, text);
+    if px > DEFAULT_UI_FONT_PX && (w.saturating_add(4) > max_w || h > max_h) {
+        px = DEFAULT_UI_FONT_PX;
+        (w, h) = measure_ui_text_px(typography, px, text);
+    }
+    (px, w, h)
+}
+
 fn draw_ui_text(
     surface: &mut Surface,
     typography: &mut TypographyEngine,
@@ -21,9 +55,9 @@ fn draw_ui_text(
     text: &str,
     clip: Option<Rect>,
 ) -> TextStats {
-    typography.draw_text(
+    draw_ui_text_px(
         surface,
-        FontFamily::Sans,
+        typography,
         DEFAULT_UI_FONT_PX,
         x,
         y,
@@ -34,7 +68,7 @@ fn draw_ui_text(
 }
 
 fn measure_ui_text(typography: &TypographyEngine, text: &str) -> (u32, u32) {
-    typography.measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, text)
+    measure_ui_text_px(typography, DEFAULT_UI_FONT_PX, text)
 }
 
 impl Desktop {
@@ -332,9 +366,18 @@ impl Desktop {
         if bar.is_empty() {
             return;
         }
-        self.surface.fill_rect(bar, self.theme.status_bg());
-        self.surface
-            .fill_rect(Rect::new(bar.x, bar.y, bar.w, 1), Color::BORDER_INACTIVE);
+        let status_bg = self.a11y.status_bg(self.theme);
+        let ui_px = self.ui_font_px();
+        self.surface.fill_rect(bar, status_bg);
+        self.surface.fill_rect(
+            Rect::new(
+                bar.x,
+                bar.y,
+                bar.w,
+                if self.a11y.high_contrast { 2 } else { 1 },
+            ),
+            self.a11y.status_top_border(),
+        );
 
         // Render clickable launcher buttons on the left of the status bar with distinct vector accent bars.
         for btn in LAUNCHER_BUTTONS {
@@ -364,27 +407,25 @@ impl Desktop {
             self.surface
                 .draw_rect_outline(btn_rect, 1, Color::BORDER_ACTIVE);
             // Soften outer corner pixels for a distinct rounded-pill look.
+            self.surface.set_pixel(btn_rect.x, btn_rect.y, status_bg);
             self.surface
-                .set_pixel(btn_rect.x, btn_rect.y, Color::STATUS_BG);
+                .set_pixel(btn_rect.right() - 1, btn_rect.y, status_bg);
             self.surface
-                .set_pixel(btn_rect.right() - 1, btn_rect.y, Color::STATUS_BG);
+                .set_pixel(btn_rect.x, btn_rect.bottom() - 1, status_bg);
             self.surface
-                .set_pixel(btn_rect.x, btn_rect.bottom() - 1, Color::STATUS_BG);
-            self.surface.set_pixel(
-                btn_rect.right() - 1,
-                btn_rect.bottom() - 1,
-                Color::STATUS_BG,
-            );
-            let (label_w, _) = measure_ui_text(&self.typography, btn.label);
+                .set_pixel(btn_rect.right() - 1, btn_rect.bottom() - 1, status_bg);
+            let (btn_px, label_w, label_h) =
+                fit_ui_font_px(&self.typography, ui_px, btn.label, btn_rect.w, btn_rect.h);
             let tx = btn_rect
                 .x
                 .saturating_add_unsigned(btn_rect.w.saturating_sub(label_w) / 2);
             let ty = btn_rect
                 .y
-                .saturating_add_unsigned(btn_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_ui_text(
+                .saturating_add_unsigned(btn_rect.h.saturating_sub(label_h) / 2);
+            let _ = draw_ui_text_px(
                 &mut self.surface,
                 &mut self.typography,
+                btn_px,
                 tx,
                 ty,
                 Color::WHITE,
@@ -455,16 +496,18 @@ impl Desktop {
             self.surface.fill_rect(btn_rect, btn.bg);
             self.surface
                 .draw_rect_outline(btn_rect, 1, Color::BORDER_ACTIVE);
-            let (label_w, _) = measure_ui_text(&self.typography, btn.label);
+            let (btn_px, label_w, label_h) =
+                fit_ui_font_px(&self.typography, ui_px, btn.label, btn_rect.w, btn_rect.h);
             let tx = btn_rect
                 .x
                 .saturating_add_unsigned(btn_rect.w.saturating_sub(label_w) / 2);
             let ty = btn_rect
                 .y
-                .saturating_add_unsigned(btn_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_ui_text(
+                .saturating_add_unsigned(btn_rect.h.saturating_sub(label_h) / 2);
+            let _ = draw_ui_text_px(
                 &mut self.surface,
                 &mut self.typography,
+                btn_px,
                 tx,
                 ty,
                 Color::WHITE,
@@ -632,18 +675,25 @@ impl Desktop {
             );
         }
 
-        let (status_w, _) = measure_ui_text(&self.typography, prefix_label);
+        let (status_px, status_w, status_h) =
+            fit_ui_font_px(&self.typography, ui_px, prefix_label, bar.w / 3, bar.h);
         let status_x = status_right_bound.saturating_sub(status_w as i32 + 10);
         if !prefix_label.is_empty() && status_x >= last_pill_right.saturating_add(8) {
             let text_y = bar
                 .y
-                .saturating_add_unsigned(bar.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_ui_text(
+                .saturating_add_unsigned(bar.h.saturating_sub(status_h) / 2);
+            let status_fg = if self.a11y.high_contrast {
+                Color::WHITE
+            } else {
+                self.theme.status_fg()
+            };
+            let _ = draw_ui_text_px(
                 &mut self.surface,
                 &mut self.typography,
+                status_px,
                 status_x,
                 text_y,
-                self.theme.status_fg(),
+                status_fg,
                 prefix_label,
                 Some(bar),
             );
@@ -864,6 +914,108 @@ impl Desktop {
             Some(rect),
         );
     }
+
+    fn draw_overlay_label(&mut self, rect: Rect, pad_x: i32, fg: Color, label: &str) {
+        let (_, th) = measure_ui_text(&self.typography, label);
+        let ty = rect.y + (rect.h.saturating_sub(th) / 2) as i32;
+        let _ = draw_ui_text(
+            &mut self.surface,
+            &mut self.typography,
+            rect.x + pad_x,
+            ty,
+            fg,
+            label,
+            Some(rect),
+        );
+    }
+
+    pub(super) fn render_a11y_pill(&mut self) {
+        if !self.a11y.high_contrast && !self.a11y.screen_reader && self.scale_pct <= 100 {
+            return;
+        }
+        let mut label = String::from("A11Y:");
+        if self.a11y.high_contrast {
+            label.push_str(" HC");
+        }
+        if self.a11y.screen_reader {
+            label.push_str(" SR");
+        }
+        match self.scale_pct {
+            150 => label.push_str(" 1.5x"),
+            200 => label.push_str(" 2x"),
+            _ => {}
+        }
+        let pill_w = measure_ui_text(&self.typography, &label)
+            .0
+            .saturating_add(20);
+        let uh = self
+            .surface
+            .height()
+            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT);
+        let y = if self.notifications.is_empty() {
+            8i32
+        } else {
+            12 + (self.notifications.len() as i32) * 60
+        };
+        if pill_w + 24 > self.surface.width() || (y as u32) + A11Y_PILL_H + 4 > uh {
+            return;
+        }
+        let x = (self.surface.width() - pill_w - 12) as i32;
+        let rect = Rect::new(x, y, pill_w, A11Y_PILL_H);
+        self.surface.fill_rect(rect, HC_DESKTOP_BG);
+        self.surface.draw_rect_outline(rect, 2, HC_STATUS_BORDER);
+        self.draw_overlay_label(rect, 10, HC_STATUS_BORDER, &label);
+    }
+
+    pub(super) fn render_magnifier_lens(&mut self) {
+        let Some(lens) = (self.a11y.magnifier_pct > 100)
+            .then(|| self.magnifier_lens_rect())
+            .flatten()
+        else {
+            return;
+        };
+        let (cx, cy) = self.magnifier_focus_center();
+        let (vp_w, vp_h) = (lens.w - 4, lens.h - 4 - MAG_HEADER_H);
+        let (mx, my) = (
+            self.surface.width().saturating_sub(1) as i32,
+            self.surface.height().saturating_sub(1) as i32,
+        );
+        let (mag, hw, hh) = (
+            i32::from(self.a11y.magnifier_pct),
+            (vp_w / 2) as i32,
+            (vp_h / 2) as i32,
+        );
+        let mut sampled = Vec::with_capacity((vp_w * vp_h) as usize);
+        for dy in 0..(vp_h as i32) {
+            let sy = (cy + ((dy - hh) * 100) / mag).clamp(0, my);
+            for dx in 0..(vp_w as i32) {
+                let sx = (cx + ((dx - hw) * 100) / mag).clamp(0, mx);
+                let px = self.surface.get_pixel(sx, sy).unwrap_or(HC_DESKTOP_BG);
+                sampled.push(px.to_argb_u32());
+            }
+        }
+        let vy = lens.y + 2 + MAG_HEADER_H as i32;
+        self.surface
+            .blit_argb_slice(lens.x + 2, vy, vp_w, vp_h, &sampled, Some(lens));
+        let hdr = Rect::new(lens.x + 2, lens.y + 2, lens.w - 4, MAG_HEADER_H);
+        self.surface.fill_rect(hdr, HC_DESKTOP_BG);
+        let p = self.a11y.magnifier_pct;
+        let lbl = format!("MAG {}.{}x", p / 100, (p % 100) / 10);
+        self.draw_overlay_label(hdr, 6, HC_MAG_BORDER, &lbl);
+        self.surface.draw_rect_outline(lens, 2, HC_MAG_BORDER);
+    }
+
+    fn magnifier_focus_center(&self) -> (i32, i32) {
+        if let Some(win) = self.active_window_id().and_then(|id| self.window(id))
+            && let Some(node) = win.tree.focused_node().and_then(|id| win.tree.get(id))
+            && !node.bounds.is_empty()
+        {
+            let c = win.client_rect();
+            let b = node.bounds;
+            return (c.x + b.x + (b.w / 2) as i32, c.y + b.y + (b.h / 2) as i32);
+        }
+        (self.pointer.x, self.pointer.y)
+    }
 }
 
 pub(super) fn split_status_clock(status: &str) -> (&str, Option<&str>) {
@@ -926,12 +1078,15 @@ const fn weekday_mon0(year: u16, month: u8, day: u8) -> u8 {
     ((sun0 + 6) % 7) as u8
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_window_into(
     target: &mut Surface,
     typography: &mut TypographyEngine,
     win: &Window,
     offset_x: i32,
     offset_y: i32,
+    a11y: A11yConfig,
+    scale_pct: u16,
 ) {
     let win_rect = Rect::new(
         win.bounds.x.saturating_add(offset_x),
@@ -939,18 +1094,19 @@ pub(super) fn render_window_into(
         win.bounds.w,
         win.bounds.h,
     );
-    let border_color = if win.active {
-        Color::BORDER_ACTIVE
-    } else {
-        Color::BORDER_INACTIVE
-    };
-    let title_color = if win.active {
-        Color::TITLE_ACTIVE
-    } else {
-        Color::TITLE_INACTIVE
-    };
+    let font_px = ui_font_px_for_scale(scale_pct);
+    let border_color = a11y.window_border_color(win.active);
+    let title_color = a11y.window_title_bg(win.active);
+    let title_fg = a11y.window_title_fg();
 
-    target.fill_rect(win_rect, Color::WINDOW_BG);
+    target.fill_rect(
+        win_rect,
+        if a11y.high_contrast {
+            HC_DESKTOP_BG
+        } else {
+            Color::WINDOW_BG
+        },
+    );
     target.draw_rect_outline(win_rect, WindowChrome::BORDER_WIDTH, border_color);
 
     let title_rect = WindowChrome::title_bar_rect(win_rect);
@@ -974,16 +1130,18 @@ pub(super) fn render_window_into(
             0
         };
         let title_clip = Rect::new(title_rect.x, title_rect.y, title_clip_w, title_rect.h);
+        let (_, title_h) = measure_ui_text_px(typography, font_px, &win.title);
         let text_y = title_rect
             .y
-            .saturating_add_unsigned(title_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
+            .saturating_add_unsigned(title_rect.h.saturating_sub(title_h) / 2);
         if !title_clip.is_empty() {
-            let _ = draw_ui_text(
+            let _ = draw_ui_text_px(
                 target,
                 typography,
+                font_px,
                 title_rect.x.saturating_add(6),
                 text_y,
-                Color::TEXT_PRIMARY,
+                title_fg,
                 &win.title,
                 Some(title_clip),
             );
@@ -1082,7 +1240,7 @@ pub(super) fn render_window_into(
                 node.bounds.h,
             );
             if let Some(vis) = abs_rect.intersect(client_rect) {
-                target.draw_rect_outline(vis, 2, Color::FOCUS_RING);
+                draw_focus_ring(target, vis, a11y, scale_pct);
             }
         }
     } else {
@@ -1091,10 +1249,13 @@ pub(super) fn render_window_into(
             let Some(node) = win.tree.get(id) else {
                 continue;
             };
-            render_semantic_node(target, typography, node, client_rect);
+            render_semantic_node(target, typography, node, client_rect, a11y, scale_pct);
         }
     }
 
+    if a11y.high_contrast && win.active {
+        target.draw_rect_outline(win_rect, 3, HC_BORDER_ACTIVE);
+    }
     draw_resize_grip(target, win_rect, border_color);
 }
 
@@ -1121,10 +1282,13 @@ fn render_semantic_node(
     typography: &mut TypographyEngine,
     node: &SemanticNode,
     client_rect: Rect,
+    a11y: A11yConfig,
+    scale_pct: u16,
 ) {
     if node.bounds.is_empty() {
         return;
     }
+    let font_px = ui_font_px_for_scale(scale_pct);
     let abs_rect = Rect::new(
         client_rect.x.saturating_add(node.bounds.x),
         client_rect.y.saturating_add(node.bounds.y),
@@ -1138,21 +1302,27 @@ fn render_semantic_node(
     match node.role {
         Role::Button => {
             target.fill_rect(vis, node.bg_color.unwrap_or(Color::BUTTON_BG));
-            target.draw_rect_outline(vis, 1, Color::BORDER_ACTIVE);
+            target.draw_rect_outline(vis, 1, a11y.window_border_color(true));
             let label = if !node.text.is_empty() {
                 node.text.as_str()
             } else {
                 node.name.as_str()
             };
+            let (_, lh) = measure_ui_text_px(typography, font_px, label);
             let ty = abs_rect
                 .y
-                .saturating_add_unsigned(abs_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_ui_text(
+                .saturating_add_unsigned(abs_rect.h.saturating_sub(lh) / 2);
+            let _ = draw_ui_text_px(
                 target,
                 typography,
+                font_px,
                 abs_rect.x.saturating_add(6),
                 ty,
-                node.fg_color,
+                if a11y.high_contrast {
+                    Color::WHITE
+                } else {
+                    node.fg_color
+                },
                 label,
                 Some(vis),
             );
@@ -1167,15 +1337,17 @@ fn render_semantic_node(
             } else {
                 (node.name.as_str(), Color::TEXT_MUTED)
             };
+            let (_, lh) = measure_ui_text_px(typography, font_px, display_text);
             let ty = abs_rect
                 .y
-                .saturating_add_unsigned(abs_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_ui_text(
+                .saturating_add_unsigned(abs_rect.h.saturating_sub(lh) / 2);
+            let _ = draw_ui_text_px(
                 target,
                 typography,
+                font_px,
                 abs_rect.x.saturating_add(4),
                 ty,
-                fg,
+                if a11y.high_contrast { Color::WHITE } else { fg },
                 display_text,
                 Some(vis),
             );
@@ -1187,12 +1359,14 @@ fn render_semantic_node(
             } else {
                 node.name.as_str()
             };
+            let (_, lh) = measure_ui_text_px(typography, font_px, label);
             let ty = abs_rect
                 .y
-                .saturating_add_unsigned(abs_rect.h.saturating_sub(GLYPH_HEIGHT) / 2);
-            let _ = draw_ui_text(
+                .saturating_add_unsigned(abs_rect.h.saturating_sub(lh) / 2);
+            let _ = draw_ui_text_px(
                 target,
                 typography,
+                font_px,
                 abs_rect.x.saturating_add(4),
                 ty,
                 node.fg_color,
@@ -1211,11 +1385,20 @@ fn render_semantic_node(
             };
             let tx = abs_rect.x.saturating_add(2);
             let ty = abs_rect.y.saturating_add(2);
-            let stats = draw_ui_text(target, typography, tx, ty, node.fg_color, label, Some(vis));
+            let stats = draw_ui_text_px(
+                target,
+                typography,
+                font_px,
+                tx,
+                ty,
+                node.fg_color,
+                label,
+                Some(vis),
+            );
             if stats.width > 0 {
                 let underline = Rect::new(
                     tx,
-                    ty.saturating_add_unsigned(GLYPH_HEIGHT.saturating_sub(2)),
+                    ty.saturating_add_unsigned(stats.height.max(GLYPH_HEIGHT).saturating_sub(2)),
                     stats.width,
                     1,
                 );
@@ -1233,12 +1416,17 @@ fn render_semantic_node(
             } else {
                 node.name.as_str()
             };
-            let _ = draw_ui_text(
+            let _ = draw_ui_text_px(
                 target,
                 typography,
+                font_px,
                 abs_rect.x.saturating_add(2),
                 abs_rect.y.saturating_add(2),
-                node.fg_color,
+                if a11y.high_contrast {
+                    Color::WHITE
+                } else {
+                    node.fg_color
+                },
                 label,
                 Some(vis),
             );
@@ -1248,9 +1436,10 @@ fn render_semantic_node(
                 target.fill_rect(vis, bg);
             }
             if !node.text.is_empty() {
-                let _ = draw_ui_text(
+                let _ = draw_ui_text_px(
                     target,
                     typography,
+                    font_px,
                     abs_rect.x.saturating_add(2),
                     abs_rect.y.saturating_add(2),
                     node.fg_color,
@@ -1262,6 +1451,6 @@ fn render_semantic_node(
     }
 
     if node.focused {
-        target.draw_rect_outline(vis, 2, Color::FOCUS_RING);
+        draw_focus_ring(target, vis, a11y, scale_pct);
     }
 }

@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: Apache-2.0
+//! M84 HiDPI scaling, multi-monitor descriptors, WCAG AAA high-contrast palette,
+//! magnifier lens helper, and semantic screen-reader announcements for [`Desktop`].
+
+use alloc::{format, string::String, vec, vec::Vec};
+
+use crate::color::Color;
+use crate::glyph_atlas::DEFAULT_UI_FONT_PX;
+use crate::semantic::{NodeId, WindowId};
+use crate::surface::{Rect, Surface};
+
+use super::{Desktop, ThemeMode, UiError, WindowChrome};
+
+/// Maximum entries retained in the bounded screen-reader announcement ring buffer.
+pub const MAX_SCREEN_READER_LOG: usize = 64;
+
+/// WCAG AAA high-contrast palette constants.
+pub const HC_DESKTOP_BG: Color = Color::rgb(0x00, 0x00, 0x00);
+pub const HC_STATUS_BG: Color = Color::rgb(0x08, 0x08, 0x08);
+pub const HC_STATUS_BORDER: Color = Color::rgb(0xFF, 0xFF, 0x00);
+pub const HC_BORDER_ACTIVE: Color = Color::rgb(0x00, 0xFF, 0xFF);
+pub const HC_BORDER_INACTIVE: Color = Color::rgb(0xFF, 0xFF, 0x00);
+pub const HC_TITLE_ACTIVE: Color = Color::rgb(0x00, 0x1F, 0x3F);
+pub const HC_TITLE_INACTIVE: Color = Color::rgb(0x14, 0x14, 0x14);
+pub const HC_FOCUS_OUTER: Color = Color::rgb(0xFF, 0xFF, 0x00);
+pub const HC_FOCUS_INNER: Color = Color::BLACK;
+pub const HC_MAG_BORDER: Color = Color::rgb(0x00, 0xFF, 0xFF);
+
+pub(super) const MAG_LENS_W: u32 = 180;
+pub(super) const MAG_LENS_H: u32 = 110;
+pub(super) const MAG_HEADER_H: u32 = 18;
+pub(super) const A11Y_PILL_H: u32 = 24;
+
+const fn pick(c: bool, a: Color, b: Color) -> Color {
+    if c { a } else { b }
+}
+
+/// Accessibility visual and screen-reader configuration owned by [`Desktop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct A11yConfig {
+    pub high_contrast: bool,
+    pub magnifier_pct: u16,
+    pub screen_reader: bool,
+    pub focus_ring: bool,
+}
+
+impl Default for A11yConfig {
+    fn default() -> Self {
+        Self {
+            high_contrast: false,
+            magnifier_pct: 100,
+            screen_reader: false,
+            focus_ring: true,
+        }
+    }
+}
+
+impl A11yConfig {
+    pub fn clamp_magnifier(pct: u16) -> u16 {
+        pct.clamp(100, 200)
+    }
+    pub const fn desktop_bg(self, theme: ThemeMode) -> Color {
+        pick(self.high_contrast, HC_DESKTOP_BG, theme.desktop_bg())
+    }
+    pub const fn status_bg(self, theme: ThemeMode) -> Color {
+        pick(self.high_contrast, HC_STATUS_BG, theme.status_bg())
+    }
+    pub const fn status_top_border(self) -> Color {
+        pick(self.high_contrast, HC_STATUS_BORDER, Color::BORDER_INACTIVE)
+    }
+    pub const fn window_border_color(self, active: bool) -> Color {
+        let hc = pick(active, HC_BORDER_ACTIVE, HC_BORDER_INACTIVE);
+        let std = pick(active, Color::BORDER_ACTIVE, Color::BORDER_INACTIVE);
+        pick(self.high_contrast, hc, std)
+    }
+    pub const fn window_title_bg(self, active: bool) -> Color {
+        let hc = pick(active, HC_TITLE_ACTIVE, HC_TITLE_INACTIVE);
+        let std = pick(active, Color::TITLE_ACTIVE, Color::TITLE_INACTIVE);
+        pick(self.high_contrast, hc, std)
+    }
+    pub const fn window_title_fg(self) -> Color {
+        pick(self.high_contrast, Color::WHITE, Color::TEXT_PRIMARY)
+    }
+}
+
+/// Validates a HiDPI scaling percentage (`100`, `150`, or `200`).
+pub const fn normalize_scale_pct(scale_pct: u16) -> Option<u16> {
+    match scale_pct {
+        100 | 150 | 200 => Some(scale_pct),
+        _ => None,
+    }
+}
+
+/// Returns the TrueType UI chrome font pixel size for a HiDPI scale percentage.
+pub const fn ui_font_px_for_scale(scale_pct: u16) -> u32 {
+    match scale_pct {
+        150 => 16,
+        200 => 18,
+        _ => DEFAULT_UI_FONT_PX,
+    }
+}
+
+/// Draws a focused semantic node ring obeying [`A11yConfig`] and HiDPI `scale_pct`.
+pub(super) fn draw_focus_ring(target: &mut Surface, rect: Rect, a11y: A11yConfig, scale_pct: u16) {
+    if !a11y.focus_ring || rect.is_empty() {
+        return;
+    }
+    if a11y.high_contrast {
+        target.draw_rect_outline(rect, 3, HC_FOCUS_OUTER);
+        if rect.w > 8 && rect.h > 8 {
+            let inner = Rect::new(rect.x + 3, rect.y + 3, rect.w - 6, rect.h - 6);
+            target.draw_rect_outline(inner, 1, HC_FOCUS_INNER);
+        }
+    } else {
+        let t = if scale_pct == 200 {
+            4
+        } else if scale_pct == 150 {
+            3
+        } else {
+            2
+        };
+        target.draw_rect_outline(rect, t, Color::FOCUS_RING);
+    }
+}
+
+/// Physical or virtual display scanout descriptor managed by [`Desktop`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorDesc {
+    pub id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_pct: u16,
+    pub primary: bool,
+    pub active: bool,
+}
+
+/// One recorded semantic screen-reader focus announcement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenReaderEntry {
+    pub seq: u64,
+    pub window_id: WindowId,
+    pub node_id: NodeId,
+    pub role: String,
+    pub name: String,
+    pub text: String,
+    pub value: String,
+    pub announcement: String,
+}
+
+/// Formats a concise human-readable screen-reader announcement string.
+pub fn format_announcement(role: &str, name: &str, text: &str, value: &str) -> String {
+    let label = if !name.is_empty() {
+        name
+    } else if !text.is_empty() {
+        text
+    } else {
+        "(unnamed)"
+    };
+    if !value.is_empty() {
+        format!("{role}: {label} = {value}")
+    } else if !text.is_empty() && text != label {
+        format!("{role}: {label} ({text})")
+    } else {
+        format!("{role}: {label}")
+    }
+}
+
+impl Desktop {
+    pub(super) fn default_monitors(width: u32, height: u32) -> Vec<MonitorDesc> {
+        vec![MonitorDesc {
+            id: 0,
+            name: "Primary-0".into(),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale_pct: 100,
+            primary: true,
+            active: true,
+        }]
+    }
+
+    pub(super) fn sync_primary_monitor(&mut self, width: u32, height: u32) {
+        if let Some(m) = self.monitors.iter_mut().find(|m| m.id == 0) {
+            (m.width, m.height, m.scale_pct) = (width, height, self.scale_pct);
+        }
+        if let Some(sec) = self.monitors.iter_mut().find(|m| m.id == 1) {
+            sec.x = width as i32;
+        }
+    }
+
+    pub const fn a11y_config(&self) -> A11yConfig {
+        self.a11y
+    }
+    pub const fn scale_pct(&self) -> u16 {
+        self.scale_pct
+    }
+    pub const fn ui_font_px(&self) -> u32 {
+        ui_font_px_for_scale(self.scale_pct)
+    }
+    pub fn monitors(&self) -> &[MonitorDesc] {
+        &self.monitors
+    }
+    pub fn screen_reader_log(&self) -> &[ScreenReaderEntry] {
+        &self.sr_log
+    }
+
+    pub fn set_a11y_config(&mut self, mut cfg: A11yConfig) {
+        cfg.magnifier_pct = A11yConfig::clamp_magnifier(cfg.magnifier_pct);
+        self.a11y = cfg;
+        self.damage.mark_dirty(self.surface.bounds());
+    }
+
+    pub fn set_scale_pct(&mut self, scale_pct: u16) -> Result<u16, UiError> {
+        let valid = normalize_scale_pct(scale_pct).ok_or(UiError::InvalidGeometry)?;
+        self.scale_pct = valid;
+        if let Some(m) = self.monitors.iter_mut().find(|m| m.id == 0) {
+            m.scale_pct = valid;
+        }
+        self.damage.mark_dirty(self.surface.bounds());
+        Ok(valid)
+    }
+
+    pub fn set_secondary_monitor(
+        &mut self,
+        enabled: bool,
+        width: u32,
+        height: u32,
+        scale_pct: u16,
+    ) -> Result<(), UiError> {
+        if !enabled {
+            self.monitors.retain(|m| m.id != 1);
+            return Ok(());
+        }
+        let eff_w = if width == 0 { self.width() } else { width };
+        let eff_h = if height == 0 { self.height() } else { height };
+        let eff_scale = if scale_pct == 0 {
+            100
+        } else {
+            normalize_scale_pct(scale_pct).ok_or(UiError::InvalidGeometry)?
+        };
+        if !(320..=3840).contains(&eff_w) || !(240..=2160).contains(&eff_h) {
+            return Err(UiError::InvalidGeometry);
+        }
+        let sec = MonitorDesc {
+            id: 1,
+            name: "Virtual-1".into(),
+            x: self.width() as i32,
+            y: 0,
+            width: eff_w,
+            height: eff_h,
+            scale_pct: eff_scale,
+            primary: false,
+            active: true,
+        };
+        if let Some(slot) = self.monitors.iter_mut().find(|m| m.id == 1) {
+            *slot = sec;
+        } else {
+            self.monitors.push(sec);
+        }
+        Ok(())
+    }
+
+    pub fn focus_prev(&mut self, window_id: WindowId) -> Result<Option<NodeId>, UiError> {
+        let win = self
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+            .ok_or(UiError::WindowNotFound)?;
+        let (focused, bounds) = (win.tree.focus_prev(), win.bounds);
+        if focused.is_some() {
+            self.mark_clamped_dirty(bounds);
+        }
+        Ok(focused)
+    }
+
+    pub(super) fn record_screen_reader_focus(
+        &mut self,
+        window_id: WindowId,
+        node_id: NodeId,
+    ) -> Option<ScreenReaderEntry> {
+        let node = self.window(window_id)?.tree.get(node_id)?;
+        let role = String::from(node.role.as_str());
+        let (name, text, value) = (node.name.clone(), node.text.clone(), node.value.clone());
+        let announcement = format_announcement(&role, &name, &text, &value);
+        let seq = self.next_sr_seq;
+        self.next_sr_seq = seq.saturating_add(1);
+        let entry = ScreenReaderEntry {
+            seq,
+            window_id,
+            node_id,
+            role,
+            name,
+            text,
+            value,
+            announcement,
+        };
+        if self.sr_log.len() >= MAX_SCREEN_READER_LOG {
+            self.sr_log.remove(0);
+        }
+        self.sr_log.push(entry.clone());
+        Some(entry)
+    }
+
+    pub fn focus_cycle(
+        &mut self,
+        window_id: WindowId,
+        reverse: bool,
+    ) -> Result<Option<ScreenReaderEntry>, UiError> {
+        self.activate_window(window_id)?;
+        let focused = if reverse {
+            self.focus_prev(window_id)?
+        } else {
+            self.focus_next(window_id)?
+        };
+        if self.a11y.magnifier_pct > 100 {
+            self.mark_magnifier_dirty();
+        }
+        Ok(focused.and_then(|nid| self.record_screen_reader_focus(window_id, nid)))
+    }
+
+    pub fn magnifier_lens_rect(&self) -> Option<Rect> {
+        let dw = self.surface.width();
+        let uh = self
+            .surface
+            .height()
+            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT);
+        if dw < MAG_LENS_W + 16 || uh < MAG_LENS_H + 16 {
+            return None;
+        }
+        let x = (dw - MAG_LENS_W - 8) as i32;
+        let y = (uh - MAG_LENS_H - 8) as i32;
+        Some(Rect::new(x, y, MAG_LENS_W, MAG_LENS_H))
+    }
+
+    pub(super) fn mark_magnifier_dirty(&mut self) {
+        if let Some(rect) = self.magnifier_lens_rect() {
+            self.mark_clamped_dirty(rect);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{InputEvent, KEY_LEFTSHIFT};
+    use crate::semantic::{Role, SemanticNode, SemanticTree};
+
+    #[test]
+    fn scale_monitors_hc_magnifier_focus_cycle_and_sr_log() {
+        let mut d = Desktop::new(800, 600);
+        assert_eq!((d.scale_pct(), d.monitors().len()), (100, 1));
+        assert_eq!(d.monitors()[0].name, "Primary-0");
+        assert_eq!((d.set_scale_pct(150), d.ui_font_px()), (Ok(150), 16));
+        assert_eq!((d.set_scale_pct(200), d.ui_font_px()), (Ok(200), 18));
+        assert_eq!(d.set_scale_pct(125), Err(UiError::InvalidGeometry));
+
+        d.set_secondary_monitor(true, 1024, 768, 150).unwrap();
+        assert_eq!((d.monitors().len(), d.monitors()[1].x), (2, 800));
+        assert_eq!(d.monitors()[1].name, "Virtual-1");
+        assert!(d.resize_desktop(1024, 768));
+        assert_eq!((d.monitors()[0].width, d.monitors()[1].x), (1024, 1024));
+        d.set_secondary_monitor(false, 0, 0, 100).unwrap();
+        assert_eq!(d.monitors().len(), 1);
+
+        let wid = d
+            .open_window(1, "Demo".into(), Rect::new(20, 20, 300, 200))
+            .unwrap();
+        let mut tree = SemanticTree::for_window("Demo", Rect::new(0, 0, 296, 172));
+        let mut btn = SemanticNode::new(1, Role::Button, "Apply", Rect::new(12, 12, 96, 28));
+        btn.text = "Apply".into();
+        tree.add_node(0, btn);
+        let mut inp = SemanticNode::new(2, Role::TextInput, "Filter", Rect::new(12, 52, 160, 26));
+        inp.value = "notes".into();
+        tree.add_node(0, inp);
+        d.set_window_tree(wid, tree).unwrap();
+
+        let a1 = d.focus_cycle(wid, false).unwrap().unwrap();
+        let a2 = d.focus_cycle(wid, false).unwrap().unwrap();
+        assert_eq!(
+            (a1.announcement.as_str(), a2.announcement.as_str()),
+            ("button: Apply", "text_input: Filter = notes")
+        );
+        assert_eq!(d.focus_cycle(wid, true).unwrap().unwrap().node_id, 1);
+
+        let cfg = A11yConfig {
+            high_contrast: true,
+            magnifier_pct: 200,
+            screen_reader: true,
+            focus_ring: true,
+        };
+        d.set_a11y_config(cfg);
+        let bar = d.status_bar_rect();
+        let c = d.window(wid).unwrap().client_rect();
+        let lens = d.magnifier_lens_rect().unwrap();
+        let (s, _) = d.render();
+        let px = |x, y| s.get_pixel(x, y);
+        assert_eq!(px(5, 5), Some(HC_DESKTOP_BG));
+        assert_eq!(px(bar.x + 2, bar.y), Some(HC_STATUS_BORDER));
+        assert_eq!(px(bar.x + 2, bar.y + 22), Some(HC_STATUS_BG));
+        assert_eq!(
+            (px(20, 20), px(22, 22)),
+            (Some(HC_BORDER_ACTIVE), Some(HC_BORDER_ACTIVE))
+        );
+        assert_eq!(px(25, 25), Some(HC_TITLE_ACTIVE));
+        assert_eq!(px(c.x + 12, c.y + 12), Some(HC_FOCUS_OUTER));
+        assert_eq!(px(c.x + 15, c.y + 15), Some(HC_FOCUS_INNER));
+        assert_eq!(px(lens.x, lens.y), Some(HC_MAG_BORDER));
+
+        let key = |code| InputEvent::Key {
+            code,
+            pressed: true,
+        };
+        d.handle_input(key(15));
+        assert_eq!(d.screen_reader_log().last().unwrap().node_id, 2);
+        d.handle_input(key(KEY_LEFTSHIFT));
+        d.handle_input(key(15));
+        assert_eq!(d.screen_reader_log().last().unwrap().node_id, 1);
+        for _ in 0..70 {
+            let _ = d.focus_cycle(wid, false).unwrap();
+        }
+        assert_eq!(d.screen_reader_log().len(), MAX_SCREEN_READER_LOG);
+
+        let raw: Vec<u8> = (0..16).flat_map(|_| 0xFF11_2233u32.to_le_bytes()).collect();
+        assert_eq!(d.present_surface_zero_copy(wid, &raw, 4, 4, 4, 2), Ok(16));
+        let cs = d.window(wid).unwrap().client_surface.as_ref().unwrap();
+        assert_eq!(cs.get_pixel(7, 7), Some(Color::rgb(0x11, 0x22, 0x33)));
+    }
+}

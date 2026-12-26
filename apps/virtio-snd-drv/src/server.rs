@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! IPC dispatcher and Ring-3 event loop for `virtio-snd-drv`.
 
-use crate::protocol::{AudioInfo, Reply, Request, STATUS_INVALID};
+use crate::protocol::{AudioInfo, CaptureInfo, Reply, Request, STATUS_INVALID};
 
 pub trait AudioDriverBackend {
     fn info(&self) -> AudioInfo;
@@ -9,6 +9,10 @@ pub trait AudioDriverBackend {
     fn play_tone(&mut self, freq_hz: u32, duration_ms: u32) -> Result<(u64, u64), u64>;
     fn attach_vmo(&mut self, handle: u64, bytes: u64) -> Result<(), u64>;
     fn play_pcm(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64>;
+    fn capture_info(&self) -> CaptureInfo;
+    fn capture_start(&mut self, loopback: bool) -> Result<CaptureInfo, u64>;
+    fn capture_read(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64>;
+    fn capture_stop(&mut self) -> Result<CaptureInfo, u64>;
 }
 
 pub fn dispatch_snd_request(backend: &mut impl AudioDriverBackend, request: Request) -> Reply {
@@ -28,6 +32,21 @@ pub fn dispatch_snd_request(backend: &mut impl AudioDriverBackend, request: Requ
         },
         Request::PlayPcm { offset, byte_len } => match backend.play_pcm(offset, byte_len) {
             Ok((frames, tones)) => Reply::tone(frames, tones),
+            Err(status) => Reply::error(status),
+        },
+        Request::CaptureInfo => Reply::capture_info(backend.capture_info()),
+        Request::CaptureStart { loopback } => match backend.capture_start(loopback) {
+            Ok(info) => Reply::capture_info(info),
+            Err(status) => Reply::error(status),
+        },
+        Request::CaptureRead { offset, byte_len } => match backend.capture_read(offset, byte_len) {
+            Ok((bytes_written, frames_captured)) => {
+                Reply::capture_read(bytes_written, frames_captured)
+            }
+            Err(status) => Reply::error(status),
+        },
+        Request::CaptureStop => match backend.capture_stop() {
+            Ok(info) => Reply::capture_info(info),
             Err(status) => Reply::error(status),
         },
         Request::Exit => Reply::error(STATUS_INVALID),
@@ -65,6 +84,22 @@ mod guest {
 
         fn play_pcm(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
             VirtioSndDriver::play_pcm(self, offset, byte_len)
+        }
+
+        fn capture_info(&self) -> CaptureInfo {
+            VirtioSndDriver::capture_info(self)
+        }
+
+        fn capture_start(&mut self, loopback: bool) -> Result<CaptureInfo, u64> {
+            VirtioSndDriver::capture_start(self, loopback)
+        }
+
+        fn capture_read(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
+            VirtioSndDriver::capture_read(self, offset, byte_len)
+        }
+
+        fn capture_stop(&mut self) -> Result<CaptureInfo, u64> {
+            VirtioSndDriver::capture_stop(self)
         }
     }
 
@@ -153,13 +188,34 @@ pub use guest::run;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::STATUS_OK;
+    use crate::protocol::{CaptureRing, STATUS_IO, STATUS_OK, synthesize_pcm_period};
 
     struct MockAudio {
         volume: u8,
         tones: u64,
         frames: u64,
         vmo_bytes: u64,
+        hw_capture: bool,
+        capturing: bool,
+        loopback: bool,
+        frames_captured: u64,
+        ring: CaptureRing,
+    }
+
+    impl MockAudio {
+        fn new(hw_capture: bool) -> Self {
+            Self {
+                volume: 80,
+                tones: 0,
+                frames: 0,
+                vmo_bytes: 0,
+                hw_capture,
+                capturing: false,
+                loopback: false,
+                frames_captured: 0,
+                ring: CaptureRing::new(),
+            }
+        }
     }
 
     impl AudioDriverBackend for MockAudio {
@@ -180,8 +236,13 @@ mod tests {
             self.volume
         }
 
-        fn play_tone(&mut self, _freq_hz: u32, duration_ms: u32) -> Result<(u64, u64), u64> {
+        fn play_tone(&mut self, freq_hz: u32, duration_ms: u32) -> Result<(u64, u64), u64> {
             let frames = (48_000 * u64::from(duration_ms)) / 1000;
+            if self.capturing && self.loopback {
+                let mut buf = [0u8; 1024];
+                synthesize_pcm_period(freq_hz, 48_000, 2, self.volume, 0, 256, &mut buf);
+                self.ring.push_bytes(&buf);
+            }
             self.tones += 1;
             self.frames += frames;
             Ok((frames, self.tones))
@@ -201,16 +262,51 @@ mod tests {
             self.frames += frames;
             Ok((frames, self.tones))
         }
+
+        fn capture_info(&self) -> CaptureInfo {
+            CaptureInfo {
+                input_stream_id: 1,
+                hw_capture_present: self.hw_capture,
+                capturing: self.capturing,
+                loopback: self.loopback,
+                sample_rate: 48_000,
+                channels: 2,
+                frames_captured: self.frames_captured,
+                available_bytes: self.ring.available_bytes() as u32,
+            }
+        }
+
+        fn capture_start(&mut self, loopback: bool) -> Result<CaptureInfo, u64> {
+            if !loopback && !self.hw_capture {
+                return Err(STATUS_IO);
+            }
+            self.ring.clear();
+            self.capturing = true;
+            self.loopback = loopback;
+            Ok(self.capture_info())
+        }
+
+        fn capture_read(&mut self, offset: u64, byte_len: u64) -> Result<(u64, u64), u64> {
+            if !self.capturing || offset + byte_len > self.vmo_bytes {
+                return Err(STATUS_INVALID);
+            }
+            let to_read = self.ring.available_bytes().min(byte_len as usize) & !3;
+            let mut tmp = alloc::vec![0u8; to_read];
+            let n = self.ring.read_bytes(&mut tmp);
+            self.frames_captured += (n / 4) as u64;
+            Ok((n as u64, self.frames_captured))
+        }
+
+        fn capture_stop(&mut self) -> Result<CaptureInfo, u64> {
+            self.capturing = false;
+            self.loopback = false;
+            Ok(self.capture_info())
+        }
     }
 
     #[test]
-    fn dispatches_info_volume_and_tone() {
-        let mut dev = MockAudio {
-            volume: 80,
-            tones: 0,
-            frames: 0,
-            vmo_bytes: 0,
-        };
+    fn dispatches_info_volume_tone_and_capture() {
+        let mut dev = MockAudio::new(false);
         let info = dispatch_snd_request(&mut dev, Request::Info);
         assert_eq!(info.words[0], STATUS_OK);
         assert_eq!(info.words[1], 2);
@@ -250,5 +346,51 @@ mod tests {
         assert_eq!(pcm_ok.words[0], STATUS_OK);
         assert_eq!(pcm_ok.words[1], 256);
         assert_eq!(pcm_ok.words[2], 2);
+
+        // Non-loopback fails when hardware capture is absent; read fails while stopped.
+        let hw_err = dispatch_snd_request(&mut dev, Request::CaptureStart { loopback: false });
+        assert_eq!(hw_err.words[0], STATUS_IO);
+        let read_stopped = dispatch_snd_request(
+            &mut dev,
+            Request::CaptureRead {
+                offset: 0,
+                byte_len: 512,
+            },
+        );
+        assert_eq!(read_stopped.words[0], STATUS_INVALID);
+
+        // Loopback capture receives mirrored tone PCM and stops cleanly.
+        let started = dispatch_snd_request(&mut dev, Request::CaptureStart { loopback: true });
+        assert_eq!(started.words[0], STATUS_OK);
+        let sinfo = CaptureInfo::from_reply_words(started.words);
+        assert!(sinfo.capturing && sinfo.loopback && !sinfo.hw_capture_present);
+
+        let _ = dispatch_snd_request(
+            &mut dev,
+            Request::PlayTone {
+                freq_hz: 440,
+                duration_ms: 20,
+            },
+        );
+        let cinfo = CaptureInfo::from_reply_words(
+            dispatch_snd_request(&mut dev, Request::CaptureInfo).words,
+        );
+        assert_eq!(cinfo.available_bytes, 1024);
+
+        let read_ok = dispatch_snd_request(
+            &mut dev,
+            Request::CaptureRead {
+                offset: 0,
+                byte_len: 1024,
+            },
+        );
+        assert_eq!(read_ok.words[0], STATUS_OK);
+        assert_eq!(read_ok.words[1], 1024);
+        assert_eq!(read_ok.words[2], 256);
+
+        let stopped = dispatch_snd_request(&mut dev, Request::CaptureStop);
+        assert_eq!(stopped.words[0], STATUS_OK);
+        let st_info = CaptureInfo::from_reply_words(stopped.words);
+        assert!(!st_info.capturing && !st_info.loopback && st_info.frames_captured == 256);
     }
 }
