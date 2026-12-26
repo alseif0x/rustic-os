@@ -971,6 +971,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         },
     ];
     net_actions.extend(super::bt_ops::bt_action_descs());
+    net_actions.extend(super::ssh_ops::net_listen_action_descs());
     registry.register(ServiceDesc {
         name: String::from("net"),
         version: String::from("0.1.0"),
@@ -1351,6 +1352,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     register_js_schema(&mut registry);
     register_mission_schema(&mut registry);
     registry.register(super::local_ai_ops::ai_service_desc());
+    registry.register(super::ssh_ops::ssh_service_desc());
 
     registry
 }

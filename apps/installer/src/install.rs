@@ -337,6 +337,7 @@ impl InstallPlan {
                 | "editor-gui.elf"
                 | "viewer.elf"
                 | "launcher.elf"
+                | "sshd.elf"
         ) {
             return true;
         }
@@ -1261,6 +1262,14 @@ vault_pass=mi-clave-segura!
         assert!(rfs.stat("/bin/browser-tab.elf").is_ok());
         assert!(rfs.stat("/bin/wasm-run.elf").is_err());
         assert!(rfs.stat("/bin/install-gui.elf").is_err());
+        assert!(plan.should_install_bin("sshd.elf"));
+        assert!(
+            InstallPlan {
+                profile: String::from("minimal"),
+                ..InstallPlan::default()
+            }
+            .should_install_bin("sshd.elf")
+        );
         assert!(rfs.stat("/home/joe/README.txt").is_ok());
         assert!(rfs.stat("/home/joe/Downloads").is_ok());
 

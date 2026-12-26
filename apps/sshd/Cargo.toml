@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "rustic-sshd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sshd"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[features]
+native = []
+
+[dependencies]
+rustic-crypto = { path = "../../crates/crypto" }
+rustic-sdk = { path = "../../crates/sdk" }
+rustic-ssh = { path = "../../crates/ssh" }
+
+[lints]
+workspace = true

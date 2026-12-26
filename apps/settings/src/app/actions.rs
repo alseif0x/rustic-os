@@ -6,7 +6,7 @@ use rustic_sdk::rbus::Value;
 
 use super::{
     SettingsBus, SettingsState, apply_bt_scan_payload, apply_bt_status_payload, rbus_req,
-    refresh_bt, refresh_network, refresh_users, refresh_wifi,
+    refresh_bt, refresh_network, refresh_ssh, refresh_users, refresh_wifi,
 };
 
 pub(super) fn set_keymap(bus: &mut impl SettingsBus, state: &mut SettingsState, layout: &str) {
@@ -557,6 +557,64 @@ pub(super) fn sync_ntp_clock(bus: &mut impl SettingsBus, state: &mut SettingsSta
         }
         Err(_) => {
             state.status_line = String::from("SNTP sync IPC error");
+        }
+    }
+}
+
+pub(super) fn toggle_ssh(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if state.ssh_enabled {
+        match bus.call(&rbus_req("ssh", "disable", "service:ssh", Vec::new())) {
+            Ok(r) if r.status.is_ok() => {
+                refresh_ssh(bus, state);
+                state.status_line = String::from("SSH Remote Access disabled");
+            }
+            Ok(r) => {
+                let detail = r
+                    .payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+                state.status_line = format!("SSH disable rejected: {detail}");
+            }
+            Err(_) => {
+                state.status_line = String::from("SSH disable IPC error");
+            }
+        }
+    } else {
+        let fallback_port = if (1..=65535).contains(&state.ssh_port) {
+            state.ssh_port
+        } else {
+            22
+        };
+        let args = if fallback_port != 22 {
+            vec![(String::from("port"), Value::U64(fallback_port))]
+        } else {
+            Vec::new()
+        };
+        match bus.call(&rbus_req("ssh", "enable", "service:ssh", args)) {
+            Ok(r) if r.status.is_ok() => {
+                let port = r
+                    .payload
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .filter(|&p| p > 0)
+                    .unwrap_or(fallback_port);
+                refresh_ssh(bus, state);
+                state.status_line = format!("SSH Remote Access enabled (port {port})");
+            }
+            Ok(r) => {
+                let detail = r
+                    .payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+                state.status_line = format!("SSH enable rejected: {detail}");
+            }
+            Err(_) => {
+                state.status_line = String::from("SSH enable IPC error");
+            }
         }
     }
 }

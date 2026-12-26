@@ -1588,6 +1588,10 @@ pub fn cmd_settings(
                 ResourceScope::service("net").expect("valid net scope"),
                 ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
             ),
+            (
+                ResourceScope::service("ssh").expect("valid ssh scope"),
+                ActionMask::READ | ActionMask::WRITE,
+            ),
         ],
         jobs,
         sup,

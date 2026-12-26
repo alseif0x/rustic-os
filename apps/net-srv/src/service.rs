@@ -96,6 +96,7 @@ pub struct NetService<N: NicTransport, R: RngTransport, C: ClockSource> {
     dhcp_acquired: bool,
     rx_scratch: Vec<u8>,
     ephemeral_seq: u16,
+    pub(crate) closing_tcp: Vec<(rustic_net::TcpConnId, u64)>,
 }
 
 impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
@@ -126,6 +127,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             dhcp_acquired: false,
             rx_scratch: vec![0u8; MAX_ETH_FRAME_BYTES],
             ephemeral_seq: 0,
+            closing_tcp: Vec::new(),
         }
     }
 
@@ -275,6 +277,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         let _ = self.pump(0);
         let now = self.clock.now_ticks();
         self.pool.prune(now, &mut self.stack);
+        self.prune_closing_tcp();
         let _ = self.flush_tx();
     }
 
@@ -282,9 +285,15 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     pub fn shutdown(&mut self) {
         let now = self.clock.now_ticks();
         self.pool.clear(now, &mut self.stack);
+        self.clear_closing_tcp(now);
         let _ = self.flush_tx();
         self.nic.shutdown();
         self.rng.shutdown();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nic_mut_for_test(&mut self) -> &mut N {
+        &mut self.nic
     }
 
     pub(crate) fn effective_unix_secs(&self) -> i64 {
@@ -853,6 +862,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     Err(status) => Reply::error(status),
                 }
             }
+            Request::TcpServer(tcp_req) => self.dispatch_tcp_server(tcp_req, vmo),
             Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
         }
     }
@@ -1632,7 +1642,15 @@ mod guest {
             let msg = match client.receive() {
                 Ok(message) => message,
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    if sdk_runtime::wait_set(&[client.token()], IDLE_WAIT_TICKS).is_ok() {
+                    let wait_ticks = if service.has_passive_tcp_activity() {
+                        crate::tcp_server::TCP_LISTEN_WAIT_TICKS
+                    } else {
+                        IDLE_WAIT_TICKS
+                    };
+                    if sdk_runtime::wait_set(&[client.token()], wait_ticks).is_ok() {
+                        if service.has_passive_tcp_activity() {
+                            service.pump_tcp_background();
+                        }
                         continue;
                     }
                     break;

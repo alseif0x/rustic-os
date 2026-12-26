@@ -256,6 +256,42 @@ pub trait NetBackend {
             "https_stream_unsupported",
         ))
     }
+    fn tcp_listen(&mut self, _port: u16) -> Result<(), NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "tcp_server_unsupported",
+        ))
+    }
+    fn tcp_unlisten(&mut self, _port: u16) -> Result<(), NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "tcp_server_unsupported",
+        ))
+    }
+    fn tcp_accept(&mut self, _port: u16) -> Result<Option<(u32, [u8; 4], u16)>, NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "tcp_server_unsupported",
+        ))
+    }
+    fn tcp_io(
+        &mut self,
+        _conn_id: u32,
+        _tx: &[u8],
+        _max_rx: usize,
+        _close_write: bool,
+    ) -> Result<(Vec<u8>, u8, usize), NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "tcp_server_unsupported",
+        ))
+    }
+    fn tcp_close(&mut self, _conn_id: u32) -> Result<(), NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "tcp_server_unsupported",
+        ))
+    }
 }
 
 /// `net-srv` 64-byte IPC wire opcodes (must stay in lockstep with `apps/net-srv/src/wire.rs`).
@@ -280,6 +316,11 @@ pub const NET_OP_SET_DOH: u64 = 18;
 pub const NET_OP_NET_STATS: u64 = 19;
 pub const NET_OP_HTTPS_STREAM_START: u64 = 20;
 pub const NET_OP_HTTPS_STREAM_POLL: u64 = 21;
+pub const NET_OP_TCP_LISTEN: u64 = 22;
+pub const NET_OP_TCP_UNLISTEN: u64 = 23;
+pub const NET_OP_TCP_ACCEPT: u64 = 24;
+pub const NET_OP_TCP_IO: u64 = 25;
+pub const NET_OP_TCP_CLOSE: u64 = 26;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -1121,6 +1162,118 @@ mod guest {
                 data,
                 done: reply[2] != 0,
             })
+        }
+
+        fn tcp_listen(&mut self, port: u16) -> Result<(), NetCallError> {
+            if port == 0 {
+                return Err(NetCallError::new(RBusError::Invalid, "invalid_port"));
+            }
+            let reply = self.rpc(
+                [NET_OP_TCP_LISTEN, u64::from(port), 0, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            Ok(())
+        }
+
+        fn tcp_unlisten(&mut self, port: u16) -> Result<(), NetCallError> {
+            if port == 0 {
+                return Err(NetCallError::new(RBusError::Invalid, "invalid_port"));
+            }
+            let reply = self.rpc(
+                [NET_OP_TCP_UNLISTEN, u64::from(port), 0, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            Ok(())
+        }
+
+        fn tcp_accept(&mut self, port: u16) -> Result<Option<(u32, [u8; 4], u16)>, NetCallError> {
+            if port == 0 {
+                return Err(NetCallError::new(RBusError::Invalid, "invalid_port"));
+            }
+            let reply = self.rpc(
+                [NET_OP_TCP_ACCEPT, u64::from(port), 0, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            if reply[1] == 0 {
+                return Ok(None);
+            }
+            let conn_id = u32::try_from(reply[1])
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let peer_ip =
+                unpack_ipv4(reply[2]).ok_or(NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let peer_port = u16::try_from(reply[3])
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            Ok(Some((conn_id, peer_ip, peer_port)))
+        }
+
+        fn tcp_io(
+            &mut self,
+            conn_id: u32,
+            tx: &[u8],
+            max_rx: usize,
+            close_write: bool,
+        ) -> Result<(Vec<u8>, u8, usize), NetCallError> {
+            if conn_id == 0 {
+                return Err(NetCallError::new(RBusError::Invalid, "invalid_conn_id"));
+            }
+            let (tx_off, tx_len) = if tx.is_empty() {
+                (0, 0)
+            } else {
+                self.write_in(tx)?
+            };
+            let rx_cap = max_rx.min(OUT_CAP);
+            let rx_off = if rx_cap > 0 { OUT_OFF as u64 } else { 0 };
+            let reply = self.rpc(
+                [
+                    NET_OP_TCP_IO,
+                    u64::from(conn_id),
+                    tx_off,
+                    tx_len,
+                    rx_off,
+                    rx_cap as u64,
+                    u64::from(close_write),
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            let rx_len = usize::try_from(reply[1])
+                .map_err(|_| NetCallError::new(RBusError::TooLarge, "bounds"))?;
+            let rx = if rx_len > 0 {
+                self.read_out(rx_len)?
+            } else {
+                Vec::new()
+            };
+            let state_code = u8::try_from(reply[2])
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            let tx_accepted = usize::try_from(reply[3])
+                .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"))?;
+            Ok((rx, state_code, tx_accepted))
+        }
+
+        fn tcp_close(&mut self, conn_id: u32) -> Result<(), NetCallError> {
+            if conn_id == 0 {
+                return Err(NetCallError::new(RBusError::Invalid, "invalid_conn_id"));
+            }
+            let reply = self.rpc(
+                [NET_OP_TCP_CLOSE, u64::from(conn_id), 0, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            Ok(())
         }
     }
 

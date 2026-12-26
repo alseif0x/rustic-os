@@ -13,6 +13,7 @@ use rustic_sdk::{
 use super::*;
 
 use super::launchers::*;
+use super::ssh_ctl::{SshDaemonState, poll_ssh_control};
 use super::telemetry::{
     driver_short_name, parse_requested_disk_driver, poll_driver_watchdog, publish_live_telemetry,
     report_sys_progress, run_installer_process, update_taskbar_status,
@@ -210,7 +211,7 @@ pub(super) fn terminate_user_desktop_jobs(
 ) {
     let mut kept = Vec::new();
     for job in jobs.drain(..) {
-        if job.auto_reap && Some(job.pid) != keep_pid {
+        if job.auto_reap && Some(job.pid) != keep_pid && job.name != "sshd" {
             kill_and_reap(job.pid);
             let _ = rbus
                 .client
@@ -377,7 +378,9 @@ pub(super) fn poll_sys_control(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
     desktop_session: &mut DesktopSessionState,
+    ssh_state: &mut SshDaemonState,
 ) -> Option<ShutdownAction> {
+    poll_ssh_control(me, vfs, rbus, jobs, pending_rbus, ssh_state);
     let req = CallRequest {
         service: String::from("sys"),
         action: String::from("poll_control"),

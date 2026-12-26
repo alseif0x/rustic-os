@@ -61,7 +61,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
         reg.list_services(),
         vec![
             "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
-            "llm", "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai"
+            "llm", "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh",
         ]
     );
 
@@ -155,6 +155,11 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "bt_pair",
             "bt_disconnect",
             "set_bt_domain",
+            "tcp_listen",
+            "tcp_unlisten",
+            "tcp_accept",
+            "tcp_io",
+            "tcp_close",
         ]
     );
 
@@ -224,6 +229,22 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     let ai = reg.describe("ai").unwrap();
     let ai_actions: Vec<&str> = ai.actions.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(ai_actions, vec!["info", "infer", "plan_mission"]);
+
+    let ssh = reg.describe("ssh").unwrap();
+    let ssh_actions: Vec<&str> = ssh.actions.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        ssh_actions,
+        vec![
+            "status",
+            "enable",
+            "disable",
+            "add_key",
+            "list_keys",
+            "remove_key",
+            "set_runtime",
+            "poll_control",
+        ]
+    );
 }
 
 #[test]

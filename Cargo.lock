@@ -431,6 +431,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-ssh"
+version = "4.0.0"
+dependencies = [
+ "rustic-crypto",
+]
+
+[[package]]
+name = "rustic-sshd"
+version = "4.0.0"
+dependencies = [
+ "rustic-crypto",
+ "rustic-sdk",
+ "rustic-ssh",
+]
+
+[[package]]
 name = "rustic-std"
 version = "4.0.0"
 dependencies = [

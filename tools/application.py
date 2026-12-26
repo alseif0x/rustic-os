@@ -64,6 +64,7 @@ STANDALONE_APPS = (
     "std-smoke",
     "linux-compat",
     "demo3d",
+    "sshd",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

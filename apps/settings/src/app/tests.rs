@@ -14,6 +14,12 @@ struct MockSettingsBus {
     users: Vec<(String, String)>,
     net_profile: String,
     net_rules: Vec<String>,
+    ssh_available: bool,
+    ssh_enabled: bool,
+    ssh_running: bool,
+    ssh_port: u64,
+    ssh_keys: u64,
+    ssh_fp: String,
     wifi_connected: bool,
     wifi_ssid: String,
     bt_enabled: bool,
@@ -46,6 +52,12 @@ impl Default for MockSettingsBus {
             users: vec![(String::from("joe"), String::from("admin"))],
             net_profile: String::from("offline"),
             net_rules: Vec::new(),
+            ssh_available: true,
+            ssh_enabled: false,
+            ssh_running: false,
+            ssh_port: 22,
+            ssh_keys: 1,
+            ssh_fp: String::from("SHA256:rusticSshTest"),
             wifi_connected: false,
             wifi_ssid: String::new(),
             bt_enabled: true,
@@ -327,6 +339,83 @@ impl SettingsBus for MockSettingsBus {
                 self.net_rules.clear();
                 self.net_profile = String::from("offline");
                 Value::Map(vec![(String::from("cleared"), Value::Bool(true))])
+            }
+            ("ssh", "status") => {
+                if !self.ssh_available {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Unsupported),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("ssh_unavailable")),
+                        )]),
+                        audit_seq: 1,
+                    });
+                }
+                Value::Map(vec![
+                    (String::from("enabled"), Value::Bool(self.ssh_enabled)),
+                    (String::from("running"), Value::Bool(self.ssh_running)),
+                    (String::from("port"), Value::U64(self.ssh_port)),
+                    (
+                        String::from("pid"),
+                        Value::U64(if self.ssh_running { 42 } else { 0 }),
+                    ),
+                    (
+                        String::from("host_fingerprint"),
+                        Value::Str(self.ssh_fp.clone()),
+                    ),
+                    (
+                        String::from("authorized_keys_count"),
+                        Value::U64(self.ssh_keys),
+                    ),
+                    (String::from("active_sessions"), Value::U64(0)),
+                    (String::from("total_logins"), Value::U64(0)),
+                    (String::from("failed_auths"), Value::U64(0)),
+                ])
+            }
+            ("ssh", "enable") => {
+                if !self.ssh_available {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("ssh_denied")),
+                        )]),
+                        audit_seq: 1,
+                    });
+                }
+                self.ssh_port = req.arg("port").and_then(Value::as_u64).unwrap_or(22);
+                self.ssh_enabled = true;
+                self.ssh_running = true;
+                Value::Map(vec![
+                    (String::from("enabled"), Value::Bool(true)),
+                    (String::from("port"), Value::U64(self.ssh_port)),
+                    (
+                        String::from("action"),
+                        Value::Str(format!("start:{}", self.ssh_port)),
+                    ),
+                ])
+            }
+            ("ssh", "disable") => {
+                if !self.ssh_available {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("ssh_denied")),
+                        )]),
+                        audit_seq: 1,
+                    });
+                }
+                self.ssh_enabled = false;
+                self.ssh_running = false;
+                Value::Map(vec![
+                    (String::from("enabled"), Value::Bool(false)),
+                    (String::from("port"), Value::U64(self.ssh_port)),
+                    (String::from("action"), Value::Str(String::from("stop"))),
+                ])
             }
             ("ui", "poll_event") => {
                 if let Some((node_id, action, arg)) = self.events.first().copied() {
@@ -789,6 +878,198 @@ fn settings_wifi_dataplane_bluetooth_flow_and_non_overlapping_scene_bounds() {
     }
 
     // Verify all text commands (16px glyph height) do not vertically overlap within overlapping X spans.
+    let text_boxes: Vec<(u64, u64, u64, &str)> = cmds
+        .iter()
+        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))
+        .map(|c| {
+            let x = c.get("x").and_then(Value::as_u64).unwrap();
+            let y = c.get("y").and_then(Value::as_u64).unwrap();
+            let s = c.get("text").and_then(Value::as_str).unwrap();
+            let w = (s.chars().count() as u64) * 8;
+            (x, y, w, s)
+        })
+        .collect();
+    for i in 0..text_boxes.len() {
+        let (ax, ay, aw, as_str) = text_boxes[i];
+        assert!(
+            ay + 16 <= win_h,
+            "text '{as_str}' at y={ay} overflows window height {win_h}"
+        );
+        for &(bx, by, bw, bs_str) in text_boxes.iter().skip(i + 1) {
+            let overlap = ax < bx + bw && bx < ax + aw && ay < by + 16 && by < ay + 16;
+            assert!(
+                !overlap,
+                "text '{as_str}' ({ax},{ay},w={aw}) overlaps '{bs_str}' ({bx},{by},w={bw})"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_network_tab_ssh_toggle_and_non_overlapping_bounds() {
+    // 1. Clicking NODE_BTN_SSH_TOGGLE enables SSH, then disables it on second click.
+    let mut bus = MockSettingsBus {
+        events: vec![
+            (NODE_TAB_NETWORK, "click", ""),
+            (NODE_BTN_SSH_TOGGLE, "click", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        ..MockSettingsBus::default()
+    };
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert!(bus.ssh_enabled);
+    assert!(bus.ssh_running);
+    assert!(bus.closed);
+
+    bus.closed = false;
+    bus.events = vec![
+        (NODE_TAB_NETWORK, "click", ""),
+        (NODE_BTN_SSH_TOGGLE, "click", ""),
+        (NODE_BTN_CLOSE, "click", ""),
+    ];
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert!(!bus.ssh_enabled);
+    assert!(!bus.ssh_running);
+    assert!(bus.closed);
+
+    // 2. Graceful fallback when service:ssh is unavailable.
+    let mut no_ssh_bus = MockSettingsBus {
+        ssh_available: false,
+        ..MockSettingsBus::default()
+    };
+    let mut fallback_state = SettingsState {
+        active_tab: SettingsTab::Network,
+        ssh_enabled: true,
+        ssh_running: true,
+        ssh_port: 2222,
+        ssh_keys: 5,
+        ssh_fp: String::from("SHA256:stale"),
+        ..SettingsState::default()
+    };
+    refresh_network(&mut no_ssh_bus, &mut fallback_state);
+    assert!(!fallback_state.ssh_enabled);
+    assert!(!fallback_state.ssh_running);
+    assert_eq!(fallback_state.ssh_port, 22);
+    assert_eq!(fallback_state.ssh_keys, 0);
+    assert!(fallback_state.ssh_fp.is_empty());
+
+    let (off_nodes, _) = build_scene(&fallback_state, 600, 548);
+    let off_status = off_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_SSH_STATUS))
+        .expect("NODE_SSH_STATUS");
+    assert_eq!(
+        off_status.get("text").and_then(Value::as_str),
+        Some("SSH: Disabled (port 22)")
+    );
+    let off_btn = off_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_SSH_TOGGLE))
+        .expect("NODE_BTN_SSH_TOGGLE");
+    assert_eq!(
+        off_btn.get("text").and_then(Value::as_str),
+        Some("Enable SSH")
+    );
+
+    // 3. Running state + full 4 egress rules renders cleanly with zero node or text overlap.
+    let mut full_state = SettingsState {
+        active_tab: SettingsTab::Network,
+        net_available: true,
+        net_profile: String::from("public_web"),
+        net_rules: vec![
+            String::from("udp 10.0.2.3:53"),
+            String::from("https *:443"),
+            String::from("tcp api.rustic.test:8443"),
+            String::from("https updates.rustic.test:443"),
+        ],
+        ssh_enabled: true,
+        ssh_running: true,
+        ssh_port: 22,
+        ssh_keys: 1,
+        ssh_fp: String::from("SHA256:rusticSshTest"),
+        status_line: String::from("SSH Remote Access enabled (port 22)"),
+        ..SettingsState::default()
+    };
+    toggle_ssh(&mut bus, &mut full_state);
+    // Re-enable so we assert running scene text & Disable SSH label.
+    toggle_ssh(&mut bus, &mut full_state);
+    assert!(full_state.ssh_enabled);
+    assert!(full_state.ssh_running);
+    assert_eq!(
+        full_state.status_line,
+        "SSH Remote Access enabled (port 22)"
+    );
+
+    let cfg = SettingsConfig::default();
+    let (nodes, cmds) = build_scene(&full_state, cfg.w, cfg.h);
+    let ssh_label = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_SSH_STATUS))
+        .expect("NODE_SSH_STATUS");
+    assert_eq!(
+        ssh_label.get("name").and_then(Value::as_str),
+        Some("SshStatus")
+    );
+    assert_eq!(
+        ssh_label.get("text").and_then(Value::as_str),
+        Some("SSH: Running (:22) | Keys: 1 | SHA256:rusticSshTest")
+    );
+    let ssh_btn = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_SSH_TOGGLE))
+        .expect("NODE_BTN_SSH_TOGGLE");
+    assert_eq!(
+        ssh_btn.get("name").and_then(Value::as_str),
+        Some("ToggleSsh")
+    );
+    assert_eq!(
+        ssh_btn.get("text").and_then(Value::as_str),
+        Some("Disable SSH")
+    );
+
+    let win = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_WINDOW))
+        .expect("window node");
+    let win_w = win.get("w").and_then(Value::as_u64).unwrap();
+    let win_h = win.get("h").and_then(Value::as_u64).unwrap();
+    let child_ids: Vec<u64> = match win.get("children") {
+        Some(Value::List(list)) => list.iter().filter_map(Value::as_u64).collect(),
+        _ => Vec::new(),
+    };
+    let mut rects: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+    for n in &nodes {
+        let id = n.get("id").and_then(Value::as_u64).unwrap();
+        if id == NODE_WINDOW {
+            continue;
+        }
+        assert!(
+            child_ids.contains(&id),
+            "node {id} missing from NODE_WINDOW children"
+        );
+        let x = n.get("x").and_then(Value::as_u64).unwrap();
+        let y = n.get("y").and_then(Value::as_u64).unwrap();
+        let w = n.get("w").and_then(Value::as_u64).unwrap();
+        let h = n.get("h").and_then(Value::as_u64).unwrap();
+        assert!(
+            x + w <= win_w && y + h <= win_h,
+            "node {id} ({x},{y},{w},{h}) exceeds window ({win_w}x{win_h})"
+        );
+        rects.push((id, x, y, w, h));
+    }
+    assert_eq!(rects.len(), child_ids.len());
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let (id_a, ax, ay, aw, ah) = rects[i];
+            let (id_b, bx, by, bw, bh) = rects[j];
+            let overlap = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+            assert!(
+                !overlap,
+                "nodes {id_a} ({ax},{ay},{aw},{ah}) and {id_b} ({bx},{by},{bw},{bh}) overlap"
+            );
+        }
+    }
+
     let text_boxes: Vec<(u64, u64, u64, &str)> = cmds
         .iter()
         .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))

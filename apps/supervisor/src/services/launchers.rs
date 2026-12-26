@@ -720,6 +720,11 @@ pub(super) fn launch_settings_app(
     } else {
         ActionMask::READ
     };
+    let ssh_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE
+    } else {
+        ActionMask::READ
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -749,6 +754,11 @@ pub(super) fn launch_settings_app(
         (
             ResourceScope::Service(String::from("net")),
             net_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("ssh")),
+            ssh_mask,
             ConfirmationPolicy::None,
         ),
     ];
