@@ -8,6 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 use rustic_ui::{Rect, WindowChrome};
 
 /// Default window title for the file manager.
@@ -32,6 +33,8 @@ pub const NODE_PREVIEW_TITLE: u64 = 15;
 pub const NODE_HOME: u64 = 16;
 pub const NODE_OPEN_FILE: u64 = 17;
 pub const NODE_USB: u64 = 18;
+pub const NODE_PLACE_WORK: u64 = 19;
+pub const NODE_PLACE_SNAPS: u64 = 20;
 pub const NODE_ENTRY_BASE: u64 = 100;
 pub const NODE_PREVIEW_BASE: u64 = 200;
 pub const NODE_SNAP_BASE: u64 = 300;
@@ -71,12 +74,15 @@ pub const BADGE_PKG_COLOR: u32 = 0xFFFB_923C;
 pub const BADGE_BIN_COLOR: u32 = 0xFF94_A3B8;
 
 const MIN_WIN_DIM: u64 = 48;
-const TOOLBAR_HEIGHT: u32 = 32;
+const TOOLBAR_HEIGHT: u32 = 44;
+const SIDEBAR_WIDTH_WIDE: u32 = 164;
+const SIDEBAR_WIDTH_COMPACT: u32 = 128;
 const LINE_HEIGHT: u32 = 16;
-const CHAR_WIDTH: u32 = 8;
-const ROW_HEIGHT: u32 = 20;
-const ROW_STRIDE: u32 = 22;
-const MAX_VISIBLE_ENTRIES: usize = 24;
+const CHAR_WIDTH: u32 = 7;
+const ROW_HEIGHT: u32 = 24;
+const ROW_STRIDE: u32 = 26;
+const MAX_VISIBLE_ENTRIES: usize = 20;
+const THEME_POLL_INTERVAL: u32 = 24;
 
 /// Parsed optional `key=value` configuration for `/bin/files.elf`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +248,7 @@ pub struct FilesState {
     snapshots: Vec<SnapRow>,
     status: String,
     context_menu: Option<FilesContextMenu>,
+    theme: ShellThemeSnapshot,
 }
 
 impl FilesState {
@@ -260,6 +267,53 @@ impl FilesState {
             snapshots: Vec::new(),
             status: String::from("RusticFS CoW Snapshots Ready"),
             context_menu: None,
+            theme: ShellThemeSnapshot::default(),
+        }
+    }
+
+    /// Returns the active Aurora Forge shell theme snapshot.
+    pub fn theme(&self) -> &ShellThemeSnapshot {
+        &self.theme
+    }
+
+    /// Queries `ui.shell_config` (with `session.status` theme fallback) for live Dark/Light/Accent sync.
+    pub fn sync_theme(&mut self, bus: &mut impl FilesBus) -> bool {
+        let mut next = ShellThemeSnapshot::default();
+        let mut got_theme_from_shell = false;
+        if let Ok(resp) = bus.call(&query_shell_config_request())
+            && resp.status.is_ok()
+        {
+            got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some();
+            next = parse_shell_config(&resp.payload);
+        }
+        if !got_theme_from_shell
+            && let Ok(resp) = bus.call(&ui_request("theme", Vec::new()))
+            && resp.status.is_ok()
+            && let Some(theme) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !theme.eq_ignore_ascii_case("light");
+            got_theme_from_shell = true;
+        }
+        if !got_theme_from_shell
+            && let Ok(resp) = bus.call(&CallRequest {
+                service: String::from("session"),
+                action: String::from("status"),
+                resource: String::from("service:session"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            })
+            && resp.status.is_ok()
+            && let Some(theme) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !theme.eq_ignore_ascii_case("light");
+        }
+        if next != self.theme {
+            self.theme = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -634,28 +688,44 @@ impl FilesState {
         &self.snapshots[start..]
     }
 
+    pub(super) fn sidebar_width(&self) -> u32 {
+        if self.client_w >= 480 {
+            SIDEBAR_WIDTH_WIDE
+        } else if self.client_w >= 340 {
+            SIDEBAR_WIDTH_COMPACT
+        } else {
+            0
+        }
+    }
+
     pub(super) fn split_metrics(&self) -> (u32, u32, u32, u32) {
-        let bottom_h = if self.client_h >= 240 {
-            104
+        let sidebar_w = self.sidebar_width();
+        let bottom_h = if self.client_h >= 280 {
+            98
         } else {
             (self.client_h / 3).max(68)
         };
-        let split_y = self.client_h.saturating_sub(bottom_h).max(96);
-        let avail_w = self.client_w.saturating_sub(18);
-        let left_w = ((avail_w * 45) / 100)
-            .max(120)
-            .min(avail_w.saturating_sub(60).max(120));
-        let right_x = left_w.saturating_add(12);
+        let split_y = self.client_h.saturating_sub(bottom_h + 10).max(112);
+        let main_x = sidebar_w.saturating_add(10);
+        let main_w = self
+            .client_w
+            .saturating_sub(sidebar_w.saturating_add(20))
+            .max(120);
+        let avail_w = main_w.saturating_sub(10);
+        let left_w = ((avail_w * 52) / 100)
+            .max(110)
+            .min(avail_w.saturating_sub(90).max(110));
+        let right_x = main_x.saturating_add(left_w).saturating_add(10);
         let right_w = self
             .client_w
-            .saturating_sub(right_x.saturating_add(6))
+            .saturating_sub(right_x.saturating_add(10))
             .max(60);
         (split_y, left_w, right_x, right_w)
     }
 
     pub(super) fn max_visible_entries(&self) -> usize {
         let (split_y, _, _, _) = self.split_metrics();
-        let rows_h = split_y.saturating_sub(62);
+        let rows_h = split_y.saturating_sub(TOOLBAR_HEIGHT + 44);
         let fits = (rows_h / ROW_STRIDE) as usize;
         fits.clamp(1, MAX_VISIBLE_ENTRIES)
     }
@@ -1043,6 +1113,7 @@ impl FilesState {
                 true
             }
             NODE_REFRESH => {
+                self.sync_theme(bus);
                 self.refresh_all(bus);
                 self.status = String::from("Refreshed");
                 true
@@ -1053,6 +1124,20 @@ impl FilesState {
             }
             NODE_HOME => {
                 self.navigate_home(bus);
+                true
+            }
+            NODE_PLACE_WORK => {
+                self.cwd = String::from("/work");
+                self.dir_scroll = 0;
+                self.preview_path = None;
+                self.preview_lines.clear();
+                self.refresh_dir(bus);
+                self.status = format!("Opened {}", self.cwd);
+                true
+            }
+            NODE_PLACE_SNAPS => {
+                self.refresh_snapshots(bus);
+                self.status = format!("CoW Snapshots ({} available)", self.snapshots.len());
                 true
             }
             NODE_USB => {
@@ -1204,6 +1289,7 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
         client_w,
         client_h,
     );
+    state.sync_theme(bus);
     state.refresh_all(bus);
 
     match push_files_scene(window_id, &state, bus) {
@@ -1223,6 +1309,7 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
     }
 
     let mut events_handled = 0usize;
+    let mut idle_polls = 0u32;
     loop {
         if config.max_events > 0 && events_handled >= config.max_events {
             close_files_window(window_id, bus);
@@ -1256,9 +1343,23 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !has_event {
+            idle_polls = idle_polls.saturating_add(1);
+            if idle_polls >= THEME_POLL_INTERVAL {
+                idle_polls = 0;
+                if state.sync_theme(bus)
+                    && matches!(
+                        push_files_scene(window_id, &state, bus),
+                        Ok(ScenePushOutcome::WindowClosed)
+                    )
+                {
+                    close_files_window(window_id, bus);
+                    break;
+                }
+            }
             bus.sleep_briefly();
             continue;
         }
+        idle_polls = 0;
 
         events_handled = events_handled.saturating_add(1);
         let node_id = poll_resp

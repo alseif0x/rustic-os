@@ -1,757 +1,932 @@
 // SPDX-License-Identifier: Apache-2.0
-//! 4-tab semantic scene renderer for Agent Guard (`Approvals`, `Missions`, `Audit/Grants`,
-//! `Firewall`).
+//! Aurora Forge v5 semantic scene renderer for Agent Guard (`Pending`, `Branches`, `Audit`, `Firewall`).
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::Value;
+use rustic_sdk::ui_kit::{
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+};
 
 use super::diff::render_side_by_side_panel;
 use super::state::{GuardState, GuardTab};
 use super::{
-    ALLOWED_TEXT, APPROVE_BG, BG_COLOR, BORDER_COLOR, CYAN_TEXT, DENIED_TEXT, DENY_BG, HEADER_BG,
     MAX_VISIBLE_AUDIT, MAX_VISIBLE_BRANCHES, MAX_VISIBLE_FW, MAX_VISIBLE_MISSIONS,
     MAX_VISIBLE_ROWS, MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS, NODE_APPROVE_BASE,
     NODE_BR_DIFF_BASE, NODE_BR_DISCARD_BASE, NODE_BR_MERGE_BASE, NODE_DENY_BASE, NODE_DIFF_BASE,
     NODE_DIFF_LABEL, NODE_FW_ALLOW_BASE, NODE_FW_DENY_BASE, NODE_MISSION_DIFF_BASE,
     NODE_MISSION_MERGE_BASE, NODE_MISSION_ROLLBACK_BASE, NODE_REFRESH, NODE_REVOKE_BASE,
     NODE_ROLLBACK_BASE, NODE_STATUS_LABEL, NODE_TAB_APPROVALS, NODE_TAB_AUDIT, NODE_TAB_FIREWALL,
-    NODE_TAB_MISSIONS, REFRESH_BG, ROW_BG, STATUS_BG, TAB_INACTIVE_BG, TEXT_MUTED, TEXT_PRIMARY,
-    WARN_TEXT, cmd_rect, cmd_text, make_node,
+    NODE_TAB_MISSIONS,
 };
+
+const SIDEBAR_W: u64 = 152;
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return String::from(text);
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
 
 impl GuardState {
     pub(super) fn render_scene(&self) -> (Vec<Value>, Vec<Value>) {
-        let w = u64::from(self.client_w);
-        let h = u64::from(self.client_h);
-        let refresh_x = w.saturating_sub(80);
-        let tab_fw_x = w.saturating_sub(164);
-        let tab_aud_x = w.saturating_sub(274);
-        let tab_mis_x = w.saturating_sub(358);
-        let tab_app_x = w.saturating_sub(448);
+        let w = u64::from(self.client_w).max(320);
+        let h = u64::from(self.client_h).max(240);
+        let pal = self.theme.palette();
+        let use_sidebar = w >= 540;
+        let sidebar_w = if use_sidebar { SIDEBAR_W } else { 0 };
+        let main_x = sidebar_w + 12;
+        let card_w = w.saturating_sub(sidebar_w + 24);
+        let status_y = h.saturating_sub(26);
 
-        let mut child_ids = vec![
-            Value::U64(NODE_TAB_APPROVALS),
-            Value::U64(NODE_TAB_MISSIONS),
-            Value::U64(NODE_TAB_AUDIT),
-            Value::U64(NODE_TAB_FIREWALL),
-            Value::U64(NODE_REFRESH),
-            Value::U64(NODE_DIFF_LABEL),
-            Value::U64(NODE_STATUS_LABEL),
-        ];
-        let mut nodes = Vec::new();
-        let tab_bg = |t| {
-            if self.tab == t {
-                REFRESH_BG
-            } else {
-                TAB_INACTIVE_BG
-            }
+        let mut sb = SceneBuilder::new();
+        sb.window_bg(&pal, w, h);
+
+        let content_y = if use_sidebar {
+            self.render_sidebar(&mut sb, &pal, sidebar_w, h);
+            self.render_main_header(&mut sb, &pal, sidebar_w, w, main_x);
+            50u64
+        } else {
+            self.render_compact_top_tabs(&mut sb, &pal, w);
+            46u64
         };
 
-        let mut cmds = vec![
-            cmd_rect("fill_rect", 0, 0, w, h, BG_COLOR),
-            cmd_rect("fill_rect", 0, 0, w, 34, HEADER_BG),
-            cmd_text(10, 9, TEXT_PRIMARY, "Agent Guard"),
-            cmd_rect(
-                "fill_rect",
-                tab_app_x,
-                5,
-                84,
-                24,
-                tab_bg(GuardTab::Approvals),
-            ),
-            cmd_text(tab_app_x + 6, 9, TEXT_PRIMARY, "Approvals"),
-            cmd_rect(
-                "fill_rect",
-                tab_mis_x,
-                5,
-                78,
-                24,
-                tab_bg(GuardTab::Missions),
-            ),
-            cmd_text(tab_mis_x + 7, 9, TEXT_PRIMARY, "Missions"),
-            cmd_rect("fill_rect", tab_aud_x, 5, 104, 24, tab_bg(GuardTab::Audit)),
-            cmd_text(tab_aud_x + 4, 9, TEXT_PRIMARY, "Audit/Grants"),
-            cmd_rect("fill_rect", tab_fw_x, 5, 78, 24, tab_bg(GuardTab::Firewall)),
-            cmd_text(tab_fw_x + 7, 9, TEXT_PRIMARY, "Firewall"),
-            cmd_rect("fill_rect", refresh_x, 5, 72, 24, REFRESH_BG),
-            cmd_text(refresh_x + 8, 9, TEXT_PRIMARY, "Refresh"),
-        ];
-
-        let mut row_nodes = Vec::new();
         let diff_y = match self.tab {
-            GuardTab::Firewall => {
-                self.render_firewall_tab(w, h, &mut cmds, &mut child_ids, &mut row_nodes);
-                38
-            }
-            GuardTab::Audit => {
-                self.render_audit_tab(w, h, &mut cmds, &mut child_ids, &mut row_nodes);
-                184
+            GuardTab::Approvals => {
+                self.render_approvals_tab(&mut sb, &pal, main_x, content_y, card_w, status_y)
             }
             GuardTab::Missions => {
-                self.render_missions_tab(w, h, &mut cmds, &mut child_ids, &mut row_nodes);
-                156
+                self.render_missions_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
+                content_y
             }
-            GuardTab::Approvals => {
-                self.render_approvals_tab(w, h, &mut cmds, &mut child_ids, &mut row_nodes)
+            GuardTab::Audit => {
+                self.render_audit_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
+                content_y
+            }
+            GuardTab::Firewall => {
+                self.render_firewall_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
+                content_y
             }
         };
 
-        let status_y = h.saturating_sub(24);
-        cmds.push(cmd_rect("fill_rect", 0, status_y, w, 24, STATUS_BG));
-        cmds.push(cmd_text(10, status_y + 4, TEXT_MUTED, &self.status_line));
+        if self.tab != GuardTab::Approvals {
+            sb.push_node(
+                NODE_DIFF_LABEL,
+                "label",
+                "diff_summary",
+                &self.diff_summary,
+                "",
+                false,
+                (main_x, diff_y, card_w, 16),
+                &[],
+            );
+        }
 
-        nodes.push(make_node(
-            0,
-            "window",
-            "Agent Guard",
-            &self.status_line,
-            (0, 0, w, h),
-            &[],
-            child_ids,
-        ));
-        nodes.push(make_node(
-            NODE_TAB_APPROVALS,
-            "button",
-            "tab_approvals",
-            "Approvals",
-            (tab_app_x, 5, 84, 24),
-            &["focus", "click"],
-            Vec::new(),
-        ));
-        nodes.push(make_node(
-            NODE_TAB_MISSIONS,
-            "button",
-            "tab_missions",
-            "Missions",
-            (tab_mis_x, 5, 78, 24),
-            &["focus", "click"],
-            Vec::new(),
-        ));
-        nodes.push(make_node(
-            NODE_TAB_AUDIT,
-            "button",
-            "tab_audit",
-            "Audit/Grants",
-            (tab_aud_x, 5, 104, 24),
-            &["focus", "click"],
-            Vec::new(),
-        ));
-        nodes.push(make_node(
-            NODE_TAB_FIREWALL,
-            "button",
-            "tab_firewall",
-            "Firewall",
-            (tab_fw_x, 5, 78, 24),
-            &["focus", "click"],
-            Vec::new(),
-        ));
-        nodes.push(make_node(
-            NODE_REFRESH,
-            "button",
-            "refresh",
-            "Refresh",
-            (refresh_x, 5, 72, 24),
-            &["focus", "click"],
-            Vec::new(),
-        ));
-        nodes.push(make_node(
-            NODE_DIFF_LABEL,
-            "label",
-            "diff_summary",
-            &self.diff_summary,
-            (12, diff_y, w.saturating_sub(24), 18),
-            &[],
-            Vec::new(),
-        ));
-        nodes.push(make_node(
+        // Bottom status footer.
+        sb.divider(
+            &pal,
+            sidebar_w,
+            status_y.saturating_sub(4),
+            w.saturating_sub(sidebar_w),
+        );
+        let status_clip = clip_chars(&self.status_line, (card_w / 7).max(16) as usize);
+        sb.text_px(
+            main_x,
+            status_y + 2,
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &status_clip,
+        );
+        sb.push_node(
             NODE_STATUS_LABEL,
             "label",
             "status",
             &self.status_line,
-            (10, status_y + 4, w.saturating_sub(20), 18),
+            "",
+            false,
+            (main_x, status_y, card_w, 20),
             &[],
-            Vec::new(),
-        ));
-        nodes.extend(row_nodes);
-        (nodes, cmds)
+        );
+
+        sb.finish("Agent Guard", w, h)
+    }
+
+    fn render_sidebar(&self, sb: &mut SceneBuilder, pal: &ThemePalette, sw: u64, h: u64) {
+        sb.sidebar(pal, sw, h);
+        sb.icon(14, 13, 18, icon::SHIELD_CHECK, pal.accent);
+        sb.text_px(
+            36,
+            14,
+            13,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_primary,
+            "Agent Guard",
+        );
+
+        let item_w = sw.saturating_sub(20);
+        sb.sidebar_item(
+            NODE_TAB_APPROVALS,
+            "tab_approvals",
+            icon::SHIELD,
+            "Pending",
+            self.tab == GuardTab::Approvals,
+            10,
+            48,
+            item_w,
+            32,
+            pal,
+        );
+        sb.sidebar_item(
+            NODE_TAB_MISSIONS,
+            "tab_missions",
+            icon::SNAPSHOT,
+            "Branches",
+            self.tab == GuardTab::Missions,
+            10,
+            86,
+            item_w,
+            32,
+            pal,
+        );
+        sb.sidebar_item(
+            NODE_TAB_AUDIT,
+            "tab_audit",
+            icon::INSPECTOR,
+            "Audit",
+            self.tab == GuardTab::Audit,
+            10,
+            124,
+            item_w,
+            32,
+            pal,
+        );
+        sb.sidebar_item(
+            NODE_TAB_FIREWALL,
+            "tab_firewall",
+            icon::LOCK,
+            "Firewall",
+            self.tab == GuardTab::Firewall,
+            10,
+            162,
+            item_w,
+            32,
+            pal,
+        );
+
+        if h >= 270 {
+            let pending_cnt = self.items.iter().filter(|i| i.state == "pending").count();
+            let foot_y = h.saturating_sub(62);
+            sb.divider(pal, 14, foot_y, sw.saturating_sub(28));
+            let pend_lbl = format!("{pending_cnt} pending");
+            sb.badge(
+                &pend_lbl,
+                if pending_cnt > 0 {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Success
+                },
+                14,
+                foot_y + 12,
+                84,
+                20,
+                pal,
+            );
+            let br_lbl = format!("{} branches", self.branches.len() + self.missions.len());
+            sb.text_px(
+                14,
+                foot_y + 38,
+                11,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                &br_lbl,
+            );
+        }
+    }
+
+    fn render_main_header(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        sidebar_w: u64,
+        w: u64,
+        main_x: u64,
+    ) {
+        let area_w = w.saturating_sub(sidebar_w);
+        sb.fill_rect(sidebar_w, 0, area_w, 42, pal.bg_surface);
+        sb.divider(pal, sidebar_w, 41, area_w);
+
+        let title = match self.tab {
+            GuardTab::Approvals => "Pending Approvals & CoW Guard",
+            GuardTab::Missions => "CoW Mission Branches & Diff",
+            GuardTab::Audit => "Capability Grants & Forensic Audit",
+            GuardTab::Firewall => "Per-App Network Egress Firewall",
+        };
+        let ref_w = 78u64;
+        let ref_x = w.saturating_sub(ref_w + 12);
+        let max_title = (ref_x.saturating_sub(main_x + 10) / 8).max(10) as usize;
+        sb.text_px(
+            main_x,
+            13,
+            14,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_primary,
+            &clip_chars(title, max_title),
+        );
+        sb.button(
+            NODE_REFRESH,
+            "refresh",
+            "Refresh",
+            ButtonStyle::Secondary,
+            ref_x,
+            7,
+            ref_w,
+            28,
+            pal,
+        );
+    }
+
+    fn render_compact_top_tabs(&self, sb: &mut SceneBuilder, pal: &ThemePalette, w: u64) {
+        sb.fill_rect(0, 0, w, 40, pal.bg_surface);
+        sb.divider(pal, 0, 39, w);
+        let style = |t| {
+            if self.tab == t {
+                ButtonStyle::ActivePill
+            } else {
+                ButtonStyle::Ghost
+            }
+        };
+        sb.button(
+            NODE_TAB_APPROVALS,
+            "tab_approvals",
+            "Pending",
+            style(GuardTab::Approvals),
+            8,
+            7,
+            66,
+            26,
+            pal,
+        );
+        sb.button(
+            NODE_TAB_MISSIONS,
+            "tab_missions",
+            "Branches",
+            style(GuardTab::Missions),
+            78,
+            7,
+            70,
+            26,
+            pal,
+        );
+        sb.button(
+            NODE_TAB_AUDIT,
+            "tab_audit",
+            "Audit",
+            style(GuardTab::Audit),
+            152,
+            7,
+            52,
+            26,
+            pal,
+        );
+        sb.button(
+            NODE_TAB_FIREWALL,
+            "tab_firewall",
+            "Net",
+            style(GuardTab::Firewall),
+            208,
+            7,
+            42,
+            26,
+            pal,
+        );
+        sb.button(
+            NODE_REFRESH,
+            "refresh",
+            "Sync",
+            ButtonStyle::Secondary,
+            w.saturating_sub(56),
+            7,
+            48,
+            26,
+            pal,
+        );
+    }
+
+    fn render_approvals_tab(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y0: u64,
+        card_w: u64,
+        status_y: u64,
+    ) -> u64 {
+        let total_h = status_y.saturating_sub(y0 + 8);
+        let req_h = ((total_h * 33) / 100).clamp(84, 140);
+        let br_y = y0 + req_h + 8;
+        let br_h = ((total_h * 30) / 100).clamp(76, 128);
+        let snap_y = br_y + br_h + 8;
+        let snap_h = status_y.saturating_sub(snap_y + 6).max(80);
+
+        // Card 1: Pending Approval Requests.
+        sb.card(pal, x, y0, card_w, req_h, 10);
+        sb.text_px(
+            x + 12,
+            y0 + 8,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            "Pending Requests",
+        );
+        if self.items.is_empty() {
+            sb.text_px(
+                x + 12,
+                y0 + 34,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                "No pending or recorded agent approval tickets.",
+            );
+        } else {
+            for (idx, item) in self.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
+                let ry = y0 + 28 + (idx as u64) * 30;
+                if ry + 26 > y0 + req_h.saturating_sub(4) {
+                    break;
+                }
+                sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 26, 6, pal.bg_elevated);
+                let summary = format!(
+                    "#{} [{}] pid={} {}.{} {}",
+                    item.id, item.state, item.pid, item.service, item.action, item.resource
+                );
+                let max_ch = (card_w.saturating_sub(160) / 7).max(12) as usize;
+                sb.text_px(
+                    x + 14,
+                    center_text_y(ry, 26, 12),
+                    12,
+                    WEIGHT_REGULAR,
+                    FAMILY_MONO,
+                    pal.text_primary,
+                    &clip_chars(&summary, max_ch),
+                );
+                if item.state == "pending" {
+                    let app_x = x + card_w.saturating_sub(136);
+                    let den_x = x + card_w.saturating_sub(68);
+                    sb.button(
+                        NODE_APPROVE_BASE + idx as u64,
+                        &format!("approve_{}", item.id),
+                        "Allow",
+                        ButtonStyle::Success,
+                        app_x,
+                        ry + 2,
+                        62,
+                        22,
+                        pal,
+                    );
+                    sb.button(
+                        NODE_DENY_BASE + idx as u64,
+                        &format!("deny_{}", item.id),
+                        "Deny",
+                        ButtonStyle::Danger,
+                        den_x,
+                        ry + 2,
+                        56,
+                        22,
+                        pal,
+                    );
+                }
+            }
+        }
+
+        // Card 2: CoW Sandbox Branches.
+        sb.card(pal, x, br_y, card_w, br_h, 10);
+        sb.text_px(
+            x + 12,
+            br_y + 8,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            "CoW Sandbox Branches",
+        );
+        if self.branches.is_empty() {
+            sb.text_px(
+                x + 12,
+                br_y + 32,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                "No open agent sandbox branches.",
+            );
+        } else {
+            for (idx, br) in self.branches.iter().take(MAX_VISIBLE_BRANCHES).enumerate() {
+                let ry = br_y + 28 + (idx as u64) * 28;
+                if ry + 24 > br_y + br_h.saturating_sub(4) {
+                    break;
+                }
+                sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 24, 6, pal.bg_elevated);
+                let label = format!("{} ({} chg, {} conf)", br.name, br.changes, br.conflicts);
+                let max_ch = (card_w.saturating_sub(204) / 7).max(10) as usize;
+                sb.text_px(
+                    x + 14,
+                    center_text_y(ry, 24, 12),
+                    12,
+                    WEIGHT_MEDIUM,
+                    FAMILY_MONO,
+                    if br.conflicts > 0 {
+                        pal.warning
+                    } else {
+                        pal.text_primary
+                    },
+                    &clip_chars(&label, max_ch),
+                );
+
+                let diff_x = x + card_w.saturating_sub(192);
+                let merge_x = x + card_w.saturating_sub(136);
+                let disc_x = x + card_w.saturating_sub(74);
+                sb.button(
+                    NODE_BR_DIFF_BASE + idx as u64,
+                    &format!("br_diff_{}", br.name),
+                    "Diff",
+                    ButtonStyle::Secondary,
+                    diff_x,
+                    ry + 2,
+                    50,
+                    20,
+                    pal,
+                );
+                sb.button(
+                    NODE_BR_MERGE_BASE + idx as u64,
+                    &format!("br_merge_{}", br.name),
+                    "Merge",
+                    ButtonStyle::Primary,
+                    merge_x,
+                    ry + 2,
+                    56,
+                    20,
+                    pal,
+                );
+                sb.button(
+                    NODE_BR_DISCARD_BASE + idx as u64,
+                    &format!("br_discard_{}", br.name),
+                    "Deny",
+                    ButtonStyle::Danger,
+                    disc_x,
+                    ry + 2,
+                    60,
+                    20,
+                    pal,
+                );
+            }
+        }
+
+        // Card 3: CoW Snapshots + Diff Summary.
+        sb.card(pal, x, snap_y, card_w, snap_h, 10);
+        sb.text_px(
+            x + 12,
+            snap_y + 8,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            "CoW Snapshots (Diff & Rollback)",
+        );
+        let diff_y = snap_y + 26;
+        let diff_clip = clip_chars(
+            &self.diff_summary,
+            (card_w.saturating_sub(24) / 7).max(14) as usize,
+        );
+        sb.text_px(
+            x + 12,
+            diff_y,
+            11,
+            WEIGHT_REGULAR,
+            FAMILY_MONO,
+            pal.accent,
+            &diff_clip,
+        );
+        sb.push_node(
+            NODE_DIFF_LABEL,
+            "label",
+            "diff_summary",
+            &self.diff_summary,
+            "",
+            false,
+            (x + 12, diff_y, card_w.saturating_sub(24), 16),
+            &[],
+        );
+
+        for (idx, snap) in self.snapshots.iter().take(MAX_VISIBLE_SNAPS).enumerate() {
+            let ry = diff_y + 18 + (idx as u64) * 26;
+            if ry + 22 > snap_y + snap_h.saturating_sub(4) {
+                break;
+            }
+            sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 22, 6, pal.bg_elevated);
+            sb.text_px(
+                x + 14,
+                center_text_y(ry, 22, 12),
+                12,
+                WEIGHT_MEDIUM,
+                FAMILY_MONO,
+                pal.text_primary,
+                snap,
+            );
+            let diff_x = x + card_w.saturating_sub(148);
+            let rb_x = x + card_w.saturating_sub(90);
+            sb.button(
+                NODE_DIFF_BASE + idx as u64,
+                &format!("diff_{snap}"),
+                "Diff",
+                ButtonStyle::Secondary,
+                diff_x,
+                ry + 1,
+                52,
+                20,
+                pal,
+            );
+            sb.button(
+                NODE_ROLLBACK_BASE + idx as u64,
+                &format!("rollback_{snap}"),
+                "Rollback",
+                ButtonStyle::Secondary,
+                rb_x,
+                ry + 1,
+                76,
+                20,
+                pal,
+            );
+        }
+
+        diff_y
     }
 
     fn render_missions_tab(
         &self,
-        w: u64,
-        h: u64,
-        cmds: &mut Vec<Value>,
-        child_ids: &mut Vec<Value>,
-        row_nodes: &mut Vec<Value>,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y0: u64,
+        card_w: u64,
+        status_y: u64,
     ) {
-        cmds.push(cmd_rect("fill_rect", 0, 36, w, 22, HEADER_BG));
-        cmds.push(cmd_text(
-            10,
-            39,
-            TEXT_PRIMARY,
-            "CoW Mission Sandboxes (Branches / Budgets / 1-Click Merge & Rollback)",
-        ));
+        let list_h = 114u64;
+        sb.card(pal, x, y0, card_w, list_h, 10);
+        sb.text_px(
+            x + 12,
+            y0 + 8,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            "CoW Mission Sandboxes",
+        );
 
         if self.missions.is_empty() {
-            cmds.push(cmd_text(
-                14,
-                68,
-                TEXT_MUTED,
-                "No CoW missions recorded. Create one via Copilot [AI] or `mission create`.",
-            ));
+            sb.text_px(
+                x + 12,
+                y0 + 36,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                "No CoW missions recorded. Create one via Copilot or `mission create`.",
+            );
         } else {
             for (idx, m) in self.missions.iter().take(MAX_VISIBLE_MISSIONS).enumerate() {
-                let y = 62 + (idx as u64) * 28;
-                cmds.push(cmd_rect(
-                    "fill_rect",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    24,
-                    ROW_BG,
-                ));
-                cmds.push(cmd_rect(
-                    "border",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    24,
-                    BORDER_COLOR,
-                ));
-
+                let ry = y0 + 28 + (idx as u64) * 28;
+                if ry + 24 > y0 + list_h.saturating_sub(4) {
+                    break;
+                }
+                sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 24, 6, pal.bg_elevated);
                 let col = match m.state.as_str() {
-                    "open" => {
-                        if m.conflicts > 0 {
-                            WARN_TEXT
-                        } else {
-                            CYAN_TEXT
-                        }
-                    }
-                    "merged" => ALLOWED_TEXT,
-                    _ => TEXT_MUTED,
+                    "open" if m.conflicts > 0 => pal.warning,
+                    "open" => pal.info,
+                    "merged" => pal.success,
+                    _ => pal.text_muted,
                 };
                 let label = format!(
-                    "#{} [{}] {} | pid={} {}/{} stp | {} chg | {}",
-                    m.id,
-                    m.state,
-                    m.title,
-                    m.subject_pid,
-                    m.steps_used,
-                    m.max_steps,
-                    m.changes,
-                    m.egress_policy
+                    "#{} [{}] {} | {}/{} stp | {} chg",
+                    m.id, m.state, m.title, m.steps_used, m.max_steps, m.changes
                 );
-                let max_ch = (w.saturating_sub(226) / 8).max(14) as usize;
-                let clipped: String = label.chars().take(max_ch).collect();
-                cmds.push(cmd_text(14, y + 4, col, &clipped));
+                let max_ch = (card_w.saturating_sub(206) / 7).max(12) as usize;
+                sb.text_px(
+                    x + 14,
+                    center_text_y(ry, 24, 12),
+                    12,
+                    WEIGHT_MEDIUM,
+                    FAMILY_MONO,
+                    col,
+                    &clip_chars(&label, max_ch),
+                );
 
-                let diff_id = NODE_MISSION_DIFF_BASE + idx as u64;
-                let merge_id = NODE_MISSION_MERGE_BASE + idx as u64;
-                let rb_id = NODE_MISSION_ROLLBACK_BASE + idx as u64;
-
-                let diff_x = w.saturating_sub(206);
-                cmds.push(cmd_rect("fill_rect", diff_x, y + 2, 52, 20, REFRESH_BG));
-                cmds.push(cmd_text(diff_x + 10, y + 4, TEXT_PRIMARY, "Diff"));
-                child_ids.push(Value::U64(diff_id));
-                row_nodes.push(make_node(
-                    diff_id,
-                    "button",
+                let diff_x = x + card_w.saturating_sub(196);
+                sb.button(
+                    NODE_MISSION_DIFF_BASE + idx as u64,
                     &format!("mission_diff_{}", m.id),
                     "Diff",
-                    (diff_x, y + 2, 52, 20),
-                    &["focus", "click"],
-                    Vec::new(),
-                ));
-
+                    ButtonStyle::Secondary,
+                    diff_x,
+                    ry + 2,
+                    48,
+                    20,
+                    pal,
+                );
                 if m.state == "open" {
-                    let mg_x = w.saturating_sub(148);
-                    let rb_x = w.saturating_sub(84);
-                    cmds.push(cmd_rect("fill_rect", mg_x, y + 2, 58, 20, APPROVE_BG));
-                    cmds.push(cmd_text(mg_x + 9, y + 4, TEXT_PRIMARY, "Merge"));
-                    cmds.push(cmd_rect("fill_rect", rb_x, y + 2, 72, 20, DENY_BG));
-                    cmds.push(cmd_text(rb_x + 4, y + 4, TEXT_PRIMARY, "Rollback"));
-                    child_ids.push(Value::U64(merge_id));
-                    child_ids.push(Value::U64(rb_id));
-                    row_nodes.push(make_node(
-                        merge_id,
-                        "button",
+                    let mg_x = x + card_w.saturating_sub(142);
+                    let rb_x = x + card_w.saturating_sub(80);
+                    sb.button(
+                        NODE_MISSION_MERGE_BASE + idx as u64,
                         &format!("mission_merge_{}", m.id),
                         "Merge",
-                        (mg_x, y + 2, 58, 20),
-                        &["focus", "click"],
-                        Vec::new(),
-                    ));
-                    row_nodes.push(make_node(
-                        rb_id,
-                        "button",
+                        ButtonStyle::Primary,
+                        mg_x,
+                        ry + 2,
+                        56,
+                        20,
+                        pal,
+                    );
+                    sb.button(
+                        NODE_MISSION_ROLLBACK_BASE + idx as u64,
                         &format!("mission_rollback_{}", m.id),
                         "Rollback",
-                        (rb_x, y + 2, 72, 20),
-                        &["focus", "click"],
-                        Vec::new(),
-                    ));
+                        ButtonStyle::Secondary,
+                        rb_x,
+                        ry + 2,
+                        68,
+                        20,
+                        pal,
+                    );
                 } else if m.state == "merged" {
-                    let rb_x = w.saturating_sub(92);
-                    cmds.push(cmd_rect("fill_rect", rb_x, y + 2, 80, 20, DENY_BG));
-                    cmds.push(cmd_text(rb_x + 8, y + 4, TEXT_PRIMARY, "Rollback"));
-                    child_ids.push(Value::U64(rb_id));
-                    row_nodes.push(make_node(
-                        rb_id,
-                        "button",
+                    let rb_x = x + card_w.saturating_sub(86);
+                    sb.button(
+                        NODE_MISSION_ROLLBACK_BASE + idx as u64,
                         &format!("mission_rollback_{}", m.id),
                         "Rollback",
-                        (rb_x, y + 2, 80, 20),
-                        &["focus", "click"],
-                        Vec::new(),
-                    ));
+                        ButtonStyle::Secondary,
+                        rb_x,
+                        ry + 2,
+                        74,
+                        20,
+                        pal,
+                    );
                 } else {
-                    cmds.push(cmd_text(
-                        w.saturating_sub(90),
-                        y + 4,
-                        TEXT_MUTED,
+                    sb.badge(
                         "Restored",
-                    ));
+                        BadgeTone::Neutral,
+                        x + card_w.saturating_sub(82),
+                        ry + 2,
+                        70,
+                        20,
+                        pal,
+                    );
                 }
             }
         }
 
         render_side_by_side_panel(
+            sb,
+            pal,
             self.active_diff.as_ref(),
-            152,
-            w,
-            h,
-            cmds,
-            child_ids,
-            row_nodes,
+            x,
+            y0 + list_h + 8,
+            card_w,
+            status_y.saturating_sub(6),
         );
-    }
-
-    fn render_firewall_tab(
-        &self,
-        w: u64,
-        h: u64,
-        cmds: &mut Vec<Value>,
-        child_ids: &mut Vec<Value>,
-        row_nodes: &mut Vec<Value>,
-    ) {
-        let hdr = format!(
-            "Per-App Network Egress Firewall (allowed={}, blocked={})",
-            self.fw_total_allowed, self.fw_total_blocked
-        );
-        cmds.push(cmd_rect("fill_rect", 0, 38, w, 24, HEADER_BG));
-        cmds.push(cmd_text(10, 42, TEXT_PRIMARY, &hdr));
-        if self.fw_rows.is_empty() {
-            cmds.push(cmd_text(
-                14,
-                72,
-                TEXT_MUTED,
-                "No per-app network egress policies configured.",
-            ));
-            return;
-        }
-        for (idx, row) in self.fw_rows.iter().take(MAX_VISIBLE_FW).enumerate() {
-            let y = 68 + (idx as u64) * 34;
-            if y + 30 > h.saturating_sub(28) {
-                break;
-            }
-            cmds.push(cmd_rect(
-                "fill_rect",
-                8,
-                y,
-                w.saturating_sub(16),
-                28,
-                ROW_BG,
-            ));
-            cmds.push(cmd_rect(
-                "border",
-                8,
-                y,
-                w.saturating_sub(16),
-                28,
-                BORDER_COLOR,
-            ));
-            let pol_col = if row.policy == "deny" {
-                DENIED_TEXT
-            } else if row.policy == "allow_host" {
-                WARN_TEXT
-            } else {
-                ALLOWED_TEXT
-            };
-            let host_part = if !row.host.is_empty() {
-                if row.port > 0 {
-                    format!("({}:{})", row.host, row.port)
-                } else {
-                    format!("({})", row.host)
-                }
-            } else {
-                String::new()
-            };
-            let label = format!(
-                "[{}] {:<10} {:<10}{} ok={} blk={}",
-                row.kind, row.target, row.policy, host_part, row.allowed, row.blocked
-            );
-            let max_chars = ((w.saturating_sub(164)) / 8).max(12) as usize;
-            let clipped: String = label.chars().take(max_chars).collect();
-            cmds.push(cmd_text(14, y + 6, pol_col, &clipped));
-
-            let allow_id = NODE_FW_ALLOW_BASE + idx as u64;
-            let deny_id = NODE_FW_DENY_BASE + idx as u64;
-            let allow_x = w.saturating_sub(148);
-            let deny_x = w.saturating_sub(74);
-            cmds.push(cmd_rect("fill_rect", allow_x, y + 4, 68, 20, APPROVE_BG));
-            cmds.push(cmd_text(allow_x + 12, y + 6, TEXT_PRIMARY, "Allow"));
-            cmds.push(cmd_rect("fill_rect", deny_x, y + 4, 60, 20, DENY_BG));
-            cmds.push(cmd_text(deny_x + 12, y + 6, TEXT_PRIMARY, "Deny"));
-            child_ids.push(Value::U64(allow_id));
-            child_ids.push(Value::U64(deny_id));
-            row_nodes.push(make_node(
-                allow_id,
-                "button",
-                &format!("fw_allow_{}", row.target),
-                "Allow",
-                (allow_x, y + 4, 68, 20),
-                &["focus", "click"],
-                Vec::new(),
-            ));
-            row_nodes.push(make_node(
-                deny_id,
-                "button",
-                &format!("fw_deny_{}", row.target),
-                "Deny",
-                (deny_x, y + 4, 60, 20),
-                &["focus", "click"],
-                Vec::new(),
-            ));
-        }
     }
 
     fn render_audit_tab(
         &self,
-        w: u64,
-        h: u64,
-        cmds: &mut Vec<Value>,
-        child_ids: &mut Vec<Value>,
-        row_nodes: &mut Vec<Value>,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y0: u64,
+        card_w: u64,
+        status_y: u64,
     ) {
-        cmds.push(cmd_rect("fill_rect", 0, 38, w, 22, HEADER_BG));
-        cmds.push(cmd_text(
-            10,
-            41,
-            TEXT_PRIMARY,
+        let grants_h = 136u64;
+        sb.card(pal, x, y0, card_w, grants_h, 10);
+        sb.text_px(
+            x + 12,
+            y0 + 8,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
             "Active Ring-3 Capabilities (1-Click Revoke)",
-        ));
+        );
         if self.subjects.is_empty() {
-            cmds.push(cmd_text(
-                14,
-                68,
-                TEXT_MUTED,
+            sb.text_px(
+                x + 12,
+                y0 + 36,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
                 "No active non-admin capability grants.",
-            ));
+            );
         } else {
             for (idx, sub) in self.subjects.iter().take(MAX_VISIBLE_SUBJECTS).enumerate() {
-                let y = 64 + (idx as u64) * 28;
-                cmds.push(cmd_rect(
-                    "fill_rect",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    24,
-                    ROW_BG,
-                ));
-                cmds.push(cmd_rect(
-                    "border",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    24,
-                    BORDER_COLOR,
-                ));
+                let ry = y0 + 28 + (idx as u64) * 26;
+                if ry + 22 > y0 + grants_h.saturating_sub(4) {
+                    break;
+                }
+                sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 22, 6, pal.bg_elevated);
                 let summary = format!(
                     "PID {:<3} ({} grants): {}",
                     sub.pid, sub.grant_count, sub.scopes
                 );
-                let max_chars = ((w.saturating_sub(106)) / 8).max(12) as usize;
-                let clipped: String = summary.chars().take(max_chars).collect();
-                cmds.push(cmd_text(14, y + 4, TEXT_PRIMARY, &clipped));
-
-                let rev_id = NODE_REVOKE_BASE + idx as u64;
-                let rev_x = w.saturating_sub(84);
-                cmds.push(cmd_rect("fill_rect", rev_x, y + 2, 70, 20, DENY_BG));
-                cmds.push(cmd_text(rev_x + 11, y + 4, TEXT_PRIMARY, "Revoke"));
-                child_ids.push(Value::U64(rev_id));
-                row_nodes.push(make_node(
-                    rev_id,
-                    "button",
+                let max_ch = (card_w.saturating_sub(100) / 7).max(12) as usize;
+                sb.text_px(
+                    x + 14,
+                    center_text_y(ry, 22, 12),
+                    12,
+                    WEIGHT_REGULAR,
+                    FAMILY_MONO,
+                    pal.text_primary,
+                    &clip_chars(&summary, max_ch),
+                );
+                sb.button(
+                    NODE_REVOKE_BASE + idx as u64,
                     &format!("revoke_pid_{}", sub.pid),
                     "Revoke",
-                    (rev_x, y + 2, 70, 20),
-                    &["focus", "click"],
-                    Vec::new(),
-                ));
+                    ButtonStyle::Danger,
+                    x + card_w.saturating_sub(78),
+                    ry + 1,
+                    66,
+                    20,
+                    pal,
+                );
             }
         }
 
-        let audit_y = 184u64;
-        cmds.push(cmd_rect("fill_rect", 0, audit_y, w, 22, HEADER_BG));
-        cmds.push(cmd_text(
-            10,
-            audit_y + 3,
-            TEXT_PRIMARY,
+        let log_y = y0 + grants_h + 8;
+        let log_h = status_y.saturating_sub(log_y + 6).max(80);
+        sb.card(pal, x, log_y, card_w, log_h, 10);
+        sb.text_px(
+            x + 12,
+            log_y + 8,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
             "Live Forensic Audit Log (/var/audit.log)",
-        ));
+        );
         if self.audit_rows.is_empty() {
-            cmds.push(cmd_text(
-                14,
-                audit_y + 28,
-                TEXT_MUTED,
+            sb.text_px(
+                x + 12,
+                log_y + 34,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
                 "No RBus audit entries recorded yet.",
-            ));
+            );
         } else {
             for (idx, row) in self.audit_rows.iter().take(MAX_VISIBLE_AUDIT).enumerate() {
-                let y = audit_y + 26 + (idx as u64) * 22;
-                if y + 18 > h.saturating_sub(26) {
+                let ry = log_y + 30 + (idx as u64) * 20;
+                if ry + 16 > log_y + log_h.saturating_sub(4) {
                     break;
                 }
                 let color = match row.outcome.as_str() {
-                    "denied" | "revoked" => DENIED_TEXT,
-                    "confirmation_required" | "expired" => WARN_TEXT,
-                    "allowed" => ALLOWED_TEXT,
-                    _ => TEXT_MUTED,
+                    "denied" | "revoked" => pal.danger,
+                    "confirmation_required" | "expired" => pal.warning,
+                    "allowed" => pal.success,
+                    _ => pal.text_muted,
                 };
                 let line = format!(
                     "#{} [{}] pid={} {}.{} {}",
                     row.seq, row.outcome, row.pid, row.service, row.action, row.resource
                 );
-                let max_chars = ((w.saturating_sub(20)) / 8).max(16) as usize;
-                let clipped: String = line.chars().take(max_chars).collect();
-                cmds.push(cmd_text(12, y, color, &clipped));
+                let max_ch = (card_w.saturating_sub(24) / 7).max(16) as usize;
+                sb.text_px(
+                    x + 12,
+                    ry,
+                    11,
+                    WEIGHT_REGULAR,
+                    FAMILY_MONO,
+                    color,
+                    &clip_chars(&line, max_ch),
+                );
             }
         }
     }
 
-    fn render_approvals_tab(
+    fn render_firewall_tab(
         &self,
-        w: u64,
-        h: u64,
-        cmds: &mut Vec<Value>,
-        child_ids: &mut Vec<Value>,
-        row_nodes: &mut Vec<Value>,
-    ) -> u64 {
-        let branch_section_y = 136u64;
-        let snap_section_y = h.saturating_sub(148).max(branch_section_y + 106);
-
-        if self.items.is_empty() {
-            cmds.push(cmd_text(
-                14,
-                52,
-                TEXT_MUTED,
-                "No pending or recorded agent approval tickets.",
-            ));
-        } else {
-            for (idx, item) in self.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
-                let y = 42 + (idx as u64) * 30;
-                if y + 26 > branch_section_y.saturating_sub(6) {
-                    break;
-                }
-                cmds.push(cmd_rect(
-                    "fill_rect",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    28,
-                    ROW_BG,
-                ));
-                cmds.push(cmd_rect(
-                    "border",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    28,
-                    BORDER_COLOR,
-                ));
-                let summary = format!(
-                    "#{} [{}] pid={} {}.{} {}",
-                    item.id, item.state, item.pid, item.service, item.action, item.resource
-                );
-                let max_chars = ((w.saturating_sub(176)) / 8).max(12) as usize;
-                let clipped: String = summary.chars().take(max_chars).collect();
-                cmds.push(cmd_text(14, y + 6, TEXT_PRIMARY, &clipped));
-
-                if item.state == "pending" {
-                    let approve_id = NODE_APPROVE_BASE + idx as u64;
-                    let deny_id = NODE_DENY_BASE + idx as u64;
-                    let app_x = w.saturating_sub(152);
-                    let den_x = w.saturating_sub(74);
-                    cmds.push(cmd_rect("fill_rect", app_x, y + 3, 72, 22, APPROVE_BG));
-                    cmds.push(cmd_text(app_x + 8, y + 6, TEXT_PRIMARY, "Approve"));
-                    cmds.push(cmd_rect("fill_rect", den_x, y + 3, 60, 22, DENY_BG));
-                    cmds.push(cmd_text(den_x + 12, y + 6, TEXT_PRIMARY, "Deny"));
-
-                    child_ids.push(Value::U64(approve_id));
-                    child_ids.push(Value::U64(deny_id));
-                    row_nodes.push(make_node(
-                        approve_id,
-                        "button",
-                        &format!("approve_{}", item.id),
-                        "Approve",
-                        (app_x, y + 3, 72, 22),
-                        &["focus", "click"],
-                        Vec::new(),
-                    ));
-                    row_nodes.push(make_node(
-                        deny_id,
-                        "button",
-                        &format!("deny_{}", item.id),
-                        "Deny",
-                        (den_x, y + 3, 60, 22),
-                        &["focus", "click"],
-                        Vec::new(),
-                    ));
-                }
-            }
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y0: u64,
+        card_w: u64,
+        status_y: u64,
+    ) {
+        let card_h = status_y.saturating_sub(y0 + 6).max(100);
+        sb.card(pal, x, y0, card_w, card_h, 10);
+        let hdr = format!(
+            "Network Egress Policies (allowed={}, blocked={})",
+            self.fw_total_allowed, self.fw_total_blocked
+        );
+        sb.text_px(
+            x + 12,
+            y0 + 9,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &clip_chars(&hdr, (card_w.saturating_sub(24) / 7).max(16) as usize),
+        );
+        sb.divider(pal, x + 1, y0 + 30, card_w.saturating_sub(2));
+        if self.fw_rows.is_empty() {
+            sb.text_px(
+                x + 12,
+                y0 + 42,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                "No per-app network egress policies configured.",
+            );
+            return;
         }
-
-        cmds.push(cmd_rect("fill_rect", 0, branch_section_y, w, 22, HEADER_BG));
-        cmds.push(cmd_text(
-            10,
-            branch_section_y + 3,
-            TEXT_PRIMARY,
-            "CoW Sandbox Branches (Diff / Merge / Discard)",
-        ));
-        if self.branches.is_empty() {
-            cmds.push(cmd_text(
-                14,
-                branch_section_y + 28,
-                TEXT_MUTED,
-                "No open agent sandbox branches.",
-            ));
-        } else {
-            for (idx, br) in self.branches.iter().take(MAX_VISIBLE_BRANCHES).enumerate() {
-                let y = branch_section_y + 26 + (idx as u64) * 26;
-                if y + 22 > snap_section_y.saturating_sub(4) {
-                    break;
-                }
-                cmds.push(cmd_rect(
-                    "fill_rect",
-                    8,
-                    y,
-                    w.saturating_sub(16),
-                    22,
-                    ROW_BG,
-                ));
-                let label = format!("{} ({} chg, {} conf)", br.name, br.changes, br.conflicts);
-                let max_ch = (w.saturating_sub(232) / 8).max(10) as usize;
-                let clip: String = label.chars().take(max_ch).collect();
-                cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, &clip));
-
-                let diff_id = NODE_BR_DIFF_BASE + idx as u64;
-                let merge_id = NODE_BR_MERGE_BASE + idx as u64;
-                let disc_id = NODE_BR_DISCARD_BASE + idx as u64;
-                let diff_x = w.saturating_sub(212);
-                let merge_x = w.saturating_sub(152);
-                let disc_x = w.saturating_sub(84);
-                cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 54, 20, REFRESH_BG));
-                cmds.push(cmd_text(diff_x + 10, y + 3, TEXT_PRIMARY, "Diff"));
-                cmds.push(cmd_rect("fill_rect", merge_x, y + 1, 62, 20, APPROVE_BG));
-                cmds.push(cmd_text(merge_x + 10, y + 3, TEXT_PRIMARY, "Merge"));
-                cmds.push(cmd_rect("fill_rect", disc_x, y + 1, 72, 20, DENY_BG));
-                cmds.push(cmd_text(disc_x + 8, y + 3, TEXT_PRIMARY, "Discard"));
-
-                child_ids.push(Value::U64(diff_id));
-                child_ids.push(Value::U64(merge_id));
-                child_ids.push(Value::U64(disc_id));
-                row_nodes.push(make_node(
-                    diff_id,
-                    "button",
-                    &format!("br_diff_{}", br.name),
-                    "Diff",
-                    (diff_x, y + 1, 54, 20),
-                    &["focus", "click"],
-                    Vec::new(),
-                ));
-                row_nodes.push(make_node(
-                    merge_id,
-                    "button",
-                    &format!("br_merge_{}", br.name),
-                    "Merge",
-                    (merge_x, y + 1, 62, 20),
-                    &["focus", "click"],
-                    Vec::new(),
-                ));
-                row_nodes.push(make_node(
-                    disc_id,
-                    "button",
-                    &format!("br_discard_{}", br.name),
-                    "Discard",
-                    (disc_x, y + 1, 72, 20),
-                    &["focus", "click"],
-                    Vec::new(),
-                ));
-            }
-        }
-
-        cmds.push(cmd_rect("fill_rect", 0, snap_section_y, w, 24, HEADER_BG));
-        cmds.push(cmd_text(
-            10,
-            snap_section_y + 4,
-            TEXT_PRIMARY,
-            "CoW Snapshots (1-Click Diff & Rollback)",
-        ));
-        let diff_y = snap_section_y + 28;
-        let max_diff_chars = (w.saturating_sub(24) / 8).max(16) as usize;
-        let diff_clip: String = self.diff_summary.chars().take(max_diff_chars).collect();
-        cmds.push(cmd_text(12, diff_y, TEXT_MUTED, &diff_clip));
-
-        for (idx, snap) in self.snapshots.iter().take(MAX_VISIBLE_SNAPS).enumerate() {
-            let y = diff_y + 22 + (idx as u64) * 26;
-            if y + 22 > h.saturating_sub(26) {
+        for (idx, row) in self.fw_rows.iter().take(MAX_VISIBLE_FW).enumerate() {
+            let ry = y0 + 38 + (idx as u64) * 32;
+            if ry + 26 > y0 + card_h.saturating_sub(6) {
                 break;
             }
-            cmds.push(cmd_rect(
-                "fill_rect",
-                8,
-                y,
-                w.saturating_sub(16),
-                22,
-                ROW_BG,
-            ));
-            cmds.push(cmd_text(14, y + 3, TEXT_PRIMARY, snap));
-
-            let diff_btn_id = NODE_DIFF_BASE + idx as u64;
-            let rb_btn_id = NODE_ROLLBACK_BASE + idx as u64;
-            let diff_x = w.saturating_sub(156);
-            let rb_x = w.saturating_sub(92);
-            cmds.push(cmd_rect("fill_rect", diff_x, y + 1, 56, 20, REFRESH_BG));
-            cmds.push(cmd_text(diff_x + 12, y + 3, TEXT_PRIMARY, "Diff"));
-            cmds.push(cmd_rect("fill_rect", rb_x, y + 1, 80, 20, DENY_BG));
-            cmds.push(cmd_text(rb_x + 8, y + 3, TEXT_PRIMARY, "Rollback"));
-
-            child_ids.push(Value::U64(diff_btn_id));
-            child_ids.push(Value::U64(rb_btn_id));
-            row_nodes.push(make_node(
-                diff_btn_id,
-                "button",
-                &format!("diff_{snap}"),
-                "Diff",
-                (diff_x, y + 1, 56, 20),
-                &["focus", "click"],
-                Vec::new(),
-            ));
-            row_nodes.push(make_node(
-                rb_btn_id,
-                "button",
-                &format!("rollback_{snap}"),
-                "Rollback",
-                (rb_x, y + 1, 80, 20),
-                &["focus", "click"],
-                Vec::new(),
-            ));
+            sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 26, 6, pal.bg_elevated);
+            let pol_col = if row.policy == "deny" {
+                pal.danger
+            } else if row.policy == "allow_host" {
+                pal.warning
+            } else {
+                pal.success
+            };
+            let host_part = if !row.host.is_empty() {
+                if row.port > 0 {
+                    format!(" ({}:{})", row.host, row.port)
+                } else {
+                    format!(" ({})", row.host)
+                }
+            } else {
+                String::new()
+            };
+            let label = format!(
+                "[{}] {} {} {} ok={} blk={}",
+                row.kind, row.target, row.policy, host_part, row.allowed, row.blocked
+            );
+            let max_ch = (card_w.saturating_sub(148) / 7).max(12) as usize;
+            sb.text_px(
+                x + 14,
+                center_text_y(ry, 26, 12),
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_MONO,
+                pol_col,
+                &clip_chars(&label, max_ch),
+            );
+            let allow_x = x + card_w.saturating_sub(132);
+            let deny_x = x + card_w.saturating_sub(66);
+            sb.button(
+                NODE_FW_ALLOW_BASE + idx as u64,
+                &format!("fw_allow_{}", row.target),
+                "Allow",
+                ButtonStyle::Success,
+                allow_x,
+                ry + 3,
+                60,
+                20,
+                pal,
+            );
+            sb.button(
+                NODE_FW_DENY_BASE + idx as u64,
+                &format!("fw_deny_{}", row.target),
+                "Deny",
+                ButtonStyle::Danger,
+                deny_x,
+                ry + 3,
+                54,
+                20,
+                pal,
+            );
         }
-
-        diff_y
     }
 }

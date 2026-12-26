@@ -32,6 +32,7 @@ struct MockFilesBus {
     closed_windows: Vec<u64>,
     clipboard: String,
     poll_not_found_after_empty: bool,
+    shell_config: Option<Value>,
     tick: u64,
 }
 
@@ -65,6 +66,7 @@ impl MockFilesBus {
             closed_windows: Vec::new(),
             clipboard: String::new(),
             poll_not_found_after_empty: false,
+            shell_config: None,
             tick: 50,
         }
     }
@@ -157,6 +159,18 @@ impl MockFilesBus {
 impl FilesBus for MockFilesBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
         match (req.service.as_str(), req.action.as_str()) {
+            ("ui", "shell_config") => {
+                if let Some(cfg) = self.shell_config.clone() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: cfg,
+                        audit_seq: 1,
+                    })
+                } else {
+                    Err(RBusError::NotFound)
+                }
+            }
             ("ui", "open") => Ok(CallResponse {
                 status: Ok(()),
                 new_version: None,
@@ -677,4 +691,45 @@ fn right_click_context_menu_compresses_and_extracts_tar_gz() {
     assert_eq!(report.cwd, "/work");
     assert!(bus.fs.files.contains_key("/work/welcome.txt.tar.gz"));
     assert!(bus.fs.files.contains_key("/work/extracted.txt"));
+}
+
+#[test]
+fn syncs_aurora_forge_light_theme_places_sidebar_and_stays_under_cmd_budget() {
+    use rustic_sdk::ui_kit::ThemePalette;
+
+    let mut bus = MockFilesBus::new();
+    bus.shell_config = Some(Value::Map(vec![
+        (String::from("theme"), Value::Str(String::from("light"))),
+        (String::from("accent"), Value::Str(String::from("emerald"))),
+    ]));
+    bus.push_click(NODE_PLACE_WORK);
+    bus.push_click(NODE_PLACE_SNAPS);
+    bus.push_resize("1280x720");
+    bus.push_close();
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.cwd, "/work");
+
+    let (nodes, cmds) = bus.scenes.last().expect("scene emitted");
+    assert!(
+        cmds.len() < 160,
+        "expected < 160 v5 cmds, got {}",
+        cmds.len()
+    );
+    let light_bg = u64::from(ThemePalette::light().bg_window);
+    assert_eq!(
+        cmds[0].get("color").and_then(Value::as_u64),
+        Some(light_bg),
+        "window background must sync to Alabaster Mist Light palette"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.get("kind").and_then(Value::as_str) == Some("icon"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.get("kind").and_then(Value::as_str) == Some("rounded_rect"))
+    );
+    assert!(MockFilesBus::find_node_by_name(nodes, "place_work").is_some());
+    assert!(MockFilesBus::find_node_by_name(nodes, "place_snapshots").is_some());
 }
