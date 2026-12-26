@@ -64,6 +64,10 @@ pub const NODE_NET_DNS_INPUT: u64 = 62;
 pub const NODE_BTN_NET_APPLY_STATIC: u64 = 63;
 pub const NODE_BTN_NET_DHCP: u64 = 64;
 pub const NODE_BTN_NET_SYNC_NTP: u64 = 65;
+pub const NODE_DISPLAY_LABEL: u64 = 66;
+pub const NODE_BTN_DISP_1024: u64 = 67;
+pub const NODE_BTN_DISP_1280: u64 = 68;
+pub const NODE_BTN_DISP_1920: u64 = 69;
 pub const MAX_VISIBLE_NET_RULES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,8 +92,9 @@ mod tests;
 
 use actions::{
     add_net_rule, apply_static_net, clear_net_rules, create_user, delete_selected_user, eject_usb,
-    lock_vault, logout_session, play_test_tone, renew_dhcp_net, set_keymap, set_net_profile,
-    set_theme, set_timezone, set_volume, sync_ntp_clock, unlock_vault, update_password,
+    lock_vault, logout_session, play_test_tone, renew_dhcp_net, set_display_mode, set_keymap,
+    set_net_profile, set_theme, set_timezone, set_volume, sync_ntp_clock, unlock_vault,
+    update_password,
 };
 pub use scene::build_scene;
 
@@ -185,6 +190,11 @@ pub struct SettingsState {
     pub net_host_input: String,
     pub net_port_input: String,
     pub net_proto: String,
+    pub display_width: u64,
+    pub display_height: u64,
+    pub display_backend: String,
+    pub display_virgl: bool,
+    pub display_vsync_hz: u64,
     pub focused_input: u64,
     pub status_line: String,
 }
@@ -235,6 +245,11 @@ impl Default for SettingsState {
             net_host_input: String::new(),
             net_port_input: String::from("443"),
             net_proto: String::from("https"),
+            display_width: 1024,
+            display_height: 768,
+            display_backend: String::from("gop"),
+            display_virgl: false,
+            display_vsync_hz: 60,
             focused_input: NODE_VAULT_INPUT,
             status_line: String::from("Ready"),
         }
@@ -264,6 +279,25 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
         && let Some(km) = resp.payload.get("keymap").and_then(Value::as_str)
     {
         state.keymap = String::from(km);
+    }
+    if let Ok(resp) = bus.call(&rbus_req("ui", "info", "service:ui", Vec::new()))
+        && resp.status.is_ok()
+    {
+        if let Some(w) = resp.payload.get("width").and_then(Value::as_u64) {
+            state.display_width = w;
+        }
+        if let Some(h) = resp.payload.get("height").and_then(Value::as_u64) {
+            state.display_height = h;
+        }
+        if let Some(b) = resp.payload.get("backend").and_then(Value::as_str) {
+            state.display_backend = String::from(b);
+        }
+        if let Some(v) = resp.payload.get("virgl").and_then(Value::as_bool) {
+            state.display_virgl = v;
+        }
+        if let Some(hz) = resp.payload.get("vsync_hz").and_then(Value::as_u64) {
+            state.display_vsync_hz = hz;
+        }
     }
     if let Ok(resp) = bus.call(&rbus_req(
         "session",
@@ -565,6 +599,9 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 (NODE_BTN_ES, "click") => set_keymap(bus, &mut state, "es"),
                 (NODE_BTN_THEME_DARK, "click") => set_theme(bus, &mut state, "dark"),
                 (NODE_BTN_THEME_LIGHT, "click") => set_theme(bus, &mut state, "light"),
+                (NODE_BTN_DISP_1024, "click") => set_display_mode(bus, &mut state, 1024, 768),
+                (NODE_BTN_DISP_1280, "click") => set_display_mode(bus, &mut state, 1280, 800),
+                (NODE_BTN_DISP_1920, "click") => set_display_mode(bus, &mut state, 1920, 1080),
                 (NODE_BTN_TZ_UTC, "click") => set_timezone(bus, &mut state, "UTC", "0"),
                 (NODE_BTN_TZ_MADRID, "click") => {
                     set_timezone(bus, &mut state, "Europe/Madrid", "60")

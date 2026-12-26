@@ -175,6 +175,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "present_surface",
             "keymap",
             "theme",
+            "set_display_mode",
             "notify",
             "status_bar",
             "screenshot",

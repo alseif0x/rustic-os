@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod driver;
 pub mod protocol;
 pub mod server;
+pub mod virgl;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use server::run;

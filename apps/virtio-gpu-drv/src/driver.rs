@@ -20,21 +20,25 @@ use crate::protocol::{
     COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT, COMMON_NUM_QUEUES, COMMON_QUEUE_DESC_HI,
     COMMON_QUEUE_DESC_LO, COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO, COMMON_QUEUE_DRIVER_HI,
     COMMON_QUEUE_DRIVER_LO, COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT,
-    COMMON_QUEUE_SIZE, CTRL_DMA_PAGES, CTRL_HDR_BYTES, DISPLAY_INFO_RESP_BYTES, DisplayInfo,
-    MAX_BACKING_CHUNKS, MAX_PCI_SCAN_INDEX, PAGE_BYTES, PRIMARY_RESOURCE_ID, PRIMARY_SCANOUT_ID,
-    QUEUE_CONTROL, QueueLayout, Rect, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
-    STATUS_FAILED, STATUS_FEATURES_OK, STATUS_IO, STATUS_RESET, STATUS_TIMEOUT,
-    VIRTIO_GPU_DEVICE_ID, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VIRTIO_GPU_RESP_OK_NODATA,
-    VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
-    decode_display_info, decode_resp_type, encode_get_display_info, encode_resource_attach_backing,
-    encode_resource_create_2d, encode_resource_flush, encode_resource_unref, encode_set_scanout,
-    encode_transfer_to_host_2d, negotiate_features, notify_doorbell_offset, select_queue_size,
+    COMMON_QUEUE_SIZE, CTRL_DMA_PAGES, CTRL_HDR_BYTES, DEFAULT_VSYNC_HZ, DISPLAY_INFO_RESP_BYTES,
+    DisplayInfo, MAX_BACKING_CHUNKS, MAX_PCI_SCAN_INDEX, PAGE_BYTES, PRIMARY_RESOURCE_ID,
+    PRIMARY_SCANOUT_ID, QUEUE_CONTROL, QueueLayout, Rect, STATUS_ACKNOWLEDGE, STATUS_DRIVER,
+    STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK, STATUS_INVALID, STATUS_IO, STATUS_RESET,
+    STATUS_TIMEOUT, STATUS_UNSUPPORTED, VIRTIO_GPU_DEVICE_ID, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+    VIRTIO_GPU_RESP_OK_NODATA, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_NEXT,
+    VRING_DESC_F_WRITE, decode_display_info, decode_resp_type, encode_get_display_info,
+    encode_resource_attach_backing, encode_resource_create_2d, encode_resource_flush,
+    encode_resource_unref, encode_set_scanout, encode_transfer_to_host_2d,
+    negotiate_features_with_virgl, notify_doorbell_offset, select_queue_size,
+    validate_mode_dimensions,
 };
+use crate::virgl::{encode_ctx_create, encode_ctx_destroy, encode_submit_3d};
 
 const RESET_POLL_BUDGET: usize = 500_000;
 const CMD_SPIN_BUDGET: usize = 300_000;
 const CMD_WAIT_TICKS: u64 = 250;
 const CHUNK_MAX_PAGES: u64 = 64;
+const CHUNK_STRIDE_BYTES: usize = (CHUNK_MAX_PAGES as usize) * PAGE_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverError {
@@ -61,8 +65,11 @@ pub struct VirtioGpuDriver {
     avail_idx: u16,
     used_idx: u16,
     backing: Vec<BackingChunk>,
+    active_resource_id: u32,
+    virgl_ctx_id: Option<u32>,
     info: DisplayInfo,
     flushes: u64,
+    submits_3d: u64,
 }
 
 impl VirtioGpuDriver {
@@ -127,7 +134,7 @@ impl VirtioGpuDriver {
         let notify_bar_idx = usize::from(notify_cap.bar);
         let common_offset = common_cap.offset as usize;
 
-        let setup = (|| -> Result<(DmaBuffer, QueueLayout, usize), DriverError> {
+        let setup = (|| -> Result<(DmaBuffer, QueueLayout, usize, bool), DriverError> {
             let common_bar = bars[common_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
             let notify_bar = bars[notify_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
 
@@ -156,8 +163,8 @@ impl VirtioGpuDriver {
                 .read32(common_offset + COMMON_DEVICE_FEATURE)
                 .map_err(|_| DriverError::Hardware)?;
 
-            let (drv_lo, drv_hi) =
-                negotiate_features(feat_lo, feat_hi).map_err(|_| DriverError::Protocol)?;
+            let (drv_lo, drv_hi, virgl_enabled) = negotiate_features_with_virgl(feat_lo, feat_hi)
+                .map_err(|_| DriverError::Protocol)?;
             common_bar
                 .write32(common_offset + COMMON_DRIVER_FEATURE_SELECT, 0)
                 .map_err(|_| DriverError::Hardware)?;
@@ -256,10 +263,10 @@ impl VirtioGpuDriver {
                 return Err(DriverError::Protocol);
             }
 
-            Ok((ctrl_dma, layout, doorbell))
+            Ok((ctrl_dma, layout, doorbell, virgl_enabled))
         })();
 
-        let (ctrl_dma, layout, doorbell) = match setup {
+        let (ctrl_dma, layout, doorbell, virgl_enabled) = match setup {
             Ok(parts) => parts,
             Err(err) => {
                 if let Some(common_bar) = bars[common_bar_idx].as_ref() {
@@ -282,14 +289,19 @@ impl VirtioGpuDriver {
             avail_idx: 0,
             used_idx: 0,
             backing: Vec::new(),
+            active_resource_id: 0,
+            virgl_ctx_id: None,
             info: DisplayInfo {
                 width: 0,
                 height: 0,
                 stride: 0,
                 format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
                 scanout_count: 0,
+                virgl_enabled,
+                vsync_hz: DEFAULT_VSYNC_HZ,
             },
             flushes: 0,
+            submits_3d: 0,
         };
 
         if let Err(err) = driver.configure_2d_scanout() {
@@ -307,24 +319,34 @@ impl VirtioGpuDriver {
             .map_err(|_| DriverError::Hardware)?;
         let (width, height, scanout_count) =
             decode_display_info(&resp).map_err(|_| DriverError::Protocol)?;
-        let stride = width.checked_mul(4).ok_or(DriverError::Protocol)?;
+        self.info.scanout_count = scanout_count;
+        self.activate_scanout_mode(width, height)
+            .map_err(|_| DriverError::Hardware)?;
+        Ok(())
+    }
+
+    fn activate_scanout_mode(&mut self, width: u32, height: u32) -> Result<DisplayInfo, u64> {
+        let (width, height) = validate_mode_dimensions(width, height)?;
+        let stride = width.checked_mul(4).ok_or(STATUS_IO)?;
         let total_bytes = (stride as usize)
             .checked_mul(height as usize)
-            .ok_or(DriverError::Protocol)?;
+            .ok_or(STATUS_IO)?;
 
-        // 2. Allocate contiguous DMA backing chunks covering `total_bytes`.
+        // Allocate fresh contiguous DMA backing chunks before tearing down the old scanout,
+        // preventing flicker and guaranteeing clean rollback on OOM or VirtIO error.
+        let mut new_backing = Vec::new();
+        let mut entries = Vec::new();
         let mut remaining_pages = (total_bytes as u64).div_ceil(PAGE_BYTES as u64);
         let mut cur_offset = 0usize;
-        let mut entries = Vec::new();
         while remaining_pages > 0 {
-            if self.backing.len() >= MAX_BACKING_CHUNKS {
-                return Err(DriverError::Hardware);
+            if new_backing.len() >= MAX_BACKING_CHUNKS {
+                return Err(STATUS_IO);
             }
             let pages = remaining_pages.min(CHUNK_MAX_PAGES);
-            let dma = DmaBuffer::alloc(pages).map_err(|_| DriverError::Hardware)?;
+            let dma = DmaBuffer::alloc(pages).map_err(|_| STATUS_IO)?;
             let chunk_bytes = ((pages as usize) * PAGE_BYTES).min(total_bytes - cur_offset);
             entries.push((dma.phys(), chunk_bytes as u32));
-            self.backing.push(BackingChunk {
+            new_backing.push(BackingChunk {
                 dma,
                 byte_offset: cur_offset,
                 byte_len: chunk_bytes,
@@ -333,56 +355,104 @@ impl VirtioGpuDriver {
             remaining_pages -= pages;
         }
 
-        // 3. RESOURCE_CREATE_2D
+        let old_res_id = self.active_resource_id;
+        let new_res_id = if old_res_id == 0 || old_res_id == u32::MAX {
+            PRIMARY_RESOURCE_ID
+        } else {
+            old_res_id + 1
+        };
+
         let mut ack = [0u8; CTRL_HDR_BYTES];
         self.send_ctrl(
-            &encode_resource_create_2d(
-                PRIMARY_RESOURCE_ID,
-                VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
-                width,
-                height,
-            ),
+            &encode_resource_create_2d(new_res_id, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, width, height),
             &mut ack,
-        )
-        .map_err(|_| DriverError::Hardware)?;
-        if decode_resp_type(&ack).map_err(|_| DriverError::Protocol)? != VIRTIO_GPU_RESP_OK_NODATA {
-            return Err(DriverError::Protocol);
+        )?;
+        if decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA {
+            return Err(STATUS_IO);
         }
 
-        // 4. RESOURCE_ATTACH_BACKING
-        self.send_ctrl(
-            &encode_resource_attach_backing(PRIMARY_RESOURCE_ID, &entries),
-            &mut ack,
-        )
-        .map_err(|_| DriverError::Hardware)?;
-        if decode_resp_type(&ack).map_err(|_| DriverError::Protocol)? != VIRTIO_GPU_RESP_OK_NODATA {
-            return Err(DriverError::Protocol);
+        if self
+            .send_ctrl(
+                &encode_resource_attach_backing(new_res_id, &entries),
+                &mut ack,
+            )
+            .is_err()
+            || decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA
+        {
+            let _ = self.send_ctrl(&encode_resource_unref(new_res_id), &mut ack);
+            return Err(STATUS_IO);
         }
 
-        // 5. SET_SCANOUT
         let full = Rect {
             x: 0,
             y: 0,
             width,
             height,
         };
-        self.send_ctrl(
-            &encode_set_scanout(PRIMARY_SCANOUT_ID, PRIMARY_RESOURCE_ID, full),
-            &mut ack,
-        )
-        .map_err(|_| DriverError::Hardware)?;
-        if decode_resp_type(&ack).map_err(|_| DriverError::Protocol)? != VIRTIO_GPU_RESP_OK_NODATA {
-            return Err(DriverError::Protocol);
+        if self
+            .send_ctrl(
+                &encode_set_scanout(PRIMARY_SCANOUT_ID, new_res_id, full),
+                &mut ack,
+            )
+            .is_err()
+            || decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA
+        {
+            let _ = self.send_ctrl(&encode_resource_unref(new_res_id), &mut ack);
+            return Err(STATUS_IO);
         }
 
+        // Release old scanout resource & DMA backing after the new scanout is live.
+        if old_res_id != 0 {
+            let _ = self.send_ctrl(&encode_resource_unref(old_res_id), &mut ack);
+        }
+        self.backing = new_backing;
+        self.active_resource_id = new_res_id;
         self.info = DisplayInfo {
             width,
             height,
             stride,
             format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
-            scanout_count,
+            scanout_count: self.info.scanout_count.max(1),
+            virgl_enabled: self.info.virgl_enabled,
+            vsync_hz: DEFAULT_VSYNC_HZ,
         };
-        Ok(())
+        Ok(self.info)
+    }
+
+    /// Dynamically reconfigures the VirtIO-GPU scanout resolution (e.g. `1280x800` / `1920x1080`).
+    pub fn set_mode(&mut self, width: u32, height: u32) -> Result<DisplayInfo, u64> {
+        if self.info.width == width && self.info.height == height && self.active_resource_id != 0 {
+            return Ok(self.info);
+        }
+        self.activate_scanout_mode(width, height)
+    }
+
+    /// Submits a validated Gallium VirGL 3D command stream via `VIRTIO_GPU_CMD_SUBMIT_3D`.
+    pub fn submit_3d(&mut self, ctx_id: u32, cmd_stream: &[u8]) -> Result<u64, u64> {
+        if !self.info.virgl_enabled {
+            return Err(STATUS_UNSUPPORTED);
+        }
+        if ctx_id == 0 {
+            return Err(STATUS_INVALID);
+        }
+        let mut ack = [0u8; CTRL_HDR_BYTES];
+        if self.virgl_ctx_id != Some(ctx_id) {
+            if let Some(prev) = self.virgl_ctx_id.take() {
+                let _ = self.send_ctrl(&encode_ctx_destroy(prev), &mut ack);
+            }
+            self.send_ctrl(&encode_ctx_create(ctx_id, "rustic-virgl"), &mut ack)?;
+            if decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA {
+                return Err(STATUS_IO);
+            }
+            self.virgl_ctx_id = Some(ctx_id);
+        }
+        let submit_cmd = encode_submit_3d(ctx_id, cmd_stream).map_err(|_| STATUS_INVALID)?;
+        self.send_ctrl(&submit_cmd, &mut ack)?;
+        if decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA {
+            return Err(STATUS_IO);
+        }
+        self.submits_3d = self.submits_3d.saturating_add(1);
+        Ok(self.submits_3d)
     }
 
     pub const fn info(&self) -> DisplayInfo {
@@ -392,22 +462,26 @@ impl VirtioGpuDriver {
     pub fn present(&mut self, rect: Rect, pixels: &[u8]) -> Result<u64, u64> {
         let fb_stride = self.info.stride as usize;
         let row_bytes = (rect.width as usize) * 4;
-        for row in 0..(rect.height as usize) {
-            let src_start = row * row_bytes;
-            let dst_off = ((rect.y as usize) + row) * fb_stride + (rect.x as usize) * 4;
-            self.write_backing(dst_off, &pixels[src_start..src_start + row_bytes])?;
+        if rect.x == 0 && rect.width == self.info.width {
+            // Fast contiguous full-width strip copy (single DMA chunk traversal).
+            let dst_off = (rect.y as usize) * fb_stride;
+            self.write_backing(dst_off, pixels)?;
+        } else {
+            for row in 0..(rect.height as usize) {
+                let src_start = row * row_bytes;
+                let dst_off = ((rect.y as usize) + row) * fb_stride + (rect.x as usize) * 4;
+                self.write_backing(dst_off, &pixels[src_start..src_start + row_bytes])?;
+            }
         }
 
+        let res_id = self.active_resource_id.max(PRIMARY_RESOURCE_ID);
         let offset = (u64::from(rect.y) * u64::from(self.info.width) + u64::from(rect.x)) * 4;
         let mut ack = [0u8; CTRL_HDR_BYTES];
-        self.send_ctrl(
-            &encode_transfer_to_host_2d(PRIMARY_RESOURCE_ID, rect, offset),
-            &mut ack,
-        )?;
+        self.send_ctrl(&encode_transfer_to_host_2d(res_id, rect, offset), &mut ack)?;
         if decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA {
             return Err(STATUS_IO);
         }
-        self.send_ctrl(&encode_resource_flush(PRIMARY_RESOURCE_ID, rect), &mut ack)?;
+        self.send_ctrl(&encode_resource_flush(res_id, rect), &mut ack)?;
         if decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA {
             return Err(STATUS_IO);
         }
@@ -417,13 +491,13 @@ impl VirtioGpuDriver {
 
     fn write_backing(&self, mut dst_off: usize, mut src: &[u8]) -> Result<(), u64> {
         while !src.is_empty() {
-            let Some(chunk) = self
-                .backing
-                .iter()
-                .find(|c| dst_off >= c.byte_offset && dst_off < c.byte_offset + c.byte_len)
-            else {
+            let chunk_idx = dst_off / CHUNK_STRIDE_BYTES;
+            let Some(chunk) = self.backing.get(chunk_idx) else {
                 return Err(STATUS_IO);
             };
+            if dst_off < chunk.byte_offset || dst_off >= chunk.byte_offset + chunk.byte_len {
+                return Err(STATUS_IO);
+            }
             let rel = dst_off - chunk.byte_offset;
             let take = src.len().min(chunk.byte_len - rel);
             dma_copy_to(&chunk.dma, rel, &src[..take])?;
@@ -524,7 +598,11 @@ impl VirtioGpuDriver {
     }
 
     pub fn shutdown(mut self) {
-        if self.info.width > 0 {
+        if let Some(ctx) = self.virgl_ctx_id.take() {
+            let mut ack = [0u8; CTRL_HDR_BYTES];
+            let _ = self.send_ctrl(&encode_ctx_destroy(ctx), &mut ack);
+        }
+        if self.active_resource_id != 0 {
             let mut ack = [0u8; CTRL_HDR_BYTES];
             let empty = Rect {
                 x: 0,
@@ -533,7 +611,8 @@ impl VirtioGpuDriver {
                 height: 0,
             };
             let _ = self.send_ctrl(&encode_set_scanout(PRIMARY_SCANOUT_ID, 0, empty), &mut ack);
-            let _ = self.send_ctrl(&encode_resource_unref(PRIMARY_RESOURCE_ID), &mut ack);
+            let _ = self.send_ctrl(&encode_resource_unref(self.active_resource_id), &mut ack);
+            self.active_resource_id = 0;
         }
         if let Some(common_bar) = self.bars[self.common_bar_idx].as_ref() {
             let _ = reset_device(common_bar, self.common_offset);

@@ -32,6 +32,7 @@ pub const UI_OP_SET_THEME: u64 = 20;
 pub const UI_OP_NOTIFY: u64 = 21;
 pub const UI_OP_SET_STATUS: u64 = 22;
 pub const UI_OP_SCREENSHOT: u64 = 23;
+pub const UI_OP_SET_DISPLAY_MODE: u64 = 24;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const UI_STATUS_OK: u64 = 0;
@@ -257,6 +258,10 @@ pub enum Request {
         out_offset: u64,
         out_cap: u64,
     },
+    SetDisplayMode {
+        width: u32,
+        height: u32,
+    },
     Exit,
 }
 
@@ -448,6 +453,16 @@ impl Request {
                 out_offset,
                 out_cap,
             } => [UI_OP_SCREENSHOT, out_offset, out_cap, 0, 0, 0, 0, 0],
+            Self::SetDisplayMode { width, height } => [
+                UI_OP_SET_DISPLAY_MODE,
+                u64::from(width),
+                u64::from(height),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
@@ -643,6 +658,13 @@ impl Request {
                 },
                 3,
             ),
+            UI_OP_SET_DISPLAY_MODE => (
+                Self::SetDisplayMode {
+                    width: u32::try_from(words[1]).map_err(|_| WireError::Invalid)?,
+                    height: u32::try_from(words[2]).map_err(|_| WireError::Invalid)?,
+                },
+                3,
+            ),
             UI_OP_EXIT => (Self::Exit, 1),
             _ => return Err(WireError::Invalid),
         };
@@ -741,6 +763,39 @@ impl Reply {
         windows: u64,
         blits: u64,
     ) -> Self {
+        Self::info_with_gpu_caps(
+            width,
+            height,
+            bpp,
+            gop,
+            gpu_accel,
+            false,
+            60,
+            ttf_enabled,
+            atlas_entries,
+            atlas_misses,
+            atlas_hits,
+            windows,
+            blits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub const fn info_with_gpu_caps(
+        width: u32,
+        height: u32,
+        bpp: u8,
+        gop: bool,
+        gpu_accel: bool,
+        virgl: bool,
+        vsync_hz: u32,
+        ttf_enabled: bool,
+        atlas_entries: u64,
+        atlas_misses: u64,
+        atlas_hits: u64,
+        windows: u64,
+        blits: u64,
+    ) -> Self {
         let mut flags = 0u64;
         if gop {
             flags |= 1 << 0;
@@ -751,6 +806,11 @@ impl Reply {
         if ttf_enabled {
             flags |= 1 << 2;
         }
+        if virgl {
+            flags |= 1 << 3;
+        }
+        let hz_step = ((vsync_hz / 15) & 0x0F) as u64;
+        flags |= hz_step << 4;
         let ent = if atlas_entries > 0xFFF {
             0xFFF
         } else {
@@ -775,6 +835,18 @@ impl Reply {
             w4: flags,
             w5: windows,
             w6: blits,
+        }
+    }
+
+    pub const fn display_mode_ok(width: u32, height: u32, blits: u64) -> Self {
+        Self {
+            status: UI_STATUS_OK,
+            w1: width as u64,
+            w2: height as u64,
+            w3: blits,
+            w4: 0,
+            w5: 0,
+            w6: 0,
         }
     }
 

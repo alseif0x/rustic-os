@@ -420,6 +420,44 @@ impl Desktop {
         self.surface.height()
     }
 
+    /// Dynamically resizes the desktop surface (e.g. after a live VirtIO-GPU modeset),
+    /// clamping pointer coordinates and open windows into the new workspace area.
+    pub fn resize_desktop(&mut self, width: u32, height: u32) -> bool {
+        if width < 320 || height < 240 {
+            return false;
+        }
+        if self.surface.width() == width && self.surface.height() == height {
+            return true;
+        }
+        self.surface = Surface::new(width, height, Color::DESKTOP_BG);
+        self.pointer.x = self.pointer.x.clamp(0, width.saturating_sub(1) as i32);
+        self.pointer.y = self.pointer.y.clamp(0, height.saturating_sub(1) as i32);
+        self.cursor_prev_rect = None;
+        self.context_menu = None;
+        self.tray_popup = None;
+        self.snap_preview = None;
+
+        let work_h = height
+            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
+            .max(80);
+        for win in &mut self.windows {
+            if win.bounds.w > width {
+                win.bounds.w = width.max(MIN_WINDOW_WIDTH.min(width));
+            }
+            if win.bounds.h > work_h {
+                win.bounds.h = work_h.max(MIN_WINDOW_HEIGHT.min(work_h));
+            }
+            let max_x = width.saturating_sub(win.bounds.w) as i32;
+            let max_y = work_h.saturating_sub(win.bounds.h) as i32;
+            win.bounds.x = win.bounds.x.clamp(0, max_x.max(0));
+            win.bounds.y = win.bounds.y.clamp(0, max_y.max(0));
+        }
+
+        self.damage.clear();
+        self.damage.mark_dirty(self.surface.bounds());
+        true
+    }
+
     /// Returns the most recently composited desktop surface.
     pub fn surface(&self) -> &Surface {
         &self.surface

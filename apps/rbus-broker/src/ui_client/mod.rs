@@ -28,6 +28,8 @@ pub struct UiInfo {
     pub bpp: u8,
     pub gop: bool,
     pub gpu_accel: bool,
+    pub virgl: bool,
+    pub vsync_hz: u32,
     pub ttf_enabled: bool,
     pub atlas_entries: u64,
     pub atlas_misses: u64,
@@ -262,6 +264,16 @@ pub trait UiBackend {
     fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
         Err(UiCallError::new(RBusError::Unsupported, "ui_unavailable"))
     }
+    fn set_display_mode(
+        &mut self,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(u32, u32, u64), UiCallError> {
+        Err(UiCallError::new(
+            RBusError::Unsupported,
+            "display_mode_unsupported",
+        ))
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -288,6 +300,7 @@ pub const UI_OP_SET_THEME: u64 = 20;
 pub const UI_OP_NOTIFY: u64 = 21;
 pub const UI_OP_SET_STATUS: u64 = 22;
 pub const UI_OP_SCREENSHOT: u64 = 23;
+pub const UI_OP_SET_DISPLAY_MODE: u64 = 24;
 
 /// `compositor` wire status codes.
 pub const UI_STATUS_OK: u64 = 0;

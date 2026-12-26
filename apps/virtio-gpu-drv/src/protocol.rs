@@ -59,11 +59,14 @@ pub const CMD_RESP_OFFSET: usize = PAGE_BYTES + 2048;
 pub const CMD_RESP_MAX: usize = 2048;
 
 /// Maximum 2D scanout dimensions backed by contiguous 64-page DMA chunks (`<= 48` chunks = 12 MiB, FullHD+ ready).
+pub const MIN_SCANOUT_WIDTH: u32 = 640;
+pub const MIN_SCANOUT_HEIGHT: u32 = 480;
 pub const MAX_SCANOUT_WIDTH: u32 = 1920;
 pub const MAX_SCANOUT_HEIGHT: u32 = 1200;
 pub const MAX_BACKING_CHUNKS: usize = 48;
 pub const PRIMARY_RESOURCE_ID: u32 = 1;
 pub const PRIMARY_SCANOUT_ID: u32 = 0;
+pub const DEFAULT_VSYNC_HZ: u32 = 60;
 
 /// VirtIO GPU 2D command and response types (VirtIO 1.2 §5.7.6.7).
 pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
@@ -91,6 +94,8 @@ pub const GPU_OP_ATTACH_VMO: u64 = 1;
 pub const GPU_OP_INFO: u64 = 2;
 pub const GPU_OP_PRESENT: u64 = 3;
 pub const GPU_OP_EXIT: u64 = 4;
+pub const GPU_OP_SET_MODE: u64 = 5;
+pub const GPU_OP_SUBMIT_3D: u64 = 6;
 
 pub const STATUS_OK: u64 = 0;
 pub const STATUS_INVALID: u64 = 1;
@@ -98,6 +103,7 @@ pub const STATUS_BOUNDS: u64 = 2;
 pub const STATUS_IO: u64 = 3;
 pub const STATUS_NO_VMO: u64 = 4;
 pub const STATUS_TIMEOUT: u64 = 5;
+pub const STATUS_UNSUPPORTED: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -114,6 +120,8 @@ pub struct DisplayInfo {
     pub stride: u32,
     pub format: u32,
     pub scanout_count: u32,
+    pub virgl_enabled: bool,
+    pub vsync_hz: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,12 +191,43 @@ pub const fn select_queue_size(max_queue: u16) -> Option<u16> {
     }
 }
 
-pub const fn negotiate_features(_dev_lo: u32, dev_hi: u32) -> Result<(u32, u32), ProtocolError> {
+pub const fn negotiate_features(dev_lo: u32, dev_hi: u32) -> Result<(u32, u32), ProtocolError> {
+    match negotiate_features_with_virgl(dev_lo, dev_hi) {
+        Ok((lo, hi, _)) => Ok((lo, hi)),
+        Err(err) => Err(err),
+    }
+}
+
+/// Negotiates VirtIO 1.0 + optional `VIRTIO_GPU_F_VIRGL` (bit 0) 3D capability.
+pub const fn negotiate_features_with_virgl(
+    dev_lo: u32,
+    dev_hi: u32,
+) -> Result<(u32, u32, bool), ProtocolError> {
     let v1_hi = (VIRTIO_F_VERSION_1 >> 32) as u32;
     if dev_hi & v1_hi == 0 {
         return Err(ProtocolError::Invalid);
     }
-    Ok((0, v1_hi))
+    let virgl = (dev_lo & crate::virgl::VIRTIO_GPU_F_VIRGL) != 0;
+    let drv_lo = if virgl {
+        crate::virgl::VIRTIO_GPU_F_VIRGL
+    } else {
+        0
+    };
+    Ok((drv_lo, v1_hi, virgl))
+}
+
+/// Validates a requested dynamic display resolution (`640x480`..=`1920x1200`, multiples of 8).
+pub const fn validate_mode_dimensions(width: u32, height: u32) -> Result<(u32, u32), u64> {
+    if width < MIN_SCANOUT_WIDTH
+        || width > MAX_SCANOUT_WIDTH
+        || height < MIN_SCANOUT_HEIGHT
+        || height > MAX_SCANOUT_HEIGHT
+        || !width.is_multiple_of(8)
+        || !height.is_multiple_of(8)
+    {
+        return Err(STATUS_BOUNDS);
+    }
+    Ok((width, height))
 }
 
 pub fn notify_doorbell_offset(
@@ -364,6 +403,15 @@ pub enum Request {
         h: u32,
         vmo_offset: u64,
     },
+    SetMode {
+        width: u32,
+        height: u32,
+    },
+    Submit3d {
+        ctx_id: u32,
+        vmo_offset: u64,
+        byte_len: u32,
+    },
     Exit,
 }
 
@@ -385,6 +433,30 @@ impl Request {
                 u64::from(w),
                 u64::from(h),
                 vmo_offset,
+                0,
+                0,
+            ],
+            Self::SetMode { width, height } => [
+                GPU_OP_SET_MODE,
+                u64::from(width),
+                u64::from(height),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            Self::Submit3d {
+                ctx_id,
+                vmo_offset,
+                byte_len,
+            } => [
+                GPU_OP_SUBMIT_3D,
+                u64::from(ctx_id),
+                vmo_offset,
+                u64::from(byte_len),
+                0,
+                0,
                 0,
                 0,
             ],
@@ -413,6 +485,21 @@ impl Request {
                     vmo_offset: words[5],
                 },
                 6,
+            ),
+            GPU_OP_SET_MODE => (
+                Self::SetMode {
+                    width: u32::try_from(words[1]).map_err(|_| ProtocolError::Bounds)?,
+                    height: u32::try_from(words[2]).map_err(|_| ProtocolError::Bounds)?,
+                },
+                3,
+            ),
+            GPU_OP_SUBMIT_3D => (
+                Self::Submit3d {
+                    ctx_id: u32::try_from(words[1]).map_err(|_| ProtocolError::Bounds)?,
+                    vmo_offset: words[2],
+                    byte_len: u32::try_from(words[3]).map_err(|_| ProtocolError::Bounds)?,
+                },
+                4,
             ),
             GPU_OP_EXIT => (Self::Exit, 1),
             _ => return Err(ProtocolError::Invalid),
@@ -449,6 +536,7 @@ impl Reply {
     }
 
     pub const fn info(info: DisplayInfo) -> Self {
+        let cap_word = (info.virgl_enabled as u64) | ((info.vsync_hz as u64) << 8);
         Self {
             words: [
                 STATUS_OK,
@@ -457,9 +545,19 @@ impl Reply {
                 info.stride as u64,
                 info.format as u64,
                 info.scanout_count as u64,
-                0,
+                cap_word,
                 0,
             ],
+        }
+    }
+
+    pub const fn mode_set(info: DisplayInfo) -> Self {
+        Self::info(info)
+    }
+
+    pub const fn submitted_3d(count: u64) -> Self {
+        Self {
+            words: [STATUS_OK, count, 0, 0, 0, 0, 0, 0],
         }
     }
 
@@ -569,10 +667,29 @@ mod tests {
                 h: 64,
                 vmo_offset: 0,
             },
+            Request::SetMode {
+                width: 1920,
+                height: 1080,
+            },
+            Request::Submit3d {
+                ctx_id: 1,
+                vmo_offset: 0,
+                byte_len: 16,
+            },
             Request::Exit,
         ] {
             assert_eq!(Request::decode(&req.encode()), Ok(req));
         }
+
+        assert_eq!(validate_mode_dimensions(1280, 800), Ok((1280, 800)));
+        assert_eq!(validate_mode_dimensions(1920, 1080), Ok((1920, 1080)));
+        assert_eq!(validate_mode_dimensions(320, 240), Err(STATUS_BOUNDS));
+        assert_eq!(validate_mode_dimensions(1921, 1080), Err(STATUS_BOUNDS));
+        assert_eq!(
+            negotiate_features_with_virgl(crate::virgl::VIRTIO_GPU_F_VIRGL, 1),
+            Ok((crate::virgl::VIRTIO_GPU_F_VIRGL, 1, true))
+        );
+        assert_eq!(negotiate_features_with_virgl(0, 1), Ok((0, 1, false)));
 
         let sample_rect = Rect {
             x: 10,

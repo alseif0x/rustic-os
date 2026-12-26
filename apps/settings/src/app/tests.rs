@@ -14,6 +14,8 @@ struct MockSettingsBus {
     users: Vec<(String, String)>,
     net_profile: String,
     net_rules: Vec<String>,
+    display_w: u64,
+    display_h: u64,
     ejected_usb: bool,
     logged_out: bool,
     events: Vec<(u64, &'static str, &'static str)>,
@@ -41,6 +43,25 @@ impl SettingsBus for MockSettingsBus {
                     String::from("theme"),
                     Value::Str(self.theme.clone()),
                 )])
+            }
+            ("ui", "info") => Value::Map(vec![
+                (String::from("width"), Value::U64(self.display_w)),
+                (String::from("height"), Value::U64(self.display_h)),
+                (
+                    String::from("backend"),
+                    Value::Str(String::from("virtio-gpu")),
+                ),
+                (String::from("virgl"), Value::Bool(false)),
+                (String::from("vsync_hz"), Value::U64(60)),
+            ]),
+            ("ui", "set_display_mode") => {
+                self.display_w = req.arg("width").and_then(Value::as_u64).unwrap_or(1280);
+                self.display_h = req.arg("height").and_then(Value::as_u64).unwrap_or(800);
+                Value::Map(vec![
+                    (String::from("width"), Value::U64(self.display_w)),
+                    (String::from("height"), Value::U64(self.display_h)),
+                    (String::from("blits"), Value::U64(2)),
+                ])
             }
             ("session", "status") => Value::Map(vec![
                 (String::from("theme"), Value::Str(self.theme.clone())),
@@ -269,11 +290,14 @@ fn settings_switches_keymap_theme_timezone_audio_vault_and_password() {
         users: vec![(String::from("joe"), String::from("admin"))],
         net_profile: String::from("offline"),
         net_rules: Vec::new(),
+        display_w: 1024,
+        display_h: 768,
         ejected_usb: false,
         logged_out: false,
         events: vec![
             (NODE_BTN_ES, "click", ""),
             (NODE_BTN_THEME_LIGHT, "click", ""),
+            (NODE_BTN_DISP_1920, "click", ""),
             (NODE_BTN_TZ_TOKYO, "click", ""),
             (NODE_BTN_VOL_UP, "click", ""),
             (NODE_BTN_TONE, "click", ""),
@@ -289,6 +313,7 @@ fn settings_switches_keymap_theme_timezone_audio_vault_and_password() {
     execute(&mut bus, &SettingsConfig::default()).unwrap();
     assert_eq!(bus.keymap, "es");
     assert_eq!(bus.theme, "light");
+    assert_eq!((bus.display_w, bus.display_h), (1920, 1080));
     assert_eq!(bus.timezone, "Asia/Tokyo");
     assert_eq!(bus.volume, 90);
     assert_eq!(bus.tones, 1);
@@ -310,6 +335,8 @@ fn settings_users_tab_creates_deletes_ejects_usb_and_switches_user() {
         users: vec![(String::from("joe"), String::from("admin"))],
         net_profile: String::from("offline"),
         net_rules: Vec::new(),
+        display_w: 1024,
+        display_h: 768,
         ejected_usb: false,
         logged_out: false,
         events: vec![
@@ -344,6 +371,8 @@ fn settings_network_tab_switches_profiles_and_manages_egress_rules() {
         users: vec![(String::from("joe"), String::from("admin"))],
         net_profile: String::from("offline"),
         net_rules: Vec::new(),
+        display_w: 1024,
+        display_h: 768,
         ejected_usb: false,
         logged_out: false,
         events: vec![

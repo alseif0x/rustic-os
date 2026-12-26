@@ -46,6 +46,8 @@ impl UiBackend for MockUi {
             bpp: 32,
             gop: true,
             gpu_accel: false,
+            virgl: false,
+            vsync_hz: 60,
             ttf_enabled: true,
             atlas_entries: 64,
             atlas_misses: 64,
