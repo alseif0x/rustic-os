@@ -1,28 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native `x86_64` SysV AMD64 machine-code generator targeting RusticOS Ring-3 syscalls (`M73`).
+//! Native `x86_64` SysV AMD64 machine-code generator targeting RusticOS Ring-3 syscalls (`M82`).
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
-use crate::parser::{BinOp, Expr, Function, Program, Stmt, UnOp};
+use crate::elf_emit;
+use crate::parser::{Expr, Function, GlobalDecl, GlobalInit, Program, Stmt};
+use crate::types::{CType, TypeTable};
 
-/// Compiled machine-code sections ready for W^X ELF64 emission.
+/// Compiled machine-code and data sections ready for strict W^X ELF64 emission.
 pub struct CodegenOutput {
     pub text: Vec<u8>,
     pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    pub bss_size: usize,
     pub function_count: usize,
 }
 
-struct CallFixup {
-    /// Byte offset of the 4-byte `rel32` displacement inside `text`.
-    disp_offset: usize,
-    target: String,
+pub(crate) struct LocalVar {
+    pub(crate) offset: i32,
+    pub(crate) ty: CType,
 }
 
-struct RodataFixup {
-    /// Byte offset of the 8-byte `imm64` absolute address inside `text`.
-    imm_offset: usize,
-    /// Offset into `rodata`.
-    rodata_offset: usize,
+pub(crate) struct GlobalSym {
+    pub(crate) offset: usize,
+    pub(crate) ty: CType,
+}
+
+pub(crate) struct CallFixup {
+    pub(crate) disp_offset: usize,
+    pub(crate) target: String,
+}
+
+pub(crate) struct RodataFixup {
+    pub(crate) imm_offset: usize,
+    pub(crate) rodata_offset: usize,
+}
+
+pub(crate) struct DataFixup {
+    pub(crate) imm_offset: usize,
+    pub(crate) data_offset: usize,
+}
+
+pub(crate) struct DataRodataFixup {
+    pub(crate) data_offset: usize,
+    pub(crate) rodata_offset: usize,
 }
 
 struct LoopCtx {
@@ -33,27 +54,54 @@ struct LoopCtx {
 /// Virtual load address of `.text` in emitted static `ET_EXEC` ELF64 images.
 pub const TEXT_VADDR: u64 = 0x0040_1000;
 
+fn align_up(n: usize, align: usize) -> usize {
+    if align <= 1 {
+        n
+    } else {
+        n.div_ceil(align) * align
+    }
+}
+
 pub fn generate(program: &Program) -> Result<CodegenOutput, String> {
     let mut cg = Codegen {
         text: Vec::with_capacity(2048),
         rodata: Vec::new(),
+        data: Vec::new(),
+        bss_size: 0,
+        types: TypeTable::new(),
+        globals: BTreeMap::new(),
+        func_ret_types: BTreeMap::new(),
         symbols: BTreeMap::new(),
         call_fixups: Vec::new(),
         rodata_fixups: Vec::new(),
+        data_fixups: Vec::new(),
+        data_rodata_fixups: Vec::new(),
     };
 
-    // 1. `_start` at offset 0 (`e_entry = TEXT_VADDR`): call `main`, then RusticOS `EXIT` (syscall 1).
+    // 1. Register struct layouts.
+    for st in &program.structs {
+        cg.types.register_struct(st.name.clone(), &st.fields)?;
+    }
+
+    // 2. Register built-in and user function return types.
+    cg.register_function_signatures(&program.functions)?;
+
+    // 3. Lay out initialized globals in `.data` and zeroed globals in `.bss`.
+    cg.layout_globals(&program.globals)?;
+
+    // 4. `_start` at offset 0 (`e_entry = TEXT_VADDR`): call `main`, then RusticOS `EXIT` (syscall 1).
     cg.emit_start();
 
-    // 2. Built-in Ring-3 RusticOS runtime helpers (`print`, `puts`, `print_int`, `exit`, `getpid`, `monotonic_ns`).
+    // 5. Built-in Ring-3 RusticOS runtime helpers.
     cg.emit_rt_print();
     cg.emit_rt_puts();
     cg.emit_rt_print_int();
+    cg.emit_rt_print_char();
     cg.emit_rt_exit();
     cg.emit_rt_getpid();
     cg.emit_rt_monotonic_ns();
 
-    // 3. User-defined functions.
+    // 6. User-defined functions.
     for func in &program.functions {
         if cg.symbols.contains_key(&func.name) {
             return Err(format!("duplicate function definition '{}'", func.name));
@@ -67,7 +115,7 @@ pub fn generate(program: &Program) -> Result<CodegenOutput, String> {
         return Err(String::from("missing required 'main' function"));
     }
 
-    // 4. Patch all `call rel32` function references.
+    // 7. Patch all `call rel32` function references.
     for fix in &cg.call_fixups {
         let &target_off = cg
             .symbols
@@ -80,35 +128,177 @@ pub fn generate(program: &Program) -> Result<CodegenOutput, String> {
         cg.text[fix.disp_offset..fix.disp_offset + 4].copy_from_slice(&rel32.to_le_bytes());
     }
 
-    // 5. Compute page-aligned `.rodata` VADDR after `.text` and patch string literal addresses.
-    let text_pages = (cg.text.len() as u64).div_ceil(4096).max(1);
-    let rodata_vaddr = TEXT_VADDR + text_pages * 4096;
+    // 8. Compute page-aligned `.rodata` and `.data`/`.bss` VADDRs and patch absolute addresses.
+    let (rodata_vaddr, data_vaddr) = elf_emit::section_vaddrs(cg.text.len(), cg.rodata.len());
     for fix in &cg.rodata_fixups {
         let addr = rodata_vaddr + fix.rodata_offset as u64;
         cg.text[fix.imm_offset..fix.imm_offset + 8].copy_from_slice(&addr.to_le_bytes());
+    }
+    for fix in &cg.data_fixups {
+        let addr = data_vaddr + fix.data_offset as u64;
+        cg.text[fix.imm_offset..fix.imm_offset + 8].copy_from_slice(&addr.to_le_bytes());
+    }
+    for fix in &cg.data_rodata_fixups {
+        let addr = rodata_vaddr + fix.rodata_offset as u64;
+        cg.data[fix.data_offset..fix.data_offset + 8].copy_from_slice(&addr.to_le_bytes());
     }
 
     Ok(CodegenOutput {
         text: cg.text,
         rodata: cg.rodata,
+        data: cg.data,
+        bss_size: cg.bss_size,
         function_count: program.functions.len(),
     })
 }
 
-struct Codegen {
-    text: Vec<u8>,
-    rodata: Vec<u8>,
-    symbols: BTreeMap<String, usize>,
-    call_fixups: Vec<CallFixup>,
-    rodata_fixups: Vec<RodataFixup>,
+pub(crate) struct Codegen {
+    pub(crate) text: Vec<u8>,
+    pub(crate) rodata: Vec<u8>,
+    pub(crate) data: Vec<u8>,
+    pub(crate) bss_size: usize,
+    pub(crate) types: TypeTable,
+    pub(crate) globals: BTreeMap<String, GlobalSym>,
+    pub(crate) func_ret_types: BTreeMap<String, CType>,
+    pub(crate) symbols: BTreeMap<String, usize>,
+    pub(crate) call_fixups: Vec<CallFixup>,
+    pub(crate) rodata_fixups: Vec<RodataFixup>,
+    pub(crate) data_fixups: Vec<DataFixup>,
+    pub(crate) data_rodata_fixups: Vec<DataRodataFixup>,
 }
 
 impl Codegen {
-    fn emit(&mut self, bytes: &[u8]) {
+    fn register_function_signatures(&mut self, functions: &[Function]) -> Result<(), String> {
+        for (name, ret) in [
+            ("print", CType::Int),
+            ("puts", CType::Int),
+            ("print_int", CType::Int),
+            ("print_char", CType::Int),
+            ("exit", CType::Void),
+            ("getpid", CType::Long),
+            ("monotonic_ns", CType::Long),
+        ] {
+            self.func_ret_types.insert(String::from(name), ret);
+        }
+        for func in functions {
+            if self.func_ret_types.contains_key(&func.name) {
+                return Err(format!("duplicate function definition '{}'", func.name));
+            }
+            self.func_ret_types
+                .insert(func.name.clone(), func.ret_ty.clone());
+        }
+        Ok(())
+    }
+
+    fn layout_globals(&mut self, globals: &[GlobalDecl]) -> Result<(), String> {
+        // First lay out all initialized globals in `.data`.
+        for g in globals.iter().filter(|g| g.init.is_some()) {
+            if self.globals.contains_key(&g.name) {
+                return Err(format!("duplicate global variable '{}'", g.name));
+            }
+            let align = self.types.alignof(&g.ty)?;
+            let size = self.types.sizeof(&g.ty)?;
+            let aligned = align_up(self.data.len(), align);
+            self.data.resize(aligned, 0);
+            let offset = self.data.len();
+            self.emit_global_init(g, offset, size)?;
+            self.globals.insert(
+                g.name.clone(),
+                GlobalSym {
+                    offset,
+                    ty: g.ty.clone(),
+                },
+            );
+        }
+
+        // Then lay out all uninitialized globals in `.bss` (immediately after `.data` in memory).
+        for g in globals.iter().filter(|g| g.init.is_none()) {
+            if self.globals.contains_key(&g.name) {
+                return Err(format!("duplicate global variable '{}'", g.name));
+            }
+            let align = self.types.alignof(&g.ty)?;
+            let size = self.types.sizeof(&g.ty)?;
+            let base = self.data.len() + self.bss_size;
+            let aligned = align_up(base, align);
+            self.bss_size = aligned + size - self.data.len();
+            self.globals.insert(
+                g.name.clone(),
+                GlobalSym {
+                    offset: aligned,
+                    ty: g.ty.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn emit_global_init(
+        &mut self,
+        g: &GlobalDecl,
+        offset: usize,
+        size: usize,
+    ) -> Result<(), String> {
+        let Some(init) = &g.init else {
+            return Ok(());
+        };
+        match (&g.ty, init) {
+            (CType::Char, GlobalInit::Int(v)) => {
+                self.data.push(*v as u8);
+            }
+            (CType::Int | CType::Long | CType::Ptr(_), GlobalInit::Int(v)) => {
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+            (CType::Ptr(inner), GlobalInit::Str(bytes)) if inner.is_char() => {
+                let rodata_offset = self.intern_string(bytes);
+                self.data.extend_from_slice(&[0u8; 8]);
+                self.data_rodata_fixups.push(DataRodataFixup {
+                    data_offset: offset,
+                    rodata_offset,
+                });
+            }
+            (CType::Array(elem, len), GlobalInit::Str(bytes)) if elem.is_char() => {
+                if bytes.len() > *len {
+                    return Err(format!(
+                        "string initializer too long for global '{}'",
+                        g.name
+                    ));
+                }
+                self.data.extend_from_slice(bytes);
+                self.data.resize(offset + size, 0);
+            }
+            (CType::Array(elem, len), GlobalInit::IntList(vals)) => {
+                if vals.len() > *len {
+                    return Err(format!("too many initializers for global '{}'", g.name));
+                }
+                for &v in vals {
+                    if elem.is_char() {
+                        self.data.push(v as u8);
+                    } else if elem.is_scalar() {
+                        self.data.extend_from_slice(&v.to_le_bytes());
+                    } else {
+                        return Err(format!(
+                            "unsupported array element initializer for global '{}'",
+                            g.name
+                        ));
+                    }
+                }
+                self.data.resize(offset + size, 0);
+            }
+            _ => {
+                return Err(format!(
+                    "incompatible initializer for global '{}' of type {:?}",
+                    g.name, g.ty
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit(&mut self, bytes: &[u8]) {
         self.text.extend_from_slice(bytes);
     }
 
-    fn emit_call(&mut self, target: &str) {
+    pub(crate) fn emit_call(&mut self, target: &str) {
         self.text.push(0xE8);
         let disp_offset = self.text.len();
         self.emit(&[0, 0, 0, 0]);
@@ -118,31 +308,168 @@ impl Codegen {
         });
     }
 
-    fn emit_jmp_placeholder(&mut self) -> usize {
+    pub(crate) fn emit_jmp_placeholder(&mut self) -> usize {
         self.text.push(0xE9);
         let pos = self.text.len();
         self.emit(&[0, 0, 0, 0]);
         pos
     }
 
-    fn emit_jcc_placeholder(&mut self, opcode2: u8) -> usize {
+    pub(crate) fn emit_jcc_placeholder(&mut self, opcode2: u8) -> usize {
         self.emit(&[0x0F, opcode2]);
         let pos = self.text.len();
         self.emit(&[0, 0, 0, 0]);
         pos
     }
 
-    fn patch_rel32(&mut self, patch_pos: usize, target_offset: usize) {
+    pub(crate) fn patch_rel32(&mut self, patch_pos: usize, target_offset: usize) {
         let rel = (target_offset as i64) - ((patch_pos + 4) as i64);
         let rel32 = rel as i32;
         self.text[patch_pos..patch_pos + 4].copy_from_slice(&rel32.to_le_bytes());
     }
 
-    fn intern_string(&mut self, bytes: &[u8]) -> usize {
+    pub(crate) fn intern_string(&mut self, bytes: &[u8]) -> usize {
         let off = self.rodata.len();
         self.rodata.extend_from_slice(bytes);
         self.rodata.push(0);
         off
+    }
+
+    pub(crate) fn emit_rodata_addr_rax(&mut self, rodata_offset: usize) {
+        self.emit(&[0x48, 0xB8]); // movabs rax, imm64
+        let imm_offset = self.text.len();
+        self.emit(&[0; 8]);
+        self.rodata_fixups.push(RodataFixup {
+            imm_offset,
+            rodata_offset,
+        });
+    }
+
+    pub(crate) fn emit_data_addr_rax(&mut self, data_offset: usize) {
+        self.emit(&[0x48, 0xB8]); // movabs rax, imm64
+        let imm_offset = self.text.len();
+        self.emit(&[0; 8]);
+        self.data_fixups.push(DataFixup {
+            imm_offset,
+            data_offset,
+        });
+    }
+
+    pub(crate) fn emit_lea_rax_local(&mut self, disp: i32) {
+        self.emit(&[0x48, 0x8D, 0x85]); // lea rax, [rbp + disp32]
+        self.emit(&disp.to_le_bytes());
+    }
+
+    fn emit_lea_rdi_local(&mut self, disp: i32) {
+        self.emit(&[0x48, 0x8D, 0xBD]); // lea rdi, [rbp + disp32]
+        self.emit(&disp.to_le_bytes());
+    }
+
+    fn emit_store_local_typed(&mut self, disp: i32, ty: &CType) -> Result<(), String> {
+        if ty.is_char() {
+            self.emit(&[0x88, 0x85]); // mov byte ptr [rbp + disp32], al
+            self.emit(&disp.to_le_bytes());
+            Ok(())
+        } else if ty.is_scalar() {
+            self.emit(&[0x48, 0x89, 0x85]); // mov qword ptr [rbp + disp32], rax
+            self.emit(&disp.to_le_bytes());
+            Ok(())
+        } else {
+            Err(format!("cannot store scalar into local of type {ty:?}"))
+        }
+    }
+
+    pub(crate) fn emit_load_from_rax(&mut self, ty: &CType) -> Result<(), String> {
+        if ty.is_char() {
+            self.emit(&[0x48, 0x0F, 0xB6, 0x00]); // movzx rax, byte ptr [rax]
+            Ok(())
+        } else if ty.is_scalar() {
+            self.emit(&[0x48, 0x8B, 0x00]); // mov rax, qword ptr [rax]
+            Ok(())
+        } else {
+            Err(format!("cannot load non-scalar type {ty:?}"))
+        }
+    }
+
+    pub(crate) fn emit_store_to_rcx(&mut self, ty: &CType) -> Result<(), String> {
+        if ty.is_char() {
+            self.emit(&[0x88, 0x01]); // mov byte ptr [rcx], al
+            Ok(())
+        } else if ty.is_scalar() {
+            self.emit(&[0x48, 0x89, 0x01]); // mov qword ptr [rcx], rax
+            Ok(())
+        } else {
+            Err(format!("cannot store non-scalar type {ty:?}"))
+        }
+    }
+
+    pub(crate) fn emit_add_rax_const(&mut self, delta: usize) {
+        if delta > 0 {
+            self.emit(&[0x48, 0x05]); // add rax, imm32
+            self.emit(&(delta as i32).to_le_bytes());
+        }
+    }
+
+    pub(crate) fn emit_sub_rax_const(&mut self, delta: usize) {
+        if delta > 0 {
+            self.emit(&[0x48, 0x2D]); // sub rax, imm32
+            self.emit(&(delta as i32).to_le_bytes());
+        }
+    }
+
+    pub(crate) fn emit_mul_rax_const(&mut self, factor: usize) {
+        if factor <= 1 {
+            return;
+        }
+        if factor.is_power_of_two() {
+            let shift = factor.trailing_zeros() as u8;
+            self.emit(&[0x48, 0xC1, 0xE0, shift]); // shl rax, shift
+        } else {
+            self.emit(&[0x48, 0x69, 0xC0]); // imul rax, rax, imm32
+            self.emit(&(factor as i32).to_le_bytes());
+        }
+    }
+
+    pub(crate) fn emit_mul_rcx_const(&mut self, factor: usize) {
+        if factor <= 1 {
+            return;
+        }
+        if factor.is_power_of_two() {
+            let shift = factor.trailing_zeros() as u8;
+            self.emit(&[0x48, 0xC1, 0xE1, shift]); // shl rcx, shift
+        } else {
+            self.emit(&[0x48, 0x69, 0xC9]); // imul rcx, rcx, imm32
+            self.emit(&(factor as i32).to_le_bytes());
+        }
+    }
+
+    pub(crate) fn emit_div_rax_const(&mut self, divisor: usize) {
+        if divisor <= 1 {
+            return;
+        }
+        self.text.push(0xB9); // mov ecx, imm32 (zero-extends to rcx)
+        self.emit(&(divisor as u32).to_le_bytes());
+        self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo ; idiv rcx
+    }
+
+    fn emit_zero_local(&mut self, disp: i32, size: usize) {
+        if size == 0 {
+            return;
+        }
+        self.emit_lea_rdi_local(disp);
+        self.emit(&[0x31, 0xC0]); // xor eax, eax
+        self.text.push(0xB9); // mov ecx, size
+        self.emit(&(size as u32).to_le_bytes());
+        self.emit(&[0xFC, 0xF3, 0xAA]); // cld ; rep stosb
+    }
+
+    pub(crate) fn emit_copy_bytes(&mut self, size: usize) {
+        if size == 0 {
+            return;
+        }
+        self.text.push(0xB9); // mov ecx, size
+        self.emit(&(size as u32).to_le_bytes());
+        self.emit(&[0xFC, 0xF3, 0xA4]); // cld ; rep movsb
     }
 
     fn emit_start(&mut self) {
@@ -205,40 +532,37 @@ impl Codegen {
     fn emit_rt_print_int(&mut self) {
         let off = self.text.len();
         self.symbols.insert(String::from("print_int"), off);
-        // Save callee-saved rbx; allocate 32-byte buffer at [rsp..rsp+32]
         self.emit(&[
             0x53, // push rbx
             0x48, 0x83, 0xEC, 0x20, // sub rsp, 32
-            0x48, 0x8D, 0x5C, 0x24, 0x20, // lea rbx, [rsp + 32] (cursor = end)
+            0x48, 0x8D, 0x5C, 0x24, 0x20, // lea rbx, [rsp + 32]
             0x48, 0x89, 0xF8, // mov rax, rdi
             0x45, 0x31, 0xC0, // xor r8d, r8d (is_neg = 0)
             0x48, 0x85, 0xC0, // test rax, rax
         ]);
-        let jns_nonneg = self.emit_jcc_placeholder(0x89); // jns nonneg
+        let jns_nonneg = self.emit_jcc_placeholder(0x89);
         self.emit(&[
             0x41, 0xB0, 0x01, // mov r8b, 1
-            0x48, 0xF7, 0xD8, // neg rax (unsigned magnitude; works for i64::MIN too!)
+            0x48, 0xF7, 0xD8, // neg rax
         ]);
         let nonneg_lbl = self.text.len();
         self.patch_rel32(jns_nonneg, nonneg_lbl);
 
-        // mov r9d, 10 (divisor)
-        self.emit(&[0x41, 0xB9, 0x0A, 0x00, 0x00, 0x00]);
+        self.emit(&[0x41, 0xB9, 0x0A, 0x00, 0x00, 0x00]); // mov r9d, 10
         let digit_loop = self.text.len();
         self.emit(&[
             0x31, 0xD2, // xor edx, edx
-            0x49, 0xF7, 0xF1, // div r9 (unsigned rax/10, rem in rdx)
+            0x49, 0xF7, 0xF1, // div r9
             0x80, 0xC2, 0x30, // add dl, '0'
             0x48, 0xFF, 0xCB, // dec rbx
             0x88, 0x13, // mov [rbx], dl
             0x48, 0x85, 0xC0, // test rax, rax
         ]);
-        let jnz_loop = self.emit_jcc_placeholder(0x85); // jnz digit_loop
+        let jnz_loop = self.emit_jcc_placeholder(0x85);
         self.patch_rel32(jnz_loop, digit_loop);
 
-        // If is_neg != 0, prepend '-'
         self.emit(&[0x45, 0x84, 0xC0]); // test r8b, r8b
-        let jz_sign = self.emit_jcc_placeholder(0x84); // jz write_out
+        let jz_sign = self.emit_jcc_placeholder(0x84);
         self.emit(&[
             0x48, 0xFF, 0xCB, // dec rbx
             0xC6, 0x03, 0x2D, // mov byte ptr [rbx], '-'
@@ -246,7 +570,6 @@ impl Codegen {
         let write_out = self.text.len();
         self.patch_rel32(jz_sign, write_out);
 
-        // rdi = rbx, rsi = (rsp + 32) - rbx, eax = 16 (CONSOLE_WRITE)
         self.emit(&[
             0x48, 0x89, 0xDF, // mov rdi, rbx
             0x48, 0x8D, 0x74, 0x24, 0x20, // lea rsi, [rsp + 32]
@@ -256,6 +579,23 @@ impl Codegen {
             0x0F, 0x05, // syscall
             0x48, 0x83, 0xC4, 0x20, // add rsp, 32
             0x5B, // pop rbx
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ]);
+    }
+
+    /// `print_char(int c)`: writes a single ASCII/UTF-8 byte via `CONSOLE_WRITE = 16`.
+    fn emit_rt_print_char(&mut self) {
+        let off = self.text.len();
+        self.symbols.insert(String::from("print_char"), off);
+        self.emit(&[
+            0x57, // push rdi (low byte at [rsp])
+            0x48, 0x89, 0xE7, // mov rdi, rsp
+            0xBE, 0x01, 0x00, 0x00, 0x00, // mov esi, 1
+            0xB8, 0x10, 0x00, 0x00, 0x00, // mov eax, 16 (CONSOLE_WRITE)
+            0x31, 0xD2, // xor edx, edx
+            0x0F, 0x05, // syscall
+            0x48, 0x83, 0xC4, 0x08, // add rsp, 8
             0x31, 0xC0, // xor eax, eax
             0xC3, // ret
         ]);
@@ -300,17 +640,28 @@ impl Codegen {
     }
 
     fn emit_function(&mut self, func: &Function) -> Result<(), String> {
-        let mut locals: BTreeMap<String, i32> = BTreeMap::new();
-        let mut next_slot = 0i32;
+        let mut locals: BTreeMap<String, LocalVar> = BTreeMap::new();
+        let mut stack_bytes = 0usize;
 
-        for p in &func.params {
-            next_slot += 1;
-            locals.insert(p.clone(), -8 * next_slot);
+        for (pname, pty) in &func.params {
+            if matches!(pty, CType::Void) {
+                return Err(format!(
+                    "parameter '{pname}' in '{}' cannot be void",
+                    func.name
+                ));
+            }
+            stack_bytes += 8;
+            locals.insert(
+                pname.clone(),
+                LocalVar {
+                    offset: -(stack_bytes as i32),
+                    ty: pty.clone(),
+                },
+            );
         }
-        collect_locals(&func.body, &mut locals, &mut next_slot);
+        collect_locals(&func.body, &self.types, &mut locals, &mut stack_bytes)?;
 
-        let raw_bytes = (next_slot as u32) * 8;
-        let frame_size = raw_bytes.div_ceil(16) * 16;
+        let frame_size = align_up(stack_bytes, 16) as u32;
 
         // Prologue: push rbp ; mov rbp, rsp ; sub rsp, frame_size
         self.emit(&[0x55, 0x48, 0x89, 0xE5]);
@@ -320,8 +671,8 @@ impl Codegen {
         }
 
         // Spill SysV AMD64 parameter registers into parameter slots.
-        for (idx, p) in func.params.iter().enumerate() {
-            let disp = locals[p];
+        for (idx, (pname, _)) in func.params.iter().enumerate() {
+            let disp = locals[pname].offset;
             match idx {
                 0 => self.emit(&[0x48, 0x89, 0xBD]), // mov [rbp+disp32], rdi
                 1 => self.emit(&[0x48, 0x89, 0xB5]), // mov [rbp+disp32], rsi
@@ -355,21 +706,58 @@ impl Codegen {
     fn emit_stmt(
         &mut self,
         stmt: &Stmt,
-        locals: &BTreeMap<String, i32>,
+        locals: &BTreeMap<String, LocalVar>,
         ret_patches: &mut Vec<usize>,
         loops: &mut Vec<LoopCtx>,
     ) -> Result<(), String> {
         match stmt {
-            Stmt::Decl { name, init } => {
-                let disp = *locals
+            Stmt::Decl { name, ty: _, init } => {
+                let local = locals
                     .get(name)
                     .ok_or_else(|| format!("internal: missing slot for '{name}'"))?;
-                if let Some(expr) = init {
-                    self.emit_expr(expr, locals)?;
-                } else {
-                    self.emit(&[0x31, 0xC0]); // xor eax, eax
+                match (&local.ty, init) {
+                    (CType::Struct(_) | CType::Array(_, _), None) => {
+                        let size = self.types.sizeof(&local.ty)?;
+                        self.emit_zero_local(local.offset, size);
+                    }
+                    (CType::Array(elem, len), Some(Expr::Str(bytes))) if elem.is_char() => {
+                        if bytes.len() > *len {
+                            return Err(format!("string initializer too long for local '{name}'"));
+                        }
+                        self.emit_zero_local(local.offset, *len);
+                        if !bytes.is_empty() {
+                            let rodata_off = self.intern_string(bytes);
+                            self.emit_rodata_addr_rax(rodata_off);
+                            self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax
+                            self.emit_lea_rdi_local(local.offset);
+                            self.emit_copy_bytes(bytes.len());
+                        }
+                    }
+                    (CType::Array(_, _), Some(_)) => {
+                        return Err(format!("unsupported initializer for local array '{name}'"));
+                    }
+                    (CType::Struct(_), Some(expr)) => {
+                        let size = self.types.sizeof(&local.ty)?;
+                        let src_ty = self.emit_lvalue_addr(expr, locals)?;
+                        if src_ty != local.ty {
+                            return Err(format!(
+                                "type mismatch initializing struct '{name}': expected {:?}, got {src_ty:?}",
+                                local.ty
+                            ));
+                        }
+                        self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax
+                        self.emit_lea_rdi_local(local.offset);
+                        self.emit_copy_bytes(size);
+                    }
+                    (_, Some(expr)) => {
+                        self.emit_expr(expr, locals)?;
+                        self.emit_store_local_typed(local.offset, &local.ty)?;
+                    }
+                    (_, None) => {
+                        self.emit(&[0x31, 0xC0]); // xor eax, eax
+                        self.emit_store_local_typed(local.offset, &local.ty)?;
+                    }
                 }
-                self.emit_store_local(disp);
             }
             Stmt::Expr(expr) => {
                 self.emit_expr(expr, locals)?;
@@ -488,174 +876,63 @@ impl Codegen {
         }
         Ok(())
     }
-
-    fn emit_load_local(&mut self, disp: i32) {
-        self.emit(&[0x48, 0x8B, 0x85]); // mov rax, [rbp + disp32]
-        self.emit(&disp.to_le_bytes());
-    }
-
-    fn emit_store_local(&mut self, disp: i32) {
-        self.emit(&[0x48, 0x89, 0x85]); // mov [rbp + disp32], rax
-        self.emit(&disp.to_le_bytes());
-    }
-
-    fn emit_expr(&mut self, expr: &Expr, locals: &BTreeMap<String, i32>) -> Result<(), String> {
-        match expr {
-            Expr::Int(v) => {
-                self.emit(&[0x48, 0xB8]); // mov rax, imm64
-                self.emit(&v.to_le_bytes());
-            }
-            Expr::Str(bytes) => {
-                let rodata_offset = self.intern_string(bytes);
-                self.emit(&[0x48, 0xB8]); // mov rax, imm64 (patched to rodata VADDR)
-                let imm_offset = self.text.len();
-                self.emit(&[0; 8]);
-                self.rodata_fixups.push(RodataFixup {
-                    imm_offset,
-                    rodata_offset,
-                });
-            }
-            Expr::Var(name) => {
-                let &disp = locals
-                    .get(name)
-                    .ok_or_else(|| format!("undefined variable '{name}'"))?;
-                self.emit_load_local(disp);
-            }
-            Expr::Assign(name, rhs) => {
-                let &disp = locals
-                    .get(name)
-                    .ok_or_else(|| format!("undefined variable '{name}'"))?;
-                self.emit_expr(rhs, locals)?;
-                self.emit_store_local(disp);
-            }
-            Expr::Unary(op, inner) => {
-                self.emit_expr(inner, locals)?;
-                match op {
-                    UnOp::Neg => self.emit(&[0x48, 0xF7, 0xD8]), // neg rax
-                    UnOp::BitNot => self.emit(&[0x48, 0xF7, 0xD0]), // not rax
-                    UnOp::Not => {
-                        self.emit(&[
-                            0x48, 0x85, 0xC0, // test rax, rax
-                            0x0F, 0x94, 0xC0, // sete al
-                            0x48, 0x0F, 0xB6, 0xC0, // movzx rax, al
-                        ]);
-                    }
-                }
-            }
-            Expr::Binary(BinOp::LogAnd, lhs, rhs) => {
-                self.emit_expr(lhs, locals)?;
-                self.emit(&[0x48, 0x85, 0xC0]);
-                let jz_false = self.emit_jcc_placeholder(0x84);
-                self.emit_expr(rhs, locals)?;
-                self.emit(&[0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                let jmp_end = self.emit_jmp_placeholder();
-                let false_off = self.text.len();
-                self.patch_rel32(jz_false, false_off);
-                self.emit(&[0x31, 0xC0]); // xor eax, eax
-                let end_off = self.text.len();
-                self.patch_rel32(jmp_end, end_off);
-            }
-            Expr::Binary(BinOp::LogOr, lhs, rhs) => {
-                self.emit_expr(lhs, locals)?;
-                self.emit(&[0x48, 0x85, 0xC0]);
-                let jnz_true = self.emit_jcc_placeholder(0x85);
-                self.emit_expr(rhs, locals)?;
-                self.emit(&[0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                let jmp_end = self.emit_jmp_placeholder();
-                let true_off = self.text.len();
-                self.patch_rel32(jnz_true, true_off);
-                self.emit(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
-                let end_off = self.text.len();
-                self.patch_rel32(jmp_end, end_off);
-            }
-            Expr::Binary(op, lhs, rhs) => {
-                self.emit_expr(lhs, locals)?;
-                self.text.push(0x50); // push rax
-                self.emit_expr(rhs, locals)?;
-                self.emit(&[0x48, 0x89, 0xC1, 0x58]); // mov rcx, rax ; pop rax
-                match op {
-                    BinOp::Add => self.emit(&[0x48, 0x01, 0xC8]),
-                    BinOp::Sub => self.emit(&[0x48, 0x29, 0xC8]),
-                    BinOp::Mul => self.emit(&[0x48, 0x0F, 0xAF, 0xC1]),
-                    BinOp::Div => self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]),
-                    BinOp::Rem => self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0]),
-                    BinOp::BitAnd => self.emit(&[0x48, 0x21, 0xC8]),
-                    BinOp::BitOr => self.emit(&[0x48, 0x09, 0xC8]),
-                    BinOp::BitXor => self.emit(&[0x48, 0x31, 0xC8]),
-                    BinOp::Shl => self.emit(&[0x48, 0xD3, 0xE0]),
-                    BinOp::Shr => self.emit(&[0x48, 0xD3, 0xF8]),
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        let setcc = match op {
-                            BinOp::Eq => 0x94,
-                            BinOp::Ne => 0x95,
-                            BinOp::Lt => 0x9C,
-                            BinOp::Le => 0x9E,
-                            BinOp::Gt => 0x9F,
-                            BinOp::Ge => 0x9D,
-                            _ => unreachable!(),
-                        };
-                        self.emit(&[
-                            0x48, 0x39, 0xC8, // cmp rax, rcx
-                            0x0F, setcc, 0xC0, // setcc al
-                            0x48, 0x0F, 0xB6, 0xC0, // movzx rax, al
-                        ]);
-                    }
-                    BinOp::LogAnd | BinOp::LogOr => unreachable!(),
-                }
-            }
-            Expr::Call { callee, args } => {
-                for arg in args {
-                    self.emit_expr(arg, locals)?;
-                    self.text.push(0x50); // push rax
-                }
-                for idx in (0..args.len()).rev() {
-                    match idx {
-                        0 => self.text.push(0x5F),     // pop rdi
-                        1 => self.text.push(0x5E),     // pop rsi
-                        2 => self.text.push(0x5A),     // pop rdx
-                        3 => self.text.push(0x59),     // pop rcx
-                        4 => self.emit(&[0x41, 0x58]), // pop r8
-                        5 => self.emit(&[0x41, 0x59]), // pop r9
-                        _ => unreachable!(),
-                    }
-                }
-                self.emit_call(callee);
-            }
-        }
-        Ok(())
-    }
 }
 
-fn collect_locals(stmts: &[Stmt], locals: &mut BTreeMap<String, i32>, next_slot: &mut i32) {
+fn collect_locals(
+    stmts: &[Stmt],
+    types: &TypeTable,
+    locals: &mut BTreeMap<String, LocalVar>,
+    stack_bytes: &mut usize,
+) -> Result<(), String> {
     for stmt in stmts {
         match stmt {
-            Stmt::Decl { name, .. } => {
-                if !locals.contains_key(name) {
-                    *next_slot += 1;
-                    locals.insert(name.clone(), -8 * *next_slot);
+            Stmt::Decl { name, ty, .. } => {
+                if let Some(existing) = locals.get(name) {
+                    if existing.ty != *ty {
+                        return Err(format!(
+                            "conflicting redeclaration of local '{name}' with type {ty:?}"
+                        ));
+                    }
+                    continue;
                 }
+                let size = types.sizeof(ty)?;
+                let alloc_size = align_up(size.max(1), 8);
+                *stack_bytes += alloc_size;
+                locals.insert(
+                    name.clone(),
+                    LocalVar {
+                        offset: -(*stack_bytes as i32),
+                        ty: ty.clone(),
+                    },
+                );
             }
-            Stmt::Block(inner) => collect_locals(inner, locals, next_slot),
+            Stmt::Block(inner) => collect_locals(inner, types, locals, stack_bytes)?,
             Stmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                collect_locals(core::slice::from_ref(then_branch), locals, next_slot);
+                collect_locals(
+                    core::slice::from_ref(then_branch),
+                    types,
+                    locals,
+                    stack_bytes,
+                )?;
                 if let Some(eb) = else_branch {
-                    collect_locals(core::slice::from_ref(eb), locals, next_slot);
+                    collect_locals(core::slice::from_ref(eb), types, locals, stack_bytes)?;
                 }
             }
             Stmt::While { body, .. } => {
-                collect_locals(core::slice::from_ref(body), locals, next_slot);
+                collect_locals(core::slice::from_ref(body), types, locals, stack_bytes)?;
             }
             Stmt::For { init, body, .. } => {
                 if let Some(i) = init {
-                    collect_locals(core::slice::from_ref(i), locals, next_slot);
+                    collect_locals(core::slice::from_ref(i), types, locals, stack_bytes)?;
                 }
-                collect_locals(core::slice::from_ref(body), locals, next_slot);
+                collect_locals(core::slice::from_ref(body), types, locals, stack_bytes)?;
             }
             _ => {}
         }
     }
+    Ok(())
 }

@@ -47,7 +47,7 @@ impl ProcessSpawner for MockSpawner {
 
 #[test]
 fn pal_v2_metadata_and_process_command_enforce_capability_boundaries() {
-    assert_eq!(PAL_ABI_VERSION, 2);
+    assert_eq!(PAL_ABI_VERSION, 3);
     assert_eq!(TARGET_TRIPLE, "x86_64-unknown-rustic");
 
     let mut spawner = MockSpawner {

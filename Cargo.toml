@@ -64,6 +64,7 @@ members = [
     "apps/rbus-inspector",
     "apps/rcc",
     "apps/ld-rustic",
+    "apps/std-smoke",
     "tools/xtask",
     "tools/mkfs",
 ]

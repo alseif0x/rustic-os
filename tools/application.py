@@ -61,6 +61,7 @@ STANDALONE_APPS = (
     "rbus-inspector",
     "rcc",
     "ld-rustic",
+    "std-smoke",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 
