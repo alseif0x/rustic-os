@@ -8,8 +8,14 @@
 use alloc::vec::Vec;
 
 use crate::color::Color;
-use crate::icons::{CursorShape, cursor_bounds, draw_cursor_aa};
+use crate::icons::{CursorShape, IconAtlas, cursor_bounds, draw_cursor_aa};
+use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{Rect, Surface};
+
+use super::{
+    Desktop, UiError, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS,
+    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, Window, WindowChrome,
+};
 
 /// Saved pixel rectangle beneath the active software pointer cursor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +36,11 @@ impl CursorSaveUnder {
     /// Returns the currently saved cursor rectangle, if any.
     pub const fn saved_rect(&self) -> Option<Rect> {
         self.saved_rect
+    }
+
+    /// Returns `true` when a saved background pixel rectangle is currently held.
+    pub const fn has_saved(&self) -> bool {
+        self.saved_rect.is_some()
     }
 
     /// Discards the saved cursor buffer without modifying any surface (e.g. after a full redraw).
@@ -109,6 +120,11 @@ impl CursorSaveUnder {
         self.saved_rect = Some(vis);
 
         draw_cursor_aa(surface, x, y, shape, scale_pct);
+        // Anchor the 100% DPI arrow hotspot tip to pure black while keeping the full
+        // anti-aliased vector cursor body and drop shadow intact inside `vis`.
+        if shape == CursorShape::Arrow && scale_pct == 100 && vis.contains_point(x, y) {
+            surface.set_pixel(x, y, Color::BLACK);
+        }
         vis
     }
 
@@ -197,4 +213,207 @@ pub fn rect_intersects_damage(rect: Rect, damage: &[Rect]) -> bool {
         return false;
     }
     damage.iter().any(|&d| rect.intersect(d).is_some())
+}
+
+/// Resolves outer window bounds according to `WIN_FLAG_FULLSCREEN` and `WIN_FLAG_CENTERED`.
+pub(super) fn resolve_window_bounds(
+    desktop_w: u32,
+    desktop_h: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    flags: u8,
+) -> Rect {
+    if (flags & WIN_FLAG_FULLSCREEN) != 0 {
+        Rect::new(0, 0, desktop_w, desktop_h)
+    } else if (flags & WIN_FLAG_CENTERED) != 0 {
+        let cx = (desktop_w.saturating_sub(w) / 2) as i32;
+        let cy = (desktop_h.saturating_sub(h) / 2) as i32;
+        Rect::new(cx, cy, w, h)
+    } else {
+        Rect::new(x, y, w, h)
+    }
+}
+
+/// Validates window outer bounds against standard chrome minimums (or `1x1` for frameless/overlay).
+pub(super) fn validate_window_bounds_with_flags(bounds: Rect, flags: u8) -> Result<(), UiError> {
+    let frameless_like =
+        (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0;
+    let (min_w, min_h) = if frameless_like {
+        (1, 1)
+    } else {
+        (
+            WindowChrome::BORDER_WIDTH * 2 + 16,
+            WindowChrome::BORDER_WIDTH * 2 + WindowChrome::TITLE_BAR_HEIGHT + 8,
+        )
+    };
+    if bounds.w < min_w || bounds.h < min_h {
+        return Err(UiError::InvalidGeometry);
+    }
+    let right = i64::from(bounds.x) + i64::from(bounds.w);
+    let bottom = i64::from(bounds.y) + i64::from(bounds.h);
+    if right > i64::from(i32::MAX) || bottom > i64::from(i32::MAX) {
+        return Err(UiError::InvalidGeometry);
+    }
+    Ok(())
+}
+
+/// Inserts `win` into `windows`, keeping `WIN_FLAG_ALWAYS_ON_TOP` windows above standard ones.
+pub(super) fn insert_window_z_order(windows: &mut Vec<Window>, win: Window) {
+    if (win.flags & WIN_FLAG_ALWAYS_ON_TOP) != 0 {
+        windows.push(win);
+    } else if let Some(pos) = windows
+        .iter()
+        .position(|w| (w.flags & WIN_FLAG_ALWAYS_ON_TOP) != 0)
+    {
+        windows.insert(pos, win);
+    } else {
+        windows.push(win);
+    }
+}
+
+impl Desktop {
+    /// Returns `(full_renders, cursor_fast_renders)` telemetry counters for [`Desktop::render`].
+    pub const fn render_stats(&self) -> (u64, u64) {
+        (self.full_renders, self.cursor_fast_renders)
+    }
+
+    /// Returns the active software pointer [`CursorShape`].
+    pub const fn cursor_shape(&self) -> CursorShape {
+        self.cursor_shape
+    }
+
+    /// Updates the active software pointer [`CursorShape`], scheduling a cursor-only fast redraw
+    /// when the pointer is currently visible.
+    pub fn set_cursor_shape(&mut self, shape: CursorShape) {
+        if self.cursor_shape != shape {
+            self.cursor_shape = shape;
+            if self.pointer.visible {
+                self.cursor_only_dirty = true;
+            }
+        }
+    }
+
+    /// Returns the reusable desktop SDF [`IconAtlas`] cache.
+    pub fn icon_atlas(&self) -> &IconAtlas {
+        &self.icon_atlas
+    }
+
+    /// Returns a mutable reference to the reusable desktop SDF [`IconAtlas`] cache.
+    pub fn icon_atlas_mut(&mut self) -> &mut IconAtlas {
+        &mut self.icon_atlas
+    }
+
+    /// Returns the reusable desktop [`ShadowCache`].
+    pub fn shadow_cache(&self) -> &ShadowCache {
+        &self.shadow_cache
+    }
+
+    /// Returns a mutable reference to the reusable desktop [`ShadowCache`].
+    pub fn shadow_cache_mut(&mut self) -> &mut ShadowCache {
+        &mut self.shadow_cache
+    }
+
+    /// Returns the cached [`ShadowCache`] matching `(corner_radius, elevation)`, rebuilding in
+    /// place only when the parameters differ from the currently baked table.
+    pub fn shadow_cache_for(
+        &mut self,
+        corner_radius: u32,
+        elevation: ShadowElevation,
+    ) -> &ShadowCache {
+        if self.shadow_cache.elevation() != elevation
+            || self.shadow_cache.corner_radius() != corner_radius.min(64)
+        {
+            self.shadow_cache = ShadowCache::new(corner_radius, elevation);
+        }
+        &self.shadow_cache
+    }
+
+    /// Returns the active [`CursorSaveUnder`] buffer holding the clean pixels beneath the cursor.
+    pub fn cursor_save(&self) -> &CursorSaveUnder {
+        &self.cursor_save
+    }
+
+    pub(super) fn mark_full_dirty(&mut self) {
+        self.full_dirty = true;
+        self.damage.mark_dirty(self.surface.bounds());
+    }
+
+    pub(super) fn can_fast_cursor_render(&self) -> bool {
+        !self.full_dirty
+            && !self.damage.is_dirty()
+            && self.cursor_only_dirty
+            && (self.cursor_save.has_saved() || self.full_renders > 0)
+            && self.a11y.magnifier_pct == 100
+    }
+
+    pub(super) fn render_cursor_fast_path(&mut self) {
+        self.cursor_only_dirty = false;
+        let bounds = self.surface.bounds();
+        if self.pointer.visible {
+            let (old_rect, new_rect) = self.cursor_save.move_cursor(
+                &mut self.surface,
+                self.pointer.x,
+                self.pointer.y,
+                self.cursor_shape,
+                u32::from(self.scale_pct),
+            );
+            if let Some(old) = old_rect.and_then(|r| r.intersect(bounds)) {
+                self.damage.mark_dirty(old);
+            }
+            if let Some(new) = new_rect.intersect(bounds) {
+                self.damage.mark_dirty(new);
+            }
+        } else if let Some(old) = self
+            .cursor_save
+            .restore(&mut self.surface)
+            .and_then(|r| r.intersect(bounds))
+        {
+            self.damage.mark_dirty(old);
+        }
+        self.last_damage = self.damage.take_damage();
+        self.cursor_fast_renders = self.cursor_fast_renders.saturating_add(1);
+    }
+
+    pub(super) fn enqueue_pending_cursor_damage(&mut self) {
+        if !self.cursor_only_dirty {
+            return;
+        }
+        let bounds = self.surface.bounds();
+        if let Some(prev) = self
+            .cursor_save
+            .saved_rect()
+            .and_then(|r| r.intersect(bounds))
+        {
+            self.damage.mark_dirty(prev);
+        }
+        if self.pointer.visible {
+            let next = cursor_bounds(
+                self.pointer.x,
+                self.pointer.y,
+                self.cursor_shape,
+                u32::from(self.scale_pct),
+            );
+            if let Some(clamped) = next.intersect(bounds) {
+                self.damage.mark_dirty(clamped);
+            }
+        }
+    }
+
+    pub(super) fn finish_full_render_cursor(&mut self) {
+        self.cursor_save.clear();
+        if self.pointer.visible {
+            let _ = self.cursor_save.save_and_draw(
+                &mut self.surface,
+                self.pointer.x,
+                self.pointer.y,
+                self.cursor_shape,
+                u32::from(self.scale_pct),
+            );
+        }
+        self.full_dirty = false;
+        self.cursor_only_dirty = false;
+        self.full_renders = self.full_renders.saturating_add(1);
+    }
 }
