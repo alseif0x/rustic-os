@@ -811,18 +811,10 @@ fn execute_stage(
             m22_cmds::cmd_keyring(args, rbus, out)?;
             Ok(false)
         }
-        "power" => {
-            crate::m58_cmds::cmd_power(args, rbus, out)?;
-            Ok(false)
-        }
-        "tpm" => {
-            crate::tpm_cmds::cmd_tpm(args, rbus, out)?;
-            Ok(false)
-        }
-        "wifi" => {
-            crate::m58_cmds::cmd_wifi(args, rbus, out)?;
-            Ok(false)
-        }
+        "power" => crate::m58_cmds::cmd_power(args, rbus, out).map(|()| false),
+        "tpm" => crate::tpm_cmds::cmd_tpm(args, rbus, out).map(|()| false),
+        "wifi" => crate::m58_cmds::cmd_wifi(args, rbus, out).map(|()| false),
+        "bt" => crate::bt_cmds::cmd_bt(args, rbus, out).map(|()| false),
         "cc" | "rcc" => {
             if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
                 return Err(String::from(

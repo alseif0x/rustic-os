@@ -4,7 +4,10 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 
-use super::{SettingsBus, SettingsState, rbus_req, refresh_network, refresh_users, refresh_wifi};
+use super::{
+    SettingsBus, SettingsState, apply_bt_scan_payload, apply_bt_status_payload, rbus_req,
+    refresh_bt, refresh_network, refresh_users, refresh_wifi,
+};
 
 pub(super) fn set_keymap(bus: &mut impl SettingsBus, state: &mut SettingsState, layout: &str) {
     match bus.call(&rbus_req(
@@ -633,6 +636,116 @@ pub(super) fn wifi_disconnect(bus: &mut impl SettingsBus, state: &mut SettingsSt
         }
         Err(_) => {
             state.status_line = String::from("Wi-Fi disconnect IPC error");
+        }
+    }
+}
+
+pub(super) fn bt_scan(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("net", "bt_scan", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            apply_bt_scan_payload(state, &r.payload);
+            if let Ok(st) = bus.call(&rbus_req("net", "bt_status", "service:net", Vec::new()))
+                && st.status.is_ok()
+            {
+                apply_bt_status_payload(state, &st.payload);
+            }
+            if state.bt_devices.is_empty() {
+                state.status_line = format!("BT scan complete: 0 devices ({})", state.bt_backend);
+            } else {
+                state.status_line = format!(
+                    "BT scan found {} device(s) via {}",
+                    state.bt_devices.len(),
+                    state.bt_backend
+                );
+            }
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.status.err().map_or("failed", |e| e.as_str()));
+            state.status_line = format!("BT scan rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("BT scan IPC error");
+        }
+    }
+}
+
+pub(super) fn bt_pair(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let target_addr = if !state.bt_selected_addr.trim().is_empty() {
+        String::from(state.bt_selected_addr.trim())
+    } else if let Some(first) = state.bt_devices.first() {
+        first.addr.clone()
+    } else if !state.bt_enabled {
+        String::from("00:00:00:00:00:00")
+    } else {
+        state.status_line = String::from("Select a Bluetooth device first");
+        return;
+    };
+    let mut args = vec![(String::from("addr"), Value::Str(target_addr.clone()))];
+    if let Some(dev) = state.bt_devices.iter().find(|d| d.addr == target_addr)
+        && !dev.name.is_empty()
+    {
+        args.push((String::from("name"), Value::Str(dev.name.clone())));
+    }
+    match bus.call(&rbus_req("net", "bt_pair", "service:net", args)) {
+        Ok(r) if r.status.is_ok() => {
+            apply_bt_status_payload(state, &r.payload);
+            refresh_bt(bus, state);
+            let label = if !state.bt_paired_name.is_empty() {
+                state.bt_paired_name.as_str()
+            } else if !state.bt_paired_addr.is_empty() {
+                state.bt_paired_addr.as_str()
+            } else {
+                target_addr.as_str()
+            };
+            state.status_line =
+                format!("Paired Bluetooth '{}' ({})", label, state.bt_audio_profile);
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.status.err().map_or("failed", |e| e.as_str()));
+            state.status_line = format!("BT pair rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("BT pair IPC error");
+        }
+    }
+}
+
+pub(super) fn bt_disconnect(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let args = if !state.bt_paired_addr.is_empty() {
+        vec![(
+            String::from("addr"),
+            Value::Str(state.bt_paired_addr.clone()),
+        )]
+    } else {
+        Vec::new()
+    };
+    match bus.call(&rbus_req("net", "bt_disconnect", "service:net", args)) {
+        Ok(r) if r.status.is_ok() => {
+            apply_bt_status_payload(state, &r.payload);
+            refresh_bt(bus, state);
+            state.status_line = String::from("Disconnected Bluetooth device");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("BT disconnect failed: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("BT disconnect IPC error");
         }
     }
 }

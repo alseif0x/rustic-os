@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bidirectional L2 Ethernet and `0x88B5` (`"RDRV"`) Wi-Fi/Bluetooth control-plane
+//! multiplexer bridging [`VirtioMmioBus`] guest queues with host networking (`M80`).
+
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+
+use crate::virtio_mmio::VirtioMmioBus;
+
+/// IEEE 802 Local Experimental EtherType 1 carrying RusticOS Driver-Domain control frames.
+pub const ETHERTYPE_RDRV_CTRL: u16 = 0x88B5;
+/// Four-byte wire magic identifying a RusticOS Driver-Domain control payload.
+pub const RDRV_MAGIC: [u8; 4] = *b"RDRV";
+/// Wire protocol version for `"RDRV"` control frames.
+pub const RDRV_VERSION: u8 = 1;
+
+const ETH_HDR_LEN: usize = 14;
+const RDRV_HDR_LEN: usize = ETH_HDR_LEN + 8;
+const MAX_ETH_FRAME_BYTES: usize = 2048;
+const MAX_QUEUE_DEPTH: usize = 256;
+
+const KIND_WIFI_SCAN_REQ: u8 = 1;
+const KIND_WIFI_SCAN_RESP: u8 = 2;
+const KIND_WIFI_CONNECT_REQ: u8 = 3;
+const KIND_WIFI_CONNECT_RESP: u8 = 4;
+const KIND_WIFI_DISCONNECT_REQ: u8 = 5;
+const KIND_BT_SCAN_REQ: u8 = 6;
+const KIND_BT_SCAN_RESP: u8 = 7;
+const KIND_BT_PAIR_REQ: u8 = 8;
+const KIND_BT_PAIR_RESP: u8 = 9;
+const KIND_BT_DISCONNECT_REQ: u8 = 10;
+
+/// Typed control-plane messages multiplexed alongside raw Ethernet II frames over `0x88B5`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriverControlMsg {
+    WifiScanReq,
+    WifiScanResp(String),
+    WifiConnectReq { ssid: String, passphrase_len: u8 },
+    WifiConnectResp { ok: bool, detail: String },
+    WifiDisconnectReq,
+    BtScanReq,
+    BtScanResp(String),
+    BtPairReq { addr: String },
+    BtPairResp { ok: bool, detail: String },
+    BtDisconnectReq { addr: String },
+}
+
+/// Snapshot counters for [`WifiDataPlaneBridge`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataPlaneStats {
+    pub l2_tx_frames: u64,
+    pub l2_rx_frames: u64,
+    pub ctrl_rx_msgs: u64,
+    pub ctrl_tx_msgs: u64,
+}
+
+fn encode_payload(msg: &DriverControlMsg) -> (u8, Vec<u8>) {
+    let mut p = Vec::new();
+    let kind = match msg {
+        DriverControlMsg::WifiScanReq => KIND_WIFI_SCAN_REQ,
+        DriverControlMsg::WifiDisconnectReq => KIND_WIFI_DISCONNECT_REQ,
+        DriverControlMsg::BtScanReq => KIND_BT_SCAN_REQ,
+        DriverControlMsg::WifiScanResp(s) => {
+            p.extend_from_slice(s.as_bytes());
+            KIND_WIFI_SCAN_RESP
+        }
+        DriverControlMsg::BtScanResp(s) => {
+            p.extend_from_slice(s.as_bytes());
+            KIND_BT_SCAN_RESP
+        }
+        DriverControlMsg::BtPairReq { addr } => {
+            p.extend_from_slice(addr.as_bytes());
+            KIND_BT_PAIR_REQ
+        }
+        DriverControlMsg::BtDisconnectReq { addr } => {
+            p.extend_from_slice(addr.as_bytes());
+            KIND_BT_DISCONNECT_REQ
+        }
+        DriverControlMsg::WifiConnectReq {
+            ssid,
+            passphrase_len,
+        } => {
+            p.push(*passphrase_len);
+            p.extend_from_slice(ssid.as_bytes());
+            KIND_WIFI_CONNECT_REQ
+        }
+        DriverControlMsg::WifiConnectResp { ok, detail } => {
+            p.push(u8::from(*ok));
+            p.extend_from_slice(detail.as_bytes());
+            KIND_WIFI_CONNECT_RESP
+        }
+        DriverControlMsg::BtPairResp { ok, detail } => {
+            p.push(u8::from(*ok));
+            p.extend_from_slice(detail.as_bytes());
+            KIND_BT_PAIR_RESP
+        }
+    };
+    p.truncate(MAX_ETH_FRAME_BYTES - RDRV_HDR_LEN);
+    (kind, p)
+}
+
+/// Encodes one [`DriverControlMsg`] into an Ethernet II frame with EtherType `0x88B5`
+/// and `"RDRV"` v1 header.
+pub fn encode_ctrl_frame(src_mac: [u8; 6], dst_mac: [u8; 6], msg: &DriverControlMsg) -> Vec<u8> {
+    let (kind, payload) = encode_payload(msg);
+    let mut frame = Vec::with_capacity(RDRV_HDR_LEN + payload.len());
+    frame.extend_from_slice(&dst_mac);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&ETHERTYPE_RDRV_CTRL.to_be_bytes());
+    frame.extend_from_slice(&RDRV_MAGIC);
+    frame.push(RDRV_VERSION);
+    frame.push(kind);
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// Decodes and validates an `"RDRV"` v1 control-plane Ethernet II frame.
+pub fn decode_ctrl_frame(frame: &[u8]) -> Option<DriverControlMsg> {
+    if frame.len() < RDRV_HDR_LEN
+        || u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_RDRV_CTRL
+        || frame[14..18] != RDRV_MAGIC
+        || frame[18] != RDRV_VERSION
+    {
+        return None;
+    }
+    let plen = usize::from(u16::from_be_bytes([frame[20], frame[21]]));
+    let p = frame.get(RDRV_HDR_LEN..RDRV_HDR_LEN.checked_add(plen)?)?;
+    let utf8 = |b: &[u8]| core::str::from_utf8(b).ok().map(String::from);
+    let flag_str = |b: &[u8]| -> Option<(bool, String)> {
+        let (&f, rest) = b.split_first()?;
+        Some((matches!(f, 0 | 1).then_some(f == 1)?, utf8(rest)?))
+    };
+
+    match frame[19] {
+        KIND_WIFI_SCAN_REQ => p.is_empty().then_some(DriverControlMsg::WifiScanReq),
+        KIND_WIFI_SCAN_RESP => Some(DriverControlMsg::WifiScanResp(utf8(p)?)),
+        KIND_WIFI_CONNECT_REQ => {
+            let (&passphrase_len, rest) = p.split_first()?;
+            Some(DriverControlMsg::WifiConnectReq {
+                ssid: utf8(rest)?,
+                passphrase_len,
+            })
+        }
+        KIND_WIFI_CONNECT_RESP => {
+            let (ok, detail) = flag_str(p)?;
+            Some(DriverControlMsg::WifiConnectResp { ok, detail })
+        }
+        KIND_WIFI_DISCONNECT_REQ => p.is_empty().then_some(DriverControlMsg::WifiDisconnectReq),
+        KIND_BT_SCAN_REQ => p.is_empty().then_some(DriverControlMsg::BtScanReq),
+        KIND_BT_SCAN_RESP => Some(DriverControlMsg::BtScanResp(utf8(p)?)),
+        KIND_BT_PAIR_REQ => Some(DriverControlMsg::BtPairReq { addr: utf8(p)? }),
+        KIND_BT_PAIR_RESP => {
+            let (ok, detail) = flag_str(p)?;
+            Some(DriverControlMsg::BtPairResp { ok, detail })
+        }
+        KIND_BT_DISCONNECT_REQ => Some(DriverControlMsg::BtDisconnectReq { addr: utf8(p)? }),
+        _ => None,
+    }
+}
+
+fn is_rdrv_tagged(frame: &[u8]) -> bool {
+    frame.len() >= ETH_HDR_LEN + 4
+        && u16::from_be_bytes([frame[12], frame[13]]) == ETHERTYPE_RDRV_CTRL
+        && frame[14..18] == RDRV_MAGIC
+}
+
+fn push_bounded<T>(q: &mut VecDeque<T>, item: T) {
+    if q.len() >= MAX_QUEUE_DEPTH {
+        q.pop_front();
+    }
+    q.push_back(item);
+}
+
+/// Bidirectional multiplexer separating guest VirtIO-MMIO Ethernet II data frames
+/// from `"RDRV"` Wi-Fi/BT control messages.
+#[derive(Clone, Debug, Default)]
+pub struct WifiDataPlaneBridge {
+    host_to_guest: VecDeque<Vec<u8>>,
+    guest_to_host_l2: VecDeque<Vec<u8>>,
+    ctrl_inbox: VecDeque<DriverControlMsg>,
+    l2_tx_frames: u64,
+    l2_rx_frames: u64,
+    ctrl_rx_msgs: u64,
+    ctrl_tx_msgs: u64,
+}
+
+impl WifiDataPlaneBridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drains guest TX frames from `bus`, routing `"RDRV"` control frames to `ctrl_inbox`
+    /// and ordinary Ethernet II frames (ARP/IPv4/IPv6) to `guest_to_host_l2`.
+    pub fn pump_from_bus(&mut self, bus: &mut VirtioMmioBus) {
+        for frame in bus.take_tx_frames() {
+            if frame.len() < ETH_HDR_LEN {
+                continue;
+            }
+            if is_rdrv_tagged(&frame) {
+                if let Some(msg) = decode_ctrl_frame(&frame) {
+                    push_bounded(&mut self.ctrl_inbox, msg);
+                    self.ctrl_rx_msgs = self.ctrl_rx_msgs.saturating_add(1);
+                }
+                continue;
+            }
+            push_bounded(&mut self.guest_to_host_l2, frame);
+            self.l2_tx_frames = self.l2_tx_frames.saturating_add(1);
+        }
+    }
+
+    /// Enqueues a host-originated L2 Ethernet II frame for delivery into the guest RX virtqueue.
+    pub fn enqueue_host_l2(&mut self, frame: Vec<u8>) {
+        if (ETH_HDR_LEN..=MAX_ETH_FRAME_BYTES).contains(&frame.len()) {
+            push_bounded(&mut self.host_to_guest, frame);
+            self.l2_rx_frames = self.l2_rx_frames.saturating_add(1);
+        }
+    }
+
+    /// Encodes and enqueues a host-originated `"RDRV"` control message for the guest.
+    pub fn enqueue_ctrl(&mut self, dst_mac: [u8; 6], src_mac: [u8; 6], msg: &DriverControlMsg) {
+        push_bounded(
+            &mut self.host_to_guest,
+            encode_ctrl_frame(src_mac, dst_mac, msg),
+        );
+        self.ctrl_tx_msgs = self.ctrl_tx_msgs.saturating_add(1);
+    }
+
+    /// Pushes all queued host-to-guest frames onto `bus` and flushes them into guest RAM.
+    pub fn flush_to_bus(&mut self, bus: &mut VirtioMmioBus, ram: &mut [u8]) -> u64 {
+        while let Some(frame) = self.host_to_guest.pop_front() {
+            bus.push_rx_frame(frame);
+        }
+        bus.flush_rx_to_guest(ram)
+    }
+
+    /// Pops the oldest guest-originated L2 Ethernet II frame awaiting host processing.
+    pub fn pop_host_l2(&mut self) -> Option<Vec<u8>> {
+        self.guest_to_host_l2.pop_front()
+    }
+
+    /// Pops the oldest guest-originated control message awaiting host processing.
+    pub fn pop_ctrl(&mut self) -> Option<DriverControlMsg> {
+        self.ctrl_inbox.pop_front()
+    }
+
+    /// Returns cumulative bridge frame and control message counters.
+    pub const fn stats(&self) -> DataPlaneStats {
+        DataPlaneStats {
+            l2_tx_frames: self.l2_tx_frames,
+            l2_rx_frames: self.l2_rx_frames,
+            ctrl_rx_msgs: self.ctrl_rx_msgs,
+            ctrl_tx_msgs: self.ctrl_tx_msgs,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio_mmio::{DEFAULT_VIRTIO_MAC, VIRTIO_MMIO_NET_BASE, VIRTIO_NET_HDR_LEN};
+    use alloc::vec;
+
+    const HOST_MAC: [u8; 6] = [0x02, 0x52, 0x55, 0x53, 0x00, 0x01];
+
+    fn setup_q(bus: &mut VirtioMmioBus, ram: &mut [u8], q: u32, d: u32) {
+        for (o, v) in [(0x30, q), (0x38, 8), (0x80, d), (0x90, d + 0x1000)] {
+            assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + o, 4, v, ram));
+        }
+        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0xA0, 4, d + 0x2000, ram));
+        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0x44, 4, 1, ram));
+    }
+
+    fn write_desc(ram: &mut [u8], gpa: usize, addr: u32, len: u32, flags: u16) {
+        ram[gpa..gpa + 8].copy_from_slice(&u64::from(addr).to_le_bytes());
+        ram[gpa + 8..gpa + 12].copy_from_slice(&len.to_le_bytes());
+        ram[gpa + 12..gpa + 16].copy_from_slice(&u32::from(flags).to_le_bytes());
+    }
+
+    fn guest_tx(bus: &mut VirtioMmioBus, ram: &mut [u8], idx: u16, eth: &[u8]) {
+        let buf = 0x1_0000 + usize::from(idx) * 256;
+        ram[buf..buf + VIRTIO_NET_HDR_LEN].fill(0);
+        ram[buf + VIRTIO_NET_HDR_LEN..buf + VIRTIO_NET_HDR_LEN + eth.len()].copy_from_slice(eth);
+        let len = (VIRTIO_NET_HDR_LEN + eth.len()) as u32;
+        write_desc(ram, 0x4000 + usize::from(idx) * 16, buf as u32, len, 0);
+        let ring = 0x5004 + usize::from(idx) * 2;
+        ram[ring..ring + 2].copy_from_slice(&idx.to_le_bytes());
+        ram[0x5002..0x5004].copy_from_slice(&(idx + 1).to_le_bytes());
+        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0x50, 4, 1, ram));
+    }
+
+    #[test]
+    fn control_frame_roundtrip_all_variants() {
+        let s = String::from;
+        let cases = [
+            DriverControlMsg::WifiScanReq,
+            DriverControlMsg::WifiScanResp(s("Home5G|aa:bb:cc:dd:ee:ff|36|-48|WPA3")),
+            DriverControlMsg::WifiConnectReq {
+                ssid: s("RusticLab-5G"),
+                passphrase_len: 16,
+            },
+            DriverControlMsg::WifiConnectResp {
+                ok: true,
+                detail: s("associated"),
+            },
+            DriverControlMsg::WifiConnectResp {
+                ok: false,
+                detail: s("auth_failed"),
+            },
+            DriverControlMsg::WifiDisconnectReq,
+            DriverControlMsg::BtScanReq,
+            DriverControlMsg::BtScanResp(s("AA:BB:CC:DD:EE:FF|Headset|-50|Audio")),
+            DriverControlMsg::BtPairReq {
+                addr: s("AA:BB:CC:DD:EE:FF"),
+            },
+            DriverControlMsg::BtPairResp {
+                ok: true,
+                detail: s("paired"),
+            },
+            DriverControlMsg::BtDisconnectReq {
+                addr: s("AA:BB:CC:DD:EE:FF"),
+            },
+        ];
+        for msg in &cases {
+            let mut f = encode_ctrl_frame(HOST_MAC, DEFAULT_VIRTIO_MAC, msg);
+            assert_eq!(
+                (&f[0..6], &f[6..12]),
+                (&DEFAULT_VIRTIO_MAC[..], &HOST_MAC[..])
+            );
+            assert_eq!(decode_ctrl_frame(&f).as_ref(), Some(msg));
+            f.resize(f.len().max(60), 0);
+            assert_eq!(decode_ctrl_frame(&f).as_ref(), Some(msg));
+        }
+    }
+
+    #[test]
+    fn malformed_and_truncated_control_frames_rejected() {
+        assert_eq!(decode_ctrl_frame(&[]), None);
+        assert_eq!(decode_ctrl_frame(&[0u8; 21]), None);
+        let pair = DriverControlMsg::BtPairReq {
+            addr: String::from("11:22:33:44:55:66"),
+        };
+        let valid = encode_ctrl_frame(HOST_MAC, DEFAULT_VIRTIO_MAC, &pair);
+        assert_eq!(decode_ctrl_frame(&valid[..valid.len() - 1]), None);
+        for (off, bytes) in [
+            (12usize, &[0x08u8, 0x00][..]),
+            (14, b"NOPE"),
+            (18, &[2]),
+            (19, &[99]),
+            (22, &[0xFF]),
+        ] {
+            let mut bad = valid.clone();
+            bad[off..off + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(decode_ctrl_frame(&bad), None);
+        }
+        let resp = DriverControlMsg::BtPairResp {
+            ok: true,
+            detail: String::from("ok"),
+        };
+        let mut bad_bool = encode_ctrl_frame(HOST_MAC, DEFAULT_VIRTIO_MAC, &resp);
+        bad_bool[22] = 2;
+        assert_eq!(decode_ctrl_frame(&bad_bool), None);
+        let mut extra =
+            encode_ctrl_frame(HOST_MAC, DEFAULT_VIRTIO_MAC, &DriverControlMsg::WifiScanReq);
+        extra[20..22].copy_from_slice(&1u16.to_be_bytes());
+        extra.push(0x41);
+        assert_eq!(decode_ctrl_frame(&extra), None);
+    }
+
+    #[test]
+    fn bidirectional_l2_and_ctrl_demux_over_virtio_mmio_bus() {
+        let mut ram = vec![0u8; 0x3_0000];
+        let mut bus = VirtioMmioBus::new();
+        bus.set_auto_loopback_reply(false);
+        setup_q(&mut bus, &mut ram, 0, 0x8000);
+        setup_q(&mut bus, &mut ram, 1, 0x4000);
+
+        let mut arp = vec![0u8; 42];
+        arp[0..6].fill(0xFF);
+        arp[6..12].copy_from_slice(&DEFAULT_VIRTIO_MAC);
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+
+        let mut ipv4 = vec![0u8; 54];
+        ipv4[0..6].copy_from_slice(&HOST_MAC);
+        ipv4[6..12].copy_from_slice(&DEFAULT_VIRTIO_MAC);
+        ipv4[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+        let bt_msg = DriverControlMsg::BtScanResp(String::from("AA:BB:CC:DD:EE:FF|Buds|-45|Audio"));
+        let ctrl_tx = encode_ctrl_frame(DEFAULT_VIRTIO_MAC, HOST_MAC, &bt_msg);
+        let mut bad_rdrv = ctrl_tx.clone();
+        bad_rdrv[18] = 9;
+
+        for (i, f) in [&arp[..], &ctrl_tx[..], &ipv4[..], &bad_rdrv[..]]
+            .into_iter()
+            .enumerate()
+        {
+            guest_tx(&mut bus, &mut ram, i as u16, f);
+        }
+
+        let mut bridge = WifiDataPlaneBridge::new();
+        bridge.pump_from_bus(&mut bus);
+        assert_eq!(
+            (
+                bridge.pop_host_l2(),
+                bridge.pop_host_l2(),
+                bridge.pop_host_l2()
+            ),
+            (Some(arp), Some(ipv4.clone()), None)
+        );
+        assert_eq!((bridge.pop_ctrl(), bridge.pop_ctrl()), (Some(bt_msg), None));
+
+        write_desc(&mut ram, 0x8000, 0x1_8000, 256, 2);
+        write_desc(&mut ram, 0x8010, 0x1_8100, 256, 2);
+        ram[0x9004..0x9008].copy_from_slice(&[0, 0, 1, 0]);
+        ram[0x9002..0x9004].copy_from_slice(&2u16.to_le_bytes());
+
+        bridge.enqueue_host_l2(ipv4.clone());
+        bridge.enqueue_ctrl(DEFAULT_VIRTIO_MAC, HOST_MAC, &DriverControlMsg::WifiScanReq);
+        assert_eq!(bridge.flush_to_bus(&mut bus, &mut ram), 2);
+        assert_eq!(
+            bridge.stats(),
+            DataPlaneStats {
+                l2_tx_frames: 2,
+                l2_rx_frames: 1,
+                ctrl_rx_msgs: 1,
+                ctrl_tx_msgs: 1,
+            }
+        );
+
+        let rx0 = &ram[0x1_8000 + VIRTIO_NET_HDR_LEN..0x1_8000 + VIRTIO_NET_HDR_LEN + ipv4.len()];
+        assert_eq!(rx0, ipv4.as_slice());
+        let rx1_len = u32::from_le_bytes(ram[0xA010..0xA014].try_into().unwrap()) as usize;
+        let rx1 = &ram[0x1_8100 + VIRTIO_NET_HDR_LEN..0x1_8100 + rx1_len];
+        assert_eq!(decode_ctrl_frame(rx1), Some(DriverControlMsg::WifiScanReq));
+    }
+}

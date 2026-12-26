@@ -150,6 +150,11 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "wifi_connect",
             "wifi_disconnect",
             "set_wifi_domain",
+            "bt_status",
+            "bt_scan",
+            "bt_pair",
+            "bt_disconnect",
+            "set_bt_domain",
         ]
     );
 

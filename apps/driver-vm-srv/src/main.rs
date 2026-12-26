@@ -101,6 +101,30 @@ fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
         confirmed: false,
     };
     let _ = rbus.call(&req);
+
+    let bt_req = CallRequest {
+        service: String::from("net"),
+        action: String::from("set_bt_domain"),
+        resource: String::from("service:net"),
+        args: vec![
+            (String::from("enabled"), Value::Bool(report.bt_enabled)),
+            (String::from("backend"), Value::Str(report.bt_backend)),
+            (
+                String::from("controller_addr"),
+                Value::Str(report.bt_controller_addr),
+            ),
+            (String::from("hci_cmds"), Value::U64(report.bt_hci_cmds)),
+            (String::from("hci_events"), Value::U64(report.bt_hci_events)),
+            (
+                String::from("devices"),
+                Value::Str(report.bt_devices_encoded),
+            ),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let _ = rbus.call(&bt_req);
     0
 }
 

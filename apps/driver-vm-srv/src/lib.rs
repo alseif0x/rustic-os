@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+pub mod bt_hci;
+pub mod dataplane;
 pub mod devices;
 pub mod linux_boot;
 pub mod protocol;

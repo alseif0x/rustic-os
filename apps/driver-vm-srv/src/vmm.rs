@@ -9,6 +9,7 @@ use rustic_sdk::vm::{
 };
 
 use crate::{
+    dataplane::{DriverControlMsg, WifiDataPlaneBridge},
     devices::PlatformDevices,
     protocol::{DriverDomainReport, HC_BT_STATUS, HC_HELLO, HC_WIFI_SCAN, format_ap_line},
     virtio_mmio::{VirtioMmioBus, handle_ept_mmio_exit},
@@ -148,6 +149,7 @@ pub fn drive_bzimage_guest(
     let mut guest_steps = 0u32;
     let mut ext_intr_count = 0u32;
     let mut last_exit = 0u32;
+    let mut bridge = WifiDataPlaneBridge::new();
 
     while guest_steps < 2048 && ext_intr_count < 512 {
         let Some(exit) = runner.run_slice(vcpu) else {
@@ -162,7 +164,9 @@ pub fn drive_bzimage_guest(
         report.guest_exits = report.guest_exits.saturating_add(1);
         match exit {
             EXIT_EPT_VIOLATION => match handle_ept_mmio_exit(ram, vcpu, bus) {
-                Ok(true) => {}
+                Ok(true) => {
+                    pump_dataplane_bridge(&mut bridge, bus, ram, report);
+                }
                 Ok(false) | Err(_) => {
                     report.guest_log = alloc::format!(
                         "{}|ept_violation gpa=0x{:x} rip=0x{:x}",
@@ -187,13 +191,18 @@ pub fn drive_bzimage_guest(
             }
             EXIT_INTERRUPT_WINDOW => {}
             EXIT_HLT => {
+                pump_dataplane_bridge(&mut bridge, bus, ram, report);
                 let stats = bus.stats();
+                let bstats = bridge.stats();
                 report.guest_log = devices.serial_text();
                 report.virtio_mmio_exits = stats.mmio_reads.saturating_add(stats.mmio_writes);
                 report.tx_frames = stats.tx_frames;
                 report.rx_frames = stats.rx_frames;
+                report.l2_bridged_tx = bstats.l2_tx_frames;
+                report.l2_bridged_rx = bstats.l2_rx_frames;
                 report.vmresume_count = u64::from(vcpu.vmresume_count);
                 report.virtio_mac = VirtioMmioBus::format_mac(stats.mac);
+                ensure_honest_bt_defaults(report);
                 report.vm_running = stats.driver_ok && stats.tx_frames > 0 && stats.rx_frames > 0;
                 return report.vm_running || !report.guest_log.is_empty();
             }
@@ -211,7 +220,9 @@ pub fn drive_bzimage_guest(
             }
         }
     }
+    pump_dataplane_bridge(&mut bridge, bus, ram, report);
     let stats = bus.stats();
+    let bstats = bridge.stats();
     report.guest_log = alloc::format!(
         "{}|budget_done(exit={last_exit},mmio={},tx={},rx={})",
         devices.serial_text(),
@@ -222,10 +233,47 @@ pub fn drive_bzimage_guest(
     report.virtio_mmio_exits = stats.mmio_reads.saturating_add(stats.mmio_writes);
     report.tx_frames = stats.tx_frames;
     report.rx_frames = stats.rx_frames;
+    report.l2_bridged_tx = bstats.l2_tx_frames;
+    report.l2_bridged_rx = bstats.l2_rx_frames;
     report.vmresume_count = u64::from(vcpu.vmresume_count);
     report.virtio_mac = VirtioMmioBus::format_mac(stats.mac);
+    ensure_honest_bt_defaults(report);
     report.vm_running = !devices.serial_text().is_empty();
     report.vm_running
+}
+
+fn pump_dataplane_bridge(
+    bridge: &mut WifiDataPlaneBridge,
+    bus: &mut VirtioMmioBus,
+    ram: &mut [u8],
+    report: &mut DriverDomainReport,
+) {
+    bridge.pump_from_bus(bus);
+    while let Some(msg) = bridge.pop_ctrl() {
+        match msg {
+            DriverControlMsg::WifiScanResp(aps) => {
+                report.networks_encoded = aps;
+            }
+            DriverControlMsg::BtScanResp(devs) => {
+                report.bt_devices_encoded = devs;
+                report.bt_enabled = true;
+                if report.bt_backend.is_empty() || report.bt_backend == "hci-standby" {
+                    report.bt_backend = String::from("rdrv-hci");
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = bridge.flush_to_bus(bus, ram);
+}
+
+fn ensure_honest_bt_defaults(report: &mut DriverDomainReport) {
+    if report.bt_backend.is_empty() {
+        report.bt_backend = String::from("hci-standby");
+    }
+    if report.bt_controller_addr.is_empty() {
+        report.bt_controller_addr = String::from("00:00:00:00:00:00");
+    }
 }
 
 /// Populates baseline capability flags from a raw `VM_CAPS` bitmask.
@@ -265,6 +313,8 @@ pub fn probe_and_boot_driver_domain(
         pci_device: String::from("none"),
         guest_kind: String::from("none"),
         virtio_mac: String::from("none"),
+        bt_backend: String::from("hci-standby"),
+        bt_controller_addr: String::from("00:00:00:00:00:00"),
         ..DriverDomainReport::default()
     };
 
@@ -525,5 +575,78 @@ mod tests {
         assert_eq!(report.guest_log, "DRVVM:OK");
         assert_eq!(report.guest_exits, 12);
         assert!(report.networks_encoded.contains("RusticLab-5G"));
+    }
+
+    #[test]
+    fn bzimage_guest_pumps_virtio_mmio_tx_with_honest_bt_standby() {
+        use crate::virtio_mmio::{VIRTIO_MMIO_NET_BASE, VIRTIO_NET_HDR_LEN};
+        use alloc::vec;
+
+        let mut ram = vec![0u8; 0x2_0000];
+        let mut bus = VirtioMmioBus::new();
+        let mut devices = PlatformDevices::new();
+        let mut report = DriverDomainReport::default();
+
+        // Pre-configure TX queue 1 and RX queue 0 + one 60-byte Ethernet II frame in RAM.
+        for (q, desc) in [(0u32, 0x8000u32), (1u32, 0x4000u32)] {
+            for (off, val) in [
+                (0x30, q),
+                (0x38, 4),
+                (0x80, desc),
+                (0x90, desc + 0x1000),
+                (0xA0, desc + 0x2000),
+                (0x44, 1),
+            ] {
+                assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + off, 4, val, &mut ram));
+            }
+        }
+        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0x70, 4, 0x04, &mut ram));
+        // RX descriptor 0 (writable, 128 bytes at 0x1_2000)
+        ram[0x8000..0x8008].copy_from_slice(&0x1_2000u64.to_le_bytes());
+        ram[0x8008..0x800C].copy_from_slice(&128u32.to_le_bytes());
+        ram[0x800C..0x800E].copy_from_slice(&2u16.to_le_bytes());
+        ram[0x9002..0x9004].copy_from_slice(&1u16.to_le_bytes());
+        // TX descriptor 0 (readable, 12-byte hdr + 60-byte Ethernet frame at 0x1_0000)
+        let tx_buf = 0x1_0000usize;
+        ram[tx_buf + VIRTIO_NET_HDR_LEN..tx_buf + VIRTIO_NET_HDR_LEN + 6].fill(0xFF);
+        ram[tx_buf + VIRTIO_NET_HDR_LEN + 12..tx_buf + VIRTIO_NET_HDR_LEN + 14]
+            .copy_from_slice(&0x0806u16.to_be_bytes());
+        ram[0x4000..0x4008].copy_from_slice(&(tx_buf as u64).to_le_bytes());
+        ram[0x4008..0x400C].copy_from_slice(&((VIRTIO_NET_HDR_LEN + 60) as u32).to_le_bytes());
+        ram[0x5002..0x5004].copy_from_slice(&1u16.to_le_bytes());
+
+        // Guest instruction at 0x1000: `mov [0xD0000050], eax` (A3 50 00 00 D0) to notify TX Q1.
+        ram[0x1000..0x1005].copy_from_slice(&[0xA3, 0x50, 0x00, 0x00, 0xD0]);
+
+        let mut steps = VecDeque::new();
+        let mut s_notify = VmVcpuState::new_protected_mode(0x1000, 0x3000);
+        s_notify.exit_reason = EXIT_EPT_VIOLATION;
+        s_notify.guest_phys_addr = VIRTIO_MMIO_NET_BASE + 0x50;
+        s_notify.rax = 1;
+        steps.push_back(s_notify);
+
+        let mut s_hlt = VmVcpuState::new_protected_mode(0x1005, 0x3000);
+        s_hlt.exit_reason = EXIT_HLT;
+        steps.push_back(s_hlt);
+
+        let mut runner = MockVcpu { steps };
+        let mut vcpu = VmVcpuState::new_protected_mode(0x1000, 0x3000);
+        assert!(drive_bzimage_guest(
+            &mut runner,
+            &mut ram,
+            &mut vcpu,
+            &mut bus,
+            &mut devices,
+            &mut report
+        ));
+        assert!(report.vm_running);
+        assert_eq!(report.tx_frames, 1);
+        assert_eq!(report.l2_bridged_tx, 1);
+        assert_eq!(report.l2_bridged_rx, 0);
+        assert!(!report.bt_enabled);
+        assert_eq!(report.bt_backend, "hci-standby");
+        assert_eq!(report.bt_controller_addr, "00:00:00:00:00:00");
+        assert!(report.bt_devices_encoded.is_empty());
+        assert!(report.networks_encoded.is_empty());
     }
 }

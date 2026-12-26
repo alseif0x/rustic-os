@@ -437,446 +437,545 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ],
     });
 
+    let mut net_actions = vec![
+        ActionDesc {
+            name: String::from("info"),
+            description: String::from(
+                "Query active IPv4 lease (DHCP or static), gateway, DNS, MAC, rules, and CA anchors",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("load_trust"),
+            description: String::from(
+                "Load X.509 CA DER/PEM trust bundle and optional UTC epoch (or hardware CMOS RTC) into net-srv",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param(
+                    "ca_path",
+                    ParamType::Str,
+                    false,
+                    "DER/PEM CA bundle path (defaults to /etc/ssl/ca.der)",
+                ),
+                param(
+                    "epoch_path",
+                    ParamType::Str,
+                    false,
+                    "UTC Unix epoch file path or 'rtc' for live hardware CMOS RTC",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("allow_egress"),
+            description: String::from("Install one explicit ADR-0002 egress allowlist rule"),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param(
+                    "host",
+                    ParamType::Str,
+                    false,
+                    "Destination hostname or IPv4",
+                ),
+                param(
+                    "protocol",
+                    ParamType::Str,
+                    true,
+                    "Protocol: udp, tcp, or https",
+                ),
+                param("port", ParamType::U64, true, "Destination port (1..=65535)"),
+                param("ip", ParamType::Str, false, "Optional pinned IPv4 address"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("clear_egress"),
+            description: String::from("Remove all egress rules, restoring total default-deny"),
+            required_action: ActionMask::ADMIN,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("list_egress"),
+            description: String::from(
+                "List active EgressPolicy firewall rules, profile, and TTL DNS cache stats",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("set_profile"),
+            description: String::from(
+                "Admin: apply a firewall profile ('offline', 'strict', or 'public_web') and persist /etc/net/config.cfg",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![param(
+                "profile",
+                ParamType::Str,
+                true,
+                "Firewall profile: 'offline', 'strict', or 'public_web'",
+            )],
+        },
+        ActionDesc {
+            name: String::from("set_static"),
+            description: String::from(
+                "Admin: configure static IPv4, netmask, gateway, and custom DNS and persist /etc/net/config.cfg",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param("ip", ParamType::Str, true, "Static IPv4 address"),
+                param("netmask", ParamType::Str, true, "Subnet netmask"),
+                param("gateway", ParamType::Str, true, "Default gateway IPv4"),
+                param("dns", ParamType::Str, true, "Custom DNS resolver IPv4"),
+                param(
+                    "ntp_server",
+                    ParamType::Str,
+                    false,
+                    "Optional SNTP server IPv4 for boot clock sync",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("dhcp"),
+            description: String::from(
+                "Admin: switch network interface to DHCPv4 and trigger lease acquisition",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("dns"),
+            description: String::from("Resolve a hostname A record via UDP DNS"),
+            required_action: ActionMask::READ,
+            params: vec![
+                param("host", ParamType::Str, true, "Hostname to resolve"),
+                param(
+                    "server_port",
+                    ParamType::U64,
+                    false,
+                    "UDP DNS server port (defaults to 53)",
+                ),
+                param(
+                    "server_ip",
+                    ParamType::Str,
+                    false,
+                    "UDP DNS server IPv4 (defaults to 10.0.2.2)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("https_get"),
+            description: String::from("Perform an HTTPS/1.1 GET request over TLS 1.3"),
+            required_action: ActionMask::READ,
+            params: vec![
+                param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
+                param("port", ParamType::U64, true, "Target TCP port"),
+                param("path", ParamType::Str, true, "Request path (e.g. /hello)"),
+                param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("https_post"),
+            description: String::from("Perform an HTTPS/1.1 POST request over TLS 1.3"),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
+                param("port", ParamType::U64, true, "Target TCP port"),
+                param("path", ParamType::Str, true, "Request path (e.g. /v1/plan)"),
+                param("body", ParamType::Str, true, "Request body payload"),
+                param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("ntp"),
+            description: String::from(
+                "Query UTC wall-clock time via RFC 4330 SNTPv4 UDP and synchronize clock offset",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![
+                param(
+                    "server_ip",
+                    ParamType::Str,
+                    false,
+                    "Optional NTP server IPv4 address (defaults to configured ntp_server or gateway)",
+                ),
+                param(
+                    "server_port",
+                    ParamType::U64,
+                    false,
+                    "NTP UDP port (defaults to 123)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("dns_aaaa"),
+            description: String::from("Resolve a hostname IPv6 AAAA record via RFC 3596 UDP DNS"),
+            required_action: ActionMask::READ,
+            params: vec![
+                param("host", ParamType::Str, true, "Hostname to resolve"),
+                param(
+                    "server_port",
+                    ParamType::U64,
+                    false,
+                    "UDP DNS server port (defaults to 53)",
+                ),
+                param(
+                    "server_ip",
+                    ParamType::Str,
+                    false,
+                    "UDP DNS server IPv4 (defaults to active DNS server)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("ws_send"),
+            description: String::from(
+                "Perform an RFC 6455 WebSocket (wss://) text message exchange over TLS 1.3",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
+                param("port", ParamType::U64, true, "Target TCP port"),
+                param(
+                    "path",
+                    ParamType::Str,
+                    true,
+                    "WebSocket endpoint path (e.g. /ws)",
+                ),
+                param(
+                    "message",
+                    ParamType::Str,
+                    true,
+                    "UTF-8 WebSocket text message",
+                ),
+                param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("ping6"),
+            description: String::from(
+                "Send an ICMPv6 Echo Request (RFC 4443) over NDP to an IPv6 target",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![param("ip", ParamType::Str, true, "Target IPv6 address")],
+        },
+        ActionDesc {
+            name: String::from("https6"),
+            description: String::from(
+                "Perform an HTTP/1.1 GET/POST request over native TCPv6 + TLS 1.3",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![
+                param("host", ParamType::Str, true, "TLS SNI and HTTP Host name"),
+                param("port", ParamType::U64, true, "Target TCPv6 port"),
+                param("path", ParamType::Str, true, "HTTP request path (e.g. /)"),
+                param("ip6", ParamType::Str, true, "Target IPv6 address"),
+                param(
+                    "method",
+                    ParamType::Str,
+                    false,
+                    "HTTP method: 'GET' (default) or 'POST'",
+                ),
+                param("body", ParamType::Str, false, "Optional request body"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("set_app_policy"),
+            description: String::from(
+                "Admin: configure per-app or per-PID network egress firewall profile (deny|allow_web|allow_host|bind_role|clear)",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param(
+                    "target",
+                    ParamType::Str,
+                    true,
+                    "Numeric PID or named app role (e.g. 'browser', 'store', 'mcp')",
+                ),
+                param(
+                    "policy",
+                    ParamType::Str,
+                    true,
+                    "Policy mode: 'deny', 'allow_web', 'allow_host', 'bind_role', or 'clear'",
+                ),
+                param(
+                    "role",
+                    ParamType::Str,
+                    false,
+                    "Role name when binding a PID via 'bind_role'",
+                ),
+                param(
+                    "host",
+                    ParamType::Str,
+                    false,
+                    "Allowed hostname or '*' for 'allow_host'",
+                ),
+                param(
+                    "port",
+                    ParamType::U64,
+                    false,
+                    "Optional allowed destination port for 'allow_host' (0 = any)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("list_app_policies"),
+            description: String::from(
+                "List registered per-app network egress firewall profiles and live allowed/blocked counters",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("set_doh"),
+            description: String::from(
+                "Admin: configure or disable optional RFC 8484 DNS-over-HTTPS (DoH) resolver governed by EgressPolicy",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param(
+                    "enabled",
+                    ParamType::Bool,
+                    true,
+                    "Enable or disable DNS-over-HTTPS resolution",
+                ),
+                param("host", ParamType::Str, false, "DoH server hostname"),
+                param(
+                    "port",
+                    ParamType::U64,
+                    false,
+                    "DoH HTTPS TCP port (defaults to 443)",
+                ),
+                param(
+                    "path",
+                    ParamType::Str,
+                    false,
+                    "DoH endpoint path (defaults to /dns-query)",
+                ),
+                param(
+                    "ip",
+                    ParamType::Str,
+                    false,
+                    "Optional explicit DoH IPv4 address",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("stats"),
+            description: String::from(
+                "Query HTTP/2, HTTP/1.1, TLS connection pool, DNS cache, and DoH telemetry counters",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("https_stream_start"),
+            description: String::from(
+                "Open a capability-scoped incremental TLS 1.3 HTTP/2 or chunked HTTP/1.1 streaming HTTPS POST",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("host", ParamType::Str, true, "Destination HTTPS hostname"),
+                param("port", ParamType::U64, true, "Destination HTTPS TCP port"),
+                param(
+                    "path",
+                    ParamType::Str,
+                    true,
+                    "Request path (e.g. /v1/chat/completions)",
+                ),
+                param(
+                    "body",
+                    ParamType::Str,
+                    false,
+                    "Optional UTF-8 JSON request body",
+                ),
+                param(
+                    "headers",
+                    ParamType::Str,
+                    false,
+                    "Optional newline-separated HTTP headers",
+                ),
+                param(
+                    "ip",
+                    ParamType::Str,
+                    false,
+                    "Optional explicit IPv4 destination",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("https_stream_poll"),
+            description: String::from(
+                "Poll newly arrived raw SSE/NDJSON bytes from an owned streaming HTTPS session",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![param(
+                "stream_id",
+                ParamType::U64,
+                true,
+                "Active stream identifier returned by net.https_stream_start",
+            )],
+        },
+        ActionDesc {
+            name: String::from("wifi_status"),
+            description: String::from(
+                "Query VT-d Driver Domain VM Wi-Fi/Bluetooth bridge hardware and link status",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("wifi_scan"),
+            description: String::from(
+                "List Wi-Fi access points scanned by the isolated VT-d Driver Domain VM",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("wifi_connect"),
+            description: String::from(
+                "Connect to a Wi-Fi SSID (Open or WPA2/WPA3-PSK) via the Driver Domain VM",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param(
+                    "ssid",
+                    ParamType::Str,
+                    true,
+                    "Target Wi-Fi SSID (1..=32 bytes)",
+                ),
+                param(
+                    "passphrase",
+                    ParamType::Str,
+                    false,
+                    "WPA2/WPA3 passphrase (8..=63 chars, empty for Open)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("wifi_disconnect"),
+            description: String::from("Disconnect active Wi-Fi link in Driver Domain VM"),
+            required_action: ActionMask::WRITE,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("set_wifi_domain"),
+            description: String::from(
+                "Update VT-d Driver Domain VM telemetry and scanned Wi-Fi AP list (admin)",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param(
+                    "vtx_supported",
+                    ParamType::Bool,
+                    false,
+                    "Intel VT-x CPU support",
+                ),
+                param(
+                    "ept_supported",
+                    ParamType::Bool,
+                    false,
+                    "Intel EPT 4-level support",
+                ),
+                param(
+                    "vtd_enabled",
+                    ParamType::Bool,
+                    false,
+                    "Intel VT-d IOMMU active",
+                ),
+                param(
+                    "vm_running",
+                    ParamType::Bool,
+                    false,
+                    "Driver Domain VM verified active",
+                ),
+                param(
+                    "driver_domain_pkg",
+                    ParamType::Bool,
+                    false,
+                    "driver-domain.rpkg present",
+                ),
+                param(
+                    "bt_enabled",
+                    ParamType::Bool,
+                    false,
+                    "Bluetooth HCI bridge active",
+                ),
+                param(
+                    "guest_exits",
+                    ParamType::U64,
+                    false,
+                    "Executed VT-x guest VM-Exits",
+                ),
+                param(
+                    "backend",
+                    ParamType::Str,
+                    false,
+                    "Active Driver Domain backend name",
+                ),
+                param(
+                    "pci_device",
+                    ParamType::Str,
+                    false,
+                    "Detected PCIe Wi-Fi device",
+                ),
+                param(
+                    "guest_log",
+                    ParamType::Str,
+                    false,
+                    "Guest serial handshake banner",
+                ),
+                param(
+                    "networks",
+                    ParamType::Str,
+                    false,
+                    "Line-delimited AP scan table",
+                ),
+                param(
+                    "guest_kind",
+                    ParamType::Str,
+                    false,
+                    "Driver VM guest kind (linux-bzimage, rustic-bzimage-microguest, or none)",
+                ),
+                param(
+                    "virtio_mmio_exits",
+                    ParamType::U64,
+                    false,
+                    "VirtIO-MMIO EPT violation accesses serviced",
+                ),
+                param(
+                    "tx_frames",
+                    ParamType::U64,
+                    false,
+                    "Ethernet frames transmitted from guest VirtIO-MMIO Net",
+                ),
+                param(
+                    "rx_frames",
+                    ParamType::U64,
+                    false,
+                    "Ethernet frames delivered to guest VirtIO-MMIO Net",
+                ),
+                param(
+                    "vmresume_count",
+                    ParamType::U64,
+                    false,
+                    "Hardware VMRESUME entries executed by Driver Domain VM",
+                ),
+                param(
+                    "virtio_mac",
+                    ParamType::Str,
+                    false,
+                    "VirtIO-MMIO Net guest MAC address",
+                ),
+            ],
+        },
+    ];
+    net_actions.extend(super::bt_ops::bt_action_descs());
     registry.register(ServiceDesc {
         name: String::from("net"),
         version: String::from("0.1.0"),
         description: String::from("Capability-scoped DNS, TLS 1.3, and HTTPS client service"),
-        actions: vec![
-            ActionDesc {
-                name: String::from("info"),
-                description: String::from(
-                    "Query active IPv4 lease (DHCP or static), gateway, DNS, MAC, rules, and CA anchors",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("load_trust"),
-                description: String::from(
-                    "Load X.509 CA DER/PEM trust bundle and optional UTC epoch (or hardware CMOS RTC) into net-srv",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param(
-                        "ca_path",
-                        ParamType::Str,
-                        false,
-                        "DER/PEM CA bundle path (defaults to /etc/ssl/ca.der)",
-                    ),
-                    param(
-                        "epoch_path",
-                        ParamType::Str,
-                        false,
-                        "UTC Unix epoch file path or 'rtc' for live hardware CMOS RTC",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("allow_egress"),
-                description: String::from("Install one explicit ADR-0002 egress allowlist rule"),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param(
-                        "host",
-                        ParamType::Str,
-                        false,
-                        "Destination hostname or IPv4",
-                    ),
-                    param(
-                        "protocol",
-                        ParamType::Str,
-                        true,
-                        "Protocol: udp, tcp, or https",
-                    ),
-                    param("port", ParamType::U64, true, "Destination port (1..=65535)"),
-                    param("ip", ParamType::Str, false, "Optional pinned IPv4 address"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("clear_egress"),
-                description: String::from("Remove all egress rules, restoring total default-deny"),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("list_egress"),
-                description: String::from(
-                    "List active EgressPolicy firewall rules, profile, and TTL DNS cache stats",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("set_profile"),
-                description: String::from(
-                    "Admin: apply a firewall profile ('offline', 'strict', or 'public_web') and persist /etc/net/config.cfg",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![param(
-                    "profile",
-                    ParamType::Str,
-                    true,
-                    "Firewall profile: 'offline', 'strict', or 'public_web'",
-                )],
-            },
-            ActionDesc {
-                name: String::from("set_static"),
-                description: String::from(
-                    "Admin: configure static IPv4, netmask, gateway, and custom DNS and persist /etc/net/config.cfg",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param("ip", ParamType::Str, true, "Static IPv4 address"),
-                    param("netmask", ParamType::Str, true, "Subnet netmask"),
-                    param("gateway", ParamType::Str, true, "Default gateway IPv4"),
-                    param("dns", ParamType::Str, true, "Custom DNS resolver IPv4"),
-                    param(
-                        "ntp_server",
-                        ParamType::Str,
-                        false,
-                        "Optional SNTP server IPv4 for boot clock sync",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("dhcp"),
-                description: String::from(
-                    "Admin: switch network interface to DHCPv4 and trigger lease acquisition",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("dns"),
-                description: String::from("Resolve a hostname A record via UDP DNS"),
-                required_action: ActionMask::READ,
-                params: vec![
-                    param("host", ParamType::Str, true, "Hostname to resolve"),
-                    param(
-                        "server_port",
-                        ParamType::U64,
-                        false,
-                        "UDP DNS server port (defaults to 53)",
-                    ),
-                    param(
-                        "server_ip",
-                        ParamType::Str,
-                        false,
-                        "UDP DNS server IPv4 (defaults to 10.0.2.2)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("https_get"),
-                description: String::from("Perform an HTTPS/1.1 GET request over TLS 1.3"),
-                required_action: ActionMask::READ,
-                params: vec![
-                    param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
-                    param("port", ParamType::U64, true, "Target TCP port"),
-                    param("path", ParamType::Str, true, "Request path (e.g. /hello)"),
-                    param("ip", ParamType::Str, false, "Optional target IPv4 address"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("https_post"),
-                description: String::from("Perform an HTTPS/1.1 POST request over TLS 1.3"),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
-                    param("port", ParamType::U64, true, "Target TCP port"),
-                    param("path", ParamType::Str, true, "Request path (e.g. /v1/plan)"),
-                    param("body", ParamType::Str, true, "Request body payload"),
-                    param("ip", ParamType::Str, false, "Optional target IPv4 address"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("ntp"),
-                description: String::from("Query UTC wall-clock time via RFC 4330 SNTPv4 UDP and synchronize clock offset"),
-                required_action: ActionMask::READ,
-                params: vec![
-                    param(
-                        "server_ip",
-                        ParamType::Str,
-                        false,
-                        "Optional NTP server IPv4 address (defaults to configured ntp_server or gateway)",
-                    ),
-                    param(
-                        "server_port",
-                        ParamType::U64,
-                        false,
-                        "NTP UDP port (defaults to 123)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("dns_aaaa"),
-                description: String::from("Resolve a hostname IPv6 AAAA record via RFC 3596 UDP DNS"),
-                required_action: ActionMask::READ,
-                params: vec![
-                    param("host", ParamType::Str, true, "Hostname to resolve"),
-                    param(
-                        "server_port",
-                        ParamType::U64,
-                        false,
-                        "UDP DNS server port (defaults to 53)",
-                    ),
-                    param(
-                        "server_ip",
-                        ParamType::Str,
-                        false,
-                        "UDP DNS server IPv4 (defaults to active DNS server)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("ws_send"),
-                description: String::from(
-                    "Perform an RFC 6455 WebSocket (wss://) text message exchange over TLS 1.3",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("host", ParamType::Str, true, "Target TLS SNI/Host hostname"),
-                    param("port", ParamType::U64, true, "Target TCP port"),
-                    param("path", ParamType::Str, true, "WebSocket endpoint path (e.g. /ws)"),
-                    param("message", ParamType::Str, true, "UTF-8 WebSocket text message"),
-                    param("ip", ParamType::Str, false, "Optional target IPv4 address"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("ping6"),
-                description: String::from(
-                    "Send an ICMPv6 Echo Request (RFC 4443) over NDP to an IPv6 target",
-                ),
-                required_action: ActionMask::READ,
-                params: vec![param("ip", ParamType::Str, true, "Target IPv6 address")],
-            },
-            ActionDesc {
-                name: String::from("https6"),
-                description: String::from(
-                    "Perform an HTTP/1.1 GET/POST request over native TCPv6 + TLS 1.3",
-                ),
-                required_action: ActionMask::READ,
-                params: vec![
-                    param("host", ParamType::Str, true, "TLS SNI and HTTP Host name"),
-                    param("port", ParamType::U64, true, "Target TCPv6 port"),
-                    param("path", ParamType::Str, true, "HTTP request path (e.g. /)"),
-                    param("ip6", ParamType::Str, true, "Target IPv6 address"),
-                    param(
-                        "method",
-                        ParamType::Str,
-                        false,
-                        "HTTP method: 'GET' (default) or 'POST'",
-                    ),
-                    param("body", ParamType::Str, false, "Optional request body"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("set_app_policy"),
-                description: String::from(
-                    "Admin: configure per-app or per-PID network egress firewall profile (deny|allow_web|allow_host|bind_role|clear)",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param(
-                        "target",
-                        ParamType::Str,
-                        true,
-                        "Numeric PID or named app role (e.g. 'browser', 'store', 'mcp')",
-                    ),
-                    param(
-                        "policy",
-                        ParamType::Str,
-                        true,
-                        "Policy mode: 'deny', 'allow_web', 'allow_host', 'bind_role', or 'clear'",
-                    ),
-                    param(
-                        "role",
-                        ParamType::Str,
-                        false,
-                        "Role name when binding a PID via 'bind_role'",
-                    ),
-                    param(
-                        "host",
-                        ParamType::Str,
-                        false,
-                        "Allowed hostname or '*' for 'allow_host'",
-                    ),
-                    param(
-                        "port",
-                        ParamType::U64,
-                        false,
-                        "Optional allowed destination port for 'allow_host' (0 = any)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("list_app_policies"),
-                description: String::from(
-                    "List registered per-app network egress firewall profiles and live allowed/blocked counters",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("set_doh"),
-                description: String::from(
-                    "Admin: configure or disable optional RFC 8484 DNS-over-HTTPS (DoH) resolver governed by EgressPolicy",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param(
-                        "enabled",
-                        ParamType::Bool,
-                        true,
-                        "Enable or disable DNS-over-HTTPS resolution",
-                    ),
-                    param("host", ParamType::Str, false, "DoH server hostname"),
-                    param(
-                        "port",
-                        ParamType::U64,
-                        false,
-                        "DoH HTTPS TCP port (defaults to 443)",
-                    ),
-                    param(
-                        "path",
-                        ParamType::Str,
-                        false,
-                        "DoH endpoint path (defaults to /dns-query)",
-                    ),
-                    param("ip", ParamType::Str, false, "Optional explicit DoH IPv4 address"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("stats"),
-                description: String::from(
-                    "Query HTTP/2, HTTP/1.1, TLS connection pool, DNS cache, and DoH telemetry counters",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("https_stream_start"),
-                description: String::from(
-                    "Open a capability-scoped incremental TLS 1.3 HTTP/2 or chunked HTTP/1.1 streaming HTTPS POST",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("host", ParamType::Str, true, "Destination HTTPS hostname"),
-                    param("port", ParamType::U64, true, "Destination HTTPS TCP port"),
-                    param("path", ParamType::Str, true, "Request path (e.g. /v1/chat/completions)"),
-                    param("body", ParamType::Str, false, "Optional UTF-8 JSON request body"),
-                    param("headers", ParamType::Str, false, "Optional newline-separated HTTP headers"),
-                    param("ip", ParamType::Str, false, "Optional explicit IPv4 destination"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("https_stream_poll"),
-                description: String::from(
-                    "Poll newly arrived raw SSE/NDJSON bytes from an owned streaming HTTPS session",
-                ),
-                required_action: ActionMask::READ,
-                params: vec![param(
-                    "stream_id",
-                    ParamType::U64,
-                    true,
-                    "Active stream identifier returned by net.https_stream_start",
-                )],
-            },
-            ActionDesc {
-                name: String::from("wifi_status"),
-                description: String::from(
-                    "Query VT-d Driver Domain VM Wi-Fi/Bluetooth bridge hardware and link status",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("wifi_scan"),
-                description: String::from(
-                    "List Wi-Fi access points scanned by the isolated VT-d Driver Domain VM",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("wifi_connect"),
-                description: String::from(
-                    "Connect to a Wi-Fi SSID (Open or WPA2/WPA3-PSK) via the Driver Domain VM",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    param("ssid", ParamType::Str, true, "Target Wi-Fi SSID (1..=32 bytes)"),
-                    param(
-                        "passphrase",
-                        ParamType::Str,
-                        false,
-                        "WPA2/WPA3 passphrase (8..=63 chars, empty for Open)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("wifi_disconnect"),
-                description: String::from("Disconnect active Wi-Fi link in Driver Domain VM"),
-                required_action: ActionMask::WRITE,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("set_wifi_domain"),
-                description: String::from(
-                    "Update VT-d Driver Domain VM telemetry and scanned Wi-Fi AP list (admin)",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param("vtx_supported", ParamType::Bool, false, "Intel VT-x CPU support"),
-                    param("ept_supported", ParamType::Bool, false, "Intel EPT 4-level support"),
-                    param("vtd_enabled", ParamType::Bool, false, "Intel VT-d IOMMU active"),
-                    param("vm_running", ParamType::Bool, false, "Driver Domain VM verified active"),
-                    param("driver_domain_pkg", ParamType::Bool, false, "driver-domain.rpkg present"),
-                    param("bt_enabled", ParamType::Bool, false, "Bluetooth HCI bridge active"),
-                    param("guest_exits", ParamType::U64, false, "Executed VT-x guest VM-Exits"),
-                    param("backend", ParamType::Str, false, "Active Driver Domain backend name"),
-                    param("pci_device", ParamType::Str, false, "Detected PCIe Wi-Fi device"),
-                    param("guest_log", ParamType::Str, false, "Guest serial handshake banner"),
-                    param("networks", ParamType::Str, false, "Line-delimited AP scan table"),
-                    param(
-                        "guest_kind",
-                        ParamType::Str,
-                        false,
-                        "Driver VM guest kind (linux-bzimage, rustic-bzimage-microguest, or none)",
-                    ),
-                    param(
-                        "virtio_mmio_exits",
-                        ParamType::U64,
-                        false,
-                        "VirtIO-MMIO EPT violation accesses serviced",
-                    ),
-                    param(
-                        "tx_frames",
-                        ParamType::U64,
-                        false,
-                        "Ethernet frames transmitted from guest VirtIO-MMIO Net",
-                    ),
-                    param(
-                        "rx_frames",
-                        ParamType::U64,
-                        false,
-                        "Ethernet frames delivered to guest VirtIO-MMIO Net",
-                    ),
-                    param(
-                        "vmresume_count",
-                        ParamType::U64,
-                        false,
-                        "Hardware VMRESUME entries executed by Driver Domain VM",
-                    ),
-                    param(
-                        "virtio_mac",
-                        ParamType::Str,
-                        false,
-                        "VirtIO-MMIO Net guest MAC address",
-                    ),
-                ],
-            },
-        ],
+        actions: net_actions,
     });
 
     registry.register(ServiceDesc {

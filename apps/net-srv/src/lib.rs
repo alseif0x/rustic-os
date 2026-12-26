@@ -15,6 +15,7 @@ pub mod https_transport;
 pub mod pool;
 pub mod service;
 pub mod sse_stream;
+pub mod wifi_bridge;
 pub mod wire;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
