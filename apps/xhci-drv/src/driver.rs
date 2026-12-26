@@ -10,7 +10,10 @@ use rustic_sdk::{
 };
 
 use crate::{
-    hid::{HidInterfaceConfig, HidKind, KeyboardState, MouseState, parse_hid_boot_config},
+    hid::{
+        HidInterfaceConfig, HidKind, HidReportInterfaceConfig, KeyboardState, MouseState,
+        parse_hid_boot_config, parse_hid_report_config,
+    },
     msc::parse_msc_bot_config,
     msc_io::MscDevice,
     protocol::{
@@ -28,9 +31,12 @@ use crate::{
         VirtioInputEvent, XECP_ID_LEGACY_SUPPORT, XECP_MAX_CHAIN, clear_usblegctlsts_smis, dci_in,
         default_ep0_mps, dev_slot_base, encode_xhci_interval, xecp_initial_offset, xecp_step,
     },
+    uac::parse_uac1_config,
+    uac_io::UacAudioDevice,
     usb_net::{decode_usb_mac_string, parse_usb_net_config_with_ids},
     usb_net_io::UsbNetDevice,
 };
+use rustic_ui::hid_report::{HidReportKind, HidReportLayout, HidReportTranslator};
 
 const RESET_POLL_BUDGET: usize = 500_000;
 const EVENT_SPIN_BUDGET: usize = 200_000;
@@ -69,6 +75,10 @@ impl ProducerRing {
         }
     }
 
+    pub(crate) fn current_phys(&self, dma: &DmaBuffer) -> u64 {
+        dma.phys() + (self.offset + self.enqueue * TRB_BYTES) as u64
+    }
+
     pub(crate) fn push(&mut self, dma: &DmaBuffer, trb: Trb) -> Result<u64, DriverError> {
         let usable = RING_TRBS - 1;
         let trb_off = self.offset + self.enqueue * TRB_BYTES;
@@ -87,6 +97,7 @@ impl ProducerRing {
 enum HidDeviceState {
     Keyboard(KeyboardState),
     Mouse(MouseState),
+    Report(HidReportTranslator),
 }
 
 struct HidEndpoint {
@@ -122,6 +133,7 @@ pub struct XhciDriver {
     pub(crate) usb_net_dev: Option<UsbNetDevice>,
     pub(crate) usb_net_count: u16,
     pub(crate) usb_net_mac: [u8; 6],
+    pub(crate) uac_dev: Option<UacAudioDevice>,
 }
 
 impl XhciDriver {
@@ -353,6 +365,7 @@ impl XhciDriver {
             usb_net_dev: None,
             usb_net_count: 0,
             usb_net_mac: [0; 6],
+            uac_dev: None,
         };
 
         let mut first_port_err = DriverError::NotFound;
@@ -378,6 +391,7 @@ impl XhciDriver {
             && driver.devices.is_empty()
             && driver.msc_count == 0
             && driver.usb_net_count == 0
+            && driver.uac_dev.is_none()
         {
             driver.shutdown();
             return Err(first_port_err);
@@ -544,6 +558,10 @@ impl XhciDriver {
                         msc_cfg,
                     );
                 }
+                if let Some(uac_cfg) = parse_uac1_config(&cfg_bytes) {
+                    self.next_slot_idx += 1;
+                    return self.init_uac1(slot_id, port_id, speed, out_ctx_off, ep0_ring, uac_cfg);
+                }
                 let mut net_cfg = parse_usb_net_config_with_ids(&cfg_bytes, id_vendor, id_product);
                 if num_configs > 1
                     && (net_cfg.is_none() || net_cfg.is_some_and(|c| !c.protocol.is_standard_cdc()))
@@ -605,6 +623,18 @@ impl XhciDriver {
                         );
                     }
                     return Ok(());
+                }
+                if let Some(hid_rep) = parse_hid_report_config(&cfg_bytes) {
+                    self.next_slot_idx += 1;
+                    return self.probe_hid_report_device(
+                        slot_id,
+                        speed,
+                        out_ctx_off,
+                        int_ring_off,
+                        report_off,
+                        &mut ep0_ring,
+                        hid_rep,
+                    );
                 }
                 return Err(DriverError::Protocol(3));
             }
@@ -722,6 +752,119 @@ impl XhciDriver {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn probe_hid_report_device(
+        &mut self,
+        slot_id: u8,
+        speed: u8,
+        out_ctx_off: usize,
+        int_ring_off: usize,
+        report_off: usize,
+        ep0_ring: &mut ProducerRing,
+        cfg: HidReportInterfaceConfig,
+    ) -> Result<(), DriverError> {
+        let set_cfg = [0x00, 0x09, cfg.config_value, 0, 0, 0, 0, 0];
+        self.control_transfer(slot_id, ep0_ring, set_cfg, None)
+            .map_err(|_| DriverError::Hardware(22))?;
+        let set_idle = [0x21, 0x0a, 0, 0, cfg.interface_num, 0, 0, 0];
+        let _ = self.control_transfer(slot_id, ep0_ring, set_idle, None);
+
+        // Fetch binary HID Report Descriptor (`0x22`) up to 512 bytes.
+        let desc_len = usize::from(cfg.report_desc_len).clamp(1, 512);
+        for off in (0..512).step_by(8) {
+            let _ = self.dma.write64(CTRL_DATA_OFFSET + off, 0);
+        }
+        let len_le = (desc_len as u16).to_le_bytes();
+        let get_rep = [
+            0x81,
+            0x06,
+            0x00,
+            0x22,
+            cfg.interface_num,
+            0x00,
+            len_le[0],
+            len_le[1],
+        ];
+        self.control_transfer(slot_id, ep0_ring, get_rep, Some(desc_len as u32))
+            .map_err(|_| DriverError::Protocol(11))?;
+        let mut raw_desc = Vec::with_capacity(desc_len);
+        for i in 0..desc_len {
+            raw_desc.push(self.dma.read8(CTRL_DATA_OFFSET + i).unwrap_or(0));
+        }
+        let layout = HidReportLayout::parse(&raw_desc).ok_or(DriverError::Protocol(12))?;
+        let kind = match layout.kind {
+            HidReportKind::Keyboard | HidReportKind::Consumer => HidKind::Keyboard,
+            HidReportKind::Mouse | HidReportKind::Touchpad | HidReportKind::Generic => {
+                HidKind::Mouse
+            }
+        };
+        let report_len = (layout.max_report_bytes as u32).clamp(1, 64);
+
+        let dci = dci_in(cfg.ep_num);
+        self.zero_input_context()?;
+        self.dma
+            .write32(INPUT_CTX_OFFSET + 4, (1 << 0) | (1u32 << dci))
+            .map_err(|_| DriverError::Hardware(23))?;
+        let slot_ctx_off = INPUT_CTX_OFFSET + self.ctx_size;
+        let out_dw0 = self
+            .dma
+            .read32(out_ctx_off)
+            .map_err(|_| DriverError::Hardware(23))?;
+        let out_dw1 = self
+            .dma
+            .read32(out_ctx_off + 4)
+            .map_err(|_| DriverError::Hardware(23))?;
+        self.dma
+            .write32(
+                slot_ctx_off,
+                (out_dw0 & !(0x1f << 27)) | (u32::from(dci) << 27),
+            )
+            .map_err(|_| DriverError::Hardware(23))?;
+        self.dma
+            .write32(slot_ctx_off + 4, out_dw1)
+            .map_err(|_| DriverError::Hardware(23))?;
+
+        let ep_ctx_off = INPUT_CTX_OFFSET + (usize::from(dci) + 1) * self.ctx_size;
+        let interval = u32::from(encode_xhci_interval(speed, cfg.interval));
+        let mps = u32::from(cfg.max_packet_size.clamp(8, 64));
+        self.dma
+            .write32(ep_ctx_off, interval << 16)
+            .map_err(|_| DriverError::Hardware(23))?;
+        self.dma
+            .write32(
+                ep_ctx_off + 4,
+                (mps << 16) | (EP_TYPE_INTERRUPT_IN << 3) | (3 << 1),
+            )
+            .map_err(|_| DriverError::Hardware(23))?;
+        self.dma
+            .write64(ep_ctx_off + 8, (self.dma.phys() + int_ring_off as u64) | 1)
+            .map_err(|_| DriverError::Hardware(23))?;
+        self.dma
+            .write32(ep_ctx_off + 16, (mps << 16) | report_len)
+            .map_err(|_| DriverError::Hardware(23))?;
+
+        let _ = self
+            .run_command(Trb::configure_endpoint(
+                self.dma.phys() + INPUT_CTX_OFFSET as u64,
+                slot_id,
+                self.cmd_ring.cycle,
+            ))
+            .map_err(|_| DriverError::Hardware(24))?;
+
+        let mut ep = HidEndpoint {
+            slot_id,
+            dci,
+            kind,
+            report_len,
+            report_offset: report_off,
+            int_ring: ProducerRing::new(int_ring_off),
+            state: HidDeviceState::Report(HidReportTranslator::new(layout)),
+        };
+        self.arm_interrupt_in(&mut ep)?;
+        self.devices.push(ep);
+        Ok(())
+    }
+
     /// Scans xHCI root hub ports for hotplugged or detached USB Mass Storage / HID devices.
     pub fn poll_hotplug(&mut self) {
         let limit = self.max_ports.min(32);
@@ -761,6 +904,9 @@ impl XhciDriver {
                     self.usb_net_dev = None;
                     self.usb_net_count = self.usb_net_count.saturating_sub(1);
                     self.usb_net_mac = [0u8; 6];
+                }
+                if self.uac_dev.as_ref().is_some_and(|a| a.port_id == port_id) {
+                    self.uac_dev = None;
                 }
             }
         }
@@ -894,10 +1040,10 @@ impl XhciDriver {
 
         if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
             let report_offset = self.devices[dev_pos].report_offset;
-            let report_len = self.devices[dev_pos].report_len as usize;
-            let mut report = [0u8; 8];
+            let report_len = (self.devices[dev_pos].report_len as usize).min(64);
+            let mut report = [0u8; 64];
             let mut ok = true;
-            for (i, byte) in report.iter_mut().take(report_len.min(8)).enumerate() {
+            for (i, byte) in report.iter_mut().take(report_len).enumerate() {
                 match self.dma.read8(report_offset + i) {
                     Ok(b) => *byte = b,
                     Err(_) => {
@@ -914,6 +1060,13 @@ impl XhciDriver {
                     }
                     HidDeviceState::Mouse(mouse) => {
                         mouse.process_report(&report[..report_len], &mut decoded);
+                    }
+                    HidDeviceState::Report(translator) => {
+                        let mut raw_ev = Vec::new();
+                        translator.process_report(&report[..report_len], &mut raw_ev);
+                        for ev in raw_ev {
+                            decoded.push(VirtioInputEvent::new(ev.ev_type, ev.code, ev.value));
+                        }
                     }
                 }
                 for item in decoded.drain(..) {

@@ -170,6 +170,7 @@ impl Manager {
                         | HDA_DRV
                         | RAMDISK_DRV
                         | PS2_DRV
+                        | I2C_HID_DRV
                 ) {
                     return Err(Error::Invalid);
                 }

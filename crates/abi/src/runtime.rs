@@ -59,6 +59,7 @@ pub const RTL8169_DRV: u64 = 18;
 pub const HDA_DRV: u64 = 19;
 pub const RAMDISK_DRV: u64 = 20;
 pub const PS2_DRV: u64 = 21;
+pub const I2C_HID_DRV: u64 = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

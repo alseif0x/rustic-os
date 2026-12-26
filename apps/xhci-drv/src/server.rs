@@ -22,6 +22,7 @@ use crate::{
         NetRequest, validate_net_vmo_range,
     },
     protocol::{Reply, Request, STATUS_INVALID},
+    uac::{AudioReply, AudioRequest, SND_STATUS_INVALID, SND_STATUS_IO},
     usb_net::pack_usb_net_word,
 };
 
@@ -93,9 +94,28 @@ fn send_net_reply(
     }
 }
 
+fn send_audio_reply(
+    endpoint: &Endpoint,
+    correlation: u64,
+    reply: AudioReply,
+) -> Result<(), rustic_sdk::Error> {
+    let message = Message::new(correlation, &reply.encode())?;
+    loop {
+        match endpoint.send(&message) {
+            Ok(()) => return Ok(()),
+            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                sdk_runtime::wait_set(&[endpoint.token()], 1)
+                    .map_err(|_| rustic_sdk::Error::Protocol)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
     let block_channel = aux_channels & 0xFFFF_FFFF;
-    let net_channel = aux_channels >> 32;
+    let net_channel = (aux_channels >> 32) & 0xFFFF;
+    let audio_channel = aux_channels >> 48;
     if client_channel == 0 {
         if block_channel != 0 {
             let _ = Endpoint::from_bootstrap(block_channel).close();
@@ -103,13 +123,17 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
         if net_channel != 0 {
             let _ = Endpoint::from_bootstrap(net_channel).close();
         }
+        if audio_channel != 0 {
+            let _ = Endpoint::from_bootstrap(audio_channel).close();
+        }
         return 1;
     }
     let mut input_ep = Some(Endpoint::from_bootstrap(client_channel));
     let mut block_ep = (block_channel != 0).then(|| Endpoint::from_bootstrap(block_channel));
     let mut net_ep = (net_channel != 0).then(|| Endpoint::from_bootstrap(net_channel));
+    let mut audio_ep = (audio_channel != 0).then(|| Endpoint::from_bootstrap(audio_channel));
 
-    let allow_empty = block_ep.is_some() || net_ep.is_some();
+    let allow_empty = block_ep.is_some() || net_ep.is_some() || audio_ep.is_some();
     let mut driver = match XhciDriver::open(allow_empty) {
         Ok(d) => d,
         Err(err) => {
@@ -122,12 +146,16 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
             if let Some(ep) = net_ep.take() {
                 let _ = ep.close();
             }
+            if let Some(ep) = audio_ep.take() {
+                let _ = ep.close();
+            }
             return err.exit_code();
         }
     };
 
     let mut block_vmo: Option<AttachedVmo> = None;
     let mut net_vmo: Option<AttachedVmo> = None;
+    let mut audio_vmo: Option<AttachedVmo> = None;
 
     loop {
         driver.poll_all();
@@ -175,7 +203,7 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                         if let Some(done) = input_ep.take() {
                             let _ = done.close();
                         }
-                        if block_vmo.is_none() && net_vmo.is_none() {
+                        if block_vmo.is_none() && net_vmo.is_none() && audio_vmo.is_none() {
                             break;
                         }
                     }
@@ -185,7 +213,7 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                     if let Some(dead) = input_ep.take() {
                         let _ = dead.close();
                     }
-                    if block_vmo.is_none() && net_vmo.is_none() {
+                    if block_vmo.is_none() && net_vmo.is_none() && audio_vmo.is_none() {
                         break;
                     }
                 }
@@ -470,15 +498,117 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
             }
         }
 
+        if let Some(ep) = audio_ep.as_ref() {
+            match ep.receive() {
+                Ok(msg) => {
+                    progressed = true;
+                    let correlation = msg.correlation();
+                    let req = match AudioRequest::decode(msg.payload()) {
+                        Ok(r) => r,
+                        Err(st) => {
+                            if send_audio_reply(ep, correlation, AudioReply::error(st)).is_err() {
+                                if let Some(dead) = audio_ep.take() {
+                                    let _ = dead.close();
+                                }
+                                if let Some(v) = audio_vmo.take() {
+                                    v.detach();
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    let mut close_audio = false;
+                    let reply = match req {
+                        AudioRequest::Info => match driver.uac_info() {
+                            Some(info) => AudioReply::info(info),
+                            None => AudioReply::error(SND_STATUS_IO),
+                        },
+                        AudioRequest::SetVolume { level } => match driver.uac_set_volume(level) {
+                            Ok(v) => AudioReply::volume(v),
+                            Err(st) => AudioReply::error(st),
+                        },
+                        AudioRequest::PlayTone {
+                            freq_hz,
+                            duration_ms,
+                        } => match driver.uac_play_tone(freq_hz, duration_ms) {
+                            Ok((frames, tones)) => AudioReply::tone(frames, tones),
+                            Err(st) => AudioReply::error(st),
+                        },
+                        AudioRequest::AttachVmo { handle, bytes } => {
+                            if let Some(prev) = audio_vmo.take() {
+                                prev.detach();
+                            }
+                            let vmo = Vmo::from_handle(handle);
+                            match vmo.map(false) {
+                                Ok(mapping) if (mapping.len() as u64) >= bytes => {
+                                    audio_vmo = Some(AttachedVmo { vmo, mapping });
+                                    AudioReply::ok()
+                                }
+                                Ok(mapping) => {
+                                    let _ = mapping.unmap();
+                                    let _ = vmo.close();
+                                    AudioReply::error(SND_STATUS_INVALID)
+                                }
+                                Err(_) => {
+                                    let _ = vmo.close();
+                                    AudioReply::error(SND_STATUS_INVALID)
+                                }
+                            }
+                        }
+                        AudioRequest::PlayPcm { offset, byte_len } => {
+                            if let Some(ref attached) = audio_vmo {
+                                let slice = attached.mapping.as_slice();
+                                let start = offset as usize;
+                                let len = byte_len as usize;
+                                match start.checked_add(len) {
+                                    Some(end) if end <= slice.len() => {
+                                        match driver.uac_play_pcm(&slice[start..end]) {
+                                            Ok((frames, tones)) => AudioReply::tone(frames, tones),
+                                            Err(st) => AudioReply::error(st),
+                                        }
+                                    }
+                                    _ => AudioReply::error(SND_STATUS_INVALID),
+                                }
+                            } else {
+                                AudioReply::error(SND_STATUS_INVALID)
+                            }
+                        }
+                        AudioRequest::Exit => {
+                            close_audio = true;
+                            AudioReply::ok()
+                        }
+                    };
+                    if send_audio_reply(ep, correlation, reply).is_err() || close_audio {
+                        if let Some(done) = audio_ep.take() {
+                            let _ = done.close();
+                        }
+                        if let Some(v) = audio_vmo.take() {
+                            v.detach();
+                        }
+                    }
+                }
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {}
+                Err(_) => {
+                    if let Some(dead) = audio_ep.take() {
+                        let _ = dead.close();
+                    }
+                    if let Some(v) = audio_vmo.take() {
+                        v.detach();
+                    }
+                }
+            }
+        }
+
         if input_ep.is_none()
             && (block_ep.is_none() || block_vmo.is_none())
             && (net_ep.is_none() || net_vmo.is_none())
+            && audio_ep.is_none()
         {
             break;
         }
 
         if !progressed {
-            let mut wait_tokens = [0u64; 3];
+            let mut wait_tokens = [0u64; 4];
             let mut n = 0usize;
             if let Some(ep) = input_ep.as_ref() {
                 wait_tokens[n] = ep.token();
@@ -489,6 +619,10 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                 n += 1;
             }
             if let Some(ep) = net_ep.as_ref() {
+                wait_tokens[n] = ep.token();
+                n += 1;
+            }
+            if let Some(ep) = audio_ep.as_ref() {
                 wait_tokens[n] = ep.token();
                 n += 1;
             }
@@ -506,6 +640,12 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
         }
     }
 
+    if let Some(v) = audio_vmo.take() {
+        v.detach();
+    }
+    if let Some(ep) = audio_ep.take() {
+        let _ = ep.close();
+    }
     if let Some(v) = net_vmo.take() {
         v.detach();
     }

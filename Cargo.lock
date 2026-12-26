@@ -199,6 +199,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-i2c-hid-drv"
+version = "2.0.0"
+dependencies = [
+ "rustic-sdk",
+ "rustic-ui",
+]
+
+[[package]]
 name = "rustic-install-gui"
 version = "2.0.0"
 dependencies = [
@@ -522,6 +530,7 @@ name = "rustic-xhci-drv"
 version = "2.0.0"
 dependencies = [
  "rustic-sdk",
+ "rustic-ui",
 ]
 
 [[package]]

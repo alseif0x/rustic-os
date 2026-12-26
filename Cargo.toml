@@ -25,6 +25,7 @@ members = [
     "apps/virtio-rng-drv",
     "apps/virtio-net-drv",
     "apps/virtio-input-drv",
+    "apps/i2c-hid-drv",
     "apps/ps2-drv",
     "apps/virtio-gpu-drv",
     "apps/virtio-snd-drv",

@@ -35,6 +35,7 @@ NATIVE_APPS = (
     ("hda-drv", "hda-drv.manifest"),
     ("ramdisk-drv", "ramdisk-drv.manifest"),
     ("ps2-drv", "ps2-drv.manifest"),
+    ("i2c-hid-drv", "i2c-hid-drv.manifest"),
 )
 STANDALONE_APPS = (
     "disk-probe",

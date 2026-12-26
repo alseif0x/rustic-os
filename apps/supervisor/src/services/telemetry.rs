@@ -30,6 +30,7 @@ pub(super) fn driver_short_name(driver_id: u64) -> &'static str {
         abi::HDA_DRV => "hda-drv",
         abi::VIRTIO_INPUT_DRV => "virtio-input-drv",
         abi::XHCI_DRV => "xhci-drv",
+        abi::I2C_HID_DRV => "i2c-hid-drv",
         abi::PS2_DRV => "ps2-drv",
         abi::VIRTIO_GPU_DRV => "virtio-gpu-drv",
         _ => "none",
@@ -321,6 +322,11 @@ pub(super) fn shutdown_vfs_stack(vfs: Option<VfsStack>, usb_storage: Option<UsbS
             send_driver_exit(&ep, NET_OP_EXIT);
             let _ = ep.close();
         }
+        if let Some(unused_audio_ep) = usb.audio_ep {
+            let ep = Endpoint::from_bootstrap(unused_audio_ep);
+            send_driver_exit(&ep, SND_OP_EXIT);
+            let _ = ep.close();
+        }
     }
     if let Some(VfsStack {
         blk_pid,
@@ -380,13 +386,14 @@ pub(super) fn poll_driver_watchdog(
         return;
     };
 
-    // 1. Audio driver watchdog (`virtio-snd-drv` / `hda-drv`).
+    // 1. Audio driver watchdog (`virtio-snd-drv` / `hda-drv` / USB `UAC 1.0`).
     if let Some(old_pid) = *audio_drv_pid
+        && *audio_drv_id != Some(abi::XHCI_DRV)
         && try_reap(old_pid)
     {
         let prev_name = audio_drv_id.map_or("audio-drv", driver_short_name);
         *audio_drv_pid = None;
-        if let Some((new_pid, new_id)) = start_audio_driver(me, rbus_stack) {
+        if let Some((new_pid, new_id)) = start_audio_driver(me, rbus_stack, usb_storage) {
             *audio_drv_pid = Some(new_pid);
             *audio_drv_id = Some(new_id);
             let new_name = driver_short_name(new_id);
@@ -477,6 +484,7 @@ pub(super) fn builtin_program_name(prog: u64) -> &'static str {
         abi::HDA_DRV => "hda-drv",
         abi::RAMDISK_DRV => "ramdisk-drv",
         abi::PS2_DRV => "ps2-drv",
+        abi::I2C_HID_DRV => "i2c-hid-drv",
         _ => "user-elf",
     }
 }

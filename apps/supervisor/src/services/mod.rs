@@ -66,6 +66,7 @@ pub(super) struct InputDriverProbe {
     pub(super) sup_ep: u64,
     pub(super) usb_block_ep: Option<u64>,
     pub(super) usb_net_ep: Option<u64>,
+    pub(super) usb_audio_ep: Option<u64>,
 }
 
 pub(super) struct UsbStorageHandle {
@@ -73,6 +74,7 @@ pub(super) struct UsbStorageHandle {
     pub(super) ctrl_ep: Option<Endpoint>,
     pub(super) block_ep: Option<u64>,
     pub(super) net_ep: Option<u64>,
+    pub(super) audio_ep: Option<u64>,
     pub(super) last_poll_tick: u64,
 }
 
@@ -646,6 +648,7 @@ pub fn run() -> u64 {
         let input_drv_id = input_drv.as_ref().map(|p| p.driver_id);
         let input_usb_ep = input_drv.as_mut().and_then(|p| p.usb_block_ep.take());
         let input_usb_net_ep = input_drv.as_mut().and_then(|p| p.usb_net_ep.take());
+        let input_usb_audio_ep = input_drv.as_mut().and_then(|p| p.usb_audio_ep.take());
         let gpu_drv = start_gpu_driver(me);
         match start_compositor(me, broker, input_drv, gpu_drv) {
             Some((c, inp, gpu)) => {
@@ -655,6 +658,7 @@ pub fn run() -> u64 {
                         ctrl_ep: None,
                         block_ep: Some(blk_ep),
                         net_ep: input_usb_net_ep,
+                        audio_ep: input_usb_audio_ep,
                         last_poll_tick: 0,
                     });
                 } else {
@@ -666,6 +670,11 @@ pub fn run() -> u64 {
                     if let Some(nep) = input_usb_net_ep {
                         let ep = Endpoint::from_bootstrap(nep);
                         send_driver_exit(&ep, NET_OP_EXIT);
+                        let _ = ep.close();
+                    }
+                    if let Some(aep) = input_usb_audio_ep {
+                        let ep = Endpoint::from_bootstrap(aep);
+                        send_driver_exit(&ep, SND_OP_EXIT);
                         let _ = ep.close();
                     }
                 }
@@ -680,6 +689,11 @@ pub fn run() -> u64 {
                 if let Some(nep) = input_usb_net_ep {
                     let ep = Endpoint::from_bootstrap(nep);
                     send_driver_exit(&ep, NET_OP_EXIT);
+                    let _ = ep.close();
+                }
+                if let Some(aep) = input_usb_audio_ep {
+                    let ep = Endpoint::from_bootstrap(aep);
+                    send_driver_exit(&ep, SND_OP_EXIT);
                     let _ = ep.close();
                 }
                 None
@@ -698,7 +712,7 @@ pub fn run() -> u64 {
         .and_then(|broker| start_net_stack(me, broker, &mut usb_storage));
     let audio_started = rbus
         .as_mut()
-        .and_then(|broker| start_audio_driver(me, broker));
+        .and_then(|broker| start_audio_driver(me, broker, &mut usb_storage));
     let mut audio_drv_pid = audio_started.map(|(pid, _)| pid);
     let mut audio_drv_id = audio_started.map(|(_, id)| id);
     let llm_drv_pid = rbus
@@ -730,7 +744,7 @@ pub fn run() -> u64 {
             input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             shared_usb_pid,
             gpu_drv_pid,
-            audio_drv_pid,
+            audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             llm_drv_pid,
         );
         shutdown_vfs_stack(vfs, usb_storage);
@@ -748,7 +762,7 @@ pub fn run() -> u64 {
             input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             shared_usb_pid,
             gpu_drv_pid,
-            audio_drv_pid,
+            audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             llm_drv_pid,
         );
         shutdown_vfs_stack(vfs, usb_storage);
@@ -801,7 +815,7 @@ pub fn run() -> u64 {
             input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             shared_usb_pid,
             gpu_drv_pid,
-            audio_drv_pid,
+            audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             llm_drv_pid,
         );
         shutdown_vfs_stack(vfs, usb_storage);
@@ -1155,7 +1169,7 @@ pub(super) fn shutdown(
         input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
         shared_usb_pid,
         gpu_drv_pid,
-        audio_drv_pid,
+        audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
         llm_drv_pid,
     );
     shutdown_vfs_stack(vfs, usb_storage);

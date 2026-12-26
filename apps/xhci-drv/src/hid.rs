@@ -24,6 +24,7 @@ pub const BTN_MIDDLE: u16 = 0x112;
 const DESC_CONFIGURATION: u8 = 0x02;
 const DESC_INTERFACE: u8 = 0x04;
 const DESC_ENDPOINT: u8 = 0x05;
+const DESC_HID: u8 = 0x21;
 
 /// USB HID class/subclass/protocol constants.
 const CLASS_HID: u8 = 0x03;
@@ -99,6 +100,81 @@ pub fn parse_hid_boot_config(bytes: &[u8]) -> Option<HidInterfaceConfig> {
                             kind,
                             ep_num,
                             max_packet_size: mps.max(8),
+                            interval,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        cursor += len;
+    }
+    None
+}
+
+/// Discovered non-boot USB HID Report-protocol interface and Interrupt IN endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HidReportInterfaceConfig {
+    pub config_value: u8,
+    pub interface_num: u8,
+    pub report_desc_len: u16,
+    pub ep_num: u8,
+    pub max_packet_size: u16,
+    pub interval: u8,
+}
+
+/// Parses a USB Configuration Descriptor hierarchy for any non-boot USB HID (`03:xx:xx`)
+/// interface carrying a HID Class Descriptor (`0x21`) and an Interrupt IN endpoint.
+pub fn parse_hid_report_config(bytes: &[u8]) -> Option<HidReportInterfaceConfig> {
+    if bytes.len() < 9 || bytes[0] < 9 || bytes[1] != DESC_CONFIGURATION {
+        return None;
+    }
+    let total_len = usize::from(u16::from_le_bytes([bytes[2], bytes[3]])).min(bytes.len());
+    let config_value = bytes[5];
+
+    let mut cursor = 0usize;
+    let mut active_iface: Option<u8> = None;
+    let mut report_desc_len = 0u16;
+
+    while cursor + 2 <= total_len {
+        let len = usize::from(bytes[cursor]);
+        let dtype = bytes[cursor + 1];
+        if len < 2 || cursor + len > total_len {
+            break;
+        }
+        let desc = &bytes[cursor..cursor + len];
+        match dtype {
+            DESC_INTERFACE if len >= 9 => {
+                let iface_num = desc[2];
+                let class = desc[5];
+                if class == CLASS_HID {
+                    active_iface = Some(iface_num);
+                    report_desc_len = 0;
+                } else {
+                    active_iface = None;
+                }
+            }
+            DESC_HID if len >= 9 && active_iface.is_some() => {
+                if desc[6] == 0x22 {
+                    report_desc_len = u16::from_le_bytes([desc[7], desc[8]]);
+                }
+            }
+            DESC_ENDPOINT if len >= 7 => {
+                if let Some(interface_num) = active_iface {
+                    let ep_addr = desc[2];
+                    let attrs = desc[3];
+                    let is_in = (ep_addr & 0x80) != 0;
+                    let is_interrupt = (attrs & 0x03) == 3;
+                    let ep_num = ep_addr & 0x0f;
+                    if is_in && is_interrupt && ep_num != 0 && report_desc_len > 0 {
+                        let mps = u16::from_le_bytes([desc[4], desc[5]]) & 0x07ff;
+                        let interval = desc[6];
+                        return Some(HidReportInterfaceConfig {
+                            config_value,
+                            interface_num,
+                            report_desc_len,
+                            ep_num,
+                            max_packet_size: mps.clamp(8, 64),
                             interval,
                         });
                     }

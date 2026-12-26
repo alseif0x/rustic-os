@@ -3,8 +3,8 @@
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
 use rustic_abi::runtime::{
-    AHCI_DRV, COMPOSITOR, E1000E_DRV, Error, HDA_DRV, MCP_ADAPTER, NET_SRV, NVME_DRV, PS2_DRV,
-    RAMDISK_DRV, RBUS_BROKER, RTL8169_DRV, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV,
+    AHCI_DRV, COMPOSITOR, E1000E_DRV, Error, HDA_DRV, I2C_HID_DRV, MCP_ADAPTER, NET_SRV, NVME_DRV,
+    PS2_DRV, RAMDISK_DRV, RBUS_BROKER, RTL8169_DRV, SHELL, SUPERVISOR, VFS_SRV, VIRTIO_BLK_DRV,
     VIRTIO_GPU_DRV, VIRTIO_INPUT_DRV, VIRTIO_NET_DRV, VIRTIO_RNG_DRV, VIRTIO_SND_DRV,
     VIRTIO_VSOCK_DRV, XHCI_DRV,
 };
@@ -137,6 +137,11 @@ pub(in super::super) fn launch(
             "ps2-drv.elf",
             image!("ps2-drv", ".elf"),
         ),
+        I2C_HID_DRV => (
+            image!("i2c-hid-drv", ".manifest"),
+            "i2c-hid-drv.elf",
+            image!("i2c-hid-drv", ".elf"),
+        ),
         _ => return Err(Error::Invalid),
     };
     let available = match program {
@@ -169,6 +174,7 @@ pub(in super::super) fn launch(
             | RTL8169_DRV
             | HDA_DRV
             | PS2_DRV
+            | I2C_HID_DRV
     ) {
         manager.grant_device_cap(pid).map_err(|_| Error::Invalid)?;
     }
