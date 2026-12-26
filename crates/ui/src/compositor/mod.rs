@@ -6,12 +6,16 @@ mod a11y;
 pub mod chrome;
 pub mod damage_render;
 mod input;
+mod overlays;
 mod render;
+pub mod shell_bar;
+mod shell_bar_draw;
 pub mod shell_theme;
 mod types;
 
 pub use a11y::*;
 pub use chrome::*;
+pub use shell_bar::*;
 pub use shell_theme::*;
 pub use types::*;
 
@@ -19,9 +23,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::blur::CachedBlurWallpaper;
 use crate::color::Color;
 use crate::font::TextStats;
 use crate::glyph_atlas::{AtlasStats, FontFamily, TypographyEngine};
+use crate::gradient::WallpaperPreset;
 use crate::icons::{CursorShape, IconAtlas};
 use crate::input::{DeadKey, Keymap, Modifiers, PointerState};
 use crate::semantic::{NodeId, Role, SemanticTree, WindowId};
@@ -32,7 +38,7 @@ use damage_render::{
     CursorSaveUnder, insert_window_z_order, resolve_window_bounds,
     validate_window_bounds_with_flags,
 };
-use render::{days_in_month, render_window_into};
+use render::{days_in_month, render_v5_window_complete};
 
 /// Software multi-window desktop compositor with semantic-first rendering and bounded capture.
 #[derive(Clone, Debug)]
@@ -56,6 +62,14 @@ pub struct Desktop {
     cursor_fast_renders: u64,
     icon_atlas: IconAtlas,
     shadow_cache: ShadowCache,
+    shell_config: ShellConfig,
+    wallpaper_cache: Option<Surface>,
+    wallpaper_blur: Option<CachedBlurWallpaper>,
+    wallpaper_dirty: bool,
+    wallpaper_explicit: bool,
+    hovered_chrome_btn: Option<(WindowId, ChromeButton)>,
+    hovered_dock_idx: Option<usize>,
+    dock_edge_reveal: bool,
     clipboard: String,
     theme: ThemeMode,
     notifications: Vec<DesktopNotification>,
@@ -105,6 +119,14 @@ impl Desktop {
             cursor_fast_renders: 0,
             icon_atlas: IconAtlas::new(),
             shadow_cache: ShadowCache::new(12, ShadowElevation::Window),
+            shell_config: ShellConfig::default(),
+            wallpaper_cache: None,
+            wallpaper_blur: None,
+            wallpaper_dirty: true,
+            wallpaper_explicit: false,
+            hovered_chrome_btn: None,
+            hovered_dock_idx: None,
+            dock_edge_reveal: false,
             clipboard: String::new(),
             theme: ThemeMode::Dark,
             notifications: Vec::new(),
@@ -175,14 +197,90 @@ impl Desktop {
         }
     }
 
+    /// Returns the active Aurora Forge v5 [`ShellConfig`].
+    pub const fn shell_config(&self) -> ShellConfig {
+        self.shell_config
+    }
+
+    /// Computes the active [`ShellPalette`] for the current theme, accent, and high-contrast state.
+    pub const fn shell_palette(&self) -> ShellPalette {
+        ShellPalette::from_config(self.theme, self.shell_config, self.a11y.high_contrast)
+    }
+
+    /// Replaces the active Aurora Forge v5 [`ShellConfig`] and schedules a full repaint.
+    pub fn set_shell_config(&mut self, cfg: ShellConfig) {
+        if cfg.wallpaper != self.shell_config.wallpaper {
+            self.wallpaper_dirty = true;
+            self.wallpaper_explicit = true;
+        }
+        if cfg != self.shell_config {
+            self.shell_config = cfg;
+            self.hovered_dock_idx = None;
+            self.dock_edge_reveal = false;
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Applies a masked `u64` wire shell configuration patch (bits `48..54` = update mask matching
+    /// `apps/compositor/src/wire/ext.rs`: accent, wallpaper, layout, top bar, controls, theme).
+    pub fn set_shell_config_packed(&mut self, packed: u64) {
+        if ((packed >> 48) & 0xFF) == 0 {
+            return;
+        }
+        let prev_wp = self.shell_config.wallpaper;
+        let (next_cfg, wp_explicit, theme_opt) = self.shell_config.apply_packed_patch(packed);
+        if wp_explicit {
+            self.wallpaper_explicit = true;
+            if next_cfg.wallpaper != prev_wp {
+                self.wallpaper_dirty = true;
+            }
+        }
+        self.shell_config = next_cfg;
+        self.hovered_dock_idx = None;
+        self.dock_edge_reveal = false;
+        if let Some(t) = theme_opt {
+            self.set_theme(t);
+        }
+        self.mark_full_dirty();
+    }
+
+    /// Returns the currently hovered Proposal A Forge Capsule `(window_id, button)`, if any.
+    pub const fn hovered_chrome_button(&self) -> Option<(WindowId, ChromeButton)> {
+        self.hovered_chrome_btn
+    }
+
+    /// Returns the currently hovered Dock/Taskbar tile index, if any.
+    pub const fn hovered_dock_index(&self) -> Option<usize> {
+        self.hovered_dock_idx
+    }
+
+    /// Returns whether bottom-edge hover reveal is currently keeping an auto-dodged Dock visible.
+    pub const fn dock_edge_revealed(&self) -> bool {
+        self.dock_edge_reveal
+    }
+
     /// Returns the active desktop visual theme (`ThemeMode::Dark` or `ThemeMode::Light`).
     pub const fn theme(&self) -> ThemeMode {
         self.theme
     }
 
-    /// Switches the active desktop visual theme and repaints the full desktop surface.
+    /// Switches the active desktop visual theme, automatically matching `EmberDusk` <-> `AlabasterDawn`
+    /// unless a wallpaper was explicitly overridden, and repaints the full desktop surface.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
+        if !self.wallpaper_explicit {
+            match (theme, self.shell_config.wallpaper) {
+                (ThemeMode::Light, WallpaperPreset::EmberDusk) => {
+                    self.shell_config.wallpaper = WallpaperPreset::AlabasterDawn;
+                    self.wallpaper_dirty = true;
+                }
+                (ThemeMode::Dark, WallpaperPreset::AlabasterDawn) => {
+                    self.shell_config.wallpaper = WallpaperPreset::EmberDusk;
+                    self.wallpaper_dirty = true;
+                }
+                _ => {}
+            }
+        }
         self.mark_full_dirty();
     }
 
@@ -195,8 +293,7 @@ impl Desktop {
             .collect();
         if trimmed != self.status_text {
             self.status_text = trimmed;
-            let bar = self.status_bar_rect();
-            self.mark_clamped_dirty(bar);
+            self.mark_shell_bars_dirty();
         }
     }
 
@@ -254,12 +351,11 @@ impl Desktop {
         (self.cal_year, self.cal_month, self.cal_day)
     }
 
-    /// Updates the live ACPI power/battery/thermal pill displayed in the taskbar.
+    /// Updates the live ACPI power/battery/thermal telemetry rendered in the Battery tray icon.
     pub fn set_power_status(&mut self, power: Option<PowerStatus>) {
         if power != self.power_status {
             self.power_status = power;
-            let bar = self.status_bar_rect();
-            self.mark_clamped_dirty(bar);
+            self.mark_shell_bars_dirty();
         }
     }
 
@@ -268,117 +364,31 @@ impl Desktop {
         self.power_status
     }
 
-    /// Returns the taskbar power/battery/thermal indicator pill rectangle positioned
-    /// cleanly to the left of the workspace switcher pills on wide desktops.
+    /// Returns the Battery tray indicator rectangle when live ACPI power telemetry is published.
     pub fn power_pill_rect(&self) -> Option<Rect> {
         self.power_status?;
-        let anchor = self
-            .workspace_button_rect(0)
-            .or_else(|| self.clock_rect())?;
-        let x = anchor.x.saturating_sub(POWER_PILL_W as i32 + 6);
-        if x < self.status_bar_rect().x + TASKBAR_PILL_START_X + 4 {
-            return None;
-        }
-        Some(Rect::new(x, anchor.y, POWER_PILL_W, anchor.h))
+        self.tray_icon_rect(3)
     }
 
-    /// Returns the clickable taskbar clock rectangle directly to the left of the system tray.
+    /// Returns the clickable shell clock rectangle (Top Bar in `FloatingDock` or bottom bar in `FullTaskbar`).
     pub fn clock_rect(&self) -> Option<Rect> {
-        let bar = self.status_bar_rect();
-        if bar.is_empty() || bar.h < 4 || bar.w < SYSTEM_TRAY_TOTAL_W + 420 {
-            return None;
-        }
-        let tray_left = bar.right().saturating_sub(SYSTEM_TRAY_TOTAL_W as i32);
-        let x = tray_left.saturating_sub(CLOCK_PILL_W as i32 + 4);
-        if x < bar.x + TASKBAR_PILL_START_X {
-            return None;
-        }
-        Some(Rect::new(
-            x,
-            bar.y.saturating_add(2),
-            CLOCK_PILL_W,
-            bar.h.saturating_sub(4),
-        ))
+        self.top_bar_clock_rect()
+            .or_else(|| shell_bar::full_taskbar_clock_rect(self))
     }
 
-    /// Returns the bounding rectangle of the Volume tray popup when open (or its anchored box).
-    pub fn volume_popup_rect(&self) -> Option<Rect> {
-        let bar = self.status_bar_rect();
-        let vol_btn = self.tray_button_rect("volume")?;
-        let center_x = vol_btn.x + (vol_btn.w as i32 / 2);
-        let max_x = self.surface.width().saturating_sub(VOL_POPUP_W + 6) as i32;
-        let x = (center_x - (VOL_POPUP_W as i32 / 2)).clamp(6, max_x.max(6));
-        let y = bar.y.saturating_sub(VOL_POPUP_H as i32 + 6).max(6);
-        Some(Rect::new(x, y, VOL_POPUP_W, VOL_POPUP_H))
-    }
-
-    /// Returns the clickable rectangle of `"vol_down"`, `"vol_mute"`, or `"vol_up"` inside the
-    /// Volume tray popup.
-    pub fn volume_popup_button_rect(&self, id: &str) -> Option<Rect> {
-        let r = self.volume_popup_rect()?;
-        let by = r.y + 72;
-        let bh = 30;
-        match id {
-            "vol_down" => Some(Rect::new(r.x + 12, by, 56, bh)),
-            "vol_mute" => Some(Rect::new(r.x + 74, by, 64, bh)),
-            "vol_up" => Some(Rect::new(r.x + 144, by, 56, bh)),
-            _ => None,
-        }
-    }
-
-    /// Returns the anchored bounding rectangle of the monthly Calendar tray popup.
-    pub fn calendar_popup_rect(&self) -> Option<Rect> {
-        let bar = self.status_bar_rect();
-        let anchor_right = self
-            .clock_rect()
-            .map(|c| c.right())
-            .unwrap_or(bar.right() - 8);
-        let max_x = self.surface.width().saturating_sub(CAL_POPUP_W + 6) as i32;
-        let x = (anchor_right - CAL_POPUP_W as i32).clamp(6, max_x.max(6));
-        let y = bar.y.saturating_sub(CAL_POPUP_H as i32 + 6).max(6);
-        Some(Rect::new(x, y, CAL_POPUP_W, CAL_POPUP_H))
-    }
-
-    fn active_tray_popup_rect(&self) -> Option<Rect> {
-        match self.tray_popup {
-            Some(TrayPopup::Volume) => self.volume_popup_rect(),
-            Some(TrayPopup::Calendar) => self.calendar_popup_rect(),
-            None => None,
-        }
-    }
-
-    fn dismiss_tray_popup(&mut self) -> bool {
-        if let Some(rect) = self.active_tray_popup_rect() {
-            self.tray_popup = None;
-            self.mark_clamped_dirty(rect);
-            self.mark_clamped_dirty(self.status_bar_rect());
-            true
-        } else {
-            self.tray_popup = None;
-            false
-        }
-    }
-
-    /// Returns the desktop rectangle of a right-aligned system-tray button
-    /// (`"keymap"`, `"volume"`, `"eject_usb"`, `"settings"`, `"lock"`, `"power"`).
+    /// Returns the desktop rectangle of a monochrome system-tray icon by legacy or v5 name
+    /// (`"approvals"`/`"guard"`, `"net"`/`"wifi"`, `"volume"`, `"battery"`, `"settings"`/`"sliders"`, `"power"`/`"more"`).
     pub fn tray_button_rect(&self, id: &str) -> Option<Rect> {
-        let btn = SYSTEM_TRAY_BUTTONS.iter().find(|b| b.id == id)?;
-        let bar = self.status_bar_rect();
-        if bar.is_empty() || bar.h < 4 || bar.w < SYSTEM_TRAY_TOTAL_W + 420 {
-            return None;
-        }
-        let x = bar
-            .right()
-            .saturating_sub((btn.right_offset + btn.w) as i32);
-        if x < bar.x + TASKBAR_PILL_START_X {
-            return None;
-        }
-        Some(Rect::new(
-            x,
-            bar.y.saturating_add(2),
-            btn.w,
-            bar.h.saturating_sub(4),
-        ))
+        let idx = match id {
+            "approvals" | "guard" => 0,
+            "net" | "wifi" => 1,
+            "volume" => 2,
+            "battery" => 3,
+            "settings" | "sliders" => 4,
+            "power" | "more" => 5,
+            _ => return None,
+        };
+        self.tray_icon_rect(idx)
     }
 
     /// Pushes a bounded on-screen toast notification onto the top-right desktop overlay.
@@ -463,17 +473,20 @@ impl Desktop {
         if self.surface.width() == width && self.surface.height() == height {
             return true;
         }
-        self.surface = Surface::new(width, height, Color::DESKTOP_BG);
+        self.surface = Surface::new(width, height, self.shell_palette().canvas_bg);
+        self.wallpaper_dirty = true;
         self.pointer.x = self.pointer.x.clamp(0, width.saturating_sub(1) as i32);
         self.pointer.y = self.pointer.y.clamp(0, height.saturating_sub(1) as i32);
         self.cursor_save.clear();
         self.context_menu = None;
         self.tray_popup = None;
         self.snap_preview = None;
+        self.hovered_chrome_btn = None;
+        self.hovered_dock_idx = None;
+        self.dock_edge_reveal = false;
 
-        let work_h = height
-            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
-            .max(80);
+        let work = self.work_area();
+        let work_h = work.h.max(80);
         for win in &mut self.windows {
             if (win.flags & WIN_FLAG_FULLSCREEN) != 0 {
                 win.bounds = Rect::new(0, 0, width, height);
@@ -486,9 +499,12 @@ impl Desktop {
                 win.bounds.h = work_h.max(MIN_WINDOW_HEIGHT.min(work_h));
             }
             let max_x = width.saturating_sub(win.bounds.w) as i32;
-            let max_y = work_h.saturating_sub(win.bounds.h) as i32;
+            let max_y = work
+                .bottom()
+                .saturating_sub(win.bounds.h as i32)
+                .max(work.y);
             win.bounds.x = win.bounds.x.clamp(0, max_x.max(0));
-            win.bounds.y = win.bounds.y.clamp(0, max_y.max(0));
+            win.bounds.y = win.bounds.y.clamp(work.y, max_y);
         }
 
         self.sync_primary_monitor(width, height);
@@ -507,19 +523,11 @@ impl Desktop {
         &self.damage
     }
 
-    /// Returns the bottom desktop status bar rectangle.
-    pub const fn status_bar_rect(&self) -> Rect {
-        let bar_h = if self.surface.height() < WindowChrome::STATUS_BAR_HEIGHT {
-            self.surface.height()
-        } else {
-            WindowChrome::STATUS_BAR_HEIGHT
-        };
-        Rect::new(
-            0,
-            (self.surface.height() - bar_h) as i32,
-            self.surface.width(),
-            bar_h,
-        )
+    /// Returns the active shell bar rectangle (Dock/Taskbar if visible, otherwise Top Bar).
+    pub fn status_bar_rect(&self) -> Rect {
+        self.dock_rect()
+            .or_else(|| self.top_bar_rect())
+            .unwrap_or_default()
     }
 
     /// Returns the active virtual desktop index (`0..WORKSPACE_COUNT`).
@@ -542,19 +550,9 @@ impl Desktop {
         }
     }
 
-    /// Returns the clickable taskbar rectangle for virtual desktop pill `ws` (`0..WORKSPACE_COUNT`),
-    /// positioned cleanly to the left of the taskbar clock on wide desktops (`>= 800px`).
+    /// Returns the clickable shell indicator rectangle for virtual desktop `ws` (`0..WORKSPACE_COUNT`).
     pub fn workspace_button_rect(&self, ws: u8) -> Option<Rect> {
-        if ws >= WORKSPACE_COUNT {
-            return None;
-        }
-        let clock = self.clock_rect()?;
-        let strip_x = clock.x.saturating_sub(WORKSPACE_STRIP_W as i32 + 6);
-        if strip_x < self.status_bar_rect().x + TASKBAR_PILL_START_X + 60 {
-            return None;
-        }
-        let x = strip_x + (ws as i32) * (WORKSPACE_BTN_W as i32 + WORKSPACE_BTN_GAP);
-        Some(Rect::new(x, clock.y, WORKSPACE_BTN_W, clock.h))
+        self.workspace_dot_rect(ws as usize)
     }
 
     /// Switches the active virtual desktop (`0..WORKSPACE_COUNT`), hiding windows on other
@@ -612,27 +610,24 @@ impl Desktop {
         Ok(())
     }
 
-    /// Computes exact target desktop bounds for any [`WindowSnap`] tiling zone.
+    /// Computes exact target desktop bounds for any [`WindowSnap`] tiling zone inside [`Self::work_area`].
     pub fn snap_bounds(&self, snap: WindowSnap) -> Rect {
-        let desk_w = self.surface.width().max(MIN_WINDOW_WIDTH);
-        let work_h = self
-            .surface
-            .height()
-            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
-            .max(MIN_WINDOW_HEIGHT);
+        let work = self.work_area();
+        let desk_w = work.w.max(MIN_WINDOW_WIDTH);
+        let work_h = work.h.max(MIN_WINDOW_HEIGHT);
         let half_w = (desk_w / 2).max(MIN_WINDOW_WIDTH);
         let right_w = desk_w.saturating_sub(half_w).max(MIN_WINDOW_WIDTH);
-        let right_x = desk_w.saturating_sub(right_w) as i32;
+        let right_x = work.x + desk_w.saturating_sub(right_w) as i32;
         let half_h = (work_h / 2).max(MIN_WINDOW_HEIGHT);
         let bot_h = work_h.saturating_sub(half_h).max(MIN_WINDOW_HEIGHT);
-        let bot_y = work_h.saturating_sub(bot_h) as i32;
+        let bot_y = work.y + work_h.saturating_sub(bot_h) as i32;
         match snap {
-            WindowSnap::Left => Rect::new(0, 0, half_w, work_h),
-            WindowSnap::Right => Rect::new(right_x, 0, right_w, work_h),
-            WindowSnap::Maximize | WindowSnap::Restore => Rect::new(0, 0, desk_w, work_h),
-            WindowSnap::TopLeft => Rect::new(0, 0, half_w, half_h),
-            WindowSnap::TopRight => Rect::new(right_x, 0, right_w, half_h),
-            WindowSnap::BottomLeft => Rect::new(0, bot_y, half_w, bot_h),
+            WindowSnap::Left => Rect::new(work.x, work.y, half_w, work_h),
+            WindowSnap::Right => Rect::new(right_x, work.y, right_w, work_h),
+            WindowSnap::Maximize | WindowSnap::Restore => Rect::new(work.x, work.y, desk_w, work_h),
+            WindowSnap::TopLeft => Rect::new(work.x, work.y, half_w, half_h),
+            WindowSnap::TopRight => Rect::new(right_x, work.y, right_w, half_h),
+            WindowSnap::BottomLeft => Rect::new(work.x, bot_y, half_w, bot_h),
             WindowSnap::BottomRight => Rect::new(right_x, bot_y, right_w, bot_h),
         }
     }
@@ -691,11 +686,7 @@ impl Desktop {
             }
         }
 
-        let client_rect = if (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0 {
-            bounds
-        } else {
-            WindowChrome::client_rect(bounds)
-        };
+        let client_rect = chrome::v5_client_rect(bounds, flags, 100);
         let tree = SemanticTree::for_window(title.clone(), client_rect);
         let win = Window {
             id,
@@ -713,7 +704,7 @@ impl Desktop {
         insert_window_z_order(&mut self.windows, win);
 
         self.mark_clamped_dirty(bounds);
-        self.mark_clamped_dirty(self.status_bar_rect());
+        self.mark_shell_bars_dirty();
         Ok(id)
     }
 
@@ -751,12 +742,12 @@ impl Desktop {
             self.mark_full_dirty();
         } else {
             self.mark_clamped_dirty(bounds);
-            self.mark_clamped_dirty(self.status_bar_rect());
+            self.mark_shell_bars_dirty();
         }
         Ok(())
     }
 
-    /// Minimizes window `id` (hides it while keeping its taskbar pill for 1-click restore).
+    /// Minimizes window `id` (hides it while keeping its Dock/Taskbar indicator for 1-click restore).
     pub fn minimize_window(&mut self, id: WindowId) -> Result<(), UiError> {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return Err(UiError::WindowNotFound);
@@ -764,6 +755,9 @@ impl Desktop {
         let old_bounds = self.windows[pos].bounds;
         self.windows[pos].visible = false;
         self.windows[pos].active = false;
+        if self.hovered_chrome_btn.is_some_and(|(wid, _)| wid == id) {
+            self.hovered_chrome_btn = None;
+        }
         self.mark_clamped_dirty(old_bounds);
         if let Some(next) = self
             .windows
@@ -775,11 +769,11 @@ impl Desktop {
             let nb = next.bounds;
             self.mark_clamped_dirty(nb);
         }
-        self.mark_clamped_dirty(self.status_bar_rect());
+        self.mark_shell_bars_dirty();
         Ok(())
     }
 
-    /// Toggles maximized full-desktop workspace state for window `id`, returning new bounds.
+    /// Toggles maximized full-workspace state for window `id`, returning new bounds.
     pub fn toggle_maximize_window(&mut self, id: WindowId) -> Result<Rect, UiError> {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return Err(UiError::WindowNotFound);
@@ -789,18 +783,18 @@ impl Desktop {
             saved
         } else {
             self.windows[pos].restore_bounds = Some(old_bounds);
-            let work_h = self
-                .surface
-                .height()
-                .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
-                .max(MIN_WINDOW_HEIGHT);
-            Rect::new(0, 0, self.surface.width().max(MIN_WINDOW_WIDTH), work_h)
+            self.snap_bounds(WindowSnap::Maximize)
         };
         self.windows[pos].bounds = new_bounds;
         self.windows[pos].visible = true;
+        let new_client = self.windows[pos].client_rect();
+        let root_id = self.windows[pos].tree.root;
+        if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
+            root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
+        }
         self.mark_clamped_dirty(old_bounds);
         self.mark_clamped_dirty(new_bounds);
-        self.mark_clamped_dirty(self.status_bar_rect());
+        self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }
 
@@ -828,9 +822,14 @@ impl Desktop {
 
         self.windows[pos].bounds = new_bounds;
         self.windows[pos].visible = true;
+        let new_client = self.windows[pos].client_rect();
+        let root_id = self.windows[pos].tree.root;
+        if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
+            root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
+        }
         self.mark_clamped_dirty(old_bounds);
         self.mark_clamped_dirty(new_bounds);
-        self.mark_clamped_dirty(self.status_bar_rect());
+        self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }
 
@@ -873,6 +872,9 @@ impl Desktop {
             self.drag = None;
             self.snap_preview = None;
         }
+        if self.hovered_chrome_btn.is_some_and(|(wid, _)| wid == id) {
+            self.hovered_chrome_btn = None;
+        }
         self.mark_clamped_dirty(removed.bounds);
 
         let next_bounds = if removed.active {
@@ -891,7 +893,7 @@ impl Desktop {
             self.mark_clamped_dirty(bounds);
         }
 
-        self.mark_clamped_dirty(self.status_bar_rect());
+        self.mark_shell_bars_dirty();
         Ok(())
     }
 
@@ -902,11 +904,15 @@ impl Desktop {
             .iter()
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
-        let max_x = self.surface.width().saturating_sub(40) as i32;
-        let max_y = self.surface.height().saturating_sub(48) as i32;
-        let clamped_x = x.clamp(0, max_x);
-        let clamped_y = y.clamp(0, max_y);
+        let was_docked = self.top_bar_is_docked();
+        let was_dock_hidden = self.dock_is_hidden();
+        let work = self.work_area();
         let old_bounds = self.windows[pos].bounds;
+        let max_x = self.surface.width().saturating_sub(40) as i32;
+        let max_y = work.bottom().saturating_sub(40).max(work.y);
+        let min_y = work.y.min(old_bounds.y);
+        let clamped_x = x.clamp(0, max_x);
+        let clamped_y = y.clamp(min_y, max_y);
         if old_bounds.x == clamped_x && old_bounds.y == clamped_y {
             return Ok(());
         }
@@ -915,11 +921,13 @@ impl Desktop {
         let new_bounds = self.windows[pos].bounds;
         self.mark_clamped_dirty(old_bounds);
         self.mark_clamped_dirty(new_bounds);
+        if self.top_bar_is_docked() != was_docked || self.dock_is_hidden() != was_dock_hidden {
+            self.mark_shell_bars_dirty();
+        }
         Ok(())
     }
 
-    /// Resizes window `id` to `(w, h)`, clamping to minimum chrome bounds and keeping it
-    /// inside the desktop area above the status bar, updating root node bounds and damage.
+    /// Resizes window `id` to `(w, h)`, clamping to minimum chrome bounds and [`Self::work_area`].
     pub fn resize_window(&mut self, id: WindowId, w: u32, h: u32) -> Result<Rect, UiError> {
         let pos = self
             .windows
@@ -927,25 +935,42 @@ impl Desktop {
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
         let old_bounds = self.windows[pos].bounds;
+        let work = self.work_area();
         let desktop_w = self.width();
-        let usable_h = self
-            .height()
-            .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT);
         let origin_x = old_bounds.x.max(0) as u32;
         let origin_y = old_bounds.y.max(0) as u32;
+        let usable_bottom = work.bottom().max(0) as u32;
 
         let min_w = MIN_WINDOW_WIDTH.min(desktop_w);
         let max_w = desktop_w.saturating_sub(origin_x).clamp(min_w, desktop_w);
-        let min_h = MIN_WINDOW_HEIGHT.min(usable_h);
-        let max_h = usable_h.saturating_sub(origin_y).clamp(min_h, usable_h);
+        let min_h = MIN_WINDOW_HEIGHT.min(usable_bottom);
+        let max_h = usable_bottom
+            .saturating_sub(origin_y)
+            .clamp(min_h, usable_bottom);
 
         let clamped_w = w.clamp(min_w, max_w);
         let clamped_h = h.clamp(min_h, max_h);
+        self.resize_window_bounds(
+            id,
+            Rect::new(old_bounds.x, old_bounds.y, clamped_w, clamped_h),
+        )
+    }
 
+    pub(super) fn resize_window_bounds(
+        &mut self,
+        id: WindowId,
+        new_bounds: Rect,
+    ) -> Result<Rect, UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let was_docked = self.top_bar_is_docked();
+        let was_dock_hidden = self.dock_is_hidden();
+        let old_bounds = self.windows[pos].bounds;
         let win = &mut self.windows[pos];
-        win.bounds.w = clamped_w;
-        win.bounds.h = clamped_h;
-        let new_bounds = win.bounds;
+        win.bounds = new_bounds;
         let new_client = win.client_rect();
         let root_id = win.tree.root;
         if let Some(root_node) = win.tree.get_mut(root_id) {
@@ -954,31 +979,15 @@ impl Desktop {
 
         self.mark_clamped_dirty(old_bounds);
         self.mark_clamped_dirty(new_bounds);
+        if self.top_bar_is_docked() != was_docked || self.dock_is_hidden() != was_dock_hidden {
+            self.mark_shell_bars_dirty();
+        }
         Ok(new_bounds)
     }
 
-    /// Returns the taskbar launcher button rectangle for `id`, if visible in the status bar.
+    /// Returns the Dock/Taskbar launcher icon rectangle for `id`, if visible.
     pub fn launcher_button_rect(&self, id: &str) -> Option<Rect> {
-        let bar = self.status_bar_rect();
-        if bar.is_empty() || bar.h < 4 {
-            return None;
-        }
-        let btn = LAUNCHER_BUTTONS.iter().find(|b| b.id == id)?;
-        let rect = Rect::new(
-            bar.x.saturating_add(btn.x),
-            bar.y.saturating_add(2),
-            btn.w,
-            bar.h.saturating_sub(4),
-        );
-        (rect.right() <= bar.right()).then_some(rect)
-    }
-
-    /// Returns the taskbar pill rectangle for open window `id`, if visible in the bottom bar.
-    pub fn taskbar_pill_rect(&self, id: WindowId) -> Option<Rect> {
-        self.taskbar_pills()
-            .into_iter()
-            .find(|&(win_id, _)| win_id == id)
-            .map(|(_, rect)| rect)
+        self.dock_launcher_rect_by_id(id)
     }
 
     /// Toggles a window's visibility, updating active window promotion and damage.
@@ -1012,7 +1021,7 @@ impl Desktop {
             self.windows[pos].active = true;
         }
         self.mark_clamped_dirty(bounds);
-        self.mark_clamped_dirty(self.status_bar_rect());
+        self.mark_shell_bars_dirty();
         Ok(())
     }
 
@@ -1256,28 +1265,49 @@ impl Desktop {
         }
 
         self.cursor_save.clear();
-        self.surface.clear(self.a11y.desktop_bg(self.theme));
+        self.ensure_wallpaper_cache();
+        let palette = self.shell_palette();
+        if self.a11y.high_contrast {
+            self.surface.clear(palette.canvas_bg);
+        } else if let Some(ref wp) = self.wallpaper_cache {
+            self.surface.pixels_mut().copy_from_slice(wp.pixels());
+        } else {
+            self.surface.clear(palette.canvas_bg);
+        }
+
         let a11y = self.a11y;
         let scale_pct = self.scale_pct;
-        for win in &self.windows {
+        let controls_side = self.shell_config.controls_side;
+        let hovered = self.hovered_chrome_btn;
+        let modes: Vec<WindowCornerMode> = self
+            .windows
+            .iter()
+            .map(|w| self.window_corner_mode(w))
+            .collect();
+        for (win, corner_mode) in self.windows.iter().zip(modes) {
             if win.visible && win.workspace == self.active_workspace {
-                render_window_into(
+                let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
+                render_v5_window_complete(
                     &mut self.surface,
                     &mut self.typography,
+                    &mut self.icon_atlas,
+                    &mut self.shadow_cache,
+                    &palette,
                     win,
-                    0,
-                    0,
+                    corner_mode,
+                    controls_side,
+                    hovered_btn,
                     a11y,
                     scale_pct,
                 );
             }
         }
         self.render_snap_preview();
+        shell_bar::render_shell_bars(self);
         self.render_notifications();
         self.render_alt_tab_switcher();
         self.render_context_menu();
         self.render_tray_popup();
-        self.render_status_bar();
         self.render_a11y_pill();
         self.render_magnifier_lens();
         self.render_file_drag_ghost();
@@ -1323,16 +1353,30 @@ impl Desktop {
         let mut isolated = Surface::new(requested_rect.w, requested_rect.h, Color::DESKTOP_BG);
         let a11y = self.a11y;
         let scale_pct = self.scale_pct;
-        let win = &self.windows[win_pos];
-        render_window_into(
+        let palette = self.shell_palette();
+        let controls_side = self.shell_config.controls_side;
+        let corner_mode = self.window_corner_mode(&self.windows[win_pos]);
+        let orig_bounds = self.windows[win_pos].bounds;
+        self.windows[win_pos].bounds = Rect::new(
+            orig_bounds.x.saturating_sub(requested_rect.x),
+            orig_bounds.y.saturating_sub(requested_rect.y),
+            orig_bounds.w,
+            orig_bounds.h,
+        );
+        render_v5_window_complete(
             &mut isolated,
             &mut self.typography,
-            win,
-            requested_rect.x.saturating_neg(),
-            requested_rect.y.saturating_neg(),
+            &mut self.icon_atlas,
+            &mut self.shadow_cache,
+            &palette,
+            &self.windows[win_pos],
+            corner_mode,
+            controls_side,
+            None,
             a11y,
             scale_pct,
         );
+        self.windows[win_pos].bounds = orig_bounds;
 
         let local = Rect::new(0, 0, requested_rect.w, requested_rect.h);
         let mut result = isolated
@@ -1342,57 +1386,28 @@ impl Desktop {
         Ok(result)
     }
 
-    fn mark_clamped_dirty(&mut self, rect: Rect) {
+    pub(super) fn mark_clamped_dirty(&mut self, rect: Rect) {
         if let Some(clamped) = rect.intersect(self.surface.bounds()) {
             self.full_dirty = true;
             self.damage.mark_dirty(clamped);
         }
     }
 
-    fn mark_cursor_dirty(&mut self) {
-        self.cursor_only_dirty = true;
+    pub(super) fn mark_shell_bars_dirty(&mut self) {
+        let scale = u32::from(self.scale_pct);
+        let top_h = dp(TOP_BAR_HEIGHT_DP + 10, scale).min(self.height());
+        let bot_h = dp(DOCK_HEIGHT_DP + 16, scale).min(self.height());
+        self.mark_clamped_dirty(Rect::new(0, 0, self.width(), top_h));
+        self.mark_clamped_dirty(Rect::new(
+            0,
+            self.height().saturating_sub(bot_h) as i32,
+            self.width(),
+            bot_h,
+        ));
     }
 
-    fn taskbar_pills(&self) -> Vec<(WindowId, Rect)> {
-        let bar = self.status_bar_rect();
-        if bar.is_empty() || bar.h < 4 {
-            return Vec::new();
-        }
-        let mut ids: Vec<WindowId> = self
-            .windows
-            .iter()
-            .filter(|w| w.workspace == self.active_workspace && (w.flags & WIN_FLAG_OVERLAY) == 0)
-            .map(|w| w.id)
-            .collect();
-        ids.sort_unstable();
-        let pill_h = bar.h.saturating_sub(4);
-        let pill_y = bar.y.saturating_add(2);
-        let pill_limit_x = self
-            .workspace_button_rect(0)
-            .map(|r| r.x.saturating_sub(4))
-            .or_else(|| self.clock_rect().map(|r| r.x.saturating_sub(4)))
-            .unwrap_or_else(|| {
-                let tray_reserve = if bar.w >= SYSTEM_TRAY_TOTAL_W + 420 {
-                    SYSTEM_TRAY_TOTAL_W as i32 + 4
-                } else {
-                    0
-                };
-                bar.right().saturating_sub(tray_reserve)
-            });
-        let mut x = bar.x.saturating_add(TASKBAR_PILL_START_X);
-        let mut pills = Vec::with_capacity(ids.len());
-        for id in ids {
-            let avail = pill_limit_x.saturating_sub(x).max(0) as u32;
-            let pill_w = TASKBAR_PILL_WIDTH.min(avail);
-            if pill_w < 36 {
-                break;
-            }
-            pills.push((id, Rect::new(x, pill_y, pill_w, pill_h)));
-            x = x
-                .saturating_add_unsigned(pill_w)
-                .saturating_add(TASKBAR_PILL_GAP);
-        }
-        pills
+    fn mark_cursor_dirty(&mut self) {
+        self.cursor_only_dirty = true;
     }
 
     fn step_alt_tab(&mut self, reverse: bool) -> Option<WindowId> {

@@ -2,13 +2,13 @@
 //! M84 compositor handlers for accessibility (`A11yConfig`, screen-reader log, focus cycle),
 //! multi-monitor scanout queries, HiDPI scaling, and zero-copy shared-VMO surface present.
 
-use rustic_ui::{ThemeMode, UiError, WindowId};
+use rustic_ui::{UiError, WindowId};
 
 use crate::wire::{
-    ExtRequest, PresentZcArgs, Reply, SHELL_CFG_MASK_THEME, UI_STATUS_BOUNDS, UI_STATUS_INVALID,
-    UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_UNAUTHORIZED, apply_shell_config_patch,
-    encode_a11y_log, encode_monitors, is_valid_shell_config_packed, reply_a11y_status,
-    reply_focus_cycle, reply_present_zc, reply_set_scale, validate_vmo_range,
+    ExtRequest, PresentZcArgs, Reply, UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO,
+    UI_STATUS_NOT_FOUND, UI_STATUS_UNAUTHORIZED, encode_a11y_log, encode_monitors,
+    is_valid_shell_config_packed, reply_a11y_status, reply_focus_cycle, reply_present_zc,
+    reply_set_scale, validate_vmo_range,
 };
 
 use super::{BlitSink, CompositorService, MAX_DESKTOP_HEIGHT, MAX_DESKTOP_WIDTH};
@@ -95,7 +95,10 @@ impl<S: BlitSink> CompositorService<S> {
             }
             ExtRequest::PresentSurfaceZc(args) => self.handle_present_surface_zc(args, vmo),
             ExtRequest::SetShellConfig(packed) => self.handle_set_shell_config(packed),
-            ExtRequest::GetShellConfig => Reply::shell_config(self.shell_cfg_packed),
+            ExtRequest::GetShellConfig => {
+                self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
+                Reply::shell_config(self.shell_cfg_packed)
+            }
         }
     }
 
@@ -103,21 +106,13 @@ impl<S: BlitSink> CompositorService<S> {
         if !is_valid_shell_config_packed(packed) {
             return Reply::error(UI_STATUS_INVALID);
         }
-        self.shell_cfg_packed = apply_shell_config_patch(self.shell_cfg_packed, packed);
         let mask = ((packed >> 48) & 0xFF) as u8;
         if mask != 0 {
-            let next_theme = if (mask & SHELL_CFG_MASK_THEME) != 0 {
-                match ((packed >> 40) & 0xFF) as u8 {
-                    1 => ThemeMode::Dark,
-                    2 => ThemeMode::Light,
-                    _ => self.desktop.theme(),
-                }
-            } else {
-                self.desktop.theme()
-            };
-            // `Desktop::set_theme` marks the full desktop surface dirty so `render_and_blit` repaints.
-            self.desktop.set_theme(next_theme);
+            self.desktop.set_shell_config_packed(packed);
+            self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
             self.render_and_blit();
+        } else {
+            self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
         }
         Reply::shell_config(self.shell_cfg_packed)
     }

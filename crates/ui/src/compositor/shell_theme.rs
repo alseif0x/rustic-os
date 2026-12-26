@@ -189,6 +189,49 @@ impl ShellConfig {
             controls_side,
         })
     }
+
+    /// Applies a masked `u64` wire patch (bits `48..54` = update mask matching
+    /// `apps/compositor/src/wire/ext.rs`), returning `(updated, wallpaper_explicit, theme_opt)`.
+    pub const fn apply_packed_patch(mut self, packed: u64) -> (Self, bool, Option<ThemeMode>) {
+        let mask = ((packed >> 48) & 0xFF) as u8;
+        let mut wp_explicit = false;
+        if (mask & (1 << 0)) != 0
+            && let Some(a) = AccentPreset::from_u8((packed & 0xFF) as u8)
+        {
+            self.accent = a;
+        }
+        if (mask & (1 << 1)) != 0
+            && let Some(wp) = wallpaper_from_u8(((packed >> 8) & 0xFF) as u8)
+        {
+            self.wallpaper = wp;
+            wp_explicit = true;
+        }
+        if (mask & (1 << 2)) != 0
+            && let Some(lm) = ShellLayoutMode::from_u8(((packed >> 16) & 0xFF) as u8)
+        {
+            self.layout_mode = lm;
+        }
+        if (mask & (1 << 3)) != 0
+            && let Some(tb) = TopBarMode::from_u8(((packed >> 24) & 0xFF) as u8)
+        {
+            self.top_bar_mode = tb;
+        }
+        if (mask & (1 << 4)) != 0
+            && let Some(cs) = WindowControlsSide::from_u8(((packed >> 32) & 0xFF) as u8)
+        {
+            self.controls_side = cs;
+        }
+        let theme = if (mask & (1 << 5)) != 0 {
+            match ((packed >> 40) & 0xFF) as u8 {
+                1 => Some(ThemeMode::Dark),
+                2 => Some(ThemeMode::Light),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (self, wp_explicit, theme)
+    }
 }
 
 // 6 triples × 3 ARGB words:

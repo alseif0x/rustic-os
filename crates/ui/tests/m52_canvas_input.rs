@@ -34,8 +34,12 @@ fn canvas_document_receives_click_drag_coords_shift_arrows_and_shortcuts() {
         )
         .expect("set tree");
 
-    // Window client starts at (42, 66). Click at desktop (112, 156) -> client (70, 90).
-    let _ = desktop.handle_input(InputEvent::PointerMoveRel { dx: 112, dy: 156 });
+    // Click inside canvas at client (70, 90) relative to Aurora Forge v5 client_rect().
+    let client = desktop.window(win_id).expect("win").client_rect();
+    let _ = desktop.handle_input(InputEvent::PointerMoveRel {
+        dx: client.x + 70,
+        dy: client.y + 90,
+    });
     let click_out = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
         pressed: true,

@@ -30,8 +30,9 @@ fn edge_drag_snap_preview_and_super_quadrant_tiling() {
         pressed: false,
     });
     assert_eq!(desktop.snap_preview(), None);
+    let work = desktop.work_area();
     let b = desktop.window(win).unwrap().bounds;
-    assert_eq!(b, Rect::new(0, 0, 640, 776));
+    assert_eq!(b, Rect::new(work.x, work.y, work.w / 2, work.h));
     assert!(release.iter().any(|o| matches!(
         o,
         DesktopOutcome::Action(ev) if ev.window_id == win && ev.action == "resize"
@@ -48,7 +49,7 @@ fn edge_drag_snap_preview_and_super_quadrant_tiling() {
     });
     assert_eq!(
         desktop.window(win).unwrap().bounds,
-        Rect::new(640, 0, 640, 776)
+        Rect::new(work.x + (work.w / 2) as i32, work.y, work.w / 2, work.h)
     );
 
     let _ = desktop.handle_input(InputEvent::Key {
@@ -61,7 +62,7 @@ fn edge_drag_snap_preview_and_super_quadrant_tiling() {
     });
     assert_eq!(
         desktop.window(win).unwrap().bounds,
-        Rect::new(0, 0, 640, 388)
+        Rect::new(work.x, work.y, work.w / 2, work.h / 2)
     );
     let _ = desktop.handle_input(InputEvent::Key {
         code: 42,

@@ -500,8 +500,18 @@ fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
     );
     assert_eq!((empty.status, empty.w1, empty.w2), (UI_STATUS_OK, 0, 0));
 
-    // Click "files" (x=196, y=468) then "browser" (x=125, y=468) on 640x480 taskbar.
-    for (px, py) in [(196u64, 468u64), (125u64, 468u64)] {
+    // Click pinned "files" then "browser" icons on the 640x480 Aurora Forge v5 Dock.
+    let files_r = svc
+        .desktop()
+        .dock_launcher_rect_by_id("files")
+        .expect("files dock icon");
+    let browser_r = svc
+        .desktop()
+        .dock_launcher_rect_by_id("browser")
+        .expect("browser dock icon");
+    for rect in [files_r, browser_r] {
+        let px = (rect.x + rect.w as i32 / 2) as u64;
+        let py = (rect.y + rect.h as i32 / 2) as u64;
         let x_norm = (px * u64::from(ABS_MAX)).div_ceil(639) as u32;
         let y_norm = (py * u64::from(ABS_MAX)).div_ceil(479) as u32;
         svc.handle_raw_evdev(EV_ABS, ABS_X, x_norm);

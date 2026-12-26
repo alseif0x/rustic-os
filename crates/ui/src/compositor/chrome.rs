@@ -46,6 +46,18 @@ pub const fn v5_window_radii(flags: u8, mode: WindowCornerMode, scale_pct: u32) 
     }
 }
 
+/// Computes the Aurora Forge v5 client content rectangle for a window with `flags` at `scale_pct`.
+///
+/// Frameless and fullscreen windows expose their full outer bounds as client space;
+/// standard decorated windows inset below the `34dp` title bar and `1px` border.
+pub const fn v5_client_rect(bounds: Rect, flags: u8, scale_pct: u32) -> Rect {
+    if (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0 {
+        bounds
+    } else {
+        WindowChrome::v5_client_rect(bounds, scale_pct)
+    }
+}
+
 impl WindowChrome {
     /// Computes the Aurora Forge v5 client rectangle below the `34dp` title bar inside the 1px border.
     pub const fn v5_client_rect(bounds: Rect, scale_pct: u32) -> Rect {
