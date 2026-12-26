@@ -162,6 +162,8 @@ pub(super) struct DesktopSessionState {
     pub(super) battery_present: bool,
     pub(super) battery_pct: u8,
     pub(super) temp_deci_c: u16,
+    pub(super) power_profile: &'static str,
+    pub(super) cow_snap_seq: u64,
 }
 
 pub(super) enum LaunchOutcome {

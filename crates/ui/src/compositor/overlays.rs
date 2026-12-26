@@ -93,6 +93,9 @@ impl Desktop {
     }
 
     pub(super) fn render_snap_preview(&mut self) {
+        if self.render_extended_snap_preview() {
+            return;
+        }
         let Some(snap) = self.snap_preview else {
             return;
         };
@@ -777,5 +780,51 @@ impl Desktop {
             );
         }
         (self.pointer.x, self.pointer.y)
+    }
+
+    pub(super) fn step_alt_tab(&mut self, reverse: bool) -> Option<WindowId> {
+        let len = self.windows.len();
+        if len == 0 {
+            self.alt_tab = None;
+            return None;
+        }
+        if len == 1 {
+            let id = self.windows[0].id;
+            let _ = self.activate_window(id);
+            self.alt_tab = Some(AltTabState {
+                order: alloc::vec![id],
+                index: 0,
+                original: Some(id),
+            });
+            self.mark_full_dirty();
+            return Some(id);
+        }
+        if self.alt_tab.is_none() {
+            let order: Vec<WindowId> = self.windows.iter().rev().map(|w| w.id).collect();
+            let original = self.active_window_id();
+            self.alt_tab = Some(AltTabState {
+                order,
+                index: 0,
+                original,
+            });
+        }
+        let target_id = {
+            let sw = self.alt_tab.as_mut()?;
+            sw.order
+                .retain(|id| self.windows.iter().any(|w| w.id == *id));
+            if sw.order.is_empty() {
+                return None;
+            }
+            let n = sw.order.len();
+            sw.index = if reverse {
+                (sw.index + n - 1) % n
+            } else {
+                (sw.index + 1) % n
+            };
+            sw.order[sw.index]
+        };
+        let _ = self.activate_window(target_id);
+        self.mark_full_dirty();
+        Some(target_id)
     }
 }

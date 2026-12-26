@@ -409,12 +409,13 @@ pub(super) fn poll_sys_control(
         && !mode_str.is_empty()
     {
         let mode_code = match mode_str {
-            "powersave" => Some(1u64),
-            "performance" => Some(2u64),
-            "balanced" => Some(0u64),
+            "powersave" => Some(("powersave", 1u64)),
+            "performance" => Some(("performance", 2u64)),
+            "balanced" => Some(("balanced", 0u64)),
             _ => None,
         };
-        if let Some(code) = mode_code {
+        if let Some((canon, code)) = mode_code {
+            desktop_session.power_profile = canon;
             let _ = runtime::control([abi::POWER_CONTROL, 1, code, 0, 0, 0, 0, 0]);
             publish_power_telemetry(rbus, desktop_session, true);
         }
@@ -890,6 +891,9 @@ pub(super) fn poll_and_launch_gui_app(
     if app == "power" {
         return LaunchOutcome::Shutdown(ShutdownAction::PowerOff);
     }
+    if app == "reboot" {
+        return LaunchOutcome::Shutdown(ShutdownAction::Reboot);
+    }
     if app == "lock" {
         let lock_req = CallRequest {
             service: String::from("session"),
@@ -1061,6 +1065,111 @@ pub(super) fn poll_and_launch_gui_app(
                 confirmed: false,
             });
             update_taskbar_status(rbus, desktop_session, true);
+        }
+        "cow_snapshot" => {
+            desktop_session.cow_snap_seq = desktop_session.cow_snap_seq.saturating_add(1);
+            let snap_name = format!(
+                "quick-{}-{}",
+                desktop_session.cow_snap_seq,
+                runtime::clock()
+            );
+            let snap_ok = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("snap"),
+                    action: String::from("create"),
+                    resource: String::from("/"),
+                    args: vec![
+                        (String::from("name"), Value::Str(snap_name.clone())),
+                        (String::from("path"), Value::Str(String::from("/"))),
+                    ],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .is_ok_and(|r| r.status.is_ok());
+            let body = if snap_ok {
+                format!("Created snapshot '{snap_name}'")
+            } else {
+                String::from("Snapshot creation failed")
+            };
+            notify_desktop_toast(rbus, "CoW Snapshot", &body);
+        }
+        "toggle_ssh" => {
+            let ssh_enabled = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("ssh"),
+                    action: String::from("status"),
+                    resource: String::from("service:ssh"),
+                    args: Vec::new(),
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .ok()
+                .filter(|r| r.status.is_ok())
+                .is_some_and(|r| {
+                    r.payload
+                        .get("running")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || r.payload
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                });
+            let active = ssh_enabled || jobs.iter().any(|j| j.name == "sshd");
+            let (action, msg) = if active {
+                ("disable", "SSH daemon stopping")
+            } else {
+                ("enable", "SSH daemon starting on port 22")
+            };
+            let _ = rbus.client.call(&CallRequest {
+                service: String::from("ssh"),
+                action: String::from(action),
+                resource: String::from("service:ssh"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            });
+            notify_desktop_toast(rbus, "SSH Server", msg);
+        }
+        s if s.starts_with("power_mode:") => {
+            let raw = s.strip_prefix("power_mode:").unwrap_or("").trim();
+            let mapped = match raw {
+                "powersave" => Some(("powersave", 1u64)),
+                "balanced" => Some(("balanced", 0u64)),
+                "performance" => Some(("performance", 2u64)),
+                _ => None,
+            };
+            if let Some((canon, code)) = mapped {
+                desktop_session.power_profile = canon;
+                let _ = runtime::control([abi::POWER_CONTROL, 1, code, 0, 0, 0, 0, 0]);
+                publish_power_telemetry(rbus, desktop_session, true);
+                desktop_session.power_profile = canon;
+                notify_desktop_toast(rbus, "Power Profile", &format!("Power mode: {canon}"));
+            }
+        }
+        s if s.starts_with("vol_set:") => {
+            let raw = s.strip_prefix("vol_set:").unwrap_or("").trim();
+            if let Ok(level) = raw.parse::<u64>() {
+                let clamped = level.min(100);
+                if clamped > 0 {
+                    desktop_session.last_unmuted_volume = clamped;
+                }
+                let _ = rbus.client.call(&CallRequest {
+                    service: String::from("audio"),
+                    action: String::from("volume"),
+                    resource: String::from("service:audio"),
+                    args: vec![(String::from("level"), Value::U64(clamped))],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                });
+                update_taskbar_status(rbus, desktop_session, true);
+            }
         }
         other => dispatch_desktop_launch(me, vfs, rbus, jobs, pending_rbus, desktop_session, other),
     }

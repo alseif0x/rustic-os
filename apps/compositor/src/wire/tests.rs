@@ -456,3 +456,142 @@ fn m91_shell_config_wire_round_trip_partial_mask_and_invalid_rejections() {
     let bad_set_trailing = runtime::encode([UI_OP_SET_SHELL_CONFIG, 0, 1, 0, 0, 0, 0, 0]);
     assert_eq!(Request::decode(&bad_set_trailing), Err(WireError::Invalid));
 }
+
+#[test]
+fn m92_telemetry_and_shell_control_wire_round_trip_and_invalid_rejections() {
+    use rustic_ui::{PowerProfile, QuickDrawerTab, ShellOverlayKind, ShellTelemetry};
+
+    let telemetry = ShellTelemetry {
+        cpu_pct: 47,
+        ram_pct: 63,
+        pending_approvals: 3,
+        fps: 60,
+        power_profile: PowerProfile::Performance,
+        ssh_active: true,
+        cow_healthy: true,
+        net_online: true,
+        bt_enabled: false,
+    };
+    let packed_tel = telemetry.pack_u64();
+    assert!(is_valid_shell_telemetry_packed(packed_tel));
+
+    let valid_reqs = [
+        ExtRequest::SetTelemetry(packed_tel),
+        ExtRequest::ShellControl(SHELL_CTRL_QUERY, 0, 0),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_OVERLAY, 2, 0),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_OVERLAY, 2, 4),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_TILING, 0, 0),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_TILING, 1, 0),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_TILING, 2, 0),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_PERF_HUD, 1, 0),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_DND, 1, 0),
+        ExtRequest::ShellControl(SHELL_CTRL_SET_REDUCED_MOTION, 1, 0),
+    ];
+    for ext in valid_reqs {
+        let req = Request::Ext(ext);
+        assert_eq!(Request::decode(&req.encode()), Ok(req));
+    }
+
+    let state_word = pack_shell_state(
+        ShellOverlayKind::QuickAccessDrawer,
+        QuickDrawerTab::Notifications,
+        true,
+        true,
+        false,
+        true,
+    );
+    assert_eq!(
+        state_word,
+        2u64 | (2u64 << 8)
+            | SHELL_STATE_FLAG_TILING
+            | SHELL_STATE_FLAG_PERF_HUD
+            | SHELL_STATE_FLAG_REDUCED_MOTION
+    );
+    let rep_state = Reply::shell_state(state_word);
+    assert_eq!(
+        runtime::decode(&rep_state.encode()),
+        Ok([UI_STATUS_OK, state_word, 0, 0, 0, 0, 0, 0])
+    );
+    let rep_tel = Reply::shell_telemetry(packed_tel, 9);
+    assert_eq!(
+        runtime::decode(&rep_tel.encode()),
+        Ok([UI_STATUS_OK, packed_tel, 9, 0, 0, 0, 0, 0])
+    );
+
+    // Reject malformed telemetry words and trailing words.
+    for bad_tel in [
+        packed_tel & !(1u64 << 63),   // missing bit 63 valid marker
+        (1u64 << 63) | 101,           // cpu > 100
+        (1u64 << 63) | (101u64 << 8), // ram > 100
+        (1u64 << 63) | (3u64 << 32),  // invalid power profile
+        packed_tel | (1u64 << 40),    // reserved bit set
+    ] {
+        assert!(!is_valid_shell_telemetry_packed(bad_tel));
+        let frame = runtime::encode([UI_OP_SET_TELEMETRY, bad_tel, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(Request::decode(&frame), Err(WireError::Invalid));
+    }
+    let bad_tel_trailing = runtime::encode([UI_OP_SET_TELEMETRY, packed_tel, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(Request::decode(&bad_tel_trailing), Err(WireError::Invalid));
+
+    // Reject invalid shell control sub-ops, out-of-range arguments, and trailing non-zero words.
+    for bad_words in [
+        [UI_OP_SHELL_CONTROL, 6, 0, 0, 0, 0, 0, 0],
+        [UI_OP_SHELL_CONTROL, SHELL_CTRL_QUERY, 1, 0, 0, 0, 0, 0],
+        [
+            UI_OP_SHELL_CONTROL,
+            SHELL_CTRL_SET_OVERLAY,
+            6,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [
+            UI_OP_SHELL_CONTROL,
+            SHELL_CTRL_SET_OVERLAY,
+            1,
+            5,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [
+            UI_OP_SHELL_CONTROL,
+            SHELL_CTRL_SET_OVERLAY,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+        ],
+        [UI_OP_SHELL_CONTROL, SHELL_CTRL_SET_TILING, 3, 0, 0, 0, 0, 0],
+        [UI_OP_SHELL_CONTROL, SHELL_CTRL_SET_TILING, 1, 1, 0, 0, 0, 0],
+        [
+            UI_OP_SHELL_CONTROL,
+            SHELL_CTRL_SET_PERF_HUD,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [UI_OP_SHELL_CONTROL, SHELL_CTRL_SET_DND, 2, 0, 0, 0, 0, 0],
+        [
+            UI_OP_SHELL_CONTROL,
+            SHELL_CTRL_SET_REDUCED_MOTION,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ] {
+        let frame = runtime::encode(bad_words);
+        assert_eq!(Request::decode(&frame), Err(WireError::Invalid));
+    }
+}

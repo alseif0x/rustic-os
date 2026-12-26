@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! M84/M91 extended IPC opcodes (`25..=33`) and shared-VMO binary codecs for accessibility,
+//! M84/M91/M92 extended IPC opcodes (`25..=35`) and shared-VMO binary codecs for accessibility,
 //! HiDPI scaling, multi-monitor descriptors, focus cycling, zero-copy surface present,
-//! and Aurora Forge v5 shell configuration.
+//! Aurora Forge v5 shell configuration, live shell telemetry, and overlay/tiling control.
 
 use alloc::vec::Vec;
 
 use rustic_ui::WindowId;
-use rustic_ui::compositor::{A11yConfig, MonitorDesc, ScreenReaderEntry};
+use rustic_ui::compositor::{
+    A11yConfig, MonitorDesc, QuickDrawerTab, ScreenReaderEntry, ShellOverlayKind,
+};
 
 use super::{
     Reply, UI_STATUS_BOUNDS, UI_STATUS_OK, WireError, decode_bool_word, decode_window_id,
@@ -24,6 +26,74 @@ pub const UI_OP_PRESENT_SURFACE_ZC: u64 = 31;
 /// M91 extended shell configuration opcodes (lockstep with `rbus-broker/src/ui_client/ext.rs`).
 pub const UI_OP_SET_SHELL_CONFIG: u64 = 32;
 pub const UI_OP_GET_SHELL_CONFIG: u64 = 33;
+/// M92 live shell telemetry and overlay/tiling control opcodes (lockstep with `rbus-broker/src/ui_client/ext.rs`).
+pub const UI_OP_SET_TELEMETRY: u64 = 34;
+pub const UI_OP_SHELL_CONTROL: u64 = 35;
+
+/// Sub-opcodes in word 1 of `UI_OP_SHELL_CONTROL` (opcode 35).
+pub const SHELL_CTRL_QUERY: u64 = 0;
+pub const SHELL_CTRL_SET_OVERLAY: u64 = 1;
+pub const SHELL_CTRL_SET_TILING: u64 = 2;
+pub const SHELL_CTRL_SET_PERF_HUD: u64 = 3;
+pub const SHELL_CTRL_SET_DND: u64 = 4;
+pub const SHELL_CTRL_SET_REDUCED_MOTION: u64 = 5;
+
+/// Flag bits packed into word 1 of `UI_OP_SHELL_CONTROL` replies.
+pub const SHELL_STATE_FLAG_TILING: u64 = 1 << 16;
+pub const SHELL_STATE_FLAG_PERF_HUD: u64 = 1 << 17;
+pub const SHELL_STATE_FLAG_DND: u64 = 1 << 18;
+pub const SHELL_STATE_FLAG_REDUCED_MOTION: u64 = 1 << 19;
+
+/// Validates a packed `ShellTelemetry::pack_u64()` wire word (`UI_OP_SET_TELEMETRY`, opcode 34):
+/// requires bit 63 valid marker, `cpu <= 100`, `ram <= 100`, `power_profile <= 2`, and reserved bits zero.
+pub const fn is_valid_shell_telemetry_packed(packed: u64) -> bool {
+    let valid = (packed & (1u64 << 63)) != 0;
+    let cpu = (packed & 0xFF) as u8;
+    let ram = ((packed >> 8) & 0xFF) as u8;
+    let profile = ((packed >> 32) & 0x3) as u8;
+    let reserved = packed & 0x7FFF_FFC0_0000_0000;
+    valid && cpu <= 100 && ram <= 100 && profile <= 2 && reserved == 0
+}
+
+/// Packs active M92 shell overlay, drawer tab, and boolean toggle flags into reply word 1.
+pub const fn pack_shell_state(
+    overlay: ShellOverlayKind,
+    drawer_tab: QuickDrawerTab,
+    tiling: bool,
+    perf_hud: bool,
+    dnd: bool,
+    reduced_motion: bool,
+) -> u64 {
+    (overlay as u64)
+        | ((drawer_tab as u64) << 8)
+        | ((tiling as u64) << 16)
+        | ((perf_hud as u64) << 17)
+        | ((dnd as u64) << 18)
+        | ((reduced_motion as u64) << 19)
+}
+
+/// Validates `(sub_op, arg1, arg2)` for `UI_OP_SHELL_CONTROL` and returns the first trailing zero word index.
+pub const fn validate_shell_control_words(sub_op: u64, arg1: u64, arg2: u64) -> Option<usize> {
+    match sub_op {
+        SHELL_CTRL_QUERY if arg1 == 0 && arg2 == 0 => Some(2),
+        SHELL_CTRL_SET_OVERLAY if arg1 <= 5 && arg2 <= 4 => {
+            if ShellOverlayKind::from_u8(arg1 as u8).is_some()
+                && (arg2 == 0 || QuickDrawerTab::from_u8((arg2 - 1) as u8).is_some())
+            {
+                Some(4)
+            } else {
+                None
+            }
+        }
+        SHELL_CTRL_SET_TILING if arg1 <= 2 && arg2 == 0 => Some(3),
+        SHELL_CTRL_SET_PERF_HUD | SHELL_CTRL_SET_DND | SHELL_CTRL_SET_REDUCED_MOTION
+            if arg1 <= 1 && arg2 == 0 =>
+        {
+            Some(3)
+        }
+        _ => None,
+    }
+}
 
 /// Partial-update bitmask flags in `bits 48..56` of `UI_OP_SET_SHELL_CONFIG` word 1.
 pub const SHELL_CFG_MASK_ACCENT: u8 = 1 << 0;
@@ -136,7 +206,7 @@ pub struct PresentZcArgs {
     pub scale: u32,
 }
 
-/// Decoded M84/M91 extended compositor IPC requests (opcodes `25..=33`).
+/// Decoded M84/M91/M92 extended compositor IPC requests (opcodes `25..=35`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtRequest {
     A11yStatus,
@@ -148,6 +218,8 @@ pub enum ExtRequest {
     PresentSurfaceZc(PresentZcArgs),
     SetShellConfig(u64),
     GetShellConfig,
+    SetTelemetry(u64),
+    ShellControl(u64, u64, u64),
 }
 
 impl ExtRequest {
@@ -182,6 +254,10 @@ impl ExtRequest {
             ],
             Self::SetShellConfig(packed) => [UI_OP_SET_SHELL_CONFIG, packed, 0, 0, 0, 0, 0, 0],
             Self::GetShellConfig => [UI_OP_GET_SHELL_CONFIG, 0, 0, 0, 0, 0, 0, 0],
+            Self::SetTelemetry(packed) => [UI_OP_SET_TELEMETRY, packed, 0, 0, 0, 0, 0, 0],
+            Self::ShellControl(sub_op, arg1, arg2) => {
+                [UI_OP_SHELL_CONTROL, sub_op, arg1, arg2, 0, 0, 0, 0]
+            }
         }
     }
 
@@ -235,6 +311,14 @@ impl ExtRequest {
                 Ok((Self::SetShellConfig(w[1]), 2))
             }
             UI_OP_GET_SHELL_CONFIG => Ok((Self::GetShellConfig, 1)),
+            UI_OP_SET_TELEMETRY if is_valid_shell_telemetry_packed(w[1]) => {
+                Ok((Self::SetTelemetry(w[1]), 2))
+            }
+            UI_OP_SHELL_CONTROL => {
+                let trailing_start =
+                    validate_shell_control_words(w[1], w[2], w[3]).ok_or(WireError::Invalid)?;
+                Ok((Self::ShellControl(w[1], w[2], w[3]), trailing_start))
+            }
             _ => Err(WireError::Invalid),
         }
     }
@@ -288,6 +372,18 @@ impl Reply {
     /// Builds an `OK` reply returning `[UI_STATUS_OK, packed, 0, 0, 0, 0, 0, 0]` for
     /// `UI_OP_SET_SHELL_CONFIG` and `UI_OP_GET_SHELL_CONFIG`.
     pub const fn shell_config(packed: u64) -> Self {
+        ok_words(packed, 0, 0, 0, 0, 0)
+    }
+
+    /// Builds an `OK` reply returning `[UI_STATUS_OK, packed, blits, 0, 0, 0, 0, 0]` for
+    /// `UI_OP_SET_TELEMETRY`.
+    pub const fn shell_telemetry(packed: u64, blits: u64) -> Self {
+        ok_words(packed, blits, 0, 0, 0, 0)
+    }
+
+    /// Builds an `OK` reply returning `[UI_STATUS_OK, packed_state, 0, 0, 0, 0, 0, 0]` for
+    /// `UI_OP_SHELL_CONTROL`.
+    pub const fn shell_state(packed: u64) -> Self {
         ok_words(packed, 0, 0, 0, 0, 0)
     }
 }

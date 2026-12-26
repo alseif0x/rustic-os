@@ -1283,3 +1283,158 @@ fn compositor_service_shell_config_partial_updates_theme_and_invalid_rejections(
     assert_eq!(svc.shell_config_packed(), expected2);
     assert_eq!(svc.desktop().theme(), ThemeMode::Light);
 }
+
+#[test]
+fn compositor_service_m92_telemetry_shell_control_and_animations() {
+    use crate::wire::{
+        ExtRequest, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,
+        SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING,
+        pack_shell_state,
+    };
+    use rustic_ui::{PowerProfile, QuickDrawerTab, ShellOverlayKind, ShellTelemetry};
+
+    let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+    assert!(!svc.has_active_animations());
+
+    let q0 = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_QUERY, 0, 0)),
+        None,
+    );
+    assert_eq!((q0.status, q0.w1), (UI_STATUS_OK, 0));
+
+    // Telemetry update without HUD/overlay stores telemetry without unnecessary blit.
+    let blits0 = svc.blits();
+    let t1 = ShellTelemetry {
+        cpu_pct: 33,
+        ram_pct: 52,
+        pending_approvals: 2,
+        fps: 60,
+        power_profile: PowerProfile::Performance,
+        ssh_active: true,
+        cow_healthy: true,
+        net_online: true,
+        bt_enabled: false,
+    };
+    let rep_t1 = svc.dispatch(Request::Ext(ExtRequest::SetTelemetry(t1.pack_u64())), None);
+    assert_eq!((rep_t1.status, rep_t1.w1), (UI_STATUS_OK, t1.pack_u64()));
+    assert_eq!(svc.desktop().shell_telemetry(), t1);
+    assert_eq!(svc.blits(), blits0);
+
+    // Enabling Perf HUD + sending updated telemetry triggers dirty blit.
+    let rep_hud = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_PERF_HUD, 1, 0)),
+        None,
+    );
+    assert_eq!(rep_hud.status, UI_STATUS_OK);
+    let blits_hud = svc.blits();
+    assert!(blits_hud > blits0);
+    let t2 = ShellTelemetry { cpu_pct: 78, ..t1 };
+    let rep_t2 = svc.dispatch(Request::Ext(ExtRequest::SetTelemetry(t2.pack_u64())), None);
+    assert_eq!(rep_t2.status, UI_STATUS_OK);
+    assert!(svc.blits() > blits_hud);
+
+    // Open Quick Access Drawer on AiCow tab -> starts slide-in animation.
+    let rep_ov = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_OVERLAY, 2, 2)),
+        None,
+    );
+    assert_eq!(
+        (rep_ov.status, rep_ov.w1),
+        (
+            UI_STATUS_OK,
+            pack_shell_state(
+                ShellOverlayKind::QuickAccessDrawer,
+                QuickDrawerTab::AiCow,
+                false,
+                true,
+                false,
+                false,
+            )
+        )
+    );
+    assert!(svc.has_active_animations());
+    let mut frames = 0u32;
+    while svc.has_active_animations() && frames < 30 {
+        if svc.tick_animations(20) {
+            svc.render_and_blit();
+        }
+        frames += 1;
+    }
+    assert!(!svc.has_active_animations());
+    assert!((2..=15).contains(&frames));
+
+    // Change overlay without changing tab (arg2=0 preserves AiCow), toggle tiling + DND + reduced motion.
+    let rep_cc = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_OVERLAY, 1, 0)),
+        None,
+    );
+    assert_eq!(rep_cc.status, UI_STATUS_OK);
+    assert_eq!(svc.desktop().drawer_tab(), QuickDrawerTab::AiCow);
+    let rep_tile_on = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_TILING, 1, 0)),
+        None,
+    );
+    assert_eq!(rep_tile_on.status, UI_STATUS_OK);
+    assert!(svc.desktop().workspace_tiling_enabled());
+    let rep_tile_tog = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_TILING, 2, 0)),
+        None,
+    );
+    assert_eq!(rep_tile_tog.status, UI_STATUS_OK);
+    assert!(!svc.desktop().workspace_tiling_enabled());
+    let rep_dnd = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_DND, 1, 0)),
+        None,
+    );
+    assert_eq!(rep_dnd.status, UI_STATUS_OK);
+    let rep_rm = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(
+            SHELL_CTRL_SET_REDUCED_MOTION,
+            1,
+            0,
+        )),
+        None,
+    );
+    assert_eq!(
+        (rep_rm.status, rep_rm.w1),
+        (
+            UI_STATUS_OK,
+            pack_shell_state(
+                ShellOverlayKind::ControlCenter,
+                QuickDrawerTab::AiCow,
+                false,
+                true,
+                true,
+                true,
+            )
+        )
+    );
+    // With reduced_motion enabled, opening drawer completes immediately without active tween.
+    let rep_drawer_rm = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_OVERLAY, 2, 0)),
+        None,
+    );
+    assert_eq!(rep_drawer_rm.status, UI_STATUS_OK);
+    assert!(!svc.has_active_animations());
+
+    // Invalid telemetry & shell_control requests fail without corrupting state.
+    assert_eq!(
+        svc.dispatch(Request::Ext(ExtRequest::SetTelemetry(42)), None)
+            .status,
+        UI_STATUS_INVALID
+    );
+    assert_eq!(
+        svc.dispatch(
+            Request::Ext(ExtRequest::SetTelemetry((1u64 << 63) | 101)),
+            None
+        )
+        .status,
+        UI_STATUS_INVALID
+    );
+    assert_eq!(
+        svc.dispatch(Request::Ext(ExtRequest::ShellControl(9, 0, 0)), None)
+            .status,
+        UI_STATUS_INVALID
+    );
+    assert_eq!(svc.desktop().shell_telemetry(), t2);
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! M84/M91 extended compositor IPC opcodes (`25..=33`), types, and VMO binary decoders
+//! M84/M91/M92 extended compositor IPC opcodes (`25..=35`), types, and VMO binary decoders
 //! (must stay in lockstep with `apps/compositor/src/wire/ext.rs`).
 
 use alloc::string::String;
@@ -20,6 +20,26 @@ pub const UI_OP_PRESENT_SURFACE_ZC: u64 = 31;
 /// M91 extended shell configuration opcodes (`32..=33`).
 pub const UI_OP_SET_SHELL_CONFIG: u64 = 32;
 pub const UI_OP_GET_SHELL_CONFIG: u64 = 33;
+/// M92 live shell telemetry and overlay/tiling control opcodes (`34..=35`).
+pub const UI_OP_SET_TELEMETRY: u64 = 34;
+pub const UI_OP_SHELL_CONTROL: u64 = 35;
+
+/// Sub-opcodes in word 1 of `UI_OP_SHELL_CONTROL` (opcode 35).
+pub const SHELL_CTRL_QUERY: u64 = 0;
+pub const SHELL_CTRL_SET_OVERLAY: u64 = 1;
+pub const SHELL_CTRL_SET_TILING: u64 = 2;
+pub const SHELL_CTRL_SET_PERF_HUD: u64 = 3;
+pub const SHELL_CTRL_SET_DND: u64 = 4;
+pub const SHELL_CTRL_SET_REDUCED_MOTION: u64 = 5;
+
+/// Flag bits packed into word 1 of `UI_OP_SHELL_CONTROL` replies.
+pub const SHELL_STATE_FLAG_TILING: u64 = 1 << 16;
+pub const SHELL_STATE_FLAG_PERF_HUD: u64 = 1 << 17;
+pub const SHELL_STATE_FLAG_DND: u64 = 1 << 18;
+pub const SHELL_STATE_FLAG_REDUCED_MOTION: u64 = 1 << 19;
+
+pub const SHELL_OVERLAY_MAX: u8 = 5;
+pub const SHELL_DRAWER_TAB_MAX: u8 = 3;
 
 /// Partial-update bitmask flags in `bits 48..56` of `UI_OP_SET_SHELL_CONFIG` word 1.
 pub const SHELL_CFG_MASK_ACCENT: u8 = 1 << 0;
@@ -357,6 +377,271 @@ pub fn parse_shell_theme_opt(raw: &str) -> Option<u8> {
     }
 }
 
+/// M92 live system telemetry wire struct (bit-for-bit lockstep with `rustic_ui::ShellTelemetry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiShellTelemetry {
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub pending_approvals: u8,
+    pub fps: u8,
+    pub power_profile: u8,
+    pub ssh_active: bool,
+    pub cow_healthy: bool,
+    pub net_online: bool,
+    pub bt_enabled: bool,
+}
+
+impl Default for UiShellTelemetry {
+    fn default() -> Self {
+        Self {
+            cpu_pct: 12,
+            ram_pct: 28,
+            pending_approvals: 0,
+            fps: 60,
+            power_profile: 1,
+            ssh_active: false,
+            cow_healthy: true,
+            net_online: true,
+            bt_enabled: false,
+        }
+    }
+}
+
+impl UiShellTelemetry {
+    /// Packs telemetry into a single `u64` wire word with bit 63 valid marker.
+    pub const fn pack_u64(self) -> u64 {
+        let cpu = if self.cpu_pct > 100 {
+            100
+        } else {
+            self.cpu_pct
+        } as u64;
+        let ram = if self.ram_pct > 100 {
+            100
+        } else {
+            self.ram_pct
+        } as u64;
+        let appr = self.pending_approvals as u64;
+        let fps = self.fps as u64;
+        let prof = (if self.power_profile > 2 {
+            1
+        } else {
+            self.power_profile
+        }) as u64;
+        let mut flags = prof;
+        if self.ssh_active {
+            flags |= 1 << 2;
+        }
+        if self.cow_healthy {
+            flags |= 1 << 3;
+        }
+        if self.net_online {
+            flags |= 1 << 4;
+        }
+        if self.bt_enabled {
+            flags |= 1 << 5;
+        }
+        (1u64 << 63) | cpu | (ram << 8) | (appr << 16) | (fps << 24) | (flags << 32)
+    }
+
+    /// Unpacks and validates a packed telemetry wire word.
+    pub fn unpack_u64(word: u64) -> Result<Self, UiCallError> {
+        let valid = (word & (1u64 << 63)) != 0;
+        let cpu_pct = (word & 0xFF) as u8;
+        let ram_pct = ((word >> 8) & 0xFF) as u8;
+        let pending_approvals = ((word >> 16) & 0xFF) as u8;
+        let fps = ((word >> 24) & 0xFF) as u8;
+        let flags = (word >> 32) & 0xFF;
+        let power_profile = (flags & 0x3) as u8;
+        let reserved = word & 0x7FFF_FFC0_0000_0000;
+        if !valid || cpu_pct > 100 || ram_pct > 100 || power_profile > 2 || reserved != 0 {
+            return Err(UiCallError::new(RBusError::Invalid, "invalid_telemetry"));
+        }
+        Ok(Self {
+            cpu_pct,
+            ram_pct,
+            pending_approvals,
+            fps,
+            power_profile,
+            ssh_active: (flags & (1 << 2)) != 0,
+            cow_healthy: (flags & (1 << 3)) != 0,
+            net_online: (flags & (1 << 4)) != 0,
+            bt_enabled: (flags & (1 << 5)) != 0,
+        })
+    }
+
+    pub const fn power_profile_str(self) -> &'static str {
+        match self.power_profile {
+            0 => "powersave",
+            2 => "performance",
+            _ => "balanced",
+        }
+    }
+}
+
+/// M92 active shell overlay, Quick Access Drawer tab, auto-tiling, and toggle flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiShellState {
+    pub overlay: u8,
+    pub drawer_tab: u8,
+    pub tiling: bool,
+    pub perf_hud: bool,
+    pub dnd: bool,
+    pub reduced_motion: bool,
+}
+
+impl UiShellState {
+    pub const fn pack(self) -> u64 {
+        (self.overlay as u64)
+            | ((self.drawer_tab as u64) << 8)
+            | ((self.tiling as u64) << 16)
+            | ((self.perf_hud as u64) << 17)
+            | ((self.dnd as u64) << 18)
+            | ((self.reduced_motion as u64) << 19)
+    }
+
+    pub fn unpack(packed: u64) -> Result<Self, UiCallError> {
+        let overlay = (packed & 0xFF) as u8;
+        let drawer_tab = ((packed >> 8) & 0xFF) as u8;
+        if overlay > SHELL_OVERLAY_MAX
+            || drawer_tab > SHELL_DRAWER_TAB_MAX
+            || (packed & !0x000F_FFFF) != 0
+        {
+            return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
+        }
+        Ok(Self {
+            overlay,
+            drawer_tab,
+            tiling: (packed & SHELL_STATE_FLAG_TILING) != 0,
+            perf_hud: (packed & SHELL_STATE_FLAG_PERF_HUD) != 0,
+            dnd: (packed & SHELL_STATE_FLAG_DND) != 0,
+            reduced_motion: (packed & SHELL_STATE_FLAG_REDUCED_MOTION) != 0,
+        })
+    }
+
+    /// Applies one `UI_OP_SHELL_CONTROL` sub-operation in-memory (used by host test mocks).
+    pub fn apply_control(mut self, sub_op: u64, arg1: u64, arg2: u64) -> Result<Self, UiCallError> {
+        match sub_op {
+            SHELL_CTRL_QUERY if arg1 == 0 && arg2 == 0 => Ok(self),
+            SHELL_CTRL_SET_OVERLAY if arg1 <= u64::from(SHELL_OVERLAY_MAX) && arg2 <= 4 => {
+                self.overlay = arg1 as u8;
+                if arg2 >= 1 {
+                    self.drawer_tab = (arg2 - 1) as u8;
+                }
+                Ok(self)
+            }
+            SHELL_CTRL_SET_TILING if arg2 == 0 => match arg1 {
+                0 => {
+                    self.tiling = false;
+                    Ok(self)
+                }
+                1 => {
+                    self.tiling = true;
+                    Ok(self)
+                }
+                2 => {
+                    self.tiling = !self.tiling;
+                    Ok(self)
+                }
+                _ => Err(UiCallError::new(RBusError::Invalid, "invalid_tiling_mode")),
+            },
+            SHELL_CTRL_SET_PERF_HUD if arg1 <= 1 && arg2 == 0 => {
+                self.perf_hud = arg1 == 1;
+                Ok(self)
+            }
+            SHELL_CTRL_SET_DND if arg1 <= 1 && arg2 == 0 => {
+                self.dnd = arg1 == 1;
+                Ok(self)
+            }
+            SHELL_CTRL_SET_REDUCED_MOTION if arg1 <= 1 && arg2 == 0 => {
+                self.reduced_motion = arg1 == 1;
+                Ok(self)
+            }
+            _ => Err(UiCallError::new(
+                RBusError::Invalid,
+                "invalid_shell_control",
+            )),
+        }
+    }
+
+    pub const fn overlay_str(self) -> &'static str {
+        match self.overlay {
+            0 => "none",
+            1 => "control_center",
+            2 => "drawer",
+            3 => "overview",
+            4 => "snap_picker",
+            5 => "clipboard",
+            _ => "none",
+        }
+    }
+
+    pub const fn drawer_tab_str(self) -> &'static str {
+        match self.drawer_tab {
+            0 => "performance",
+            1 => "ai_cow",
+            2 => "notifications",
+            3 => "focus",
+            _ => "performance",
+        }
+    }
+}
+
+pub fn parse_power_profile(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("powersave") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("balanced") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("performance") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+pub fn parse_shell_overlay(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("none") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("control_center") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("drawer") {
+        Some(2)
+    } else if raw.eq_ignore_ascii_case("overview") {
+        Some(3)
+    } else if raw.eq_ignore_ascii_case("snap_picker") {
+        Some(4)
+    } else if raw.eq_ignore_ascii_case("clipboard") {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+pub fn parse_drawer_tab(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("performance") || raw.eq_ignore_ascii_case("perf") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("ai_cow") || raw.eq_ignore_ascii_case("ai") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("notifications") || raw.eq_ignore_ascii_case("inbox") {
+        Some(2)
+    } else if raw.eq_ignore_ascii_case("focus") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+pub fn parse_tiling_mode(raw: &str) -> Option<u64> {
+    if raw.eq_ignore_ascii_case("off") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("on") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("toggle") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 /// Encodes an optional boolean toggle into `0 = keep`, `1 = off`, `2 = on`.
 pub const fn tri_state_mode(opt: Option<bool>) -> u64 {
     match opt {
@@ -572,5 +857,46 @@ mod tests {
             assert!(UiShellConfig::unpack(bad).is_err());
             assert!(cfg.apply_patch(bad).is_err());
         }
+    }
+
+    #[test]
+    fn m92_telemetry_and_shell_state_wire_round_trip_and_validation() {
+        let tel = UiShellTelemetry {
+            cpu_pct: 54,
+            ram_pct: 71,
+            pending_approvals: 2,
+            fps: 60,
+            power_profile: 2,
+            ssh_active: true,
+            cow_healthy: true,
+            net_online: true,
+            bt_enabled: false,
+        };
+        let packed = tel.pack_u64();
+        assert_eq!(UiShellTelemetry::unpack_u64(packed), Ok(tel));
+        assert_eq!(tel.power_profile_str(), "performance");
+        assert!(UiShellTelemetry::unpack_u64(packed & !(1u64 << 63)).is_err());
+        assert!(UiShellTelemetry::unpack_u64((1u64 << 63) | 101).is_err());
+        assert!(UiShellTelemetry::unpack_u64((1u64 << 63) | (101u64 << 8)).is_err());
+        assert!(UiShellTelemetry::unpack_u64((1u64 << 63) | (3u64 << 32)).is_err());
+
+        let mut st = UiShellState::default();
+        st = st.apply_control(SHELL_CTRL_SET_OVERLAY, 2, 3).unwrap();
+        st = st.apply_control(SHELL_CTRL_SET_TILING, 2, 0).unwrap();
+        st = st.apply_control(SHELL_CTRL_SET_PERF_HUD, 1, 0).unwrap();
+        st = st.apply_control(SHELL_CTRL_SET_DND, 1, 0).unwrap();
+        st = st
+            .apply_control(SHELL_CTRL_SET_REDUCED_MOTION, 1, 0)
+            .unwrap();
+        let packed_st = st.pack();
+        assert_eq!(UiShellState::unpack(packed_st), Ok(st));
+        assert_eq!(
+            (st.overlay_str(), st.drawer_tab_str()),
+            ("drawer", "notifications")
+        );
+        assert!(st.tiling && st.perf_hud && st.dnd && st.reduced_motion);
+        assert!(UiShellState::unpack(6).is_err());
+        assert!(UiShellState::unpack(4 << 8).is_err());
+        assert!(UiShellState::unpack(1 << 20).is_err());
     }
 }

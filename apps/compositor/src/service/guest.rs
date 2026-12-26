@@ -12,6 +12,7 @@ use rustic_sdk::{
 
 const IDLE_WAIT_TICKS: u64 = 50;
 const INPUT_WAIT_TICKS: u64 = 4;
+const ANIM_WAIT_TICKS: u64 = 2;
 const INPUT_OP_INFO: u64 = 2;
 const INPUT_OP_POLL: u64 = 3;
 const INPUT_OP_EXIT: u64 = 4;
@@ -594,6 +595,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
     let mut vmo_state: Option<AttachedVmo> = None;
     let mut pending_input_blit = false;
     let mut last_blit_tick = sdk_runtime::clock();
+    let mut last_anim_tick = last_blit_tick;
 
     loop {
         let mut input_dead = false;
@@ -636,6 +638,17 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             pending_input_blit = false;
             last_blit_tick = now_tick;
         }
+        if service.has_active_animations() {
+            let dt_ms = (now_tick.saturating_sub(last_anim_tick) * 10).clamp(10, 100) as u32;
+            last_anim_tick = now_tick;
+            if service.tick_animations(dt_ms) {
+                service.render_and_blit();
+                pending_input_blit = false;
+                last_blit_tick = now_tick;
+            }
+        } else {
+            last_anim_tick = now_tick;
+        }
         if input_dead && let Some(dead) = input_client.take() {
             let _ = dead.endpoint.close();
         }
@@ -643,7 +656,9 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         let msg = match client.receive() {
             Ok(message) => message,
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                let wait_ticks = if input_client.is_some() {
+                let wait_ticks = if service.has_active_animations() {
+                    ANIM_WAIT_TICKS
+                } else if input_client.is_some() {
                     INPUT_WAIT_TICKS
                 } else {
                     IDLE_WAIT_TICKS

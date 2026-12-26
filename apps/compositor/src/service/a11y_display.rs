@@ -2,13 +2,15 @@
 //! M84 compositor handlers for accessibility (`A11yConfig`, screen-reader log, focus cycle),
 //! multi-monitor scanout queries, HiDPI scaling, and zero-copy shared-VMO surface present.
 
-use rustic_ui::{UiError, WindowId};
+use rustic_ui::{QuickDrawerTab, ShellOverlayKind, ShellTelemetry, UiError, WindowId};
 
 use crate::wire::{
-    ExtRequest, PresentZcArgs, Reply, UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO,
-    UI_STATUS_NOT_FOUND, UI_STATUS_UNAUTHORIZED, encode_a11y_log, encode_monitors,
-    is_valid_shell_config_packed, reply_a11y_status, reply_focus_cycle, reply_present_zc,
-    reply_set_scale, validate_vmo_range,
+    ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,
+    SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING,
+    UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
+    UI_STATUS_UNAUTHORIZED, encode_a11y_log, encode_monitors, is_valid_shell_config_packed,
+    is_valid_shell_telemetry_packed, pack_shell_state, reply_a11y_status, reply_focus_cycle,
+    reply_present_zc, reply_set_scale, validate_vmo_range,
 };
 
 use super::{BlitSink, CompositorService, MAX_DESKTOP_HEIGHT, MAX_DESKTOP_WIDTH};
@@ -47,7 +49,7 @@ impl<S: BlitSink> CompositorService<S> {
         )
     }
 
-    /// Dispatches M84/M91 extended IPC requests (opcodes `25..=33`).
+    /// Dispatches M84/M91/M92 extended IPC requests (opcodes `25..=35`).
     pub(super) fn dispatch_ext(&mut self, request: ExtRequest, vmo: Option<&mut [u8]>) -> Reply {
         match request {
             ExtRequest::A11yStatus => self.a11y_status_reply(),
@@ -99,7 +101,74 @@ impl<S: BlitSink> CompositorService<S> {
                 self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
                 Reply::shell_config(self.shell_cfg_packed)
             }
+            ExtRequest::SetTelemetry(packed) => self.handle_set_telemetry(packed),
+            ExtRequest::ShellControl(sub_op, arg1, arg2) => {
+                self.handle_shell_control(sub_op, arg1, arg2)
+            }
         }
+    }
+
+    fn pack_m92_shell_state(&self) -> u64 {
+        pack_shell_state(
+            self.desktop.active_overlay(),
+            self.desktop.drawer_tab(),
+            self.desktop.workspace_tiling_enabled(),
+            self.desktop.perf_hud_enabled(),
+            self.desktop.do_not_disturb(),
+            self.desktop.reduced_motion(),
+        )
+    }
+
+    fn handle_set_telemetry(&mut self, packed: u64) -> Reply {
+        if !is_valid_shell_telemetry_packed(packed) {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let Some(telemetry) = ShellTelemetry::unpack_u64(packed) else {
+            return Reply::error(UI_STATUS_INVALID);
+        };
+        self.desktop.set_shell_telemetry(telemetry);
+        self.render_and_blit();
+        Reply::shell_telemetry(self.desktop.shell_telemetry().pack_u64(), self.blits)
+    }
+
+    fn handle_shell_control(&mut self, sub_op: u64, arg1: u64, arg2: u64) -> Reply {
+        match sub_op {
+            SHELL_CTRL_QUERY if arg1 == 0 && arg2 == 0 => {
+                return Reply::shell_state(self.pack_m92_shell_state());
+            }
+            SHELL_CTRL_SET_OVERLAY if arg2 <= 4 => {
+                let Some(kind) = u8::try_from(arg1).ok().and_then(ShellOverlayKind::from_u8) else {
+                    return Reply::error(UI_STATUS_INVALID);
+                };
+                if arg2 >= 1 {
+                    let Some(tab) = QuickDrawerTab::from_u8((arg2 - 1) as u8) else {
+                        return Reply::error(UI_STATUS_INVALID);
+                    };
+                    self.desktop.set_drawer_tab(tab);
+                }
+                self.desktop.set_shell_overlay(kind);
+            }
+            SHELL_CTRL_SET_TILING if arg2 == 0 => match arg1 {
+                0 => self.desktop.set_workspace_tiling(false),
+                1 => self.desktop.set_workspace_tiling(true),
+                2 => {
+                    let _ = self.desktop.toggle_workspace_tiling();
+                }
+                _ => return Reply::error(UI_STATUS_INVALID),
+            },
+            SHELL_CTRL_SET_PERF_HUD if arg1 <= 1 && arg2 == 0 => {
+                self.desktop.set_perf_hud_enabled(arg1 == 1);
+            }
+            SHELL_CTRL_SET_DND if arg1 <= 1 && arg2 == 0 => {
+                self.desktop.set_do_not_disturb(arg1 == 1);
+            }
+            SHELL_CTRL_SET_REDUCED_MOTION if arg1 <= 1 && arg2 == 0 => {
+                self.desktop.set_reduced_motion(arg1 == 1);
+            }
+            _ => return Reply::error(UI_STATUS_INVALID),
+        }
+        self.render_and_blit();
+        Reply::shell_state(self.pack_m92_shell_state())
     }
 
     fn handle_set_shell_config(&mut self, packed: u64) -> Reply {

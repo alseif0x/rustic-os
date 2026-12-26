@@ -4,23 +4,30 @@
 
 mod a11y;
 pub mod chrome;
+pub mod control_center;
 pub mod damage_render;
 mod input;
+pub mod mission_control;
 mod overlays;
+pub mod quick_drawer;
 mod render;
 pub mod shell_bar;
 mod shell_bar_draw;
+pub mod shell_state;
 pub mod shell_theme;
+pub mod snap_tiling;
 mod types;
 
 pub use a11y::*;
 pub use chrome::*;
+pub use control_center::*;
+pub use quick_drawer::*;
 pub use shell_bar::*;
+pub use shell_state::*;
 pub use shell_theme::*;
 pub use types::*;
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::blur::CachedBlurWallpaper;
@@ -91,6 +98,9 @@ pub struct Desktop {
     monitors: Vec<MonitorDesc>,
     sr_log: Vec<ScreenReaderEntry>,
     next_sr_seq: u64,
+    pub(super) m92: ShellOverlayState,
+    super_tap_clean: bool,
+    paired_resize_partners: Vec<WindowId>,
 }
 
 impl Desktop {
@@ -148,6 +158,9 @@ impl Desktop {
             monitors: Self::default_monitors(width, height),
             sr_log: Vec::new(),
             next_sr_seq: 1,
+            m92: ShellOverlayState::default(),
+            super_tap_clean: false,
+            paired_resize_partners: Vec::new(),
         }
     }
 
@@ -238,6 +251,10 @@ impl Desktop {
         self.shell_config = next_cfg;
         self.hovered_dock_idx = None;
         self.dock_edge_reveal = false;
+        self.m92.snap_assist = None;
+        self.m92.top_snap_bar_active = false;
+        self.m92.top_snap_bar_hover = None;
+        self.m92.overview_drag = None;
         if let Some(t) = theme_opt {
             self.set_theme(t);
         }
@@ -392,14 +409,19 @@ impl Desktop {
     }
 
     /// Pushes a bounded on-screen toast notification onto the top-right desktop overlay.
+    /// Records every notification in the Quick Access Drawer inbox; suppresses floating toasts
+    /// while Do Not Disturb is active.
     pub fn push_notification(&mut self, title: String, body: String) -> u64 {
         let id = self.next_notification_id;
         self.next_notification_id = self.next_notification_id.saturating_add(1);
-        if self.notifications.len() >= MAX_NOTIFICATIONS {
-            self.notifications.remove(0);
+        let note = DesktopNotification { id, title, body };
+        self.m92.record_notification(note.clone());
+        if !self.m92.do_not_disturb {
+            if self.notifications.len() >= MAX_NOTIFICATIONS {
+                self.notifications.remove(0);
+            }
+            self.notifications.push(note);
         }
-        self.notifications
-            .push(DesktopNotification { id, title, body });
         self.mark_full_dirty();
         id
     }
@@ -442,6 +464,7 @@ impl Desktop {
             }
             self.clipboard.push(ch);
         }
+        self.m92.record_clipboard(&self.clipboard);
     }
 
     /// Returns the current software pointer state.
@@ -484,6 +507,10 @@ impl Desktop {
         self.hovered_chrome_btn = None;
         self.hovered_dock_idx = None;
         self.dock_edge_reveal = false;
+        self.m92.snap_assist = None;
+        self.m92.top_snap_bar_active = false;
+        self.m92.top_snap_bar_hover = None;
+        self.m92.overview_drag = None;
 
         let work = self.work_area();
         let work_h = work.h.max(80);
@@ -508,6 +535,7 @@ impl Desktop {
         }
 
         self.sync_primary_monitor(width, height);
+        self.maybe_apply_workspace_tiling();
         self.damage.clear();
         self.mark_full_dirty();
         true
@@ -576,6 +604,7 @@ impl Desktop {
         {
             top.active = true;
         }
+        self.maybe_apply_workspace_tiling();
         self.mark_full_dirty();
         true
     }
@@ -606,6 +635,7 @@ impl Desktop {
                 next.active = true;
             }
         }
+        self.maybe_apply_workspace_tiling();
         self.mark_full_dirty();
         Ok(())
     }
@@ -703,6 +733,7 @@ impl Desktop {
         };
         insert_window_z_order(&mut self.windows, win);
 
+        self.maybe_apply_workspace_tiling();
         self.mark_clamped_dirty(bounds);
         self.mark_shell_bars_dirty();
         Ok(id)
@@ -728,6 +759,7 @@ impl Desktop {
         }
 
         let mut win = self.windows.remove(pos);
+        let was_hidden = !win.visible;
         let target_ws = win.workspace;
         let switched_ws = target_ws != self.active_workspace;
         if switched_ws {
@@ -737,6 +769,9 @@ impl Desktop {
         win.active = true;
         let bounds = win.bounds;
         insert_window_z_order(&mut self.windows, win);
+        if was_hidden || switched_ws {
+            self.maybe_apply_workspace_tiling();
+        }
 
         if switched_ws {
             self.mark_full_dirty();
@@ -769,6 +804,7 @@ impl Desktop {
             let nb = next.bounds;
             self.mark_clamped_dirty(nb);
         }
+        self.maybe_apply_workspace_tiling();
         self.mark_shell_bars_dirty();
         Ok(())
     }
@@ -875,6 +911,23 @@ impl Desktop {
         if self.hovered_chrome_btn.is_some_and(|(wid, _)| wid == id) {
             self.hovered_chrome_btn = None;
         }
+        self.m92.window_snaps.retain(|&(wid, _)| wid != id);
+        self.paired_resize_partners.retain(|&wid| wid != id);
+        if self.m92.overview_hover_win == Some(id) {
+            self.m92.overview_hover_win = None;
+        }
+        if self.m92.overview_drag.is_some_and(|d| d.win_id == id) {
+            self.m92.overview_drag = None;
+        }
+        if self.m92.snap_picker_win == Some(id) {
+            self.m92.snap_picker_win = None;
+        }
+        if let Some(ref mut assist) = self.m92.snap_assist {
+            assist.candidates.retain(|&wid| wid != id);
+            if assist.anchor_win == id || assist.candidates.is_empty() {
+                self.m92.snap_assist = None;
+            }
+        }
         self.mark_clamped_dirty(removed.bounds);
 
         let next_bounds = if removed.active {
@@ -893,6 +946,7 @@ impl Desktop {
             self.mark_clamped_dirty(bounds);
         }
 
+        self.maybe_apply_workspace_tiling();
         self.mark_shell_bars_dirty();
         Ok(())
     }
@@ -1020,6 +1074,7 @@ impl Desktop {
         } else if self.active_window_id().is_none() {
             self.windows[pos].active = true;
         }
+        self.maybe_apply_workspace_tiling();
         self.mark_clamped_dirty(bounds);
         self.mark_shell_bars_dirty();
         Ok(())
@@ -1275,36 +1330,44 @@ impl Desktop {
             self.surface.clear(palette.canvas_bg);
         }
 
-        let a11y = self.a11y;
-        let scale_pct = self.scale_pct;
-        let controls_side = self.shell_config.controls_side;
-        let hovered = self.hovered_chrome_btn;
-        let modes: Vec<WindowCornerMode> = self
-            .windows
-            .iter()
-            .map(|w| self.window_corner_mode(w))
-            .collect();
-        for (win, corner_mode) in self.windows.iter().zip(modes) {
-            if win.visible && win.workspace == self.active_workspace {
-                let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
-                render_v5_window_complete(
-                    &mut self.surface,
-                    &mut self.typography,
-                    &mut self.icon_atlas,
-                    &mut self.shadow_cache,
-                    &palette,
-                    win,
-                    corner_mode,
-                    controls_side,
-                    hovered_btn,
-                    a11y,
-                    scale_pct,
-                );
+        if self.m92.active_overlay == ShellOverlayKind::MissionControl {
+            self.render_mission_control();
+            shell_bar::render_shell_bars_for_overview(self);
+        } else {
+            let a11y = self.a11y;
+            let scale_pct = self.scale_pct;
+            let controls_side = self.shell_config.controls_side;
+            let hovered = self.hovered_chrome_btn;
+            let modes: Vec<WindowCornerMode> = self
+                .windows
+                .iter()
+                .map(|w| self.window_corner_mode(w))
+                .collect();
+            for (win, corner_mode) in self.windows.iter().zip(modes) {
+                if win.visible && win.workspace == self.active_workspace {
+                    let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
+                    render_v5_window_complete(
+                        &mut self.surface,
+                        &mut self.typography,
+                        &mut self.icon_atlas,
+                        &mut self.shadow_cache,
+                        &palette,
+                        win,
+                        corner_mode,
+                        controls_side,
+                        hovered_btn,
+                        a11y,
+                        scale_pct,
+                    );
+                }
             }
+            self.render_snap_preview();
+            self.render_snap_assist();
+            self.render_top_snap_bar();
+            shell_bar::render_shell_bars(self);
         }
-        self.render_snap_preview();
-        shell_bar::render_shell_bars(self);
         self.render_notifications();
+        self.render_m92_overlays();
         self.render_alt_tab_switcher();
         self.render_context_menu();
         self.render_tray_popup();
@@ -1408,52 +1471,5 @@ impl Desktop {
 
     fn mark_cursor_dirty(&mut self) {
         self.cursor_only_dirty = true;
-    }
-
-    fn step_alt_tab(&mut self, reverse: bool) -> Option<WindowId> {
-        let len = self.windows.len();
-        if len == 0 {
-            self.alt_tab = None;
-            return None;
-        }
-        if len == 1 {
-            let id = self.windows[0].id;
-            let _ = self.activate_window(id);
-            self.alt_tab = Some(AltTabState {
-                order: vec![id],
-                index: 0,
-                original: Some(id),
-            });
-            self.mark_full_dirty();
-            return Some(id);
-        }
-        if self.alt_tab.is_none() {
-            let order: Vec<WindowId> = self.windows.iter().rev().map(|w| w.id).collect();
-            let original = self.active_window_id();
-            self.alt_tab = Some(AltTabState {
-                order,
-                index: 0,
-                original,
-            });
-        }
-        let target_id = {
-            let sw = self.alt_tab.as_mut()?;
-            // Prune any closed windows from the snapshot.
-            sw.order
-                .retain(|id| self.windows.iter().any(|w| w.id == *id));
-            if sw.order.is_empty() {
-                return None;
-            }
-            let n = sw.order.len();
-            sw.index = if reverse {
-                (sw.index + n - 1) % n
-            } else {
-                (sw.index + 1) % n
-            };
-            sw.order[sw.index]
-        };
-        let _ = self.activate_window(target_id);
-        self.mark_full_dirty();
-        Some(target_id)
     }
 }

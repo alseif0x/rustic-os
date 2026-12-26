@@ -728,6 +728,224 @@ pub(crate) fn cmd_ui_shell(
     Ok(())
 }
 
+const UI_OVERLAY_USAGE: &str = "usage: ui overlay [none|control_center|drawer|overview|snap_picker|clipboard] [tab=perf|ai|inbox|focus] [perf_hud=0|1] [dnd=0|1] [reduced_motion=0|1]";
+const UI_TILING_USAGE: &str = "usage: ui tiling [on|off|toggle]";
+const UI_TELEMETRY_USAGE: &str = "usage: ui telemetry cpu=<0..100> ram=<0..100> [fps=<0..240>] [ssh=0|1] [profile=powersave|balanced|performance]";
+
+fn parse_m92_bool(raw: &str, label: &str) -> Result<bool, String> {
+    if raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("on") {
+        Ok(true)
+    } else if raw == "0" || raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("off") {
+        Ok(false)
+    } else {
+        Err(format!("{label}: invalid boolean '{raw}'"))
+    }
+}
+
+fn find_ci(raw: &str, list: &[&'static str]) -> Option<&'static str> {
+    list.iter()
+        .copied()
+        .find(|cand| raw.eq_ignore_ascii_case(cand))
+}
+
+fn normalize_drawer_tab(raw: &str) -> Option<&'static str> {
+    if raw.eq_ignore_ascii_case("perf") || raw.eq_ignore_ascii_case("performance") {
+        Some("performance")
+    } else if raw.eq_ignore_ascii_case("ai") || raw.eq_ignore_ascii_case("ai_cow") {
+        Some("ai_cow")
+    } else if raw.eq_ignore_ascii_case("inbox") || raw.eq_ignore_ascii_case("notifications") {
+        Some("notifications")
+    } else if raw.eq_ignore_ascii_case("focus") {
+        Some("focus")
+    } else {
+        None
+    }
+}
+
+fn call_ui_action(
+    rbus: &mut impl ShellRBus,
+    action: &str,
+    label: &str,
+    args: Vec<(String, Value)>,
+) -> Result<Value, String> {
+    let req = CallRequest {
+        service: String::from("ui"),
+        action: String::from(action),
+        resource: String::from("service:ui"),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| format!("{label}: {e}"))?;
+    match resp.status {
+        Ok(()) => Ok(resp.payload),
+        Err(err) => Err(format!("{label}: {}", ui_error_detail(&resp, err))),
+    }
+}
+
+/// Dispatches M92 `ui <overlay|tiling|telemetry> ...` subcommands over `RBus`.
+pub(crate) fn cmd_ui_m92(
+    sub: &str,
+    rest: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let line = match sub {
+        "overlay" => cmd_ui_overlay(rest, rbus)?,
+        "tiling" => cmd_ui_tiling(rest, rbus)?,
+        "telemetry" => cmd_ui_telemetry(rest, rbus)?,
+        _ => return Err(format!("ui: unknown subcommand '{sub}'")),
+    };
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
+fn cmd_ui_overlay(rest: &[String], rbus: &mut impl ShellRBus) -> Result<String, String> {
+    const OVERLAYS: &[&str] = &[
+        "none",
+        "control_center",
+        "drawer",
+        "overview",
+        "snap_picker",
+        "clipboard",
+    ];
+    let (mut args, mut saw_overlay) = (Vec::with_capacity(rest.len()), false);
+    for tok in rest {
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "overlay" => {
+                    let ov = find_ci(v, OVERLAYS)
+                        .ok_or_else(|| format!("ui overlay: invalid overlay '{v}'"))?;
+                    saw_overlay = true;
+                    args.push((String::from("overlay"), Value::Str(String::from(ov))));
+                }
+                "tab" => {
+                    let tab = normalize_drawer_tab(v)
+                        .ok_or_else(|| format!("ui overlay: invalid tab '{v}'"))?;
+                    args.push((String::from("tab"), Value::Str(String::from(tab))));
+                }
+                "perf_hud" | "dnd" | "reduced_motion" => {
+                    args.push((
+                        String::from(k),
+                        Value::Bool(parse_m92_bool(v, "ui overlay")?),
+                    ));
+                }
+                _ => return Err(format!("ui overlay: unknown option '{k}'")),
+            }
+        } else if saw_overlay {
+            return Err(String::from(UI_OVERLAY_USAGE));
+        } else {
+            let ov = find_ci(tok, OVERLAYS)
+                .ok_or_else(|| format!("ui overlay: invalid overlay '{tok}'"))?;
+            saw_overlay = true;
+            args.push((String::from("overlay"), Value::Str(String::from(ov))));
+        }
+    }
+    let p = call_ui_action(rbus, "shell_overlay", "ui overlay", args)?;
+    let overlay = p.get("overlay").and_then(Value::as_str).unwrap_or("none");
+    let tab = p
+        .get("tab")
+        .and_then(Value::as_str)
+        .unwrap_or("performance");
+    let flag = |k: &str| u8::from(p.get(k).and_then(Value::as_bool).unwrap_or(false));
+    Ok(format!(
+        "overlay={overlay} tab={tab} tiling={} perf_hud={} dnd={} reduced_motion={}\n",
+        flag("tiling"),
+        flag("perf_hud"),
+        flag("dnd"),
+        flag("reduced_motion"),
+    ))
+}
+
+fn cmd_ui_tiling(rest: &[String], rbus: &mut impl ShellRBus) -> Result<String, String> {
+    let args = match rest {
+        [] => Vec::new(),
+        [mode] => {
+            let canon = find_ci(mode, &["on", "off", "toggle"])
+                .ok_or_else(|| String::from(UI_TILING_USAGE))?;
+            vec![(String::from("mode"), Value::Str(String::from(canon)))]
+        }
+        _ => return Err(String::from(UI_TILING_USAGE)),
+    };
+    let p = call_ui_action(rbus, "tiling", "ui tiling", args)?;
+    let on = p.get("tiling").and_then(Value::as_bool).unwrap_or(false);
+    Ok(format!("tiling={}\n", if on { "on" } else { "off" }))
+}
+
+fn parse_u64_max(raw: &str, max: u64, key: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&n| n <= max)
+        .ok_or_else(|| format!("ui telemetry: invalid {key} '{raw}'"))
+}
+
+fn cmd_ui_telemetry(rest: &[String], rbus: &mut impl ShellRBus) -> Result<String, String> {
+    if rest.is_empty() {
+        return Err(String::from(UI_TELEMETRY_USAGE));
+    }
+    let (mut args, mut has_cpu, mut has_ram) = (Vec::with_capacity(rest.len()), false, false);
+    for tok in rest {
+        let Some((k, v)) = tok.split_once('=') else {
+            return Err(String::from(UI_TELEMETRY_USAGE));
+        };
+        match k {
+            "cpu" => {
+                has_cpu = true;
+                args.push((
+                    String::from("cpu"),
+                    Value::U64(parse_u64_max(v, 100, "cpu")?),
+                ));
+            }
+            "ram" => {
+                has_ram = true;
+                args.push((
+                    String::from("ram"),
+                    Value::U64(parse_u64_max(v, 100, "ram")?),
+                ));
+            }
+            "fps" => args.push((
+                String::from("fps"),
+                Value::U64(parse_u64_max(v, 240, "fps")?),
+            )),
+            "ssh" => args.push((
+                String::from("ssh_active"),
+                Value::Bool(parse_m92_bool(v, "ui telemetry")?),
+            )),
+            "profile" => {
+                let prof = find_ci(v, &["powersave", "balanced", "performance"])
+                    .ok_or_else(|| format!("ui telemetry: invalid profile '{v}'"))?;
+                args.push((
+                    String::from("power_profile"),
+                    Value::Str(String::from(prof)),
+                ));
+            }
+            _ => return Err(format!("ui telemetry: unknown option '{k}'")),
+        }
+    }
+    if !has_cpu || !has_ram {
+        return Err(String::from(UI_TELEMETRY_USAGE));
+    }
+    let p = call_ui_action(rbus, "set_telemetry", "ui telemetry", args)?;
+    let (cpu, ram, fps) = (
+        p.get("cpu").and_then(Value::as_u64).unwrap_or(0),
+        p.get("ram").and_then(Value::as_u64).unwrap_or(0),
+        p.get("fps").and_then(Value::as_u64).unwrap_or(60),
+    );
+    let ssh = u8::from(
+        p.get("ssh_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
+    let prof = p
+        .get("power_profile")
+        .and_then(Value::as_str)
+        .unwrap_or("balanced");
+    Ok(format!(
+        "telemetry cpu={cpu} ram={ram} fps={fps} ssh={ssh} profile={prof}\n"
+    ))
+}
+
 pub(crate) fn write_help(out: &mut Vec<u8>) {
     let text = concat!(
         "Commands:\n",
@@ -1163,3 +1381,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "m92_ui_tests.rs"]
+mod m92_ui_tests;

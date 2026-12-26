@@ -696,6 +696,9 @@ pub(super) enum DragMode {
         start_py: i32,
         active: bool,
     },
+    VolumeSlider {
+        is_drawer: bool,
+    },
 }
 
 /// Lightweight metadata snapshot returned by [`Desktop::list_windows`].
