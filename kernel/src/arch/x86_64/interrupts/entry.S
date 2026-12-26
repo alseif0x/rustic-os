@@ -245,3 +245,4 @@ rustic_msix_table:
     .quad rustic_isr_93
     .quad rustic_isr_94
     .quad rustic_isr_95
+.section .text

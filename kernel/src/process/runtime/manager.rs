@@ -8,6 +8,7 @@ use super::{
 use crate::arch::{
     apic,
     interrupts::{FpuState, Frame, Mask, UserEvent, dispatch as irq_dispatch},
+    iommu,
     memory::Memory,
     msr, pcie,
 };
@@ -317,8 +318,8 @@ impl Manager {
             pcie::disable_msix(memory, &self.mcfg, irq_bdf, cap_off);
             irq_dispatch::reset_msix_slot(vector_slot);
         }
-        for bdf in claimed_bdfs {
-            pcie::set_command_bits(memory, &self.mcfg, bdf, 0, 0x0004);
+        for bdf in &claimed_bdfs {
+            pcie::set_command_bits(memory, &self.mcfg, *bdf, 0, 0x0004);
         }
         for (va_base, pages) in mmio_ranges {
             memory
@@ -327,9 +328,13 @@ impl Manager {
         }
         for (va_base, phys_base, pages) in dma_buffers {
             memory
-                .free_user_dma(&mut process.space, va_base, phys_base, pages)
+                .free_user_dma_for_owner(pid.0, &mut process.space, va_base, phys_base, pages)
                 .map_err(Error::Memory)?;
         }
+        for bdf in claimed_bdfs {
+            iommu::unbind_owner_device(memory, pid.0, bdf.bus, bdf.device, bdf.function);
+        }
+        iommu::release_owner_domain(memory, pid.0);
         // Unmap all shared VMO pages BEFORE `destroy_user` so shared physical
         // frames still mapped by a peer are never prematurely freed.
         let (ranges, freed_frames) = self.vmos.close_owner(pid.0);

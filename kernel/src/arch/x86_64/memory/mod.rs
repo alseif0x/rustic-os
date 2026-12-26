@@ -5,6 +5,9 @@ mod copy;
 mod dma;
 pub(crate) use dma::DmaRegion;
 mod cpu;
+#[allow(unused_imports)]
+pub(crate) use cpu::CpuHardening;
+pub(crate) use cpu::hardening_status;
 mod kheap;
 mod mmio;
 mod physical;
@@ -95,6 +98,14 @@ impl Memory {
         self.layout.hhdm
     }
 
+    pub(crate) fn address_limit_bytes(&self) -> u64 {
+        self.physical.frames.address_limit()
+    }
+
+    pub(crate) fn usable_bytes(&self) -> u64 {
+        self.usable
+    }
+
     /// Allocates one zeroed physical RAM frame (used by Intel VT-d IOMMU SLPT management).
     pub(crate) fn alloc_zeroed_frame(&mut self) -> Result<u64, Error> {
         let phys = self.physical.frames.allocate()?;
@@ -124,7 +135,7 @@ impl Memory {
     }
 
     /// Expands the global kernel heap by `pages` zeroed HHDM-mapped frames
-    /// (up to 8 MiB total across calls). Atomic on frame exhaustion or bounds
+    /// (up to 64 MiB total across calls). Atomic on frame exhaustion or bounds
     /// refusal: on error, every frame acquired by this call is returned.
     pub(crate) fn grow_kernel_heap(&mut self, pages: usize) -> Result<usize, Error> {
         const MAX_CHUNKS: usize =

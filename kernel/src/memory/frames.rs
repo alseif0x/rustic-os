@@ -24,6 +24,61 @@ pub struct FrameAllocator<'a> {
 }
 
 impl<'a> FrameAllocator<'a> {
+    /// Locate the first page-aligned usable range `>= min_base` of at least
+    /// `needed_bytes` that is disjoint from `[exclude_base, exclude_base + exclude_len)`.
+    ///
+    /// Only whole 4 KiB pages contained inside a usable memory-map entry are considered.
+    pub fn find_usable_region(
+        entries: impl Iterator<Item = (u64, u64, bool)>,
+        min_base: u64,
+        needed_bytes: u64,
+        exclude_base: u64,
+        exclude_len: u64,
+    ) -> Option<u64> {
+        if needed_bytes == 0 || !needed_bytes.is_multiple_of(PAGE_SIZE) {
+            return None;
+        }
+        let excl_start = exclude_base & !(PAGE_SIZE - 1);
+        let excl_end = if exclude_len == 0 {
+            excl_start
+        } else {
+            exclude_base
+                .checked_add(exclude_len)?
+                .checked_next_multiple_of(PAGE_SIZE)?
+        };
+        let floor = min_base.checked_next_multiple_of(PAGE_SIZE)?;
+
+        for (base, length, usable) in entries {
+            if !usable || length == 0 {
+                continue;
+            }
+            let Some(raw_end) = base.checked_add(length) else {
+                continue;
+            };
+            let Some(region_start) = base.max(floor).checked_next_multiple_of(PAGE_SIZE) else {
+                continue;
+            };
+            let region_end = raw_end & !(PAGE_SIZE - 1);
+            if region_start >= region_end {
+                continue;
+            }
+            if excl_start == excl_end || region_end <= excl_start || region_start >= excl_end {
+                if region_end - region_start >= needed_bytes {
+                    return Some(region_start);
+                }
+                continue;
+            }
+            // Entry overlaps the excluded interval: try the disjoint prefix, then suffix.
+            if excl_start > region_start && excl_start - region_start >= needed_bytes {
+                return Some(region_start);
+            }
+            if region_end > excl_end && region_end - excl_end >= needed_bytes {
+                return Some(excl_end);
+            }
+        }
+        None
+    }
+
     pub fn new(managed: &'a mut [u64], allocated: &'a mut [u64]) -> Result<Self, FrameError> {
         if managed.is_empty() || managed.len() != allocated.len() {
             return Err(FrameError::InvalidStorage);
@@ -49,7 +104,9 @@ impl<'a> FrameAllocator<'a> {
             return Err(FrameError::InUse);
         }
         validate_map(entries.clone()).map_err(|_| FrameError::InvalidMap)?;
-        let limit = self.managed.len() as u64 * 64 * PAGE_SIZE;
+        let limit = (self.managed.len() as u64)
+            .checked_mul(64 * PAGE_SIZE)
+            .ok_or(FrameError::AddressLimit)?;
         for (start, length, usable) in entries.clone() {
             if usable && start.checked_add(length).is_none_or(|end| end > limit) {
                 return Err(FrameError::AddressLimit);
@@ -61,10 +118,45 @@ impl<'a> FrameAllocator<'a> {
             }
             let first = start.div_ceil(PAGE_SIZE);
             let end = (start + length) / PAGE_SIZE;
-            for frame in first..end {
-                self.managed[frame as usize / 64] |= 1 << (frame % 64);
-                self.free += 1;
-                self.total += 1;
+            if first >= end {
+                continue;
+            }
+            let first_word = (first / 64) as usize;
+            let last_word = ((end - 1) / 64) as usize;
+            if first_word == last_word {
+                let count = (end - first) as u32;
+                let mask = if count == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << count) - 1) << (first % 64)
+                };
+                self.managed[first_word] |= mask;
+                self.free += count as usize;
+                self.total += count as usize;
+            } else {
+                let lead_off = (first % 64) as u32;
+                let lead_mask = u64::MAX << lead_off;
+                let lead_bits = (64 - lead_off) as usize;
+                self.managed[first_word] |= lead_mask;
+                self.free += lead_bits;
+                self.total += lead_bits;
+
+                for word in &mut self.managed[(first_word + 1)..last_word] {
+                    *word |= u64::MAX;
+                }
+                let mid_bits = (last_word - first_word - 1) * 64;
+                self.free += mid_bits;
+                self.total += mid_bits;
+
+                let trail_bits = ((end - 1) % 64 + 1) as u32;
+                let trail_mask = if trail_bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << trail_bits) - 1
+                };
+                self.managed[last_word] |= trail_mask;
+                self.free += trail_bits as usize;
+                self.total += trail_bits as usize;
             }
         }
         Ok(())
@@ -142,21 +234,34 @@ impl<'a> FrameAllocator<'a> {
         if count == 0 || count > maximum || maximum > 128 {
             return Err(FrameError::InvalidRange);
         }
-        let mut run = 0;
-        for frame in 0..self.managed.len() * 64 {
-            let mask = 1u64 << (frame % 64);
-            if self.managed[frame / 64] & !self.allocated[frame / 64] & mask != 0 {
-                run += 1;
-                if run == count {
-                    let first = frame + 1 - count;
-                    for owned in first..=frame {
-                        self.allocated[owned / 64] |= 1 << (owned % 64);
-                    }
-                    self.free -= count;
-                    return Ok(first as u64 * PAGE_SIZE);
-                }
-            } else {
+        let mut run = 0usize;
+        let words = self.managed.len();
+        for word_idx in 0..words {
+            let available = self.managed[word_idx] & !self.allocated[word_idx];
+            if available == 0 {
                 run = 0;
+                continue;
+            }
+            if available == u64::MAX && run + 64 < count {
+                run += 64;
+                continue;
+            }
+            let base_frame = word_idx * 64;
+            for bit in 0..64 {
+                if available & (1u64 << bit) != 0 {
+                    run += 1;
+                    if run == count {
+                        let frame = base_frame + bit;
+                        let first = frame + 1 - count;
+                        for owned in first..=frame {
+                            self.allocated[owned / 64] |= 1 << (owned % 64);
+                        }
+                        self.free -= count;
+                        return Ok(first as u64 * PAGE_SIZE);
+                    }
+                } else {
+                    run = 0;
+                }
             }
         }
         Err(FrameError::Exhausted)

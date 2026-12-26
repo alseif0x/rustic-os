@@ -260,6 +260,7 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
     let mut mcfg = None;
     let mut fadt = None;
     let mut dmar = None;
+    let mut ivrs = None;
     let mut ecdt = None;
     let mut aml_power = acpi::AmlPowerSummary::default();
     for addr in sdt_addresses {
@@ -290,6 +291,12 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
             && let Ok(parsed) = acpi::parse_dmar(&table)
         {
             dmar = Some(parsed);
+        } else if header.signature == *b"IVRS"
+            && ivrs.is_none()
+            && let Ok(table) = read_acpi_table(memory, addr)
+            && let Ok(parsed) = acpi::parse_ivrs(&table)
+        {
+            ivrs = Some(parsed);
         } else if header.signature == *b"ECDT"
             && ecdt.is_none()
             && let Ok(table) = read_acpi_table(memory, addr)
@@ -335,6 +342,9 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
     if let Some(parsed_dmar) = dmar {
         let _ = arch::iommu::initialize(memory, &parsed_dmar);
     }
+    if let Some(parsed_ivrs) = ivrs {
+        arch::iommu::record_ivrs_units(parsed_ivrs.ivhd_units.len() as u64);
+    }
 
     (madt, mcfg.unwrap_or_default())
 }
@@ -373,10 +383,13 @@ fn verify_platform(memory: &mut Memory) {
     );
 
     let (acpi_pm1a, acpi_s5, acpi_reset) = arch::power::status();
+    let cpu_hardening = arch::memory::hardening_status();
+    let fpu_caps = arch::fpu::caps();
+    let phys_gib = memory.address_limit_bytes().div_ceil(1 << 30);
     if let Some(mut serial) = Serial::take() {
         let _ = writeln!(
             serial,
-            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 x2apic={} ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={} iommu_units={} iommu_te={}",
+            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 x2apic={} ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={} iommu_units={} iommu_te={} smep={} smap={} umip={} xsave={} avx={} phys_gib={} vtd_units={} ivrs={}",
             u8::from(smp_report.verified),
             smp_report.total_cpus,
             smp_report.online,
@@ -393,6 +406,14 @@ fn verify_platform(memory: &mut Memory) {
             u8::from(acpi_reset),
             iommu_status.units,
             u8::from(iommu_status.enabled),
+            u8::from(cpu_hardening.smep),
+            u8::from(cpu_hardening.smap),
+            u8::from(cpu_hardening.umip),
+            u8::from(fpu_caps.xsave),
+            u8::from(fpu_caps.avx),
+            phys_gib,
+            iommu_status.active_units,
+            iommu_status.ivrs_units,
         );
         serial.flush();
     }

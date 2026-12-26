@@ -8,7 +8,7 @@ use crate::arch::memory::Memory;
 use rustic_abi::memory as abi;
 use rustic_abi::runtime::Error;
 use rustic_kernel::{
-    memory::vmo::{MAX_PROC_MEMORY_PAGES, VmoTable},
+    memory::vmo::{MemoryQuotas, VmoTable},
     process::heap,
 };
 
@@ -51,13 +51,14 @@ fn map(
     if !abi::flags_valid(flags) {
         return Err(Error::Invalid);
     }
+    let quotas = MemoryQuotas::for_ram_bytes(memory.usable_bytes());
     let combined = process
         .heap
         .used()
         .checked_add(pages)
         .and_then(|n| n.checked_add(vmos.owner_vmo_pages(owner)))
         .ok_or(Error::Full)?;
-    if combined > MAX_PROC_MEMORY_PAGES {
+    if combined > quotas.max_proc_memory_pages {
         return Err(Error::Full);
     }
     let requested = (address != 0).then_some(address);

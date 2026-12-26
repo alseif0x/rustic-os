@@ -15,7 +15,14 @@ use limine::{mp::Cpu, response::MpResponse};
 
 const CR0_WP: u64 = 1 << 16;
 const CR4_PGE: u64 = 1 << 7;
+const CR4_UMIP: u64 = 1 << 11;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
 const EFER_NXE: u64 = 1 << 11;
+
+const CPUID_7_EBX_SMEP: u32 = 1 << 7;
+const CPUID_7_EBX_SMAP: u32 = 1 << 20;
+const CPUID_7_ECX_UMIP: u32 = 1 << 2;
 
 const AP_WORK_ITERS: u64 = 1_024;
 const WAIT_TICKS: u64 = 200;
@@ -316,20 +323,48 @@ pub(crate) fn handle_tlb_shootdown_ipi() {
     }
 }
 
-/// Enable `EFER.NXE`, `CR0.WP`, and clear `CR4.PGE` on an AP before switching
-/// to the BSP's owned kernel page tables (which set NX on non-code pages).
+/// Enable `EFER.NXE`, `CR0.WP`, clear `CR4.PGE`, and mirror BSP CPU hardening
+/// (`CR4.SMEP`, `CR4.SMAP`, `CR4.UMIP`) on an AP before switching to the BSP's
+/// owned kernel page tables (which set NX on non-code pages).
 ///
 /// # Safety
 /// Calling AP executes at ring 0 with IF=0; BSP already validated CPU NX support.
 unsafe fn configure_ap_paging_protection() {
+    let bsp = super::memory::hardening_status();
+    let (ap_smep, ap_smap, ap_umip) = if core::arch::x86_64::__cpuid(0).eax >= 7 {
+        let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
+        (
+            bsp.smep && (leaf7.ebx & CPUID_7_EBX_SMEP) != 0,
+            bsp.smap && (leaf7.ebx & CPUID_7_EBX_SMAP) != 0,
+            bsp.umip && (leaf7.ecx & CPUID_7_ECX_UMIP) != 0,
+        )
+    } else {
+        (false, false, false)
+    };
+    let mut cr4_hardening = 0u64;
+    if ap_smep {
+        cr4_hardening |= CR4_SMEP;
+    }
+    if ap_smap {
+        cr4_hardening |= CR4_SMAP;
+    }
+    if ap_umip {
+        cr4_hardening |= CR4_UMIP;
+    }
     let cr4: u64;
     let cr0: u64;
     // SAFETY: Ring-0 AP startup with IF=0. BSP already confirmed NX support and
     // 4-level non-PCID paging; enabling EFER.NXE before loading `KERNEL_CR3`
     // ensures NX bits in the shared kernel page tables never cause RSVD #PF.
+    // Supported SMEP/SMAP/UMIP bits were confirmed on both BSP and this AP.
     unsafe {
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        core::arch::asm!("mov cr4, {}", in(reg) (cr4 & !CR4_PGE), options(nostack));
+        let next_cr4 = (cr4 & !CR4_PGE) | cr4_hardening;
+        core::arch::asm!("mov cr4, {}", in(reg) next_cr4, options(nostack));
+        if ap_smap {
+            // Ensure RFLAGS.AC is cleared so SMAP enforcement is active immediately.
+            core::arch::asm!("clac", options(nomem, nostack));
+        }
         let efer = msr::read(msr::IA32_EFER);
         msr::write(msr::IA32_EFER, efer | EFER_NXE);
         core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
