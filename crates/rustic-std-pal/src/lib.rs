@@ -20,7 +20,9 @@ pub mod sync;
 pub mod thread;
 pub mod time;
 
-/// PAL contract version matching `targets/x86_64-unknown-rustic.json` (v2 adds `process`).
-pub const PAL_ABI_VERSION: u32 = 2;
+pub use rustic_std::{collections, env};
+
+/// PAL contract version matching `targets/x86_64-unknown-rustic.json` (v3 adds `collections` & `env`).
+pub const PAL_ABI_VERSION: u32 = 3;
 /// Canonical target triple supported by this PAL.
 pub const TARGET_TRIPLE: &str = "x86_64-unknown-rustic";

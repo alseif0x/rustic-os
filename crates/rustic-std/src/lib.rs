@@ -10,6 +10,8 @@
 
 extern crate alloc;
 
+pub mod collections;
+pub mod env;
 pub mod fs;
 pub mod io;
 pub mod net;
@@ -25,3 +27,21 @@ pub use alloc::{
     vec,
     vec::Vec,
 };
+
+/// Writes `s` to the RusticOS Ring-3 console (no-op on host unit tests).
+pub fn console_print(s: &str) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let _ = rustic_sdk::runtime::console_write(s.as_bytes());
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _ = s;
+    }
+}
+
+/// Writes `s` followed by a newline to the RusticOS Ring-3 console (no-op on host unit tests).
+pub fn console_println(s: &str) {
+    console_print(s);
+    console_print("\n");
+}

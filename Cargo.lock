@@ -431,6 +431,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-std-smoke"
+version = "3.0.0"
+dependencies = [
+ "rustic-sdk",
+ "rustic-std",
+ "rustic-std-pal",
+]
+
+[[package]]
 name = "rustic-store"
 version = "3.0.0"
 dependencies = [

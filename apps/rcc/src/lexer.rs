@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! C lexer & lightweight `#define`/`#include` preprocessor for RusticOS `rcc` (`M73`).
+//! C lexer & lightweight `#define`/`#include` fallback preprocessor for RusticOS `rcc` v2 (`M82`).
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
@@ -7,6 +7,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 pub enum TokenKind {
     Ident(String),
     IntLit(i64),
+    CharLit(i64),
     StrLit(Vec<u8>),
     // Keywords
     KwInt,
@@ -14,6 +15,8 @@ pub enum TokenKind {
     KwVoid,
     KwChar,
     KwConst,
+    KwStruct,
+    KwSizeof,
     KwReturn,
     KwIf,
     KwElse,
@@ -26,10 +29,18 @@ pub enum TokenKind {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Semi,
+    Dot,
+    Arrow,
+    Question,
+    Colon,
     Plus,
     Minus,
+    PlusPlus,
+    MinusMinus,
     Star,
     Slash,
     Percent,
@@ -189,7 +200,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             }
             i += 1;
             tokens.push(Token {
-                kind: TokenKind::IntLit(i64::from(ch)),
+                kind: TokenKind::CharLit(i64::from(ch)),
                 line: start_line,
             });
             continue;
@@ -232,6 +243,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 "void" => TokenKind::KwVoid,
                 "char" => TokenKind::KwChar,
                 "const" => TokenKind::KwConst,
+                "struct" => TokenKind::KwStruct,
+                "sizeof" => TokenKind::KwSizeof,
                 "return" => TokenKind::KwReturn,
                 "if" => TokenKind::KwIf,
                 "else" => TokenKind::KwElse,
@@ -264,6 +277,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             (b'+', Some(b'=')) => Some(TokenKind::PlusEq),
             (b'-', Some(b'=')) => Some(TokenKind::MinusEq),
             (b'*', Some(b'=')) => Some(TokenKind::StarEq),
+            (b'-', Some(b'>')) => Some(TokenKind::Arrow),
+            (b'+', Some(b'+')) => Some(TokenKind::PlusPlus),
+            (b'-', Some(b'-')) => Some(TokenKind::MinusMinus),
             _ => None,
         };
         if let Some(kind) = two {
@@ -277,8 +293,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             b')' => TokenKind::RParen,
             b'{' => TokenKind::LBrace,
             b'}' => TokenKind::RBrace,
+            b'[' => TokenKind::LBracket,
+            b']' => TokenKind::RBracket,
             b',' => TokenKind::Comma,
             b';' => TokenKind::Semi,
+            b'.' => TokenKind::Dot,
+            b'?' => TokenKind::Question,
+            b':' => TokenKind::Colon,
             b'+' => TokenKind::Plus,
             b'-' => TokenKind::Minus,
             b'*' => TokenKind::Star,
