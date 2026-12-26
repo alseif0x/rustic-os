@@ -12,8 +12,8 @@ use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
 use super::shell_bar_draw::{
-    draw_app_tiles, draw_centered_icon, draw_clock_pill, draw_glass_surface, draw_tray_icons,
-    draw_ws_dots, render_dock_tooltip,
+    draw_app_tiles, draw_centered_icon, draw_clock_pill, draw_glass_surface, draw_tiling_pill,
+    draw_tray_icons, draw_ws_dots, render_dock_tooltip,
 };
 use super::shell_theme::{ShellLayoutMode, TopBarMode, dp};
 use super::{
@@ -243,6 +243,7 @@ struct TopBarLayout {
     overview: Rect,
     title_rect: Rect,
     ws_dots: [Rect; 4],
+    tiling_pill: Rect,
     clock: Rect,
     tray: [Rect; TRAY_COUNT],
     compact_clock: bool,
@@ -300,7 +301,10 @@ fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
         ov_s,
     );
     let ws_w = dp(18, s) + dp(10, s) * 3 + dp(4, s) * 3;
-    let min_left = overview.right() + gap + ws_w as i32 + gap;
+    let tiling_on = desktop.workspace_tiling_enabled();
+    let tiling_w = if tiling_on { dp(58, s) } else { 0 };
+    let tiling_extra = if tiling_on { tiling_w as i32 + gap } else { 0 };
+    let min_left = overview.right() + gap + ws_w as i32 + tiling_extra + gap;
     let clk_w =
         dp(if compact_clock { 64 } else { 118 }, s).min((right_lim - min_left).max(0) as u32);
     let clk_x = (bar.x + (bar.w.saturating_sub(clk_w) / 2) as i32)
@@ -318,7 +322,7 @@ fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
         clock.x - gap
     };
     let title_x = overview.right() + gap;
-    let max_tw = (left_lim - title_x - ws_w as i32 - gap * 2).max(0) as u32;
+    let max_tw = (left_lim - title_x - ws_w as i32 - tiling_extra - gap * 2).max(0) as u32;
     let font_px = dp(13, s).min(bar.h.saturating_sub(6).max(8));
     let (mw, _) = desktop.typography.measure_text_weighted(
         FontFamily::Sans,
@@ -333,13 +337,27 @@ fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
     } else {
         title_x
     };
-    let (ws_dots, _) = compute_ws_dots(ws_x, bar.y, bar.h, desktop.active_workspace, s);
+    let (ws_dots, ws_end) = compute_ws_dots(ws_x, bar.y, bar.h, desktop.active_workspace, s);
+    let tiling_pill = if tiling_on {
+        let tx = ws_end + gap;
+        let avail = (left_lim - tx).max(0) as u32;
+        let pw = tiling_w.min(avail);
+        let ph = dp(20, s).min(bar.h.saturating_sub(4).max(1));
+        if pw >= dp(24, s) {
+            Rect::new(tx, bar.y + (bar.h.saturating_sub(ph) / 2) as i32, pw, ph)
+        } else {
+            Rect::default()
+        }
+    } else {
+        Rect::default()
+    };
     Some(TopBarLayout {
         bar,
         docked: top_bar_is_docked(desktop),
         overview,
         title_rect,
         ws_dots,
+        tiling_pill,
         clock,
         tray,
         compact_clock,
@@ -636,6 +654,13 @@ impl Desktop {
         (!r.is_empty()).then_some(r)
     }
 
+    /// Returns the clickable copper `[Tiling]` pill rectangle in the Top Bar when per-workspace
+    /// Auto-Tiling is enabled on the active workspace.
+    pub fn top_bar_tiling_pill_rect(&self) -> Option<Rect> {
+        let r = compute_top_bar_layout(self)?.tiling_pill;
+        (!r.is_empty()).then_some(r)
+    }
+
     pub fn taskbar_pill_rect(&self, id: WindowId) -> Option<Rect> {
         let win = self.window(id)?;
         if win.workspace != self.active_workspace
@@ -663,6 +688,13 @@ pub(super) fn render_shell_bars(desktop: &mut Desktop) {
     }
 }
 
+pub(super) fn render_shell_bars_for_overview(desktop: &mut Desktop) {
+    match desktop.shell_config.layout_mode {
+        ShellLayoutMode::FloatingDock => render_top_bar(desktop),
+        ShellLayoutMode::FullTaskbar => render_full_taskbar(desktop),
+    }
+}
+
 /// Renders the Aurora Forge v5 Adaptive Frosted Glass Top Bar (`FloatingDock` mode).
 pub fn render_top_bar(desktop: &mut Desktop) {
     let Some(layout) = compute_top_bar_layout(desktop) else {
@@ -677,6 +709,16 @@ pub fn render_top_bar(desktop: &mut Desktop) {
     };
     let shadow = (!layout.docked).then_some(ShadowElevation::Floating);
     draw_glass_surface(desktop, layout.bar, radii, shadow, &pal);
+    if desktop.m92.active_overlay == super::ShellOverlayKind::MissionControl {
+        let clip = desktop.surface.bounds();
+        crate::draw::fill_rounded_rect_clipped(
+            &mut desktop.surface,
+            layout.overview,
+            dp(6, s),
+            pal.accent_subtle,
+            clip,
+        );
+    }
     draw_centered_icon(
         desktop,
         layout.overview,
@@ -706,6 +748,7 @@ pub fn render_top_bar(desktop: &mut Desktop) {
         );
     }
     draw_ws_dots(desktop, layout.ws_dots, &pal, s);
+    draw_tiling_pill(desktop, layout.tiling_pill, &pal, s);
     draw_clock_pill(desktop, layout.clock, layout.compact_clock, &pal, s);
     draw_tray_icons(desktop, layout.tray, &pal, s);
 }

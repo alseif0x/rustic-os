@@ -20,7 +20,10 @@ use super::shell_bar::{
     DOCK_PINNED_APPS, DockTiles, FloatingDockLayout, TRAY_COUNT, pinned_index_for_window,
 };
 use super::shell_theme::{ShellPalette, dp};
-use super::{Desktop, PowerStatus, TrayPopup, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WindowChrome};
+use super::{
+    Desktop, PowerStatus, ShellOverlayKind, TrayPopup, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY,
+    WindowChrome,
+};
 
 pub(super) fn draw_centered_icon(
     desktop: &mut Desktop,
@@ -111,6 +114,52 @@ pub(super) fn draw_ws_dots(desktop: &mut Desktop, dots: [Rect; 4], palette: &She
     }
 }
 
+pub(super) fn draw_tiling_pill(desktop: &mut Desktop, rect: Rect, palette: &ShellPalette, s: u32) {
+    if rect.is_empty() {
+        return;
+    }
+    let clip = desktop.surface.bounds();
+    let r = (rect.h / 2).max(dp(6, s));
+    let hov = rect.contains_point(desktop.pointer.x, desktop.pointer.y);
+    let bg = if hov {
+        palette.accent
+    } else {
+        palette.accent_subtle
+    };
+    let fg = if hov { Color::WHITE } else { palette.accent };
+    fill_rounded_rect_clipped(&mut desktop.surface, rect, r, bg, clip);
+    stroke_rounded_rect(&mut desktop.surface, rect, r, 1, palette.accent, clip);
+    let icon_sz = dp(12, s);
+    let ix = rect.x + dp(5, s) as i32;
+    draw_centered_icon(
+        desktop,
+        Rect::new(ix, rect.y, icon_sz, rect.h),
+        IconId::Tiling,
+        icon_sz,
+        fg,
+    );
+    let tx = ix + (icon_sz + dp(3, s)) as i32;
+    let tw = rect.right().saturating_sub(tx + dp(4, s) as i32).max(0) as u32;
+    if tw >= 8 {
+        let px = dp(10, s).min(rect.h.saturating_sub(4).max(8));
+        let ty = rect.y
+            + desktop
+                .typography
+                .vertical_center_y(FontFamily::Sans, px, 0, rect.h) as i32;
+        let _ = desktop.typography.draw_text_weighted(
+            &mut desktop.surface,
+            FontFamily::Sans,
+            FontWeight::Bold,
+            px,
+            tx,
+            ty,
+            "Tiling",
+            fg,
+            Some(Rect::new(tx, rect.y, tw, rect.h)),
+        );
+    }
+}
+
 fn draw_battery_icon(
     desktop: &mut Desktop,
     rect: Rect,
@@ -190,9 +239,13 @@ pub(super) fn draw_tray_icons(
             continue;
         }
         let open_vol = idx == 2 && desktop.tray_popup == Some(TrayPopup::Volume);
+        let open_cc = idx == 4 && desktop.m92.active_overlay == ShellOverlayKind::ControlCenter;
+        let open_qam =
+            idx == 5 && desktop.m92.active_overlay == ShellOverlayKind::QuickAccessDrawer;
+        let is_open = open_vol || open_cc || open_qam;
         let hovered = rect.contains_point(desktop.pointer.x, desktop.pointer.y);
-        if open_vol || hovered {
-            let bg = if open_vol {
+        if is_open || hovered {
+            let bg = if is_open {
                 pal.accent_subtle
             } else {
                 pal.capsule_hover
@@ -211,7 +264,7 @@ pub(super) fn draw_tray_icons(
             4 => IconId::Sliders,
             _ => IconId::MoreDots,
         };
-        let fg = if open_vol {
+        let fg = if is_open {
             pal.accent
         } else if idx == 0 || hovered {
             pal.text_primary
