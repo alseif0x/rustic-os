@@ -68,6 +68,14 @@ pub const NODE_DISPLAY_LABEL: u64 = 66;
 pub const NODE_BTN_DISP_1024: u64 = 67;
 pub const NODE_BTN_DISP_1280: u64 = 68;
 pub const NODE_BTN_DISP_1920: u64 = 69;
+pub const NODE_TAB_WIFI: u64 = 70;
+pub const NODE_BTN_WIFI_SCAN: u64 = 71;
+pub const NODE_BTN_WIFI_DISCONNECT: u64 = 72;
+pub const NODE_WIFI_SSID_INPUT: u64 = 73;
+pub const NODE_WIFI_PASS_INPUT: u64 = 74;
+pub const NODE_BTN_WIFI_CONNECT: u64 = 75;
+pub const NODE_WIFI_ROW_BASE: u64 = 80;
+pub const MAX_VISIBLE_WIFI_APS: usize = 5;
 pub const MAX_VISIBLE_NET_RULES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +83,16 @@ pub enum SettingsTab {
     General,
     Users,
     Network,
+    Wifi,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiApRow {
+    pub ssid: String,
+    pub bssid: String,
+    pub channel: u64,
+    pub rssi_dbm: String,
+    pub security: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +105,7 @@ pub struct UserAccount {
 mod actions;
 mod scene;
 mod scene_tabs;
+mod scene_wifi;
 #[cfg(test)]
 mod tests;
 
@@ -94,7 +113,7 @@ use actions::{
     add_net_rule, apply_static_net, clear_net_rules, create_user, delete_selected_user, eject_usb,
     lock_vault, logout_session, play_test_tone, renew_dhcp_net, set_display_mode, set_keymap,
     set_net_profile, set_theme, set_timezone, set_volume, sync_ntp_clock, unlock_vault,
-    update_password,
+    update_password, wifi_connect, wifi_disconnect, wifi_scan,
 };
 pub use scene::build_scene;
 
@@ -195,6 +214,22 @@ pub struct SettingsState {
     pub display_backend: String,
     pub display_virgl: bool,
     pub display_vsync_hz: u64,
+    pub wifi_vtx: bool,
+    pub wifi_ept: bool,
+    pub wifi_vtd: bool,
+    pub wifi_vm_running: bool,
+    pub wifi_bt: bool,
+    pub wifi_guest_exits: u64,
+    pub wifi_backend: String,
+    pub wifi_pci: String,
+    pub wifi_guest_log: String,
+    pub wifi_connected: bool,
+    pub wifi_ssid: String,
+    pub wifi_security: String,
+    pub wifi_rssi: String,
+    pub wifi_aps: Vec<WifiApRow>,
+    pub wifi_ssid_input: String,
+    pub wifi_pass_input: String,
     pub focused_input: u64,
     pub status_line: String,
 }
@@ -250,6 +285,22 @@ impl Default for SettingsState {
             display_backend: String::from("gop"),
             display_virgl: false,
             display_vsync_hz: 60,
+            wifi_vtx: false,
+            wifi_ept: false,
+            wifi_vtd: false,
+            wifi_vm_running: false,
+            wifi_bt: false,
+            wifi_guest_exits: 0,
+            wifi_backend: String::from("standby"),
+            wifi_pci: String::from("none"),
+            wifi_guest_log: String::new(),
+            wifi_connected: false,
+            wifi_ssid: String::new(),
+            wifi_security: String::from("none"),
+            wifi_rssi: String::from("0"),
+            wifi_aps: Vec::new(),
+            wifi_ssid_input: String::new(),
+            wifi_pass_input: String::new(),
             focused_input: NODE_VAULT_INPUT,
             status_line: String::from("Ready"),
         }
@@ -356,6 +407,107 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             .unwrap_or(false);
     }
     refresh_network(bus, state);
+    refresh_wifi(bus, state);
+}
+
+pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if let Ok(resp) = bus.call(&rbus_req("net", "wifi_status", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        state.wifi_vtx = resp
+            .payload
+            .get("vtx_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_ept = resp
+            .payload
+            .get("ept_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_vtd = resp
+            .payload
+            .get("vtd_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_vm_running = resp
+            .payload
+            .get("vm_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_bt = resp
+            .payload
+            .get("bt_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_guest_exits = resp
+            .payload
+            .get("guest_exits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(s) = resp.payload.get("backend").and_then(Value::as_str) {
+            state.wifi_backend = String::from(s);
+        }
+        if let Some(s) = resp.payload.get("pci_device").and_then(Value::as_str) {
+            state.wifi_pci = String::from(s);
+        }
+        if let Some(s) = resp.payload.get("guest_log").and_then(Value::as_str) {
+            state.wifi_guest_log = String::from(s);
+        }
+        state.wifi_connected = resp
+            .payload
+            .get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_ssid = resp
+            .payload
+            .get("ssid")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_default();
+        state.wifi_security = resp
+            .payload
+            .get("security")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| String::from("none"));
+        state.wifi_rssi = resp
+            .payload
+            .get("rssi_dbm")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| String::from("0"));
+    }
+    if let Ok(resp) = bus.call(&rbus_req("net", "wifi_scan", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        let mut aps = Vec::new();
+        if let Some(Value::List(items)) = resp.payload.get("networks") {
+            for item in items {
+                if let Some(ssid) = item.get("ssid").and_then(Value::as_str) {
+                    aps.push(WifiApRow {
+                        ssid: String::from(ssid),
+                        bssid: item
+                            .get("bssid")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_default(),
+                        channel: item.get("channel").and_then(Value::as_u64).unwrap_or(1),
+                        rssi_dbm: item
+                            .get("rssi_dbm")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| String::from("-60")),
+                        security: item
+                            .get("security")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| String::from("WPA3-SAE")),
+                    });
+                }
+            }
+        }
+        state.wifi_aps = aps;
+    }
 }
 
 pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
@@ -658,6 +810,47 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     state.active_tab = SettingsTab::Network;
                     state.focused_input = NODE_NET_HOST_INPUT;
                     refresh_network(bus, &mut state);
+                }
+                (NODE_TAB_WIFI, "click") => {
+                    state.active_tab = SettingsTab::Wifi;
+                    state.focused_input = NODE_WIFI_SSID_INPUT;
+                    refresh_wifi(bus, &mut state);
+                }
+                (NODE_BTN_WIFI_SCAN, "click") => wifi_scan(bus, &mut state),
+                (NODE_BTN_WIFI_DISCONNECT, "click") => wifi_disconnect(bus, &mut state),
+                (NODE_WIFI_SSID_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_WIFI_SSID_INPUT;
+                }
+                (NODE_WIFI_SSID_INPUT, "set_value") => {
+                    state.focused_input = NODE_WIFI_SSID_INPUT;
+                    state.wifi_ssid_input = String::from(arg);
+                }
+                (NODE_WIFI_SSID_INPUT, "submit") => {
+                    state.focused_input = NODE_WIFI_PASS_INPUT;
+                }
+                (NODE_WIFI_PASS_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_WIFI_PASS_INPUT;
+                }
+                (NODE_WIFI_PASS_INPUT, "set_value") => {
+                    state.focused_input = NODE_WIFI_PASS_INPUT;
+                    state.wifi_pass_input = String::from(arg);
+                }
+                (NODE_WIFI_PASS_INPUT, "submit") | (NODE_BTN_WIFI_CONNECT, "click") => {
+                    wifi_connect(bus, &mut state);
+                }
+                (id, "click")
+                    if (NODE_WIFI_ROW_BASE..NODE_WIFI_ROW_BASE + MAX_VISIBLE_WIFI_APS as u64)
+                        .contains(&id) =>
+                {
+                    let idx = (id - NODE_WIFI_ROW_BASE) as usize;
+                    if let Some(ap) = state.wifi_aps.get(idx) {
+                        state.wifi_ssid_input = ap.ssid.clone();
+                        state.focused_input = NODE_WIFI_PASS_INPUT;
+                        state.status_line = format!(
+                            "Selected Wi-Fi '{}' ({}, Ch {}, {} dBm)",
+                            ap.ssid, ap.security, ap.channel, ap.rssi_dbm
+                        );
+                    }
                 }
                 (NODE_BTN_NET_OFFLINE, "click") => set_net_profile(bus, &mut state, "offline"),
                 (NODE_BTN_NET_STRICT, "click") => set_net_profile(bus, &mut state, "strict"),

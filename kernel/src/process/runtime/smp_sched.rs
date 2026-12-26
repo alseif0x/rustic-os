@@ -552,7 +552,7 @@ fn needs_self_quiesce(vector: u64, sysno: u64) -> bool {
         32..=47 | 64..=95 | 251 | 252 => false,
         128 => matches!(
             sysno,
-            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49
+            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49 | 52..=57
         ),
         _ => true,
     }
@@ -579,8 +579,22 @@ fn peek_control_target(
         .copy_from_user(&process.space, address, &mut bytes)
         .ok()?;
     let words = rustic_abi::runtime::decode(&bytes).ok()?;
-    if words[0] == rustic_abi::runtime::KILL || words[0] == rustic_abi::runtime::REAP {
-        table.slot(Pid(words[1])).ok()
+    if words[0] == rustic_abi::runtime::KILL {
+        let slot = table.slot(Pid(words[1])).ok()?;
+        processes[slot]
+            .as_ref()
+            .is_some_and(|p| p.running_threads > 0)
+            .then_some(slot)
+    } else if words[0] == rustic_abi::runtime::REAP {
+        let pid = Pid(words[1]);
+        if !matches!(table.state(pid), Ok(State::Exited(_))) {
+            return None;
+        }
+        let slot = table.slot(pid).ok()?;
+        processes[slot]
+            .as_ref()
+            .is_some_and(|p| p.running_threads > 0)
+            .then_some(slot)
     } else {
         None
     }
@@ -995,20 +1009,21 @@ fn dispatch_fine_syscall(
             ))
         }
         44..=45 => syscall::time::dispatch(sysno, process),
-        52..=56 => {
+        52..=57 => {
             let _vmo = VMO_LOCK.lock();
             let _hw = HW_LOCK.lock();
             let _mem = MEM_LOCK.lock();
-            // SAFETY: Locks `1, 3, 4, 5` held in strict ascending order (`process`, `vmos`, `vms`, `memory`).
-            let (vmos, vms, memory) = unsafe {
+            // SAFETY: Locks `1, 3, 4, 5` held in strict ascending order (`process`, `vmos`, `hw`, `vms`, `memory`).
+            let (vmos, hw, vms, memory) = unsafe {
                 (
                     &mut (*ctx.manager).vmos,
+                    &(*ctx.manager).hw,
                     &mut (*ctx.manager).vms,
                     &mut *ctx.memory,
                 )
             };
             Action::Return(syscall::vm::dispatch(
-                sysno, process, owner, vmos, vms, memory,
+                sysno, process, owner, vmos, hw, vms, memory,
             ))
         }
         _ => Action::Return(core_abi::NOT_SUPPORTED),

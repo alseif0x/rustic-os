@@ -14,6 +14,8 @@ struct MockSettingsBus {
     users: Vec<(String, String)>,
     net_profile: String,
     net_rules: Vec<String>,
+    wifi_connected: bool,
+    wifi_ssid: String,
     display_w: u64,
     display_h: u64,
     ejected_usb: bool,
@@ -264,6 +266,67 @@ impl SettingsBus for MockSettingsBus {
                 self.closed = true;
                 Value::Null
             }
+            ("net", "wifi_status") => Value::Map(vec![
+                (String::from("vtx_supported"), Value::Bool(true)),
+                (String::from("ept_supported"), Value::Bool(true)),
+                (String::from("vtd_enabled"), Value::Bool(true)),
+                (String::from("vm_running"), Value::Bool(true)),
+                (String::from("bt_enabled"), Value::Bool(true)),
+                (String::from("guest_exits"), Value::U64(12)),
+                (
+                    String::from("backend"),
+                    Value::Str(String::from("vtx-driver-vm")),
+                ),
+                (String::from("pci_device"), Value::Str(String::from("none"))),
+                (
+                    String::from("guest_log"),
+                    Value::Str(String::from("DRVVM:OK")),
+                ),
+                (String::from("connected"), Value::Bool(self.wifi_connected)),
+                (String::from("ssid"), Value::Str(self.wifi_ssid.clone())),
+                (
+                    String::from("security"),
+                    Value::Str(String::from("WPA3-SAE")),
+                ),
+                (String::from("rssi_dbm"), Value::Str(String::from("-42"))),
+            ]),
+            ("net", "wifi_scan") => Value::Map(vec![
+                (String::from("vm_running"), Value::Bool(true)),
+                (String::from("count"), Value::U64(1)),
+                (
+                    String::from("networks"),
+                    Value::List(vec![Value::Map(vec![
+                        (
+                            String::from("ssid"),
+                            Value::Str(String::from("RusticOS-VTx-Bridge")),
+                        ),
+                        (
+                            String::from("bssid"),
+                            Value::Str(String::from("02:52:55:53:56:01")),
+                        ),
+                        (String::from("channel"), Value::U64(44)),
+                        (String::from("rssi_dbm"), Value::Str(String::from("-42"))),
+                        (
+                            String::from("security"),
+                            Value::Str(String::from("WPA3-SAE")),
+                        ),
+                    ])]),
+                ),
+            ]),
+            ("net", "wifi_connect") => {
+                self.wifi_connected = true;
+                self.wifi_ssid = req
+                    .arg("ssid")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_default();
+                Value::Map(vec![(String::from("connected"), Value::Bool(true))])
+            }
+            ("net", "wifi_disconnect") => {
+                self.wifi_connected = false;
+                self.wifi_ssid.clear();
+                Value::Map(vec![(String::from("connected"), Value::Bool(false))])
+            }
             _ => Value::Null,
         };
         Ok(CallResponse {
@@ -290,6 +353,8 @@ fn settings_switches_keymap_theme_timezone_audio_vault_and_password() {
         users: vec![(String::from("joe"), String::from("admin"))],
         net_profile: String::from("offline"),
         net_rules: Vec::new(),
+        wifi_connected: false,
+        wifi_ssid: String::new(),
         display_w: 1024,
         display_h: 768,
         ejected_usb: false,
@@ -335,6 +400,8 @@ fn settings_users_tab_creates_deletes_ejects_usb_and_switches_user() {
         users: vec![(String::from("joe"), String::from("admin"))],
         net_profile: String::from("offline"),
         net_rules: Vec::new(),
+        wifi_connected: false,
+        wifi_ssid: String::new(),
         display_w: 1024,
         display_h: 768,
         ejected_usb: false,
@@ -371,6 +438,8 @@ fn settings_network_tab_switches_profiles_and_manages_egress_rules() {
         users: vec![(String::from("joe"), String::from("admin"))],
         net_profile: String::from("offline"),
         net_rules: Vec::new(),
+        wifi_connected: false,
+        wifi_ssid: String::new(),
         display_w: 1024,
         display_h: 768,
         ejected_usb: false,
@@ -390,5 +459,40 @@ fn settings_network_tab_switches_profiles_and_manages_egress_rules() {
     execute(&mut bus, &SettingsConfig::default()).unwrap();
     assert_eq!(bus.net_profile, "offline");
     assert!(bus.net_rules.is_empty());
+    assert!(bus.closed);
+}
+
+#[test]
+fn settings_wifi_tab_scans_selects_connects_and_disconnects() {
+    let mut bus = MockSettingsBus {
+        keymap: String::from("us"),
+        theme: String::from("dark"),
+        timezone: String::from("UTC"),
+        volume: 80,
+        tones: 0,
+        vault_unlocked: true,
+        passwd_updated: false,
+        users: vec![(String::from("joe"), String::from("admin"))],
+        net_profile: String::from("offline"),
+        net_rules: Vec::new(),
+        wifi_connected: false,
+        wifi_ssid: String::new(),
+        display_w: 1024,
+        display_h: 768,
+        ejected_usb: false,
+        logged_out: false,
+        events: vec![
+            (NODE_TAB_WIFI, "click", ""),
+            (NODE_BTN_WIFI_SCAN, "click", ""),
+            (NODE_WIFI_ROW_BASE, "click", ""),
+            (NODE_WIFI_PASS_INPUT, "set_value", "RusticOS-2026"),
+            (NODE_BTN_WIFI_CONNECT, "click", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        closed: false,
+    };
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert!(bus.wifi_connected);
+    assert_eq!(bus.wifi_ssid, "RusticOS-VTx-Bridge");
     assert!(bus.closed);
 }

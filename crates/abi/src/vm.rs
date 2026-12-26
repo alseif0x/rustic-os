@@ -13,6 +13,7 @@
 //! | 54 | [`VM_MAP_EPT`] | `vm_handle` | `gpa_4k \| ept_rights` | `vmo_handle` | 0 |
 //! | 55 | [`VM_RUN`] | `vm_handle` | `vcpu_state_va` | `vcpu_state_len` | `exit_reason` |
 //! | 56 | [`VM_DESTROY`] | `vm_handle` | 0 | 0 | 0 |
+//! | 57 | [`VM_ATTACH_PCI`] | `vm_handle` | `pci_dev_handle` | 0 | 0 |
 
 pub use crate::runtime::Error;
 
@@ -24,6 +25,7 @@ pub const VM_CREATE: u64 = 53;
 pub const VM_MAP_EPT: u64 = 54;
 pub const VM_RUN: u64 = 55;
 pub const VM_DESTROY: u64 = 56;
+pub const VM_ATTACH_PCI: u64 = 57;
 
 /// Handle domain tag assigned to Ring-3 VM capability handles.
 pub const VM_HANDLE_DOMAIN: u8 = 5;

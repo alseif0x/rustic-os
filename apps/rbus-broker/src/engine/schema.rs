@@ -782,6 +782,64 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     "Active stream identifier returned by net.https_stream_start",
                 )],
             },
+            ActionDesc {
+                name: String::from("wifi_status"),
+                description: String::from(
+                    "Query VT-d Driver Domain VM Wi-Fi/Bluetooth bridge hardware and link status",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("wifi_scan"),
+                description: String::from(
+                    "List Wi-Fi access points scanned by the isolated VT-d Driver Domain VM",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("wifi_connect"),
+                description: String::from(
+                    "Connect to a Wi-Fi SSID (Open or WPA2/WPA3-PSK) via the Driver Domain VM",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    param("ssid", ParamType::Str, true, "Target Wi-Fi SSID (1..=32 bytes)"),
+                    param(
+                        "passphrase",
+                        ParamType::Str,
+                        false,
+                        "WPA2/WPA3 passphrase (8..=63 chars, empty for Open)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("wifi_disconnect"),
+                description: String::from("Disconnect active Wi-Fi link in Driver Domain VM"),
+                required_action: ActionMask::WRITE,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("set_wifi_domain"),
+                description: String::from(
+                    "Update VT-d Driver Domain VM telemetry and scanned Wi-Fi AP list (admin)",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    param("vtx_supported", ParamType::Bool, false, "Intel VT-x CPU support"),
+                    param("ept_supported", ParamType::Bool, false, "Intel EPT 4-level support"),
+                    param("vtd_enabled", ParamType::Bool, false, "Intel VT-d IOMMU active"),
+                    param("vm_running", ParamType::Bool, false, "Driver Domain VM verified active"),
+                    param("driver_domain_pkg", ParamType::Bool, false, "driver-domain.rpkg present"),
+                    param("bt_enabled", ParamType::Bool, false, "Bluetooth HCI bridge active"),
+                    param("guest_exits", ParamType::U64, false, "Executed VT-x guest VM-Exits"),
+                    param("backend", ParamType::Str, false, "Active Driver Domain backend name"),
+                    param("pci_device", ParamType::Str, false, "Detected PCIe Wi-Fi device"),
+                    param("guest_log", ParamType::Str, false, "Guest serial handshake banner"),
+                    param("networks", ParamType::Str, false, "Line-delimited AP scan table"),
+                ],
+            },
         ],
     });
 

@@ -123,7 +123,7 @@ pub const fn decode_io_qualification(qual: u64) -> (u16, u8, bool) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VmId(u64);
 
-/// Physical frames and pinned VMO IDs owned by one hardware VM instance.
+/// Physical frames, pinned VMO IDs, and VT-d passthrough PCIe BDFs owned by one hardware VM.
 #[derive(Clone, Debug)]
 pub struct VmRecord {
     id: VmId,
@@ -132,7 +132,15 @@ pub struct VmRecord {
     pub ept_root_phys: u64,
     pub ept_table_frames: Vec<u64>,
     pub pinned_vmos: Vec<u64>,
+    pub attached_pci_bdfs: Vec<(u8, u8, u8)>,
     pub mapped_guest_pages: u64,
+}
+
+impl VmRecord {
+    /// Returns a distinct Intel VT-d IOMMU domain ID (`>= 2`, disjoint from host `DOMAIN_ID = 1`).
+    pub const fn iommu_domain_id(&self) -> u64 {
+        2 + (self.id.0 % 60)
+    }
 }
 
 /// Reclaimed kernel resources returned when a VM is destroyed or its owner exits.
@@ -140,6 +148,7 @@ pub struct VmRecord {
 pub struct VmTeardown {
     pub frames: Vec<u64>,
     pub pinned_vmos: Vec<u64>,
+    pub detached_pci_bdfs: Vec<(u8, u8, u8)>,
 }
 
 /// Pure owner-scoped capability and resource table for hardware VT-x VMs (`domain = 5`).
@@ -198,6 +207,7 @@ impl VmTable {
             ept_root_phys,
             ept_table_frames: Vec::new(),
             pinned_vmos: Vec::new(),
+            attached_pci_bdfs: Vec::new(),
             mapped_guest_pages: 0,
         };
         if let Some(slot) = self.vms.iter_mut().find(|s| s.is_none()) {
@@ -263,6 +273,7 @@ impl VmTable {
     }
 
     fn collect_teardown(vm: VmRecord, out: &mut VmTeardown) {
+        out.detached_pci_bdfs.extend(vm.attached_pci_bdfs);
         out.frames.push(vm.vmxon_phys);
         out.frames.push(vm.vmcs_phys);
         out.frames.push(vm.ept_root_phys);

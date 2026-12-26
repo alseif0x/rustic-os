@@ -145,6 +145,11 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "stats",
             "https_stream_start",
             "https_stream_poll",
+            "wifi_status",
+            "wifi_scan",
+            "wifi_connect",
+            "wifi_disconnect",
+            "set_wifi_domain",
         ]
     );
 

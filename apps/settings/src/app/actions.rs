@@ -4,7 +4,7 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 
-use super::{SettingsBus, SettingsState, rbus_req, refresh_network, refresh_users};
+use super::{SettingsBus, SettingsState, rbus_req, refresh_network, refresh_users, refresh_wifi};
 
 pub(super) fn set_keymap(bus: &mut impl SettingsBus, state: &mut SettingsState, layout: &str) {
     match bus.call(&rbus_req(
@@ -554,6 +554,85 @@ pub(super) fn sync_ntp_clock(bus: &mut impl SettingsBus, state: &mut SettingsSta
         }
         Err(_) => {
             state.status_line = String::from("SNTP sync IPC error");
+        }
+    }
+}
+
+pub(super) fn wifi_scan(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    refresh_wifi(bus, state);
+    if state.wifi_aps.is_empty() {
+        state.status_line = format!(
+            "Wi-Fi scan complete: 0 APs (Driver VM: {})",
+            state.wifi_backend
+        );
+    } else {
+        state.status_line = format!(
+            "Wi-Fi scan found {} network(s) via {}",
+            state.wifi_aps.len(),
+            state.wifi_backend
+        );
+    }
+}
+
+pub(super) fn wifi_connect(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let ssid = state.wifi_ssid_input.trim();
+    if ssid.is_empty() {
+        state.status_line = String::from("Select or enter a Wi-Fi SSID first");
+        return;
+    }
+    let ssid_owned = String::from(ssid);
+    let mut args = vec![(String::from("ssid"), Value::Str(ssid_owned.clone()))];
+    if !state.wifi_pass_input.is_empty() {
+        args.push((
+            String::from("passphrase"),
+            Value::Str(state.wifi_pass_input.clone()),
+        ));
+    }
+    let resp = bus.call(&rbus_req("net", "wifi_connect", "service:net", args));
+    state.wifi_pass_input.clear();
+    match resp {
+        Ok(r) if r.status.is_ok() => {
+            refresh_wifi(bus, state);
+            state.status_line = format!(
+                "Connected to Wi-Fi '{}' ({})",
+                state.wifi_ssid, state.wifi_security
+            );
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("failed", |e| e.as_str()));
+            state.status_line = format!("Wi-Fi connect rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Wi-Fi connect IPC error");
+        }
+    }
+}
+
+pub(super) fn wifi_disconnect(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req(
+        "net",
+        "wifi_disconnect",
+        "service:net",
+        Vec::new(),
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            refresh_wifi(bus, state);
+            state.status_line = String::from("Disconnected from Wi-Fi");
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Wi-Fi disconnect failed: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Wi-Fi disconnect IPC error");
         }
     }
 }

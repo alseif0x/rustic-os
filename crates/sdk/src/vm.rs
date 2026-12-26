@@ -99,6 +99,22 @@ impl Vm {
         Ok(())
     }
 
+    /// Attaches a previously claimed PCIe device handle (`PCI_FIND`) strictly to this VM's
+    /// Intel VT-d IOMMU domain (`VM_ATTACH_PCI = 57`) so its DMA is hardware-confined to EPT RAM.
+    pub fn attach_pci(&self, pci_dev_handle: u64) -> Result<(), Error> {
+        // SAFETY: `VM_ATTACH_PCI` passes integer capability handles only; kernel verifies
+        // ownership and enforces VT-d IOMMU availability before binding the device.
+        Error::decode(unsafe {
+            crate::arch::call(
+                rustic_abi::vm::VM_ATTACH_PCI,
+                self.handle,
+                pci_dev_handle,
+                0,
+            )
+        })?;
+        Ok(())
+    }
+
     /// Runs the vCPU until its next hardware VM-Exit, updating `state` in place and returning
     /// the basic exit reason code (`EXIT_IO`, `EXIT_VMCALL`, `EXIT_HLT`, `EXIT_CPUID`, etc.).
     pub fn run(&self, state: &mut VmVcpuState) -> Result<u32, Error> {

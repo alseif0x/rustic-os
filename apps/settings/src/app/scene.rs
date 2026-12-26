@@ -5,6 +5,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 
 use super::scene_tabs::{build_network_scene, build_users_scene};
+use super::scene_wifi::build_wifi_scene;
 use super::*;
 
 pub(super) struct Palette {
@@ -68,6 +69,7 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
         SettingsTab::General => build_general_scene(state, w, h),
         SettingsTab::Users => build_users_scene(state, w, h),
         SettingsTab::Network => build_network_scene(state, w, h),
+        SettingsTab::Wifi => build_wifi_scene(state, w, h),
     }
 }
 
@@ -91,10 +93,17 @@ pub(super) fn header_nodes_and_cmds(
     } else {
         pal.accent
     };
+    let wifi_col = if state.active_tab == SettingsTab::Wifi {
+        pal.green
+    } else {
+        pal.accent
+    };
     let switch_x = cw.saturating_sub(114);
-    let net_x = switch_x.saturating_sub(82);
-    let users_x = net_x.saturating_sub(68);
-    let gen_x = users_x.saturating_sub(80);
+    let wifi_x = switch_x.saturating_sub(62);
+    let net_x = wifi_x.saturating_sub(76);
+    let users_x = net_x.saturating_sub(62);
+    let gen_x = users_x.saturating_sub(76);
+    let title = fit_line("RusticOS Settings", gen_x.saturating_sub(20));
     let nodes = vec![
         node(
             NODE_HEADING,
@@ -114,7 +123,7 @@ pub(super) fn header_nodes_and_cmds(
             "General",
             "",
             false,
-            (gen_x, 7, 74, 24),
+            (gen_x, 7, 70, 24),
             &["focus", "click"],
             &[],
         ),
@@ -125,7 +134,7 @@ pub(super) fn header_nodes_and_cmds(
             "Users",
             "",
             false,
-            (users_x, 7, 62, 24),
+            (users_x, 7, 56, 24),
             &["focus", "click"],
             &[],
         ),
@@ -136,7 +145,18 @@ pub(super) fn header_nodes_and_cmds(
             "Network",
             "",
             false,
-            (net_x, 7, 76, 24),
+            (net_x, 7, 70, 24),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_TAB_WIFI,
+            "button",
+            "TabWifi",
+            "Wi-Fi",
+            "",
+            false,
+            (wifi_x, 7, 56, 24),
             &["focus", "click"],
             &[],
         ),
@@ -153,13 +173,15 @@ pub(super) fn header_nodes_and_cmds(
         ),
     ];
     let cmds = vec![
-        cmd_text(14, 12, pal.text, "RusticOS Settings"),
-        cmd_rect("fill_rect", gen_x, 7, 74, 24, gen_col),
-        cmd_text(gen_x + 9, 12, pal.btn_text, "General"),
-        cmd_rect("fill_rect", users_x, 7, 62, 24, usr_col),
-        cmd_text(users_x + 11, 12, pal.btn_text, "Users"),
-        cmd_rect("fill_rect", net_x, 7, 76, 24, net_col),
-        cmd_text(net_x + 10, 12, pal.btn_text, "Network"),
+        cmd_text(14, 12, pal.text, &title),
+        cmd_rect("fill_rect", gen_x, 7, 70, 24, gen_col),
+        cmd_text(gen_x + 7, 12, pal.btn_text, "General"),
+        cmd_rect("fill_rect", users_x, 7, 56, 24, usr_col),
+        cmd_text(users_x + 8, 12, pal.btn_text, "Users"),
+        cmd_rect("fill_rect", net_x, 7, 70, 24, net_col),
+        cmd_text(net_x + 7, 12, pal.btn_text, "Network"),
+        cmd_rect("fill_rect", wifi_x, 7, 56, 24, wifi_col),
+        cmd_text(wifi_x + 8, 12, pal.btn_text, "Wi-Fi"),
         cmd_rect("fill_rect", switch_x, 7, 100, 24, pal.warn),
         cmd_text(switch_x + 6, 12, pal.btn_text, "Switch User"),
     ];
@@ -235,6 +257,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
             NODE_TAB_GENERAL,
             NODE_TAB_USERS,
             NODE_TAB_NETWORK,
+            NODE_TAB_WIFI,
             NODE_BTN_SWITCH_USER,
             NODE_KEYMAP_LABEL,
             NODE_BTN_US,
