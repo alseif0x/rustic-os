@@ -28,10 +28,10 @@ pub const MAX_EVENTS_PER_WINDOW: usize = 32;
 pub const MAX_CLOSED_EVENT_WINDOWS: usize = 16;
 /// Maximum queued taskbar launcher app requests retained until polled by `supervisor`.
 pub const MAX_LAUNCH_QUEUE: usize = 16;
-/// Maximum composited desktop width (supports FullHD `1920x1080` / `1920x1200` displays).
-pub const MAX_DESKTOP_WIDTH: u32 = 1920;
-/// Maximum composited desktop height (supports FullHD `1920x1080` / `1920x1200` displays).
-pub const MAX_DESKTOP_HEIGHT: u32 = 1200;
+/// Maximum composited desktop width (supports up to 4K UHD `3840x2160` displays).
+pub const MAX_DESKTOP_WIDTH: u32 = 3840;
+/// Maximum composited desktop height (supports up to 4K UHD `3840x2160` displays).
+pub const MAX_DESKTOP_HEIGHT: u32 = 2160;
 
 /// Output framebuffer sink for composited dirty rectangles.
 ///
@@ -793,7 +793,9 @@ impl<S: BlitSink> CompositorService<S> {
             String::from(text)
         };
 
-        match self.desktop.open_window(owner_pid, title, bounds) {
+        match self.desktop.open_window_with_flags(
+            owner_pid, title, bounds.x, bounds.y, bounds.w, bounds.h, flags,
+        ) {
             Ok(id) => {
                 self.window_owners.insert(id, owner_pid);
                 if flags != 0 {
