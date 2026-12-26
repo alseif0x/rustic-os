@@ -13,11 +13,16 @@ pub mod block_proto;
 pub mod driver;
 pub mod hid;
 pub mod msc;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod msc_io;
 pub mod net_proto;
 pub mod protocol;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod server;
 pub mod usb_net;
+pub mod usb_net_ext;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod usb_net_io;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use driver::run;
+pub use server::run;

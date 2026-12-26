@@ -27,6 +27,9 @@ pub const MAX_ETH_FRAME_BYTES: usize = 1514;
 pub const USB_NET_PROTO_UNKNOWN: u64 = 0;
 pub const USB_NET_PROTO_CDC_ECM: u64 = 1;
 pub const USB_NET_PROTO_RNDIS: u64 = 2;
+pub const USB_NET_PROTO_CDC_NCM: u64 = 3;
+pub const USB_NET_PROTO_RTL8152: u64 = 4;
+pub const USB_NET_PROTO_AX88179: u64 = 5;
 
 /// Packs a 6-byte Ethernet MAC address into a little-endian `u64` (`mac[0]` in bits `0..8`).
 pub const fn pack_mac(mac: [u8; 6]) -> u64 {

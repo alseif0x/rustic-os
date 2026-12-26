@@ -22,7 +22,6 @@ DEFAULT_MAX_LINES = 1500
 LEGACY_FILE_CEILINGS = {
     "crates/web/src/js.rs": 3684,
     "apps/shell/src/m5_cmds.rs": 2605,
-    "apps/xhci-drv/src/driver.rs": 2458,
     "apps/net-srv/src/service.rs": 2391,
     "apps/shell/src/m4_cmds.rs": 2134,
     "apps/shell/src/commands.rs": 2080,

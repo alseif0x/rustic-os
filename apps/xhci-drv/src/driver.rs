@@ -5,53 +5,36 @@
 use alloc::{collections::VecDeque, vec::Vec};
 use core::sync::atomic::{Ordering, fence};
 use rustic_sdk::{
-    abi::ipc as ipc_abi,
     hw::{self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MmioBar, PciDevice},
-    ipc::{Endpoint, Message},
     runtime as sdk_runtime,
-    vmo::{Vmo, VmoMapping},
 };
 
 use crate::{
-    block_proto::{
-        BLK_STATUS_INVALID, BLK_STATUS_IO, BLK_STATUS_NO_VMO, BlockReply, BlockRequest,
-        validate_io_range,
-    },
     hid::{HidInterfaceConfig, HidKind, KeyboardState, MouseState, parse_hid_boot_config},
-    msc::{
-        CBW_LEN, CSW_LEN, CSW_STATUS_PASSED, MscInterfaceConfig, decode_csw,
-        decode_read_capacity_10, encode_cbw, fnv1a_64, parse_msc_bot_config, scsi_inquiry,
-        scsi_read_10, scsi_read_capacity_10, scsi_request_sense, scsi_write_10,
-    },
-    net_proto::{
-        ETH_MTU, NET_STATUS_BOUNDS, NET_STATUS_INVALID, NET_STATUS_IO, NET_STATUS_NO_VMO, NetReply,
-        NetRequest, validate_net_vmo_range,
-    },
+    msc::parse_msc_bot_config,
+    msc_io::MscDevice,
     protocol::{
         CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1, CAP_HCSPARAMS2, CAP_RTSOFF,
         CC_SHORT_PACKET, CC_SUCCESS, CMD_RING_OFFSET, CTRL_DATA_OFFSET, DCBAA_OFFSET,
         DEV_EP0_RING_REL, DEV_INT_RING_REL, DEV_OUT_CTX_REL, DEV_REPORT_BUF_REL, DMA_PAGES,
-        EP_TYPE_BULK_IN, EP_TYPE_BULK_OUT, EP_TYPE_CONTROL, EP_TYPE_INTERRUPT_IN, ERDP_EHB,
-        ERST_OFFSET, EVENT_RING_OFFSET, INPUT_CTX_OFFSET, IR_ERDP, IR_ERSTBA, IR_ERSTSZ, IR_IMAN,
-        IR0_OFFSET, MAX_EVENT_QUEUE, MAX_HID_DEVICES, MAX_PCI_SCAN_INDEX, MAX_POLL_EVENTS,
-        MAX_SCRATCHPAD_PAGES, OP_CONFIG, OP_CRCR, OP_DCBAAP, OP_DNCTRL, OP_PORT_STRIDE,
-        OP_PORTSC_BASE, OP_USBCMD, OP_USBSTS, PAGE_BYTES, PORTSC_CCS, PORTSC_CSC, PORTSC_PED,
-        PORTSC_PP, PORTSC_PR, PORTSC_PRC, RING_TRBS, Reply, Request, SCRATCH_ARRAY_OFFSET,
-        SCRATCH_PAGES_OFFSET, STATUS_INVALID, TRB_BYTES, TRB_TYPE_CMD_COMPLETION,
+        EP_TYPE_CONTROL, EP_TYPE_INTERRUPT_IN, ERDP_EHB, ERST_OFFSET, EVENT_RING_OFFSET,
+        INPUT_CTX_OFFSET, IR_ERDP, IR_ERSTBA, IR_ERSTSZ, IR_IMAN, IR0_OFFSET, MAX_EVENT_QUEUE,
+        MAX_HID_DEVICES, MAX_PCI_SCAN_INDEX, MAX_POLL_EVENTS, MAX_SCRATCHPAD_PAGES, OP_CONFIG,
+        OP_CRCR, OP_DCBAAP, OP_DNCTRL, OP_PORT_STRIDE, OP_PORTSC_BASE, OP_USBCMD, OP_USBSTS,
+        PAGE_BYTES, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, PORTSC_PP, PORTSC_PR, PORTSC_PRC,
+        RING_TRBS, SCRATCH_ARRAY_OFFSET, SCRATCH_PAGES_OFFSET, TRB_BYTES, TRB_TYPE_CMD_COMPLETION,
         TRB_TYPE_TRANSFER_EVENT, Trb, USB_CLASS_SUBCLASS, USBCMD_HCRST, USBCMD_INTE, USBCMD_RS,
         USBLEGCTLSTS_OFFSET, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR, USBSTS_HCH,
         VirtioInputEvent, XECP_ID_LEGACY_SUPPORT, XECP_MAX_CHAIN, clear_usblegctlsts_smis, dci_in,
-        dci_out, default_ep0_mps, dev_slot_base, encode_xhci_interval, xecp_initial_offset,
-        xecp_step,
+        default_ep0_mps, dev_slot_base, encode_xhci_interval, xecp_initial_offset, xecp_step,
     },
-    usb_net::{decode_usb_mac_string, pack_usb_net_word, parse_usb_net_config},
+    usb_net::{decode_usb_mac_string, parse_usb_net_config_with_ids},
     usb_net_io::UsbNetDevice,
 };
 
 const RESET_POLL_BUDGET: usize = 500_000;
 const EVENT_SPIN_BUDGET: usize = 200_000;
 const EVENT_WAIT_TICKS: u64 = 150;
-const IDLE_WAIT_TICKS: u64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverError {
@@ -116,25 +99,6 @@ struct HidEndpoint {
     state: HidDeviceState,
 }
 
-const MSC_DMA_PAGES: u64 = 3;
-const MSC_BULK_OUT_RING_OFF: usize = 0x0000;
-const MSC_BULK_IN_RING_OFF: usize = 0x0400;
-const MSC_CBW_OFF: usize = PAGE_BYTES;
-const MSC_CSW_OFF: usize = PAGE_BYTES + 0x0100;
-const MSC_DATA_OFF: usize = 2 * PAGE_BYTES;
-
-struct MscDevice {
-    dma: DmaBuffer,
-    slot_id: u8,
-    port_id: u8,
-    dci_o: u8,
-    dci_i: u8,
-    out_ring: ProducerRing,
-    in_ring: ProducerRing,
-    next_tag: u32,
-    sectors: u64,
-}
-
 pub struct XhciDriver {
     dev: PciDevice,
     pub(crate) bar0: Option<MmioBar>,
@@ -151,10 +115,10 @@ pub struct XhciDriver {
     next_slot_idx: usize,
     devices: Vec<HidEndpoint>,
     queue: VecDeque<VirtioInputEvent>,
-    msc_dev: Option<MscDevice>,
-    msc_count: u64,
-    msc_sectors: u64,
-    msc_lba0_hash: u64,
+    pub(crate) msc_dev: Option<MscDevice>,
+    pub(crate) msc_count: u64,
+    pub(crate) msc_sectors: u64,
+    pub(crate) msc_lba0_hash: u64,
     pub(crate) usb_net_dev: Option<UsbNetDevice>,
     pub(crate) usb_net_count: u16,
     pub(crate) usb_net_mac: [u8; 6],
@@ -535,23 +499,32 @@ impl XhciDriver {
 
         let mut ep0_ring = ProducerRing::new(ep0_ring_off);
 
-        // 3a. Read 18-byte Device Descriptor to learn `bNumConfigurations`.
+        // 3a. Read 18-byte Device Descriptor to learn `idVendor`, `idProduct`, and `bNumConfigurations`.
         for off in (0..24).step_by(8) {
             self.dma
                 .write64(CTRL_DATA_OFFSET + off, 0)
                 .map_err(|_| DriverError::Hardware(20))?;
         }
         let get_dev = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00];
-        let num_configs = if self
+        let (id_vendor, id_product, num_configs) = if self
             .control_transfer(slot_id, &mut ep0_ring, get_dev, Some(18))
             .is_ok()
         {
-            self.dma.read8(CTRL_DATA_OFFSET + 17).unwrap_or(1).max(1)
+            let vid = u16::from_le_bytes([
+                self.dma.read8(CTRL_DATA_OFFSET + 8).unwrap_or(0),
+                self.dma.read8(CTRL_DATA_OFFSET + 9).unwrap_or(0),
+            ]);
+            let pid = u16::from_le_bytes([
+                self.dma.read8(CTRL_DATA_OFFSET + 10).unwrap_or(0),
+                self.dma.read8(CTRL_DATA_OFFSET + 11).unwrap_or(0),
+            ]);
+            let cfgs = self.dma.read8(CTRL_DATA_OFFSET + 17).unwrap_or(1).max(1);
+            (vid, pid, cfgs)
         } else {
-            1
+            (0, 0, 1)
         };
 
-        // 3b. GET_DESCRIPTOR(CONFIGURATION, index=0, len=128) to detect HID, MSC, or USB-Ethernet.
+        // 3b. GET_DESCRIPTOR(CONFIGURATION, index=0) to detect HID, MSC, or USB-Ethernet.
         for off in (0..128).step_by(8) {
             self.dma
                 .write64(CTRL_DATA_OFFSET + off, 0)
@@ -571,16 +544,19 @@ impl XhciDriver {
                         msc_cfg,
                     );
                 }
-                let mut net_cfg = parse_usb_net_config(&cfg_bytes);
-                if num_configs > 1 && (net_cfg.is_none() || net_cfg.is_some_and(|c| !c.is_ecm)) {
+                let mut net_cfg = parse_usb_net_config_with_ids(&cfg_bytes, id_vendor, id_product);
+                if num_configs > 1
+                    && (net_cfg.is_none() || net_cfg.is_some_and(|c| !c.protocol.is_standard_cdc()))
+                {
                     for cfg_idx in 1..num_configs.min(4) {
                         if let Ok(alt_cfg) =
                             self.read_config_descriptor(slot_id, &mut ep0_ring, cfg_idx)
-                            && let Some(cand) = parse_usb_net_config(&alt_cfg)
-                            && (cand.is_ecm || net_cfg.is_none())
+                            && let Some(cand) =
+                                parse_usb_net_config_with_ids(&alt_cfg, id_vendor, id_product)
+                            && (cand.protocol.is_standard_cdc() || net_cfg.is_none())
                         {
                             net_cfg = Some(cand);
-                            if cand.is_ecm {
+                            if cand.protocol.is_standard_cdc() {
                                 break;
                             }
                         }
@@ -746,436 +722,6 @@ impl XhciDriver {
         Ok(())
     }
 
-    fn probe_msc_bot(
-        &mut self,
-        slot_id: u8,
-        port_id: u8,
-        out_ctx_off: usize,
-        ep0_ring: &mut ProducerRing,
-        msc: MscInterfaceConfig,
-    ) -> Result<(), DriverError> {
-        // 1. SET_CONFIGURATION on EP0.
-        let set_cfg = [0x00, 0x09, msc.config_value, 0, 0, 0, 0, 0];
-        self.control_transfer(slot_id, ep0_ring, set_cfg, None)
-            .map_err(|_| DriverError::Hardware(22))?;
-
-        // 2. Allocate persistent 3-page DMA buffer for Bulk OUT/IN rings + CBW/CSW/4 KiB Data.
-        let msc_dma = DmaBuffer::alloc(MSC_DMA_PAGES).map_err(|_| DriverError::Hardware(23))?;
-        let msc_phys = msc_dma.phys();
-        for off in (0..PAGE_BYTES).step_by(8) {
-            msc_dma
-                .write64(off, 0)
-                .map_err(|_| DriverError::Hardware(23))?;
-        }
-
-        // 3. CONFIGURE_ENDPOINT for both Bulk OUT and Bulk IN endpoints.
-        let dci_o = dci_out(msc.bulk_out_ep);
-        let dci_i = dci_in(msc.bulk_in_ep);
-        let max_dci = dci_o.max(dci_i);
-        self.zero_input_context()?;
-        self.dma
-            .write32(
-                INPUT_CTX_OFFSET + 4,
-                (1 << 0) | (1u32 << dci_o) | (1u32 << dci_i),
-            )
-            .map_err(|_| DriverError::Hardware(23))?;
-
-        let slot_ctx_off = INPUT_CTX_OFFSET + self.ctx_size;
-        let out_dw0 = self
-            .dma
-            .read32(out_ctx_off)
-            .map_err(|_| DriverError::Hardware(23))?;
-        let out_dw1 = self
-            .dma
-            .read32(out_ctx_off + 4)
-            .map_err(|_| DriverError::Hardware(23))?;
-        let updated_dw0 = (out_dw0 & !(0x1f << 27)) | (u32::from(max_dci) << 27);
-        self.dma
-            .write32(slot_ctx_off, updated_dw0)
-            .map_err(|_| DriverError::Hardware(23))?;
-        self.dma
-            .write32(slot_ctx_off + 4, out_dw1)
-            .map_err(|_| DriverError::Hardware(23))?;
-
-        let out_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_o) + 1) * self.ctx_size;
-        let out_mps = u32::from(msc.bulk_out_mps.clamp(8, 512));
-        self.dma
-            .write32(
-                out_ep_off + 4,
-                (out_mps << 16) | (EP_TYPE_BULK_OUT << 3) | (3 << 1),
-            )
-            .map_err(|_| DriverError::Hardware(23))?;
-        self.dma
-            .write64(
-                out_ep_off + 8,
-                (msc_phys + MSC_BULK_OUT_RING_OFF as u64) | 1,
-            )
-            .map_err(|_| DriverError::Hardware(23))?;
-        self.dma
-            .write32(out_ep_off + 16, 512)
-            .map_err(|_| DriverError::Hardware(23))?;
-
-        let in_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_i) + 1) * self.ctx_size;
-        let in_mps = u32::from(msc.bulk_in_mps.clamp(8, 512));
-        self.dma
-            .write32(
-                in_ep_off + 4,
-                (in_mps << 16) | (EP_TYPE_BULK_IN << 3) | (3 << 1),
-            )
-            .map_err(|_| DriverError::Hardware(23))?;
-        self.dma
-            .write64(in_ep_off + 8, (msc_phys + MSC_BULK_IN_RING_OFF as u64) | 1)
-            .map_err(|_| DriverError::Hardware(23))?;
-        self.dma
-            .write32(in_ep_off + 16, 512)
-            .map_err(|_| DriverError::Hardware(23))?;
-
-        let _ = self
-            .run_command(Trb::configure_endpoint(
-                self.dma.phys() + INPUT_CTX_OFFSET as u64,
-                slot_id,
-                self.cmd_ring.cycle,
-            ))
-            .map_err(|_| DriverError::Hardware(24))?;
-
-        let mut out_ring = ProducerRing::new(MSC_BULK_OUT_RING_OFF);
-        let mut in_ring = ProducerRing::new(MSC_BULK_IN_RING_OFF);
-        let mut tag = 0x5255_0001u32;
-
-        // 4. SCSI INQUIRY (36 bytes) to verify Bulk-Only Transport handshake.
-        let mut inq = [0u8; 36];
-        let inq_status = self.bot_scsi_in(
-            &msc_dma,
-            slot_id,
-            dci_o,
-            dci_i,
-            &mut out_ring,
-            &mut in_ring,
-            MSC_CBW_OFF,
-            MSC_CSW_OFF,
-            MSC_DATA_OFF,
-            tag,
-            &scsi_inquiry(36),
-            &mut inq,
-        )?;
-        tag = tag.wrapping_add(1);
-        if inq_status != CSW_STATUS_PASSED {
-            return Err(DriverError::Protocol(4));
-        }
-
-        // 5. SCSI READ CAPACITY(10) (retry once after REQUEST SENSE if Unit Attention).
-        let mut cap_buf = [0u8; 8];
-        let mut cap_status = self.bot_scsi_in(
-            &msc_dma,
-            slot_id,
-            dci_o,
-            dci_i,
-            &mut out_ring,
-            &mut in_ring,
-            MSC_CBW_OFF,
-            MSC_CSW_OFF,
-            MSC_DATA_OFF,
-            tag,
-            &scsi_read_capacity_10(),
-            &mut cap_buf,
-        )?;
-        tag = tag.wrapping_add(1);
-        if cap_status != CSW_STATUS_PASSED {
-            let mut sense = [0u8; 18];
-            let _ = self.bot_scsi_in(
-                &msc_dma,
-                slot_id,
-                dci_o,
-                dci_i,
-                &mut out_ring,
-                &mut in_ring,
-                MSC_CBW_OFF,
-                MSC_CSW_OFF,
-                MSC_DATA_OFF,
-                tag,
-                &scsi_request_sense(18),
-                &mut sense,
-            );
-            tag = tag.wrapping_add(1);
-            cap_status = self.bot_scsi_in(
-                &msc_dma,
-                slot_id,
-                dci_o,
-                dci_i,
-                &mut out_ring,
-                &mut in_ring,
-                MSC_CBW_OFF,
-                MSC_CSW_OFF,
-                MSC_DATA_OFF,
-                tag,
-                &scsi_read_capacity_10(),
-                &mut cap_buf,
-            )?;
-            tag = tag.wrapping_add(1);
-        }
-        if cap_status != CSW_STATUS_PASSED {
-            return Err(DriverError::Protocol(5));
-        }
-        let (sectors, block_len) =
-            decode_read_capacity_10(&cap_buf).ok_or(DriverError::Protocol(5))?;
-        if sectors == 0 || block_len != 512 {
-            return Err(DriverError::Protocol(5));
-        }
-
-        // 6. SCSI READ(10) LBA 0 (512 bytes) and digest with FNV-1a-64.
-        let mut sector0 = [0u8; 512];
-        let rd_status = self.bot_scsi_in(
-            &msc_dma,
-            slot_id,
-            dci_o,
-            dci_i,
-            &mut out_ring,
-            &mut in_ring,
-            MSC_CBW_OFF,
-            MSC_CSW_OFF,
-            MSC_DATA_OFF,
-            tag,
-            &scsi_read_10(0, 1),
-            &mut sector0,
-        )?;
-        tag = tag.wrapping_add(1);
-        if rd_status != CSW_STATUS_PASSED {
-            return Err(DriverError::Protocol(6));
-        }
-
-        self.msc_count += 1;
-        self.msc_sectors = sectors;
-        self.msc_lba0_hash = fnv1a_64(&sector0);
-        if self.msc_dev.is_none() {
-            self.msc_dev = Some(MscDevice {
-                dma: msc_dma,
-                slot_id,
-                port_id,
-                dci_o,
-                dci_i,
-                out_ring,
-                in_ring,
-                next_tag: tag,
-                sectors,
-            });
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bot_scsi_in(
-        &mut self,
-        msc_dma: &DmaBuffer,
-        slot_id: u8,
-        dci_o: u8,
-        dci_i: u8,
-        out_ring: &mut ProducerRing,
-        in_ring: &mut ProducerRing,
-        cbw_off: usize,
-        csw_off: usize,
-        data_off: usize,
-        tag: u32,
-        cdb: &[u8],
-        out_data: &mut [u8],
-    ) -> Result<u8, DriverError> {
-        let cbw =
-            encode_cbw(tag, out_data.len() as u32, true, 0, cdb).ok_or(DriverError::Protocol(4))?;
-        for (i, &b) in cbw.iter().enumerate() {
-            msc_dma
-                .write8(cbw_off + i, b)
-                .map_err(|_| DriverError::Hardware(29))?;
-        }
-        for i in 0..CSW_LEN {
-            msc_dma
-                .write8(csw_off + i, 0)
-                .map_err(|_| DriverError::Hardware(29))?;
-        }
-        let msc_phys = msc_dma.phys();
-
-        // Phase 1: CBW out on Bulk OUT endpoint.
-        let cbw_trb = Trb::normal_out(msc_phys + cbw_off as u64, CBW_LEN as u32, out_ring.cycle);
-        let cbw_phys = out_ring.push(msc_dma, cbw_trb)?;
-        fence(Ordering::SeqCst);
-        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(29))?;
-        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
-            .map_err(|_| DriverError::Hardware(29))?;
-        let ev1 = self.wait_for_event(|ev| {
-            ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                && ev.slot_id() == slot_id
-                && ev.endpoint_id() == dci_o
-                && ev.param == cbw_phys
-        })?;
-        if ev1.completion_code() != CC_SUCCESS {
-            return Err(DriverError::Hardware(29));
-        }
-
-        // Phase 2: Data IN on Bulk IN endpoint (when non-empty).
-        if !out_data.is_empty() {
-            let data_trb = Trb::normal_in(
-                msc_phys + data_off as u64,
-                out_data.len() as u32,
-                in_ring.cycle,
-            );
-            let data_phys = in_ring.push(msc_dma, data_trb)?;
-            fence(Ordering::SeqCst);
-            let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(29))?;
-            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_i))
-                .map_err(|_| DriverError::Hardware(29))?;
-            let ev2 = self.wait_for_event(|ev| {
-                ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                    && ev.slot_id() == slot_id
-                    && ev.endpoint_id() == dci_i
-                    && ev.param == data_phys
-            })?;
-            let cc = ev2.completion_code();
-            if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
-                return Err(DriverError::Hardware(30));
-            }
-            for (i, dst) in out_data.iter_mut().enumerate() {
-                *dst = msc_dma
-                    .read8(data_off + i)
-                    .map_err(|_| DriverError::Hardware(30))?;
-            }
-        }
-
-        // Phase 3: CSW IN (13 bytes) on Bulk IN endpoint.
-        let csw_trb = Trb::normal_in(msc_phys + csw_off as u64, CSW_LEN as u32, in_ring.cycle);
-        let csw_phys = in_ring.push(msc_dma, csw_trb)?;
-        fence(Ordering::SeqCst);
-        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(30))?;
-        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_i))
-            .map_err(|_| DriverError::Hardware(30))?;
-        let ev3 = self.wait_for_event(|ev| {
-            ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                && ev.slot_id() == slot_id
-                && ev.endpoint_id() == dci_i
-                && ev.param == csw_phys
-        })?;
-        let cc3 = ev3.completion_code();
-        if cc3 != CC_SUCCESS && cc3 != CC_SHORT_PACKET {
-            return Err(DriverError::Hardware(30));
-        }
-
-        let mut raw_csw = [0u8; CSW_LEN];
-        for (i, dst) in raw_csw.iter_mut().enumerate() {
-            *dst = msc_dma
-                .read8(csw_off + i)
-                .map_err(|_| DriverError::Hardware(30))?;
-        }
-        let csw = decode_csw(&raw_csw).ok_or(DriverError::Protocol(7))?;
-        if csw.tag != tag {
-            return Err(DriverError::Protocol(7));
-        }
-        Ok(csw.status)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bot_scsi_out(
-        &mut self,
-        msc_dma: &DmaBuffer,
-        slot_id: u8,
-        dci_o: u8,
-        dci_i: u8,
-        out_ring: &mut ProducerRing,
-        in_ring: &mut ProducerRing,
-        cbw_off: usize,
-        csw_off: usize,
-        data_off: usize,
-        tag: u32,
-        cdb: &[u8],
-        in_data: &[u8],
-    ) -> Result<u8, DriverError> {
-        let cbw =
-            encode_cbw(tag, in_data.len() as u32, false, 0, cdb).ok_or(DriverError::Protocol(4))?;
-        for (i, &b) in cbw.iter().enumerate() {
-            msc_dma
-                .write8(cbw_off + i, b)
-                .map_err(|_| DriverError::Hardware(29))?;
-        }
-        for i in 0..CSW_LEN {
-            msc_dma
-                .write8(csw_off + i, 0)
-                .map_err(|_| DriverError::Hardware(29))?;
-        }
-        for (i, &b) in in_data.iter().enumerate() {
-            msc_dma
-                .write8(data_off + i, b)
-                .map_err(|_| DriverError::Hardware(29))?;
-        }
-        let msc_phys = msc_dma.phys();
-
-        // Phase 1: CBW out on Bulk OUT endpoint.
-        let cbw_trb = Trb::normal_out(msc_phys + cbw_off as u64, CBW_LEN as u32, out_ring.cycle);
-        let cbw_phys = out_ring.push(msc_dma, cbw_trb)?;
-        fence(Ordering::SeqCst);
-        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(29))?;
-        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
-            .map_err(|_| DriverError::Hardware(29))?;
-        let ev1 = self.wait_for_event(|ev| {
-            ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                && ev.slot_id() == slot_id
-                && ev.endpoint_id() == dci_o
-                && ev.param == cbw_phys
-        })?;
-        if ev1.completion_code() != CC_SUCCESS {
-            return Err(DriverError::Hardware(29));
-        }
-
-        // Phase 2: Data OUT on Bulk OUT endpoint (when non-empty).
-        if !in_data.is_empty() {
-            let data_trb = Trb::normal_out(
-                msc_phys + data_off as u64,
-                in_data.len() as u32,
-                out_ring.cycle,
-            );
-            let data_phys = out_ring.push(msc_dma, data_trb)?;
-            fence(Ordering::SeqCst);
-            let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(29))?;
-            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_o))
-                .map_err(|_| DriverError::Hardware(29))?;
-            let ev2 = self.wait_for_event(|ev| {
-                ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                    && ev.slot_id() == slot_id
-                    && ev.endpoint_id() == dci_o
-                    && ev.param == data_phys
-            })?;
-            let cc = ev2.completion_code();
-            if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
-                return Err(DriverError::Hardware(30));
-            }
-        }
-
-        // Phase 3: CSW IN (13 bytes) on Bulk IN endpoint.
-        let csw_trb = Trb::normal_in(msc_phys + csw_off as u64, CSW_LEN as u32, in_ring.cycle);
-        let csw_phys = in_ring.push(msc_dma, csw_trb)?;
-        fence(Ordering::SeqCst);
-        let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(30))?;
-        bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci_i))
-            .map_err(|_| DriverError::Hardware(30))?;
-        let ev3 = self.wait_for_event(|ev| {
-            ev.trb_type() == TRB_TYPE_TRANSFER_EVENT
-                && ev.slot_id() == slot_id
-                && ev.endpoint_id() == dci_i
-                && ev.param == csw_phys
-        })?;
-        let cc3 = ev3.completion_code();
-        if cc3 != CC_SUCCESS && cc3 != CC_SHORT_PACKET {
-            return Err(DriverError::Hardware(30));
-        }
-
-        let mut raw_csw = [0u8; CSW_LEN];
-        for (i, dst) in raw_csw.iter_mut().enumerate() {
-            *dst = msc_dma
-                .read8(csw_off + i)
-                .map_err(|_| DriverError::Hardware(30))?;
-        }
-        let csw = decode_csw(&raw_csw).ok_or(DriverError::Protocol(7))?;
-        if csw.tag != tag {
-            return Err(DriverError::Protocol(7));
-        }
-        Ok(csw.status)
-    }
-
     /// Scans xHCI root hub ports for hotplugged or detached USB Mass Storage / HID devices.
     pub fn poll_hotplug(&mut self) {
         let limit = self.max_ports.min(32);
@@ -1220,137 +766,7 @@ impl XhciDriver {
         }
     }
 
-    pub fn msc_sectors_live(&self) -> u64 {
-        self.msc_dev.as_ref().map_or(0, |m| m.sectors)
-    }
-
-    pub fn msc_read_sectors(&mut self, sector: u64, count: u64, out: &mut [u8]) -> Result<(), u64> {
-        let mut msc = self.msc_dev.take().ok_or(BLK_STATUS_IO)?;
-        let lba = sector as u32;
-        let blocks = count as u16;
-        let cdb = scsi_read_10(lba, blocks);
-        let tag = msc.next_tag;
-        msc.next_tag = msc.next_tag.wrapping_add(1);
-        let mut res = self.bot_scsi_in(
-            &msc.dma,
-            msc.slot_id,
-            msc.dci_o,
-            msc.dci_i,
-            &mut msc.out_ring,
-            &mut msc.in_ring,
-            MSC_CBW_OFF,
-            MSC_CSW_OFF,
-            MSC_DATA_OFF,
-            tag,
-            &cdb,
-            out,
-        );
-        if matches!(res, Ok(st) if st != CSW_STATUS_PASSED) {
-            let mut sense = [0u8; 18];
-            let sense_tag = msc.next_tag;
-            msc.next_tag = msc.next_tag.wrapping_add(1);
-            let _ = self.bot_scsi_in(
-                &msc.dma,
-                msc.slot_id,
-                msc.dci_o,
-                msc.dci_i,
-                &mut msc.out_ring,
-                &mut msc.in_ring,
-                MSC_CBW_OFF,
-                MSC_CSW_OFF,
-                MSC_DATA_OFF,
-                sense_tag,
-                &scsi_request_sense(18),
-                &mut sense,
-            );
-            let retry_tag = msc.next_tag;
-            msc.next_tag = msc.next_tag.wrapping_add(1);
-            res = self.bot_scsi_in(
-                &msc.dma,
-                msc.slot_id,
-                msc.dci_o,
-                msc.dci_i,
-                &mut msc.out_ring,
-                &mut msc.in_ring,
-                MSC_CBW_OFF,
-                MSC_CSW_OFF,
-                MSC_DATA_OFF,
-                retry_tag,
-                &cdb,
-                out,
-            );
-        }
-        self.msc_dev = Some(msc);
-        match res {
-            Ok(CSW_STATUS_PASSED) => Ok(()),
-            _ => Err(BLK_STATUS_IO),
-        }
-    }
-
-    pub fn msc_write_sectors(&mut self, sector: u64, count: u64, data: &[u8]) -> Result<(), u64> {
-        let mut msc = self.msc_dev.take().ok_or(BLK_STATUS_IO)?;
-        let lba = sector as u32;
-        let blocks = count as u16;
-        let cdb = scsi_write_10(lba, blocks);
-        let tag = msc.next_tag;
-        msc.next_tag = msc.next_tag.wrapping_add(1);
-        let mut res = self.bot_scsi_out(
-            &msc.dma,
-            msc.slot_id,
-            msc.dci_o,
-            msc.dci_i,
-            &mut msc.out_ring,
-            &mut msc.in_ring,
-            MSC_CBW_OFF,
-            MSC_CSW_OFF,
-            MSC_DATA_OFF,
-            tag,
-            &cdb,
-            data,
-        );
-        if matches!(res, Ok(st) if st != CSW_STATUS_PASSED) {
-            let mut sense = [0u8; 18];
-            let sense_tag = msc.next_tag;
-            msc.next_tag = msc.next_tag.wrapping_add(1);
-            let _ = self.bot_scsi_in(
-                &msc.dma,
-                msc.slot_id,
-                msc.dci_o,
-                msc.dci_i,
-                &mut msc.out_ring,
-                &mut msc.in_ring,
-                MSC_CBW_OFF,
-                MSC_CSW_OFF,
-                MSC_DATA_OFF,
-                sense_tag,
-                &scsi_request_sense(18),
-                &mut sense,
-            );
-            let retry_tag = msc.next_tag;
-            msc.next_tag = msc.next_tag.wrapping_add(1);
-            res = self.bot_scsi_out(
-                &msc.dma,
-                msc.slot_id,
-                msc.dci_o,
-                msc.dci_i,
-                &mut msc.out_ring,
-                &mut msc.in_ring,
-                MSC_CBW_OFF,
-                MSC_CSW_OFF,
-                MSC_DATA_OFF,
-                retry_tag,
-                &cdb,
-                data,
-            );
-        }
-        self.msc_dev = Some(msc);
-        match res {
-            Ok(CSW_STATUS_PASSED) => Ok(()),
-            _ => Err(BLK_STATUS_IO),
-        }
-    }
-
-    fn zero_input_context(&self) -> Result<(), DriverError> {
+    pub(crate) fn zero_input_context(&self) -> Result<(), DriverError> {
         let bytes = 33 * self.ctx_size;
         for off in (0..bytes).step_by(8) {
             self.dma
@@ -1669,502 +1085,4 @@ fn write_mmio_u64(bar: &MmioBar, offset: usize, value: u64) -> Result<(), Driver
     bar.write32(offset + 4, (value >> 32) as u32)
         .map_err(|_| DriverError::Hardware(33))?;
     Ok(())
-}
-
-fn send_reply(
-    endpoint: &Endpoint,
-    correlation: u64,
-    reply: Reply,
-) -> Result<(), rustic_sdk::Error> {
-    let message = Message::new(correlation, &reply.encode())?;
-    loop {
-        match endpoint.send(&message) {
-            Ok(()) => return Ok(()),
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                sdk_runtime::wait_set(&[endpoint.token()], 1)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-struct AttachedBlockVmo {
-    vmo: Vmo,
-    mapping: VmoMapping,
-}
-
-impl AttachedBlockVmo {
-    fn detach(self) {
-        let _ = self.mapping.unmap();
-        let _ = self.vmo.close();
-    }
-}
-
-fn send_block_reply(
-    endpoint: &Endpoint,
-    correlation: u64,
-    reply: BlockReply,
-) -> Result<(), rustic_sdk::Error> {
-    let message = Message::new(correlation, &reply.encode())?;
-    loop {
-        match endpoint.send(&message) {
-            Ok(()) => return Ok(()),
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                sdk_runtime::wait_set(&[endpoint.token()], 1)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn send_net_reply(
-    endpoint: &Endpoint,
-    correlation: u64,
-    reply: NetReply,
-) -> Result<(), rustic_sdk::Error> {
-    let message = Message::new(correlation, &reply.encode())?;
-    loop {
-        match endpoint.send(&message) {
-            Ok(()) => return Ok(()),
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                sdk_runtime::wait_set(&[endpoint.token()], 1)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
-    let block_channel = aux_channels & 0xFFFF_FFFF;
-    let net_channel = aux_channels >> 32;
-    if client_channel == 0 {
-        if block_channel != 0 {
-            let _ = Endpoint::from_bootstrap(block_channel).close();
-        }
-        if net_channel != 0 {
-            let _ = Endpoint::from_bootstrap(net_channel).close();
-        }
-        return 1;
-    }
-    let mut input_ep = Some(Endpoint::from_bootstrap(client_channel));
-    let mut block_ep = (block_channel != 0).then(|| Endpoint::from_bootstrap(block_channel));
-    let mut net_ep = (net_channel != 0).then(|| Endpoint::from_bootstrap(net_channel));
-
-    let allow_empty = block_ep.is_some() || net_ep.is_some();
-    let mut driver = match XhciDriver::open(allow_empty) {
-        Ok(d) => d,
-        Err(err) => {
-            if let Some(ep) = input_ep.take() {
-                let _ = ep.close();
-            }
-            if let Some(ep) = block_ep.take() {
-                let _ = ep.close();
-            }
-            if let Some(ep) = net_ep.take() {
-                let _ = ep.close();
-            }
-            return err.exit_code();
-        }
-    };
-
-    let mut block_vmo: Option<AttachedBlockVmo> = None;
-    let mut net_vmo: Option<AttachedBlockVmo> = None;
-
-    loop {
-        driver.poll_all();
-
-        let mut progressed = false;
-
-        if let Some(ep) = input_ep.as_ref() {
-            match ep.receive() {
-                Ok(msg) => {
-                    progressed = true;
-                    let correlation = msg.correlation();
-                    let close_input = if client_pid != 0 && msg.sender() != client_pid {
-                        send_reply(ep, correlation, Reply::error(STATUS_INVALID)).is_err()
-                    } else {
-                        match Request::decode(msg.payload()) {
-                            Err(_) => {
-                                send_reply(ep, correlation, Reply::error(STATUS_INVALID)).is_err()
-                            }
-                            Ok(Request::Info) => {
-                                driver.poll_all();
-                                driver.poll_hotplug();
-                                let reply = Reply::info_full(
-                                    driver.device_count(),
-                                    driver.keyboard_count(),
-                                    driver.pointer_count(),
-                                    driver.msc_count,
-                                    driver.msc_sectors,
-                                    driver.msc_lba0_hash,
-                                    pack_usb_net_word(driver.usb_net_count, driver.usb_net_mac),
-                                );
-                                send_reply(ep, correlation, reply).is_err()
-                            }
-                            Ok(Request::Poll) => {
-                                let (events, count) = driver.drain_events();
-                                send_reply(ep, correlation, Reply::events(&events[..count]))
-                                    .is_err()
-                            }
-                            Ok(Request::Exit) => {
-                                let _ = send_reply(ep, correlation, Reply::ok());
-                                true
-                            }
-                        }
-                    };
-                    if close_input {
-                        if let Some(done) = input_ep.take() {
-                            let _ = done.close();
-                        }
-                        if block_vmo.is_none() && net_vmo.is_none() {
-                            break;
-                        }
-                    }
-                }
-                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {}
-                Err(_) => {
-                    if let Some(dead) = input_ep.take() {
-                        let _ = dead.close();
-                    }
-                    if block_vmo.is_none() && net_vmo.is_none() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(ep) = block_ep.as_ref() {
-            match ep.receive() {
-                Ok(msg) => {
-                    progressed = true;
-                    let correlation = msg.correlation();
-                    let req = match BlockRequest::decode(msg.payload()) {
-                        Ok(r) => r,
-                        Err(_) => {
-                            if send_block_reply(
-                                ep,
-                                correlation,
-                                BlockReply::error(BLK_STATUS_INVALID),
-                            )
-                            .is_err()
-                            {
-                                if let Some(dead) = block_ep.take() {
-                                    let _ = dead.close();
-                                }
-                                if let Some(v) = block_vmo.take() {
-                                    v.detach();
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    let mut close_block = false;
-                    let reply = match req {
-                        BlockRequest::AttachVmo { handle } => {
-                            if let Some(prev) = block_vmo.take() {
-                                prev.detach();
-                            }
-                            let vmo = Vmo::from_handle(handle);
-                            match vmo.map(true) {
-                                Ok(mapping) => {
-                                    block_vmo = Some(AttachedBlockVmo { vmo, mapping });
-                                    BlockReply::ok()
-                                }
-                                Err(_) => {
-                                    let _ = vmo.close();
-                                    BlockReply::error(BLK_STATUS_INVALID)
-                                }
-                            }
-                        }
-                        BlockRequest::Geometry => {
-                            driver.poll_hotplug();
-                            let sectors = driver.msc_sectors_live();
-                            if sectors > 0 {
-                                BlockReply::geometry(sectors, false)
-                            } else {
-                                BlockReply::error(BLK_STATUS_IO)
-                            }
-                        }
-                        BlockRequest::Read {
-                            sector,
-                            count,
-                            vmo_offset,
-                        } => {
-                            let sectors = driver.msc_sectors_live();
-                            if sectors == 0 {
-                                BlockReply::error(BLK_STATUS_IO)
-                            } else if let Some(ref mut attached) = block_vmo {
-                                if let Some(slice) = attached.mapping.as_mut_slice() {
-                                    match validate_io_range(
-                                        sector,
-                                        count,
-                                        vmo_offset,
-                                        sectors,
-                                        slice.len(),
-                                    ) {
-                                        Ok((start, len)) => match driver.msc_read_sectors(
-                                            sector,
-                                            count,
-                                            &mut slice[start..start + len],
-                                        ) {
-                                            Ok(()) => BlockReply::ok(),
-                                            Err(st) => BlockReply::error(st),
-                                        },
-                                        Err(st) => BlockReply::error(st),
-                                    }
-                                } else {
-                                    BlockReply::error(BLK_STATUS_NO_VMO)
-                                }
-                            } else {
-                                BlockReply::error(BLK_STATUS_NO_VMO)
-                            }
-                        }
-                        BlockRequest::Write {
-                            sector,
-                            count,
-                            vmo_offset,
-                        } => {
-                            let sectors = driver.msc_sectors_live();
-                            if sectors == 0 {
-                                BlockReply::error(BLK_STATUS_IO)
-                            } else if let Some(ref attached) = block_vmo {
-                                let slice = attached.mapping.as_slice();
-                                match validate_io_range(
-                                    sector,
-                                    count,
-                                    vmo_offset,
-                                    sectors,
-                                    slice.len(),
-                                ) {
-                                    Ok((start, len)) => match driver.msc_write_sectors(
-                                        sector,
-                                        count,
-                                        &slice[start..start + len],
-                                    ) {
-                                        Ok(()) => BlockReply::ok(),
-                                        Err(st) => BlockReply::error(st),
-                                    },
-                                    Err(st) => BlockReply::error(st),
-                                }
-                            } else {
-                                BlockReply::error(BLK_STATUS_NO_VMO)
-                            }
-                        }
-                        BlockRequest::Flush => {
-                            if driver.msc_sectors_live() > 0 {
-                                BlockReply::ok()
-                            } else {
-                                BlockReply::error(BLK_STATUS_IO)
-                            }
-                        }
-                        BlockRequest::Exit => {
-                            close_block = true;
-                            BlockReply::ok()
-                        }
-                    };
-                    if send_block_reply(ep, correlation, reply).is_err() || close_block {
-                        if let Some(done) = block_ep.take() {
-                            let _ = done.close();
-                        }
-                        if let Some(v) = block_vmo.take() {
-                            v.detach();
-                        }
-                    }
-                }
-                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {}
-                Err(_) => {
-                    if let Some(dead) = block_ep.take() {
-                        let _ = dead.close();
-                    }
-                    if let Some(v) = block_vmo.take() {
-                        v.detach();
-                    }
-                }
-            }
-        }
-
-        if let Some(ep) = net_ep.as_ref() {
-            match ep.receive() {
-                Ok(msg) => {
-                    progressed = true;
-                    let correlation = msg.correlation();
-                    let req = match NetRequest::decode(msg.payload()) {
-                        Ok(r) => r,
-                        Err(st) => {
-                            if send_net_reply(ep, correlation, NetReply::error(st)).is_err() {
-                                if let Some(dead) = net_ep.take() {
-                                    let _ = dead.close();
-                                }
-                                if let Some(v) = net_vmo.take() {
-                                    v.detach();
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    let mut close_net = false;
-                    let reply = match req {
-                        NetRequest::AttachVmo { handle, bytes } => {
-                            if let Some(prev) = net_vmo.take() {
-                                prev.detach();
-                            }
-                            let vmo = Vmo::from_handle(handle);
-                            match vmo.map(true) {
-                                Ok(mapping) => {
-                                    let mapped = mapping.len() as u64;
-                                    if bytes != 0 && bytes > mapped {
-                                        let _ = mapping.unmap();
-                                        let _ = vmo.close();
-                                        NetReply::error(NET_STATUS_BOUNDS)
-                                    } else {
-                                        let active = if bytes == 0 { mapped } else { bytes };
-                                        net_vmo = Some(AttachedBlockVmo { vmo, mapping });
-                                        NetReply::with_w1(active)
-                                    }
-                                }
-                                Err(_) => {
-                                    let _ = vmo.close();
-                                    NetReply::error(NET_STATUS_INVALID)
-                                }
-                            }
-                        }
-                        NetRequest::Info => match driver.usb_net_mac_active() {
-                            Some(mac) => NetReply::info_with_proto(
-                                mac,
-                                ETH_MTU,
-                                driver.usb_net_protocol_wire(),
-                            ),
-                            None => NetReply::error(NET_STATUS_IO),
-                        },
-                        NetRequest::SendFrame { vmo_offset, len } => {
-                            if let Some(ref attached) = net_vmo {
-                                let slice = attached.mapping.as_slice();
-                                match validate_net_vmo_range(vmo_offset, len, slice.len()) {
-                                    Ok((start, count)) => {
-                                        match driver
-                                            .usb_net_send_frame(&slice[start..start + count])
-                                        {
-                                            Ok(()) => NetReply::with_w1(count as u64),
-                                            Err(st) => NetReply::error(st),
-                                        }
-                                    }
-                                    Err(st) => NetReply::error(st),
-                                }
-                            } else {
-                                NetReply::error(NET_STATUS_NO_VMO)
-                            }
-                        }
-                        NetRequest::RecvFrame {
-                            vmo_offset,
-                            max_len,
-                            timeout_ticks,
-                        } => {
-                            if let Some(ref mut attached) = net_vmo {
-                                if let Some(slice) = attached.mapping.as_mut_slice() {
-                                    match validate_net_vmo_range(vmo_offset, max_len, slice.len()) {
-                                        Ok((start, cap)) => {
-                                            match driver.usb_net_recv_frame(timeout_ticks) {
-                                                Some(frame) => {
-                                                    if frame.len() > cap {
-                                                        NetReply::error(NET_STATUS_BOUNDS)
-                                                    } else {
-                                                        slice[start..start + frame.len()]
-                                                            .copy_from_slice(&frame);
-                                                        NetReply::with_w1(frame.len() as u64)
-                                                    }
-                                                }
-                                                None => NetReply::with_w1(0),
-                                            }
-                                        }
-                                        Err(st) => NetReply::error(st),
-                                    }
-                                } else {
-                                    NetReply::error(NET_STATUS_NO_VMO)
-                                }
-                            } else {
-                                NetReply::error(NET_STATUS_NO_VMO)
-                            }
-                        }
-                        NetRequest::Exit => {
-                            close_net = true;
-                            NetReply::ok()
-                        }
-                    };
-                    if send_net_reply(ep, correlation, reply).is_err() || close_net {
-                        if let Some(done) = net_ep.take() {
-                            let _ = done.close();
-                        }
-                        if let Some(v) = net_vmo.take() {
-                            v.detach();
-                        }
-                    }
-                }
-                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {}
-                Err(_) => {
-                    if let Some(dead) = net_ep.take() {
-                        let _ = dead.close();
-                    }
-                    if let Some(v) = net_vmo.take() {
-                        v.detach();
-                    }
-                }
-            }
-        }
-
-        if input_ep.is_none()
-            && (block_ep.is_none() || block_vmo.is_none())
-            && (net_ep.is_none() || net_vmo.is_none())
-        {
-            break;
-        }
-
-        if !progressed {
-            let mut wait_tokens = [0u64; 3];
-            let mut n = 0usize;
-            if let Some(ep) = input_ep.as_ref() {
-                wait_tokens[n] = ep.token();
-                n += 1;
-            }
-            if let Some(ep) = block_ep.as_ref() {
-                wait_tokens[n] = ep.token();
-                n += 1;
-            }
-            if let Some(ep) = net_ep.as_ref() {
-                wait_tokens[n] = ep.token();
-                n += 1;
-            }
-            if n == 0 {
-                break;
-            }
-            if sdk_runtime::wait_set(&wait_tokens[..n], IDLE_WAIT_TICKS).is_err() {
-                if n == 1 {
-                    break;
-                }
-                // When waiting on multiple endpoints, re-poll receive() so only the closed
-                // endpoint is retired without terminating surviving channels.
-                continue;
-            }
-        }
-    }
-
-    if let Some(v) = net_vmo.take() {
-        v.detach();
-    }
-    if let Some(ep) = net_ep.take() {
-        let _ = ep.close();
-    }
-    if let Some(v) = block_vmo.take() {
-        v.detach();
-    }
-    if let Some(ep) = block_ep.take() {
-        let _ = ep.close();
-    }
-    if let Some(ep) = input_ep.take() {
-        let _ = ep.close();
-    }
-    driver.shutdown();
-    0
 }

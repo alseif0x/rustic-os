@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure USB-Ethernet (`CDC-ECM` `02:06` & `RNDIS` `02:02:FF` / `E0:01:03` / `EF:04:01`)
+//! Pure USB-Ethernet (`CDC-ECM`, `CDC-NCM`, `RNDIS`, `RTL8152/8153/8156`, `AX88179/178A`)
 //! descriptor parser, MAC string decoder, and MS-RNDIS 1.0 control/data wire codecs
 //! for `xhci-drv` (`#![forbid(unsafe_code)]`).
 
 use alloc::vec::Vec;
 
-use crate::net_proto::{
-    MAX_ETH_FRAME_BYTES, MIN_ETH_FRAME_BYTES, USB_NET_PROTO_CDC_ECM, USB_NET_PROTO_RNDIS,
+use crate::{
+    net_proto::{
+        MAX_ETH_FRAME_BYTES, MIN_ETH_FRAME_BYTES, USB_NET_PROTO_AX88179, USB_NET_PROTO_CDC_ECM,
+        USB_NET_PROTO_CDC_NCM, USB_NET_PROTO_RNDIS, USB_NET_PROTO_RTL8152,
+    },
+    usb_net_ext::{USB_SUBCLASS_NCM, is_ax88179_vid_pid, is_rtl8152_vid_pid},
 };
 
 pub const USB_DESC_CONFIGURATION: u8 = 2;
@@ -63,6 +67,9 @@ pub const RNDIS_PACKET_HDR_LEN: usize = 44;
 pub enum UsbNetProtocol {
     CdcEcm,
     Rndis,
+    CdcNcm,
+    Rtl8152,
+    Ax88179,
 }
 
 impl UsbNetProtocol {
@@ -70,7 +77,16 @@ impl UsbNetProtocol {
         match self {
             Self::CdcEcm => USB_NET_PROTO_CDC_ECM,
             Self::Rndis => USB_NET_PROTO_RNDIS,
+            Self::CdcNcm => USB_NET_PROTO_CDC_NCM,
+            Self::Rtl8152 => USB_NET_PROTO_RTL8152,
+            Self::Ax88179 => USB_NET_PROTO_AX88179,
         }
+    }
+
+    /// Returns `true` for standard class-compliant USB CDC Ethernet protocols (`CDC-ECM` / `CDC-NCM`),
+    /// which are preferred over vendor-specific or RNDIS alternate configurations on multi-config dongles.
+    pub const fn is_standard_cdc(self) -> bool {
+        matches!(self, Self::CdcEcm | Self::CdcNcm)
     }
 }
 
@@ -101,6 +117,8 @@ pub struct RndisInitInfo {
 const fn classify_usb_net_comm(class: u8, subclass: u8, proto: u8) -> Option<UsbNetProtocol> {
     if class == USB_CLASS_CDC && subclass == USB_SUBCLASS_ECM {
         Some(UsbNetProtocol::CdcEcm)
+    } else if class == USB_CLASS_CDC && subclass == USB_SUBCLASS_NCM {
+        Some(UsbNetProtocol::CdcNcm)
     } else if (class == USB_CLASS_CDC
         && subclass == USB_SUBCLASS_ACM_RNDIS
         && proto == USB_PROTO_RNDIS_VENDOR)
@@ -117,8 +135,15 @@ const fn classify_usb_net_comm(class: u8, subclass: u8, proto: u8) -> Option<Usb
     }
 }
 
-/// Scans a USB Configuration Descriptor bundle for a CDC-ECM or RNDIS USB-Ethernet device.
+/// Scans a USB Configuration Descriptor bundle for a standard CDC-ECM, CDC-NCM, or RNDIS device.
 pub fn parse_usb_net_config(cfg: &[u8]) -> Option<UsbNetConfig> {
+    parse_usb_net_config_with_ids(cfg, 0, 0)
+}
+
+/// Scans a USB Configuration Descriptor bundle for CDC-ECM, CDC-NCM, RNDIS, or vendor-specific
+/// Realtek `RTL8152/8153/8156` and ASIX `AX88179/AX88178A` USB-Ethernet interfaces using the
+/// device's `(idVendor, idProduct)` pair.
+pub fn parse_usb_net_config_with_ids(cfg: &[u8], vid: u16, pid: u16) -> Option<UsbNetConfig> {
     if cfg.len() < 9 || cfg[1] != USB_DESC_CONFIGURATION {
         return None;
     }
@@ -137,6 +162,22 @@ pub fn parse_usb_net_config(cfg: &[u8]) -> Option<UsbNetConfig> {
     let mut bulk_out_ep = 0u8;
     let mut bulk_out_mps = 0u16;
 
+    // Fallback tracking for vendor-specific RTL8152 / AX88179 Bulk IN/OUT interfaces.
+    let vendor_proto = if is_rtl8152_vid_pid(vid, pid) {
+        Some(UsbNetProtocol::Rtl8152)
+    } else if is_ax88179_vid_pid(vid, pid) {
+        Some(UsbNetProtocol::Ax88179)
+    } else {
+        None
+    };
+    let mut in_vendor_iface = false;
+    let mut v_iface = 0u8;
+    let mut v_alt = 0u8;
+    let mut v_bulk_in_ep = 0u8;
+    let mut v_bulk_in_mps = 0u16;
+    let mut v_bulk_out_ep = 0u8;
+    let mut v_bulk_out_mps = 0u16;
+
     let mut off = 0usize;
     while off + 2 <= total_len {
         let len = usize::from(cfg[off]);
@@ -153,6 +194,7 @@ pub fn parse_usb_net_config(cfg: &[u8]) -> Option<UsbNetConfig> {
                 let subclass = desc[6];
                 let proto = desc[7];
                 in_data_iface = false;
+                in_vendor_iface = false;
                 if let Some(net_proto) = classify_usb_net_comm(class, subclass, proto) {
                     matched_proto = Some(net_proto);
                     comm_iface = iface_num;
@@ -166,6 +208,12 @@ pub fn parse_usb_net_config(cfg: &[u8]) -> Option<UsbNetConfig> {
                         data_iface = iface_num;
                         data_alt = alt;
                     }
+                } else if vendor_proto.is_some() && class == USB_CLASS_VENDOR_SPECIFIC {
+                    in_vendor_iface = true;
+                    if v_bulk_in_ep == 0 || v_bulk_out_ep == 0 {
+                        v_iface = iface_num;
+                        v_alt = alt;
+                    }
                 }
             }
             USB_DESC_CS_INTERFACE if len >= 5 && matched_proto.is_some() => {
@@ -173,18 +221,27 @@ pub fn parse_usb_net_config(cfg: &[u8]) -> Option<UsbNetConfig> {
                     mac_string_index = desc[3];
                 }
             }
-            USB_DESC_ENDPOINT if len >= 7 && in_data_iface => {
+            USB_DESC_ENDPOINT if len >= 7 && (in_data_iface || in_vendor_iface) => {
                 let ep_addr = desc[2];
                 let attrs = desc[3] & 0x03;
                 let mps = u16::from_le_bytes([desc[4], desc[5]]) & 0x07FF;
                 if attrs == 0x02 {
-                    // Bulk endpoint
-                    if ep_addr & 0x80 != 0 && bulk_in_ep == 0 {
-                        bulk_in_ep = ep_addr & 0x0F;
-                        bulk_in_mps = mps;
-                    } else if ep_addr & 0x80 == 0 && bulk_out_ep == 0 {
-                        bulk_out_ep = ep_addr & 0x0F;
-                        bulk_out_mps = mps;
+                    if in_data_iface {
+                        if ep_addr & 0x80 != 0 && bulk_in_ep == 0 {
+                            bulk_in_ep = ep_addr & 0x0F;
+                            bulk_in_mps = mps;
+                        } else if ep_addr & 0x80 == 0 && bulk_out_ep == 0 {
+                            bulk_out_ep = ep_addr & 0x0F;
+                            bulk_out_mps = mps;
+                        }
+                    } else if in_vendor_iface {
+                        if ep_addr & 0x80 != 0 && v_bulk_in_ep == 0 {
+                            v_bulk_in_ep = ep_addr & 0x0F;
+                            v_bulk_in_mps = mps;
+                        } else if ep_addr & 0x80 == 0 && v_bulk_out_ep == 0 {
+                            v_bulk_out_ep = ep_addr & 0x0F;
+                            v_bulk_out_mps = mps;
+                        }
                     }
                 }
             }
@@ -197,7 +254,7 @@ pub fn parse_usb_net_config(cfg: &[u8]) -> Option<UsbNetConfig> {
         && bulk_in_ep != 0
         && bulk_out_ep != 0
     {
-        Some(UsbNetConfig {
+        return Some(UsbNetConfig {
             config_value,
             comm_iface,
             data_iface,
@@ -209,10 +266,29 @@ pub fn parse_usb_net_config(cfg: &[u8]) -> Option<UsbNetConfig> {
             bulk_out_mps,
             is_ecm: protocol == UsbNetProtocol::CdcEcm,
             protocol,
-        })
-    } else {
-        None
+        });
     }
+
+    if let Some(protocol) = vendor_proto
+        && v_bulk_in_ep != 0
+        && v_bulk_out_ep != 0
+    {
+        return Some(UsbNetConfig {
+            config_value,
+            comm_iface: v_iface,
+            data_iface: v_iface,
+            data_alt: v_alt,
+            mac_string_index: 0,
+            bulk_in_ep: v_bulk_in_ep,
+            bulk_in_mps: v_bulk_in_mps,
+            bulk_out_ep: v_bulk_out_ep,
+            bulk_out_mps: v_bulk_out_mps,
+            is_ecm: false,
+            protocol,
+        });
+    }
+
+    None
 }
 
 /// Decodes a USB UTF-16LE String Descriptor carrying 12 hex digits (`"525400778899"`)
@@ -571,5 +647,54 @@ mod tests {
         let mut bad_out = Vec::new();
         rndis_unwrap_packets(&corrupt, &mut bad_out);
         assert!(bad_out.is_empty());
+    }
+
+    #[test]
+    fn parses_cdc_ncm_and_vendor_rtl8152_ax88179_configs() {
+        // 1. Standard USB CDC-NCM (02:0D:00 + CDC-Data alt 1)
+        let mut ncm_cfg = Vec::new();
+        ncm_cfg.extend_from_slice(&[9, USB_DESC_CONFIGURATION, 54, 0, 2, 2, 0, 0x80, 50]);
+        ncm_cfg.extend_from_slice(&[9, USB_DESC_INTERFACE, 0, 0, 1, 0x02, 0x0D, 0x00, 0]);
+        ncm_cfg.extend_from_slice(&[
+            13,
+            USB_DESC_CS_INTERFACE,
+            CDC_CS_SUBTYPE_ETHERNET,
+            5,
+            0,
+            0,
+            0,
+            0,
+            0xEA,
+            0x05,
+            0,
+            0,
+            0,
+        ]);
+        ncm_cfg.extend_from_slice(&[9, USB_DESC_INTERFACE, 1, 1, 2, 0x0A, 0x00, 0x01, 0]);
+        ncm_cfg.extend_from_slice(&[7, USB_DESC_ENDPOINT, 0x81, 0x02, 0x00, 0x04, 0]); // 1024B USB3
+        ncm_cfg.extend_from_slice(&[7, USB_DESC_ENDPOINT, 0x02, 0x02, 0x00, 0x04, 0]);
+        let parsed_ncm = parse_usb_net_config(&ncm_cfg).expect("CDC-NCM parsed");
+        assert_eq!(parsed_ncm.protocol, UsbNetProtocol::CdcNcm);
+        assert!(parsed_ncm.protocol.is_standard_cdc());
+        assert_eq!(parsed_ncm.protocol.wire_code(), USB_NET_PROTO_CDC_NCM);
+        assert_eq!(parsed_ncm.mac_string_index, 5);
+        assert_eq!(parsed_ncm.bulk_in_mps, 1024);
+
+        // 2. Vendor-specific Realtek RTL8153 (0x0BDA:0x8153) & ASIX AX88179 (0x0B95:0x1790)
+        let mut vendor_cfg = Vec::new();
+        vendor_cfg.extend_from_slice(&[9, USB_DESC_CONFIGURATION, 32, 0, 1, 1, 0, 0x80, 50]);
+        vendor_cfg.extend_from_slice(&[9, USB_DESC_INTERFACE, 0, 0, 2, 0xFF, 0xFF, 0x00, 0]);
+        vendor_cfg.extend_from_slice(&[7, USB_DESC_ENDPOINT, 0x81, 0x02, 0x00, 0x04, 0]);
+        vendor_cfg.extend_from_slice(&[7, USB_DESC_ENDPOINT, 0x02, 0x02, 0x00, 0x04, 0]);
+
+        assert!(parse_usb_net_config(&vendor_cfg).is_none());
+        let rtl = parse_usb_net_config_with_ids(&vendor_cfg, 0x0BDA, 0x8153).expect("RTL8153");
+        assert_eq!(rtl.protocol, UsbNetProtocol::Rtl8152);
+        assert_eq!(rtl.protocol.wire_code(), USB_NET_PROTO_RTL8152);
+        assert!(!rtl.protocol.is_standard_cdc());
+
+        let asix = parse_usb_net_config_with_ids(&vendor_cfg, 0x0B95, 0x1790).expect("AX88179");
+        assert_eq!(asix.protocol, UsbNetProtocol::Ax88179);
+        assert_eq!(asix.protocol.wire_code(), USB_NET_PROTO_AX88179);
     }
 }
