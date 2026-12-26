@@ -59,6 +59,19 @@ pub fn unmap(address: u64, pages: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Updates hardware PTE write permissions on the owned heap run `address .. address + pages`.
+///
+/// Pages remain strictly non-executable (`W^X`); `writable = false` makes the run
+/// hardware read-only and `writable = true` restores read-write access.
+pub fn protect(address: u64, pages: u64, writable: bool) -> Result<(), Error> {
+    let flags = if writable { abi::WRITE } else { abi::READ };
+    // SAFETY: PROTECT takes three integers; no pointer or borrow crosses the call.
+    if Error::decode(unsafe { arch::call(abi::PROTECT, address, pages, flags) })? != 0 {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
 pub fn query(what: Query) -> Result<u64, Error> {
     // SAFETY: QUERY takes one integer selector and two reserved zero words.
     Error::decode(unsafe { arch::call(abi::QUERY, what.selector(), 0, 0) })

@@ -607,6 +607,25 @@ impl PosixState {
         Ok(())
     }
 
+    /// Reads up to `dst.len()` bytes from open descriptor `fd` at byte `offset`
+    /// without altering the descriptor's read/write cursor.
+    pub fn read_at(&self, fd: c_int, offset: u64, dst: &mut [u8]) -> Result<usize, c_int> {
+        let idx = fd_slot(fd).ok_or(EBADF)?;
+        let file = self.files[idx].as_ref().ok_or(EBADF)?;
+        if !file.readable {
+            return Err(EACCES);
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if off >= file.data.len() || dst.is_empty() {
+            return Ok(0);
+        }
+        let n = (file.data.len() - off).min(dst.len());
+        dst[..n].copy_from_slice(&file.data[off..off + n]);
+        Ok(n)
+    }
+
     pub fn pread(&mut self, fd: c_int, out: &mut [u8], offset: off_t) -> Result<usize, c_int> {
         if offset < 0 {
             return Err(EINVAL);
@@ -990,6 +1009,33 @@ fn fd_slot(fd: c_int) -> Option<usize> {
     }
     let idx = (fd - POSIX_FD_BASE) as usize;
     (idx < MAX_POSIX_FDS).then_some(idx)
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+static HOST_POSIX: rustic_std::sync::Mutex<PosixState> =
+    rustic_std::sync::Mutex::new(PosixState::new());
+
+/// Runs `f` against the process-wide host [`PosixState`] used by file-backed `mmap`.
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn with_host_posix<T>(f: impl FnOnce(&mut PosixState) -> T) -> T {
+    let mut state = HOST_POSIX.lock();
+    f(&mut state)
+}
+
+/// Reads up to `dst.len()` bytes from an open POSIX descriptor at byte `offset`
+/// without advancing the descriptor cursor (used by file-backed `MAP_PRIVATE` `mmap`).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn read_fd_at(fd: c_int, offset: u64, dst: &mut [u8]) -> Result<usize, c_int> {
+    let _ = fd_slot(fd).ok_or(EBADF)?;
+    crate::ui::with_guest_posix(|_bus, st| st.read_at(fd, offset, dst))
+}
+
+/// Reads up to `dst.len()` bytes from an open POSIX descriptor at byte `offset`
+/// without advancing the descriptor cursor (host test backing for file-backed `mmap`).
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn read_fd_at(fd: c_int, offset: u64, dst: &mut [u8]) -> Result<usize, c_int> {
+    let state = HOST_POSIX.lock();
+    state.read_at(fd, offset, dst)
 }
 
 #[cfg(test)]

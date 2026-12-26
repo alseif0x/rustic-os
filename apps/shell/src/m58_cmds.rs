@@ -531,6 +531,8 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  pwd / cd [path]              Print or change working directory\n",
         "  ls [path] / cat [path...]    List directory entries or print file contents\n",
         "  mkdir / rm / rmdir / mv      Create, remove, or rename files and directories\n",
+        "  ln [-s] <target> <link>      Create hard link or symbolic link (-s)\n",
+        "  readlink <path> / fstrim     Inspect symlink target or TRIM free RusticFS blocks\n",
         "  stat <path> / df / sync      Inspect metadata, usage, or flush RusticFS\n",
         "  snap <create|list|rollback|delete|diff>  Manage CoW snapshots\n",
         "  grep / wc / head / sort      Text pipeline filters\n",

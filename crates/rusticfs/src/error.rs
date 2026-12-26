@@ -36,6 +36,8 @@ pub enum Error {
     SnapshotNotFound,
     /// Operation is not supported.
     Unsupported,
+    /// Too many levels of symbolic links encountered while resolving a path.
+    Loop,
 }
 
 impl fmt::Display for Error {
@@ -56,6 +58,7 @@ impl fmt::Display for Error {
             Self::SnapshotExists => "snapshot already exists",
             Self::SnapshotNotFound => "snapshot not found",
             Self::Unsupported => "unsupported operation",
+            Self::Loop => "too many levels of symbolic links",
         };
         f.write_str(msg)
     }

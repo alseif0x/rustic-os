@@ -74,27 +74,38 @@ impl<const LEVEL: u8> OrderedSpinLock<LEVEL> {
 
     fn lock(&self) -> OrderedLockGuard<'_, LEVEL> {
         let level = LockLevel::from_raw(LEVEL).expect("valid lock level 1..=5");
-        let mask = Mask::acquire();
-        if let Some(cpu) = percpu::current()
-            && let Err(violation) = cpu.lock_order.try_push(level)
-        {
-            LOCK_TELEMETRY.record_violation();
-            panic!(
-                "SMP lock-order violation on CPU {}: requested {:?} while holding mask {:#x}",
-                cpu.cpu_id.load(Ordering::Relaxed),
-                violation.requested,
-                violation.held_mask
-            );
-        }
         let mut contended = false;
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        let mask = loop {
+            let mask = Mask::acquire();
+            if let Some(cpu) = percpu::current()
+                && let Err(violation) = cpu.lock_order.try_push(level)
+            {
+                LOCK_TELEMETRY.record_violation();
+                panic!(
+                    "SMP lock-order violation on CPU {}: requested {:?} while holding mask {:#x}",
+                    cpu.cpu_id.load(Ordering::Relaxed),
+                    violation.requested,
+                    violation.held_mask
+                );
+            }
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break mask;
+            }
+            if let Some(cpu) = percpu::current() {
+                cpu.lock_order.pop(level);
+            }
             contended = true;
-            core::hint::spin_loop();
-        }
+            // Restore caller IF while spinning so a waiting CPU can still service
+            // synchronous TLB shootdown IPIs from the lock holder without deadlocking.
+            drop(mask);
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        };
         LOCK_TELEMETRY.record_acquire(level, contended);
         OrderedLockGuard {
             lock: self,
@@ -552,7 +563,7 @@ fn needs_self_quiesce(vector: u64, sysno: u64) -> bool {
         32..=47 | 64..=95 | 251 | 252 => false,
         128 => matches!(
             sysno,
-            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49 | 52..=57
+            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49 | 52..=58
         ),
         _ => true,
     }
@@ -957,7 +968,7 @@ fn dispatch_fine_syscall(
             let (block, memory) = unsafe { (&mut (*ctx.manager).block, &mut *ctx.memory) };
             syscall::block::dispatch(sysno, process, block, owner, memory)
         }
-        21..=23 => {
+        21..=23 | 58 => {
             let _vmo = VMO_LOCK.lock();
             let _mem = MEM_LOCK.lock();
             // SAFETY: Locks `1, 3, 5` held (`process`, `vmos`, `memory`).

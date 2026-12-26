@@ -14,11 +14,14 @@
 //! | 21 | [`MAP`] | Address or 0 | Pages | Flags | Base address of the run |
 //! | 22 | [`UNMAP`] | Address | Pages | 0 | 0 |
 //! | 23 | [`QUERY`] | Selector | Reserved | Reserved | Selected policy value |
+//! | 58 | [`PROTECT`] | Address | Pages | Flags | 0 |
 //!
 //! `MAP` with RDI = 0 asks the kernel for the lowest free run that fits inside
 //! the window; an explicit address must be page aligned, inside the window and
 //! completely unmapped. Every page is granted zeroed and is never executable.
 //! `UNMAP` releases exactly one owned run and changes nothing when it fails.
+//! `PROTECT` updates hardware PTE write permissions on an owned heap run while
+//! preserving strict non-executability (`W^X`).
 //!
 //! The reserved words are deliberately asymmetric: `UNMAP` requires RDX to be
 //! zero and reports `Invalid` for any other value, so a future third argument
@@ -31,6 +34,7 @@ pub const VERSION: u32 = 1;
 pub const MAP: u64 = 21;
 pub const UNMAP: u64 = 22;
 pub const QUERY: u64 = 23;
+pub const PROTECT: u64 = 58;
 
 /// Readable pages. Absence of every flag bit; pages are never executable.
 pub const READ: u64 = 0;

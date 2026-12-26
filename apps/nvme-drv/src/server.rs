@@ -6,7 +6,9 @@
 //! client IPC channel and cleans up all VMO and PCIe capabilities on `OP_EXIT`
 //! or peer close.
 
-use crate::protocol::{Reply, Request, STATUS_INVALID, STATUS_NO_VMO, validate_io_bounds};
+use crate::protocol::{
+    Reply, Request, STATUS_INVALID, STATUS_NO_VMO, validate_discard_bounds, validate_io_bounds,
+};
 
 /// Minimal block storage backend interface used by [`dispatch_nvme_request`].
 pub trait NvmeBackend {
@@ -14,6 +16,9 @@ pub trait NvmeBackend {
     fn read(&mut self, sector: u64, count: u64, dst: &mut [u8]) -> Result<(), u64>;
     fn write(&mut self, sector: u64, count: u64, src: &[u8]) -> Result<(), u64>;
     fn flush(&mut self) -> Result<(), u64>;
+    fn discard(&mut self, _sector: u64, _count: u64) -> Result<u64, u64> {
+        Ok(0)
+    }
 }
 
 /// Dispatches `OP_GEOMETRY`, `OP_READ`, `OP_WRITE`, and `OP_FLUSH` against
@@ -66,6 +71,15 @@ pub fn dispatch_nvme_request(
             Ok(()) => Reply::ok(),
             Err(status) => Reply::error(status),
         },
+        Request::Discard { sector, count } => {
+            if let Err(status) = validate_discard_bounds(backend.sectors(), sector, count) {
+                return Reply::error(status);
+            }
+            match backend.discard(sector, count) {
+                Ok(trimmed) => Reply::ok_value(trimmed),
+                Err(status) => Reply::error(status),
+            }
+        }
         Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
     }
 }
@@ -213,6 +227,15 @@ mod guest {
                         break;
                     }
                 }
+                Request::Discard { sector, count } => {
+                    let reply = match nvme.discard(sector, count, Some(wait_token)) {
+                        Ok(trimmed) => Reply::ok_value(trimmed),
+                        Err(status) => Reply::error(status),
+                    };
+                    if send_reply(&endpoint, correlation, reply).is_err() {
+                        break;
+                    }
+                }
                 Request::AttachVmo { handle } => {
                     if let Some((old_vmo, old_map)) = vmo_state.take() {
                         let _ = old_map.unmap();
@@ -268,6 +291,7 @@ mod tests {
     struct MockNvme {
         storage: Vec<u8>,
         flushes: usize,
+        discarded_sectors: u64,
         fail_io: bool,
     }
 
@@ -276,6 +300,7 @@ mod tests {
             Self {
                 storage: vec![0u8; sectors * SECTOR_BYTES],
                 flushes: 0,
+                discarded_sectors: 0,
                 fail_io: false,
             }
         }
@@ -312,6 +337,17 @@ mod tests {
             }
             self.flushes += 1;
             Ok(())
+        }
+
+        fn discard(&mut self, sector: u64, count: u64) -> Result<u64, u64> {
+            if self.fail_io {
+                return Err(STATUS_IO);
+            }
+            let start = (sector as usize) * SECTOR_BYTES;
+            let len = (count as usize) * SECTOR_BYTES;
+            self.storage[start..start + len].fill(0);
+            self.discarded_sectors += count;
+            Ok(count)
         }
     }
 
@@ -399,6 +435,31 @@ mod tests {
                     vmo_offset: 4097
                 },
                 Some(&mut vmo)
+            ),
+            Reply::error(STATUS_RANGE)
+        );
+
+        // Discard (TRIM) succeeds within bounds and rejects out-of-bounds ranges.
+        assert_eq!(
+            dispatch_nvme_request(
+                &mut dev,
+                Request::Discard {
+                    sector: 8,
+                    count: 8
+                },
+                None
+            ),
+            Reply::ok_value(8)
+        );
+        assert_eq!(dev.discarded_sectors, 8);
+        assert_eq!(
+            dispatch_nvme_request(
+                &mut dev,
+                Request::Discard {
+                    sector: 60,
+                    count: 8
+                },
+                None
             ),
             Reply::error(STATUS_RANGE)
         );

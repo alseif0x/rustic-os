@@ -99,10 +99,10 @@ pub struct FsckReport {
 
 /// Crash-safe Copy-on-Write filesystem engine over a 4 KiB [`BlockDevice`].
 pub struct RusticFs<D: BlockDevice> {
-    dev: D,
-    superblock: Superblock,
-    allocator: RefcountAllocator,
-    snapshots: Vec<SnapshotInfo>,
+    pub(crate) dev: D,
+    pub(crate) superblock: Superblock,
+    pub(crate) allocator: RefcountAllocator,
+    pub(crate) snapshots: Vec<SnapshotInfo>,
 }
 
 impl<D: BlockDevice> RusticFs<D> {
@@ -745,56 +745,10 @@ impl<D: BlockDevice> RusticFs<D> {
         )
     }
 
-    /// Removes the regular file at `path`, releasing unshared data blocks, and commits atomically.
+    /// Removes the regular file or symlink at `path`, decrementing its link count and
+    /// releasing unshared data blocks when the last link is removed.
     pub fn unlink(&mut self, path: &str, tick: u64) -> Result<(), Error> {
-        let components = parse_path(path)?;
-        if components.is_empty() {
-            return Err(Error::IsDirectory);
-        }
-        let (parent_ino, name) = self.resolve_parent(&components)?;
-        let mut parent_rec = self.read_inode(self.superblock.root_tree_block, parent_ino)?;
-        let child_ino = self
-            .lookup_dirent(self.superblock.root_tree_block, parent_ino, name)?
-            .ok_or(Error::NotFound)?;
-        let child_rec = self.read_inode(self.superblock.root_tree_block, child_ino)?;
-        if child_rec.kind == FileKind::Directory {
-            return Err(Error::IsDirectory);
-        }
-
-        let next_gen = self.next_generation()?;
-        let mut root = self.superblock.root_tree_block;
-        let mut tx = self.allocator.begin_tx();
-
-        let (new_root, _) = btree::remove(
-            &mut self.dev,
-            &mut tx,
-            root,
-            next_gen,
-            &dirent_key(parent_ino, name),
-        )?;
-        root = new_root;
-        root = self.remove_inode_and_extents(&mut tx, root, next_gen, child_ino)?;
-
-        parent_rec.modified_tick = tick;
-        parent_rec.generation = next_gen;
-        let (new_root, _) = btree::insert(
-            &mut self.dev,
-            &mut tx,
-            root,
-            next_gen,
-            inode_key(parent_ino),
-            parent_rec.encode(),
-        )?;
-
-        self.commit_tx(
-            tx,
-            next_gen,
-            new_root,
-            self.superblock.snap_table_block,
-            self.superblock.next_inode,
-            self.superblock.next_snap_id,
-            None,
-        )
+        self.unlink_impl(path, tick)
     }
 
     /// Removes an empty directory at `path` and commits atomically.
@@ -911,8 +865,12 @@ impl<D: BlockDevice> RusticFs<D> {
             }
             let dst_rec = self.read_inode(self.superblock.root_tree_block, dst_ino)?;
             match (src_rec.kind, dst_rec.kind) {
-                (FileKind::Directory, FileKind::File) => return Err(Error::NotDirectory),
-                (FileKind::File, FileKind::Directory) => return Err(Error::IsDirectory),
+                (FileKind::Directory, FileKind::File | FileKind::Symlink) => {
+                    return Err(Error::NotDirectory);
+                }
+                (FileKind::File | FileKind::Symlink, FileKind::Directory) => {
+                    return Err(Error::IsDirectory);
+                }
                 (FileKind::Directory, FileKind::Directory) => {
                     let (start, end) = dirent_range(dst_ino);
                     if btree::range_has_any(
@@ -925,7 +883,7 @@ impl<D: BlockDevice> RusticFs<D> {
                         return Err(Error::NotEmpty);
                     }
                 }
-                (FileKind::File, FileKind::File) => {}
+                (FileKind::File | FileKind::Symlink, FileKind::File | FileKind::Symlink) => {}
             }
             dst_to_delete = Some((dst_ino, dst_rec.kind));
         }
@@ -941,17 +899,6 @@ impl<D: BlockDevice> RusticFs<D> {
         let next_gen = self.next_generation()?;
         let mut root = self.superblock.root_tree_block;
         let mut tx = self.allocator.begin_tx();
-
-        if let Some((dst_ino, dst_kind)) = dst_to_delete {
-            root = self.remove_inode_and_extents(&mut tx, root, next_gen, dst_ino)?;
-            if dst_kind == FileKind::Directory {
-                if new_parent_ino == old_parent_ino {
-                    old_parent_rec.links = old_parent_rec.links.saturating_sub(1);
-                } else {
-                    new_parent_rec.links = new_parent_rec.links.saturating_sub(1);
-                }
-            }
-        }
 
         let (new_root, _) = btree::remove(
             &mut self.dev,
@@ -971,6 +918,26 @@ impl<D: BlockDevice> RusticFs<D> {
             encode_child_ino(src_ino),
         )?;
         root = new_root;
+
+        if let Some((dst_ino, dst_kind)) = dst_to_delete {
+            if dst_kind == FileKind::Directory {
+                root = self.remove_inode_and_extents(&mut tx, root, next_gen, dst_ino)?;
+                if new_parent_ino == old_parent_ino {
+                    old_parent_rec.links = old_parent_rec.links.saturating_sub(1);
+                } else {
+                    new_parent_rec.links = new_parent_rec.links.saturating_sub(1);
+                }
+            } else {
+                root = self.unlink_or_dec_inode(
+                    &mut tx,
+                    root,
+                    next_gen,
+                    new_parent_ino,
+                    dst_ino,
+                    tick,
+                )?;
+            }
+        }
 
         src_rec.parent_ino = new_parent_ino;
         src_rec.modified_tick = tick;
@@ -1263,7 +1230,7 @@ impl<D: BlockDevice> RusticFs<D> {
 
     // ---- Internal helpers ----
 
-    fn next_generation(&self) -> Result<u64, Error> {
+    pub(crate) fn next_generation(&self) -> Result<u64, Error> {
         self.superblock
             .generation
             .checked_add(1)
@@ -1271,7 +1238,7 @@ impl<D: BlockDevice> RusticFs<D> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_tx(
+    pub(crate) fn commit_tx(
         &mut self,
         tx: RefcountTx,
         next_gen: u64,
@@ -1396,40 +1363,14 @@ impl<D: BlockDevice> RusticFs<D> {
     }
 
     fn resolve_path(&self, path: &str) -> Result<u64, Error> {
-        let components = parse_path(path)?;
-        let mut cur_ino = ROOT_INO;
-        for name in components {
-            let rec = self.read_inode(self.superblock.root_tree_block, cur_ino)?;
-            if rec.kind != FileKind::Directory {
-                return Err(Error::NotDirectory);
-            }
-            cur_ino = self
-                .lookup_dirent(self.superblock.root_tree_block, cur_ino, name)?
-                .ok_or(Error::NotFound)?;
-        }
-        Ok(cur_ino)
+        self.resolve_path_follow(path, true)
     }
 
     fn resolve_parent<'a>(&self, components: &[&'a str]) -> Result<(u64, &'a str), Error> {
-        let (&last, parents) = components.split_last().ok_or(Error::InvalidName)?;
-        let mut cur_ino = ROOT_INO;
-        for &name in parents {
-            let rec = self.read_inode(self.superblock.root_tree_block, cur_ino)?;
-            if rec.kind != FileKind::Directory {
-                return Err(Error::NotDirectory);
-            }
-            cur_ino = self
-                .lookup_dirent(self.superblock.root_tree_block, cur_ino, name)?
-                .ok_or(Error::NotFound)?;
-        }
-        let parent_rec = self.read_inode(self.superblock.root_tree_block, cur_ino)?;
-        if parent_rec.kind != FileKind::Directory {
-            return Err(Error::NotDirectory);
-        }
-        Ok((cur_ino, last))
+        self.resolve_parent_follow(components)
     }
 
-    fn read_inode(&self, root_blk: u64, ino: u64) -> Result<InodeRecord, Error> {
+    pub(crate) fn read_inode(&self, root_blk: u64, ino: u64) -> Result<InodeRecord, Error> {
         let raw = btree::get(
             &self.dev,
             root_blk,
@@ -1440,7 +1381,7 @@ impl<D: BlockDevice> RusticFs<D> {
         InodeRecord::decode(&raw)
     }
 
-    fn lookup_dirent(
+    pub(crate) fn lookup_dirent(
         &self,
         root_blk: u64,
         parent_ino: u64,
@@ -1662,7 +1603,7 @@ impl<D: BlockDevice> RusticFs<D> {
         Ok((left, right))
     }
 
-    fn remove_inode_and_extents(
+    pub(crate) fn remove_inode_and_extents(
         &mut self,
         tx: &mut RefcountTx,
         mut root: u64,
@@ -1724,7 +1665,7 @@ impl<D: BlockDevice> RusticFs<D> {
             max_key,
             total_blocks,
         )?;
-        visited.insert(blk, btree::node_level(&node));
+        visited.insert(blk, node.level());
         *metadata_blocks_verified += 1;
 
         match node {
@@ -1845,7 +1786,9 @@ impl<D: BlockDevice> RusticFs<D> {
                         return Err(Error::Corrupt);
                     }
                     let child = inodes.get(&child_ino).ok_or(Error::Corrupt)?;
-                    if child_ino == ROOT_INO || child.parent_ino != parent_ino {
+                    if child_ino == ROOT_INO
+                        || (child.kind == FileKind::Directory && child.parent_ino != parent_ino)
+                    {
                         return Err(Error::Corrupt);
                     }
                     *dirent_refs.entry(child_ino).or_insert(0) += 1;
@@ -1854,7 +1797,7 @@ impl<D: BlockDevice> RusticFs<D> {
                     let (ino, file_block) = parse_extent_key(k)?;
                     let ext = ExtentRecord::decode(v)?;
                     let owner = inodes.get(&ino).ok_or(Error::Corrupt)?;
-                    if owner.kind != FileKind::File {
+                    if owner.kind == FileKind::Directory {
                         return Err(Error::Corrupt);
                     }
                     if let Some(&prev_end) = last_extent_end_by_ino.get(&ino)
@@ -1874,10 +1817,17 @@ impl<D: BlockDevice> RusticFs<D> {
             }
         }
 
-        // Verify every non-root inode has exactly one dirent link and matching extent block count.
+        // Verify every non-root inode has valid dirent link counts and matching extent block count.
         for (&ino, rec) in &inodes {
-            if ino != ROOT_INO && dirent_refs.get(&ino) != Some(&1) {
-                return Err(Error::Corrupt);
+            if ino != ROOT_INO {
+                let refs = dirent_refs.get(&ino).copied().unwrap_or(0);
+                if rec.kind == FileKind::Directory {
+                    if refs != 1 {
+                        return Err(Error::Corrupt);
+                    }
+                } else if refs == 0 || refs != rec.links {
+                    return Err(Error::Corrupt);
+                }
             }
             let actual_blocks = extent_blocks_by_ino.get(&ino).copied().unwrap_or(0);
             if rec.blocks != actual_blocks {
@@ -1896,7 +1846,7 @@ fn extent_prefix_bytes(ino: u64) -> [u8; 9] {
     p
 }
 
-fn parse_path(path: &str) -> Result<Vec<&str>, Error> {
+pub(crate) fn parse_path(path: &str) -> Result<Vec<&str>, Error> {
     if !path.starts_with('/') || path.contains('\0') {
         return Err(Error::InvalidName);
     }

@@ -3,6 +3,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
@@ -12,7 +13,7 @@ use rustic_rusticfs::{DiffEntry, DirEntry, FileKind, FsStats, SnapshotInfo, Stat
 use crate::backend::VfsBackend;
 use crate::cap::{CapabilityRoot, VfsRights};
 use crate::error::VfsError;
-use crate::path::{is_within_prefix, normalize_path};
+use crate::path::{is_within_prefix, normalize_path, split_parent_name, validate_path_chars};
 
 /// Authenticated client session identifier (assigned by the supervisor/VFS service).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -286,6 +287,7 @@ impl Vfs {
 
         let abs_path = self.authorize_path(client, path, required)?;
         let (mount_point, rel_path) = self.resolve_mount(&abs_path)?;
+        self.check_symlink_confinement(client, &mount_point, &rel_path)?;
         let backend = self
             .mounts
             .get_mut(&mount_point)
@@ -440,17 +442,105 @@ impl Vfs {
         Ok(())
     }
 
-    /// Queries metadata for `path`.
+    /// Queries metadata for `path` (following symbolic links).
     pub fn stat(&self, client: ClientId, path: &str) -> Result<Stat, VfsError> {
         let abs = self.authorize_path(client, path, VfsRights::READ)?;
         let (mp, rel) = self.resolve_mount(&abs)?;
+        self.check_symlink_confinement(client, &mp, &rel)?;
         self.mounts.get(&mp).ok_or(VfsError::NotFound)?.stat(&rel)
+    }
+
+    /// Queries metadata for `path` without following the final component if it is a symlink.
+    pub fn lstat(&self, client: ClientId, path: &str) -> Result<Stat, VfsError> {
+        let abs = self.authorize_path(client, path, VfsRights::READ)?;
+        let (mp, rel) = self.resolve_mount(&abs)?;
+        self.mounts.get(&mp).ok_or(VfsError::NotFound)?.lstat(&rel)
+    }
+
+    /// Creates a symbolic link at `link_path` pointing to `target`.
+    pub fn symlink(
+        &mut self,
+        client: ClientId,
+        link_path: &str,
+        target: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        let abs_link = self.authorize_path(client, link_path, VfsRights::CREATE)?;
+        validate_path_chars(target)?;
+        if let Some(root) = self.client_root(client)
+            && root.prefix != "/"
+        {
+            let eff_target = if target.starts_with('/') {
+                String::from(target)
+            } else {
+                let (parent, _) = split_parent_name(&abs_link)?;
+                if parent == "/" {
+                    format!("/{target}")
+                } else {
+                    format!("{parent}/{target}")
+                }
+            };
+            root.resolve_and_check(&eff_target, VfsRights::NONE)?;
+        }
+        let (mp, rel) = self.resolve_mount(&abs_link)?;
+        if rel == "/" {
+            return Err(VfsError::AlreadyExists);
+        }
+        self.mounts
+            .get_mut(&mp)
+            .ok_or(VfsError::NotFound)?
+            .symlink(&rel, target, tick)
+    }
+
+    /// Reads the raw UTF-8 target string of the symbolic link at `path`.
+    pub fn readlink(&self, client: ClientId, path: &str) -> Result<String, VfsError> {
+        let abs = self.authorize_path(client, path, VfsRights::READ)?;
+        let (mp, rel) = self.resolve_mount(&abs)?;
+        self.mounts
+            .get(&mp)
+            .ok_or(VfsError::NotFound)?
+            .readlink(&rel)
+    }
+
+    /// Creates a hard link at `new_path` pointing to `existing_path` within the same mount.
+    pub fn hardlink(
+        &mut self,
+        client: ClientId,
+        existing_path: &str,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        let abs_existing = self.authorize_path(client, existing_path, VfsRights::READ)?;
+        let abs_new = self.authorize_path(client, new_path, VfsRights::CREATE)?;
+        let (mp_old, rel_old) = self.resolve_mount(&abs_existing)?;
+        let (mp_new, rel_new) = self.resolve_mount(&abs_new)?;
+        if mp_old != mp_new {
+            return Err(VfsError::CrossMount);
+        }
+        if rel_old == "/" {
+            return Err(VfsError::IsDirectory);
+        }
+        if rel_new == "/" {
+            return Err(VfsError::AlreadyExists);
+        }
+        self.mounts
+            .get_mut(&mp_old)
+            .ok_or(VfsError::NotFound)?
+            .hardlink(&rel_old, &rel_new, tick)
+    }
+
+    /// Discards unallocated free blocks on the mount covering `path`, returning blocks trimmed.
+    pub fn trim(&mut self, client: ClientId, path: &str) -> Result<u64, VfsError> {
+        let abs = self.authorize_path(client, path, VfsRights::WRITE)?;
+        let (mp, _) = self.resolve_mount(&abs)?;
+        self.mounts.get_mut(&mp).ok_or(VfsError::NotFound)?.trim()
     }
 
     /// Lists directory entries at `path`.
     pub fn readdir(&self, client: ClientId, path: &str) -> Result<Vec<DirEntry>, VfsError> {
         let abs = self.authorize_path(client, path, VfsRights::READ)?;
         let (mp, rel) = self.resolve_mount(&abs)?;
+        self.check_symlink_confinement(client, &mp, &rel)?;
         self.mounts
             .get(&mp)
             .ok_or(VfsError::NotFound)?
@@ -477,6 +567,7 @@ impl Vfs {
     ) -> Result<(), VfsError> {
         let abs = self.authorize_path(client, path, VfsRights::WRITE)?;
         let (mp, rel) = self.resolve_mount(&abs)?;
+        self.check_symlink_confinement(client, &mp, &rel)?;
         self.mounts
             .get_mut(&mp)
             .ok_or(VfsError::NotFound)?
@@ -653,6 +744,57 @@ impl Vfs {
     ) -> Result<String, VfsError> {
         let session = self.clients.get(&client).ok_or(VfsError::Denied)?;
         session.root.resolve_and_check(path, required)
+    }
+
+    /// Ensures a restricted client (`prefix != "/"`) cannot traverse a symlink escaping its
+    /// ADR-0002 capability root.
+    fn check_symlink_confinement(
+        &self,
+        client: ClientId,
+        mount_point: &str,
+        rel_path: &str,
+    ) -> Result<(), VfsError> {
+        let Some(root) = self.client_root(client) else {
+            return Err(VfsError::Denied);
+        };
+        if root.prefix == "/" {
+            return Ok(());
+        }
+        let Some(backend) = self.mounts.get(mount_point) else {
+            return Ok(());
+        };
+        let mut cur_rel = String::from(rel_path);
+        for _ in 0..=rustic_rusticfs::MAX_SYMLINK_DEPTH {
+            match backend.lstat(&cur_rel) {
+                Ok(st) if st.kind == FileKind::Symlink => {
+                    let target = backend.readlink(&cur_rel)?;
+                    let next_rel = if target.starts_with('/') {
+                        normalize_path(&target)?
+                    } else {
+                        let parent = split_parent_name(&cur_rel).map_or("/", |(p, _)| p);
+                        if parent == "/" {
+                            normalize_path(&format!("/{target}"))?
+                        } else {
+                            normalize_path(&format!("{parent}/{target}"))?
+                        }
+                    };
+                    let next_abs = if mount_point == "/" {
+                        next_rel.clone()
+                    } else if next_rel == "/" {
+                        String::from(mount_point)
+                    } else {
+                        format!("{mount_point}{next_rel}")
+                    };
+                    if !is_within_prefix(&next_abs, &root.prefix) {
+                        return Err(VfsError::Denied);
+                    }
+                    cur_rel = next_rel;
+                }
+                Ok(_) | Err(VfsError::NotFound) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(VfsError::Loop)
     }
 
     fn resolve_mount(&self, abs_path: &str) -> Result<(String, String), VfsError> {

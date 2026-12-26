@@ -124,6 +124,15 @@ fn run(ipc_handle: u64, vmo_handle: u64, _: u64) -> u64 {
                     break;
                 }
             }
+            Request::Discard { sector, count } => {
+                let reply = match blk.discard(sector, count) {
+                    Ok(trimmed) => Reply::ok_value(trimmed),
+                    Err(status) => Reply::error(status),
+                };
+                if send_reply(&endpoint, correlation, reply).is_err() {
+                    break;
+                }
+            }
             Request::AttachVmo { handle } => {
                 if let Some((old_vmo, old_map)) = vmo_state.take() {
                     let _ = old_map.unmap();

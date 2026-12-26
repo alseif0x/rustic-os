@@ -64,6 +64,12 @@ pub const BLOCK_4K_BYTES: usize = 4096;
 pub const NVM_OP_FLUSH: u8 = 0x00;
 pub const NVM_OP_WRITE: u8 = 0x01;
 pub const NVM_OP_READ: u8 = 0x02;
+pub const NVM_OP_DATASET_MANAGEMENT: u8 = 0x09;
+
+/// NVMe Dataset Management CDW11 Attribute: Deallocate (`AD`, bit 2).
+pub const NVM_DSM_ATTR_DEALLOCATE: u32 = 1 << 2;
+/// Identify Controller `ONCS` (offset 520..522) bit 2: Dataset Management supported.
+pub const ONCS_DATASET_MANAGEMENT: u16 = 1 << 2;
 
 /// Default NVMe namespace and I/O queue identifiers.
 pub const DEFAULT_NSID: u32 = 1;
@@ -104,6 +110,7 @@ pub const OP_WRITE: u64 = 3;
 pub const OP_FLUSH: u64 = 4;
 pub const OP_EXIT: u64 = 6;
 pub const OP_ATTACH_VMO: u64 = 7;
+pub const OP_DISCARD: u64 = 8;
 
 /// Block IPC reply status codes (word 0 of reply payload, matching `virtio-blk-drv`).
 pub const STATUS_OK: u64 = 0;
@@ -330,6 +337,23 @@ impl Sqe {
         Self::base(NVM_OP_FLUSH, cid, nsid, 0, 0)
     }
 
+    /// Builds NVM `Dataset Management` (`opcode = 0x09`, `AD = 1` Deallocate) referencing
+    /// `num_ranges` (`1..=256`) 16-byte range descriptors at `prp1`.
+    pub const fn nvm_dsm_deallocate(
+        cid: u16,
+        nsid: u32,
+        num_ranges: u16,
+        prp1: u64,
+    ) -> Result<Self, ProtocolError> {
+        if num_ranges == 0 || num_ranges > 256 {
+            return Err(ProtocolError::Bounds);
+        }
+        let mut sqe = Self::base(NVM_OP_DATASET_MANAGEMENT, cid, nsid, prp1, 0);
+        sqe.dwords[10] = (num_ranges - 1) as u32;
+        sqe.dwords[11] = NVM_DSM_ATTR_DEALLOCATE;
+        Ok(sqe)
+    }
+
     /// Serializes this SQE into its 64-byte little-endian wire layout.
     pub fn to_bytes(self) -> [u8; SQE_BYTES] {
         let mut out = [0u8; SQE_BYTES];
@@ -485,6 +509,43 @@ pub fn translate_4k_range(
     Ok((first_lba, lba_count, byte_off, byte_len))
 }
 
+/// Encodes one 16-byte NVMe 1.4 Dataset Management Range Definition entry (`Context=0`, `NLB`, `SLBA`).
+pub const fn encode_dsm_range(slba: u64, nlb: u32) -> [u8; 16] {
+    let nlb_b = nlb.to_le_bytes();
+    let slba_b = slba.to_le_bytes();
+    [
+        0, 0, 0, 0, nlb_b[0], nlb_b[1], nlb_b[2], nlb_b[3], slba_b[0], slba_b[1], slba_b[2],
+        slba_b[3], slba_b[4], slba_b[5], slba_b[6], slba_b[7],
+    ]
+}
+
+/// Decodes `ONCS` (Optional NVM Command Support, offset 520..522) from a 4 KiB Identify Controller buffer.
+pub fn decode_identify_controller_oncs(buf: &[u8]) -> Result<u16, ProtocolError> {
+    if buf.len() < PAGE_BYTES {
+        return Err(ProtocolError::Size);
+    }
+    Ok(u16::from_le_bytes([buf[520], buf[521]]))
+}
+
+/// Maps a 512B-sector discard range onto strictly contained whole 4 KiB (`4Kn`) logical blocks.
+///
+/// Partial leading or trailing 4 KiB blocks are excluded so live adjacent sectors are never deallocated.
+pub fn translate_4k_discard_range(
+    sector_512: u64,
+    count_512: u64,
+) -> Result<Option<(u64, u64)>, ProtocolError> {
+    let end_512 = sector_512
+        .checked_add(count_512)
+        .ok_or(ProtocolError::Overflow)?;
+    let first_4k = sector_512.div_ceil(8);
+    let end_4k = end_512 / 8;
+    if end_4k <= first_4k {
+        Ok(None)
+    } else {
+        Ok(Some((first_4k, end_4k - first_4k)))
+    }
+}
+
 /// Decoded 64-byte block IPC client request to `nvme-drv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -503,6 +564,10 @@ pub enum Request {
     Exit,
     AttachVmo {
         handle: u64,
+    },
+    Discard {
+        sector: u64,
+        count: u64,
     },
 }
 
@@ -523,6 +588,7 @@ impl Request {
             Self::Flush => [OP_FLUSH, 0, 0, 0, 0, 0, 0, 0],
             Self::Exit => [OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
             Self::AttachVmo { handle } => [OP_ATTACH_VMO, handle, 0, 0, 0, 0, 0, 0],
+            Self::Discard { sector, count } => [OP_DISCARD, sector, count, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
     }
@@ -550,6 +616,13 @@ impl Request {
             OP_FLUSH => (Self::Flush, 1),
             OP_EXIT => (Self::Exit, 1),
             OP_ATTACH_VMO if words[1] != 0 => (Self::AttachVmo { handle: words[1] }, 2),
+            OP_DISCARD => (
+                Self::Discard {
+                    sector: words[1],
+                    count: words[2],
+                },
+                3,
+            ),
             _ => return Err(ProtocolError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -571,9 +644,13 @@ pub struct Reply {
 
 impl Reply {
     pub const fn ok() -> Self {
+        Self::ok_value(0)
+    }
+
+    pub const fn ok_value(w1: u64) -> Self {
         Self {
             status: STATUS_OK,
-            w1: 0,
+            w1,
             w2: 0,
             w3: 0,
             w4: 0,
@@ -648,6 +725,21 @@ pub fn validate_io_bounds(
         return Err(STATUS_RANGE);
     }
     Ok((offset, byte_len))
+}
+
+/// Validates sector discard bounds (`count > 0`, `sector + count <= total_sectors`).
+pub const fn validate_discard_bounds(
+    total_sectors: u64,
+    sector: u64,
+    count: u64,
+) -> Result<(), u64> {
+    if count == 0 {
+        return Err(STATUS_RANGE);
+    }
+    match sector.checked_add(count) {
+        Some(end) if end <= total_sectors => Ok(()),
+        _ => Err(STATUS_RANGE),
+    }
 }
 
 #[cfg(test)]
@@ -814,6 +906,10 @@ mod tests {
             Request::Flush,
             Request::Exit,
             Request::AttachVmo { handle: 77 },
+            Request::Discard {
+                sector: 64,
+                count: 16,
+            },
         ];
         for req in reqs {
             assert_eq!(Request::decode(&req.encode()), Ok(req));
@@ -875,5 +971,37 @@ mod tests {
         assert_eq!(translate_4k_range(10, 1), Ok((1, 1, 1024, 512)));
         // Cross-boundary 4 KiB transfer spanning 4K LBA 0 and LBA 1 (sector 6..14).
         assert_eq!(translate_4k_range(6, 8), Ok((0, 2, 3072, 4096)));
+
+        // NVMe Dataset Management (Deallocate / TRIM) SQE, range descriptor, ONCS, and 4Kn alignment.
+        let dsm = Sqe::nvm_dsm_deallocate(8, 1, 1, 0x0020_5000).unwrap();
+        assert_eq!(
+            dsm.dwords[0],
+            (8 << 16) | u32::from(NVM_OP_DATASET_MANAGEMENT)
+        );
+        assert_eq!(dsm.dwords[1], 1);
+        assert_eq!(dsm.dwords[6], 0x0020_5000);
+        assert_eq!(dsm.dwords[10], 0); // NR is 0-based
+        assert_eq!(dsm.dwords[11], NVM_DSM_ATTR_DEALLOCATE);
+        assert_eq!(
+            Sqe::nvm_dsm_deallocate(8, 1, 0, 0x0020_5000),
+            Err(ProtocolError::Bounds)
+        );
+
+        let range = encode_dsm_range(0x100, 32);
+        assert_eq!(&range[0..4], &0u32.to_le_bytes());
+        assert_eq!(&range[4..8], &32u32.to_le_bytes());
+        assert_eq!(&range[8..16], &0x100u64.to_le_bytes());
+
+        ctrl[520..522].copy_from_slice(&ONCS_DATASET_MANAGEMENT.to_le_bytes());
+        assert_eq!(
+            decode_identify_controller_oncs(&ctrl),
+            Ok(ONCS_DATASET_MANAGEMENT)
+        );
+        assert_eq!(translate_4k_discard_range(16, 16), Ok(Some((2, 2))));
+        assert_eq!(translate_4k_discard_range(1, 6), Ok(None));
+        assert_eq!(translate_4k_discard_range(7, 17), Ok(Some((1, 2))));
+        assert_eq!(validate_discard_bounds(128, 16, 112), Ok(()));
+        assert_eq!(validate_discard_bounds(128, 16, 0), Err(STATUS_RANGE));
+        assert_eq!(validate_discard_bounds(128, 120, 16), Err(STATUS_RANGE));
     }
 }

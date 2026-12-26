@@ -18,11 +18,13 @@ pub const OP_WRITE: u64 = 3;
 pub const OP_FLUSH: u64 = 4;
 pub const OP_EXIT: u64 = 6;
 pub const OP_ATTACH_VMO: u64 = 7;
+pub const OP_DISCARD: u64 = 8;
 
 pub const STATUS_OK: u64 = 0;
 pub const STATUS_INVALID: u64 = 1;
 pub const STATUS_RANGE: u64 = 2;
 pub const STATUS_IO: u64 = 3;
+pub const STATUS_UNSUPPORTED: u64 = 4;
 pub const STATUS_NO_VMO: u64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +44,10 @@ pub enum Request {
     Exit,
     AttachVmo {
         handle: u64,
+    },
+    Discard {
+        sector: u64,
+        count: u64,
     },
 }
 
@@ -69,6 +75,13 @@ impl Request {
             OP_FLUSH => (Self::Flush, 1),
             OP_EXIT => (Self::Exit, 1),
             OP_ATTACH_VMO if words[1] != 0 => (Self::AttachVmo { handle: words[1] }, 2),
+            OP_DISCARD => (
+                Self::Discard {
+                    sector: words[1],
+                    count: words[2],
+                },
+                3,
+            ),
             _ => return Err(STATUS_INVALID),
         };
         if words[end..].iter().any(|&w| w != 0) {

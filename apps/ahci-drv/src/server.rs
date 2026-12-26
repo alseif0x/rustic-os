@@ -58,6 +58,12 @@ pub fn dispatch_ahci_request(
             Ok(()) => Reply::ok(),
             Err(status) => Reply::error(status),
         },
+        Request::Discard { sector, count } => match sector.checked_add(count) {
+            Some(end) if count > 0 && end <= backend.sectors() => {
+                Reply::error(crate::protocol::STATUS_UNSUPPORTED)
+            }
+            _ => Reply::error(crate::protocol::STATUS_RANGE),
+        },
         Request::AttachVmo { .. } | Request::Exit => Reply::error(STATUS_INVALID),
     }
 }
@@ -193,6 +199,17 @@ mod guest {
                     let reply = match ahci.flush() {
                         Ok(()) => Reply::ok(),
                         Err(status) => Reply::error(status),
+                    };
+                    if send_reply(&endpoint, correlation, reply).is_err() {
+                        break;
+                    }
+                }
+                Request::Discard { sector, count } => {
+                    let reply = match sector.checked_add(count) {
+                        Some(end) if count > 0 && end <= ahci.sectors() => {
+                            Reply::error(crate::protocol::STATUS_UNSUPPORTED)
+                        }
+                        _ => Reply::error(crate::protocol::STATUS_RANGE),
                     };
                     if send_reply(&endpoint, correlation, reply).is_err() {
                         break;

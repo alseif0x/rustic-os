@@ -25,7 +25,7 @@ fn vmo_range(vmo_len: usize, offset: u64, len: u64) -> Result<Range<usize>, VfsE
     Ok(start..end)
 }
 
-fn read_vmo_str(
+pub(crate) fn read_vmo_str(
     vmo: Option<&[u8]>,
     offset: u64,
     len: u64,
@@ -37,7 +37,7 @@ fn read_vmo_str(
     Ok(String::from(text))
 }
 
-fn write_vmo_out(
+pub(crate) fn write_vmo_out(
     vmo: Option<&mut [u8]>,
     out_offset: u64,
     out_capacity: u64,
@@ -451,37 +451,18 @@ fn dispatch_inner(
             let flags = u64::from(unlocked) | (u64::from(exists) << 1);
             Ok((flags, blocks))
         }
-        RequestPayload::Unmount {
-            path_offset,
-            path_len,
-        } => {
-            handle_unmount_request(vfs, client, path_offset, path_len, vmo_buf.as_deref())?;
-            Ok((0, 0))
+        RequestPayload::Unmount { .. }
+        | RequestPayload::Symlink { .. }
+        | RequestPayload::Readlink { .. }
+        | RequestPayload::Hardlink { .. }
+        | RequestPayload::Lstat { .. }
+        | RequestPayload::Trim { .. } => {
+            crate::ext_ops::dispatch_ext(vfs, client, payload, vmo_buf)
         }
     }
 }
 
-/// Flushes and safely unmounts a non-root removable mount point (bootstrap client only).
-pub fn handle_unmount_request(
-    vfs: &mut Vfs,
-    client: ClientId,
-    path_offset: u64,
-    path_len: u64,
-    vmo_buf: Option<&[u8]>,
-) -> Result<(), VfsError> {
-    if client != BOOTSTRAP_CLIENT {
-        return Err(VfsError::Denied);
-    }
-    let raw_path = read_vmo_str(vmo_buf, path_offset, path_len, VfsError::InvalidPath)?;
-    let norm = rustic_vfs::normalize_path(&raw_path)?;
-    if matches!(norm.as_str(), "/" | "/tmp" | "/vault") {
-        return Err(VfsError::Denied);
-    }
-    vfs.sync_path(client, &norm)?;
-    let backend = vfs.unmount(&norm)?;
-    drop(backend);
-    Ok(())
-}
+pub use crate::ext_ops::handle_unmount_request;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
@@ -489,7 +470,7 @@ mod guest {
     use crate::blk_client::IpcBlockClient;
     use alloc::{boxed::Box, vec::Vec};
     use rustic_fat32::{Block4kToSector, Fat32};
-    use rustic_rusticfs::RusticFs;
+    use rustic_rusticfs::{CachedBlockDevice, RusticFs};
     use rustic_sdk::{
         abi::{ipc as ipc_abi, runtime as rt_abi},
         ipc::{Endpoint, Message},
@@ -616,7 +597,8 @@ mod guest {
             primary.close();
             return 2;
         };
-        let Ok(rusticfs) = RusticFs::mount(blk_client) else {
+        let cached_blk = CachedBlockDevice::new(blk_client);
+        let Ok(rusticfs) = RusticFs::mount(cached_blk) else {
             primary.close();
             return 3;
         };

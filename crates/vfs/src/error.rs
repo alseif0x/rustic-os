@@ -49,6 +49,8 @@ pub enum VfsError {
     SnapshotNotFound = 20,
     /// Mount point or resource is currently busy (e.g., open handles on unmount).
     Busy = 21,
+    /// Too many levels of symbolic links encountered while resolving a path.
+    Loop = 22,
 }
 
 impl VfsError {
@@ -81,6 +83,7 @@ impl VfsError {
             19 => Some(Self::SnapshotExists),
             20 => Some(Self::SnapshotNotFound),
             21 => Some(Self::Busy),
+            22 => Some(Self::Loop),
             _ => None,
         }
     }
@@ -110,6 +113,7 @@ impl fmt::Display for VfsError {
             Self::SnapshotExists => "snapshot already exists",
             Self::SnapshotNotFound => "snapshot not found",
             Self::Busy => "resource busy",
+            Self::Loop => "too many levels of symbolic links",
         };
         f.write_str(msg)
     }
@@ -135,6 +139,7 @@ impl From<rustic_rusticfs::Error> for VfsError {
             rustic_rusticfs::Error::SnapshotExists => Self::SnapshotExists,
             rustic_rusticfs::Error::SnapshotNotFound => Self::SnapshotNotFound,
             rustic_rusticfs::Error::Unsupported => Self::Unsupported,
+            rustic_rusticfs::Error::Loop => Self::Loop,
         }
     }
 }

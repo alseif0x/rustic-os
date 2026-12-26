@@ -333,6 +333,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
                             files_skipped += 1;
                         }
                     }
+                    FileKind::Symlink => {
+                        files_skipped += 1;
+                    }
                 }
             }
         }

@@ -20,11 +20,12 @@ use crate::protocol::{
     ADMIN_CQ_OFFSET, ADMIN_QID, ADMIN_SQ_OFFSET, BLOCK_4K_BYTES, CC_EN, CC_ENABLE_NVM, CC_SHN_MASK,
     CC_SHN_NORMAL, CQE_BYTES, CSTS_CFS, CSTS_RDY, CSTS_SHST_COMPLETE, CSTS_SHST_MASK, Capabilities,
     Cqe, DATA_BUF_OFFSET, DMA_PAGES, IDENTIFY_BUF_OFFSET, IO_CQ_OFFSET, IO_QID, IO_SQ_OFFSET,
-    MAX_PCI_SCAN_INDEX, MIN_BAR0_BYTES, NVME_CLASS_SUBCLASS, PAGE_BYTES, QUEUE_ENTRIES,
-    QUEUE_SIZE_ZERO_BASED, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS, REG_INTMS,
-    SECTOR_BYTES, SQE_BYTES, STATUS_IO, STATUS_TIMEOUT, Sqe, decode_active_ns_list,
-    decode_identify_controller_nn, decode_identify_namespace, doorbell_offset, encode_aqa,
-    namespace_512_sectors, translate_4k_range, validate_io_bounds,
+    MAX_PCI_SCAN_INDEX, MIN_BAR0_BYTES, NVME_CLASS_SUBCLASS, ONCS_DATASET_MANAGEMENT, PAGE_BYTES,
+    QUEUE_ENTRIES, QUEUE_SIZE_ZERO_BASED, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
+    REG_INTMS, SECTOR_BYTES, SQE_BYTES, STATUS_IO, STATUS_TIMEOUT, Sqe, decode_active_ns_list,
+    decode_identify_controller_nn, decode_identify_controller_oncs, decode_identify_namespace,
+    doorbell_offset, encode_aqa, encode_dsm_range, namespace_512_sectors,
+    translate_4k_discard_range, translate_4k_range, validate_discard_bounds, validate_io_bounds,
 };
 
 const CTRL_POLL_BUDGET: usize = 2_000_000;
@@ -186,6 +187,17 @@ pub struct NvmeDriver {
     nsid: u32,
     lba_bytes: u32,
     sectors: u64,
+    supports_dsm: bool,
+}
+
+struct ControllerSetup {
+    dma: DmaBuffer,
+    admin_q: QueuePair,
+    io_q: QueuePair,
+    nsid: u32,
+    lba_bytes: u32,
+    sectors: u64,
+    supports_dsm: bool,
 }
 
 impl NvmeDriver {
@@ -223,184 +235,195 @@ impl NvmeDriver {
             }
         };
 
-        let setup =
-            (|| -> Result<(DmaBuffer, QueuePair, QueuePair, u32, u32, u64), DriverError> {
-                let cap_raw = bar0.read64(REG_CAP).map_err(|_| DriverError::Hardware)?;
-                let cap = Capabilities::decode(cap_raw);
-                if !cap.supports_4k_pages()
-                    || !cap.supports_nvm_command_set()
-                    || cap.max_queue_entries() < u32::from(QUEUE_ENTRIES)
-                {
-                    return Err(DriverError::Protocol);
+        let setup = (|| -> Result<ControllerSetup, DriverError> {
+            let cap_raw = bar0.read64(REG_CAP).map_err(|_| DriverError::Hardware)?;
+            let cap = Capabilities::decode(cap_raw);
+            if !cap.supports_4k_pages()
+                || !cap.supports_nvm_command_set()
+                || cap.max_queue_entries() < u32::from(QUEUE_ENTRIES)
+            {
+                return Err(DriverError::Protocol);
+            }
+
+            let admin_sq_db = doorbell_offset(ADMIN_QID, false, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+            let admin_cq_db = doorbell_offset(ADMIN_QID, true, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+            let io_sq_db = doorbell_offset(IO_QID, false, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+            let io_cq_db = doorbell_offset(IO_QID, true, cap.dstrd, bar0.len())
+                .map_err(|_| DriverError::Protocol)?;
+
+            // 1. Disable controller (`CC.EN = 0`) and wait until `CSTS.RDY == 0`
+            //    honoring `CAP.TO` (500ms units) for real bare-metal NVMe SSDs.
+            let ready_ticks = cap.ready_timeout_ticks();
+            let cc = bar0.read32(REG_CC).map_err(|_| DriverError::Hardware)?;
+            if cc & CC_EN != 0 {
+                bar0.write32(REG_CC, cc & !CC_EN)
+                    .map_err(|_| DriverError::Hardware)?;
+            }
+            poll_csts_ready(&bar0, false, ready_ticks)?;
+
+            // Mask legacy/MSI interrupts since Ring-3 polls CQ completions.
+            bar0.write32(REG_INTMS, 0xffff_ffff)
+                .map_err(|_| DriverError::Hardware)?;
+
+            // 2. Allocate contiguous 6-page (24 KiB) zeroed DMA buffer and program Admin queues.
+            let dma = DmaBuffer::alloc(DMA_PAGES).map_err(|_| DriverError::Hardware)?;
+            let dma_phys = dma.phys();
+
+            let aqa =
+                encode_aqa(QUEUE_ENTRIES, QUEUE_ENTRIES).map_err(|_| DriverError::Protocol)?;
+            bar0.write32(REG_AQA, aqa)
+                .map_err(|_| DriverError::Hardware)?;
+            bar0.write64(REG_ASQ, dma_phys + ADMIN_SQ_OFFSET as u64)
+                .map_err(|_| DriverError::Hardware)?;
+            bar0.write64(REG_ACQ, dma_phys + ADMIN_CQ_OFFSET as u64)
+                .map_err(|_| DriverError::Hardware)?;
+            fence(Ordering::SeqCst);
+
+            // 3. Enable controller (`EN=1, MPS=0, IOSQES=6, IOCQES=4`) and wait `CSTS.RDY == 1`.
+            bar0.write32(REG_CC, CC_ENABLE_NVM)
+                .map_err(|_| DriverError::Hardware)?;
+            poll_csts_ready(&bar0, true, ready_ticks)?;
+
+            let mut admin_q =
+                QueuePair::new(ADMIN_SQ_OFFSET, ADMIN_CQ_OFFSET, admin_sq_db, admin_cq_db);
+            let io_q = QueuePair::new(IO_SQ_OFFSET, IO_CQ_OFFSET, io_sq_db, io_cq_db);
+
+            // 4. Identify Controller (CNS = 1) to learn `NN` (Number of Namespaces).
+            let identify_phys = dma_phys + IDENTIFY_BUF_OFFSET as u64;
+            let cid = admin_q.alloc_cid();
+            admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::identify_controller(cid, identify_phys),
+                    cid,
+                    None,
+                    irq,
+                )
+                .map_err(|_| DriverError::Hardware)?;
+            let mut id_buf = vec![0u8; PAGE_BYTES];
+            dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf)
+                .map_err(|_| DriverError::Hardware)?;
+            let max_nn = decode_identify_controller_nn(&id_buf).unwrap_or(1);
+            let supports_dsm = (decode_identify_controller_oncs(&id_buf).unwrap_or(0)
+                & ONCS_DATASET_MANAGEMENT)
+                != 0;
+
+            // 5. Discover active namespaces (`CNS = 2` with `1..=NN` fallback) and select the
+            // first active namespace formatted as 512B or 4Kn (4096B).
+            let mut candidates = alloc::vec::Vec::new();
+            let cid = admin_q.alloc_cid();
+            if admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::identify_active_ns_list(cid, identify_phys),
+                    cid,
+                    None,
+                    irq,
+                )
+                .is_ok()
+                && dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf).is_ok()
+            {
+                candidates = decode_active_ns_list(&id_buf);
+            }
+            if candidates.is_empty() {
+                for nsid in 1..=max_nn.min(16) {
+                    candidates.push(nsid);
                 }
+            }
 
-                let admin_sq_db = doorbell_offset(ADMIN_QID, false, cap.dstrd, bar0.len())
-                    .map_err(|_| DriverError::Protocol)?;
-                let admin_cq_db = doorbell_offset(ADMIN_QID, true, cap.dstrd, bar0.len())
-                    .map_err(|_| DriverError::Protocol)?;
-                let io_sq_db = doorbell_offset(IO_QID, false, cap.dstrd, bar0.len())
-                    .map_err(|_| DriverError::Protocol)?;
-                let io_cq_db = doorbell_offset(IO_QID, true, cap.dstrd, bar0.len())
-                    .map_err(|_| DriverError::Protocol)?;
-
-                // 1. Disable controller (`CC.EN = 0`) and wait until `CSTS.RDY == 0`
-                //    honoring `CAP.TO` (500ms units) for real bare-metal NVMe SSDs.
-                let ready_ticks = cap.ready_timeout_ticks();
-                let cc = bar0.read32(REG_CC).map_err(|_| DriverError::Hardware)?;
-                if cc & CC_EN != 0 {
-                    bar0.write32(REG_CC, cc & !CC_EN)
-                        .map_err(|_| DriverError::Hardware)?;
-                }
-                poll_csts_ready(&bar0, false, ready_ticks)?;
-
-                // Mask legacy/MSI interrupts since Ring-3 polls CQ completions.
-                bar0.write32(REG_INTMS, 0xffff_ffff)
-                    .map_err(|_| DriverError::Hardware)?;
-
-                // 2. Allocate contiguous 6-page (24 KiB) zeroed DMA buffer and program Admin queues.
-                let dma = DmaBuffer::alloc(DMA_PAGES).map_err(|_| DriverError::Hardware)?;
-                let dma_phys = dma.phys();
-
-                let aqa =
-                    encode_aqa(QUEUE_ENTRIES, QUEUE_ENTRIES).map_err(|_| DriverError::Protocol)?;
-                bar0.write32(REG_AQA, aqa)
-                    .map_err(|_| DriverError::Hardware)?;
-                bar0.write64(REG_ASQ, dma_phys + ADMIN_SQ_OFFSET as u64)
-                    .map_err(|_| DriverError::Hardware)?;
-                bar0.write64(REG_ACQ, dma_phys + ADMIN_CQ_OFFSET as u64)
-                    .map_err(|_| DriverError::Hardware)?;
-                fence(Ordering::SeqCst);
-
-                // 3. Enable controller (`EN=1, MPS=0, IOSQES=6, IOCQES=4`) and wait `CSTS.RDY == 1`.
-                bar0.write32(REG_CC, CC_ENABLE_NVM)
-                    .map_err(|_| DriverError::Hardware)?;
-                poll_csts_ready(&bar0, true, ready_ticks)?;
-
-                let mut admin_q =
-                    QueuePair::new(ADMIN_SQ_OFFSET, ADMIN_CQ_OFFSET, admin_sq_db, admin_cq_db);
-                let io_q = QueuePair::new(IO_SQ_OFFSET, IO_CQ_OFFSET, io_sq_db, io_cq_db);
-
-                // 4. Identify Controller (CNS = 1) to learn `NN` (Number of Namespaces).
-                let identify_phys = dma_phys + IDENTIFY_BUF_OFFSET as u64;
-                let cid = admin_q.alloc_cid();
-                admin_q
-                    .submit_and_wait(
-                        &bar0,
-                        &dma,
-                        Sqe::identify_controller(cid, identify_phys),
-                        cid,
-                        None,
-                        irq,
-                    )
-                    .map_err(|_| DriverError::Hardware)?;
-                let mut id_buf = vec![0u8; PAGE_BYTES];
-                dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf)
-                    .map_err(|_| DriverError::Hardware)?;
-                let max_nn = decode_identify_controller_nn(&id_buf).unwrap_or(1);
-
-                // 5. Discover active namespaces (`CNS = 2` with `1..=NN` fallback) and select the
-                // first active namespace formatted as 512B or 4Kn (4096B).
-                let mut candidates = alloc::vec::Vec::new();
+            let mut chosen: Option<(u32, u32, u64)> = None;
+            for nsid in candidates {
                 let cid = admin_q.alloc_cid();
                 if admin_q
                     .submit_and_wait(
                         &bar0,
                         &dma,
-                        Sqe::identify_active_ns_list(cid, identify_phys),
+                        Sqe::identify_namespace(cid, nsid, identify_phys),
                         cid,
                         None,
                         irq,
                     )
-                    .is_ok()
-                    && dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf).is_ok()
+                    .is_err()
                 {
-                    candidates = decode_active_ns_list(&id_buf);
+                    continue;
                 }
-                if candidates.is_empty() {
-                    for nsid in 1..=max_nn.min(16) {
-                        candidates.push(nsid);
-                    }
+                if dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf).is_err() {
+                    continue;
                 }
+                if let Ok(geom) = decode_identify_namespace(&id_buf)
+                    && let Ok(sectors_512) = namespace_512_sectors(geom)
+                {
+                    chosen = Some((nsid, geom.lba_bytes, sectors_512));
+                    break;
+                }
+            }
+            let (nsid, lba_bytes, sectors_512) = chosen.ok_or(DriverError::Protocol)?;
 
-                let mut chosen: Option<(u32, u32, u64)> = None;
-                for nsid in candidates {
-                    let cid = admin_q.alloc_cid();
-                    if admin_q
-                        .submit_and_wait(
-                            &bar0,
-                            &dma,
-                            Sqe::identify_namespace(cid, nsid, identify_phys),
-                            cid,
-                            None,
-                            irq,
-                        )
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf).is_err() {
-                        continue;
-                    }
-                    if let Ok(geom) = decode_identify_namespace(&id_buf)
-                        && let Ok(sectors_512) = namespace_512_sectors(geom)
-                    {
-                        chosen = Some((nsid, geom.lba_bytes, sectors_512));
-                        break;
-                    }
-                }
-                let (nsid, lba_bytes, sectors_512) = chosen.ok_or(DriverError::Protocol)?;
-
-                // 6. Create I/O Completion Queue (qid = 1) and I/O Submission Queue (qid = 1).
-                let cid = admin_q.alloc_cid();
-                admin_q
-                    .submit_and_wait(
-                        &bar0,
-                        &dma,
-                        Sqe::create_io_cq_with_irq(
-                            cid,
-                            IO_QID,
-                            QUEUE_SIZE_ZERO_BASED,
-                            dma_phys + IO_CQ_OFFSET as u64,
-                            irq.is_some(),
-                        ),
+            // 6. Create I/O Completion Queue (qid = 1) and I/O Submission Queue (qid = 1).
+            let cid = admin_q.alloc_cid();
+            admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::create_io_cq_with_irq(
                         cid,
-                        None,
-                        irq,
-                    )
-                    .map_err(|_| DriverError::Hardware)?;
+                        IO_QID,
+                        QUEUE_SIZE_ZERO_BASED,
+                        dma_phys + IO_CQ_OFFSET as u64,
+                        irq.is_some(),
+                    ),
+                    cid,
+                    None,
+                    irq,
+                )
+                .map_err(|_| DriverError::Hardware)?;
 
-                let cid = admin_q.alloc_cid();
-                admin_q
-                    .submit_and_wait(
-                        &bar0,
-                        &dma,
-                        Sqe::create_io_sq(
-                            cid,
-                            IO_QID,
-                            IO_QID,
-                            QUEUE_SIZE_ZERO_BASED,
-                            dma_phys + IO_SQ_OFFSET as u64,
-                        ),
+            let cid = admin_q.alloc_cid();
+            admin_q
+                .submit_and_wait(
+                    &bar0,
+                    &dma,
+                    Sqe::create_io_sq(
                         cid,
-                        None,
-                        irq,
-                    )
-                    .map_err(|_| DriverError::Hardware)?;
+                        IO_QID,
+                        IO_QID,
+                        QUEUE_SIZE_ZERO_BASED,
+                        dma_phys + IO_SQ_OFFSET as u64,
+                    ),
+                    cid,
+                    None,
+                    irq,
+                )
+                .map_err(|_| DriverError::Hardware)?;
 
-                Ok((dma, admin_q, io_q, nsid, lba_bytes, sectors_512))
-            })();
-
-        match setup {
-            Ok((dma, admin_q, io_q, nsid, lba_bytes, sectors)) => Ok(Self {
-                dev,
-                bar0: Some(bar0),
-                irq,
+            Ok(ControllerSetup {
                 dma,
-                _admin_q: admin_q,
+                admin_q,
                 io_q,
                 nsid,
                 lba_bytes,
-                sectors,
+                sectors: sectors_512,
+                supports_dsm,
+            })
+        })();
+
+        match setup {
+            Ok(s) => Ok(Self {
+                dev,
+                bar0: Some(bar0),
+                irq,
+                dma: s.dma,
+                _admin_q: s.admin_q,
+                io_q: s.io_q,
+                nsid: s.nsid,
+                lba_bytes: s.lba_bytes,
+                sectors: s.sectors,
+                supports_dsm: s.supports_dsm,
             }),
             Err(err) => {
                 let _ = disable_controller(&bar0);
@@ -527,6 +550,62 @@ impl NvmeDriver {
         self.io_q
             .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
         Ok(())
+    }
+
+    /// Issues an NVMe `Dataset Management` (`0x09`, `AD` Deallocate) command for
+    /// `[sector, sector + count)`, returning the number of 512-byte sectors trimmed.
+    ///
+    /// Cleanly returns `Ok(0)` if the controller does not advertise or accept DSM.
+    pub fn discard(
+        &mut self,
+        sector: u64,
+        count: u64,
+        wait_token: Option<u64>,
+    ) -> Result<u64, u64> {
+        validate_discard_bounds(self.sectors, sector, count)?;
+        if !self.supports_dsm {
+            return Ok(0);
+        }
+        let bar0 = self.bar0.as_ref().ok_or(STATUS_IO)?;
+        let data_phys = self.dma.phys() + DATA_BUF_OFFSET as u64;
+
+        let (mut cur_lba, mut remaining, scale_512) = if self.lba_bytes as usize == SECTOR_BYTES {
+            (sector, count, 1u64)
+        } else {
+            let Some((first_4k, count_4k)) =
+                translate_4k_discard_range(sector, count).map_err(|_| STATUS_IO)?
+            else {
+                return Ok(0);
+            };
+            (first_4k, count_4k, 8u64)
+        };
+
+        let mut trimmed_lbas = 0u64;
+        while remaining > 0 {
+            let chunk = remaining.min(u64::from(u32::MAX)) as u32;
+            let range = encode_dsm_range(cur_lba, chunk);
+            dma_copy_to(&self.dma, DATA_BUF_OFFSET, &range)?;
+            let cid = self.io_q.alloc_cid();
+            let sqe =
+                Sqe::nvm_dsm_deallocate(cid, self.nsid, 1, data_phys).map_err(|_| STATUS_IO)?;
+            match self
+                .io_q
+                .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)
+            {
+                Ok(_) => {
+                    trimmed_lbas = trimmed_lbas.saturating_add(u64::from(chunk));
+                    cur_lba = cur_lba.saturating_add(u64::from(chunk));
+                    remaining -= u64::from(chunk);
+                }
+                Err(STATUS_IO) => {
+                    // Cleanly tolerate controllers that reject Dataset Management at runtime.
+                    self.supports_dsm = false;
+                    return Ok(trimmed_lbas.saturating_mul(scale_512));
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        Ok(trimmed_lbas.saturating_mul(scale_512))
     }
 
     /// Performs NVMe 1.4 normal shutdown (`CC.SHN = 1`, polls `CSTS.SHST == 2`),

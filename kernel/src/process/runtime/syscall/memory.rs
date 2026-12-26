@@ -8,7 +8,10 @@ use crate::arch::memory::Memory;
 use rustic_abi::memory as abi;
 use rustic_abi::runtime::Error;
 use rustic_kernel::{
-    memory::vmo::{MemoryQuotas, VmoTable},
+    memory::{
+        PAGE_SIZE,
+        vmo::{MemoryQuotas, VmoTable},
+    },
     process::heap,
 };
 
@@ -24,6 +27,7 @@ pub(in super::super) fn dispatch(
         abi::MAP => map(process, owner, vmos, memory, first, second, third),
         abi::UNMAP => unmap(process, memory, first, second, third),
         abi::QUERY => query(process, first),
+        abi::PROTECT => protect(process, memory, first, second, third),
         _ => Err(Error::Invalid),
     };
     Action::Return(result.unwrap_or_else(Error::code))
@@ -91,6 +95,38 @@ fn unmap(
     memory
         .unmap_user_pages(&mut process.space, address, pages)
         .expect("the region tracks exactly the mapped heap pages");
+    Ok(0)
+}
+
+/// Update hardware PTE write permissions on a strictly owned heap page range.
+fn protect(
+    process: &mut Process,
+    memory: &mut Memory,
+    address: u64,
+    pages: u64,
+    flags: u64,
+) -> Result<u64, Error> {
+    if !abi::flags_valid(flags) {
+        return Err(Error::Invalid);
+    }
+    if pages == 0 || pages > heap::PROCESS_PAGES {
+        return Err(Error::Size);
+    }
+    let byte_len = pages.checked_mul(PAGE_SIZE).ok_or(Error::Address)?;
+    if !address.is_multiple_of(PAGE_SIZE)
+        || address < heap::WINDOW_BASE
+        || address
+            .checked_add(byte_len)
+            .is_none_or(|end| end > heap::WINDOW_END)
+    {
+        return Err(Error::Address);
+    }
+    if !process.heap.owns(address, pages) {
+        return Err(Error::Invalid);
+    }
+    memory
+        .protect_user_pages(&mut process.space, address, pages, flags & abi::WRITE != 0)
+        .map_err(|_| Error::Invalid)?;
     Ok(0)
 }
 

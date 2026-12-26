@@ -194,6 +194,15 @@ fn run(ipc_handle: u64, block_token: u64, _: u64) -> u64 {
                     break;
                 }
             }
+            Request::Discard { sector, count } => {
+                let reply = match sector.checked_add(count) {
+                    Some(end) if count > 0 && end <= geom.sectors => Reply::ok(),
+                    _ => Reply::error(rustic_ramdisk_drv::STATUS_RANGE),
+                };
+                if send_reply(&endpoint, correlation, reply).is_err() {
+                    break;
+                }
+            }
             Request::AttachVmo { handle } => {
                 if let Some((old_vmo, old_map)) = vmo_state.take() {
                     let _ = old_map.unmap();

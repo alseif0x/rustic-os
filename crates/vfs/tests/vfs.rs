@@ -860,6 +860,36 @@ fn encrypted_vault_unlock_persist_lock_wrong_passphrase_and_reopen() {
         },
         RequestPayload::VaultLock { tick: 100 },
         RequestPayload::VaultStatus,
+        RequestPayload::Symlink {
+            link_offset: 0,
+            link_len: 8,
+            target_offset: 64,
+            target_len: 10,
+            tick: 101,
+        },
+        RequestPayload::Readlink {
+            path_offset: 0,
+            path_len: 8,
+            out_offset: 256,
+            out_capacity: 512,
+        },
+        RequestPayload::Hardlink {
+            existing_offset: 0,
+            existing_len: 8,
+            new_offset: 64,
+            new_len: 9,
+            tick: 102,
+        },
+        RequestPayload::Lstat {
+            path_offset: 0,
+            path_len: 8,
+            out_offset: 256,
+            out_capacity: 64,
+        },
+        RequestPayload::Trim {
+            path_offset: 0,
+            path_len: 1,
+        },
     ] {
         let req = VfsRequest {
             request_id: 77,
@@ -867,4 +897,103 @@ fn encrypted_vault_unlock_persist_lock_wrong_passphrase_and_reopen() {
         };
         assert_eq!(VfsRequest::decode(&req.encode()), Ok(req));
     }
+
+    // VfsError::Loop wire round-trip and FileKind::Symlink Stat round-trip.
+    let loop_reply = VfsReply::err(88, VfsError::Loop);
+    assert_eq!(VfsReply::decode(&loop_reply.encode()), Ok(loop_reply));
+    let sym_stat = Stat {
+        ino: 99,
+        kind: FileKind::Symlink,
+        size: 12,
+        blocks: 1,
+        mode: 0o777,
+        links: 1,
+        generation: 3,
+        created_tick: 1,
+        modified_tick: 2,
+    };
+    assert_eq!(decode_stat(&encode_stat(&sym_stat)), Ok(sym_stat));
+}
+
+#[test]
+fn vfs_symlinks_hardlinks_trim_and_sandbox_confinement() {
+    let mut vfs = build_multi_mount_vfs(65_536);
+    let root = ClientId(1);
+    let sandbox = ClientId(2);
+    vfs.register_client(root, CapabilityRoot::new("/", VfsRights::ALL).unwrap())
+        .unwrap();
+    vfs.register_client(
+        sandbox,
+        CapabilityRoot::new("/work", VfsRights::ALL).unwrap(),
+    )
+    .unwrap();
+
+    vfs.mkdir(root, "/work", 1).unwrap();
+    vfs.mkdir(root, "/secret", 2).unwrap();
+    let sfd = vfs
+        .open_at_tick(
+            root,
+            "/secret/key.txt",
+            OpenFlags::WRITE | OpenFlags::CREATE,
+            3,
+        )
+        .unwrap();
+    vfs.write(root, sfd, b"SECRET", 4).unwrap();
+    vfs.close(root, sfd).unwrap();
+
+    let wfd = vfs
+        .open_at_tick(
+            sandbox,
+            "/work/data.txt",
+            OpenFlags::WRITE | OpenFlags::CREATE,
+            5,
+        )
+        .unwrap();
+    vfs.write(sandbox, wfd, b"sandbox-data", 6).unwrap();
+    vfs.close(sandbox, wfd).unwrap();
+
+    // Sandboxed client can symlink within `/work`, cannot create escaping symlink.
+    assert_eq!(
+        vfs.symlink(sandbox, "/work/escape", "/secret/key.txt", 7),
+        Err(VfsError::Denied)
+    );
+    assert_eq!(
+        vfs.symlink(sandbox, "/work/escape_rel", "../secret/key.txt", 8),
+        Err(VfsError::Denied)
+    );
+    vfs.symlink(sandbox, "/work/ok.link", "data.txt", 9)
+        .unwrap();
+    assert_eq!(vfs.readlink(sandbox, "/work/ok.link").unwrap(), "data.txt");
+    assert_eq!(
+        vfs.lstat(sandbox, "/work/ok.link").unwrap().kind,
+        FileKind::Symlink
+    );
+    assert_eq!(
+        vfs.stat(sandbox, "/work/ok.link").unwrap().kind,
+        FileKind::File
+    );
+
+    // Even if root plants an escaping symlink in `/work`, sandbox cannot traverse it!
+    vfs.symlink(root, "/work/planted", "/secret/key.txt", 10)
+        .unwrap();
+    assert_eq!(vfs.stat(sandbox, "/work/planted"), Err(VfsError::Denied));
+    assert_eq!(
+        vfs.open(sandbox, "/work/planted", OpenFlags::READ),
+        Err(VfsError::Denied)
+    );
+
+    // Hardlink inside mount succeeds; cross-mount hardlink fails with CrossMount.
+    let hl = vfs
+        .hardlink(root, "/work/data.txt", "/work/data.hard", 11)
+        .unwrap();
+    assert_eq!(hl.links, 2);
+    assert_eq!(
+        vfs.hardlink(root, "/work/data.txt", "/tmp/cross.hard", 12),
+        Err(VfsError::CrossMount)
+    );
+
+    // Trim on `/` succeeds, trim on `/tmp` returns Unsupported.
+    let trimmed = vfs.trim(root, "/").unwrap();
+    assert!(trimmed > 0);
+    assert_eq!(vfs.trim(root, "/tmp"), Err(VfsError::Unsupported));
 }

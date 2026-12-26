@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-use rustic_abi::{block, ipc, memory::*, process, runtime};
+use rustic_abi::{block, hw, ipc, memory::*, process, runtime, thread, time, vm, vmo};
 
 #[test]
 fn heap_numbers_extend_the_used_range_without_colliding() {
     assert_eq!([MAP, UNMAP, QUERY], [21, 22, 23]);
+    assert_eq!(PROTECT, 58);
     let used = [
         process::QUERY,
         process::EXIT,
@@ -32,6 +33,48 @@ fn heap_numbers_extend_the_used_range_without_colliding() {
     }
     // 21 is the first free number; the control opcode 10 is a different namespace.
     assert_eq!(used.iter().copied().max(), Some(MAP - 1));
+    // `PROTECT (58)` is strictly disjoint from all syscalls `0..=57`.
+    let all_prior = [
+        vmo::CREATE,
+        vmo::MAP,
+        vmo::UNMAP,
+        vmo::SHARE,
+        vmo::CLOSE,
+        vmo::INFO,
+        thread::SPAWN,
+        thread::EXIT,
+        thread::JOIN,
+        thread::ID,
+        thread::YIELD,
+        thread::SET_FS,
+        thread::FUTEX_WAIT,
+        thread::FUTEX_WAKE,
+        hw::PCI_FIND,
+        hw::PCI_INFO,
+        hw::PCI_ENABLE,
+        hw::MMIO_MAP,
+        hw::DMA_ALLOC,
+        hw::DEVICE_RELEASE,
+        hw::FB_INFO,
+        hw::FB_MAP,
+        hw::IRQ_BIND,
+        hw::IRQ_ACK,
+        hw::PORT_IN8,
+        hw::PORT_OUT8,
+        time::MONOTONIC_NS,
+        time::WALL_NS,
+        vm::VM_CAPS,
+        vm::VM_CREATE,
+        vm::VM_MAP_EPT,
+        vm::VM_RUN,
+        vm::VM_DESTROY,
+        vm::VM_ATTACH_PCI,
+    ];
+    for number in used.into_iter().chain([MAP, UNMAP, QUERY]).chain(all_prior) {
+        assert_ne!(PROTECT, number, "PROTECT collided with syscall {number}");
+        assert!(number < PROTECT, "expected {number} < PROTECT ({PROTECT})");
+    }
+    assert!(!(0..=57).contains(&PROTECT));
     assert_eq!(VERSION, 1);
 }
 

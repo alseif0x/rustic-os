@@ -53,6 +53,8 @@ struct timespec {
 };
 
 /* Futex-backed pthread primitives (ABI-compatible with `crates/rustic-libc/src/pthread.rs`) */
+typedef uint64_t pthread_t;
+
 typedef struct {
     uint32_t state;
 } pthread_mutex_t;
@@ -93,6 +95,9 @@ int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex);
 int pthread_cond_signal(pthread_cond_t *cond);
 int pthread_cond_broadcast(pthread_cond_t *cond);
 int pthread_cond_destroy(pthread_cond_t *cond);
+
+int pthread_create(pthread_t *thread, const void *attr, void *(*start_routine)(void *), void *arg);
+int pthread_join(pthread_t thread, void **retval);
 
 /* String and memory routines */
 size_t strlen(const char *s);

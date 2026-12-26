@@ -268,6 +268,7 @@ fn print_tree<D: BlockDevice>(
         let kind_ch = match entry.kind {
             FileKind::Directory => 'd',
             FileKind::File => 'f',
+            FileKind::Symlink => 'l',
         };
         writeln!(
             out,
