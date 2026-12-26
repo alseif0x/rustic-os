@@ -75,11 +75,12 @@ pub struct TokenSpan {
     pub kind: TokenKind,
 }
 
-/// Maps a [`TokenKind`] to an ARGB32 color tuned for dark or light editor themes.
+/// Maps a [`TokenKind`] to an ARGB32 color tuned for Aurora Forge Dark (`Obsidian Mist`)
+/// and Light (`Alabaster Mist`) editor readability.
 pub const fn token_color(kind: TokenKind, light_theme: bool) -> u64 {
     if light_theme {
         match kind {
-            TokenKind::Plain => 0xFF14_2030,
+            TokenKind::Plain => 0xFF12_1722,
             TokenKind::Keyword => 0xFF7E_22CE,
             TokenKind::TypeName => 0xFF03_69A1,
             TokenKind::StringLit => 0xFF15_803D,
@@ -91,14 +92,14 @@ pub const fn token_color(kind: TokenKind, light_theme: bool) -> u64 {
         }
     } else {
         match kind {
-            TokenKind::Plain => 0xFFEA_F2FB,
+            TokenKind::Plain => 0xFFF3_F5F8,
             TokenKind::Keyword => 0xFFC0_84FC,
             TokenKind::TypeName => 0xFF38_BDF8,
             TokenKind::StringLit => 0xFF4A_DE80,
-            TokenKind::Comment => 0xFF64_748B,
+            TokenKind::Comment => 0xFF7C_8BA3,
             TokenKind::Number => 0xFFFB_BF24,
             TokenKind::TagOrAttr => 0xFFF4_72B6,
-            TokenKind::MacroOrDirective => 0xFFFB_923C,
+            TokenKind::MacroOrDirective => 0xFFF2_8452,
             TokenKind::Heading => 0xFF60_A5FA,
         }
     }

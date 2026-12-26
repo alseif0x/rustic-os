@@ -7,6 +7,11 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, parse_shell_config, query_shell_config_request, query_theme_request,
+};
+
+pub use crate::scene::build_scene;
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -22,65 +27,6 @@ pub const NODE_STATUS: u64 = 10;
 pub const NODE_BTN_RESTART_AUDIO: u64 = 11;
 pub const NODE_PROC_ROW_BASE: u64 = 20;
 pub const MAX_VISIBLE_PROCS: usize = 7;
-
-struct Palette {
-    bg: u64,
-    card: u64,
-    border: u64,
-    accent: u64,
-    green: u64,
-    warn: u64,
-    danger: u64,
-    row_bg: u64,
-    bar_bg: u64,
-    text: u64,
-    muted: u64,
-    btn_text: u64,
-}
-
-fn palette_for(theme: &str) -> Palette {
-    if theme == "light" {
-        Palette {
-            bg: 0xFFF2_F5FA,
-            card: 0xFFFF_FFFF,
-            border: 0xFFB8_C7DC,
-            accent: 0xFF2B_6CB0,
-            green: 0xFF1F_8A5B,
-            warn: 0xFFA6_6A1E,
-            danger: 0xFFC5_3030,
-            row_bg: 0xFFF4_F7FB,
-            bar_bg: 0xFFD8_E2EE,
-            text: 0xFF14_2030,
-            muted: 0xFF4A_607A,
-            btn_text: 0xFFFF_FFFF,
-        }
-    } else {
-        Palette {
-            bg: 0xFF10_1822,
-            card: 0xFF17_2331,
-            border: 0xFF2D_4660,
-            accent: 0xFF2E_7AD1,
-            green: 0xFF25_7A4F,
-            warn: 0xFFA6_6A1E,
-            danger: 0xFFB8_3B4A,
-            row_bg: 0xFF0C_121A,
-            bar_bg: 0xFF0B_131D,
-            text: 0xFFE8_F1FA,
-            muted: 0xFF8F_A9C4,
-            btn_text: 0xFFFF_FFFF,
-        }
-    }
-}
-
-fn fit_line(text: &str, max_px: u64) -> String {
-    let max_chars = (max_px / 8) as usize;
-    if max_chars <= 3 || text.chars().count() <= max_chars {
-        return String::from(text);
-    }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SysMonConfig {
@@ -113,8 +59,8 @@ impl SysMonConfig {
                 match k {
                     "win_x" => cfg.x = n,
                     "win_y" => cfg.y = n,
-                    "win_w" => cfg.w = n.clamp(480, 1024),
-                    "win_h" => cfg.h = n.clamp(380, 740),
+                    "win_w" => cfg.w = n.clamp(322, 3842),
+                    "win_h" => cfg.h = n.clamp(275, 2195),
                     "max_polls" => cfg.max_idle_polls = n,
                     _ => {}
                 }
@@ -138,6 +84,7 @@ pub struct ProcEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
     pub theme: String,
+    pub shell_theme: ShellThemeSnapshot,
     pub is_admin: bool,
     pub uptime_ticks: u64,
     pub free_frames: u64,
@@ -160,6 +107,23 @@ pub struct TelemetrySnapshot {
     pub selected_pid: u64,
     pub status_line: String,
     pub refreshes: u64,
+}
+
+impl TelemetrySnapshot {
+    /// Updates the live Aurora Forge Dark/Light + Accent snapshot.
+    pub fn set_shell_theme(&mut self, snap: ShellThemeSnapshot) {
+        self.theme = String::from(if snap.dark { "dark" } else { "light" });
+        self.shell_theme = snap;
+    }
+
+    /// Resolves the effective [`ShellThemeSnapshot`], honoring manual `theme` overrides.
+    pub fn effective_shell_theme(&self) -> ShellThemeSnapshot {
+        let mut snap = self.shell_theme.clone();
+        if self.theme.eq_ignore_ascii_case("light") {
+            snap.dark = false;
+        }
+        snap
+    }
 }
 
 pub trait SysMonBus {
@@ -194,6 +158,52 @@ fn extract_drivers_line(hw_summary: &str) -> String {
     String::from("Drivers: Ring-3 isolated capabilities active")
 }
 
+fn query_live_theme(bus: &mut impl SysMonBus, session_theme: Option<&str>) -> ShellThemeSnapshot {
+    let mut snap = ShellThemeSnapshot::default();
+    let mut got_theme = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        snap = parse_shell_config(&resp.payload);
+    }
+    if !got_theme
+        && let Ok(resp) = bus.call(&query_theme_request())
+        && resp.status.is_ok()
+        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+    {
+        snap.dark = !t.eq_ignore_ascii_case("light");
+        got_theme = true;
+    }
+    if !got_theme && let Some(t) = session_theme {
+        snap.dark = !t.eq_ignore_ascii_case("light");
+    }
+    snap
+}
+
+fn sync_live_theme(bus: &mut impl SysMonBus, snap: &mut TelemetrySnapshot) -> bool {
+    let session_theme = bus
+        .call(&rbus_req(
+            "session",
+            "status",
+            "service:session",
+            Vec::new(),
+        ))
+        .ok()
+        .filter(|r| r.status.is_ok())
+        .and_then(|r| {
+            r.payload
+                .get("theme")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+    let next = query_live_theme(bus, session_theme.as_deref());
+    let changed = next != snap.shell_theme;
+    snap.set_shell_theme(next);
+    changed
+}
+
 pub fn collect_snapshot(
     bus: &mut impl SysMonBus,
     refreshes: u64,
@@ -201,7 +211,7 @@ pub fn collect_snapshot(
     status_line: String,
 ) -> TelemetrySnapshot {
     let uptime_ticks = bus.clock_ticks();
-    let mut theme = String::from("dark");
+    let mut session_theme: Option<String> = None;
     let mut is_admin = true;
     if let Ok(r) = bus.call(&rbus_req(
         "session",
@@ -211,12 +221,14 @@ pub fn collect_snapshot(
     )) && r.status.is_ok()
     {
         if let Some(t) = r.payload.get("theme").and_then(Value::as_str) {
-            theme = String::from(t);
+            session_theme = Some(String::from(t));
         }
         if let Some(a) = r.payload.get("is_admin").and_then(Value::as_bool) {
             is_admin = a;
         }
     }
+    let shell_theme = query_live_theme(bus, session_theme.as_deref());
+    let theme = String::from(if shell_theme.dark { "dark" } else { "light" });
 
     let fb_summary = match bus.call(&rbus_req("ui", "info", "service:ui", Vec::new())) {
         Ok(r) if r.status.is_ok() => {
@@ -423,6 +435,7 @@ pub fn collect_snapshot(
 
     TelemetrySnapshot {
         theme,
+        shell_theme,
         is_admin,
         uptime_ticks,
         free_frames,
@@ -446,380 +459,6 @@ pub fn collect_snapshot(
         status_line,
         refreshes,
     }
-}
-
-pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4).max(476);
-    let ch = h.saturating_sub(28).max(352);
-    let card_w = cw.saturating_sub(28);
-    let pal = palette_for(&snap.theme);
-    let footer_y = ch.saturating_sub(38);
-
-    let free_mib = (snap.free_frames * 4) / 1024;
-    let total_mib = (snap.total_frames.max(snap.free_frames) * 4) / 1024;
-    let used_frames = snap.total_frames.saturating_sub(snap.free_frames);
-    let used_mib = total_mib.saturating_sub(free_mib);
-    let used_pct = used_frames
-        .saturating_mul(100)
-        .checked_div(snap.total_frames)
-        .unwrap_or(0)
-        .min(100);
-    let cpu_pct = snap.cpu_usage_pct.min(100);
-    let cores = snap.cpu_cores.max(1);
-    let core_display: Vec<u64> = if !snap.cpu_core_pcts.is_empty() {
-        snap.cpu_core_pcts.clone()
-    } else {
-        vec![cpu_pct; cores.min(4) as usize]
-    };
-    let core_summary = if core_display.len() >= 2 {
-        let mut s = String::new();
-        for (i, pct) in core_display.iter().take(4).enumerate() {
-            if i > 0 {
-                s.push(' ');
-            }
-            s.push_str(&format!("C{i}:{pct}%"));
-        }
-        s
-    } else {
-        format!("CPU ({cores}c): {cpu_pct}%")
-    };
-    let mem_line = format!(
-        "{core_summary} | RAM: {used_mib}/{total_mib}MiB ({used_pct}%) | IPC: {} | mig:{}",
-        snap.ipc_channels, snap.smp_migrations
-    );
-    let sub_line = format!(
-        "{} | {} | {}",
-        snap.net_summary, snap.audio_summary, snap.vault_summary
-    );
-    let hdr_right = format!("Uptime: {}s | #{}", snap.uptime_ticks / 100, snap.refreshes);
-    let aslr_badge = if snap.aslr_source.contains("RDRAND") {
-        String::from("ASLR: ON (RDRAND)")
-    } else {
-        String::from("ASLR: ON (TSC)")
-    };
-
-    let visible_procs = snap.procs.len().min(MAX_VISIBLE_PROCS);
-    let mut children = vec![
-        NODE_HEADING,
-        NODE_UPTIME,
-        NODE_DESKTOP,
-        NODE_NET,
-        NODE_AUDIO,
-        NODE_VAULT,
-        NODE_BTN_REFRESH,
-        NODE_BTN_KILL,
-        NODE_BTN_RESTART_AUDIO,
-        NODE_BTN_CLOSE,
-        NODE_STATUS,
-    ];
-    for idx in 0..visible_procs {
-        children.push(NODE_PROC_ROW_BASE + idx as u64);
-    }
-
-    let cpu_brand = rustic_sdk::cpuid::detect().brand;
-    let desktop_line = if cpu_brand.is_empty() {
-        snap.fb_summary.clone()
-    } else {
-        format!("{} | {}", snap.fb_summary, cpu_brand)
-    };
-    let mut nodes = vec![
-        node(
-            NODE_WINDOW,
-            "window",
-            "SystemMonitor",
-            "",
-            "",
-            false,
-            (0, 0, cw, ch),
-            &[],
-            &children,
-        ),
-        node(
-            NODE_HEADING,
-            "heading",
-            "Title",
-            "RusticOS System Monitor",
-            "",
-            false,
-            (14, 10, 260, 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_UPTIME,
-            "label",
-            "Memory",
-            &mem_line,
-            "",
-            false,
-            (22, 42, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_DESKTOP,
-            "label",
-            "Desktop",
-            &desktop_line,
-            "",
-            false,
-            (22, 86, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_NET,
-            "label",
-            "Subsystems",
-            &sub_line,
-            "",
-            false,
-            (22, 108, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_AUDIO,
-            "label",
-            "Drivers",
-            &snap.drivers_summary,
-            "",
-            false,
-            (22, 130, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_VAULT,
-            "label",
-            "ProcHeader",
-            &format!("Active Ring-3 Processes ({} total):", snap.procs.len()),
-            "",
-            false,
-            (22, 168, card_w.saturating_sub(16), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_BTN_REFRESH,
-            "button",
-            "Refresh",
-            "Refresh",
-            "",
-            false,
-            (14, footer_y, 76, 28),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_KILL,
-            "button",
-            "EndApp",
-            "End App",
-            "",
-            false,
-            (96, footer_y, 78, 28),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_RESTART_AUDIO,
-            "button",
-            "RestartAudio",
-            "Restart Audio",
-            "",
-            false,
-            (180, footer_y, 118, 28),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_STATUS,
-            "label",
-            "Status",
-            &snap.status_line,
-            "",
-            false,
-            (304, footer_y + 6, cw.saturating_sub(388), 20),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_BTN_CLOSE,
-            "button",
-            "Close",
-            "Close",
-            "",
-            false,
-            (cw.saturating_sub(78), footer_y, 64, 28),
-            &["focus", "click"],
-            &[],
-        ),
-    ];
-
-    let bar_w = card_w.saturating_sub(16);
-    let half_w = bar_w.saturating_sub(12) / 2;
-    let ram_x = 22 + half_w + 12;
-    let fill_w = (half_w.saturating_mul(used_pct.max(3))) / 100;
-    let bar_col = if used_pct >= 80 {
-        pal.danger
-    } else if used_pct >= 60 {
-        pal.warn
-    } else {
-        pal.green
-    };
-
-    let mut cmds = vec![
-        cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg),
-        cmd_text(14, 12, pal.text, "RusticOS System Monitor"),
-        cmd_rect("fill_rect", 214, 8, 152, 20, pal.green),
-        cmd_text(222, 11, pal.btn_text, &fit_line(&aslr_badge, 140)),
-        cmd_text(cw.saturating_sub(156), 12, pal.muted, &hdr_right),
-        // Card 1: Per-Core SMP CPU Bars + Physical RAM Bar + Drivers + Subsystems
-        cmd_rect("fill_rect", 14, 36, card_w, 120, pal.card),
-        cmd_rect("border", 14, 36, card_w, 120, pal.border),
-        cmd_text(
-            22,
-            42,
-            pal.text,
-            &fit_line(&mem_line, card_w.saturating_sub(16)),
-        ),
-    ];
-    // Left half: Individual per-core SMP utilization bars (CPU0..CPU3)
-    let visible_cores = core_display.len().clamp(1, 4) as u64;
-    let core_gap = 6u64;
-    let each_w = half_w.saturating_sub(core_gap.saturating_mul(visible_cores.saturating_sub(1)))
-        / visible_cores;
-    for (idx, &cpct) in core_display.iter().take(4).enumerate() {
-        let bx = 22 + (idx as u64) * (each_w + core_gap);
-        let fill = (each_w.saturating_mul(cpct.max(2))) / 100;
-        let col = if cpct >= 80 {
-            pal.danger
-        } else if cpct >= 55 {
-            pal.warn
-        } else {
-            pal.accent
-        };
-        cmds.push(cmd_rect("fill_rect", bx, 64, each_w, 14, pal.bar_bg));
-        cmds.push(cmd_rect("fill_rect", bx, 64, fill.min(each_w), 14, col));
-        cmds.push(cmd_rect("border", bx, 64, each_w, 14, pal.border));
-    }
-    cmds.extend(vec![
-        // Right half: Physical RAM %
-        cmd_rect("fill_rect", ram_x, 64, half_w, 14, pal.bar_bg),
-        cmd_rect("fill_rect", ram_x, 64, fill_w.min(half_w), 14, bar_col),
-        cmd_rect("border", ram_x, 64, half_w, 14, pal.border),
-        cmd_text(
-            22,
-            86,
-            pal.text,
-            &fit_line(&desktop_line, card_w.saturating_sub(16)),
-        ),
-        cmd_text(
-            22,
-            108,
-            pal.muted,
-            &fit_line(&sub_line, card_w.saturating_sub(16)),
-        ),
-        cmd_text(
-            22,
-            130,
-            pal.muted,
-            &fit_line(&snap.drivers_summary, card_w.saturating_sub(16)),
-        ),
-        // Card 2: Active Ring-3 Processes
-        cmd_rect("fill_rect", 14, 162, card_w, 224, pal.card),
-        cmd_rect("border", 14, 162, card_w, 224, pal.border),
-        cmd_text(
-            22,
-            168,
-            pal.text,
-            &format!(
-                "Active Ring-3 Processes ({} total) — select a User App:",
-                snap.procs.len()
-            ),
-        ),
-    ]);
-
-    if visible_procs == 0 {
-        cmds.push(cmd_text(
-            22,
-            198,
-            pal.muted,
-            "Telemetry pending — click Refresh.",
-        ));
-    } else {
-        for (idx, p) in snap.procs.iter().take(MAX_VISIBLE_PROCS).enumerate() {
-            let row_y = 194 + (idx as u64) * 26;
-            let row_id = NODE_PROC_ROW_BASE + idx as u64;
-            let is_sel = p.pid == snap.selected_pid;
-            let tag = if p.killable { "[User]" } else { "[Sys] " };
-            let label = format!(
-                "PID {:<3} {:>3}% {tag} {:<17} ({})",
-                p.pid, p.cpu_pct, p.name, p.role
-            );
-            nodes.push(node(
-                row_id,
-                "button",
-                &format!("ProcRow{idx}"),
-                &label,
-                &format!("{}", p.pid),
-                false,
-                (22, row_y, card_w.saturating_sub(16), 22),
-                &["focus", "click"],
-                &[],
-            ));
-            let row_bg = if is_sel { pal.accent } else { pal.row_bg };
-            let row_fg = if is_sel {
-                pal.btn_text
-            } else if p.killable {
-                pal.text
-            } else {
-                pal.muted
-            };
-            cmds.push(cmd_rect(
-                "fill_rect",
-                22,
-                row_y,
-                card_w.saturating_sub(16),
-                22,
-                row_bg,
-            ));
-            cmds.push(cmd_text(
-                28,
-                row_y + 4,
-                row_fg,
-                &fit_line(&label, card_w.saturating_sub(28)),
-            ));
-        }
-    }
-
-    // Footer buttons + status
-    cmds.extend(vec![
-        cmd_rect("fill_rect", 14, footer_y, 76, 28, pal.accent),
-        cmd_text(24, footer_y + 6, pal.btn_text, "Refresh"),
-        cmd_rect("fill_rect", 96, footer_y, 78, 28, pal.danger),
-        cmd_text(106, footer_y + 6, pal.btn_text, "End App"),
-        cmd_rect("fill_rect", 180, footer_y, 118, 28, pal.green),
-        cmd_text(187, footer_y + 6, pal.btn_text, "Restart Audio"),
-        cmd_text(
-            304,
-            footer_y + 6,
-            pal.muted,
-            &fit_line(&snap.status_line, cw.saturating_sub(388)),
-        ),
-        cmd_rect(
-            "fill_rect",
-            cw.saturating_sub(78),
-            footer_y,
-            64,
-            28,
-            pal.warn,
-        ),
-        cmd_text(cw.saturating_sub(66), footer_y + 6, pal.btn_text, "Close"),
-    ]);
-
-    (nodes, cmds)
 }
 
 pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'static str> {
@@ -912,8 +551,8 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                 if let Some((rw, rh)) = arg.split_once('x')
                     && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                 {
-                    w = nw.clamp(480, 1024);
-                    h = nh.clamp(380, 740);
+                    w = nw.clamp(320, 3840).saturating_add(2);
+                    h = nh.clamp(240, 2160).saturating_add(35);
                 }
             } else if node_id == NODE_BTN_REFRESH && action == "click" {
                 refreshes += 1;
@@ -992,6 +631,9 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
             continue;
         }
         idle_polls += 1;
+        if idle_polls.is_multiple_of(24) && sync_live_theme(bus, &mut snap) {
+            push_scene(bus, window_id, &snap, w, h)?;
+        }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(
                 "ui",
@@ -1033,67 +675,6 @@ fn push_scene(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    value: &str,
-    focused: bool,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: &[u64],
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::from(value))),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(focused)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (
-            String::from("children"),
-            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
-        ),
-    ])
-}
-
-fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(color)),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,11 +688,30 @@ mod tests {
         last_recovery: String,
         scenes: usize,
         closed: bool,
+        shell_accent: Option<&'static str>,
+        ui_theme: Option<&'static str>,
     }
 
     impl SysMonBus for MockBus {
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
             let (status, payload) = match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "shell_config") => match self.shell_accent {
+                    Some(acc) => (
+                        Ok(()),
+                        Value::Map(vec![(
+                            String::from("accent"),
+                            Value::Str(String::from(acc)),
+                        )]),
+                    ),
+                    None => (Ok(()), Value::Null),
+                },
+                ("ui", "theme") => match self.ui_theme {
+                    Some(t) => (
+                        Ok(()),
+                        Value::Map(vec![(String::from("theme"), Value::Str(String::from(t)))]),
+                    ),
+                    None => (Ok(()), Value::Null),
+                },
                 ("ui", "open") => (
                     Ok(()),
                     Value::Map(vec![(String::from("window_id"), Value::U64(4))]),
@@ -1291,6 +891,8 @@ mod tests {
             last_recovery: String::new(),
             scenes: 0,
             closed: false,
+            shell_accent: None,
+            ui_theme: None,
         };
         let snap = collect_snapshot(&mut bus, 2, 0, String::from("Refresh #2"));
         assert!(snap.audio_summary.contains("VirtIO-Snd"));
@@ -1315,6 +917,65 @@ mod tests {
                 .contains("Watchdog: 1 rec (virtio-snd-drv PID 10->15)")
         );
         assert!(bus.scenes >= 1);
+        assert!(bus.closed);
+    }
+
+    #[test]
+    fn sysmon_v5_theme_accent_sync_responsive_resize_and_cmd_budget() {
+        use rustic_sdk::ui_kit::{AccentKind, ThemePalette};
+
+        let mut bus = MockBus {
+            ticks: 4200,
+            events: vec![
+                (0, "resize", "320x240"),
+                (0, "resize", "1920x1080"),
+                (NODE_BTN_CLOSE, "click", ""),
+            ],
+            killed_pids: Vec::new(),
+            restarted_drivers: Vec::new(),
+            driver_recoveries: 0,
+            last_recovery: String::new(),
+            scenes: 0,
+            closed: false,
+            shell_accent: None,
+            ui_theme: None,
+        };
+        let mut snap = collect_snapshot(&mut bus, 1, 0, String::from("Ready"));
+        // Graceful fallback to Dark + Copper when shell_config isn't mocked
+        assert_eq!(snap.shell_theme, ShellThemeSnapshot::default());
+
+        // Live ui.shell_config + ui.theme sync
+        bus.shell_accent = Some("azure");
+        bus.ui_theme = Some("light");
+        let live_snap = collect_snapshot(&mut bus, 2, 0, String::from("Synced"));
+        assert!(!live_snap.shell_theme.dark);
+        assert_eq!(live_snap.shell_theme.accent, AccentKind::Azure);
+        snap.set_shell_theme(live_snap.shell_theme);
+        let light_pal = ThemePalette::for_theme(false, AccentKind::Azure);
+        for (cw, ch) in [(320u64, 240u64), (580, 462), (1280, 800), (3840, 2160)] {
+            let (nodes, cmds) = build_scene(&snap, cw + 2, ch + 35);
+            assert_eq!(nodes[0].get("w").and_then(Value::as_u64), Some(cw));
+            assert_eq!(nodes[0].get("h").and_then(Value::as_u64), Some(ch));
+            assert_eq!(
+                cmds[0].get("color").and_then(Value::as_u64),
+                Some(u64::from(light_pal.bg_window))
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("icon"))
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("rounded_rect"))
+            );
+            assert!(
+                cmds.len() < 160,
+                "sysmon cmd count at {cw}x{ch} exceeded 160: {}",
+                cmds.len()
+            );
+        }
+
+        execute(&mut bus, &SysMonConfig::default()).unwrap();
         assert!(bus.closed);
     }
 }

@@ -3,6 +3,11 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, parse_shell_config, query_shell_config_request, query_theme_request,
+};
+
+pub use crate::scene::build_scene;
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -19,15 +24,7 @@ pub const NODE_POWER: u64 = 11;
 pub const NODE_BTN_EXPORT_USB: u64 = 12;
 pub const NODE_WIFI: u64 = 13;
 pub const NODE_TPM: u64 = 14;
-
-const COLOR_BG: u64 = 0xFF0E_1620;
-const COLOR_CARD: u64 = 0xFF16_2230;
-const COLOR_BORDER: u64 = 0xFF2D_4660;
-const COLOR_ACCENT: u64 = 0xFF2E_7AD1;
-const COLOR_GREEN: u64 = 0xFF25_7A4F;
-const COLOR_DANGER: u64 = 0xFFB8_3B4A;
-const COLOR_TEXT: u64 = 0xFFE8_F1FA;
-const COLOR_OK_TEXT: u64 = 0xFF6E_E7B7;
+pub const NODE_BTN_REFRESH: u64 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HwDiagConfig {
@@ -60,8 +57,8 @@ impl HwDiagConfig {
                 match k {
                     "win_x" => cfg.x = n,
                     "win_y" => cfg.y = n,
-                    "win_w" => cfg.w = n.clamp(400, 1024),
-                    "win_h" => cfg.h = n.clamp(300, 720),
+                    "win_w" => cfg.w = n.clamp(322, 3842),
+                    "win_h" => cfg.h = n.clamp(275, 2195),
                     "max_polls" => cfg.max_idle_polls = n,
                     _ => {}
                 }
@@ -79,6 +76,7 @@ pub trait HwDiagBus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagReport {
+    pub shell_theme: ShellThemeSnapshot,
     pub cpu_line: String,
     pub display_line: String,
     pub input_line: String,
@@ -90,6 +88,58 @@ pub struct DiagReport {
     pub tpm_line: String,
     pub status_line: String,
     pub passed_count: u32,
+}
+
+impl DiagReport {
+    /// Updates the live Aurora Forge Dark/Light + Accent snapshot.
+    pub fn set_shell_theme(&mut self, snap: ShellThemeSnapshot) {
+        self.shell_theme = snap;
+    }
+
+    /// Returns the active [`ShellThemeSnapshot`].
+    pub fn effective_shell_theme(&self) -> ShellThemeSnapshot {
+        self.shell_theme.clone()
+    }
+}
+
+fn query_live_theme(bus: &mut impl HwDiagBus) -> ShellThemeSnapshot {
+    let mut snap = ShellThemeSnapshot::default();
+    let mut got_theme = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        snap = parse_shell_config(&resp.payload);
+    }
+    if !got_theme
+        && let Ok(resp) = bus.call(&query_theme_request())
+        && resp.status.is_ok()
+        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+    {
+        snap.dark = !t.eq_ignore_ascii_case("light");
+        got_theme = true;
+    }
+    if !got_theme
+        && let Ok(resp) = bus.call(&rbus_req(
+            "session",
+            "status",
+            "service:session",
+            Vec::new(),
+        ))
+        && resp.status.is_ok()
+        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+    {
+        snap.dark = !t.eq_ignore_ascii_case("light");
+    }
+    snap
+}
+
+fn sync_live_theme(bus: &mut impl HwDiagBus, rep: &mut DiagReport) -> bool {
+    let next = query_live_theme(bus);
+    let changed = next != rep.shell_theme;
+    rep.set_shell_theme(next);
+    changed
 }
 
 fn rbus_req(
@@ -428,6 +478,7 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
     };
 
     let ticks = bus.clock_ticks();
+    let shell_theme = query_live_theme(bus);
     let status_line = if run_tone {
         format!("Self-Test PASS ({passed}/9 subsystems) @ tick={ticks}")
     } else {
@@ -435,6 +486,7 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
     };
 
     DiagReport {
+        shell_theme,
         cpu_line,
         display_line,
         input_line,
@@ -551,236 +603,6 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
     String::from("Export failed: /mnt/usb and /tmp write unavailable")
 }
 
-pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4);
-    let ch = h.saturating_sub(28);
-    let card_w = cw.saturating_sub(28);
-
-    let nodes = vec![
-        node(
-            NODE_WINDOW,
-            "window",
-            "HardwareDiagnostics",
-            "",
-            "",
-            false,
-            (0, 0, cw, ch),
-            &[],
-            &[
-                NODE_HEADING,
-                NODE_CPU,
-                NODE_DISPLAY,
-                NODE_INPUT,
-                NODE_AUDIO,
-                NODE_NET,
-                NODE_STORAGE,
-                NODE_POWER,
-                NODE_WIFI,
-                NODE_TPM,
-                NODE_SELFTEST_STATUS,
-                NODE_BTN_SELFTEST,
-                NODE_BTN_EXPORT_USB,
-                NODE_BTN_CLOSE,
-            ],
-        ),
-        node(
-            NODE_HEADING,
-            "heading",
-            "Title",
-            "RusticOS Hardware Diagnostics",
-            "",
-            false,
-            (14, 10, card_w, 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_CPU,
-            "label",
-            "CpuDiag",
-            &rep.cpu_line,
-            "",
-            false,
-            (22, 46, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_DISPLAY,
-            "label",
-            "DisplayDiag",
-            &rep.display_line,
-            "",
-            false,
-            (22, 76, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_INPUT,
-            "label",
-            "InputDiag",
-            &rep.input_line,
-            "",
-            false,
-            (22, 106, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_AUDIO,
-            "label",
-            "AudioDiag",
-            &rep.audio_line,
-            "",
-            false,
-            (22, 136, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_NET,
-            "label",
-            "NetDiag",
-            &rep.net_line,
-            "",
-            false,
-            (22, 166, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_STORAGE,
-            "label",
-            "StorageDiag",
-            &rep.storage_line,
-            "",
-            false,
-            (22, 196, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_POWER,
-            "label",
-            "PowerDiag",
-            &rep.power_line,
-            "",
-            false,
-            (22, 226, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_WIFI,
-            "label",
-            "DriverVmDiag",
-            &rep.wifi_line,
-            "",
-            false,
-            (22, 256, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_TPM,
-            "label",
-            "TpmDiag",
-            &rep.tpm_line,
-            "",
-            false,
-            (22, 286, card_w.saturating_sub(16), 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_SELFTEST_STATUS,
-            "label",
-            "DiagStatus",
-            &rep.status_line,
-            "",
-            false,
-            (14, 330, card_w, 22),
-            &[],
-            &[],
-        ),
-        node(
-            NODE_BTN_SELFTEST,
-            "button",
-            "RunSelfTest",
-            "Run Self-Test",
-            "",
-            false,
-            (14, 366, 136, 32),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_EXPORT_USB,
-            "button",
-            "ExportUsbReport",
-            "Export USB Report",
-            "",
-            false,
-            (158, 366, 166, 32),
-            &["focus", "click"],
-            &[],
-        ),
-        node(
-            NODE_BTN_CLOSE,
-            "button",
-            "Close",
-            "Close",
-            "",
-            false,
-            (332, 366, 96, 32),
-            &["focus", "click"],
-            &[],
-        ),
-    ];
-
-    let max_chars = ((card_w.saturating_sub(16)) / 8).max(20) as usize;
-    let fit = |s: &str| -> String {
-        if s.chars().count() <= max_chars {
-            String::from(s)
-        } else {
-            let mut o: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-            o.push_str("...");
-            o
-        }
-    };
-
-    let tpm_color = if rep.tpm_line.starts_with("[OK]") {
-        COLOR_OK_TEXT
-    } else {
-        COLOR_TEXT
-    };
-    let cmds = vec![
-        cmd_rect("fill_rect", 0, 0, cw, ch, COLOR_BG),
-        cmd_text(14, 12, COLOR_TEXT, "RusticOS Hardware Diagnostics"),
-        cmd_rect("fill_rect", 14, 40, card_w, 278, COLOR_CARD),
-        cmd_rect("border", 14, 40, card_w, 278, COLOR_BORDER),
-        cmd_text(22, 48, COLOR_OK_TEXT, &fit(&rep.cpu_line)),
-        cmd_text(22, 78, COLOR_TEXT, &fit(&rep.display_line)),
-        cmd_text(22, 108, COLOR_TEXT, &fit(&rep.input_line)),
-        cmd_text(22, 138, COLOR_TEXT, &fit(&rep.audio_line)),
-        cmd_text(22, 168, COLOR_TEXT, &fit(&rep.net_line)),
-        cmd_text(22, 198, COLOR_TEXT, &fit(&rep.storage_line)),
-        cmd_text(22, 228, COLOR_OK_TEXT, &fit(&rep.power_line)),
-        cmd_text(22, 258, COLOR_OK_TEXT, &fit(&rep.wifi_line)),
-        cmd_text(22, 288, tpm_color, &fit(&rep.tpm_line)),
-        cmd_text(14, 332, COLOR_OK_TEXT, &rep.status_line),
-        cmd_rect("fill_rect", 14, 366, 136, 32, COLOR_GREEN),
-        cmd_text(28, 375, COLOR_TEXT, "Run Self-Test"),
-        cmd_rect("fill_rect", 158, 366, 166, 32, COLOR_ACCENT),
-        cmd_text(172, 375, COLOR_TEXT, "Export USB Report"),
-        cmd_rect("fill_rect", 332, 366, 96, 32, COLOR_DANGER),
-        cmd_text(358, 375, COLOR_TEXT, "Close"),
-    ];
-
-    (nodes, cmds)
-}
-
 pub fn execute(bus: &mut impl HwDiagBus, cfg: &HwDiagConfig) -> Result<(), &'static str> {
     let open = bus
         .call(&rbus_req(
@@ -833,6 +655,9 @@ pub fn execute(bus: &mut impl HwDiagBus, cfg: &HwDiagConfig) -> Result<(), &'sta
             .unwrap_or(false);
         if !has_event {
             idle_polls += 1;
+            if idle_polls.is_multiple_of(24) && sync_live_theme(bus, &mut rep) {
+                push_scene(bus, window_id, &rep, w, h)?;
+            }
             if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
                 let _ = bus.call(&rbus_req(
                     "ui",
@@ -875,9 +700,12 @@ pub fn execute(bus: &mut impl HwDiagBus, cfg: &HwDiagConfig) -> Result<(), &'sta
             if let Some((rw, rh)) = arg.split_once('x')
                 && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
             {
-                w = nw.clamp(400, 1024);
-                h = nh.clamp(300, 720);
+                w = nw.clamp(320, 3840).saturating_add(2);
+                h = nh.clamp(240, 2160).saturating_add(35);
             }
+            push_scene(bus, window_id, &rep, w, h)?;
+        } else if node_id == NODE_BTN_REFRESH && action == "click" {
+            rep = probe_all(bus, false);
             push_scene(bus, window_id, &rep, w, h)?;
         } else if node_id == NODE_BTN_SELFTEST && action == "click" {
             rep = probe_all(bus, true);
@@ -916,387 +744,6 @@ fn push_scene(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    value: &str,
-    focused: bool,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: &[u64],
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::from(value))),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(focused)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (
-            String::from("children"),
-            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
-        ),
-    ])
-}
-
-fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(color)),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct MockDiagBus {
-        events: Vec<(u64, &'static str, &'static str)>,
-        tones: u64,
-        usb_mounted: bool,
-        tpm_hw_present: bool,
-        guest_kind: &'static str,
-        virtio_mmio_exits: u64,
-        tx_frames: u64,
-        rx_frames: u64,
-        vmresume_count: u64,
-        virtio_mac: &'static str,
-        exported_path: String,
-        exported_body: String,
-        use_legacy_summary_key: bool,
-        last_dmesg_lines: Option<u64>,
-        closed: bool,
-    }
-
-    impl HwDiagBus for MockDiagBus {
-        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
-            let mut status = Ok(());
-            let payload = match (req.service.as_str(), req.action.as_str()) {
-                ("ui", "open") => Value::Map(vec![(String::from("window_id"), Value::U64(8))]),
-                ("ui", "info") => Value::Map(vec![
-                    (String::from("width"), Value::U64(1280)),
-                    (String::from("height"), Value::U64(800)),
-                    (String::from("gop"), Value::Bool(true)),
-                    (
-                        String::from("backend"),
-                        Value::Str(String::from("virtio-gpu")),
-                    ),
-                    (String::from("vsync_hz"), Value::U64(60)),
-                ]),
-                ("ui", "cursor") => Value::Map(vec![
-                    (String::from("devices"), Value::U64(2)),
-                    (String::from("events"), Value::U64(12)),
-                ]),
-                ("audio", "tone") => {
-                    self.tones += 1;
-                    Value::Map(vec![(String::from("tones"), Value::U64(self.tones))])
-                }
-                ("audio", "info") => Value::Map(vec![
-                    (String::from("streams"), Value::U64(2)),
-                    (String::from("sample_rate"), Value::U64(48_000)),
-                    (String::from("tones"), Value::U64(self.tones)),
-                ]),
-                ("net", "info") => Value::Map(vec![
-                    (String::from("ip"), Value::Str(String::from("10.0.2.15"))),
-                    (
-                        String::from("mac"),
-                        Value::Str(String::from("52:54:00:12:34:56")),
-                    ),
-                ]),
-                ("net", "wifi_status") => Value::Map(vec![
-                    (String::from("vtx_supported"), Value::Bool(true)),
-                    (String::from("vtd_enabled"), Value::Bool(true)),
-                    (String::from("vm_running"), Value::Bool(true)),
-                    (String::from("guest_exits"), Value::U64(12)),
-                    (
-                        String::from("backend"),
-                        Value::Str(String::from("vtx-driver-vm")),
-                    ),
-                    (String::from("connected"), Value::Bool(false)),
-                    (String::from("ssid"), Value::Str(String::new())),
-                    (
-                        String::from("guest_kind"),
-                        Value::Str(String::from(self.guest_kind)),
-                    ),
-                    (
-                        String::from("virtio_mmio_exits"),
-                        Value::U64(self.virtio_mmio_exits),
-                    ),
-                    (String::from("tx_frames"), Value::U64(self.tx_frames)),
-                    (String::from("rx_frames"), Value::U64(self.rx_frames)),
-                    (
-                        String::from("vmresume_count"),
-                        Value::U64(self.vmresume_count),
-                    ),
-                    (
-                        String::from("virtio_mac"),
-                        Value::Str(String::from(self.virtio_mac)),
-                    ),
-                ]),
-                ("vfs", "vault_status") => Value::Map(vec![
-                    (String::from("unlocked"), Value::Bool(false)),
-                    (String::from("exists"), Value::Bool(true)),
-                ]),
-                ("vfs", "write") => {
-                    if req.resource.starts_with("/mnt/usb/") && !self.usb_mounted {
-                        status = Err(RBusError::NotFound);
-                        Value::Null
-                    } else {
-                        self.exported_path = req.resource.clone();
-                        if let Some(Value::Str(s)) = req.arg("content") {
-                            self.exported_body = s.clone();
-                        } else if let Some(Value::Bytes(raw)) = req.arg("content") {
-                            self.exported_body = String::from_utf8_lossy(raw).into_owned();
-                        }
-                        Value::Map(vec![(String::from("written"), Value::Bool(true))])
-                    }
-                }
-                ("sys", "hw_info") => {
-                    let key = if self.use_legacy_summary_key {
-                        "summary"
-                    } else {
-                        "hw_summary"
-                    };
-                    Value::Map(vec![(
-                        String::from(key),
-                        Value::Str(String::from("disk=nvme 512MiB\nnic=rtl8125")),
-                    )])
-                }
-                ("sys", "lspci") => Value::Map(vec![
-                    (String::from("count"), Value::U64(2)),
-                    (
-                        String::from("text"),
-                        Value::Str(String::from(
-                            "00:00.0 8086:29c0 class=06:00:00 [Host Bridge] bar0=none@0x0(0) free\n\
-                             00:04.0 144d:a808 class=01:08:02 [NVMe Controller] bar0=mem64@0xfe020000(16K) claimed\n",
-                        )),
-                    ),
-                ]),
-                ("sys", "dmesg") => {
-                    self.last_dmesg_lines = req.arg("lines").and_then(Value::as_u64);
-                    Value::Map(vec![
-                        (
-                            String::from("text"),
-                            Value::Str(String::from(
-                                "[boot] RUSTIC SMP 4 CPUs online\n[pcie] enumerated 2 devices\n",
-                            )),
-                        ),
-                        (String::from("bytes"), Value::U64(60)),
-                        (String::from("lines"), Value::U64(2)),
-                    ])
-                }
-                ("sys", "power_info") => Value::Map(vec![
-                    (String::from("ac_online"), Value::Bool(true)),
-                    (String::from("battery_present"), Value::Bool(false)),
-                    (String::from("battery_pct"), Value::U64(100)),
-                    (String::from("temp_deci_c"), Value::U64(380)),
-                    (
-                        String::from("pm_profile"),
-                        Value::Str(String::from("Desktop")),
-                    ),
-                    (String::from("has_s5"), Value::Bool(true)),
-                    (String::from("ec_live"), Value::Bool(false)),
-                    (
-                        String::from("nic_driver"),
-                        Value::Str(String::from("usb-cdc-ecm")),
-                    ),
-                ]),
-                ("sys", "tpm_info") => Value::Map(vec![
-                    (
-                        String::from("acpi_present"),
-                        Value::Bool(self.tpm_hw_present),
-                    ),
-                    (String::from("hw_present"), Value::Bool(self.tpm_hw_present)),
-                    (
-                        String::from("interface"),
-                        Value::Str(String::from(if self.tpm_hw_present {
-                            "crb"
-                        } else {
-                            "none"
-                        })),
-                    ),
-                    (
-                        String::from("vendor_id"),
-                        Value::U64(if self.tpm_hw_present { 0x1014 } else { 0 }),
-                    ),
-                    (String::from("startup_ok"), Value::Bool(self.tpm_hw_present)),
-                    (String::from("pcr0_hw"), Value::Bool(self.tpm_hw_present)),
-                    (
-                        String::from("pcr0_hex"),
-                        Value::Str(String::from(
-                            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-                        )),
-                    ),
-                ]),
-                ("ui", "poll_event") => {
-                    if let Some((nid, act, arg)) = self.events.first().copied() {
-                        self.events.remove(0);
-                        Value::Map(vec![
-                            (String::from("has_event"), Value::Bool(true)),
-                            (String::from("node_id"), Value::U64(nid)),
-                            (String::from("action"), Value::Str(String::from(act))),
-                            (String::from("arg"), Value::Str(String::from(arg))),
-                        ])
-                    } else {
-                        Value::Map(vec![(String::from("has_event"), Value::Bool(false))])
-                    }
-                }
-                ("ui", "close") => {
-                    self.closed = true;
-                    Value::Null
-                }
-                _ => Value::Null,
-            };
-            Ok(CallResponse {
-                status,
-                new_version: None,
-                payload,
-                audit_seq: 1,
-            })
-        }
-
-        fn clock_ticks(&self) -> u64 {
-            500
-        }
-
-        fn sleep_briefly(&mut self) {}
-    }
-
-    #[test]
-    fn hwdiag_probes_all_subsystems_runs_selftest_and_exports_usb_report() {
-        let mut bus = MockDiagBus {
-            events: vec![
-                (NODE_BTN_SELFTEST, "click", ""),
-                (NODE_BTN_EXPORT_USB, "click", ""),
-                (NODE_BTN_CLOSE, "click", ""),
-            ],
-            tones: 0,
-            usb_mounted: true,
-            tpm_hw_present: true,
-            guest_kind: "linux-bzimage",
-            virtio_mmio_exits: 42,
-            tx_frames: 3,
-            rx_frames: 5,
-            vmresume_count: 18,
-            virtio_mac: "52:54:00:79:01:02",
-            exported_path: String::new(),
-            exported_body: String::new(),
-            use_legacy_summary_key: false,
-            last_dmesg_lines: None,
-            closed: false,
-        };
-        execute(&mut bus, &HwDiagConfig::default()).unwrap();
-        assert_eq!(bus.tones, 1);
-        assert!(bus.closed);
-        assert_eq!(bus.exported_path, "/mnt/usb/rustic-hw-report.txt");
-        assert_eq!(bus.last_dmesg_lines, Some(80));
-        assert!(
-            bus.exported_body
-                .contains("Bare-Metal Hardware Diagnostic Report")
-        );
-        assert!(bus.exported_body.contains("usb-cdc-ecm"));
-        assert!(bus.exported_body.contains("disk=nvme 512MiB"));
-        assert!(
-            bus.exported_body
-                .contains("--- PCIe Bus Inventory (lspci) ---")
-        );
-        assert!(
-            bus.exported_body
-                .contains("00:04.0 144d:a808 class=01:08:02 [NVMe Controller]")
-        );
-        assert!(
-            bus.exported_body
-                .contains("--- Kernel Boot Log (dmesg) ---")
-        );
-        assert!(
-            bus.exported_body
-                .contains("[boot] RUSTIC SMP 4 CPUs online")
-        );
-        assert!(bus.exported_body.contains(
-            "[OK] DriverVM: vtx-driver-vm [linux-bzimage] VT-x=1 VT-d=1 mmio=42 tx/rx=3/5"
-        ));
-        assert!(
-            bus.exported_body
-                .contains("[OK] TPM 2.0: crb vendor=0x1014")
-        );
-
-        // Legacy fallback: when `sys.hw_info` uses `summary` instead of `hw_summary`, export still succeeds.
-        bus.use_legacy_summary_key = true;
-        bus.exported_body.clear();
-        let legacy_rep = probe_all(&mut bus, false);
-        let _ = export_diagnostic_report(&mut bus, &legacy_rep);
-        assert!(bus.exported_body.contains("disk=nvme 512MiB"));
-        bus.use_legacy_summary_key = false;
-
-        // Without USB mounted, export cleanly falls back to `/tmp/rustic-hw-report.txt`.
-        bus.usb_mounted = false;
-        bus.exported_path.clear();
-        let rep = probe_all(&mut bus, false);
-        assert_eq!(rep.passed_count, 9);
-        assert!(rep.net_line.contains("usb-cdc-ecm"));
-        assert_eq!(
-            rep.wifi_line,
-            "[OK] DriverVM: vtx-driver-vm [linux-bzimage] VT-x=1 VT-d=1 mmio=42 tx/rx=3/5"
-        );
-        assert!(rep.power_line.contains("AC 100%") && rep.power_line.contains("38.0C"));
-        assert!(
-            rep.tpm_line
-                .contains("[OK] TPM 2.0: crb vendor=0x1014 startup=1 PCR0=abcdef012345...")
-        );
-        let (nodes, _) = build_scene(&rep, 600, 460);
-        assert!(
-            nodes
-                .iter()
-                .any(|n| n.get("id") == Some(&Value::U64(NODE_TPM)))
-        );
-        let msg = export_diagnostic_report(&mut bus, &rep);
-        assert_eq!(bus.exported_path, "/tmp/rustic-hw-report.txt");
-        assert!(msg.contains("/tmp/rustic-hw-report.txt"));
-
-        // Honest degradation when no hardware/swtpm TPM 2.0 is attached and legacy DriverVM kind="none".
-        bus.tpm_hw_present = false;
-        bus.guest_kind = "none";
-        let rep_no_tpm = probe_all(&mut bus, false);
-        assert_eq!(rep_no_tpm.passed_count, 9);
-        assert_eq!(
-            rep_no_tpm.wifi_line,
-            "[OK] DriverVM: vtx-driver-vm VT-x=1 VT-d=1 exits=12 Wi-Fi=ready"
-        );
-        assert!(
-            rep_no_tpm
-                .tpm_line
-                .contains("[INFO] TPM 2.0: absent (no hw/swtpm) | SW boot-hash=abcdef012345...")
-        );
-    }
-}
+#[path = "app_tests.rs"]
+mod tests;
