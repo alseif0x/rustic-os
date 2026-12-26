@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Live `RBus` state polling and administrative actions for `/bin/rbus-inspector.elf`.
+//! Live `RBus` state polling, Aurora Forge theme sync, filtering, and administrative actions
+//! for `/bin/rbus-inspector.elf`.
 
 use alloc::format;
 use alloc::string::String;
@@ -7,6 +8,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{ActionMask, CallRequest, Value};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, parse_shell_config, query_shell_config_request, query_theme_request,
+};
 
 use super::InspectorBus;
 
@@ -43,6 +47,7 @@ pub(super) struct EventRow {
     pub source: &'static str,
     pub seq: u64,
     pub ok: bool,
+    pub pending: bool,
     pub summary: String,
 }
 
@@ -91,6 +96,9 @@ pub(super) struct InspectorState {
     pub client_h: u32,
     pub own_window_id: u64,
     pub tab: InspectorTab,
+    pub theme: ShellThemeSnapshot,
+    pub filter_query: String,
+    pub filter_focused: bool,
     pub subjects: Vec<SubjectSummary>,
     pub missions: Vec<MissionSummary>,
     pub events: Vec<EventRow>,
@@ -113,6 +121,9 @@ impl InspectorState {
             client_h,
             own_window_id,
             tab: InspectorTab::Subjects,
+            theme: ShellThemeSnapshot::default(),
+            filter_query: String::new(),
+            filter_focused: false,
             subjects: Vec::new(),
             missions: Vec::new(),
             events: Vec::new(),
@@ -129,6 +140,43 @@ impl InspectorState {
         }
     }
 
+    pub(super) fn sync_theme(&mut self, bus: &mut impl InspectorBus) -> bool {
+        let mut next = ShellThemeSnapshot::default();
+        let mut got_theme = false;
+        if let Ok(resp) = bus.call(&query_shell_config_request())
+            && resp.status.is_ok()
+        {
+            got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some();
+            next = parse_shell_config(&resp.payload);
+        }
+        if !got_theme
+            && let Ok(resp) = bus.call(&query_theme_request())
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !t.eq_ignore_ascii_case("light");
+            got_theme = true;
+        }
+        if !got_theme
+            && let Ok(resp) = bus.call(&rbus_req(
+                "session",
+                "status",
+                "service:session",
+                Vec::new(),
+            ))
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !t.eq_ignore_ascii_case("light");
+        }
+        if next != self.theme {
+            self.theme = next;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn fingerprint(&self) -> (usize, usize, usize, usize, usize, usize, Option<u64>) {
         (
             self.subjects.len(),
@@ -139,6 +187,116 @@ impl InspectorState {
             self.windows.len(),
             self.selected_window,
         )
+    }
+
+    pub(super) fn matches_filter(&self, haystack: &str) -> bool {
+        let needle = self.filter_query.trim();
+        if needle.is_empty() {
+            return true;
+        }
+        contains_ascii_ci(haystack, needle)
+    }
+
+    pub(super) fn filtered_subjects(&self) -> Vec<&SubjectSummary> {
+        if self.filter_query.trim().is_empty() {
+            return self.subjects.iter().collect();
+        }
+        self.subjects
+            .iter()
+            .filter(|s| {
+                let pid_str = format!("pid {} {}", s.pid, s.ttl_label);
+                self.matches_filter(&pid_str)
+                    || self.matches_filter(&s.scopes)
+                    || self.matches_filter(&s.actions_mask)
+            })
+            .collect()
+    }
+
+    pub(super) fn filtered_missions(&self) -> Vec<&MissionSummary> {
+        if self.filter_query.trim().is_empty() {
+            return self.missions.iter().collect();
+        }
+        self.missions
+            .iter()
+            .filter(|m| {
+                self.matches_filter(&m.title)
+                    || self.matches_filter(&m.branch)
+                    || self.matches_filter(&m.state)
+            })
+            .collect()
+    }
+
+    pub(super) fn filtered_events(&self) -> Vec<&EventRow> {
+        if self.filter_query.trim().is_empty() {
+            return self.events.iter().collect();
+        }
+        self.events
+            .iter()
+            .filter(|e| {
+                let status = if e.pending {
+                    "pending"
+                } else if e.ok {
+                    "ok"
+                } else {
+                    "denied"
+                };
+                self.matches_filter(e.source)
+                    || self.matches_filter(&e.summary)
+                    || self.matches_filter(status)
+            })
+            .collect()
+    }
+
+    pub(super) fn filtered_services(&self) -> Vec<&String> {
+        if self.filter_query.trim().is_empty() {
+            return self.services.iter().collect();
+        }
+        self.services
+            .iter()
+            .filter(|svc| self.matches_filter(svc))
+            .collect()
+    }
+
+    pub(super) fn filtered_workflows(&self) -> Vec<&WorkflowDefRow> {
+        if self.filter_query.trim().is_empty() {
+            return self.workflows.iter().collect();
+        }
+        self.workflows
+            .iter()
+            .filter(|w| {
+                self.matches_filter(&w.name)
+                    || self.matches_filter(&w.scope)
+                    || self.matches_filter(&w.description)
+            })
+            .collect()
+    }
+
+    pub(super) fn filtered_fw_rows(&self) -> Vec<&FwRow> {
+        if self.filter_query.trim().is_empty() {
+            return self.fw_rows.iter().collect();
+        }
+        self.fw_rows
+            .iter()
+            .filter(|r| {
+                self.matches_filter(&r.target)
+                    || self.matches_filter(&r.policy)
+                    || self.matches_filter(&r.host)
+            })
+            .collect()
+    }
+
+    pub(super) fn filtered_tree_nodes(&self) -> Vec<&UiNodeRow> {
+        if self.filter_query.trim().is_empty() {
+            return self.tree_nodes.iter().collect();
+        }
+        self.tree_nodes
+            .iter()
+            .filter(|n| {
+                self.matches_filter(&n.role)
+                    || self.matches_filter(&n.name)
+                    || self.matches_filter(&n.text)
+            })
+            .collect()
     }
 
     pub(super) fn summary_banner(&self) -> String {
@@ -360,6 +518,7 @@ impl InspectorState {
                     source: "WF-RUN",
                     seq: id,
                     ok: status == "ok",
+                    pending: status == "pending" || status == "running",
                     summary: format!(
                         "{name} status={status} mission=#{mid} steps={steps} changes={changes} offline=1"
                     ),
@@ -381,6 +540,7 @@ impl InspectorState {
                     source: "EVENT",
                     seq,
                     ok: kind != "workflow_fail",
+                    pending: kind.contains("pending") || kind.contains("queued"),
                     summary: format!("[{kind}] {rule} {detail}"),
                 });
             }
@@ -407,6 +567,7 @@ impl InspectorState {
                     source: "AUDIT",
                     seq,
                     ok: outcome == "allowed",
+                    pending: outcome == "pending" || outcome == "confirm_required",
                     summary: format!("pid={pid} {svc}.{act} {res} -> {outcome}"),
                 });
             }
@@ -577,6 +738,19 @@ impl InspectorState {
             }
         }
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
 fn rbus_req(

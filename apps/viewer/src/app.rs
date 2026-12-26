@@ -3,6 +3,9 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, parse_shell_config, query_shell_config_request, query_theme_request,
+};
 use rustic_web::{DecodedImage, decode_image, parse_html, rasterize_svg_node};
 
 use crate::scene::build_scene;
@@ -16,6 +19,10 @@ pub const NODE_BTN_RELOAD: u64 = 5;
 pub const NODE_META: u64 = 6;
 pub const NODE_STATUS: u64 = 7;
 pub const NODE_BTN_MUTE: u64 = 8;
+pub const NODE_BTN_PREV: u64 = 9;
+pub const NODE_BTN_NEXT: u64 = 10;
+pub const NODE_BTN_OPEN: u64 = 11;
+pub const NODE_PATH_INPUT: u64 = 12;
 
 /// Discrete viewer zoom presets (percent).
 pub const ZOOM_STEPS: [u32; 4] = [50, 100, 150, 200];
@@ -23,6 +30,9 @@ pub const ZOOM_STEPS: [u32; 4] = [50, 100, 150, 200];
 /// Maximum inline ARGB payload bytes embedded inside one `ui.set_scene` call (~20 KiB,
 /// leaving ample headroom inside `RBusClient`'s 32 KiB `CALL_IN_CAP`).
 pub const MAX_SCENE_IMAGE_BYTES: usize = 20_480;
+
+const MAX_PATH_LEN: usize = 160;
+const THEME_POLL_INTERVAL: u64 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewerConfig {
@@ -58,8 +68,8 @@ impl ViewerConfig {
                     match k {
                         "win_x" => cfg.x = n,
                         "win_y" => cfg.y = n,
-                        "win_w" => cfg.w = n.clamp(420, 1280),
-                        "win_h" => cfg.h = n.clamp(300, 900),
+                        "win_w" => cfg.w = n.clamp(320, 3840),
+                        "win_h" => cfg.h = n.clamp(240, 2160),
                         "max_polls" => cfg.max_idle_polls = n,
                         _ => {}
                     }
@@ -111,6 +121,7 @@ pub enum MediaContent {
 #[derive(Clone, Debug)]
 pub struct ViewerState {
     pub theme: String,
+    pub shell_theme: ShellThemeSnapshot,
     pub path: String,
     pub content: MediaContent,
     pub zoom_idx: usize,
@@ -122,12 +133,18 @@ pub struct ViewerState {
     pub multi_stream_mixes: u64,
     pub status_line: String,
     pub status_is_error: bool,
+    pub open_bar_visible: bool,
+    pub open_path_input: String,
+    pub siblings: Vec<String>,
+    pub siblings_dir: String,
 }
 
 impl ViewerState {
     fn new(path: String) -> Self {
         Self {
             theme: String::from("dark"),
+            shell_theme: ShellThemeSnapshot::default(),
+            open_path_input: path.clone(),
             path,
             content: MediaContent::Error(String::from("Loading media...")),
             zoom_idx: 1, // 100%
@@ -139,6 +156,9 @@ impl ViewerState {
             multi_stream_mixes: 0,
             status_line: String::from("Loading media..."),
             status_is_error: false,
+            open_bar_visible: false,
+            siblings: Vec::new(),
+            siblings_dir: String::new(),
         }
     }
 
@@ -161,6 +181,34 @@ pub fn is_svg_path(path: &str) -> bool {
     path.rsplit('.')
         .next()
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+fn is_supported_media_name(name: &str) -> bool {
+    let Some(ext) = name.rsplit('.').next() else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("ppm")
+        || ext.eq_ignore_ascii_case("bmp")
+        || ext.eq_ignore_ascii_case("svg")
+        || ext.eq_ignore_ascii_case("wav")
+}
+
+fn parent_dir_of(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &path[..idx],
+    }
+}
+
+fn join_dir_file(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
 }
 
 pub fn detect_image_format(path: &str, bytes: &[u8]) -> &'static str {
@@ -190,7 +238,7 @@ pub fn scale_image_for_scene(
     let src_w = img.width.max(1);
     let src_h = img.height.max(1);
 
-    // Base preview target around 64px on longest edge at 100%, scaling cleanly across 50..200%.
+    // Base preview target scales smoothly across 50..200% inside the inline RBus budget.
     let base_long = 64u64;
     let zoomed_long = (base_long * u64::from(zoom_pct)) / 100;
     let src_long = u64::from(src_w.max(src_h));
@@ -241,7 +289,28 @@ fn rbus_req(
     }
 }
 
-fn refresh_session_and_audio(bus: &mut impl ViewerBus, state: &mut ViewerState) {
+fn sync_theme(bus: &mut impl ViewerBus, state: &mut ViewerState) -> bool {
+    let mut next = ShellThemeSnapshot::default();
+    let mut got_theme = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+    {
+        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        if got_theme
+            || resp.payload.get("accent").is_some()
+            || resp.payload.get("wallpaper").is_some()
+        {
+            next = parse_shell_config(&resp.payload);
+        }
+    }
+    if !got_theme
+        && let Ok(resp) = bus.call(&query_theme_request())
+        && resp.status.is_ok()
+        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+    {
+        next.dark = !t.eq_ignore_ascii_case("light");
+        got_theme = true;
+    }
     if let Ok(resp) = bus.call(&rbus_req(
         "session",
         "status",
@@ -249,13 +318,85 @@ fn refresh_session_and_audio(bus: &mut impl ViewerBus, state: &mut ViewerState) 
         Vec::new(),
     )) && resp.status.is_ok()
     {
-        if let Some(t) = resp.payload.get("theme").and_then(Value::as_str) {
-            state.theme = String::from(t);
+        if !got_theme && let Some(t) = resp.payload.get("theme").and_then(Value::as_str) {
+            next.dark = !t.eq_ignore_ascii_case("light");
         }
         if let Some(v) = resp.payload.get("volume").and_then(Value::as_u64) {
             state.volume_pct = v.min(100);
         }
     }
+    let theme_str = if next.dark { "dark" } else { "light" };
+    let changed = next != state.shell_theme || state.theme != theme_str;
+    state.shell_theme = next;
+    state.theme = String::from(theme_str);
+    changed
+}
+
+fn refresh_session_and_audio(bus: &mut impl ViewerBus, state: &mut ViewerState) {
+    let _ = sync_theme(bus, state);
+    if state.is_audio() {
+        refresh_mixer(bus, state);
+    }
+}
+
+fn refresh_siblings(bus: &mut impl ViewerBus, state: &mut ViewerState) {
+    let dir = String::from(parent_dir_of(&state.path));
+    state.siblings_dir = dir.clone();
+    state.siblings.clear();
+
+    let req = rbus_req(
+        "vfs",
+        "list",
+        &dir,
+        vec![(String::from("path"), Value::Str(dir.clone()))],
+    );
+    if let Ok(resp) = bus.call(&req)
+        && resp.status.is_ok()
+        && let Some(Value::List(entries)) = resp.payload.get("entries")
+    {
+        let mut items = Vec::new();
+        for item in entries {
+            let is_dir = item.get("is_dir").and_then(Value::as_bool).unwrap_or(false)
+                || item.get("kind").and_then(Value::as_str) == Some("dir");
+            if is_dir {
+                continue;
+            }
+            if let Some(name) = item.get("name").and_then(Value::as_str)
+                && is_supported_media_name(name)
+            {
+                items.push(join_dir_file(&dir, name));
+            }
+        }
+        items.sort();
+        state.siblings = items;
+    }
+}
+
+fn step_sibling(bus: &mut impl ViewerBus, state: &mut ViewerState, delta: isize) {
+    let dir = parent_dir_of(&state.path);
+    if state.siblings_dir != dir || state.siblings.is_empty() {
+        refresh_siblings(bus, state);
+    }
+    if state.siblings.len() <= 1 {
+        state.status_is_error = false;
+        state.status_line = String::from("No adjacent media files in directory");
+        return;
+    }
+    let cur_idx = state
+        .siblings
+        .iter()
+        .position(|p| p == &state.path)
+        .unwrap_or(0);
+    let len = state.siblings.len();
+    let next_idx = if delta < 0 {
+        (cur_idx + len - 1) % len
+    } else {
+        (cur_idx + 1) % len
+    };
+    state.path = state.siblings[next_idx].clone();
+    state.open_path_input = state.path.clone();
+    state.zoom_idx = 1;
+    load_media(bus, state);
     if state.is_audio() {
         refresh_mixer(bus, state);
     }
@@ -583,6 +724,24 @@ fn load_image(bus: &mut impl ViewerBus, state: &mut ViewerState) {
     }
 }
 
+fn open_submitted_path(bus: &mut impl ViewerBus, state: &mut ViewerState, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.starts_with('/') && !trimmed.contains("..") {
+        state.path = String::from(trimmed);
+        state.open_path_input = state.path.clone();
+        state.open_bar_visible = false;
+        state.zoom_idx = 1;
+        state.siblings_dir.clear();
+        load_media(bus, state);
+        if state.is_audio() {
+            refresh_mixer(bus, state);
+        }
+    } else {
+        state.status_is_error = true;
+        state.status_line = String::from("Invalid path (must start with '/' and omit '..')");
+    }
+}
+
 fn push_scene(
     bus: &mut impl ViewerBus,
     window_id: u64,
@@ -610,10 +769,35 @@ fn push_scene(
 }
 
 fn parse_resize_arg(arg: &str) -> Option<(u64, u64)> {
-    let (w, h) = arg.split_once('x')?;
+    let (w, h) = arg.trim().split_once('x')?;
     let pw = w.parse::<u64>().ok()?;
     let ph = h.parse::<u64>().ok()?;
     Some((pw.saturating_add(4), ph.saturating_add(28)))
+}
+
+fn handle_open_bar_key(bus: &mut impl ViewerBus, state: &mut ViewerState, key: &str) -> bool {
+    match key {
+        "Escape" => {
+            state.open_bar_visible = false;
+            true
+        }
+        "Enter" => {
+            let candidate = state.open_path_input.clone();
+            open_submitted_path(bus, state, &candidate);
+            true
+        }
+        "Backspace" => state.open_path_input.pop().is_some(),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if (0x20..=0x7E).contains(&b) && state.open_path_input.len() < MAX_PATH_LEN {
+                state.open_path_input.push(b as char);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'static str> {
@@ -680,6 +864,9 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
                 ));
                 break;
             }
+            if idle_polls.is_multiple_of(THEME_POLL_INTERVAL) && sync_theme(bus, &mut state) {
+                push_scene(bus, window_id, &state, cur_w, cur_h)?;
+            }
             bus.sleep_briefly();
             continue;
         }
@@ -701,7 +888,7 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if action == "close" || (action == "key" && arg == "Escape") {
+        if action == "close" || (action == "key" && arg == "Escape" && !state.open_bar_visible) {
             let _ = bus.call(&rbus_req(
                 "ui",
                 "close",
@@ -714,14 +901,31 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
         let mut dirty = false;
         if action == "drop_file" && arg.starts_with('/') && !arg.contains("..") {
             state.path = String::from(arg);
+            state.open_path_input = state.path.clone();
+            state.open_bar_visible = false;
             state.zoom_idx = 2;
+            state.siblings_dir.clear();
             load_media(bus, &mut state);
+            if state.is_audio() {
+                refresh_mixer(bus, &mut state);
+            }
             dirty = true;
         } else if action == "resize"
             && let Some((nw, nh)) = parse_resize_arg(arg)
         {
-            cur_w = nw.clamp(360, 1920);
-            cur_h = nh.clamp(260, 1200);
+            cur_w = nw.clamp(324, 3844);
+            cur_h = nh.clamp(268, 2188);
+            dirty = true;
+        } else if action == "set_value" && node_id == NODE_PATH_INPUT {
+            state.open_path_input = arg.chars().take(MAX_PATH_LEN).collect();
+            dirty = true;
+        } else if action == "submit" && node_id == NODE_PATH_INPUT {
+            let candidate = if arg.trim().is_empty() {
+                state.open_path_input.clone()
+            } else {
+                String::from(arg.trim())
+            };
+            open_submitted_path(bus, &mut state, &candidate);
             dirty = true;
         } else if action == "click" {
             match node_id {
@@ -756,7 +960,23 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
                     toggle_mute(bus, &mut state);
                     dirty = true;
                 }
+                NODE_BTN_PREV => {
+                    step_sibling(bus, &mut state, -1);
+                    dirty = true;
+                }
+                NODE_BTN_NEXT => {
+                    step_sibling(bus, &mut state, 1);
+                    dirty = true;
+                }
+                NODE_BTN_OPEN => {
+                    state.open_bar_visible = !state.open_bar_visible;
+                    if state.open_bar_visible {
+                        state.open_path_input = state.path.clone();
+                    }
+                    dirty = true;
+                }
                 NODE_BTN_RELOAD => {
+                    state.siblings_dir.clear();
                     refresh_session_and_audio(bus, &mut state);
                     load_media(bus, &mut state);
                     dirty = true;
@@ -764,26 +984,38 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
                 _ => {}
             }
         } else if action == "key" {
-            match arg {
-                "+" | "=" if !state.is_audio() && state.zoom_idx + 1 < ZOOM_STEPS.len() => {
-                    state.zoom_idx += 1;
-                    state.status_line = format!("Zoom {}%", state.zoom_pct());
-                    dirty = true;
+            if state.open_bar_visible {
+                dirty = handle_open_bar_key(bus, &mut state, arg);
+            } else {
+                match arg {
+                    "+" | "=" if !state.is_audio() && state.zoom_idx + 1 < ZOOM_STEPS.len() => {
+                        state.zoom_idx += 1;
+                        state.status_line = format!("Zoom {}%", state.zoom_pct());
+                        dirty = true;
+                    }
+                    "-" if !state.is_audio() && state.zoom_idx > 0 => {
+                        state.zoom_idx -= 1;
+                        state.status_line = format!("Zoom {}%", state.zoom_pct());
+                        dirty = true;
+                    }
+                    "ArrowLeft" => {
+                        step_sibling(bus, &mut state, -1);
+                        dirty = true;
+                    }
+                    "ArrowRight" => {
+                        step_sibling(bus, &mut state, 1);
+                        dirty = true;
+                    }
+                    " " | "Enter" if state.is_audio() => {
+                        play_wav(bus, &mut state);
+                        dirty = true;
+                    }
+                    "m" | "M" if state.is_audio() => {
+                        toggle_mute(bus, &mut state);
+                        dirty = true;
+                    }
+                    _ => {}
                 }
-                "-" if !state.is_audio() && state.zoom_idx > 0 => {
-                    state.zoom_idx -= 1;
-                    state.status_line = format!("Zoom {}%", state.zoom_pct());
-                    dirty = true;
-                }
-                " " | "Enter" if state.is_audio() => {
-                    play_wav(bus, &mut state);
-                    dirty = true;
-                }
-                "m" | "M" if state.is_audio() => {
-                    toggle_mute(bus, &mut state);
-                    dirty = true;
-                }
-                _ => {}
             }
         }
 
@@ -795,164 +1027,5 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::collections::VecDeque;
-
-    struct MockViewerBus {
-        events: VecDeque<(&'static str, u64, &'static str)>,
-        file_bytes: Vec<u8>,
-        played_wav: usize,
-        scenes_pushed: usize,
-        last_image_dims: Option<(u64, u64)>,
-    }
-
-    impl ViewerBus for MockViewerBus {
-        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
-            let ok = |payload: Value| {
-                Ok(CallResponse {
-                    status: Ok(()),
-                    new_version: None,
-                    payload,
-                    audit_seq: 1,
-                })
-            };
-            match (req.service.as_str(), req.action.as_str()) {
-                ("session", "status") => ok(Value::Map(vec![
-                    (String::from("theme"), Value::Str(String::from("dark"))),
-                    (String::from("volume"), Value::U64(80)),
-                ])),
-                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(7))])),
-                ("ui", "set_scene") => {
-                    self.scenes_pushed += 1;
-                    if let Some(Value::List(cmds)) = req.arg("cmds") {
-                        for c in cmds {
-                            if c.get("kind").and_then(Value::as_str) == Some("image") {
-                                let w = c.get("w").and_then(Value::as_u64).unwrap_or(0);
-                                let h = c.get("h").and_then(Value::as_u64).unwrap_or(0);
-                                self.last_image_dims = Some((w, h));
-                            }
-                        }
-                    }
-                    ok(Value::Map(Vec::new()))
-                }
-                ("ui", "close") => ok(Value::Map(Vec::new())),
-                ("ui", "poll_event") => {
-                    if let Some((action, node_id, arg)) = self.events.pop_front() {
-                        ok(Value::Map(vec![
-                            (String::from("has_event"), Value::Bool(true)),
-                            (String::from("action"), Value::Str(String::from(action))),
-                            (String::from("node_id"), Value::U64(node_id)),
-                            (String::from("arg"), Value::Str(String::from(arg))),
-                        ]))
-                    } else {
-                        ok(Value::Map(vec![(
-                            String::from("has_event"),
-                            Value::Bool(false),
-                        )]))
-                    }
-                }
-                ("vfs", "read") => ok(Value::Map(vec![(
-                    String::from("content"),
-                    Value::Bytes(self.file_bytes.clone()),
-                )])),
-                ("audio", "info") => ok(Value::Map(vec![(String::from("volume"), Value::U64(80))])),
-                ("audio", "mixer_info") => ok(Value::Map(vec![
-                    (String::from("master_volume"), Value::U64(80)),
-                    (String::from("master_muted"), Value::Bool(false)),
-                    (String::from("mixed_frames"), Value::U64(12_000)),
-                    (
-                        String::from("streams_mixed"),
-                        Value::U64(self.played_wav as u64),
-                    ),
-                    (String::from("multi_stream_mixes"), Value::U64(0)),
-                    (
-                        String::from("channels"),
-                        Value::List(vec![Value::Map(vec![
-                            (String::from("id"), Value::U64(0)),
-                            (String::from("label"), Value::Str(String::from("chime.wav"))),
-                            (String::from("volume"), Value::U64(100)),
-                            (String::from("muted"), Value::Bool(false)),
-                            (String::from("frames_written"), Value::U64(12_000)),
-                        ])]),
-                    ),
-                ])),
-                ("audio", "mute") => ok(Value::Map(vec![(
-                    String::from("muted"),
-                    req.arg("muted").cloned().unwrap_or(Value::Bool(true)),
-                )])),
-                ("audio", "wav_info") => ok(Value::Map(vec![
-                    (String::from("sample_rate"), Value::U64(44_100)),
-                    (String::from("channels"), Value::U64(2)),
-                    (String::from("bits_per_sample"), Value::U64(16)),
-                    (String::from("duration_ms"), Value::U64(250)),
-                    (String::from("bytes"), Value::U64(44_144)),
-                    (String::from("source_frames"), Value::U64(11_025)),
-                    (
-                        String::from("waveform"),
-                        Value::List((0..24).map(|i| Value::U64(20 + (i * 3) % 70)).collect()),
-                    ),
-                ])),
-                ("audio", "play_wav") => {
-                    self.played_wav += 1;
-                    ok(Value::Map(vec![
-                        (String::from("frames"), Value::U64(12_000)),
-                        (String::from("duration_ms"), Value::U64(250)),
-                    ]))
-                }
-                ("audio", "volume") => ok(Value::Map(vec![(
-                    String::from("volume"),
-                    req.arg("level").cloned().unwrap_or(Value::U64(80)),
-                )])),
-                _ => ok(Value::Map(Vec::new())),
-            }
-        }
-
-        fn sleep_briefly(&mut self) {}
-    }
-
-    #[test]
-    fn views_ppm_image_and_zooms_in_within_rbus_budget() {
-        let mut ppm = b"P6\n16 12\n255\n".to_vec();
-        for _ in 0..(16 * 12) {
-            ppm.extend_from_slice(&[0x20, 0x80, 0xE0]);
-        }
-        let mut bus = MockViewerBus {
-            events: VecDeque::from([
-                ("click", NODE_BTN_SECONDARY, ""), // Zoom + -> 150%
-                ("click", NODE_BTN_SECONDARY, ""), // Zoom + -> 200%
-                ("close", 0, ""),
-            ]),
-            file_bytes: ppm,
-            played_wav: 0,
-            scenes_pushed: 0,
-            last_image_dims: None,
-        };
-        let cfg = ViewerConfig::parse("path=/home/joe/demo.ppm");
-        execute(&mut bus, &cfg).unwrap();
-        assert_eq!(bus.scenes_pushed, 3);
-        let (w, h) = bus.last_image_dims.expect("image blit rendered");
-        assert!(w >= 64 && h >= 48);
-        assert!((w * h * 4) as usize <= MAX_SCENE_IMAGE_BYTES);
-    }
-
-    #[test]
-    fn plays_wav_audio_and_adjusts_volume() {
-        let mut bus = MockViewerBus {
-            events: VecDeque::from([
-                ("click", NODE_BTN_PRIMARY, ""),  // Play WAV
-                ("click", NODE_BTN_MUTE, ""),     // Mute toggle
-                ("click", NODE_BTN_TERTIARY, ""), // Vol +
-                ("close", 0, ""),
-            ]),
-            file_bytes: Vec::new(),
-            played_wav: 0,
-            scenes_pushed: 0,
-            last_image_dims: None,
-        };
-        let cfg = ViewerConfig::parse("path=/home/joe/chime.wav");
-        execute(&mut bus, &cfg).unwrap();
-        assert_eq!(bus.played_wav, 1);
-        assert_eq!(bus.scenes_pushed, 4);
-    }
-}
+#[path = "app_tests.rs"]
+mod tests;
