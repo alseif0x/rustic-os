@@ -303,6 +303,17 @@ impl<S: BlitSink> CompositorService<S> {
         self.shell_cfg_packed
     }
 
+    /// Returns whether any shell overlay animation (e.g., Quick Access Drawer slide) is active.
+    pub const fn has_active_animations(&self) -> bool {
+        self.desktop.has_active_animations()
+    }
+
+    /// Advances active shell animations by `dt_ms` milliseconds, returning `true` when a frame
+    /// repaint is needed.
+    pub fn tick_animations(&mut self, dt_ms: u32) -> bool {
+        self.desktop.tick_animations(dt_ms)
+    }
+
     /// Gracefully shuts down any attached hardware display driver sink.
     pub fn shutdown_sink(&mut self) {
         self.sink.shutdown();

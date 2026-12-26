@@ -410,6 +410,18 @@ pub trait UiBackend {
     fn set_shell_config(&mut self, packed: u64) -> Result<UiShellConfig, UiCallError> {
         UiShellConfig::default().apply_patch(packed)
     }
+    fn set_shell_telemetry(&mut self, packed: u64) -> Result<(), UiCallError> {
+        let _ = UiShellTelemetry::unpack_u64(packed)?;
+        Ok(())
+    }
+    fn shell_control(
+        &mut self,
+        sub_op: u64,
+        arg1: u64,
+        arg2: u64,
+    ) -> Result<UiShellState, UiCallError> {
+        UiShellState::default().apply_control(sub_op, arg1, arg2)
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).

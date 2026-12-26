@@ -204,6 +204,9 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "focus_next",
             "monitors",
             "set_scale",
+            "set_telemetry",
+            "shell_overlay",
+            "tiling",
         ]
     );
 

@@ -1031,6 +1031,33 @@ impl UiBackend for CompositorClient {
         }
         UiShellConfig::unpack(reply[1])
     }
+
+    fn set_shell_telemetry(&mut self, packed: u64) -> Result<(), UiCallError> {
+        let reply = self.rpc(
+            [UI_OP_SET_TELEMETRY, packed, 0, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(())
+    }
+
+    fn shell_control(
+        &mut self,
+        sub_op: u64,
+        arg1: u64,
+        arg2: u64,
+    ) -> Result<UiShellState, UiCallError> {
+        let reply = self.rpc(
+            [UI_OP_SHELL_CONTROL, sub_op, arg1, arg2, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        UiShellState::unpack(reply[1])
+    }
 }
 
 impl Drop for CompositorClient {

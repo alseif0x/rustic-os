@@ -228,6 +228,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) bt: bt_ops::BtDomainState,
     pub(crate) ai_stats: local_ai_ops::LocalAiStats,
     pub(crate) ssh: ssh_ops::SshState,
+    pub(crate) shell_telemetry: crate::ui_client::UiShellTelemetry,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -280,6 +281,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             bt: bt_ops::BtDomainState::new(),
             ai_stats: local_ai_ops::LocalAiStats::new(),
             ssh: ssh_ops::SshState::new(),
+            shell_telemetry: crate::ui_client::UiShellTelemetry::default(),
         }
     }
 
@@ -887,6 +889,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "set_scale") => self.exec_ui_set_scale(req),
             ("ui", "shell_config") => self.exec_ui_shell_config(),
             ("ui", "set_shell_config") => self.exec_ui_set_shell_config(req),
+            ("ui", "set_telemetry") => self.exec_ui_set_telemetry(req),
+            ("ui", "shell_overlay") => self.exec_ui_shell_overlay(req),
+            ("ui", "tiling") => self.exec_ui_tiling(req),
             ("keyring", "set") => self.exec_keyring_set(req),
             ("keyring", "get") => self.exec_keyring_get(req),
             ("keyring", "list") => self.exec_keyring_list(req),

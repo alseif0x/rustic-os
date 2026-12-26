@@ -20,6 +20,8 @@ pub(super) struct MockUi {
     clipboard: String,
     keymap_mode: u8,
     shell_cfg: crate::ui_client::UiShellConfig,
+    shell_telemetry: crate::ui_client::UiShellTelemetry,
+    shell_state: crate::ui_client::UiShellState,
     next_id: u32,
     blits: u64,
 }
@@ -34,6 +36,8 @@ impl MockUi {
             clipboard: String::new(),
             keymap_mode: 0,
             shell_cfg: crate::ui_client::UiShellConfig::default(),
+            shell_telemetry: crate::ui_client::UiShellTelemetry::default(),
+            shell_state: crate::ui_client::UiShellState::default(),
             next_id: 1,
             blits: 1,
         }
@@ -350,6 +354,22 @@ impl UiBackend for MockUi {
         self.shell_cfg = self.shell_cfg.apply_patch(packed)?;
         self.blits += 1;
         Ok(self.shell_cfg)
+    }
+
+    fn set_shell_telemetry(&mut self, packed: u64) -> Result<(), UiCallError> {
+        self.shell_telemetry = crate::ui_client::UiShellTelemetry::unpack_u64(packed)?;
+        Ok(())
+    }
+
+    fn shell_control(
+        &mut self,
+        sub_op: u64,
+        arg1: u64,
+        arg2: u64,
+    ) -> Result<crate::ui_client::UiShellState, UiCallError> {
+        self.shell_state = self.shell_state.apply_control(sub_op, arg1, arg2)?;
+        self.blits += 1;
+        Ok(self.shell_state)
     }
 }
 
@@ -1456,3 +1476,6 @@ fn ui_shell_config_actions_partial_updates_authority_and_validation() {
         Some("emerald")
     );
 }
+
+#[path = "tests_ui_m92.rs"]
+mod m92;

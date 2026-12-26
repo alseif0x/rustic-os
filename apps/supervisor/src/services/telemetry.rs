@@ -704,7 +704,84 @@ pub(super) fn publish_live_telemetry(
         idempotency_key: None,
         confirmed: false,
     });
+    let used_frames = total_frames.saturating_sub(free_frames);
+    let ram_pct = used_frames
+        .saturating_mul(100)
+        .checked_div(total_frames.max(1))
+        .unwrap_or(0)
+        .min(100);
+    publish_ui_shell_telemetry(rbus, jobs, desktop_session, ram_pct);
     publish_kernel_diag(rbus, force);
+}
+
+fn count_pending_approvals(rbus: &mut RBusStack) -> u64 {
+    let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("approval"),
+        action: String::from("list"),
+        resource: String::from("service:approval"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) else {
+        return 0;
+    };
+    if resp.status.is_err() {
+        return 0;
+    }
+    let Some(Value::List(entries)) = resp.payload.get("entries") else {
+        return 0;
+    };
+    let count = entries
+        .iter()
+        .filter(|e| e.get("state").and_then(Value::as_str) == Some("pending"))
+        .count();
+    (count as u64).min(255)
+}
+
+fn publish_ui_shell_telemetry(
+    rbus: &mut RBusStack,
+    jobs: &[TrackedJob],
+    desktop_session: &DesktopSessionState,
+    ram_pct: u64,
+) {
+    let ssh_active = jobs.iter().any(|j| j.name == "sshd");
+    let power_profile = if desktop_session.power_profile.is_empty() {
+        "balanced"
+    } else {
+        desktop_session.power_profile
+    };
+    let pending_approvals = count_pending_approvals(rbus);
+    let net_online =
+        !desktop_session.nic_driver_label.is_empty() && desktop_session.nic_driver_label != "none";
+    let _ = rbus.client.call(&CallRequest {
+        service: String::from("ui"),
+        action: String::from("set_telemetry"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (
+                String::from("cpu"),
+                Value::U64(desktop_session.cpu_usage_pct.min(100)),
+            ),
+            (String::from("ram"), Value::U64(ram_pct.min(100))),
+            (
+                String::from("pending_approvals"),
+                Value::U64(pending_approvals),
+            ),
+            (String::from("fps"), Value::U64(60)),
+            (
+                String::from("power_profile"),
+                Value::Str(String::from(power_profile)),
+            ),
+            (String::from("ssh_active"), Value::Bool(ssh_active)),
+            (String::from("cow_healthy"), Value::Bool(true)),
+            (String::from("net_online"), Value::Bool(net_online)),
+            (String::from("bt_enabled"), Value::Bool(false)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
 }
 
 pub(super) fn publish_power_telemetry(
@@ -774,6 +851,7 @@ pub(super) fn publish_power_telemetry(
     desktop_session.battery_present = battery_present;
     desktop_session.battery_pct = battery_pct as u8;
     desktop_session.temp_deci_c = temp_deci_c as u16;
+    desktop_session.power_profile = power_mode;
 
     let nic = if desktop_session.nic_driver_label.is_empty() {
         "none"
