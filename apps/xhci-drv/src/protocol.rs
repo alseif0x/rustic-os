@@ -108,18 +108,24 @@ pub const TRB_TYPE_NORMAL: u8 = 1;
 pub const TRB_TYPE_SETUP: u8 = 2;
 pub const TRB_TYPE_DATA: u8 = 3;
 pub const TRB_TYPE_STATUS: u8 = 4;
+pub const TRB_TYPE_ISOCH: u8 = 5;
 pub const TRB_TYPE_LINK: u8 = 6;
 pub const TRB_TYPE_ENABLE_SLOT: u8 = 9;
 pub const TRB_TYPE_ADDRESS_DEVICE: u8 = 11;
 pub const TRB_TYPE_CONFIGURE_ENDPOINT: u8 = 12;
+pub const TRB_TYPE_RESET_ENDPOINT: u8 = 14;
+pub const TRB_TYPE_SET_TR_DEQUEUE: u8 = 16;
 pub const TRB_TYPE_TRANSFER_EVENT: u8 = 32;
 pub const TRB_TYPE_CMD_COMPLETION: u8 = 33;
 
 /// xHCI TRB Completion Codes (bits 31:24 of Event TRB DW2).
 pub const CC_SUCCESS: u8 = 1;
 pub const CC_SHORT_PACKET: u8 = 13;
+pub const CC_RING_UNDERRUN: u8 = 14;
+pub const CC_RING_OVERRUN: u8 = 15;
 
 /// xHCI Endpoint Types (bits 5:3 of Endpoint Context DW1).
+pub const EP_TYPE_ISOCH_OUT: u32 = 1;
 pub const EP_TYPE_BULK_OUT: u32 = 2;
 pub const EP_TYPE_CONTROL: u32 = 4;
 pub const EP_TYPE_BULK_IN: u32 = 6;
@@ -234,6 +240,28 @@ impl Trb {
         Self::new(input_ctx_phys, 0, ctrl)
     }
 
+    pub const fn reset_endpoint(slot_id: u8, dci: u8, cycle: bool) -> Self {
+        let ctrl = ((slot_id as u32) << 24)
+            | ((dci as u32) << 16)
+            | ((TRB_TYPE_RESET_ENDPOINT as u32) << 10)
+            | (cycle as u32);
+        Self::new(0, 0, ctrl)
+    }
+
+    pub const fn set_tr_dequeue(
+        deq_phys: u64,
+        slot_id: u8,
+        dci: u8,
+        dcs: bool,
+        cycle: bool,
+    ) -> Self {
+        let ctrl = ((slot_id as u32) << 24)
+            | ((dci as u32) << 16)
+            | ((TRB_TYPE_SET_TR_DEQUEUE as u32) << 10)
+            | (cycle as u32);
+        Self::new((deq_phys & !0x0f) | (dcs as u64), 0, ctrl)
+    }
+
     /// Setup Stage TRB with Immediate Data (`IDT = 1`) and Transfer Type (`trt`: 0=NoData, 2=OUT, 3=IN).
     pub const fn setup_stage(setup_packet: [u8; 8], trt: u32, cycle: bool) -> Self {
         let param = u64::from_le_bytes(setup_packet);
@@ -274,6 +302,15 @@ impl Trb {
     /// Normal Transfer TRB for Bulk OUT (`IOC = 1`).
     pub const fn normal_out(buf_phys: u64, len: u32, cycle: bool) -> Self {
         let ctrl = ((TRB_TYPE_NORMAL as u32) << 10)
+            | (1 << 5) // IOC
+            | (cycle as u32);
+        Self::new(buf_phys, len & 0x1_ffff, ctrl)
+    }
+
+    /// Isochronous Transfer TRB for USB Audio OUT (`SIA = 1` Start Isoch ASAP, `IOC = 1`).
+    pub const fn iso_out(buf_phys: u64, len: u32, cycle: bool) -> Self {
+        let ctrl = (1 << 31) // SIA
+            | ((TRB_TYPE_ISOCH as u32) << 10)
             | (1 << 5) // IOC
             | (cycle as u32);
         Self::new(buf_phys, len & 0x1_ffff, ctrl)

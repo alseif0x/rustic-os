@@ -56,6 +56,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(HDA_DRV, 19);
     assert_eq!(RAMDISK_DRV, 20);
     assert_eq!(PS2_DRV, 21);
+    assert_eq!(I2C_HID_DRV, 22);
     assert_eq!(SPAWN_ELF_VMO, 14);
     assert_eq!(POWER_OFF, 15);
     assert_eq!(REBOOT, 16);

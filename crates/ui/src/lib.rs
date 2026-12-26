@@ -11,6 +11,7 @@ pub mod color;
 pub mod compositor;
 pub mod font;
 pub mod glyph_atlas;
+pub mod hid_report;
 pub mod input;
 pub mod png_enc;
 pub mod ps2;

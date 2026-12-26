@@ -19,6 +19,9 @@ pub mod net_proto;
 pub mod protocol;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod server;
+pub mod uac;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod uac_io;
 pub mod usb_net;
 pub mod usb_net_ext;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
