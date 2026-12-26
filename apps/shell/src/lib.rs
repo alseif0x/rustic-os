@@ -23,6 +23,7 @@ pub mod m61_cmds;
 pub mod m63_cmds;
 pub mod parser;
 pub mod rbus_cmds;
+pub mod ssh_cmds;
 pub mod tpm_cmds;
 pub mod ui_a11y_cmds;
 

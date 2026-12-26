@@ -806,6 +806,7 @@ fn execute_stage(
         "lspci" => crate::diag_cmds::cmd_lspci(args, rbus, out).map(|()| false),
         "wifi" => crate::m58_cmds::cmd_wifi(args, rbus, out).map(|()| false),
         "bt" => crate::bt_cmds::cmd_bt(args, rbus, out).map(|()| false),
+        "sshd" => crate::ssh_cmds::cmd_sshd(args, rbus, out).map(|()| false),
         "cc" | "rcc" => {
             if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
                 return Err(String::from(

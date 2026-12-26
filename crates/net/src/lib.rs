@@ -24,6 +24,7 @@ pub mod policy;
 pub mod sse;
 pub mod stack;
 pub mod tar;
+pub mod tcp_server;
 pub mod ws;
 
 pub use crate::cookie::{Cookie, CookieJar, MAX_COOKIE_FIELD_BYTES, MAX_COOKIES};

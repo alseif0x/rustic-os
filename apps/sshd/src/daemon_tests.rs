@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unit tests for the Ring-3 SSH daemon event loop, host key persistence,
+//! publickey/password auth, remote exec, interactive PTY shell, and graceful shutdown.
+#![forbid(unsafe_code)]
+
+use super::*;
+use alloc::collections::{BTreeMap, VecDeque};
+use rustic_crypto::{ed25519_sign, ed25519_verify, x25519_base, x25519_diffie_hellman};
+use rustic_ssh::{
+    ChaCha20Poly1305Ssh, ExchangeHashInputs, SERVER_BANNER, SshReader, SshWriter,
+    compute_exchange_hash, decode_ed25519_pubkey_blob, decode_ed25519_signature_blob,
+    derive_chachapoly_keys, encode_ed25519_pubkey_blob, encode_ed25519_signature_blob,
+    encode_plaintext_packet, format_authorized_key_line, try_decode_plaintext_packet,
+};
+
+#[derive(Default)]
+struct MockConn {
+    c2s: Vec<u8>,
+    s2c: Vec<u8>,
+    state: u64,
+}
+
+struct MockDaemonBus {
+    clock: u64,
+    pid: u64,
+    ssh_enabled: bool,
+    listening_ports: Vec<u16>,
+    unlistened_ports: Vec<u16>,
+    pending_accepts: VecDeque<u32>,
+    conns: BTreeMap<u32, MockConn>,
+    closed_conns: Vec<u32>,
+    authorized_keys: Vec<String>,
+    files: BTreeMap<String, String>,
+    admin_user: String,
+    admin_pass: String,
+    runtime_running: bool,
+    runtime_fp: String,
+    runtime_logins: u64,
+    runtime_failed: u64,
+    sleeps: u64,
+}
+
+impl MockDaemonBus {
+    fn new() -> Self {
+        Self {
+            clock: 100,
+            pid: 55,
+            ssh_enabled: true,
+            listening_ports: Vec::new(),
+            unlistened_ports: Vec::new(),
+            pending_accepts: VecDeque::new(),
+            conns: BTreeMap::new(),
+            closed_conns: Vec::new(),
+            authorized_keys: Vec::new(),
+            files: BTreeMap::new(),
+            admin_user: String::from("joe"),
+            admin_pass: String::from("rustic-admin-pw"),
+            runtime_running: false,
+            runtime_fp: String::new(),
+            runtime_logins: 0,
+            runtime_failed: 0,
+            sleeps: 0,
+        }
+    }
+
+    fn take_s2c(&mut self, conn_id: u32) -> Vec<u8> {
+        core::mem::take(&mut self.conns.get_mut(&conn_id).unwrap().s2c)
+    }
+}
+
+impl SshBus for MockDaemonBus {
+    fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+        let ok = |payload| {
+            Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload,
+                audit_seq: 1,
+            })
+        };
+        let err = |e| {
+            Ok(CallResponse {
+                status: Err(e),
+                new_version: None,
+                payload: Value::Null,
+                audit_seq: 1,
+            })
+        };
+
+        match (req.service.as_str(), req.action.as_str()) {
+            ("net", "tcp_listen") => {
+                assert_eq!(req.resource, NET_LISTEN_RESOURCE);
+                let port = req.arg("port").and_then(Value::as_u64).unwrap() as u16;
+                self.listening_ports.push(port);
+                ok(Value::Map(vec![kv("listening", Value::Bool(true))]))
+            }
+            ("net", "tcp_unlisten") => {
+                assert_eq!(req.resource, NET_LISTEN_RESOURCE);
+                let port = req.arg("port").and_then(Value::as_u64).unwrap() as u16;
+                self.unlistened_ports.push(port);
+                ok(Value::Map(vec![kv("listening", Value::Bool(false))]))
+            }
+            ("net", "tcp_accept") => {
+                assert_eq!(req.resource, NET_LISTEN_RESOURCE);
+                let cid = self.pending_accepts.pop_front().unwrap_or(0);
+                ok(Value::Map(vec![
+                    kv("accepted", Value::Bool(cid != 0)),
+                    kv("conn_id", Value::U64(u64::from(cid))),
+                ]))
+            }
+            ("net", "tcp_io") => {
+                assert_eq!(req.resource, NET_LISTEN_RESOURCE);
+                let cid = req.arg("conn_id").and_then(Value::as_u64).unwrap() as u32;
+                let max_rx = req.arg("max_rx").and_then(Value::as_u64).unwrap_or(4096) as usize;
+                let close_write = req
+                    .arg("close_write")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let tx = match req.arg("tx") {
+                    Some(Value::Bytes(b)) => b.as_slice(),
+                    _ => &[],
+                };
+                let Some(c) = self.conns.get_mut(&cid) else {
+                    return err(RBusError::NotFound);
+                };
+                c.s2c.extend_from_slice(tx);
+                if close_write {
+                    c.state = TCP_STATE_FIN_WAIT;
+                }
+                let take = c.c2s.len().min(max_rx);
+                let rx: Vec<u8> = c.c2s.drain(..take).collect();
+                ok(Value::Map(vec![
+                    kv("rx", Value::Bytes(rx)),
+                    kv("state_code", Value::U64(c.state)),
+                    kv("tx_accepted", Value::U64(tx.len() as u64)),
+                ]))
+            }
+            ("net", "tcp_close") => {
+                assert_eq!(req.resource, NET_LISTEN_RESOURCE);
+                let cid = req.arg("conn_id").and_then(Value::as_u64).unwrap() as u32;
+                self.closed_conns.push(cid);
+                if let Some(c) = self.conns.get_mut(&cid) {
+                    c.state = TCP_STATE_CLOSED;
+                }
+                ok(Value::Map(vec![kv("closed", Value::Bool(true))]))
+            }
+            ("ssh", "status") => ok(Value::Map(vec![kv(
+                "enabled",
+                Value::Bool(self.ssh_enabled),
+            )])),
+            ("ssh", "list_keys") => ok(Value::Map(vec![kv(
+                "keys",
+                Value::List(
+                    self.authorized_keys
+                        .iter()
+                        .cloned()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            )])),
+            ("ssh", "set_runtime") => {
+                self.runtime_running = req.arg("running").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(fp) = req.arg("host_fingerprint").and_then(Value::as_str) {
+                    self.runtime_fp = String::from(fp);
+                }
+                if let Some(l) = req.arg("total_logins").and_then(Value::as_u64) {
+                    self.runtime_logins = l;
+                }
+                if let Some(f) = req.arg("failed_auths").and_then(Value::as_u64) {
+                    self.runtime_failed = f;
+                }
+                ok(Value::Map(vec![kv(
+                    "running",
+                    Value::Bool(self.runtime_running),
+                )]))
+            }
+            ("session", "verify_admin") => {
+                let user = req.arg("username").and_then(Value::as_str).unwrap_or("");
+                let pass = req.arg("password").and_then(Value::as_str).unwrap_or("");
+                if user == self.admin_user && pass == self.admin_pass {
+                    ok(Value::Map(vec![kv("verified", Value::Bool(true))]))
+                } else {
+                    err(RBusError::Denied)
+                }
+            }
+            ("vfs", "read") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                match self.files.get(path) {
+                    Some(body) => ok(Value::Map(vec![kv("content", Value::Str(body.clone()))])),
+                    None => err(RBusError::NotFound),
+                }
+            }
+            ("vfs", "write") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                let body = req.arg("content").and_then(Value::as_str).unwrap_or("");
+                self.files.insert(String::from(path), String::from(body));
+                ok(Value::Map(vec![kv("path", Value::Str(String::from(path)))]))
+            }
+            ("vfs", "mkdir") => ok(Value::Map(vec![kv("ino", Value::U64(1))])),
+            _ => err(RBusError::NotFound),
+        }
+    }
+
+    fn clock_ticks(&self) -> u64 {
+        self.clock
+    }
+
+    fn my_pid(&self) -> u64 {
+        self.pid
+    }
+
+    fn entropy_hint(&self) -> u64 {
+        0xdead_beef_cafe_0001
+    }
+
+    fn sleep_tick(&mut self) {
+        self.sleeps += 1;
+        self.clock += 1;
+    }
+}
+
+struct TestSshClient {
+    banner: &'static [u8],
+    kexinit: Vec<u8>,
+    eph_priv: [u8; 32],
+    tx_seq: u32,
+    rx_seq: u32,
+    tx_cipher: Option<ChaCha20Poly1305Ssh>,
+    rx_cipher: Option<ChaCha20Poly1305Ssh>,
+    rx_buf: Vec<u8>,
+    session_id: [u8; 32],
+}
+
+impl TestSshClient {
+    fn new() -> Self {
+        let mut kex = SshWriter::new();
+        kex.write_u8(20); // KEXINIT
+        kex.write_raw(&[0x5au8; 16]);
+        kex.write_name_list(&["curve25519-sha256"]);
+        kex.write_name_list(&["ssh-ed25519"]);
+        kex.write_name_list(&["chacha20-poly1305@openssh.com"]);
+        kex.write_name_list(&["chacha20-poly1305@openssh.com"]);
+        kex.write_name_list(&["hmac-sha2-256"]);
+        kex.write_name_list(&["hmac-sha2-256"]);
+        kex.write_name_list(&["none"]);
+        kex.write_name_list(&["none"]);
+        kex.write_name_list(&[]);
+        kex.write_name_list(&[]);
+        kex.write_bool(false);
+        kex.write_u32(0);
+        Self {
+            banner: b"SSH-2.0-TestClient_1.0",
+            kexinit: kex.into_bytes(),
+            eph_priv: [0x33u8; 32],
+            tx_seq: 0,
+            rx_seq: 0,
+            tx_cipher: None,
+            rx_cipher: None,
+            rx_buf: Vec::new(),
+            session_id: [0u8; 32],
+        }
+    }
+
+    fn send_pkt(&mut self, payload: &[u8]) -> Vec<u8> {
+        let out = match &self.tx_cipher {
+            Some(c) => c.seal_packet(self.tx_seq, payload, &[0x22u8; 16]).unwrap(),
+            None => encode_plaintext_packet(payload, &[0x22u8; 16]).unwrap(),
+        };
+        self.tx_seq += 1;
+        out
+    }
+
+    fn recv_pkt(&mut self) -> Vec<u8> {
+        let (payload, used) = match &self.rx_cipher {
+            Some(c) => c.try_open_packet(self.rx_seq, &self.rx_buf).unwrap(),
+            None => try_decode_plaintext_packet(&self.rx_buf).unwrap(),
+        }
+        .expect("expected complete SSH packet from server");
+        self.rx_buf.drain(..used);
+        self.rx_seq += 1;
+        payload
+    }
+
+    fn handshake(&mut self, daemon: &mut SshDaemon, bus: &mut MockDaemonBus, conn_id: u32) {
+        bus.conns.insert(conn_id, MockConn::default());
+        bus.pending_accepts.push_back(conn_id);
+        assert_eq!(daemon.step(bus), DaemonStep::Active);
+
+        // Server sends banner immediately on first tcp_io.
+        let srv_banner = bus.take_s2c(conn_id);
+        assert_eq!(srv_banner, b"SSH-2.0-RusticOS_4.1\r\n");
+
+        // Client sends banner + KEXINIT + KEX_ECDH_INIT.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(self.banner);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&self.send_pkt(&self.kexinit.clone()));
+        let q_c = x25519_base(&self.eph_priv);
+        let mut init = SshWriter::new();
+        init.write_u8(30); // KEX_ECDH_INIT
+        init.write_string(&q_c);
+        wire.extend_from_slice(&self.send_pkt(init.as_slice()));
+        bus.conns
+            .get_mut(&conn_id)
+            .unwrap()
+            .c2s
+            .extend_from_slice(&wire);
+
+        assert_eq!(daemon.step(bus), DaemonStep::Active);
+        assert_eq!(daemon.step(bus), DaemonStep::Active);
+        self.rx_buf.extend_from_slice(&bus.take_s2c(conn_id));
+
+        let srv_kexinit = self.recv_pkt();
+        let reply = self.recv_pkt();
+        assert_eq!(reply[0], 31);
+        let mut r = SshReader::new(&reply[1..]);
+        let k_s = r.read_string().unwrap();
+        let q_s_slice = r.read_string().unwrap();
+        let sig_blob = r.read_string().unwrap();
+        let mut q_s = [0u8; 32];
+        q_s.copy_from_slice(q_s_slice);
+
+        let shared_k = x25519_diffie_hellman(&self.eph_priv, &q_s).unwrap();
+        let h = compute_exchange_hash(&ExchangeHashInputs {
+            client_banner: self.banner,
+            server_banner: SERVER_BANNER.as_bytes(),
+            client_kexinit: &self.kexinit,
+            server_kexinit: &srv_kexinit,
+            host_key_blob: k_s,
+            client_eph_pub: &q_c,
+            server_eph_pub: &q_s,
+            shared_secret: &shared_k,
+        });
+        self.session_id = h;
+        let host_pub = decode_ed25519_pubkey_blob(k_s).unwrap();
+        let sig = decode_ed25519_signature_blob(sig_blob).unwrap();
+        ed25519_verify(&host_pub, &h, &sig).unwrap();
+        assert_eq!(self.recv_pkt(), [21]); // NEWKEYS
+
+        let (c2s_k, s2c_k) = derive_chachapoly_keys(&shared_k, &h, &h);
+        self.rx_cipher = Some(ChaCha20Poly1305Ssh::new(&s2c_k));
+
+        let mut msg = self.send_pkt(&[21]);
+        self.tx_cipher = Some(ChaCha20Poly1305Ssh::new(&c2s_k));
+        let mut svc = SshWriter::new();
+        svc.write_u8(5); // SERVICE_REQUEST
+        svc.write_str("ssh-userauth");
+        msg.extend_from_slice(&self.send_pkt(svc.as_slice()));
+        bus.conns
+            .get_mut(&conn_id)
+            .unwrap()
+            .c2s
+            .extend_from_slice(&msg);
+
+        daemon.step(bus);
+        daemon.step(bus);
+        self.rx_buf.extend_from_slice(&bus.take_s2c(conn_id));
+        assert_eq!(self.recv_pkt()[0], 6); // SERVICE_ACCEPT
+    }
+}
+
+#[test]
+fn daemon_full_pubkey_exec_and_graceful_disable_lifecycle() {
+    let mut bus = MockDaemonBus::new();
+    let user_seed = [0x44u8; 32];
+    let user_pub = ed25519_public_from_seed(&user_seed);
+    bus.authorized_keys
+        .push(format_authorized_key_line(&user_pub, Some("joe@host")));
+
+    let mut daemon = SshDaemon::start(&mut bus, 2222).unwrap();
+    assert_eq!(bus.listening_ports, vec![2222]);
+    assert!(bus.runtime_running);
+    assert!(bus.runtime_fp.starts_with("SHA256:"));
+    assert!(bus.files.contains_key(HOST_KEY_PATH));
+
+    // Second start on same mock VFS reloads the exact persisted host key fingerprint!
+    let persisted_fp = String::from(daemon.host_fingerprint());
+    let mut client = TestSshClient::new();
+    client.handshake(&mut daemon, &mut bus, 7);
+
+    // Publickey auth with signed SSH_MSG_USERAUTH_REQUEST.
+    let pub_blob = encode_ed25519_pubkey_blob(&user_pub);
+    let mut signed = SshWriter::new();
+    signed.write_string(&client.session_id);
+    signed.write_u8(50);
+    signed.write_str("joe");
+    signed.write_str("ssh-connection");
+    signed.write_str("publickey");
+    signed.write_bool(true);
+    signed.write_str("ssh-ed25519");
+    signed.write_string(&pub_blob);
+    let sig = ed25519_sign(&user_seed, signed.as_slice());
+    let sig_blob = encode_ed25519_signature_blob(&sig);
+
+    let mut auth_req = SshWriter::new();
+    auth_req.write_u8(50);
+    auth_req.write_str("joe");
+    auth_req.write_str("ssh-connection");
+    auth_req.write_str("publickey");
+    auth_req.write_bool(true);
+    auth_req.write_str("ssh-ed25519");
+    auth_req.write_string(&pub_blob);
+    auth_req.write_string(&sig_blob);
+
+    let mut open = SshWriter::new();
+    open.write_u8(90); // CHANNEL_OPEN
+    open.write_str("session");
+    open.write_u32(0);
+    open.write_u32(65536);
+    open.write_u32(32768);
+
+    let mut exec_req = SshWriter::new();
+    exec_req.write_u8(98); // CHANNEL_REQUEST
+    exec_req.write_u32(0);
+    exec_req.write_str("exec");
+    exec_req.write_bool(true);
+    exec_req.write_str("uname -a && whoami");
+
+    let mut batch = client.send_pkt(auth_req.as_slice());
+    batch.extend_from_slice(&client.send_pkt(open.as_slice()));
+    batch.extend_from_slice(&client.send_pkt(exec_req.as_slice()));
+    bus.conns.get_mut(&7).unwrap().c2s.extend_from_slice(&batch);
+
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    client.rx_buf.extend_from_slice(&bus.take_s2c(7));
+
+    assert_eq!(client.recv_pkt(), [52]); // USERAUTH_SUCCESS
+    assert_eq!(client.recv_pkt()[0], 91); // CHANNEL_OPEN_CONFIRMATION
+    assert_eq!(client.recv_pkt()[0], 99); // CHANNEL_SUCCESS
+    let data_pkt = client.recv_pkt();
+    assert_eq!(data_pkt[0], 94); // CHANNEL_DATA
+    let mut dr = SshReader::new(&data_pkt[1..]);
+    let _peer_ch = dr.read_u32().unwrap();
+    let stdout = core::str::from_utf8(dr.read_string().unwrap()).unwrap();
+    assert_eq!(stdout, "RusticOS 4.1 x86_64 UEFI\njoe\n");
+    let exit_pkt = client.recv_pkt();
+    assert_eq!(exit_pkt[0], 98); // exit-status
+    assert_eq!(client.recv_pkt()[0], 96); // CHANNEL_EOF
+    assert_eq!(client.recv_pkt()[0], 97); // CHANNEL_CLOSE
+    assert_eq!(bus.runtime_logins, 1);
+
+    // Client replies CHANNEL_CLOSE -> daemon closes TCP cleanly.
+    let mut ch_close = SshWriter::new();
+    ch_close.write_u8(97);
+    ch_close.write_u32(0);
+    let close_wire = client.send_pkt(ch_close.as_slice());
+    bus.conns
+        .get_mut(&7)
+        .unwrap()
+        .c2s
+        .extend_from_slice(&close_wire);
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    assert_eq!(daemon.active_sessions(), 0);
+    assert!(bus.closed_conns.contains(&7));
+
+    // Disabling SSH triggers StopRequested on status poll boundary and clean unlisten.
+    bus.ssh_enabled = false;
+    let mut stopped = false;
+    for _ in 0..=STATUS_POLL_INTERVAL {
+        if daemon.step(&mut bus) == DaemonStep::StopRequested {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped);
+    daemon.shutdown(&mut bus);
+    assert_eq!(bus.unlistened_ports, vec![2222]);
+    assert!(!bus.runtime_running);
+
+    // Restarting reloads the exact persisted host key.
+    let daemon2 = SshDaemon::start(&mut bus, 2222).unwrap();
+    assert_eq!(daemon2.host_fingerprint(), persisted_fp);
+    daemon2.shutdown(&mut bus);
+}
+
+#[test]
+fn daemon_interactive_shell_with_password_auth_and_ctrl_c() {
+    let mut bus = MockDaemonBus::new();
+    let mut daemon = SshDaemon::start(&mut bus, 22).unwrap();
+    let mut client = TestSshClient::new();
+    client.handshake(&mut daemon, &mut bus, 11);
+
+    // Wrong password increments failed_auths, right password authenticates via session.verify_admin.
+    let mut bad_pw = SshWriter::new();
+    bad_pw.write_u8(50);
+    bad_pw.write_str("joe");
+    bad_pw.write_str("ssh-connection");
+    bad_pw.write_str("password");
+    bad_pw.write_bool(false);
+    bad_pw.write_str("nope");
+
+    let mut good_pw = SshWriter::new();
+    good_pw.write_u8(50);
+    good_pw.write_str("joe");
+    good_pw.write_str("ssh-connection");
+    good_pw.write_str("password");
+    good_pw.write_bool(false);
+    good_pw.write_str("rustic-admin-pw");
+
+    let mut open = SshWriter::new();
+    open.write_u8(90);
+    open.write_str("session");
+    open.write_u32(0);
+    open.write_u32(65536);
+    open.write_u32(32768);
+
+    let mut pty = SshWriter::new();
+    pty.write_u8(98);
+    pty.write_u32(0);
+    pty.write_str("pty-req");
+    pty.write_bool(true);
+    pty.write_str("xterm-256color");
+    pty.write_u32(80);
+    pty.write_u32(24);
+    pty.write_u32(0);
+    pty.write_u32(0);
+    pty.write_string(&[]);
+
+    let mut shell = SshWriter::new();
+    shell.write_u8(98);
+    shell.write_u32(0);
+    shell.write_str("shell");
+    shell.write_bool(true);
+
+    let mut batch = client.send_pkt(bad_pw.as_slice());
+    batch.extend_from_slice(&client.send_pkt(good_pw.as_slice()));
+    batch.extend_from_slice(&client.send_pkt(open.as_slice()));
+    batch.extend_from_slice(&client.send_pkt(pty.as_slice()));
+    batch.extend_from_slice(&client.send_pkt(shell.as_slice()));
+    bus.conns
+        .get_mut(&11)
+        .unwrap()
+        .c2s
+        .extend_from_slice(&batch);
+
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    assert_eq!(daemon.failed_auths(), 1);
+    assert_eq!(daemon.total_logins(), 1);
+    client.rx_buf.extend_from_slice(&bus.take_s2c(11));
+    assert_eq!(client.recv_pkt()[0], 51); // USERAUTH_FAILURE
+    assert_eq!(client.recv_pkt(), [52]); // USERAUTH_SUCCESS
+    assert_eq!(client.recv_pkt()[0], 91); // CHANNEL_OPEN_CONFIRMATION
+    assert_eq!(client.recv_pkt()[0], 99); // pty-req success
+    assert_eq!(client.recv_pkt()[0], 99); // shell success
+    let banner_pkt = client.recv_pkt();
+    assert_eq!(banner_pkt[0], 94);
+
+    // Send interactive input: typo + backspace + Ctrl-C + `pwd\r\n` + `exit\r`.
+    let mut input = SshWriter::new();
+    input.write_u8(94);
+    input.write_u32(0);
+    input.write_string(b"oops\x7f\x03pwd\r\nexit\r");
+    let wire = client.send_pkt(input.as_slice());
+    bus.conns.get_mut(&11).unwrap().c2s.extend_from_slice(&wire);
+
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    client.rx_buf.extend_from_slice(&bus.take_s2c(11));
+
+    let mut collected = String::new();
+    let mut saw_close = false;
+    while !client.rx_buf.is_empty() {
+        let pkt = client.recv_pkt();
+        match pkt[0] {
+            94 => {
+                let mut r = SshReader::new(&pkt[1..]);
+                let _ = r.read_u32().unwrap();
+                collected.push_str(core::str::from_utf8(r.read_string().unwrap()).unwrap());
+            }
+            97 => saw_close = true,
+            _ => {}
+        }
+    }
+    assert!(collected.contains("^C\r\n"));
+    assert!(collected.contains("/\r\n"));
+    assert!(saw_close);
+    daemon.shutdown(&mut bus);
+}

@@ -81,6 +81,8 @@ pub const NODE_BTN_BT_PAIR: u64 = 91;
 pub const NODE_BTN_BT_DISCONNECT: u64 = 92;
 pub const NODE_BT_ROW_BASE: u64 = 96;
 pub const MAX_VISIBLE_BT_DEVICES: usize = 3;
+pub const NODE_SSH_STATUS: u64 = 100;
+pub const NODE_BTN_SSH_TOGGLE: u64 = 101;
 pub const MAX_VISIBLE_NET_RULES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +129,8 @@ use actions::{
     add_net_rule, apply_static_net, bt_disconnect, bt_pair, bt_scan, clear_net_rules, create_user,
     delete_selected_user, eject_usb, lock_vault, logout_session, play_test_tone, renew_dhcp_net,
     set_display_mode, set_keymap, set_net_profile, set_theme, set_timezone, set_volume,
-    sync_ntp_clock, unlock_vault, update_password, wifi_connect, wifi_disconnect, wifi_scan,
+    sync_ntp_clock, toggle_ssh, unlock_vault, update_password, wifi_connect, wifi_disconnect,
+    wifi_scan,
 };
 pub use scene::build_scene;
 
@@ -223,6 +226,11 @@ pub struct SettingsState {
     pub net_host_input: String,
     pub net_port_input: String,
     pub net_proto: String,
+    pub ssh_enabled: bool,
+    pub ssh_running: bool,
+    pub ssh_port: u64,
+    pub ssh_keys: u64,
+    pub ssh_fp: String,
     pub display_width: u64,
     pub display_height: u64,
     pub display_backend: String,
@@ -308,6 +316,11 @@ impl Default for SettingsState {
             net_host_input: String::new(),
             net_port_input: String::from("443"),
             net_proto: String::from("https"),
+            ssh_enabled: false,
+            ssh_running: false,
+            ssh_port: 22,
+            ssh_keys: 0,
+            ssh_fp: String::new(),
             display_width: 1024,
             display_height: 768,
             display_backend: String::from("gop"),
@@ -687,7 +700,48 @@ pub fn refresh_bt(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
 }
 
+pub fn refresh_ssh(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if let Ok(resp) = bus.call(&rbus_req("ssh", "status", "service:ssh", Vec::new()))
+        && resp.status.is_ok()
+    {
+        state.ssh_enabled = resp
+            .payload
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.ssh_running = resp
+            .payload
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.ssh_port = resp
+            .payload
+            .get("port")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0)
+            .unwrap_or(22);
+        state.ssh_keys = resp
+            .payload
+            .get("authorized_keys_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.ssh_fp = resp
+            .payload
+            .get("host_fingerprint")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_default();
+    } else {
+        state.ssh_enabled = false;
+        state.ssh_running = false;
+        state.ssh_port = 22;
+        state.ssh_keys = 0;
+        state.ssh_fp.clear();
+    }
+}
+
 pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    refresh_ssh(bus, state);
     if let Ok(resp) = bus.call(&rbus_req("net", "info", "service:net", Vec::new()))
         && resp.status.is_ok()
     {
@@ -1117,6 +1171,9 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 }
                 (NODE_BTN_NET_SYNC_NTP, "click") => {
                     sync_ntp_clock(bus, &mut state);
+                }
+                (NODE_BTN_SSH_TOGGLE, "click") => {
+                    toggle_ssh(bus, &mut state);
                 }
                 (NODE_BTN_SWITCH_USER, "click") | (NODE_BTN_LOGOUT, "click") => {
                     if logout_session(bus, &mut state) {

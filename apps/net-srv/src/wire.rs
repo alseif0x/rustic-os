@@ -30,6 +30,9 @@ pub const OP_SET_DOH: u64 = 18;
 pub const OP_NET_STATS: u64 = 19;
 pub const OP_HTTPS_STREAM_START: u64 = 20;
 pub const OP_HTTPS_STREAM_POLL: u64 = 21;
+pub use crate::tcp_server::{
+    OP_TCP_ACCEPT, OP_TCP_CLOSE, OP_TCP_IO, OP_TCP_LISTEN, OP_TCP_UNLISTEN, TcpServerRequest,
+};
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -505,6 +508,7 @@ pub enum Request {
         out_offset: u64,
         out_cap: u64,
     },
+    TcpServer(TcpServerRequest),
 }
 
 impl Request {
@@ -705,6 +709,7 @@ impl Request {
                 0,
                 0,
             ],
+            Self::TcpServer(req) => req.encode_words(),
         };
         runtime::encode(words)
     }
@@ -983,6 +988,7 @@ impl Request {
                     4,
                 )
             }
+            OP_TCP_LISTEN..=OP_TCP_CLOSE => crate::tcp_server::decode_tcp_request(words)?,
             _ => return Err(WireError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {

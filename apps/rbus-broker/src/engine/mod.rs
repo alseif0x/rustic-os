@@ -11,6 +11,7 @@ mod local_ai_ops;
 mod net_ops;
 mod pkg_ops;
 mod schema;
+mod ssh_ops;
 mod ui_a11y_ops;
 mod ui_ops;
 mod vfs_ops;
@@ -222,6 +223,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) wifi: wifi_ops::WifiDomainState,
     pub(crate) bt: bt_ops::BtDomainState,
     pub(crate) ai_stats: local_ai_ops::LocalAiStats,
+    pub(crate) ssh: ssh_ops::SshState,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -273,6 +275,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             wifi: wifi_ops::WifiDomainState::new(),
             bt: bt_ops::BtDomainState::new(),
             ai_stats: local_ai_ops::LocalAiStats::new(),
+            ssh: ssh_ops::SshState::new(),
         }
     }
 
@@ -844,6 +847,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "bt_pair") => self.exec_net_bt_pair(req),
             ("net", "bt_disconnect") => self.exec_net_bt_disconnect(req),
             ("net", "set_bt_domain") => self.exec_net_set_bt_domain(req),
+            ("net", "tcp_listen" | "tcp_unlisten" | "tcp_accept" | "tcp_io" | "tcp_close") => {
+                self.exec_net_tcp_server(caller, req)
+            }
+            ("ssh", _) => self.exec_ssh_action(caller, req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),
@@ -1008,6 +1015,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
                             .is_none_or(str::is_empty)
                             && payload.get("done").and_then(Value::as_bool) != Some(true)
                     }
+                    ("net", "tcp_accept") => {
+                        payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
+                    }
+                    ("net", "tcp_io") => {
+                        payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
+                            && payload
+                                .get("tx_accepted")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                == 0
+                            && payload
+                                .get("state_code")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(3)
+                                == 0
+                    }
+                    ("ssh", "poll_control") => payload
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty(),
                     ("sys", "poll_control") => {
                         payload.get("has_install").and_then(Value::as_bool) == Some(false)
                             && payload
@@ -1046,6 +1074,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     | ("sys", "tpm_info")
                     | ("sys", "set_tpm_info")
                     | ("sys", "set_diag")
+                    | ("ssh", "set_runtime")
                     | ("ui", "status_bar")
                     | ("session", "status") => true,
                     _ => false,
@@ -1254,41 +1283,18 @@ pub(super) fn resolve_scope(
             String::from("audit"),
             String::new(),
         )),
-        "pkg" => Ok((
-            ResourceScope::Service(String::from("pkg")),
-            String::from("service:pkg"),
-            String::new(),
-        )),
-        "net" => Ok((
-            ResourceScope::Service(String::from("net")),
-            String::from("service:net"),
-            String::new(),
-        )),
-        "ui" => Ok((
-            ResourceScope::Service(String::from("ui")),
-            String::from("service:ui"),
-            String::new(),
-        )),
-        "pty" => Ok((
-            ResourceScope::Service(String::from("pty")),
-            String::from("service:pty"),
-            String::new(),
-        )),
-        "js" => Ok((
-            ResourceScope::Service(String::from("js")),
-            String::from("service:js"),
-            String::new(),
-        )),
-        "mission" => Ok((
-            ResourceScope::Service(String::from("mission")),
-            String::from("service:mission"),
-            String::new(),
-        )),
-        "approval" => Ok((
-            ResourceScope::Service(String::from("approval")),
-            String::from("service:approval"),
-            String::new(),
-        )),
+        "net" => match req.action.as_str() {
+            "tcp_listen" | "tcp_unlisten" | "tcp_accept" | "tcp_io" | "tcp_close" => Ok((
+                ResourceScope::Service(String::from("net_listen")),
+                String::from("service:net_listen"),
+                String::new(),
+            )),
+            _ => Ok((
+                ResourceScope::Service(String::from("net")),
+                String::from("service:net"),
+                String::new(),
+            )),
+        },
         "audio" => match req.action.as_str() {
             "capture_info" | "capture_start" | "capture_read" | "capture_stop" => Ok((
                 ResourceScope::Service(String::from("audio_capture")),
@@ -1352,16 +1358,6 @@ pub(super) fn resolve_scope(
                 scope,
             ))
         }
-        "llm" => Ok((
-            ResourceScope::Service(String::from("llm")),
-            String::from("service:llm"),
-            String::new(),
-        )),
-        "ai" => Ok((
-            ResourceScope::Service(String::from("ai")),
-            String::from("service:ai"),
-            String::new(),
-        )),
         "workflow" => match req.action.as_str() {
             "add_rule" => {
                 let raw = extract_path(req, false, caller.is_admin)?;
@@ -1382,19 +1378,10 @@ pub(super) fn resolve_scope(
                 ))
             }
         },
-        "keyring" => Ok((
-            ResourceScope::Service(String::from("keyring")),
-            String::from("service:keyring"),
-            String::new(),
-        )),
-        "session" => Ok((
-            ResourceScope::Service(String::from("session")),
-            String::from("service:session"),
-            String::new(),
-        )),
-        "sys" => Ok((
-            ResourceScope::Service(String::from("sys")),
-            String::from("service:sys"),
+        svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "llm" | "ai" | "keyring"
+        | "session" | "sys" | "ssh") => Ok((
+            ResourceScope::Service(String::from(svc)),
+            format!("service:{svc}"),
             String::new(),
         )),
         _ => Err(RBusError::NotFound),

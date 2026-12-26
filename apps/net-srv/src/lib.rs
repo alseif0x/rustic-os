@@ -15,6 +15,7 @@ pub mod https_transport;
 pub mod pool;
 pub mod service;
 pub mod sse_stream;
+pub mod tcp_server;
 pub mod wifi_bridge;
 pub mod wire;
 

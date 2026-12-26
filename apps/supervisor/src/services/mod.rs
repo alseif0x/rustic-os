@@ -9,6 +9,7 @@ mod driver_vm;
 mod drivers;
 mod dyn_elf;
 mod launchers;
+mod ssh_ctl;
 mod telemetry;
 
 use desktop::{
@@ -21,6 +22,7 @@ use drivers::{
     start_net_stack, start_rbus_broker, start_usb_storage_driver, start_vfs_stack,
 };
 use launchers::reap_launcher_jobs;
+use ssh_ctl::{SshDaemonState, maybe_autostart_sshd, poll_ssh_control};
 use telemetry::{
     parse_requested_disk_driver, poll_driver_watchdog, publish_kernel_diag, publish_live_telemetry,
     publish_power_telemetry, run_installer_process, shutdown_rbus_mcp_and_net, shutdown_vfs_stack,
@@ -183,6 +185,7 @@ pub(super) struct RuntimeControl<'a> {
     pub(super) services: ServiceEndpoints,
     pub(super) jobs: &'a mut Vec<TrackedJob>,
     pub(super) pending_rbus: &'a mut Vec<PendingRBusChild>,
+    pub(super) ssh_state: &'a mut SshDaemonState,
     pub(super) shell_dead: bool,
 }
 
@@ -232,6 +235,14 @@ impl RuntimeControl<'_> {
                             self.jobs,
                             self.pending_rbus,
                             None,
+                        );
+                        poll_ssh_control(
+                            self.me,
+                            vfs_stack,
+                            rbus_stack,
+                            self.jobs,
+                            self.pending_rbus,
+                            self.ssh_state,
                         );
                     }
                     if matches!(
@@ -871,6 +882,7 @@ pub fn run() -> u64 {
 
     let mut jobs = Vec::new();
     let mut pending_rbus = Vec::new();
+    let mut ssh_state = SshDaemonState::default();
     let mut desktop_session = DesktopSessionState {
         nic_driver_label: net.as_ref().map_or("none", |n| n.net_drv_label),
         ac_online: true,
@@ -905,6 +917,16 @@ pub fn run() -> u64 {
             &pending_rbus,
             Some(&mut desktop_session),
         );
+        if net.is_some() {
+            maybe_autostart_sshd(
+                me,
+                vfs_stack,
+                rbus_stack,
+                &mut jobs,
+                &pending_rbus,
+                &mut ssh_state,
+            );
+        }
     }
     if let Some(vfs_stack) = vfs.as_mut() {
         poll_usb_hotplug(
@@ -933,6 +955,7 @@ pub fn run() -> u64 {
         &mut jobs,
         &mut pending_rbus,
         &mut desktop_session,
+        &mut ssh_state,
     );
     shutdown(
         me,
@@ -950,6 +973,7 @@ pub fn run() -> u64 {
         vfs,
         jobs,
         pending_rbus,
+        ssh_state,
         shutdown_action,
     );
     0
@@ -1011,6 +1035,7 @@ fn serve(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &mut Vec<PendingRBusChild>,
     desktop_session: &mut DesktopSessionState,
+    ssh_state: &mut SshDaemonState,
 ) -> ShutdownAction {
     loop {
         match channel.receive() {
@@ -1055,6 +1080,7 @@ fn serve(
                             services: *services,
                             jobs,
                             pending_rbus,
+                            ssh_state,
                             shell_dead: false,
                         };
                         let resp = control::handle(words, &mut ctrl);
@@ -1131,6 +1157,7 @@ fn serve(
                         jobs,
                         pending_rbus,
                         desktop_session,
+                        ssh_state,
                     ) {
                         return power_action;
                     }
@@ -1180,6 +1207,7 @@ pub(super) fn shutdown(
     vfs: Option<VfsStack>,
     mut jobs: Vec<TrackedJob>,
     mut pending_rbus: Vec<PendingRBusChild>,
+    ssh_state: SshDaemonState,
     action: ShutdownAction,
 ) {
     let deadline = runtime::clock().saturating_add(SHUTDOWN_GRACE_TICKS);
@@ -1199,7 +1227,11 @@ pub(super) fn shutdown(
     let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
     let _ = channel.close();
 
-    // Reap all remaining pending or background jobs before shutting down services.
+    // Reap all remaining pending or background jobs (including sshd) before shutting down services.
+    if let Some(sshd_pid) = ssh_state.pid {
+        kill_and_reap(sshd_pid);
+        jobs.retain(|job| job.pid != sshd_pid);
+    }
     for child in pending_rbus.drain(..) {
         kill_and_reap(child.pid);
     }

@@ -688,6 +688,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  inspector                    Launch Live RBus Inspector GUI app\n",
         "  audit [limit]                Inspect append-only RBus audit log\n",
         "  net <info|load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
+        "  sshd <status|start [port]|stop|add-key <key>|keys|rm-key <idx>>  SSHv2 server control\n",
         "  wifi <status|scan|connect|disconnect>  VT-d Driver Domain VM Wi-Fi/BT bridge\n",
         "  bt <status|scan|pair|disconnect>  Bluetooth LE / Audio HCI control plane\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",

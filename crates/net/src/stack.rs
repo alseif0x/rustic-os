@@ -73,7 +73,7 @@ pub enum TcpState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InternalTcpState {
+pub(crate) enum InternalTcpState {
     SynSent,
     SynReceived,
     Established,
@@ -111,7 +111,7 @@ struct PendingIpv6 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PeerAddr {
+pub(crate) enum PeerAddr {
     V4([u8; 4]),
     V6([u8; 16]),
 }
@@ -137,20 +137,20 @@ struct Icmpv6EchoReply {
     payload: Vec<u8>,
 }
 
-struct TcpConn {
-    local_port: u16,
-    peer: PeerAddr,
-    dst_port: u16,
-    state: InternalTcpState,
-    reset: bool,
+pub(crate) struct TcpConn {
+    pub(crate) local_port: u16,
+    pub(crate) peer: PeerAddr,
+    pub(crate) dst_port: u16,
+    pub(crate) state: InternalTcpState,
+    pub(crate) reset: bool,
 
     // Transmit state
     snd_una: u32,
-    snd_nxt: u32,
+    pub(crate) snd_nxt: u32,
     snd_max: u32,
     snd_wnd: u32,
-    tx_buf: VecDeque<u8>,
-    fin_queued: bool,
+    pub(crate) tx_buf: VecDeque<u8>,
+    pub(crate) fin_queued: bool,
     fin_seq: Option<u32>,
     dup_acks: u8,
     rto_deadline: Option<u64>,
@@ -158,15 +158,15 @@ struct TcpConn {
     retries: u8,
 
     // Receive state
-    rcv_nxt: u32,
-    rx_buf: VecDeque<u8>,
+    pub(crate) rcv_nxt: u32,
+    pub(crate) rx_buf: VecDeque<u8>,
     ooo: BTreeMap<u32, Vec<u8>>,
     peer_fin_seq: Option<u32>,
-    last_adv_wnd: u16,
+    pub(crate) last_adv_wnd: u16,
 }
 
 impl TcpConn {
-    fn rx_window(&self) -> u16 {
+    pub(crate) fn rx_window(&self) -> u16 {
         let used = self.rx_buf.len().min(usize::from(TCP_RX_WINDOW)) as u16;
         TCP_RX_WINDOW.saturating_sub(used)
     }
@@ -218,7 +218,7 @@ impl TcpConn {
     }
 
     /// Drains any out-of-order segments that are now contiguous with `rcv_nxt`.
-    fn drain_contiguous_ooo(&mut self) {
+    pub(crate) fn drain_contiguous_ooo(&mut self) {
         loop {
             let next_key = self
                 .ooo
@@ -269,13 +269,13 @@ pub struct NetStack {
     icmpv6_echo_rx: VecDeque<Icmpv6EchoReply>,
     tx_queue: Vec<Vec<u8>>,
     udp_rx: VecDeque<UdpDatagram>,
-    tcp_conns: BTreeMap<TcpConnId, TcpConn>,
-    tcp_listeners: BTreeMap<u16, u32>,
-    tcp_accepted: VecDeque<(u16, TcpConnId)>,
+    pub(crate) tcp_conns: BTreeMap<TcpConnId, TcpConn>,
+    pub(crate) tcp_listeners: BTreeMap<u16, u32>,
+    pub(crate) tcp_accepted: VecDeque<(u16, TcpConnId)>,
     next_conn_id: u32,
     next_ip_id: u16,
     base_rto_ticks: u64,
-    last_tick: u64,
+    pub(crate) last_tick: u64,
 }
 
 impl NetStack {
@@ -492,21 +492,6 @@ impl NetStack {
         let pos = self.udp_rx.iter().position(|d| d.dst_port == local_port)?;
         let dgram = self.udp_rx.remove(pos)?;
         Some((dgram.src_ip, dgram.src_port, dgram.payload))
-    }
-
-    /// Starts listening for incoming TCP `SYN` connections on `local_port` using `isn`
-    /// as the initial sequence number seed.
-    pub fn tcp_listen(&mut self, local_port: u16, isn: u32) {
-        self.tcp_listeners.insert(local_port, isn);
-    }
-
-    /// Accepts one established inbound TCP connection on `local_port`.
-    pub fn tcp_accept(&mut self, local_port: u16) -> Option<TcpConnId> {
-        let pos = self
-            .tcp_accepted
-            .iter()
-            .position(|&(port, _)| port == local_port)?;
-        self.tcp_accepted.remove(pos).map(|(_, id)| id)
     }
 
     /// Initiates an outbound TCP 3-way handshake using caller-supplied entropy `isn`.
@@ -1252,7 +1237,7 @@ impl NetStack {
         (should_ack, consumed_fin)
     }
 
-    fn pump_tcp_tx(&mut self, id: TcpConnId, now_tick: u64) {
+    pub(crate) fn pump_tcp_tx(&mut self, id: TcpConnId, now_tick: u64) {
         let mut to_emit: Vec<(PeerAddr, TcpHeader, Vec<u8>)> = Vec::new();
 
         if let Some(conn) = self.tcp_conns.get_mut(&id) {
@@ -1471,7 +1456,7 @@ impl NetStack {
         }
     }
 
-    fn emit_tcp_segment(
+    pub(crate) fn emit_tcp_segment(
         &mut self,
         peer: PeerAddr,
         header: &TcpHeader,

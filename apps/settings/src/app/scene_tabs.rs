@@ -429,6 +429,8 @@ pub(super) fn build_network_scene(
         NODE_BTN_NET_PROTO,
         NODE_BTN_NET_ADD_RULE,
         NODE_BTN_NET_CLEAR,
+        NODE_SSH_STATUS,
+        NODE_BTN_SSH_TOGGLE,
         NODE_STATUS,
         NODE_BTN_CLOSE,
     ];
@@ -449,9 +451,15 @@ pub(super) fn build_network_scene(
     let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
     cmds.extend(hdr_cmds);
 
-    // Card 1: Interface & Firewall Profile
-    cmds.push(cmd_rect("fill_rect", 14, 38, card_w, 96, pal.card));
-    cmds.push(cmd_rect("border", 14, 38, card_w, 96, pal.border));
+    let ok_fg = if state.theme == "light" {
+        pal.green
+    } else {
+        0xFF6E_E7B7
+    };
+
+    // Card 1 (y = 36, h = 78, bottom = 114): Interface & Firewall Profile
+    cmds.push(cmd_rect("fill_rect", 14, 36, card_w, 78, pal.card));
+    cmds.push(cmd_rect("border", 14, 36, card_w, 78, pal.border));
     let iface_line = if state.net_available {
         format!(
             "IP: {}  GW: {}  DNS: {}  [{}]",
@@ -478,13 +486,13 @@ pub(super) fn build_network_scene(
     );
     cmds.push(cmd_text(
         22,
-        46,
+        41,
         pal.text,
         &fit_line(&iface_line, card_w.saturating_sub(16)),
     ));
     cmds.push(cmd_text(
         22,
-        68,
+        59,
         pal.muted,
         &fit_line(&meta_line, card_w.saturating_sub(16)),
     ));
@@ -513,7 +521,7 @@ pub(super) fn build_network_scene(
             "Offline (Deny)",
             "",
             false,
-            (22, 96, 136, 28),
+            (22, 82, 136, 26),
             &["focus", "click"],
             &[],
         ),
@@ -524,7 +532,7 @@ pub(super) fn build_network_scene(
             "Strict (DNS)",
             "",
             false,
-            (166, 96, 130, 28),
+            (166, 82, 130, 26),
             &["focus", "click"],
             &[],
         ),
@@ -535,7 +543,7 @@ pub(super) fn build_network_scene(
             "Public Web",
             "",
             false,
-            (304, 96, 118, 28),
+            (304, 82, 118, 26),
             &["focus", "click"],
             &[],
         ),
@@ -546,28 +554,28 @@ pub(super) fn build_network_scene(
             "Refresh Net",
             "",
             false,
-            (430, 96, 144, 28),
+            (430, 82, 144, 26),
             &["focus", "click"],
             &[],
         ),
     ]);
     cmds.extend(vec![
-        cmd_rect("fill_rect", 22, 96, 136, 28, offline_col),
-        cmd_text(34, 103, pal.btn_text, "Offline (Deny)"),
-        cmd_rect("fill_rect", 166, 96, 130, 28, strict_col),
-        cmd_text(182, 103, pal.btn_text, "Strict (DNS)"),
-        cmd_rect("fill_rect", 304, 96, 118, 28, public_col),
-        cmd_text(323, 103, pal.btn_text, "Public Web"),
-        cmd_rect("fill_rect", 430, 96, 144, 28, pal.accent),
-        cmd_text(458, 103, pal.btn_text, "Refresh Net"),
+        cmd_rect("fill_rect", 22, 82, 136, 26, offline_col),
+        cmd_text(34, 87, pal.btn_text, "Offline (Deny)"),
+        cmd_rect("fill_rect", 166, 82, 130, 26, strict_col),
+        cmd_text(182, 87, pal.btn_text, "Strict (DNS)"),
+        cmd_rect("fill_rect", 304, 82, 118, 26, public_col),
+        cmd_text(323, 87, pal.btn_text, "Public Web"),
+        cmd_rect("fill_rect", 430, 82, 144, 26, pal.accent),
+        cmd_text(458, 87, pal.btn_text, "Refresh Net"),
     ]);
 
-    // Card 2: Static IPv4 / Netmask / Gateway / Custom DNS & SNTP Clock Sync
-    cmds.push(cmd_rect("fill_rect", 14, 140, card_w, 94, pal.card));
-    cmds.push(cmd_rect("border", 14, 140, card_w, 94, pal.border));
+    // Card 2 (y = 120, h = 82, bottom = 202): Static IPv4 / Netmask / Gateway / Custom DNS & SNTP
+    cmds.push(cmd_rect("fill_rect", 14, 120, card_w, 82, pal.card));
+    cmds.push(cmd_rect("border", 14, 120, card_w, 82, pal.border));
     cmds.push(cmd_text(
         22,
-        146,
+        125,
         pal.text,
         &fit_line(
             "Static IPv4 / Mask / Gateway / Custom DNS & SNTP Clock:",
@@ -603,7 +611,7 @@ pub(super) fn build_network_scene(
             "",
             &state.net_ip_input,
             state.focused_input == NODE_NET_IP_INPUT,
-            (22, 168, 134, 26),
+            (22, 144, 134, 24),
             &["focus", "set_value", "submit"],
             &[],
         ),
@@ -614,7 +622,7 @@ pub(super) fn build_network_scene(
             "",
             &state.net_mask_input,
             state.focused_input == NODE_NET_MASK_INPUT,
-            (164, 168, 134, 26),
+            (164, 144, 134, 24),
             &["focus", "set_value", "submit"],
             &[],
         ),
@@ -625,7 +633,7 @@ pub(super) fn build_network_scene(
             "",
             &state.net_gw_input,
             state.focused_input == NODE_NET_GW_INPUT,
-            (306, 168, 134, 26),
+            (306, 144, 134, 24),
             &["focus", "set_value", "submit"],
             &[],
         ),
@@ -636,7 +644,7 @@ pub(super) fn build_network_scene(
             "",
             &state.net_dns_input,
             state.focused_input == NODE_NET_DNS_INPUT,
-            (448, 168, 126, 26),
+            (448, 144, 126, 24),
             &["focus", "set_value", "submit"],
             &[],
         ),
@@ -647,7 +655,7 @@ pub(super) fn build_network_scene(
             "Apply Static",
             "",
             false,
-            (22, 200, 134, 26),
+            (22, 172, 134, 24),
             &["focus", "click"],
             &[],
         ),
@@ -658,7 +666,7 @@ pub(super) fn build_network_scene(
             "Use DHCP",
             "",
             false,
-            (164, 200, 124, 26),
+            (164, 172, 124, 24),
             &["focus", "click"],
             &[],
         ),
@@ -669,7 +677,7 @@ pub(super) fn build_network_scene(
             "Sync NTP",
             "",
             false,
-            (296, 200, 124, 26),
+            (296, 172, 124, 24),
             &["focus", "click"],
             &[],
         ),
@@ -704,13 +712,13 @@ pub(super) fn build_network_scene(
             state.net_dns_input.is_empty(),
         ),
     ] {
-        cmds.push(cmd_rect("fill_rect", x, 168, bw, 26, pal.input));
+        cmds.push(cmd_rect("fill_rect", x, 144, bw, 24, pal.input));
         cmds.push(cmd_rect(
             "border",
             x,
-            168,
+            144,
             bw,
-            26,
+            24,
             if state.focused_input == nid {
                 pal.accent
             } else {
@@ -719,21 +727,21 @@ pub(super) fn build_network_scene(
         ));
         cmds.push(cmd_text(
             x + 6,
-            174,
+            148,
             if empty { pal.muted } else { pal.text },
             &fit_line(disp, bw.saturating_sub(12)),
         ));
     }
     cmds.extend(vec![
-        cmd_rect("fill_rect", 22, 200, 134, 26, pal.green),
-        cmd_text(38, 206, pal.btn_text, "Apply Static"),
-        cmd_rect("fill_rect", 164, 200, 124, 26, pal.accent),
-        cmd_text(192, 206, pal.btn_text, "Use DHCP"),
-        cmd_rect("fill_rect", 296, 200, 124, 26, pal.warn),
-        cmd_text(324, 206, pal.btn_text, "Sync NTP"),
+        cmd_rect("fill_rect", 22, 172, 134, 24, pal.green),
+        cmd_text(38, 176, pal.btn_text, "Apply Static"),
+        cmd_rect("fill_rect", 164, 172, 124, 24, pal.accent),
+        cmd_text(192, 176, pal.btn_text, "Use DHCP"),
+        cmd_rect("fill_rect", 296, 172, 124, 24, pal.warn),
+        cmd_text(324, 176, pal.btn_text, "Sync NTP"),
         cmd_text(
             428,
-            206,
+            176,
             pal.muted,
             &fit_line(
                 &format!("/{}", if state.net_dhcp { "DHCP" } else { "STATIC" }),
@@ -742,9 +750,9 @@ pub(super) fn build_network_scene(
         ),
     ]);
 
-    // Card 3: Active Egress Rules
-    cmds.push(cmd_rect("fill_rect", 14, 240, card_w, 134, pal.card));
-    cmds.push(cmd_rect("border", 14, 240, card_w, 134, pal.border));
+    // Card 3 (y = 208, h = 114, bottom = 322): Active Egress Rules
+    cmds.push(cmd_rect("fill_rect", 14, 208, card_w, 114, pal.card));
+    cmds.push(cmd_rect("border", 14, 208, card_w, 114, pal.border));
     let rules_hdr = format!(
         "Egress Firewall Rules ({} active | TLS anchors: {}):",
         state.net_rules.len(),
@@ -752,16 +760,19 @@ pub(super) fn build_network_scene(
     );
     cmds.push(cmd_text(
         22,
-        246,
+        213,
         pal.text,
         &fit_line(&rules_hdr, card_w.saturating_sub(16)),
     ));
     if state.net_rules.is_empty() {
         cmds.push(cmd_text(
             22,
-            278,
+            254,
             pal.muted,
-            "Default-deny active: all outbound UDP/TCP/HTTPS traffic blocked.",
+            &fit_line(
+                "Default-deny active: all outbound UDP/TCP/HTTPS traffic blocked.",
+                card_w.saturating_sub(16),
+            ),
         ));
     } else {
         for (idx, rule) in state
@@ -770,28 +781,28 @@ pub(super) fn build_network_scene(
             .take(MAX_VISIBLE_NET_RULES)
             .enumerate()
         {
-            let row_y = 270 + (idx as u64) * 22;
+            let row_y = 232 + (idx as u64) * 21;
             let row_text = format!("{}. {rule}", idx + 1);
             cmds.push(cmd_rect(
                 "fill_rect",
                 22,
                 row_y,
                 card_w.saturating_sub(16),
-                20,
+                19,
                 pal.input,
             ));
             cmds.push(cmd_text(
                 28,
-                row_y + 3,
+                row_y + 2,
                 pal.text,
                 &fit_line(&row_text, card_w.saturating_sub(28)),
             ));
         }
     }
 
-    // Card 4: Add Custom Egress Rule / Clear
-    cmds.push(cmd_rect("fill_rect", 14, 380, card_w, 88, pal.card));
-    cmds.push(cmd_rect("border", 14, 380, card_w, 88, pal.border));
+    // Card 4 (y = 328, h = 76, bottom = 404): Add Custom Egress Rule / Clear
+    cmds.push(cmd_rect("fill_rect", 14, 328, card_w, 76, pal.card));
+    cmds.push(cmd_rect("border", 14, 328, card_w, 76, pal.border));
     let add_hdr = if state.is_admin {
         "Add Egress Rule (host, IP, or * + port + protocol):"
     } else {
@@ -799,7 +810,7 @@ pub(super) fn build_network_scene(
     };
     cmds.push(cmd_text(
         22,
-        386,
+        333,
         pal.text,
         &fit_line(add_hdr, card_w.saturating_sub(16)),
     ));
@@ -816,6 +827,48 @@ pub(super) fn build_network_scene(
     };
     let proto_label = format!("Proto:{}", state.net_proto);
 
+    // Card 5 (y = 410, h = 62, bottom = 472, 8px above footer_y = 480): SSH Remote Access
+    let ssh_port = if state.ssh_port > 0 {
+        state.ssh_port
+    } else {
+        22
+    };
+    let ssh_status_text = if state.ssh_running {
+        if state.ssh_fp.is_empty() {
+            format!("SSH: Running (:{ssh_port}) | Keys: {}", state.ssh_keys)
+        } else {
+            format!(
+                "SSH: Running (:{ssh_port}) | Keys: {} | {}",
+                state.ssh_keys, state.ssh_fp
+            )
+        }
+    } else if state.ssh_enabled {
+        if state.ssh_fp.is_empty() {
+            format!("SSH: Enabled (port {ssh_port}) | Keys: {}", state.ssh_keys)
+        } else {
+            format!(
+                "SSH: Enabled (port {ssh_port}) | Keys: {} | {}",
+                state.ssh_keys, state.ssh_fp
+            )
+        }
+    } else if state.ssh_keys > 0 {
+        format!("SSH: Disabled (port {ssh_port}) | Keys: {}", state.ssh_keys)
+    } else {
+        format!("SSH: Disabled (port {ssh_port})")
+    };
+    let ssh_btn_label = if state.ssh_enabled {
+        "Disable SSH"
+    } else {
+        "Enable SSH"
+    };
+    let ssh_btn_col = if state.ssh_enabled {
+        pal.danger
+    } else {
+        pal.green
+    };
+    let ssh_btn_tx = if state.ssh_enabled { 40 } else { 44 };
+    let ssh_fg = if state.ssh_running { ok_fg } else { pal.text };
+
     nodes.extend(vec![
         node(
             NODE_NET_HOST_INPUT,
@@ -824,7 +877,7 @@ pub(super) fn build_network_scene(
             "",
             &state.net_host_input,
             state.focused_input == NODE_NET_HOST_INPUT,
-            (22, 412, 188, 26),
+            (22, 353, 188, 24),
             &["focus", "set_value", "submit"],
             &[],
         ),
@@ -835,7 +888,7 @@ pub(super) fn build_network_scene(
             "",
             &state.net_port_input,
             state.focused_input == NODE_NET_PORT_INPUT,
-            (218, 412, 72, 26),
+            (218, 353, 72, 24),
             &["focus", "set_value", "submit"],
             &[],
         ),
@@ -846,7 +899,7 @@ pub(super) fn build_network_scene(
             &proto_label,
             "",
             false,
-            (298, 412, 96, 26),
+            (298, 353, 96, 24),
             &["focus", "click"],
             &[],
         ),
@@ -857,7 +910,7 @@ pub(super) fn build_network_scene(
             "+ Allow",
             "",
             false,
-            (402, 412, 82, 26),
+            (402, 353, 82, 24),
             &["focus", "click"],
             &[],
         ),
@@ -868,7 +921,29 @@ pub(super) fn build_network_scene(
             "Clear All",
             "",
             false,
-            (492, 412, 82, 26),
+            (492, 353, 82, 24),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
+            NODE_SSH_STATUS,
+            "label",
+            "SshStatus",
+            &ssh_status_text,
+            "",
+            false,
+            (22, 415, card_w.saturating_sub(16), 20),
+            &[],
+            &[],
+        ),
+        node(
+            NODE_BTN_SSH_TOGGLE,
+            "button",
+            "ToggleSsh",
+            ssh_btn_label,
+            "",
+            false,
+            (22, 440, 124, 24),
             &["focus", "click"],
             &[],
         ),
@@ -897,13 +972,13 @@ pub(super) fn build_network_scene(
     ]);
 
     cmds.extend(vec![
-        cmd_rect("fill_rect", 22, 412, 188, 26, pal.input),
+        cmd_rect("fill_rect", 22, 353, 188, 24, pal.input),
         cmd_rect(
             "border",
             22,
-            412,
+            353,
             188,
-            26,
+            24,
             if state.focused_input == NODE_NET_HOST_INPUT {
                 pal.accent
             } else {
@@ -912,7 +987,7 @@ pub(super) fn build_network_scene(
         ),
         cmd_text(
             30,
-            418,
+            357,
             if state.net_host_input.is_empty() {
                 pal.muted
             } else {
@@ -920,13 +995,13 @@ pub(super) fn build_network_scene(
             },
             &fit_line(&host_disp, 172),
         ),
-        cmd_rect("fill_rect", 218, 412, 72, 26, pal.input),
+        cmd_rect("fill_rect", 218, 353, 72, 24, pal.input),
         cmd_rect(
             "border",
             218,
-            412,
+            353,
             72,
-            26,
+            24,
             if state.focused_input == NODE_NET_PORT_INPUT {
                 pal.accent
             } else {
@@ -935,7 +1010,7 @@ pub(super) fn build_network_scene(
         ),
         cmd_text(
             226,
-            418,
+            357,
             if state.net_port_input.is_empty() {
                 pal.muted
             } else {
@@ -943,17 +1018,40 @@ pub(super) fn build_network_scene(
             },
             &fit_line(&port_disp, 56),
         ),
-        cmd_rect("fill_rect", 298, 412, 96, 26, pal.accent),
-        cmd_text(304, 418, pal.btn_text, &proto_label),
-        cmd_rect("fill_rect", 402, 412, 82, 26, pal.green),
-        cmd_text(415, 418, pal.btn_text, "+ Allow"),
-        cmd_rect("fill_rect", 492, 412, 82, 26, pal.danger),
-        cmd_text(497, 418, pal.btn_text, "Clear All"),
+        cmd_rect("fill_rect", 298, 353, 96, 24, pal.accent),
+        cmd_text(304, 357, pal.btn_text, &proto_label),
+        cmd_rect("fill_rect", 402, 353, 82, 24, pal.green),
+        cmd_text(415, 357, pal.btn_text, "+ Allow"),
+        cmd_rect("fill_rect", 492, 353, 82, 24, pal.danger),
+        cmd_text(497, 357, pal.btn_text, "Clear All"),
         cmd_text(
             22,
-            446,
+            382,
             pal.muted,
-            "TLS 1.3: X25519 + secp256r1 (P-256) | RFC 1035 TTL DNS + SNTPv4",
+            &fit_line(
+                "TLS 1.3: X25519 + secp256r1 (P-256) | RFC 1035 TTL DNS + SNTPv4",
+                card_w.saturating_sub(16),
+            ),
+        ),
+        // Card 5: SSH Remote Access
+        cmd_rect("fill_rect", 14, 410, card_w, 62, pal.card),
+        cmd_rect("border", 14, 410, card_w, 62, pal.border),
+        cmd_text(
+            22,
+            416,
+            ssh_fg,
+            &fit_line(&ssh_status_text, card_w.saturating_sub(16)),
+        ),
+        cmd_rect("fill_rect", 22, 440, 124, 24, ssh_btn_col),
+        cmd_text(ssh_btn_tx, 444, pal.btn_text, ssh_btn_label),
+        cmd_text(
+            156,
+            444,
+            pal.muted,
+            &fit_line(
+                "SSH Remote Access | OpenSSH Ed25519 (/etc/ssh)",
+                card_w.saturating_sub(150),
+            ),
         ),
         // Footer
         cmd_text(
