@@ -68,6 +68,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(POWER_INFO, 19);
     assert_eq!(POWER_CONTROL, 20);
     assert_eq!(TPM_INFO, 21);
+    assert_eq!(SPAWN_DYN_ELF_VMO, 22);
 
     // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.
     let valid_elf_vmo = [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 0];
@@ -86,7 +87,78 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         assert_eq!(validate_control(invalid), Err(Error::Invalid));
     }
 
-    for unknown in [22, 23, u64::MAX] {
+    // `SPAWN_DYN_ELF_VMO` requires non-zero `w[1..=4]` (app/interp VMO & lengths) and zero `w[5..=7]`.
+    let valid_dyn_elf_vmo = [
+        SPAWN_DYN_ELF_VMO,
+        0x0200_0001,
+        8192,
+        0x0200_0002,
+        4096,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(validate_control(valid_dyn_elf_vmo), Ok(()));
+    assert_eq!(decode(&encode(valid_dyn_elf_vmo)), Ok(valid_dyn_elf_vmo));
+    for invalid in [
+        [SPAWN_DYN_ELF_VMO, 0, 8192, 0x0200_0002, 4096, 0, 0, 0],
+        [
+            SPAWN_DYN_ELF_VMO,
+            0x0200_0001,
+            0,
+            0x0200_0002,
+            4096,
+            0,
+            0,
+            0,
+        ],
+        [SPAWN_DYN_ELF_VMO, 0x0200_0001, 8192, 0, 4096, 0, 0, 0],
+        [
+            SPAWN_DYN_ELF_VMO,
+            0x0200_0001,
+            8192,
+            0x0200_0002,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [SPAWN_DYN_ELF_VMO, 0, 0, 0, 0, 0, 0, 0],
+        [
+            SPAWN_DYN_ELF_VMO,
+            0x0200_0001,
+            8192,
+            0x0200_0002,
+            4096,
+            1,
+            0,
+            0,
+        ],
+        [
+            SPAWN_DYN_ELF_VMO,
+            0x0200_0001,
+            8192,
+            0x0200_0002,
+            4096,
+            0,
+            1,
+            0,
+        ],
+        [
+            SPAWN_DYN_ELF_VMO,
+            0x0200_0001,
+            8192,
+            0x0200_0002,
+            4096,
+            0,
+            0,
+            1,
+        ],
+    ] {
+        assert_eq!(validate_control(invalid), Err(Error::Invalid));
+    }
+
+    for unknown in [23, 24, u64::MAX] {
         assert_eq!(
             validate_control([unknown, 0, 0, 0, 0, 0, 0, 0]),
             Err(Error::Invalid)

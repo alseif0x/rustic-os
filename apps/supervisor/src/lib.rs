@@ -9,5 +9,8 @@
 extern crate alloc;
 
 pub mod control;
+#[cfg(test)]
+#[path = "services/dyn_elf.rs"]
+mod dyn_elf;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod services;

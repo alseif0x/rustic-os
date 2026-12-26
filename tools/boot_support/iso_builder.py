@@ -380,6 +380,7 @@ def _locate_standalone_bins():
         "bin/launcher.elf": shell_runner.locate_standalone_elf("launcher", ROOT),
         "bin/rbus-inspector.elf": shell_runner.locate_standalone_elf("rbus-inspector", ROOT),
         "bin/rcc.elf": shell_runner.locate_standalone_elf("rcc", ROOT),
+        "lib/ld-rustic.so": shell_runner.locate_standalone_elf("ld-rustic", ROOT),
     }
 
 

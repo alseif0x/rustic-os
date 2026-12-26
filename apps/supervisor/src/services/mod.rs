@@ -7,6 +7,7 @@ mod desktop;
 mod disk_probe;
 mod driver_vm;
 mod drivers;
+mod dyn_elf;
 mod launchers;
 mod telemetry;
 
@@ -248,6 +249,64 @@ impl RuntimeControl<'_> {
             }
         }
     }
+
+    fn spawn_elf_vmo_or_dyn(&mut self, elf_vmo: &Vmo, elf_len: u64) -> Result<u64, ControlError> {
+        let interp_path = match elf_vmo.map(false) {
+            Ok(mapping) => {
+                let slice = mapping.as_slice();
+                let probe_len = usize::try_from(elf_len)
+                    .unwrap_or(slice.len())
+                    .min(slice.len())
+                    .min(4096);
+                let path = dyn_elf::extract_pt_interp(&slice[..probe_len]);
+                let _ = mapping.unmap();
+                path
+            }
+            Err(_) => None,
+        };
+
+        let Some(interp_path) = interp_path else {
+            let spawned =
+                runtime::control([abi::SPAWN_ELF_VMO, elf_vmo.handle(), elf_len, 0, 0, 0, 0, 0])
+                    .map_err(|_| ControlError::Failed)?;
+            return Ok(spawned[0]);
+        };
+
+        let vfs = self.vfs.as_mut().ok_or(ControlError::Failed)?;
+        let interp_bytes = vfs
+            .client
+            .read_to_vec(&interp_path)
+            .map_err(|_| ControlError::Failed)?;
+        if interp_bytes.is_empty() {
+            return Err(ControlError::Failed);
+        }
+        let page_size = rustic_sdk::vmo::PAGE_SIZE as usize;
+        let pages = interp_bytes.len().div_ceil(page_size) as u64;
+        let interp_vmo = Vmo::create(pages).map_err(|_| ControlError::Failed)?;
+        {
+            let mut mapping = interp_vmo.map(true).map_err(|_| ControlError::Failed)?;
+            let dst = mapping.as_mut_slice().ok_or(ControlError::Failed)?;
+            if dst.len() < interp_bytes.len() {
+                let _ = mapping.unmap();
+                return Err(ControlError::Failed);
+            }
+            dst[..interp_bytes.len()].copy_from_slice(&interp_bytes);
+            mapping.unmap().map_err(|_| ControlError::Failed)?;
+        }
+        let spawned = runtime::control([
+            abi::SPAWN_DYN_ELF_VMO,
+            elf_vmo.handle(),
+            elf_len,
+            interp_vmo.handle(),
+            interp_bytes.len() as u64,
+            0,
+            0,
+            0,
+        ])
+        .map_err(|_| ControlError::Failed)?;
+        drop(interp_vmo);
+        Ok(spawned[0])
+    }
 }
 
 pub(super) fn share_arg_vmo(
@@ -325,18 +384,7 @@ impl KernelControl for RuntimeControl<'_> {
             }
         }
 
-        let spawned = runtime::control([
-            abi::SPAWN_ELF_VMO,
-            elf_vmo.handle(),
-            req.elf_len,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ])
-        .map_err(|_| ControlError::Failed)?;
-        let child_pid = spawned[0];
+        let child_pid = self.spawn_elf_vmo_or_dyn(&elf_vmo, req.elf_len)?;
         // ELF bytes are already loaded into the child's address space.
         drop(elf_vmo);
 
@@ -446,18 +494,7 @@ impl KernelControl for RuntimeControl<'_> {
             return Err(ControlError::Busy);
         }
 
-        let spawned = runtime::control([
-            abi::SPAWN_ELF_VMO,
-            elf_vmo.handle(),
-            req.elf_len,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ])
-        .map_err(|_| ControlError::Failed)?;
-        let child_pid = spawned[0];
+        let child_pid = self.spawn_elf_vmo_or_dyn(&elf_vmo, req.elf_len)?;
         drop(elf_vmo);
 
         let Ok(child_arg_vmo) = share_arg_vmo(self.me, child_pid, arg_vmo) else {

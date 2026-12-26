@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
-    Error, loader,
+    Error,
+    loader::{self, Loaded},
     record::{Pending, Process, Thread, ThreadState},
     syscall::{self, Action},
     text_cache::SharedTextCache,
@@ -84,21 +85,7 @@ impl Manager {
         Ok(())
     }
 
-    pub(super) fn create(
-        &mut self,
-        memory: &mut Memory,
-        bytes: &[u8],
-        args: [u64; 3],
-    ) -> Result<Pid, Error> {
-        let (slot, pid) = self.table.create()?;
-        let loaded = match loader::load(memory, &mut self.text_cache, bytes) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                self.table.finish(pid, Exit::Killed)?;
-                self.table.reap(pid)?;
-                return Err(error);
-            }
-        };
+    fn insert_loaded_process(&mut self, slot: usize, loaded: Loaded, args: [u64; 3]) {
         if self.processes.len() <= slot {
             self.processes.resize_with(slot + 1, || None);
         }
@@ -127,6 +114,7 @@ impl Manager {
             demand_faults: 0,
             relocations_applied: loaded.relocations_applied,
             tls_template: loaded.tls_template,
+            relro_range: loaded.relro_range,
             heap: Region::new_with_aslr_offset(loaded.heap_offset_pages),
             frame: Frame::user(loaded.entry, loaded.initial_rsp, args),
             pending: None,
@@ -143,6 +131,45 @@ impl Manager {
             last_report: 0,
             calls: 0,
         });
+    }
+
+    pub(super) fn create(
+        &mut self,
+        memory: &mut Memory,
+        bytes: &[u8],
+        args: [u64; 3],
+    ) -> Result<Pid, Error> {
+        let (slot, pid) = self.table.create()?;
+        let loaded = match loader::load(memory, &mut self.text_cache, bytes) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.table.finish(pid, Exit::Killed)?;
+                self.table.reap(pid)?;
+                return Err(error);
+            }
+        };
+        self.insert_loaded_process(slot, loaded, args);
+        Ok(pid)
+    }
+
+    pub(super) fn create_dynamic(
+        &mut self,
+        memory: &mut Memory,
+        app_bytes: &[u8],
+        interp_bytes: &[u8],
+        args: [u64; 3],
+    ) -> Result<Pid, Error> {
+        let (slot, pid) = self.table.create()?;
+        let loaded =
+            match loader::load_dynamic(memory, &mut self.text_cache, app_bytes, interp_bytes) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.table.finish(pid, Exit::Killed)?;
+                    self.table.reap(pid)?;
+                    return Err(error);
+                }
+            };
+        self.insert_loaded_process(slot, loaded, args);
         Ok(pid)
     }
 

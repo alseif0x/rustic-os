@@ -82,12 +82,38 @@ fn heap_numbers_extend_the_used_range_without_colliding() {
 fn only_documented_flags_and_selectors_are_accepted() {
     assert!(flags_valid(READ));
     assert!(flags_valid(WRITE));
+    assert!(!flags_valid(EXEC));
+    assert!(!flags_valid(WRITE | EXEC));
     assert_eq!(READ, 0);
     assert_eq!(WRITE, 1);
+    assert_eq!(EXEC, 2);
     for bit in 1..64 {
         assert!(!flags_valid(1 << bit), "accepted flag bit {bit}");
         assert!(!flags_valid(WRITE | (1 << bit)), "accepted flag bit {bit}");
     }
+    assert!(protect_flags_valid(READ));
+    assert!(protect_flags_valid(WRITE));
+    assert!(protect_flags_valid(EXEC));
+    assert!(!protect_flags_valid(WRITE | EXEC));
+    for bit in 2..64 {
+        assert!(
+            !protect_flags_valid(1 << bit),
+            "protect accepted flag bit {bit}"
+        );
+        assert!(
+            !protect_flags_valid(WRITE | (1 << bit)),
+            "protect accepted WRITE | bit {bit}"
+        );
+        assert!(
+            !protect_flags_valid(EXEC | (1 << bit)),
+            "protect accepted EXEC | bit {bit}"
+        );
+        assert!(
+            !protect_flags_valid(WRITE | EXEC | (1 << bit)),
+            "protect accepted WRITE | EXEC | bit {bit}"
+        );
+    }
+    assert!(!protect_flags_valid(u64::MAX));
     for selector in [MAPPED_PAGES, PAGE_LIMIT, WINDOW_BASE, WINDOW_PAGES] {
         assert!(selector_valid(selector));
     }
