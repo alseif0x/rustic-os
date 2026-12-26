@@ -95,6 +95,7 @@ fn full_compositor_lifecycle_w2_unicode_owner_isolation_events_and_capture() {
             title_offset: 0,
             title_len: title1.len() as u64,
             bounds: Rect::new(20, 20, 360, 260),
+            flags: 0,
         },
         Some(&mut vmo),
     );
@@ -334,6 +335,7 @@ fn evdev_abs_batching_cursor_op_and_close_button_post_close_poll() {
             title_offset: 0,
             title_len: title.len() as u64,
             bounds: Rect::new(40, 40, 260, 180),
+            flags: 0,
         },
         Some(&mut vmo),
     );
@@ -432,6 +434,7 @@ fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
             title_offset: 0,
             title_len: title.len() as u64,
             bounds: Rect::new(40, 40, 260, 180),
+            flags: 0,
         },
         Some(&mut vmo),
     );
@@ -567,6 +570,7 @@ fn present_surface_updates_pixels_preserves_semantic_tree_and_enforces_owner() {
             title_offset: 0,
             title_len: title.len() as u64,
             bounds: Rect::new(20, 20, 300, 200),
+            flags: 0,
         },
         Some(&mut vmo),
     );
@@ -712,6 +716,7 @@ fn set_scene_preserves_inflight_text_input_while_set_value_events_queued() {
             title_offset: 0,
             title_len: title.len() as u64,
             bounds: Rect::new(20, 20, 360, 200),
+            flags: 0,
         },
         Some(&mut vmo),
     );
@@ -1083,4 +1088,112 @@ fn virtio_gpu_2d_accelerated_sink_presents_dirty_rects_and_reports_gpu_accel() {
 
     svc.shutdown_sink();
     assert!(svc.sink().shut_down);
+}
+
+#[test]
+fn compositor_service_dispatches_open_flags_and_v5_scene_end_to_end() {
+    use crate::wire::{
+        FONT_FAMILY_SANS, FONT_WEIGHT_MEDIUM, GRADIENT_DIR_VERTICAL, SHADOW_ELEV_WINDOW,
+    };
+    use rustic_ui::IconId;
+
+    let mut svc = CompositorService::new(640, 480, HeadlessSink);
+    let mut vmo = vec![0u8; 65_536];
+    vmo[..6].copy_from_slice(b"Aurora");
+    let open = svc.dispatch(
+        Request::OpenWindow {
+            owner_pid: 17,
+            title_offset: 0,
+            title_len: 6,
+            bounds: Rect::new(40, 40, 320, 220),
+            flags: 0b0000_1001,
+        },
+        Some(&mut vmo),
+    );
+    assert_eq!(open.status, UI_STATUS_OK);
+    let wid = open.w1 as u32;
+    assert_eq!(svc.window_flags(wid), 0b0000_1001);
+
+    let root = SemanticNode::new(0, Role::Window, "Aurora", Rect::new(0, 0, 316, 192));
+    let cmds = vec![
+        SceneCmd::Gradient {
+            x: 0,
+            y: 0,
+            w: 316,
+            h: 192,
+            radius: 0,
+            dir: GRADIENT_DIR_VERTICAL,
+            c0: 0xFF0E_141E,
+            c1: 0xFF1E_2838,
+        },
+        SceneCmd::Shadow {
+            x: 20,
+            y: 20,
+            w: 200,
+            h: 100,
+            radius: 10,
+            elevation: SHADOW_ELEV_WINDOW,
+        },
+        SceneCmd::RoundedRect {
+            x: 20,
+            y: 20,
+            w: 200,
+            h: 100,
+            radius: 10,
+            color: 0xFF26_3246,
+        },
+        SceneCmd::RoundedBorder {
+            x: 20,
+            y: 20,
+            w: 200,
+            h: 100,
+            radius: 10,
+            thickness: 1,
+            color: 0xFF5A_82C8,
+        },
+        SceneCmd::Icon {
+            x: 32,
+            y: 34,
+            size: 20,
+            icon_id: IconId::ShieldCheck as u16,
+            color: 0xFF38_BDF8,
+        },
+        SceneCmd::Icon {
+            x: 4,
+            y: 4,
+            size: 16,
+            icon_id: 9999,
+            color: 0xFF00_0000,
+        },
+        SceneCmd::TextPx {
+            x: 60,
+            y: 36,
+            px_size: 16,
+            weight: FONT_WEIGHT_MEDIUM,
+            family: FONT_FAMILY_SANS,
+            color: 0xFFF8_FAFC,
+            text: String::from("Aurora v5"),
+        },
+    ];
+    let payload = encode_scene(&[root], &cmds).unwrap();
+    vmo[..payload.len()].copy_from_slice(&payload);
+    let rep = svc.dispatch(
+        Request::SetScene {
+            window_id: wid,
+            caller_pid: 17,
+            is_admin: false,
+            in_offset: 0,
+            in_len: payload.len() as u64,
+        },
+        Some(&mut vmo),
+    );
+    assert_eq!((rep.status, rep.w1), (UI_STATUS_OK, 0));
+    let surf = svc
+        .desktop()
+        .window(wid)
+        .unwrap()
+        .client_surface
+        .as_ref()
+        .unwrap();
+    assert_eq!(surf.get_pixel(100, 70), Some(Color::rgb(0x26, 0x32, 0x46)));
 }

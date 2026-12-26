@@ -274,6 +274,7 @@ mod tests {
                     title_offset: 0,
                     title_len: 4,
                     bounds: Rect::new(10, 10, 320, 220),
+                    flags: 0,
                 },
                 Some(&mut vmo),
             )

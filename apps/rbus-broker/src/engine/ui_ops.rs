@@ -224,13 +224,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let y = require_i32_arg(req, "y")?;
         let w = require_u32_arg(req, "w")?;
         let h = require_u32_arg(req, "h")?;
+        let flags = match req.arg("flags") {
+            None | Some(Value::Null) => 0u8,
+            Some(Value::U64(v)) => u8::try_from(*v)
+                .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_flags"))?,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_flags",
+                ));
+            }
+        };
 
         let ui = self
             .ui
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
         let window_id = ui
-            .open_window(caller.subject.pid, title, x, y, w, h)
+            .open_window_with_flags(caller.subject.pid, title, x, y, w, h, flags)
             .map_err(ExecFailure::from_ui)?;
         let payload = Value::Map(vec![(
             String::from("window_id"),
@@ -828,9 +839,251 @@ pub(super) fn parse_ui_cmd(val: &Value) -> Result<UiSceneCmd, ExecFailure> {
                 argb_bytes,
             })
         }
+        "rounded_rect" => Ok(UiSceneCmd::RoundedRect {
+            x: map_req_i32(val, "x")?,
+            y: map_req_i32(val, "y")?,
+            w: map_req_u32(val, "w")?,
+            h: map_req_u32(val, "h")?,
+            radius: map_req_u16(val, "radius")?,
+            color: map_req_u32(val, "color")?,
+        }),
+        "rounded_border" => Ok(UiSceneCmd::RoundedBorder {
+            x: map_req_i32(val, "x")?,
+            y: map_req_i32(val, "y")?,
+            w: map_req_u32(val, "w")?,
+            h: map_req_u32(val, "h")?,
+            radius: map_req_u16(val, "radius")?,
+            thickness: map_opt_u8_default(val, "thickness", 1)?,
+            color: map_req_u32(val, "color")?,
+        }),
+        "gradient" => Ok(UiSceneCmd::Gradient {
+            x: map_req_i32(val, "x")?,
+            y: map_req_i32(val, "y")?,
+            w: map_req_u32(val, "w")?,
+            h: map_req_u32(val, "h")?,
+            radius: map_opt_u16_default(val, "radius", 0)?,
+            dir: parse_gradient_dir(val)?,
+            c0: map_req_u32(val, "c0")?,
+            c1: map_req_u32(val, "c1")?,
+        }),
+        "shadow" => Ok(UiSceneCmd::Shadow {
+            x: map_req_i32(val, "x")?,
+            y: map_req_i32(val, "y")?,
+            w: map_req_u32(val, "w")?,
+            h: map_req_u32(val, "h")?,
+            radius: map_opt_u16_default(val, "radius", 8)?,
+            elevation: parse_shadow_elevation(val)?,
+        }),
+        "icon" => Ok(UiSceneCmd::Icon {
+            x: map_req_i32(val, "x")?,
+            y: map_req_i32(val, "y")?,
+            size: map_opt_u16_default(val, "size", 16)?,
+            icon_id: map_req_u16(val, "icon_id")?,
+            color: map_req_u32(val, "color")?,
+        }),
+        "text_px" => {
+            let text = match val.get("text") {
+                Some(Value::Str(s)) => s.clone(),
+                _ => {
+                    return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_text"));
+                }
+            };
+            Ok(UiSceneCmd::TextPx {
+                x: map_req_i32(val, "x")?,
+                y: map_req_i32(val, "y")?,
+                px_size: map_opt_u16_default(val, "px_size", 13)?,
+                weight: parse_font_weight(val)?,
+                family: parse_font_family(val)?,
+                color: map_req_u32(val, "color")?,
+                text,
+            })
+        }
         _ => Err(ExecFailure::with_detail(
             RBusError::Invalid,
             "unknown_cmd_kind",
         )),
+    }
+}
+
+fn map_req_u16(map: &Value, key: &str) -> Result<u16, ExecFailure> {
+    match map.get(key) {
+        Some(Value::U64(n)) => u16::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "missing_field",
+        )),
+    }
+}
+
+fn map_opt_u16_default(map: &Value, key: &str, default: u16) -> Result<u16, ExecFailure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::U64(n)) => u16::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_field",
+        )),
+    }
+}
+
+fn map_opt_u8_default(map: &Value, key: &str, default: u8) -> Result<u8, ExecFailure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::U64(n)) => u8::try_from(*n)
+            .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_field",
+        )),
+    }
+}
+
+fn parse_gradient_dir(map: &Value) -> Result<u8, ExecFailure> {
+    match map.get("dir") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::U64(n)) if *n <= 2 => Ok(*n as u8),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("vertical") => Ok(0),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("horizontal") => Ok(1),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("diagonal") => Ok(2),
+        _ => Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_dir")),
+    }
+}
+
+fn parse_shadow_elevation(map: &Value) -> Result<u8, ExecFailure> {
+    match map.get("elevation") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::U64(n)) if *n <= 3 => Ok(*n as u8),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("card") => Ok(0),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("window") => Ok(1),
+        Some(Value::Str(s))
+            if s.eq_ignore_ascii_case("active") || s.eq_ignore_ascii_case("active_window") =>
+        {
+            Ok(2)
+        }
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("floating") => Ok(3),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_elevation",
+        )),
+    }
+}
+
+fn parse_font_weight(map: &Value) -> Result<u8, ExecFailure> {
+    match map.get("weight") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::U64(n)) if *n <= 2 => Ok(*n as u8),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("regular") => Ok(0),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("medium") => Ok(1),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("bold") => Ok(2),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_weight",
+        )),
+    }
+}
+
+fn parse_font_family(map: &Value) -> Result<u8, ExecFailure> {
+    let field = match map.get("family") {
+        None | Some(Value::Null) => map.get("font"),
+        some => some,
+    };
+    match field {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::U64(n)) if *n <= 1 => Ok(*n as u8),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("sans") => Ok(0),
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("mono") => Ok(1),
+        _ => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_family",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod v5_parse_tests {
+    use super::*;
+
+    #[test]
+    fn parse_ui_cmd_v5_defaults_and_rejections() {
+        let s = |v: &str| Value::Str(String::from(v));
+        let rect = |kind: &str, extra: &[(&str, Value)]| {
+            let mut m = vec![
+                (String::from("kind"), s(kind)),
+                (String::from("x"), Value::U64(1)),
+                (String::from("y"), Value::U64(2)),
+                (String::from("w"), Value::U64(30)),
+                (String::from("h"), Value::U64(20)),
+            ];
+            m.extend(extra.iter().map(|(k, v)| (String::from(*k), v.clone())));
+            Value::Map(m)
+        };
+        assert!(matches!(
+            parse_ui_cmd(&rect(
+                "rounded_rect",
+                &[("radius", Value::U64(6)), ("color", Value::U64(9))]
+            )),
+            Ok(UiSceneCmd::RoundedRect { radius: 6, .. })
+        ));
+        assert!(matches!(
+            parse_ui_cmd(&rect(
+                "rounded_border",
+                &[("radius", Value::U64(4)), ("color", Value::U64(1))]
+            )),
+            Ok(UiSceneCmd::RoundedBorder { thickness: 1, .. })
+        ));
+        assert!(matches!(
+            parse_ui_cmd(&rect(
+                "gradient",
+                &[
+                    ("dir", s("diagonal")),
+                    ("c0", Value::U64(1)),
+                    ("c1", Value::U64(2))
+                ]
+            )),
+            Ok(UiSceneCmd::Gradient {
+                radius: 0,
+                dir: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_ui_cmd(&rect("shadow", &[("elevation", s("floating"))])),
+            Ok(UiSceneCmd::Shadow {
+                radius: 8,
+                elevation: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_ui_cmd(&rect(
+                "icon",
+                &[("icon_id", Value::U64(1)), ("color", Value::U64(1))]
+            )),
+            Ok(UiSceneCmd::Icon {
+                size: 16,
+                icon_id: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_ui_cmd(&rect(
+                "text_px",
+                &[
+                    ("weight", s("bold")),
+                    ("font", s("mono")),
+                    ("color", Value::U64(1)),
+                    ("text", s("hi"))
+                ]
+            )),
+            Ok(UiSceneCmd::TextPx {
+                px_size: 13,
+                weight: 2,
+                family: 1,
+                ..
+            })
+        ));
+        assert!(parse_ui_cmd(&rect("shadow", &[("elevation", Value::U64(9))])).is_err());
     }
 }

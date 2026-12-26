@@ -17,6 +17,7 @@ fn request_reply_and_scene_codecs_round_trip() {
             title_offset: 0,
             title_len: 5,
             bounds: Rect::new(20, 30, 320, 240),
+            flags: 0,
         },
         Request::ActivateWindow { window_id: 2 },
         Request::CloseWindow {
@@ -169,4 +170,200 @@ fn request_reply_and_scene_codecs_round_trip() {
     assert_eq!(decode_scene(&extra), Err(UI_STATUS_INVALID));
     assert_eq!(Request::decode(&[0u8; 63]), Err(WireError::Size));
     assert_eq!(Request::decode(&[0u8; 64]), Err(WireError::Invalid));
+}
+
+#[test]
+fn v5_scene_golden_bytes_invalid_discriminants_and_open_window_flags() {
+    let cmds = vec![
+        SceneCmd::RoundedRect {
+            x: 10,
+            y: 20,
+            w: 120,
+            h: 60,
+            radius: 8,
+            color: 0xFF1A_2B3C,
+        },
+        SceneCmd::RoundedBorder {
+            x: 12,
+            y: 22,
+            w: 116,
+            h: 56,
+            radius: 6,
+            thickness: 2,
+            color: 0xFF4D_5E6F,
+        },
+        SceneCmd::Gradient {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 100,
+            radius: 12,
+            dir: GRADIENT_DIR_DIAGONAL,
+            c0: 0xFF10_2030,
+            c1: 0xFF40_5060,
+        },
+        SceneCmd::Shadow {
+            x: 24,
+            y: 32,
+            w: 180,
+            h: 90,
+            radius: 10,
+            elevation: SHADOW_ELEV_ACTIVE_WINDOW,
+        },
+        SceneCmd::Icon {
+            x: 16,
+            y: 18,
+            size: 24,
+            icon_id: 1,
+            color: 0xFFFF_AA00,
+        },
+        SceneCmd::TextPx {
+            x: 30,
+            y: 40,
+            px_size: 18,
+            weight: FONT_WEIGHT_BOLD,
+            family: FONT_FAMILY_MONO,
+            color: 0xFFEE_EEFF,
+            text: String::from("Aurora v5"),
+        },
+    ];
+    let encoded = encode_scene(&[], &cmds).unwrap();
+    let (nodes, decoded) = decode_scene(&encoded).unwrap();
+    assert!(nodes.is_empty());
+    assert_eq!(decoded, cmds);
+
+    // Exact little-endian wire layout matching rbus-broker's v5_wire golden test.
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&0u32.to_le_bytes());
+    expected.extend_from_slice(&6u32.to_le_bytes());
+    expected.push(CMD_ROUNDED_RECT);
+    expected.extend_from_slice(&10i32.to_le_bytes());
+    expected.extend_from_slice(&20i32.to_le_bytes());
+    expected.extend_from_slice(&120u32.to_le_bytes());
+    expected.extend_from_slice(&60u32.to_le_bytes());
+    expected.extend_from_slice(&8u16.to_le_bytes());
+    expected.extend_from_slice(&0xFF1A_2B3Cu32.to_le_bytes());
+    expected.push(CMD_ROUNDED_BORDER);
+    expected.extend_from_slice(&12i32.to_le_bytes());
+    expected.extend_from_slice(&22i32.to_le_bytes());
+    expected.extend_from_slice(&116u32.to_le_bytes());
+    expected.extend_from_slice(&56u32.to_le_bytes());
+    expected.extend_from_slice(&6u16.to_le_bytes());
+    expected.push(2);
+    expected.extend_from_slice(&0xFF4D_5E6Fu32.to_le_bytes());
+    expected.push(CMD_GRADIENT);
+    expected.extend_from_slice(&0i32.to_le_bytes());
+    expected.extend_from_slice(&0i32.to_le_bytes());
+    expected.extend_from_slice(&200u32.to_le_bytes());
+    expected.extend_from_slice(&100u32.to_le_bytes());
+    expected.extend_from_slice(&12u16.to_le_bytes());
+    expected.push(GRADIENT_DIR_DIAGONAL);
+    expected.extend_from_slice(&0xFF10_2030u32.to_le_bytes());
+    expected.extend_from_slice(&0xFF40_5060u32.to_le_bytes());
+    expected.push(CMD_SHADOW);
+    expected.extend_from_slice(&24i32.to_le_bytes());
+    expected.extend_from_slice(&32i32.to_le_bytes());
+    expected.extend_from_slice(&180u32.to_le_bytes());
+    expected.extend_from_slice(&90u32.to_le_bytes());
+    expected.extend_from_slice(&10u16.to_le_bytes());
+    expected.push(SHADOW_ELEV_ACTIVE_WINDOW);
+    expected.push(CMD_ICON);
+    expected.extend_from_slice(&16i32.to_le_bytes());
+    expected.extend_from_slice(&18i32.to_le_bytes());
+    expected.extend_from_slice(&24u16.to_le_bytes());
+    expected.extend_from_slice(&1u16.to_le_bytes());
+    expected.extend_from_slice(&0xFFFF_AA00u32.to_le_bytes());
+    expected.push(CMD_TEXT_PX);
+    expected.extend_from_slice(&30i32.to_le_bytes());
+    expected.extend_from_slice(&40i32.to_le_bytes());
+    expected.extend_from_slice(&18u16.to_le_bytes());
+    expected.extend_from_slice(&[FONT_WEIGHT_BOLD, FONT_FAMILY_MONO]);
+    expected.extend_from_slice(&0xFFEE_EEFFu32.to_le_bytes());
+    expected.extend_from_slice(&9u16.to_le_bytes());
+    expected.extend_from_slice(b"Aurora v5");
+    assert_eq!(encoded, expected);
+
+    // Reject invalid v5 enum discriminants.
+    let bad_cmds = [
+        SceneCmd::Gradient {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            radius: 0,
+            dir: 3,
+            c0: 0,
+            c1: 0,
+        },
+        SceneCmd::Shadow {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            radius: 4,
+            elevation: 4,
+        },
+        SceneCmd::TextPx {
+            x: 0,
+            y: 0,
+            px_size: 13,
+            weight: 3,
+            family: 0,
+            color: 0,
+            text: String::from("a"),
+        },
+        SceneCmd::TextPx {
+            x: 0,
+            y: 0,
+            px_size: 13,
+            weight: 0,
+            family: 2,
+            color: 0,
+            text: String::from("b"),
+        },
+    ];
+    for bad in bad_cmds {
+        assert_eq!(encode_scene(&[], &[bad]), Err(UI_STATUS_INVALID));
+    }
+
+    // OpenWindow flags in words[6] & 0xFF are backwards-compatible with legacy 0 frames.
+    let legacy = runtime::encode([
+        UI_OP_OPEN_WINDOW,
+        42,
+        0,
+        6,
+        pack_i32_pair(10, 20),
+        pack_u32_pair(400, 300),
+        0,
+        0,
+    ]);
+    assert_eq!(
+        Request::decode(&legacy),
+        Ok(Request::OpenWindow {
+            owner_pid: 42,
+            title_offset: 0,
+            title_len: 6,
+            bounds: Rect::new(10, 20, 400, 300),
+            flags: 0,
+        })
+    );
+    let flagged = Request::OpenWindow {
+        owner_pid: 42,
+        title_offset: 0,
+        title_len: 6,
+        bounds: Rect::new(10, 20, 400, 300),
+        flags: 0b0001_1101,
+    };
+    assert_eq!(Request::decode(&flagged.encode()), Ok(flagged));
+    let bad = runtime::encode([
+        UI_OP_OPEN_WINDOW,
+        42,
+        0,
+        6,
+        pack_i32_pair(10, 20),
+        pack_u32_pair(400, 300),
+        0x100,
+        0,
+    ]);
+    assert_eq!(Request::decode(&bad), Err(WireError::Invalid));
 }
