@@ -7,8 +7,12 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{ActionMask, CallRequest, ResourceScope, Value};
 
 use crate::{
-    commands::SupervisorClient, fs_cmds::ShellVfs, jobs::JobTable, m4_cmds::call_error_detail,
-    m5_cmds::launch_scoped_gui_app, rbus_cmds::ShellRBus,
+    commands::SupervisorClient,
+    fs_cmds::{ShellVfs, resolve_path},
+    jobs::JobTable,
+    m4_cmds::call_error_detail,
+    m5_cmds::launch_scoped_gui_app,
+    rbus_cmds::ShellRBus,
 };
 
 pub(crate) fn cmd_net_stats(
@@ -381,6 +385,86 @@ pub(crate) fn cmd_wifi(
     }
 }
 
+/// Compiles a C source file into a strict W^X ELF64 executable using native Ring-3 `/bin/rcc.elf`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_cc(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let usage = "usage: cc <source.c> [-o <output.elf>]";
+    let mut raw_src: Option<&str> = None;
+    let mut raw_out: Option<&str> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if tok == "-o" {
+            idx += 1;
+            let Some(next) = args.get(idx) else {
+                return Err(String::from(usage));
+            };
+            raw_out = Some(next.as_str());
+        } else if let Some(v) = tok.strip_prefix("src=") {
+            raw_src = Some(v);
+        } else if let Some(v) = tok.strip_prefix("out=") {
+            raw_out = Some(v);
+        } else if raw_src.is_none() {
+            raw_src = Some(tok);
+        } else {
+            return Err(String::from(usage));
+        }
+        idx += 1;
+    }
+    let Some(src_arg) = raw_src else {
+        return Err(String::from(usage));
+    };
+    let src_path = resolve_path(cwd, src_arg).map_err(|e| format!("cc: {src_arg}: {e}"))?;
+    let out_path = match raw_out {
+        Some(o) => resolve_path(cwd, o).map_err(|e| format!("cc: {o}: {e}"))?,
+        None => {
+            let stem = src_path.strip_suffix(".c").unwrap_or(&src_path);
+            format!("{stem}.elf")
+        }
+    };
+
+    fn parent_dir(path: &str) -> &str {
+        match path.rfind('/') {
+            Some(0) | None => "/",
+            Some(pos) => &path[..pos],
+        }
+    }
+    let src_scope = ResourceScope::workspace(parent_dir(&src_path))
+        .map_err(|_| format!("cc: invalid source scope for {src_path}"))?;
+    let out_scope = ResourceScope::workspace(parent_dir(&out_path))
+        .map_err(|_| format!("cc: invalid output scope for {out_path}"))?;
+
+    let mut grants = vec![(
+        out_scope.clone(),
+        ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+    )];
+    if src_scope != out_scope {
+        grants.push((src_scope, ActionMask::READ));
+    }
+
+    let rcc_args = vec![format!("src={src_path}"), format!("out={out_path}")];
+    launch_scoped_gui_app(
+        "cc",
+        "/bin/rcc.elf",
+        cwd,
+        &rcc_args,
+        &grants,
+        jobs,
+        sup,
+        vfs,
+        rbus,
+        out,
+    )
+}
+
 /// Launches the standalone Ring-3 Hardware Diagnostics app (`/bin/hwdiag.elf`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_hwdiag(
@@ -451,6 +535,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  snap <create|list|rollback|delete|diff>  Manage CoW snapshots\n",
         "  grep / wc / head / sort      Text pipeline filters\n",
         "  exec <elf> [arg] [&]         Execute disk-resident ELF64 binary\n",
+        "  cc <src.c> [-o <out.elf>]    Compile C to W^X ELF64 natively in Ring 3 (rcc)\n",
         "  edit <path>                  Open RusticEdit TUI text editor\n",
         "  jobs / kill <pid> / wait <pid> List, terminate, or wait on background jobs\n",
         "  rbus <list|describe|read|write>  Interact with typed RBus services\n",
