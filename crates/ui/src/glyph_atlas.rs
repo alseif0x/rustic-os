@@ -8,6 +8,7 @@
 //! (such as CJK) with zero replacement-character regressions.
 
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::color::Color;
@@ -19,8 +20,8 @@ use crate::ttf::{RasterizedGlyph, TtfFont, blit_alpha_glyph};
 pub const DEFAULT_UI_FONT_PX: u32 = 13;
 /// Default monospace code/terminal font pixel size (`advance = 8px` exact for `rustic-mono.ttf`).
 pub const DEFAULT_MONO_FONT_PX: u32 = 13;
-/// Default bounded LRU glyph atlas capacity (entries across `(family, gid, px_size)`).
-pub const DEFAULT_ATLAS_CAPACITY: usize = 512;
+/// Default bounded LRU glyph atlas capacity (entries across `(family, weight, gid, px_size)`).
+pub const DEFAULT_ATLAS_CAPACITY: usize = 1024;
 
 /// Bundled subsetted proportional TrueType font (DejaVu Sans derivative, renamed per license).
 #[cfg(feature = "bundled-fonts")]
@@ -39,10 +40,20 @@ pub enum FontFamily {
     Mono,
 }
 
+/// Synthetic typographic weight selector for [`GlyphAtlas`] and [`TypographyEngine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FontWeight {
+    #[default]
+    Regular,
+    Medium,
+    Bold,
+}
+
 /// Lookup key for a single rasterized glyph in [`GlyphAtlas`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct AtlasKey {
     family: FontFamily,
+    weight: FontWeight,
     gid: u16,
     px_size: u16,
 }
@@ -128,8 +139,8 @@ impl GlyphAtlas {
         self.index.clear();
     }
 
-    /// Fetches a cached glyph or rasterizes and inserts it (evicting the least-recently-used entry
-    /// when at capacity).
+    /// Fetches a cached `Regular`-weight glyph or rasterizes and inserts it (evicting the
+    /// least-recently-used entry when at capacity).
     pub fn get_or_rasterize(
         &mut self,
         family: FontFamily,
@@ -137,9 +148,23 @@ impl GlyphAtlas {
         gid: u16,
         px_size: u32,
     ) -> Option<&RasterizedGlyph> {
+        self.get_or_rasterize_weighted(family, font, gid, px_size, FontWeight::Regular)
+    }
+
+    /// Fetches a cached glyph with synthetic `weight` or rasterizes, dilates, and inserts it
+    /// (evicting the least-recently-used entry when at capacity).
+    pub fn get_or_rasterize_weighted(
+        &mut self,
+        family: FontFamily,
+        font: &TtfFont<'_>,
+        gid: u16,
+        px_size: u32,
+        weight: FontWeight,
+    ) -> Option<&RasterizedGlyph> {
         let clamped_px = px_size.clamp(6, 96);
         let key = AtlasKey {
             family,
+            weight,
             gid,
             px_size: clamped_px as u16,
         };
@@ -151,7 +176,8 @@ impl GlyphAtlas {
         }
 
         self.misses = self.misses.saturating_add(1);
-        let glyph = font.rasterize(gid, clamped_px)?;
+        let raw_glyph = font.rasterize(gid, clamped_px)?;
+        let glyph = apply_synthetic_weight(raw_glyph, family, weight);
         self.tick = self.tick.saturating_add(1);
         let now = self.tick;
 
@@ -271,8 +297,21 @@ impl TypographyEngine {
         }
     }
 
-    /// Measures `(width, height)` in pixels for single-line UTF-8 `text` in `(family, px_size)`.
+    /// Measures `(width, height)` in pixels for single-line UTF-8 `text` in `(family, px_size)`
+    /// using [`FontWeight::Regular`].
     pub fn measure_text(&self, family: FontFamily, px_size: u32, text: &str) -> (u32, u32) {
+        self.measure_text_weighted(family, FontWeight::Regular, px_size, text)
+    }
+
+    /// Measures `(width, height)` in pixels for single-line UTF-8 `text` in
+    /// `(family, weight, px_size)`.
+    pub fn measure_text_weighted(
+        &self,
+        family: FontFamily,
+        weight: FontWeight,
+        px_size: u32,
+        text: &str,
+    ) -> (u32, u32) {
         let Some(font) = self.font(family) else {
             let scale = (px_size / GLYPH_HEIGHT).clamp(1, 3);
             let count = text
@@ -284,6 +323,7 @@ impl TypographyEngine {
         let px_size = px_size.clamp(6, 96);
         let apply_kern = family == FontFamily::Sans;
         let fallback_scale = fallback_scale_for_px(px_size);
+        let extra_adv = weight_advance_delta(family, weight);
         let mut pen_x = 0i32;
         let mut prev_gid: Option<u16> = None;
 
@@ -300,14 +340,43 @@ impl TypographyEngine {
             if apply_kern && let Some(prev) = prev_gid {
                 pen_x = pen_x.saturating_add(font.scaled_kerning(prev, gid, px_size));
             }
-            pen_x = pen_x.saturating_add(font.advance_px(gid, px_size));
+            let adv = font
+                .advance_px(gid, px_size)
+                .saturating_add(if ch.is_whitespace() { 0 } else { extra_adv });
+            pen_x = pen_x.saturating_add(adv);
             prev_gid = Some(gid);
         }
         (pen_x.max(0) as u32, font.line_height(px_size))
     }
 
-    /// Renders UTF-8 `text` in `(family, px_size)` using the LRU anti-aliased glyph atlas,
-    /// seamlessly falling back to the embedded multi-script rasterizer for uncovered codepoints.
+    /// Computes the visually centered top `y` coordinate for text of `(family, px_size)` inside
+    /// a vertical box `[rect_y, rect_y + rect_h)` using true TTF scaled ascent and line height.
+    pub fn vertical_center_y(
+        &self,
+        family: FontFamily,
+        px_size: u32,
+        rect_y: u32,
+        rect_h: u32,
+    ) -> u32 {
+        let px_size = px_size.clamp(6, 96);
+        let Some(font) = self.font(family) else {
+            let line_h = self.line_height(family, px_size);
+            return rect_y.saturating_add(rect_h.saturating_sub(line_h) / 2);
+        };
+        let line_h = font.line_height(px_size);
+        let ascent = font.scaled_ascent(px_size).max(1) as u32;
+        let cap_h = (ascent * 3 + 2) / 4;
+        let ink_mid = ascent.saturating_sub(cap_h / 2);
+        let box_mid = line_h / 2;
+        let visual_mid = (ink_mid + box_mid) / 2;
+        let offset = (rect_h / 2).saturating_sub(visual_mid);
+        let max_offset = rect_h.saturating_sub(line_h);
+        rect_y.saturating_add(offset.min(max_offset))
+    }
+
+    /// Renders UTF-8 `text` in `(family, px_size)` using [`FontWeight::Regular`] and the LRU
+    /// anti-aliased glyph atlas, falling back to the embedded multi-script rasterizer for
+    /// uncovered codepoints.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,
@@ -318,6 +387,34 @@ impl TypographyEngine {
         y: i32,
         color: Color,
         text: &str,
+        clip: Option<Rect>,
+    ) -> TextStats {
+        self.draw_text_weighted(
+            surface,
+            family,
+            FontWeight::Regular,
+            px_size,
+            x,
+            y,
+            text,
+            color,
+            clip,
+        )
+    }
+
+    /// Renders UTF-8 `text` in `(family, weight, px_size)` using synthetic morphological weight
+    /// dilation cached in the LRU glyph atlas, with automatic multi-script bitmap fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_weighted(
+        &mut self,
+        surface: &mut Surface,
+        family: FontFamily,
+        weight: FontWeight,
+        px_size: u32,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: Color,
         clip: Option<Rect>,
     ) -> TextStats {
         let font = match family {
@@ -369,7 +466,10 @@ impl TypographyEngine {
             if apply_kern && let Some(prev) = prev_gid {
                 pen_x = pen_x.saturating_add(font.scaled_kerning(prev, gid, px_size));
             }
-            if let Some(glyph) = self.atlas.get_or_rasterize(family, &font, gid, px_size) {
+            if let Some(glyph) = self
+                .atlas
+                .get_or_rasterize_weighted(family, &font, gid, px_size, weight)
+            {
                 blit_alpha_glyph(surface, pen_x, baseline_y, glyph, color, clip);
                 pen_x = pen_x.saturating_add(glyph.advance);
                 prev_gid = Some(gid);
@@ -395,6 +495,76 @@ pub const fn scaled_px_size(scale: u8) -> u32 {
         0 | 1 => DEFAULT_UI_FONT_PX,
         2 => 24,
         _ => 36,
+    }
+}
+
+const fn weight_advance_delta(family: FontFamily, weight: FontWeight) -> i32 {
+    match (family, weight) {
+        (FontFamily::Sans, FontWeight::Bold) => 1,
+        _ => 0,
+    }
+}
+
+/// Applies 1D horizontal morphological dilation to synthesize `Medium` (+1px 55% blend)
+/// or `Bold` (+1px 95% max) alpha coverage masks cleanly widening non-empty glyphs by 1px.
+fn apply_synthetic_weight(
+    glyph: RasterizedGlyph,
+    family: FontFamily,
+    weight: FontWeight,
+) -> RasterizedGlyph {
+    if weight == FontWeight::Regular
+        || glyph.width == 0
+        || glyph.height == 0
+        || glyph.alpha.is_empty()
+    {
+        return glyph;
+    }
+
+    let old_w = glyph.width as usize;
+    let h = glyph.height as usize;
+    let new_w = old_w + 1;
+    let mut alpha = vec![0u8; new_w * h];
+
+    for row in 0..h {
+        let src_off = row * old_w;
+        let dst_off = row * new_w;
+        for col in 0..new_w {
+            let cur = if col < old_w {
+                glyph.alpha[src_off + col]
+            } else {
+                0
+            };
+            let left = if col > 0 {
+                glyph.alpha[src_off + col - 1]
+            } else {
+                0
+            };
+            alpha[dst_off + col] = match weight {
+                FontWeight::Regular => cur,
+                FontWeight::Medium => {
+                    // +1px 55% Porter-Duff over blend (`140 / 255 ≈ 54.9%`).
+                    let shifted = ((u16::from(left) * 140 + 127) / 255) as u8;
+                    let inv = 255 - u16::from(cur);
+                    cur.saturating_add(((inv * u16::from(shifted) + 127) / 255) as u8)
+                }
+                FontWeight::Bold => {
+                    // +1px 95% max dilation (`242 / 255 ≈ 94.9%`).
+                    let shifted = ((u16::from(left) * 242 + 127) / 255) as u8;
+                    cur.max(shifted)
+                }
+            };
+        }
+    }
+
+    RasterizedGlyph {
+        width: glyph.width + 1,
+        height: glyph.height,
+        bearing_x: glyph.bearing_x,
+        bearing_y: glyph.bearing_y,
+        advance: glyph
+            .advance
+            .saturating_add(weight_advance_delta(family, weight)),
+        alpha,
     }
 }
 

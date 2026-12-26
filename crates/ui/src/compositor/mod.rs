@@ -3,6 +3,7 @@
 //! and strictly bounded authorized visual capture (`ADR-0006`, `R09`).
 
 mod a11y;
+pub mod damage_render;
 mod input;
 mod render;
 mod types;

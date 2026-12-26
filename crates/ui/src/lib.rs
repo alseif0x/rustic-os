@@ -7,11 +7,13 @@
 
 extern crate alloc;
 
+pub mod anim;
 pub mod color;
 pub mod compositor;
 pub mod font;
 pub mod glyph_atlas;
 pub mod hid_report;
+pub mod icons;
 pub mod input;
 pub mod png_enc;
 pub mod ps2;
@@ -19,7 +21,14 @@ pub mod semantic;
 pub mod surface;
 pub mod ttf;
 
+pub use anim::{
+    DEFAULT_SPRING_OMEGA_Q16, Q16_ONE, Spring1D, Tween, ease_in_out_cubic, ease_out_cubic,
+    ease_out_quad, lerp_q16,
+};
 pub use color::{Color, PixelFormat};
+pub use compositor::damage_render::{
+    CursorSaveUnder, blit_surface_clipped, damage_union, rect_intersects_damage,
+};
 pub use compositor::{
     ActionEvent, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem, DesktopNotification,
     DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS,
@@ -32,7 +41,11 @@ pub use font::{
 };
 pub use glyph_atlas::{
     AtlasStats, DEFAULT_ATLAS_CAPACITY, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, FontFamily,
-    GlyphAtlas, TypographyEngine, scaled_px_size,
+    FontWeight, GlyphAtlas, TypographyEngine, scaled_px_size,
+};
+pub use icons::{
+    CursorShape, DEFAULT_ICON_ATLAS_CAPACITY, IconAtlas, IconId, MAX_ICON_SIZE_PX,
+    MIN_ICON_SIZE_PX, cursor_bounds, draw_cursor_aa, rasterize_icon,
 };
 pub use input::{
     ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, DeadKey, EV_ABS,
