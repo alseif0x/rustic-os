@@ -1,26 +1,26 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# RusticOS v4.1 Bare-Metal Deployment & Hardware Guide
+# RusticOS v5.0 Bare-Metal Deployment & Hardware Guide
 
-This guide covers generating, verifying, flashing, booting, remote-debugging over OpenSSH, and OTA-updating **RusticOS v4.1** on 64-bit `x86_64` UEFI PCs and laptops (as well as virtual machines simulating bare-metal hardware, including nested-KVM Intel VT-x + VT-d IOMMU).
+This guide covers generating, verifying, flashing, booting, remote-debugging over OpenSSH, and OTA-updating **RusticOS v5.0 ("Aurora Forge")** on 64-bit `x86_64` UEFI PCs and laptops (as well as virtual machines simulating bare-metal hardware, including nested-KVM Intel VT-x + VT-d IOMMU).
 
 ---
 
-## 1. Building and Verifying the Reproducible v4.1 Release Kit
+## 1. Building and Verifying the Reproducible v5.0 Release Kit
 
 From a Linux build host with Rust (`1.98.1`, `x86_64-unknown-none`, `wasm32-wasip1`), `mtools`, `dosfstools`, and `xorriso` installed:
 
 ```bash
-python3 tools/boot.py release --version v4.1
-python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v4.1 --version 4.1.0
+python3 tools/boot.py release --version v5.0
+python3 tools/build_rcc_rpkg.py --out-dir artifacts/release/v5.0 --version 5.0.0
 ```
 
-This generates and independently verifies the UEFI media artifacts under `artifacts/release/v4.1/` (paired with the 8 Ed25519-signed `.rpkg` packages and signed repository index published in the official GitHub Release):
+This generates and independently verifies the UEFI media artifacts under `artifacts/release/v5.0/` (paired with the 8 Ed25519-signed `.rpkg` packages and signed repository index published in the official GitHub Release):
 
 | Artifact | Format | Purpose |
 | :--- | :--- | :--- |
-| `rustic-os-v4.1-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Live RAM-Mode Desktop (`Try Live`), `/bin/sshd.elf`, `/lib/ld-rustic.so`, `/bin/std-smoke.elf`, `/bin/rcc.elf` v2, `/bin/linux-run.elf`, `/bin/demo3d.elf`, offline `Q8_0` `ai.infer`, and Non-Destructive Dual-Boot Graphical Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
-| `rustic-os-v4.1-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots auto-mounted at `/boot/esp`), and 64 MiB `RusticFS` root |
+| `rustic-os-v5.0-x86_64.iso` | Hybrid UEFI El-Torito ISO-9660 | Aurora Forge v5 Live RAM-Mode Desktop (`Try Live`), all 15 redesigned GUI apps, `/bin/sshd.elf`, `/lib/ld-rustic.so`, `/bin/std-smoke.elf`, `/bin/rcc.elf` v2, `/bin/linux-run.elf`, `/bin/demo3d.elf`, offline `Q8_0` `ai.infer`, and Non-Destructive Dual-Boot Graphical Installer (`install-gui.elf`); compatible with Ventoy, Rufus (ISO/DD), and virtual CD/DVD drives |
+| `rustic-os-v5.0-x86_64.img` | Raw GPT UEFI Disk Image (130 MiB) | Direct USB flashable image with Protective MBR, dual CRC32 GPT headers, 64 MiB FAT32 ESP (A/B kernel slots auto-mounted at `/boot/esp`), and 64 MiB `RusticFS` root |
 | `*.rpkg` (8 signed packages) | Ed25519-signed `RUSTPKG1` | `rcc-toolchain`, `c11-chip8`, `wasm-synth`, `wasm-rust-notes`, `lua-5.4`, `sqlite3`, `quickjs`, and `rustic-doom3d` plus `index.sig` & `catalog.json` |
 | `SHA256SUMS` | GNU `sha256sum` manifest | Cryptographic integrity manifest covering every image, package, public key, and metadata file |
 | `release-manifest.json` | Structured build metadata | Commit SHA, byte sizes, ISO-9660/El-Torito verification, GPT CRC32, and packaged Ring-3 applications |
@@ -28,7 +28,7 @@ This generates and independently verifies the UEFI media artifacts under `artifa
 Verify checksums before flashing:
 
 ```bash
-cd artifacts/release/v4.0 && sha256sum -c SHA256SUMS
+cd artifacts/release/v5.0 && sha256sum -c SHA256SUMS
 ```
 
 ---
