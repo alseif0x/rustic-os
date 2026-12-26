@@ -184,6 +184,7 @@ pub(crate) fn run() -> ! {
             interrupts.verify();
             memory.verify();
             verify_platform(&mut memory);
+            crate::arch::vmx::verify(&mut memory);
             crate::process::verify(&mut memory);
             if let Some(mut serial) = Serial::take() {
                 let _ = writeln!(

@@ -14,6 +14,7 @@ pub(crate) mod power;
 pub(crate) mod rtc;
 mod serial;
 pub(crate) mod smp;
+pub(crate) mod vmx;
 
 pub(crate) use serial::Serial;
 

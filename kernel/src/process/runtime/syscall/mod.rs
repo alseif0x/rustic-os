@@ -5,11 +5,12 @@ pub(super) mod ipc;
 pub(super) mod memory;
 pub(super) mod thread;
 pub(super) mod time;
+pub(super) mod vm;
 pub(super) mod vmo;
 use super::record::Process;
 use crate::arch::memory::Memory;
 use rustic_kernel::{
-    acpi::McfgEntry, hw::HwTable, ipc::Broker, memory::vmo::VmoTable, process::abi,
+    acpi::McfgEntry, hw::HwTable, ipc::Broker, memory::vmo::VmoTable, process::abi, vm::VmTable,
 };
 
 pub(super) enum Action {
@@ -25,6 +26,7 @@ pub(super) fn dispatch(
     block_service: &mut super::block::Service,
     vmos: &mut VmoTable,
     hw: &mut HwTable,
+    vms: &mut VmTable,
     mcfg: &[McfgEntry],
     owner: u64,
     memory: &mut Memory,
@@ -61,6 +63,9 @@ pub(super) fn dispatch(
             return Action::Return(hw::dispatch(number, process, owner, hw, mcfg, memory));
         }
         44..=45 => return time::dispatch(number, process),
+        52..=56 => {
+            return Action::Return(vm::dispatch(number, process, owner, vmos, vms, memory));
+        }
         _ => abi::NOT_SUPPORTED,
     };
     Action::Return(result)

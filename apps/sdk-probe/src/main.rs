@@ -8,11 +8,15 @@ mod exchange;
 mod heap;
 mod libc_probe;
 mod threads;
+mod vm_probe;
 mod vmo_ring;
 use rustic_sdk::process;
 rustic_sdk::entry!(run);
 
 fn run(handle: u64, role: u64, peer: u64) -> u64 {
+    if role == 2 {
+        return vm_probe::run_privileged();
+    }
     let Ok(endpoint) = exchange::run(handle, role, peer) else {
         return 1;
     };
@@ -23,7 +27,9 @@ fn run(handle: u64, role: u64, peer: u64) -> u64 {
         return 4;
     }
     if role == 0
-        && let Err(code) = threads::run().and_then(|()| libc_probe::run())
+        && let Err(code) = threads::run()
+            .and_then(|()| libc_probe::run())
+            .and_then(|()| vm_probe::run_unprivileged())
     {
         return code;
     }

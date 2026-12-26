@@ -369,6 +369,35 @@ impl VmoTable {
         (ranges, freed)
     }
 
+    /// Pins a VMO's physical frames for hardware EPT mapping (`M71`), enforcing owner
+    /// capability and `RIGHT_READ` (plus `RIGHT_WRITE` when `require_write` is set).
+    ///
+    /// Increments `mapping_refs` so frames remain allocated even if the caller closes
+    /// its VMO handle before destroying the VM. Must be paired with [`Self::unpin_frames_for_ept`].
+    pub fn pin_frames_for_ept(
+        &mut self,
+        owner: u64,
+        handle: u64,
+        require_write: bool,
+    ) -> Result<(u64, Vec<u64>), VmoError> {
+        let required = if require_write {
+            RIGHT_READ | RIGHT_WRITE
+        } else {
+            RIGHT_READ
+        };
+        let id = self.handles.resolve(owner, handle, required)?;
+        let slot = self.vmo_slot(id);
+        let vmo = self.vmos[slot].as_mut().expect("live VMO handle");
+        vmo.mapping_refs = vmo.mapping_refs.checked_add(1).ok_or(VmoError::Full)?;
+        Ok((id.0, vmo.frames.clone()))
+    }
+
+    /// Releases one EPT pin previously acquired by [`Self::pin_frames_for_ept`],
+    /// returning the VMO's physical frames for release when no handles or mappings remain.
+    pub fn unpin_frames_for_ept(&mut self, vmo_id_raw: u64) -> Option<Vec<u64>> {
+        self.release_mapping_ref(VmoId(vmo_id_raw))
+    }
+
     /// Live `(vmos, handles, mappings)` counts for leak assertions.
     pub fn live_counts(&self) -> (usize, usize, usize) {
         (self.live_vmos(), self.handles.count(), self.mappings.len())
@@ -544,5 +573,28 @@ mod tests {
         assert_eq!(table.live_counts(), (0, 0, 0));
         assert_eq!(table.owner_vmo_pages(1), 0);
         assert_eq!(table.owner_vmo_pages(2), 0);
+    }
+
+    #[test]
+    fn ept_pin_keeps_vmo_frames_alive_across_handle_close_until_unpin() {
+        let mut table = VmoTable::new();
+        let frames = vec![0x40_0000, 0x40_1000];
+        let h = table.create(7, frames.clone()).unwrap();
+        let ro = table.share(7, h, 8, RIGHT_READ).unwrap();
+
+        // Read-only handle cannot pin writable EPT pages, but can pin read-only.
+        assert_eq!(table.pin_frames_for_ept(8, ro, true), Err(VmoError::Denied));
+        let (vmo_id, pinned) = table.pin_frames_for_ept(7, h, true).unwrap();
+        assert_eq!(pinned, frames);
+
+        // Closing all handles keeps frames pinned until EPT releases its pin.
+        assert_eq!(table.close(7, h), Ok(None));
+        assert_eq!(table.close(8, ro), Ok(None));
+        assert_eq!(table.owner_vmo_pages(7), 2);
+
+        // Unpinning releases the backing frames and clears quota cleanly.
+        assert_eq!(table.unpin_frames_for_ept(vmo_id), Some(frames));
+        assert_eq!(table.live_counts(), (0, 0, 0));
+        assert_eq!(table.owner_vmo_pages(7), 0);
     }
 }

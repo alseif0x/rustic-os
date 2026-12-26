@@ -31,6 +31,7 @@ pub mod thread;
 pub mod time;
 #[forbid(unsafe_code)]
 pub mod vfs;
+pub mod vm;
 pub mod vmo;
 pub use error::Error;
 pub use rustic_abi as abi;
