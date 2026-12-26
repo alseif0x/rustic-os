@@ -23,7 +23,7 @@ use super::{
 pub const TOP_BAR_HEIGHT_DP: u32 = 32;
 pub const TOP_BAR_FLOAT_MARGIN_DP: u32 = 6;
 pub const TOP_BAR_FLOAT_RADIUS_DP: u32 = 12;
-pub const TOP_BAR_DOCK_SNAP_MARGIN_DP: u32 = 8;
+pub const TOP_BAR_DOCK_SNAP_MARGIN_DP: u32 = 2;
 pub const DOCK_HEIGHT_DP: u32 = 56;
 pub const DOCK_RADIUS_DP: u32 = 16;
 pub const DOCK_BOTTOM_MARGIN_DP: u32 = 8;
@@ -320,11 +320,13 @@ fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
     let title_x = overview.right() + gap;
     let max_tw = (left_lim - title_x - ws_w as i32 - gap * 2).max(0) as u32;
     let font_px = dp(13, s).min(bar.h.saturating_sub(6).max(8));
-    let (mw, _) =
-        desktop
-            .typography
-            .measure_text(FontFamily::Sans, font_px, active_app_title(desktop));
-    let title_w = mw.saturating_add(dp(4, s)).min(max_tw);
+    let (mw, _) = desktop.typography.measure_text_weighted(
+        FontFamily::Sans,
+        FontWeight::Bold,
+        font_px,
+        active_app_title(desktop),
+    );
+    let title_w = mw.saturating_add(dp(6, s)).min(max_tw);
     let title_rect = Rect::new(title_x, bar.y, title_w, bar.h);
     let ws_x = if title_w > 0 {
         title_rect.right() + gap + dp(4, s) as i32

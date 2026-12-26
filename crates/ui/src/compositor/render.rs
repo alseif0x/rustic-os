@@ -131,7 +131,7 @@ impl Desktop {
             return WindowCornerMode::Maximized;
         }
         let s = u32::from(self.scale_pct);
-        let top_thresh = (dp(TOP_BAR_HEIGHT_DP, s) + dp(8, s)) as i32;
+        let top_thresh = (dp(TOP_BAR_HEIGHT_DP, s) + dp(TOP_BAR_DOCK_SNAP_MARGIN_DP, s)) as i32;
         if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
             && !top_bar_is_hidden(self)
             && (win.flags & WIN_FLAG_OVERLAY) == 0

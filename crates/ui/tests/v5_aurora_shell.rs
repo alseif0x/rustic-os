@@ -98,8 +98,8 @@ fn adaptive_top_bar_floating_docked_fullscreen_and_explicit_modes() {
     let _ = desktop.toggle_maximize_window(w1).expect("restore");
     assert!(!desktop.top_bar_is_docked());
 
-    // 4. Moving w1 near top bar (y = 36 <= 32 + 8) docks Top Bar; moving down un-docks it.
-    desktop.move_window(w1, 140, 36).expect("move near top");
+    // 4. Moving w1 flush against top bar (y = 34 <= 32 + 2) docks Top Bar; moving down un-docks it.
+    desktop.move_window(w1, 140, 34).expect("move near top");
     assert!(desktop.top_bar_is_docked());
     desktop.move_window(w1, 140, 96).expect("move down");
     assert!(!desktop.top_bar_is_docked());
