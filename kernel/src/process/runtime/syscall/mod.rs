@@ -45,7 +45,7 @@ pub(super) fn dispatch(
         abi::REPORT => abi::QUOTA,
         4..=8 => return ipc::dispatch(number, process, broker, owner, memory),
         9..=14 => return block::dispatch(number, process, block_service, owner, memory),
-        21..=23 => return memory::dispatch(number, process, owner, vmos, memory),
+        21..=23 | 58 => return memory::dispatch(number, process, owner, vmos, memory),
         24..=29 => {
             return Action::Return(vmo::dispatch(
                 number,

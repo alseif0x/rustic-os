@@ -2,6 +2,7 @@
 //! Runtime ChaCha20-Poly1305 encrypted `RusticFS` vault backend (`/vault` backed by `/var/vault.rfsenc`).
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -123,6 +124,31 @@ impl VfsBackend for EncryptedVaultBackend {
     fn export_encrypted_image(&mut self) -> Result<Option<Vec<u8>>, VfsError> {
         self.inner.sync()?;
         Ok(Some(self.inner.inner().device().inner().to_bytes()))
+    }
+
+    fn lstat(&self, path: &str) -> Result<Stat, VfsError> {
+        self.inner.lstat(path)
+    }
+
+    fn symlink(&mut self, link_path: &str, target: &str, tick: u64) -> Result<Stat, VfsError> {
+        self.inner.symlink(link_path, target, tick)
+    }
+
+    fn readlink(&self, path: &str) -> Result<String, VfsError> {
+        self.inner.readlink(path)
+    }
+
+    fn hardlink(
+        &mut self,
+        existing_path: &str,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        self.inner.hardlink(existing_path, new_path, tick)
+    }
+
+    fn trim(&mut self) -> Result<u64, VfsError> {
+        self.inner.trim()
     }
 }
 

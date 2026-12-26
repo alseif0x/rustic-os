@@ -114,6 +114,7 @@ pub const OP_WRITE: u64 = 3;
 pub const OP_FLUSH: u64 = 4;
 pub const OP_EXIT: u64 = 6;
 pub const OP_ATTACH_VMO: u64 = 7;
+pub const OP_DISCARD: u64 = 8;
 
 /// Block IPC reply status codes (word 0 of reply payload, matching `virtio-blk-drv`/`nvme-drv`).
 pub const STATUS_OK: u64 = 0;
@@ -253,6 +254,10 @@ pub enum Request {
     AttachVmo {
         handle: u64,
     },
+    Discard {
+        sector: u64,
+        count: u64,
+    },
 }
 
 impl Request {
@@ -272,6 +277,7 @@ impl Request {
             Self::Flush => [OP_FLUSH, 0, 0, 0, 0, 0, 0, 0],
             Self::Exit => [OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
             Self::AttachVmo { handle } => [OP_ATTACH_VMO, handle, 0, 0, 0, 0, 0, 0],
+            Self::Discard { sector, count } => [OP_DISCARD, sector, count, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
     }
@@ -299,6 +305,13 @@ impl Request {
             OP_FLUSH => (Self::Flush, 1),
             OP_EXIT => (Self::Exit, 1),
             OP_ATTACH_VMO if words[1] != 0 => (Self::AttachVmo { handle: words[1] }, 2),
+            OP_DISCARD => (
+                Self::Discard {
+                    sector: words[1],
+                    count: words[2],
+                },
+                3,
+            ),
             _ => return Err(ProtocolError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {

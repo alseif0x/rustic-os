@@ -22,6 +22,7 @@ pub const STATUS_FAILED: u8 = 128;
 /// VirtIO 1.0 feature bits.
 pub const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 pub const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+pub const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 
 /// VirtIO 1.0 PCI Common Configuration register offsets (`VIRTIO_PCI_CAP_COMMON_CFG`).
@@ -55,6 +56,7 @@ pub const BLK_CFG_MIN_LEN: u32 = 0x08;
 pub const VIRTIO_BLK_T_IN: u32 = 0;
 pub const VIRTIO_BLK_T_OUT: u32 = 1;
 pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
+pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
 
 /// VirtIO Block completion status codes.
 pub const VIRTIO_BLK_S_OK: u8 = 0;
@@ -97,6 +99,7 @@ pub const OP_FLUSH: u64 = 4;
 pub const OP_CRASH_TEST: u64 = 5;
 pub const OP_EXIT: u64 = 6;
 pub const OP_ATTACH_VMO: u64 = 7;
+pub const OP_DISCARD: u64 = 8;
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -151,6 +154,10 @@ pub enum Request {
     AttachVmo {
         handle: u64,
     },
+    Discard {
+        sector: u64,
+        count: u64,
+    },
 }
 
 impl Request {
@@ -171,6 +178,7 @@ impl Request {
             Self::CrashTest => [OP_CRASH_TEST, 0, 0, 0, 0, 0, 0, 0],
             Self::Exit => [OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
             Self::AttachVmo { handle } => [OP_ATTACH_VMO, handle, 0, 0, 0, 0, 0, 0],
+            Self::Discard { sector, count } => [OP_DISCARD, sector, count, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
     }
@@ -199,6 +207,13 @@ impl Request {
             OP_CRASH_TEST => (Self::CrashTest, 1),
             OP_EXIT => (Self::Exit, 1),
             OP_ATTACH_VMO if words[1] != 0 => (Self::AttachVmo { handle: words[1] }, 2),
+            OP_DISCARD => (
+                Self::Discard {
+                    sector: words[1],
+                    count: words[2],
+                },
+                3,
+            ),
             _ => return Err(ProtocolError::Invalid),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -220,9 +235,13 @@ pub struct Reply {
 
 impl Reply {
     pub const fn ok() -> Self {
+        Self::ok_value(0)
+    }
+
+    pub const fn ok_value(w1: u64) -> Self {
         Self {
             status: STATUS_OK,
-            w1: 0,
+            w1,
             w2: 0,
             w3: 0,
             w4: 0,
@@ -284,7 +303,11 @@ pub const fn negotiate_features(
     if features & VIRTIO_BLK_F_FLUSH == 0 {
         return Err(FeatureError::MissingFlush);
     }
-    Ok((VIRTIO_BLK_F_FLUSH as u32, (VIRTIO_F_VERSION_1 >> 32) as u32))
+    let mut drv_lo = VIRTIO_BLK_F_FLUSH as u32;
+    if features & VIRTIO_BLK_F_DISCARD != 0 {
+        drv_lo |= VIRTIO_BLK_F_DISCARD as u32;
+    }
+    Ok((drv_lo, (VIRTIO_F_VERSION_1 >> 32) as u32))
 }
 
 /// Computes the byte offset of descriptor `index` inside page 0 of the DMA buffer.
@@ -378,6 +401,64 @@ pub fn build_flush_chain(dma_phys: u64) -> Result<[Descriptor; 2], ProtocolError
             next: 0,
         },
     ])
+}
+
+/// Encodes one 16-byte VirtIO `virtio_blk_discard_write_zeroes` segment (`sector`, `num_sectors`, `flags = 0`).
+pub const fn encode_discard_segment(sector: u64, num_sectors: u32) -> [u8; 16] {
+    let sec_b = sector.to_le_bytes();
+    let cnt_b = num_sectors.to_le_bytes();
+    [
+        sec_b[0], sec_b[1], sec_b[2], sec_b[3], sec_b[4], sec_b[5], sec_b[6], sec_b[7], cnt_b[0],
+        cnt_b[1], cnt_b[2], cnt_b[3], 0, 0, 0, 0,
+    ]
+}
+
+/// Builds the 3-descriptor VirtIO 1.1 `VIRTIO_BLK_T_DISCARD` chain (16-byte header -> 16-byte segment -> 1-byte status).
+pub fn build_discard_chain(dma_phys: u64) -> Result<[Descriptor; 3], ProtocolError> {
+    let header_phys = dma_phys
+        .checked_add(REQ_HEADER_OFFSET as u64)
+        .ok_or(ProtocolError::Overflow)?;
+    let data_phys = dma_phys
+        .checked_add(DATA_BUFFER_OFFSET as u64)
+        .ok_or(ProtocolError::Overflow)?;
+    let status_phys = dma_phys
+        .checked_add(REQ_STATUS_OFFSET as u64)
+        .ok_or(ProtocolError::Overflow)?;
+    Ok([
+        Descriptor {
+            addr: header_phys,
+            len: 16,
+            flags: VRING_DESC_F_NEXT,
+            next: 1,
+        },
+        Descriptor {
+            addr: data_phys,
+            len: 16,
+            flags: VRING_DESC_F_NEXT,
+            next: 2,
+        },
+        Descriptor {
+            addr: status_phys,
+            len: 1,
+            flags: VRING_DESC_F_WRITE,
+            next: 0,
+        },
+    ])
+}
+
+/// Validates sector discard bounds (`count > 0`, `sector + count <= total_sectors`).
+pub const fn validate_discard_bounds(
+    total_sectors: u64,
+    sector: u64,
+    count: u64,
+) -> Result<(), u64> {
+    if count == 0 {
+        return Err(STATUS_RANGE);
+    }
+    match sector.checked_add(count) {
+        Some(end) if end <= total_sectors => Ok(()),
+        _ => Err(STATUS_RANGE),
+    }
 }
 
 /// Validates and computes the BAR byte offset of queue 0's modern `NOTIFY_CFG` doorbell.
@@ -479,6 +560,10 @@ mod tests {
             Request::AttachVmo {
                 handle: 0x0200_0001,
             },
+            Request::Discard {
+                sector: 32,
+                count: 64,
+            },
         ];
         for req in requests {
             let wire = req.encode();
@@ -517,6 +602,10 @@ mod tests {
         assert_eq!(
             negotiate_features(VIRTIO_BLK_F_FLUSH as u32, 1),
             Ok((VIRTIO_BLK_F_FLUSH as u32, 1))
+        );
+        assert_eq!(
+            negotiate_features((VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD) as u32, 1),
+            Ok(((VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD) as u32, 1))
         );
         assert_eq!(
             negotiate_features((VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_RO) as u32, 1),
@@ -584,6 +673,22 @@ mod tests {
         assert_eq!(flush_chain[0].next, 1);
         assert_eq!(flush_chain[1].addr, dma_phys + REQ_STATUS_OFFSET as u64);
         assert_eq!(flush_chain[1].flags, VRING_DESC_F_WRITE);
+
+        let discard_chain = build_discard_chain(dma_phys).unwrap();
+        assert_eq!(discard_chain[0].len, 16);
+        assert_eq!(discard_chain[1].addr, dma_phys + DATA_BUFFER_OFFSET as u64);
+        assert_eq!(discard_chain[1].len, 16);
+        assert_eq!(discard_chain[1].flags, VRING_DESC_F_NEXT);
+        assert_eq!(discard_chain[2].addr, dma_phys + REQ_STATUS_OFFSET as u64);
+        assert_eq!(discard_chain[2].flags, VRING_DESC_F_WRITE);
+
+        let seg = encode_discard_segment(128, 32);
+        assert_eq!(&seg[0..8], &128u64.to_le_bytes());
+        assert_eq!(&seg[8..12], &32u32.to_le_bytes());
+        assert_eq!(&seg[12..16], &0u32.to_le_bytes());
+        assert_eq!(validate_discard_bounds(1024, 64, 32), Ok(()));
+        assert_eq!(validate_discard_bounds(1024, 64, 0), Err(STATUS_RANGE));
+        assert_eq!(validate_discard_bounds(1024, 1000, 32), Err(STATUS_RANGE));
 
         assert_eq!(
             notify_doorbell_offset(0x3000, 0x1000, 4, 0, 0x4000),

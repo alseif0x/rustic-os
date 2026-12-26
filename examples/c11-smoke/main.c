@@ -25,6 +25,11 @@ static void write_u64(uint64_t val) {
     rustic_console_write(buf, i);
 }
 
+static void *smoke_pthread_worker(void *arg) {
+    uintptr_t x = (uintptr_t)arg;
+    return (void *)(x * 3u + 1u);
+}
+
 int main(void) {
     /* 1. C11 malloc / calloc / realloc / free + string/memory routines */
     uint8_t *buf = (uint8_t *)calloc(1, 128);
@@ -69,28 +74,54 @@ int main(void) {
         write_str("C11_SMOKE fail=ro_mprotect\n");
         return 7;
     }
-    if (munmap(page, 4096) != 0) {
-        write_str("C11_SMOKE fail=munmap\n");
+    if (mprotect(page, 4096, PROT_READ | PROT_WRITE) != 0) {
+        write_str("C11_SMOKE fail=rw_mprotect\n");
         return 8;
     }
+    page[0] = 0x77;
+    page[4095] = 0x88;
+    if (page[0] != 0x77 || page[4095] != 0x88) {
+        write_str("C11_SMOKE fail=rw_mprotect_write\n");
+        return 9;
+    }
+    if (munmap(page, 4096) != 0) {
+        write_str("C11_SMOKE fail=munmap\n");
+        return 10;
+    }
 
-    /* 3. Futex-backed pthread_mutex_t */
+    /* 3. Futex-backed pthread_mutex_t + real Ring-3 pthread_create / pthread_join */
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     if (pthread_mutex_init(&mu, NULL) != 0) {
         write_str("C11_SMOKE fail=mutex_init\n");
-        return 9;
+        return 11;
     }
     if (pthread_mutex_lock(&mu) != 0) {
         write_str("C11_SMOKE fail=mutex_lock\n");
-        return 10;
+        return 12;
     }
     if (pthread_mutex_trylock(&mu) != EBUSY) {
         write_str("C11_SMOKE fail=mutex_trylock\n");
-        return 11;
+        return 13;
     }
     if (pthread_mutex_unlock(&mu) != 0 || pthread_mutex_destroy(&mu) != 0) {
         write_str("C11_SMOKE fail=mutex_unlock\n");
-        return 12;
+        return 14;
+    }
+
+    pthread_t worker = 0;
+    void *worker_ret = NULL;
+    if (pthread_create(&worker, NULL, smoke_pthread_worker, (void *)(uintptr_t)14u) != 0 ||
+        worker == 0) {
+        write_str("C11_SMOKE fail=pthread_create\n");
+        return 15;
+    }
+    if (pthread_join(worker, &worker_ret) != 0 || (uintptr_t)worker_ret != 43u) {
+        write_str("C11_SMOKE fail=pthread_join\n");
+        return 16;
+    }
+    if (pthread_join(worker, NULL) != EINVAL) {
+        write_str("C11_SMOKE fail=pthread_double_join\n");
+        return 17;
     }
 
     /* 4. Monotonic TSC clock_gettime */
@@ -98,17 +129,19 @@ int main(void) {
     struct timespec t1 = {0, 0};
     if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0 || clock_gettime(CLOCK_MONOTONIC, &t1) != 0) {
         write_str("C11_SMOKE fail=clock_gettime\n");
-        return 13;
+        return 18;
     }
     uint64_t ns0 = (uint64_t)t0.tv_sec * 1000000000ULL + (uint64_t)t0.tv_nsec;
     uint64_t ns1 = (uint64_t)t1.tv_sec * 1000000000ULL + (uint64_t)t1.tv_nsec;
     if (ns1 < ns0) {
         write_str("C11_SMOKE fail=clock_backwards\n");
-        return 14;
+        return 19;
     }
 
     write_str("C11_SMOKE ok=1 alloc=1 wx_enforced=1 mutex=1 strnlen=");
     write_u64((uint64_t)strnlen(msg, 64));
+    write_str(" mprotect_rw=1 pthread=");
+    write_u64((uint64_t)(uintptr_t)worker_ret);
     write_str(" clock_ns=");
     write_u64(ns1);
     write_str("\n");

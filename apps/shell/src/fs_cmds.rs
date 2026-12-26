@@ -45,6 +45,21 @@ pub trait ShellVfs {
         elf_path: &str,
         arg: Option<&[u8]>,
     ) -> Result<ExecVmoBundle, VfsError>;
+    fn lstat(&mut self, path: &str) -> Result<Stat, VfsError> {
+        self.stat(path)
+    }
+    fn symlink(&mut self, _link_path: &str, _target: &str) -> Result<u64, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn readlink(&mut self, _path: &str) -> Result<String, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn hardlink(&mut self, _existing_path: &str, _new_path: &str) -> Result<(u64, u32), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn trim(&mut self, _path: &str) -> Result<u64, VfsError> {
+        Err(VfsError::Unsupported)
+    }
 }
 
 /// Resolves an absolute or relative path against `cwd` and normalizes `.`, `..`, and `//`.
@@ -131,6 +146,10 @@ pub fn cmd_ls(
                     }
                     FileKind::File => {
                         let _ = writeln!(text, "{:<24} {}", entry.name, entry.size);
+                    }
+                    FileKind::Symlink => {
+                        let name = format!("{}@", entry.name);
+                        let _ = writeln!(text, "{name:<24} <symlink>");
                     }
                 }
             }
@@ -231,6 +250,7 @@ pub fn cmd_stat(
     let kind = match st.kind {
         FileKind::File => "file",
         FileKind::Directory => "dir",
+        FileKind::Symlink => "symlink",
     };
     let mut text = String::new();
     let _ = writeln!(text, "path: {target}");
@@ -370,6 +390,7 @@ pub fn cmd_snap(args: &[String], vfs: &mut impl ShellVfs, out: &mut Vec<u8>) -> 
                     let kind = match entry.file_kind {
                         FileKind::File => "file",
                         FileKind::Directory => "dir",
+                        FileKind::Symlink => "link",
                     };
                     let _ = writeln!(text, "{tag} {kind:<4} {}", entry.path);
                 }
@@ -383,4 +404,215 @@ pub fn cmd_snap(args: &[String], vfs: &mut impl ShellVfs, out: &mut Vec<u8>) -> 
     }
     out.extend_from_slice(text.as_bytes());
     Ok(())
+}
+
+pub fn cmd_ln(
+    cwd: &str,
+    args: &[String],
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let usage = "usage: ln [-s] <target> <link>";
+    require_vfs(vfs)?;
+    if args.len() == 3 && args[0] == "-s" {
+        let target = args[1].as_str();
+        let link = resolve_path(cwd, &args[2]).map_err(|e| format!("ln: {}: {e}", args[2]))?;
+        vfs.symlink(&link, target)
+            .map_err(|e| format!("ln: {link} -> {target}: {e}"))?;
+        let line = format!("symlink {link} -> {target}\n");
+        out.extend_from_slice(line.as_bytes());
+        return Ok(());
+    }
+    if args.len() == 2 && !args[0].starts_with('-') {
+        let existing = resolve_path(cwd, &args[0]).map_err(|e| format!("ln: {}: {e}", args[0]))?;
+        let link = resolve_path(cwd, &args[1]).map_err(|e| format!("ln: {}: {e}", args[1]))?;
+        let (ino, links) = vfs
+            .hardlink(&existing, &link)
+            .map_err(|e| format!("ln: {existing} -> {link}: {e}"))?;
+        let line = format!("hardlink {link} -> {existing} (ino={ino} links={links})\n");
+        out.extend_from_slice(line.as_bytes());
+        return Ok(());
+    }
+    Err(String::from(usage))
+}
+
+pub fn cmd_readlink(
+    cwd: &str,
+    args: &[String],
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(String::from("usage: readlink <path>"));
+    }
+    require_vfs(vfs)?;
+    let target = resolve_path(cwd, &args[0]).map_err(|e| format!("readlink: {}: {e}", args[0]))?;
+    let dest = vfs
+        .readlink(&target)
+        .map_err(|e| format!("readlink: {target}: {e}"))?;
+    let line = format!("{dest}\n");
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
+pub fn cmd_fstrim(
+    cwd: &str,
+    args: &[String],
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if args.len() > 1 {
+        return Err(String::from("usage: fstrim [path]"));
+    }
+    require_vfs(vfs)?;
+    let target = match args.first() {
+        Some(raw) => resolve_path(cwd, raw).map_err(|e| format!("fstrim: {raw}: {e}"))?,
+        None => String::from("/"),
+    };
+    let trimmed = vfs
+        .trim(&target)
+        .map_err(|e| format!("fstrim: {target}: {e}"))?;
+    let line = format!("trimmed_blocks={trimmed}\n");
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use alloc::vec;
+
+    struct LinkTrimMock {
+        symlinks: BTreeMap<String, String>,
+        hardlinks: Vec<(String, String)>,
+        trimmed_blocks: u64,
+    }
+
+    impl LinkTrimMock {
+        fn new(trimmed_blocks: u64) -> Self {
+            Self {
+                symlinks: BTreeMap::new(),
+                hardlinks: Vec::new(),
+                trimmed_blocks,
+            }
+        }
+    }
+
+    impl ShellVfs for LinkTrimMock {
+        fn available(&self) -> bool {
+            true
+        }
+        fn read_to_vec(&mut self, _path: &str) -> Result<Vec<u8>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn write_all(&mut self, _path: &str, _data: &[u8], _append: bool) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn stat(&mut self, _path: &str) -> Result<Stat, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn readdir(&mut self, _path: &str) -> Result<Vec<DirEntry>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn mkdir(&mut self, _path: &str) -> Result<u64, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn unlink(&mut self, _path: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn rmdir(&mut self, _path: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn rename(&mut self, _old: &str, _new: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn sync_path(&mut self, _path: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn statfs(&mut self, _path: &str) -> Result<FsStats, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_create(&mut self, _path: &str, _name: &str) -> Result<(u64, u64), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_list(&mut self, _path: &str) -> Result<Vec<SnapshotInfo>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_rollback(&mut self, _path: &str, _name: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_delete(&mut self, _path: &str, _name: &str) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn snap_diff(
+            &mut self,
+            _path: &str,
+            _from: Option<&str>,
+            _to: Option<&str>,
+        ) -> Result<Vec<DiffEntry>, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn prepare_exec_vmos(
+            &mut self,
+            _elf_path: &str,
+            _arg: Option<&[u8]>,
+        ) -> Result<ExecVmoBundle, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        fn symlink(&mut self, link_path: &str, target: &str) -> Result<u64, VfsError> {
+            self.symlinks
+                .insert(String::from(link_path), String::from(target));
+            Ok(42)
+        }
+        fn readlink(&mut self, path: &str) -> Result<String, VfsError> {
+            self.symlinks.get(path).cloned().ok_or(VfsError::InvalidArg)
+        }
+        fn hardlink(&mut self, existing: &str, new_path: &str) -> Result<(u64, u32), VfsError> {
+            self.hardlinks
+                .push((String::from(existing), String::from(new_path)));
+            Ok((7, 2))
+        }
+        fn trim(&mut self, _path: &str) -> Result<u64, VfsError> {
+            Ok(self.trimmed_blocks)
+        }
+    }
+
+    #[test]
+    fn ln_readlink_and_fstrim_commands_format_output_cleanly() {
+        let mut vfs = LinkTrimMock::new(1234);
+        let mut out = Vec::new();
+
+        // Hardlink
+        let args = vec![String::from("a.txt"), String::from("b.txt")];
+        cmd_ln("/work", &args, &mut vfs, &mut out).unwrap();
+        assert_eq!(
+            vfs.hardlinks,
+            vec![(String::from("/work/a.txt"), String::from("/work/b.txt"))]
+        );
+        assert!(String::from_utf8_lossy(&out).contains("hardlink /work/b.txt -> /work/a.txt"));
+
+        // Symlink preserves relative target string verbatim
+        out.clear();
+        let sym_args = vec![
+            String::from("-s"),
+            String::from("../etc/cfg"),
+            String::from("cfg.link"),
+        ];
+        cmd_ln("/work", &sym_args, &mut vfs, &mut out).unwrap();
+        assert_eq!(
+            vfs.symlinks.get("/work/cfg.link").map(String::as_str),
+            Some("../etc/cfg")
+        );
+
+        // readlink
+        out.clear();
+        cmd_readlink("/work", &[String::from("cfg.link")], &mut vfs, &mut out).unwrap();
+        assert_eq!(out, b"../etc/cfg\n");
+
+        // fstrim
+        out.clear();
+        cmd_fstrim("/", &[], &mut vfs, &mut out).unwrap();
+        assert_eq!(out, b"trimmed_blocks=1234\n");
+    }
 }

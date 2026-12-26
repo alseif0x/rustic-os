@@ -333,6 +333,30 @@ mod session {
             self.client_mut()?.stat(path)
         }
 
+        fn lstat(&mut self, path: &str) -> Result<Stat, VfsError> {
+            self.client_mut()?.lstat(path)
+        }
+
+        fn symlink(&mut self, link_path: &str, target: &str) -> Result<u64, VfsError> {
+            self.client_mut()?.symlink(link_path, target)
+        }
+
+        fn readlink(&mut self, path: &str) -> Result<String, VfsError> {
+            self.client_mut()?.readlink(path)
+        }
+
+        fn hardlink(
+            &mut self,
+            existing_path: &str,
+            new_path: &str,
+        ) -> Result<(u64, u32), VfsError> {
+            self.client_mut()?.hardlink(existing_path, new_path)
+        }
+
+        fn trim(&mut self, path: &str) -> Result<u64, VfsError> {
+            self.client_mut()?.trim(path)
+        }
+
         fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>, VfsError> {
             self.client_mut()?.readdir(path)
         }

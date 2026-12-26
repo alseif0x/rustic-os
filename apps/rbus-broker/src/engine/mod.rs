@@ -128,7 +128,8 @@ pub const fn map_vfs_error(err: VfsError) -> RBusError {
         | VfsError::NotEmpty
         | VfsError::CrossMount
         | VfsError::AlreadyExists
-        | VfsError::SnapshotExists => RBusError::Invalid,
+        | VfsError::SnapshotExists
+        | VfsError::Loop => RBusError::Invalid,
         VfsError::NoSpace | VfsError::QuotaExceeded | VfsError::Busy => RBusError::Full,
         VfsError::Unsupported => RBusError::Unsupported,
         VfsError::Io | VfsError::Corrupt | VfsError::Checksum | VfsError::BadHandle => {
@@ -1396,6 +1397,7 @@ const fn file_kind_str(kind: FileKind) -> &'static str {
     match kind {
         FileKind::File => "file",
         FileKind::Directory => "dir",
+        FileKind::Symlink => "symlink",
     }
 }
 

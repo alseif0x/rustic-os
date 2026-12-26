@@ -83,9 +83,10 @@ pub use posix::{
     POSIX_FD_BASE, PosixState, RusticDirent, RusticFile, RusticStat, S_IFDIR, S_IFMT, S_IFREG,
 };
 pub use pthread::{
-    PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, pthread_cond_t, pthread_mutex_t,
-    rustic_pthread_cond_broadcast, rustic_pthread_cond_destroy, rustic_pthread_cond_init,
-    rustic_pthread_cond_signal, rustic_pthread_cond_wait, rustic_pthread_mutex_destroy,
+    MAX_PTHREADS, PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, pthread_cond_t,
+    pthread_mutex_t, pthread_t, rustic_pthread_cond_broadcast, rustic_pthread_cond_destroy,
+    rustic_pthread_cond_init, rustic_pthread_cond_signal, rustic_pthread_cond_wait,
+    rustic_pthread_create, rustic_pthread_join, rustic_pthread_mutex_destroy,
     rustic_pthread_mutex_init, rustic_pthread_mutex_lock, rustic_pthread_mutex_trylock,
     rustic_pthread_mutex_unlock,
 };
@@ -280,6 +281,34 @@ pub(crate) mod c_abi {
         // SAFETY: Re-acquiring caller's mutex before returning timeout.
         let _ = unsafe { rustic_pthread_mutex_lock(mutex) };
         ETIMEDOUT
+    }
+
+    /// POSIX `pthread_create(thread, attr, start_routine, arg)` backed by Ring-3 kernel threads.
+    ///
+    /// # Safety
+    /// `thread` must point to writable `pthread_t` storage and `start_routine` must be valid.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_create(
+        thread: *mut pthread_t,
+        attr: *const c_void,
+        start_routine: Option<extern "C" fn(*mut c_void) -> *mut c_void>,
+        arg: *mut c_void,
+    ) -> c_int {
+        let Some(start) = start_routine else {
+            return EINVAL;
+        };
+        // SAFETY: Caller guarantees `thread` is writable and `start(arg)` is valid.
+        unsafe { rustic_pthread_create(thread, attr, start, arg) }
+    }
+
+    /// POSIX `pthread_join(thread, retval)` reclaiming the worker thread and returning its value.
+    ///
+    /// # Safety
+    /// If non-null, `retval` must point to writable `*mut c_void` storage.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pthread_join(thread: pthread_t, retval: *mut *mut c_void) -> c_int {
+        // SAFETY: Caller guarantees `retval` is null or valid writable storage.
+        unsafe { rustic_pthread_join(thread, retval) }
     }
 
     /// # Safety

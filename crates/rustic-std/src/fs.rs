@@ -31,7 +31,8 @@ pub const fn map_vfs_error(err: VfsError) -> Error {
         | VfsError::IsDirectory
         | VfsError::NotEmpty
         | VfsError::CrossMount
-        | VfsError::BadHandle => Error::new(ErrorKind::InvalidInput, "invalid path or argument"),
+        | VfsError::BadHandle
+        | VfsError::Loop => Error::new(ErrorKind::InvalidInput, "invalid path or argument"),
         VfsError::Io | VfsError::Corrupt | VfsError::Checksum => {
             Error::new(ErrorKind::Other, "i/o error")
         }

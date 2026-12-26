@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `VfsBackend` trait and adapters for `RusticFs` and `Fat32`.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -66,6 +67,36 @@ pub trait VfsBackend {
     /// Exports raw ciphertext container bytes for encrypted vault backends.
     fn export_encrypted_image(&mut self) -> Result<Option<Vec<u8>>, VfsError> {
         Ok(None)
+    }
+
+    /// Returns metadata for `path` without following a final symbolic link.
+    fn lstat(&self, path: &str) -> Result<Stat, VfsError> {
+        self.stat(path)
+    }
+
+    /// Creates a symbolic link at `link_path` pointing to `target`.
+    fn symlink(&mut self, _link_path: &str, _target: &str, _tick: u64) -> Result<Stat, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// Reads the raw UTF-8 target string stored in the symbolic link at `path`.
+    fn readlink(&self, _path: &str) -> Result<String, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// Creates a hard link at `new_path` referencing the existing non-directory at `existing_path`.
+    fn hardlink(
+        &mut self,
+        _existing_path: &str,
+        _new_path: &str,
+        _tick: u64,
+    ) -> Result<Stat, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// Scans free blocks and issues coalesced TRIM/DISCARD commands, returning blocks trimmed.
+    fn trim(&mut self) -> Result<u64, VfsError> {
+        Err(VfsError::Unsupported)
     }
 }
 
@@ -179,6 +210,31 @@ impl<D: BlockDevice> VfsBackend for RusticFsBackend<D> {
         to_snap: Option<&str>,
     ) -> Result<Vec<DiffEntry>, VfsError> {
         Ok(self.inner.snapshot_diff(from_snap, to_snap)?)
+    }
+
+    fn lstat(&self, path: &str) -> Result<Stat, VfsError> {
+        Ok(self.inner.lstat(path)?)
+    }
+
+    fn symlink(&mut self, link_path: &str, target: &str, tick: u64) -> Result<Stat, VfsError> {
+        Ok(self.inner.symlink(link_path, target, tick)?)
+    }
+
+    fn readlink(&self, path: &str) -> Result<String, VfsError> {
+        Ok(self.inner.readlink(path)?)
+    }
+
+    fn hardlink(
+        &mut self,
+        existing_path: &str,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        Ok(self.inner.hardlink(existing_path, new_path, tick)?)
+    }
+
+    fn trim(&mut self) -> Result<u64, VfsError> {
+        Ok(self.inner.trim()?)
     }
 }
 

@@ -99,6 +99,11 @@ pub enum VfsOp {
     VaultLock = 24,
     VaultStatus = 25,
     Unmount = 26,
+    Symlink = 27,
+    Readlink = 28,
+    Hardlink = 29,
+    Lstat = 30,
+    Trim = 31,
 }
 
 impl VfsOp {
@@ -131,6 +136,11 @@ impl VfsOp {
             24 => Some(Self::VaultLock),
             25 => Some(Self::VaultStatus),
             26 => Some(Self::Unmount),
+            27 => Some(Self::Symlink),
+            28 => Some(Self::Readlink),
+            29 => Some(Self::Hardlink),
+            30 => Some(Self::Lstat),
+            31 => Some(Self::Trim),
             _ => None,
         }
     }
@@ -301,6 +311,36 @@ pub enum RequestPayload {
         path_offset: u64,
         path_len: u64,
     },
+    Symlink {
+        link_offset: u64,
+        link_len: u64,
+        target_offset: u64,
+        target_len: u64,
+        tick: u64,
+    },
+    Readlink {
+        path_offset: u64,
+        path_len: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    Hardlink {
+        existing_offset: u64,
+        existing_len: u64,
+        new_offset: u64,
+        new_len: u64,
+        tick: u64,
+    },
+    Lstat {
+        path_offset: u64,
+        path_len: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    Trim {
+        path_offset: u64,
+        path_len: u64,
+    },
 }
 
 impl RequestPayload {
@@ -333,6 +373,11 @@ impl RequestPayload {
             Self::VaultLock { .. } => VfsOp::VaultLock,
             Self::VaultStatus => VfsOp::VaultStatus,
             Self::Unmount { .. } => VfsOp::Unmount,
+            Self::Symlink { .. } => VfsOp::Symlink,
+            Self::Readlink { .. } => VfsOp::Readlink,
+            Self::Hardlink { .. } => VfsOp::Hardlink,
+            Self::Lstat { .. } => VfsOp::Lstat,
+            Self::Trim { .. } => VfsOp::Trim,
         }
     }
 }
@@ -503,7 +548,45 @@ impl VfsRequest {
             RequestPayload::Unmount {
                 path_offset,
                 path_len,
+            }
+            | RequestPayload::Trim {
+                path_offset,
+                path_len,
             } => (0, path_offset, path_len, 0, 0, 0, 0),
+            RequestPayload::Symlink {
+                link_offset,
+                link_len,
+                target_offset,
+                target_len,
+                tick,
+            } => (0, link_offset, link_len, target_offset, target_len, tick, 0),
+            RequestPayload::Hardlink {
+                existing_offset,
+                existing_len,
+                new_offset,
+                new_len,
+                tick,
+            } => (
+                0,
+                existing_offset,
+                existing_len,
+                new_offset,
+                new_len,
+                tick,
+                0,
+            ),
+            RequestPayload::Readlink {
+                path_offset,
+                path_len,
+                out_offset,
+                out_capacity,
+            }
+            | RequestPayload::Lstat {
+                path_offset,
+                path_len,
+                out_offset,
+                out_capacity,
+            } => (0, path_offset, path_len, out_offset, out_capacity, 0, 0),
         };
         let header = (VFS_WIRE_VERSION as u64) | (op << 16) | ((flags as u64) << 32);
         [header, self.request_id, a0, a1, a2, a3, a4, a5]
@@ -818,6 +901,56 @@ impl VfsRequest {
                     false,
                 )
             }
+            VfsOp::Symlink => (
+                RequestPayload::Symlink {
+                    link_offset: words[2],
+                    link_len: words[3],
+                    target_offset: words[4],
+                    target_len: words[5],
+                    tick: words[6],
+                },
+                5,
+                false,
+            ),
+            VfsOp::Readlink => (
+                RequestPayload::Readlink {
+                    path_offset: words[2],
+                    path_len: words[3],
+                    out_offset: words[4],
+                    out_capacity: words[5],
+                },
+                4,
+                false,
+            ),
+            VfsOp::Hardlink => (
+                RequestPayload::Hardlink {
+                    existing_offset: words[2],
+                    existing_len: words[3],
+                    new_offset: words[4],
+                    new_len: words[5],
+                    tick: words[6],
+                },
+                5,
+                false,
+            ),
+            VfsOp::Lstat => (
+                RequestPayload::Lstat {
+                    path_offset: words[2],
+                    path_len: words[3],
+                    out_offset: words[4],
+                    out_capacity: words[5],
+                },
+                4,
+                false,
+            ),
+            VfsOp::Trim => (
+                RequestPayload::Trim {
+                    path_offset: words[2],
+                    path_len: words[3],
+                },
+                2,
+                false,
+            ),
         };
 
         if !allow_flags && flags != 0 {
@@ -1189,6 +1322,7 @@ const fn decode_file_kind(raw: u8) -> Result<FileKind, WireError> {
     match raw {
         1 => Ok(FileKind::File),
         2 => Ok(FileKind::Directory),
+        3 => Ok(FileKind::Symlink),
         _ => Err(WireError::InvalidValue),
     }
 }

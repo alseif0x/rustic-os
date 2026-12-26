@@ -83,6 +83,7 @@ fn pages_for_vmo_file(size: u64) -> Result<(u64, usize), VfsError> {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
+    use alloc::string::String;
     use alloc::vec::Vec;
     use rustic_abi::ipc as ipc_abi;
     use rustic_vfs::{
@@ -316,7 +317,7 @@ mod guest {
             Ok((dest_vmo, byte_len))
         }
 
-        /// Queries metadata for `path`.
+        /// Queries metadata for `path` (following symbolic links).
         pub fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
             let (path_offset, path_len) =
                 self.write_slot(INPUT_A_OFF, path, VfsError::InvalidPath)?;
@@ -328,6 +329,85 @@ mod guest {
             })?;
             let raw = read_out_slice(self.vmo_slice()?, written)?;
             decode_stat(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Queries metadata for `path` without following the final component if it is a symlink.
+        pub fn lstat(&mut self, path: &str) -> Result<Stat, VfsError> {
+            let (path_offset, path_len) =
+                self.write_slot(INPUT_A_OFF, path, VfsError::InvalidPath)?;
+            let (written, _) = self.rpc(RequestPayload::Lstat {
+                path_offset,
+                path_len,
+                out_offset: OUT_OFF as u64,
+                out_capacity: STAT_ENCODED_LEN as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_stat(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Creates a symbolic link at `link_path` pointing to `target`, returning its inode number.
+        pub fn symlink(&mut self, link_path: &str, target: &str) -> Result<u64, VfsError> {
+            let (link_offset, link_len) =
+                self.write_slot(INPUT_A_OFF, link_path, VfsError::InvalidPath)?;
+            let (target_offset, target_len) =
+                self.write_slot(INPUT_B_OFF, target, VfsError::InvalidPath)?;
+            let tick = runtime::clock();
+            let (ino, _) = self.rpc(RequestPayload::Symlink {
+                link_offset,
+                link_len,
+                target_offset,
+                target_len,
+                tick,
+            })?;
+            Ok(ino)
+        }
+
+        /// Reads the raw UTF-8 target string stored in the symbolic link at `path`.
+        pub fn readlink(&mut self, path: &str) -> Result<String, VfsError> {
+            let (path_offset, path_len) =
+                self.write_slot(INPUT_A_OFF, path, VfsError::InvalidPath)?;
+            let (written, _) = self.rpc(RequestPayload::Readlink {
+                path_offset,
+                path_len,
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            let text = core::str::from_utf8(raw).map_err(|_| VfsError::Io)?;
+            Ok(String::from(text))
+        }
+
+        /// Creates a hard link at `new_path` referencing `existing_path`, returning `(ino, links)`.
+        pub fn hardlink(
+            &mut self,
+            existing_path: &str,
+            new_path: &str,
+        ) -> Result<(u64, u32), VfsError> {
+            let (existing_offset, existing_len) =
+                self.write_slot(INPUT_A_OFF, existing_path, VfsError::InvalidPath)?;
+            let (new_offset, new_len) =
+                self.write_slot(INPUT_B_OFF, new_path, VfsError::InvalidPath)?;
+            let tick = runtime::clock();
+            let (ino, links) = self.rpc(RequestPayload::Hardlink {
+                existing_offset,
+                existing_len,
+                new_offset,
+                new_len,
+                tick,
+            })?;
+            let links_u32 = u32::try_from(links).map_err(|_| VfsError::Io)?;
+            Ok((ino, links_u32))
+        }
+
+        /// Issues TRIM/DISCARD for free blocks on the mount covering `path`, returning blocks trimmed.
+        pub fn trim(&mut self, path: &str) -> Result<u64, VfsError> {
+            let (path_offset, path_len) =
+                self.write_slot(INPUT_A_OFF, path, VfsError::InvalidPath)?;
+            let (trimmed, _) = self.rpc(RequestPayload::Trim {
+                path_offset,
+                path_len,
+            })?;
+            Ok(trimmed)
         }
 
         /// Lists directory entries at `path`.

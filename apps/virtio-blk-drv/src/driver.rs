@@ -24,11 +24,13 @@ use rustic_virtio_blk_drv::protocol::{
     COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, DATA_BUFFER_OFFSET,
     DESC_OFFSET, DMA_PAGES, Descriptor, FeatureError, MAX_PCI_SCAN_INDEX, QUEUE_SIZE,
     REQ_HEADER_OFFSET, REQ_STATUS_OFFSET, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
-    STATUS_FAILED, STATUS_FEATURES_OK, STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, USED_OFFSET,
-    VIRTIO_BLK_F_RO, VIRTIO_BLK_MODERN_DEVICE_ID, VIRTIO_BLK_S_SENTINEL, VIRTIO_BLK_T_FLUSH,
-    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT,
-    avail_ring_offset, build_flush_chain, build_rw_chain, check_completion, desc_offset,
-    negotiate_features, notify_doorbell_offset, used_ring_offset, validate_io_bounds,
+    STATUS_FAILED, STATUS_FEATURES_OK, STATUS_IO, STATUS_RESET, STATUS_TIMEOUT, STATUS_UNSUPPORTED,
+    USED_OFFSET, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_RO, VIRTIO_BLK_MODERN_DEVICE_ID,
+    VIRTIO_BLK_S_SENTINEL, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
+    VIRTIO_BLK_T_OUT, VIRTIO_VENDOR_ID, VRING_AVAIL_F_NO_INTERRUPT, avail_ring_offset,
+    build_discard_chain, build_flush_chain, build_rw_chain, check_completion, desc_offset,
+    encode_discard_segment, negotiate_features, notify_doorbell_offset, used_ring_offset,
+    validate_discard_bounds, validate_io_bounds,
 };
 
 const RESET_POLL_BUDGET: usize = 1_000_000;
@@ -52,6 +54,7 @@ pub struct VirtioBlkDriver {
     notify_doorbell: usize,
     dma: DmaBuffer,
     sectors: u64,
+    supports_discard: bool,
     avail_idx: u16,
     used_idx: u16,
 }
@@ -132,7 +135,7 @@ impl VirtioBlkDriver {
         let common_offset = common_cap.offset as usize;
         let device_offset = device_cap.offset as usize;
 
-        let init = (|| -> Result<Option<(DmaBuffer, usize, u64)>, DriverError> {
+        let init = (|| -> Result<Option<(DmaBuffer, usize, u64, bool)>, DriverError> {
             let common_bar = bars[common_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
             let device_bar = bars[device_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
             let notify_bar = bars[notify_bar_idx].as_ref().ok_or(DriverError::Protocol)?;
@@ -185,6 +188,8 @@ impl VirtioBlkDriver {
                 }
                 Err(_) => return Err(DriverError::Protocol),
             };
+
+            let supports_discard = (u64::from(drv_lo) & VIRTIO_BLK_F_DISCARD) != 0;
 
             common_bar
                 .write32(common_offset + COMMON_DRIVER_FEATURE_SELECT, 0)
@@ -302,11 +307,11 @@ impl VirtioBlkDriver {
                 return Err(DriverError::Protocol);
             }
 
-            Ok(Some((dma, notify_doorbell, sectors)))
+            Ok(Some((dma, notify_doorbell, sectors, supports_discard)))
         })();
 
         match init {
-            Ok(Some((dma, notify_doorbell, sectors))) => Ok(Some(Self {
+            Ok(Some((dma, notify_doorbell, sectors, supports_discard))) => Ok(Some(Self {
                 dev,
                 bars,
                 irq,
@@ -316,6 +321,7 @@ impl VirtioBlkDriver {
                 notify_doorbell,
                 dma,
                 sectors,
+                supports_discard,
                 avail_idx: 0,
                 used_idx: 0,
             })),
@@ -375,6 +381,38 @@ impl VirtioBlkDriver {
     pub fn flush(&mut self) -> Result<(), u64> {
         let chain = build_flush_chain(self.dma.phys()).map_err(|_| STATUS_IO)?;
         self.submit_request(VIRTIO_BLK_T_FLUSH, 0, &chain)
+    }
+
+    /// Issues VirtIO `VIRTIO_BLK_T_DISCARD` (`11`) when `VIRTIO_BLK_F_DISCARD` was negotiated,
+    /// or cleanly returns `Ok(0)` when the controller/hypervisor does not advertise discard.
+    pub fn discard(&mut self, sector: u64, count: u64) -> Result<u64, u64> {
+        validate_discard_bounds(self.sectors, sector, count)?;
+        if !self.supports_discard {
+            return Ok(0);
+        }
+        let chain = build_discard_chain(self.dma.phys()).map_err(|_| STATUS_IO)?;
+        let mut cur = sector;
+        let mut remaining = count;
+        let mut trimmed = 0u64;
+        while remaining > 0 {
+            let chunk = remaining.min(u64::from(u32::MAX)) as u32;
+            let seg = encode_discard_segment(cur, chunk);
+            self.dma.as_mut_slice()[DATA_BUFFER_OFFSET..DATA_BUFFER_OFFSET + 16]
+                .copy_from_slice(&seg);
+            match self.submit_request(VIRTIO_BLK_T_DISCARD, 0, &chain) {
+                Ok(()) => {
+                    trimmed = trimmed.saturating_add(u64::from(chunk));
+                    cur = cur.saturating_add(u64::from(chunk));
+                    remaining -= u64::from(chunk);
+                }
+                Err(STATUS_UNSUPPORTED) => {
+                    self.supports_discard = false;
+                    return Ok(trimmed);
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        Ok(trimmed)
     }
 
     pub fn shutdown(mut self) -> Result<(), DriverError> {

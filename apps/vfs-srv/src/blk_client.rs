@@ -15,6 +15,7 @@ pub const OP_WRITE: u64 = 3;
 pub const OP_FLUSH: u64 = 4;
 pub const OP_EXIT: u64 = 6;
 pub const OP_ATTACH_VMO: u64 = 7;
+pub const OP_DISCARD: u64 = 8;
 
 /// Wire reply status codes matching `apps/virtio-blk-drv/src/protocol.rs`.
 pub const STATUS_OK: u64 = 0;
@@ -48,6 +49,10 @@ pub enum BlkRequest {
     AttachVmo {
         handle: u64,
     },
+    Discard {
+        sector: u64,
+        count: u64,
+    },
 }
 
 impl BlkRequest {
@@ -68,6 +73,7 @@ impl BlkRequest {
             Self::Flush => [OP_FLUSH, 0, 0, 0, 0, 0, 0, 0],
             Self::Exit => [OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
             Self::AttachVmo { handle } => [OP_ATTACH_VMO, handle, 0, 0, 0, 0, 0, 0],
+            Self::Discard { sector, count } => [OP_DISCARD, sector, count, 0, 0, 0, 0, 0],
         };
         runtime::encode(words)
     }
@@ -96,6 +102,13 @@ impl BlkRequest {
             OP_FLUSH => (Self::Flush, 1),
             OP_EXIT => (Self::Exit, 1),
             OP_ATTACH_VMO if words[1] != 0 => (Self::AttachVmo { handle: words[1] }, 2),
+            OP_DISCARD => (
+                Self::Discard {
+                    sector: words[1],
+                    count: words[2],
+                },
+                3,
+            ),
             _ => return Err(Error::InvalidArg),
         };
         if words[trailing_start..].iter().any(|&w| w != 0) {
@@ -173,6 +186,30 @@ pub const fn block_to_sector_range(block: u64, block_count: u64) -> Result<(u64,
         Some(sector) => Ok((sector, SECTORS_PER_BLOCK)),
         None => Err(Error::Io),
     }
+}
+
+/// Converts a contiguous 4 KiB block run into `(start_sector, sector_count)` with bounds check.
+pub const fn block_range_to_sector_range(
+    start_block: u64,
+    block_count: u64,
+    total_blocks: u64,
+) -> Result<(u64, u64), Error> {
+    if block_count == 0 {
+        return Err(Error::InvalidArg);
+    }
+    let Some(end_block) = start_block.checked_add(block_count) else {
+        return Err(Error::Io);
+    };
+    if end_block > total_blocks {
+        return Err(Error::Io);
+    }
+    let Some(sector) = start_block.checked_mul(SECTORS_PER_BLOCK) else {
+        return Err(Error::Io);
+    };
+    let Some(sectors) = block_count.checked_mul(SECTORS_PER_BLOCK) else {
+        return Err(Error::Io);
+    };
+    Ok((sector, sectors))
 }
 
 /// Resolves `(lba_offset, block_count)` for a raw or UEFI GPT disk.
@@ -391,6 +428,20 @@ mod guest {
             let reply = self.rpc(BlkRequest::Flush)?;
             map_status(reply.status)
         }
+
+        fn discard(&mut self, start_block: u64, block_count: u64) -> Result<(), Error> {
+            if block_count == 0 {
+                return Ok(());
+            }
+            let (rel_sector, count) =
+                block_range_to_sector_range(start_block, block_count, self.block_count)?;
+            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
+            let reply = self.rpc(BlkRequest::Discard { sector, count })?;
+            match reply.status {
+                STATUS_OK | STATUS_UNSUPPORTED => Ok(()),
+                other => map_status(other),
+            }
+        }
     }
 
     impl Drop for IpcBlockClient {
@@ -436,6 +487,10 @@ mod tests {
             BlkRequest::Flush,
             BlkRequest::Exit,
             BlkRequest::AttachVmo { handle: 42 },
+            BlkRequest::Discard {
+                sector: 64,
+                count: 32,
+            },
         ];
         for req in requests {
             assert_eq!(BlkRequest::decode(&req.encode()), Ok(req));
@@ -500,6 +555,15 @@ mod tests {
         assert_eq!(block_to_sector_range(16_383, 16_384), Ok((131_064, 8)));
         assert_eq!(block_to_sector_range(16_384, 16_384), Err(Error::Io));
         assert_eq!(block_to_sector_range(u64::MAX, u64::MAX), Err(Error::Io));
+        assert_eq!(block_range_to_sector_range(10, 4, 16_384), Ok((80, 32)));
+        assert_eq!(
+            block_range_to_sector_range(10, 0, 16_384),
+            Err(Error::InvalidArg)
+        );
+        assert_eq!(
+            block_range_to_sector_range(16_380, 5, 16_384),
+            Err(Error::Io)
+        );
 
         assert_eq!(map_status(STATUS_OK), Ok(()));
         assert_eq!(map_status(STATUS_UNSUPPORTED), Err(Error::Unsupported));

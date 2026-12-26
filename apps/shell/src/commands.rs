@@ -504,6 +504,18 @@ fn execute_stage(
             fs_cmds::cmd_mv(&state.cwd, args, vfs)?;
             Ok(false)
         }
+        "ln" => {
+            fs_cmds::cmd_ln(&state.cwd, args, vfs, out)?;
+            Ok(false)
+        }
+        "readlink" => {
+            fs_cmds::cmd_readlink(&state.cwd, args, vfs, out)?;
+            Ok(false)
+        }
+        "fstrim" => {
+            fs_cmds::cmd_fstrim(&state.cwd, args, vfs, out)?;
+            Ok(false)
+        }
         "stat" => {
             fs_cmds::cmd_stat(&state.cwd, args, vfs, out)?;
             Ok(false)

@@ -35,6 +35,7 @@ pub const TAG_EXTENT: u8 = 3;
 pub enum FileKind {
     File = 1,
     Directory = 2,
+    Symlink = 3,
 }
 
 impl FileKind {
@@ -42,6 +43,7 @@ impl FileKind {
         match b {
             1 => Ok(Self::File),
             2 => Ok(Self::Directory),
+            3 => Ok(Self::Symlink),
             _ => Err(Error::Corrupt),
         }
     }
@@ -251,7 +253,7 @@ pub(crate) enum Node {
 }
 
 impl Node {
-    fn level(&self) -> u8 {
+    pub(crate) fn level(&self) -> u8 {
         match self {
             Self::Leaf { .. } => 0,
             Self::Internal { level, .. } => *level,
@@ -1771,9 +1773,4 @@ pub(crate) fn verify_node_bounds<D: BlockDevice>(
         }
     }
     Ok(node)
-}
-
-/// Helper to return a node's level during `fsck`.
-pub(crate) fn node_level(node: &Node) -> u8 {
-    node.level()
 }

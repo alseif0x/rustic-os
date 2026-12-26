@@ -22,12 +22,20 @@ pub trait BlockDevice {
 
     /// Persists all previously written blocks before subsequent writes are ordered after them.
     fn flush(&mut self) -> Result<(), Error>;
+
+    /// Advises the storage backend that `block_count` contiguous 4 KiB blocks starting at
+    /// `start_block` are unallocated and may be discarded (TRIM / Deallocate).
+    fn discard(&mut self, _start_block: u64, _block_count: u64) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// Pure in-memory 4 KiB block device suitable for `no_std` environments, VFS tests, and corruption injection.
 #[derive(Clone, Debug)]
 pub struct MemoryBlockDevice {
     blocks: Vec<[u8; BLOCK_SIZE]>,
+    discarded_blocks: u64,
+    discard_calls: u64,
 }
 
 impl MemoryBlockDevice {
@@ -35,7 +43,19 @@ impl MemoryBlockDevice {
     pub fn new(blocks: usize) -> Self {
         Self {
             blocks: vec![[0u8; BLOCK_SIZE]; blocks],
+            discarded_blocks: 0,
+            discard_calls: 0,
         }
+    }
+
+    /// Returns total 4 KiB blocks discarded via [`BlockDevice::discard`].
+    pub const fn discarded_blocks(&self) -> u64 {
+        self.discarded_blocks
+    }
+
+    /// Returns total [`BlockDevice::discard`] calls with non-zero block count.
+    pub const fn discard_calls(&self) -> u64 {
+        self.discard_calls
     }
 
     /// Returns the number of 4 KiB blocks in this device.
@@ -79,7 +99,11 @@ impl MemoryBlockDevice {
             return Err(Error::InvalidArg);
         }
         let blocks = chunks.to_vec();
-        Ok(Self { blocks })
+        Ok(Self {
+            blocks,
+            discarded_blocks: 0,
+            discard_calls: 0,
+        })
     }
 }
 
@@ -103,6 +127,24 @@ impl BlockDevice for MemoryBlockDevice {
     }
 
     fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn discard(&mut self, start_block: u64, block_count: u64) -> Result<(), Error> {
+        if block_count == 0 {
+            return Ok(());
+        }
+        let end_block = start_block.checked_add(block_count).ok_or(Error::Io)?;
+        if end_block > self.block_count() {
+            return Err(Error::Io);
+        }
+        let start = usize::try_from(start_block).map_err(|_| Error::Io)?;
+        let end = usize::try_from(end_block).map_err(|_| Error::Io)?;
+        for blk in &mut self.blocks[start..end] {
+            blk.fill(0);
+        }
+        self.discarded_blocks = self.discarded_blocks.saturating_add(block_count);
+        self.discard_calls = self.discard_calls.saturating_add(1);
         Ok(())
     }
 }
