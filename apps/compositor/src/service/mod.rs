@@ -2,6 +2,7 @@
 //! Pure `#![no_std]` compositor service state machine and Ring-3 IPC event loop.
 
 mod a11y_display;
+mod scene_v5;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -27,10 +28,10 @@ pub const MAX_EVENTS_PER_WINDOW: usize = 32;
 pub const MAX_CLOSED_EVENT_WINDOWS: usize = 16;
 /// Maximum queued taskbar launcher app requests retained until polled by `supervisor`.
 pub const MAX_LAUNCH_QUEUE: usize = 16;
-/// Maximum composited desktop width (supports FullHD `1920x1080` / `1920x1200` displays).
-pub const MAX_DESKTOP_WIDTH: u32 = 1920;
-/// Maximum composited desktop height (supports FullHD `1920x1080` / `1920x1200` displays).
-pub const MAX_DESKTOP_HEIGHT: u32 = 1200;
+/// Maximum composited desktop width (supports up to 4K UHD `3840x2160` displays).
+pub const MAX_DESKTOP_WIDTH: u32 = 3840;
+/// Maximum composited desktop height (supports up to 4K UHD `3840x2160` displays).
+pub const MAX_DESKTOP_HEIGHT: u32 = 2160;
 
 /// Output framebuffer sink for composited dirty rectangles.
 ///
@@ -111,6 +112,7 @@ pub struct CompositorService<S: BlitSink> {
     events_received: u64,
     events: BTreeMap<WindowId, VecDeque<ActionEvent>>,
     window_owners: BTreeMap<WindowId, u64>,
+    window_flags: BTreeMap<WindowId, u8>,
     closed_events: BTreeMap<WindowId, (u64, VecDeque<ActionEvent>)>,
     launch_queue: VecDeque<String>,
     abs_x: u16,
@@ -118,6 +120,7 @@ pub struct CompositorService<S: BlitSink> {
     abs_pending: bool,
     row_u32: Vec<u32>,
     row_bytes: Vec<u8>,
+    scene_v5: scene_v5::SceneV5State,
 }
 
 impl<S: BlitSink> CompositorService<S> {
@@ -132,6 +135,7 @@ impl<S: BlitSink> CompositorService<S> {
             events_received: 0,
             events: BTreeMap::new(),
             window_owners: BTreeMap::new(),
+            window_flags: BTreeMap::new(),
             closed_events: BTreeMap::new(),
             launch_queue: VecDeque::new(),
             abs_x: 0,
@@ -139,6 +143,7 @@ impl<S: BlitSink> CompositorService<S> {
             abs_pending: false,
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
+            scene_v5: scene_v5::SceneV5State::new(),
         };
         service.render_and_blit();
         service
@@ -174,6 +179,7 @@ impl<S: BlitSink> CompositorService<S> {
                 }
                 DesktopOutcome::WindowClosed(win_id) => {
                     self.events.remove(&win_id);
+                    self.window_flags.remove(&win_id);
                     if !self.closed_events.contains_key(&win_id) {
                         let owner_pid = self.window_owners.remove(&win_id).unwrap_or(0);
                         self.record_closed_event(
@@ -278,6 +284,11 @@ impl<S: BlitSink> CompositorService<S> {
     /// Borrows the output [`BlitSink`] (primarily for host unit tests).
     pub fn sink(&self) -> &S {
         &self.sink
+    }
+
+    /// Returns the window creation flags recorded for `window_id` (or `0` when absent).
+    pub fn window_flags(&self, window_id: WindowId) -> u8 {
+        self.window_flags.get(&window_id).copied().unwrap_or(0)
     }
 
     /// Number of dirty-rect blit passes pushed to the hardware GOP or VirtIO-GPU framebuffer.
@@ -400,7 +411,8 @@ impl<S: BlitSink> CompositorService<S> {
                 title_offset,
                 title_len,
                 bounds,
-            } => self.handle_open_window(owner_pid, title_offset, title_len, bounds, vmo),
+                flags,
+            } => self.handle_open_window(owner_pid, title_offset, title_len, bounds, flags, vmo),
             Request::ActivateWindow { window_id } => {
                 match self.desktop.activate_window(window_id) {
                     Ok(()) => {
@@ -427,6 +439,7 @@ impl<S: BlitSink> CompositorService<S> {
                         self.events.remove(&window_id);
                         self.closed_events.remove(&window_id);
                         self.window_owners.remove(&window_id);
+                        self.window_flags.remove(&window_id);
                         self.render_and_blit();
                         Reply::ok()
                     }
@@ -755,6 +768,7 @@ impl<S: BlitSink> CompositorService<S> {
         title_offset: u64,
         title_len: u64,
         bounds: Rect,
+        flags: u8,
         vmo: Option<&mut [u8]>,
     ) -> Reply {
         if bounds.w > MAX_DESKTOP_WIDTH || bounds.h > MAX_DESKTOP_HEIGHT {
@@ -779,9 +793,16 @@ impl<S: BlitSink> CompositorService<S> {
             String::from(text)
         };
 
-        match self.desktop.open_window(owner_pid, title, bounds) {
+        match self.desktop.open_window_with_flags(
+            owner_pid, title, bounds.x, bounds.y, bounds.w, bounds.h, flags,
+        ) {
             Ok(id) => {
                 self.window_owners.insert(id, owner_pid);
+                if flags != 0 {
+                    self.window_flags.insert(id, flags);
+                } else {
+                    self.window_flags.remove(&id);
+                }
                 self.closed_events.remove(&id);
                 self.render_and_blit();
                 Reply::window_opened(id)
@@ -926,6 +947,10 @@ impl<S: BlitSink> CompositorService<S> {
                     }
                     SceneCmd::Image { x, y, w, h, argb } => {
                         surface.blit_argb_slice(x, y, w, h, &argb, None);
+                    }
+                    other => {
+                        let rep = self.scene_v5.rasterize_cmd(&mut surface, other);
+                        replaced_chars = replaced_chars.saturating_add(rep);
                     }
                 }
             }

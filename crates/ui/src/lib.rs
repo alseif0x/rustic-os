@@ -7,24 +7,47 @@
 
 extern crate alloc;
 
+pub mod anim;
+pub mod blur;
 pub mod color;
 pub mod compositor;
+pub mod draw;
 pub mod font;
 pub mod glyph_atlas;
+pub mod gradient;
 pub mod hid_report;
+pub mod icons;
 pub mod input;
 pub mod png_enc;
 pub mod ps2;
 pub mod semantic;
+pub mod shadow;
 pub mod surface;
 pub mod ttf;
 
-pub use color::{Color, PixelFormat};
+pub use anim::{
+    DEFAULT_SPRING_OMEGA_Q16, Q16_ONE, Spring1D, Tween, ease_in_out_cubic, ease_out_cubic,
+    ease_out_quad, lerp_q16,
+};
+pub use blur::{
+    CachedBlurWallpaper, adaptive_blur_scale, box_blur_rgba_2pass, frosted_glass_panel,
+};
+pub use color::{Color, PixelFormat, blend_argb_over_opaque};
+pub use compositor::damage_render::{
+    CursorSaveUnder, blit_surface_clipped, damage_union, rect_intersects_damage,
+};
 pub use compositor::{
     ActionEvent, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem, DesktopNotification,
     DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS,
     MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PowerStatus, SYSTEM_TRAY_BUTTONS, ThemeMode,
-    TrayButton, UiError, WORKSPACE_COUNT, Window, WindowChrome, WindowSnap, WindowSummary,
+    TrayButton, UiError, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS,
+    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window, WindowChrome, WindowFlags,
+    WindowSnap, WindowSummary,
+};
+pub use draw::{
+    blit_rounded, draw_line_aa, fill_circle, fill_hexagon, fill_rounded_rect,
+    fill_rounded_rect_clipped, fill_rounded_rect_corners, stroke_rounded_rect,
+    stroke_rounded_rect_corners,
 };
 pub use font::{
     GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, draw_text_aa, lookup_glyph,
@@ -32,7 +55,15 @@ pub use font::{
 };
 pub use glyph_atlas::{
     AtlasStats, DEFAULT_ATLAS_CAPACITY, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, FontFamily,
-    GlyphAtlas, TypographyEngine, scaled_px_size,
+    FontWeight, GlyphAtlas, TypographyEngine, scaled_px_size,
+};
+pub use gradient::{
+    GradientDir, GradientStop, LinearGradient, RadialGradient, WallpaperPreset, blend_radial_glow,
+    fill_linear_gradient, fill_radial_gradient, render_wallpaper,
+};
+pub use icons::{
+    CursorShape, DEFAULT_ICON_ATLAS_CAPACITY, IconAtlas, IconId, MAX_ICON_SIZE_PX,
+    MIN_ICON_SIZE_PX, cursor_bounds, draw_cursor_aa, rasterize_icon,
 };
 pub use input::{
     ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, DeadKey, EV_ABS,
@@ -43,5 +74,6 @@ pub use input::{
 pub use png_enc::{encode_rgb_png, encode_surface_png};
 pub use ps2::{Ps2Decoder, Ps2MouseDecoder, Ps2MousePacket};
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
+pub use shadow::{ShadowCache, ShadowElevation, draw_drop_shadow};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};
 pub use ttf::{RasterizedGlyph, TtfError, TtfFont, build_demo_sfnt_font, draw_ttf_text};

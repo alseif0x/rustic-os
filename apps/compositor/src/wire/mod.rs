@@ -3,7 +3,9 @@
 //! for `apps/compositor` (`rustic-compositor`).
 
 pub mod ext;
+pub mod v5_scene;
 pub use ext::*;
+pub use v5_scene::*;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -110,51 +112,6 @@ pub fn validate_vmo_range(offset: u64, len: u64, vmo_len: usize) -> Result<(usiz
     Ok((start, count))
 }
 
-/// One client-supplied draw command carried in `UI_OP_SET_SCENE`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SceneCmd {
-    FillRect {
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-        color: u32,
-    },
-    Border {
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-        color: u32,
-    },
-    Text {
-        x: i32,
-        y: i32,
-        color: u32,
-        text: String,
-    },
-    TextScaled {
-        x: i32,
-        y: i32,
-        color: u32,
-        scale: u8,
-        text: String,
-    },
-    TextMono {
-        x: i32,
-        y: i32,
-        color: u32,
-        text: String,
-    },
-    Image {
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-        argb: Vec<u32>,
-    },
-}
-
 /// Decoded 64-byte IPC request to `compositor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -168,6 +125,7 @@ pub enum Request {
         title_offset: u64,
         title_len: u64,
         bounds: Rect,
+        flags: u8,
     },
     ActivateWindow {
         window_id: WindowId,
@@ -279,6 +237,7 @@ impl Request {
                 title_offset,
                 title_len,
                 bounds,
+                flags,
             } => [
                 UI_OP_OPEN_WINDOW,
                 owner_pid,
@@ -286,7 +245,7 @@ impl Request {
                 title_len,
                 pack_i32_pair(bounds.x, bounds.y),
                 pack_u32_pair(bounds.w, bounds.h),
-                0,
+                u64::from(flags),
                 0,
             ],
             Self::ActivateWindow { window_id } => [
@@ -487,14 +446,16 @@ impl Request {
             UI_OP_OPEN_WINDOW => {
                 let (x, y) = unpack_i32_pair(words[4]);
                 let (w, h) = unpack_u32_pair(words[5]);
+                let flags = u8::try_from(words[6]).map_err(|_| WireError::Invalid)?;
                 (
                     Self::OpenWindow {
                         owner_pid: words[1],
                         title_offset: words[2],
                         title_len: words[3],
                         bounds: Rect::new(x, y, w, h),
+                        flags,
                     },
-                    6,
+                    7,
                 )
             }
             UI_OP_ACTIVATE_WINDOW => {
@@ -1173,6 +1134,7 @@ pub fn encode_scene(nodes: &[SemanticNode], cmds: &[SceneCmd]) -> Result<Vec<u8>
                     out.extend_from_slice(&px.to_le_bytes());
                 }
             }
+            other => encode_v5_cmd(&mut out, other)?,
         }
     }
     Ok(out)
@@ -1251,7 +1213,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<(Vec<SemanticNode>, Vec<SceneCmd>), 
                 }
                 SceneCmd::Image { x, y, w, h, argb }
             }
-            _ => return Err(UI_STATUS_INVALID),
+            other => decode_v5_cmd(other, &mut r)?,
         };
         cmds.push(cmd);
     }

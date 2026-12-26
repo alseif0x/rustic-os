@@ -10,7 +10,6 @@ use crate::input::{
     KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, MouseButton, translate_key,
 };
 use crate::semantic::{NodeId, Role, SemanticTree};
-use crate::surface::Rect;
 
 use super::*;
 
@@ -215,10 +214,13 @@ impl Desktop {
                             && w.workspace == self.active_workspace
                             && w.bounds.contains_point(px, py)
                     })
-                    .map(|w| (w.id, w.bounds));
+                    .map(|w| (w.id, w.bounds, w.flags, w.client_rect()));
 
-                if let Some((win_id, win_bounds)) = hit {
-                    if WindowChrome::close_button_rect(win_bounds).contains_point(px, py) {
+                if let Some((win_id, win_bounds, win_flags, win_client)) = hit {
+                    let frameless = (win_flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0;
+                    if !frameless
+                        && WindowChrome::close_button_rect(win_bounds).contains_point(px, py)
+                    {
                         if self.close_window(win_id).is_ok() {
                             outcomes.push(DesktopOutcome::Action(ActionEvent {
                                 window_id: win_id,
@@ -228,7 +230,8 @@ impl Desktop {
                             }));
                             outcomes.push(DesktopOutcome::WindowClosed(win_id));
                         }
-                    } else if WindowChrome::maximize_button_rect(win_bounds).contains_point(px, py)
+                    } else if !frameless
+                        && WindowChrome::maximize_button_rect(win_bounds).contains_point(px, py)
                     {
                         if let Ok(bounds) = self.toggle_maximize_window(win_id) {
                             let client = WindowChrome::client_rect(bounds);
@@ -244,10 +247,13 @@ impl Desktop {
                                 arg: format!("{}x{}", client.w, client.h),
                             }));
                         }
-                    } else if WindowChrome::minimize_button_rect(win_bounds).contains_point(px, py)
+                    } else if !frameless
+                        && WindowChrome::minimize_button_rect(win_bounds).contains_point(px, py)
                     {
                         let _ = self.minimize_window(win_id);
-                    } else if WindowChrome::resize_handle_rect(win_bounds).contains_point(px, py) {
+                    } else if !frameless
+                        && WindowChrome::resize_handle_rect(win_bounds).contains_point(px, py)
+                    {
                         if self.activate_window(win_id).is_ok() {
                             self.drag = Some(DragMode::Resize {
                                 id: win_id,
@@ -258,7 +264,9 @@ impl Desktop {
                             });
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
-                    } else if WindowChrome::title_bar_rect(win_bounds).contains_point(px, py) {
+                    } else if !frameless
+                        && WindowChrome::title_bar_rect(win_bounds).contains_point(px, py)
+                    {
                         if self.activate_window(win_id).is_ok() {
                             self.drag = Some(DragMode::Move {
                                 id: win_id,
@@ -273,10 +281,9 @@ impl Desktop {
                         if self.activate_window(win_id).is_ok() && !was_active {
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
-                        let client = WindowChrome::client_rect(win_bounds);
-                        if client.contains_point(px, py) {
-                            let cx = px.saturating_sub(client.x);
-                            let cy = py.saturating_sub(client.y);
+                        if win_client.contains_point(px, py) {
+                            let cx = px.saturating_sub(win_client.x);
+                            let cy = py.saturating_sub(win_client.y);
                             let hit_node = self
                                 .window(win_id)
                                 .and_then(|w| hit_test_node(&w.tree, cx, cy));
@@ -353,7 +360,7 @@ impl Desktop {
                         id, origin_bounds, ..
                     }) => {
                         if let Some(snap) = preview {
-                            self.damage.mark_dirty(self.surface.bounds());
+                            self.mark_full_dirty();
                             if let Some(win) = self.windows.iter_mut().find(|w| w.id == id)
                                 && win.restore_bounds.is_none()
                             {
@@ -392,7 +399,7 @@ impl Desktop {
                         active: true,
                         ..
                     }) => {
-                        self.damage.mark_dirty(self.surface.bounds());
+                        self.mark_full_dirty();
                         let (px, py) = (self.pointer.x, self.pointer.y);
                         let target_id = self
                             .windows
@@ -419,7 +426,7 @@ impl Desktop {
                     }
                     _ => {
                         if preview.is_some() {
-                            self.damage.mark_dirty(self.surface.bounds());
+                            self.mark_full_dirty();
                         }
                     }
                 }
@@ -448,13 +455,12 @@ impl Desktop {
                             && w.workspace == self.active_workspace
                             && w.bounds.contains_point(px, py)
                     })
-                    .map(|w| (w.id, w.bounds));
-                if let Some((win_id, win_bounds)) = hit {
+                    .map(|w| (w.id, w.client_rect()));
+                if let Some((win_id, client)) = hit {
                     let was_active = self.active_window_id() == Some(win_id);
                     if self.activate_window(win_id).is_ok() && !was_active {
                         outcomes.push(DesktopOutcome::WindowActivated(win_id));
                     }
-                    let client = WindowChrome::client_rect(win_bounds);
                     if client.contains_point(px, py) {
                         let cx = px.saturating_sub(client.x);
                         let cy = py.saturating_sub(client.y);
@@ -495,7 +501,7 @@ impl Desktop {
                     KEY_LEFTALT => {
                         self.modifiers.alt = pressed;
                         if !pressed && self.alt_tab.take().is_some() {
-                            self.damage.mark_dirty(self.surface.bounds());
+                            self.mark_full_dirty();
                         }
                         return outcomes;
                     }
@@ -531,7 +537,7 @@ impl Desktop {
                         {
                             outcomes.push(DesktopOutcome::WindowActivated(orig));
                         }
-                        self.damage.mark_dirty(self.surface.bounds());
+                        self.mark_full_dirty();
                         return outcomes;
                     }
                 }
@@ -990,13 +996,13 @@ impl Desktop {
     }
 
     fn update_pointer_pos(&mut self, px: i32, py: i32, outcomes: &mut Vec<DesktopOutcome>) {
-        if let Some(prev) = self.cursor_prev_rect {
-            self.mark_clamped_dirty(prev);
-        }
+        let moved = !self.pointer.visible || self.pointer.x != px || self.pointer.y != py;
         self.pointer.x = px;
         self.pointer.y = py;
         self.pointer.visible = true;
-        self.mark_clamped_dirty(Rect::new(px, py, CURSOR_W, CURSOR_H));
+        if moved {
+            self.cursor_only_dirty = true;
+        }
         if let Some(menu) = self.context_menu {
             self.mark_clamped_dirty(menu.rect);
         }
@@ -1032,7 +1038,7 @@ impl Desktop {
                 );
                 if next_preview != self.snap_preview {
                     self.snap_preview = next_preview;
-                    self.damage.mark_dirty(self.surface.bounds());
+                    self.mark_full_dirty();
                 }
             }
             Some(DragMode::Resize {
@@ -1100,7 +1106,7 @@ impl Desktop {
                         start_py,
                         active: true,
                     });
-                    self.damage.mark_dirty(self.surface.bounds());
+                    self.mark_full_dirty();
                 }
             }
             None => {}

@@ -1021,6 +1021,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 param("y", ParamType::U64, true, "Desktop Y origin in pixels"),
                 param("w", ParamType::U64, true, "Window width in pixels"),
                 param("h", ParamType::U64, true, "Window height in pixels"),
+                param(
+                    "flags",
+                    ParamType::U64,
+                    false,
+                    "Optional window flags bitmask (0..=255)",
+                ),
             ],
         },
         ActionDesc {

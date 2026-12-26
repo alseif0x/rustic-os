@@ -267,6 +267,77 @@ impl PowerStatus {
 /// Maximum simultaneous windows managed by a [`Desktop`].
 pub const MAX_WINDOWS: usize = 16;
 
+/// Window style/placement bitflag: omit window title bar and border chrome.
+pub const WIN_FLAG_FRAMELESS: u8 = 1 << 0;
+/// Window style/placement bitflag: occupy the full desktop `(0, 0, width, height)`.
+pub const WIN_FLAG_FULLSCREEN: u8 = 1 << 1;
+/// Window style/placement bitflag: floating desktop overlay (Spotlight, drawers, HUDs).
+pub const WIN_FLAG_OVERLAY: u8 = 1 << 2;
+/// Window style/placement bitflag: automatically center `(x, y)` on the desktop at open time.
+pub const WIN_FLAG_CENTERED: u8 = 1 << 3;
+/// Window style/placement bitflag: keep pinned above standard windows in z-order.
+pub const WIN_FLAG_ALWAYS_ON_TOP: u8 = 1 << 4;
+
+/// Typed bitmask wrapper around `WIN_FLAG_*` window style and placement flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WindowFlags(pub u8);
+
+impl WindowFlags {
+    pub const NONE: Self = Self(0);
+    pub const FRAMELESS: Self = Self(WIN_FLAG_FRAMELESS);
+    pub const FULLSCREEN: Self = Self(WIN_FLAG_FULLSCREEN);
+    pub const OVERLAY: Self = Self(WIN_FLAG_OVERLAY);
+    pub const CENTERED: Self = Self(WIN_FLAG_CENTERED);
+    pub const ALWAYS_ON_TOP: Self = Self(WIN_FLAG_ALWAYS_ON_TOP);
+
+    /// Wraps raw `WIN_FLAG_*` bits into a [`WindowFlags`] value.
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the underlying `WIN_FLAG_*` bitmask.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if every bit in `mask` is set.
+    pub const fn contains(self, mask: u8) -> bool {
+        (self.0 & mask) == mask
+    }
+
+    pub const fn is_frameless(self) -> bool {
+        (self.0 & WIN_FLAG_FRAMELESS) != 0
+    }
+
+    pub const fn is_fullscreen(self) -> bool {
+        (self.0 & WIN_FLAG_FULLSCREEN) != 0
+    }
+
+    pub const fn is_overlay(self) -> bool {
+        (self.0 & WIN_FLAG_OVERLAY) != 0
+    }
+
+    pub const fn is_centered(self) -> bool {
+        (self.0 & WIN_FLAG_CENTERED) != 0
+    }
+
+    pub const fn is_always_on_top(self) -> bool {
+        (self.0 & WIN_FLAG_ALWAYS_ON_TOP) != 0
+    }
+}
+
+impl From<u8> for WindowFlags {
+    fn from(bits: u8) -> Self {
+        Self(bits)
+    }
+}
+
+impl From<WindowFlags> for u8 {
+    fn from(flags: WindowFlags) -> Self {
+        flags.0
+    }
+}
+
 /// Errors returned by [`Desktop`] compositor and semantic action operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiError {
@@ -512,14 +583,32 @@ pub struct Window {
     pub active: bool,
     pub workspace: u8,
     pub restore_bounds: Option<Rect>,
+    pub flags: u8,
     pub tree: SemanticTree,
     pub client_surface: Option<Surface>,
 }
 
 impl Window {
     /// Returns this window's client content rectangle in desktop coordinates.
+    ///
+    /// Frameless and fullscreen windows expose their full outer bounds as client space;
+    /// standard decorated windows inset inside [`WindowChrome`].
     pub const fn client_rect(&self) -> Rect {
-        WindowChrome::client_rect(self.bounds)
+        if (self.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0 {
+            self.bounds
+        } else {
+            WindowChrome::client_rect(self.bounds)
+        }
+    }
+
+    /// Returns this window's [`WindowFlags`] bitmask wrapper.
+    pub const fn window_flags(&self) -> WindowFlags {
+        WindowFlags(self.flags)
+    }
+
+    /// Returns `true` when all bits in `mask` are set on this window.
+    pub const fn has_flag(&self, mask: u8) -> bool {
+        (self.flags & mask) == mask
     }
 }
 

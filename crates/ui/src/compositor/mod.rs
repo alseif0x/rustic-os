@@ -3,6 +3,7 @@
 //! and strictly bounded authorized visual capture (`ADR-0006`, `R09`).
 
 mod a11y;
+pub mod damage_render;
 mod input;
 mod render;
 mod types;
@@ -17,10 +18,16 @@ use alloc::vec::Vec;
 use crate::color::Color;
 use crate::font::TextStats;
 use crate::glyph_atlas::{AtlasStats, FontFamily, TypographyEngine};
-use crate::input::{CURSOR_H, CURSOR_W, DeadKey, Keymap, Modifiers, PointerState, draw_cursor};
+use crate::icons::{CursorShape, IconAtlas};
+use crate::input::{DeadKey, Keymap, Modifiers, PointerState};
 use crate::semantic::{NodeId, Role, SemanticTree, WindowId};
+use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
 
+use damage_render::{
+    CursorSaveUnder, insert_window_z_order, resolve_window_bounds,
+    validate_window_bounds_with_flags,
+};
 use render::{days_in_month, render_window_into};
 
 /// Software multi-window desktop compositor with semantic-first rendering and bounded capture.
@@ -37,7 +44,14 @@ pub struct Desktop {
     keymap: Keymap,
     dead_key: Option<DeadKey>,
     drag: Option<DragMode>,
-    cursor_prev_rect: Option<Rect>,
+    cursor_save: CursorSaveUnder,
+    cursor_shape: CursorShape,
+    cursor_only_dirty: bool,
+    full_dirty: bool,
+    full_renders: u64,
+    cursor_fast_renders: u64,
+    icon_atlas: IconAtlas,
+    shadow_cache: ShadowCache,
     clipboard: String,
     theme: ThemeMode,
     notifications: Vec<DesktopNotification>,
@@ -79,7 +93,14 @@ impl Desktop {
             keymap: Keymap::Us,
             dead_key: None,
             drag: None,
-            cursor_prev_rect: None,
+            cursor_save: CursorSaveUnder::new(),
+            cursor_shape: CursorShape::Arrow,
+            cursor_only_dirty: false,
+            full_dirty: true,
+            full_renders: 0,
+            cursor_fast_renders: 0,
+            icon_atlas: IconAtlas::new(),
+            shadow_cache: ShadowCache::new(12, ShadowElevation::Window),
             clipboard: String::new(),
             theme: ThemeMode::Dark,
             notifications: Vec::new(),
@@ -158,7 +179,7 @@ impl Desktop {
     /// Switches the active desktop visual theme and repaints the full desktop surface.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
     }
 
     /// Updates the right-side desktop status bar text (e.g. `user | V:OK | HH:MM TZ`).
@@ -365,7 +386,7 @@ impl Desktop {
         }
         self.notifications
             .push(DesktopNotification { id, title, body });
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
         id
     }
 
@@ -373,7 +394,7 @@ impl Desktop {
     pub fn clear_notifications(&mut self) {
         if !self.notifications.is_empty() {
             self.notifications.clear();
-            self.damage.mark_dirty(self.surface.bounds());
+            self.mark_full_dirty();
         }
     }
 
@@ -441,7 +462,7 @@ impl Desktop {
         self.surface = Surface::new(width, height, Color::DESKTOP_BG);
         self.pointer.x = self.pointer.x.clamp(0, width.saturating_sub(1) as i32);
         self.pointer.y = self.pointer.y.clamp(0, height.saturating_sub(1) as i32);
-        self.cursor_prev_rect = None;
+        self.cursor_save.clear();
         self.context_menu = None;
         self.tray_popup = None;
         self.snap_preview = None;
@@ -450,6 +471,10 @@ impl Desktop {
             .saturating_sub(WindowChrome::STATUS_BAR_HEIGHT)
             .max(80);
         for win in &mut self.windows {
+            if (win.flags & WIN_FLAG_FULLSCREEN) != 0 {
+                win.bounds = Rect::new(0, 0, width, height);
+                continue;
+            }
             if win.bounds.w > width {
                 win.bounds.w = width.max(MIN_WINDOW_WIDTH.min(width));
             }
@@ -464,7 +489,7 @@ impl Desktop {
 
         self.sync_primary_monitor(width, height);
         self.damage.clear();
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
         true
     }
 
@@ -549,7 +574,7 @@ impl Desktop {
         {
             top.active = true;
         }
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
         true
     }
 
@@ -579,7 +604,7 @@ impl Desktop {
                 next.active = true;
             }
         }
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
         Ok(())
     }
 
@@ -624,10 +649,26 @@ impl Desktop {
         title: String,
         bounds: Rect,
     ) -> Result<WindowId, UiError> {
+        self.open_window_with_flags(owner_pid, title, bounds.x, bounds.y, bounds.w, bounds.h, 0)
+    }
+
+    /// Opens a new window owned by `owner_pid` with `WIN_FLAG_*` placement/style flags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_window_with_flags(
+        &mut self,
+        owner_pid: u64,
+        title: String,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        flags: u8,
+    ) -> Result<WindowId, UiError> {
         if self.windows.len() >= MAX_WINDOWS {
             return Err(UiError::TooManyWindows);
         }
-        validate_window_bounds(bounds)?;
+        let bounds = resolve_window_bounds(self.width(), self.height(), x, y, w, h, flags);
+        validate_window_bounds_with_flags(bounds, flags)?;
 
         let id = self.next_window_id;
         self.next_window_id = self
@@ -640,13 +681,19 @@ impl Desktop {
             if existing.active {
                 existing.active = false;
                 if let Some(clamped) = existing.bounds.intersect(desktop_bounds) {
+                    self.full_dirty = true;
                     self.damage.mark_dirty(clamped);
                 }
             }
         }
 
-        let tree = SemanticTree::for_window(title.clone(), WindowChrome::client_rect(bounds));
-        self.windows.push(Window {
+        let client_rect = if (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0 {
+            bounds
+        } else {
+            WindowChrome::client_rect(bounds)
+        };
+        let tree = SemanticTree::for_window(title.clone(), client_rect);
+        let win = Window {
             id,
             owner_pid,
             title,
@@ -655,9 +702,11 @@ impl Desktop {
             active: true,
             workspace: self.active_workspace,
             restore_bounds: None,
+            flags,
             tree,
             client_surface: None,
-        });
+        };
+        insert_window_z_order(&mut self.windows, win);
 
         self.mark_clamped_dirty(bounds);
         self.mark_clamped_dirty(self.status_bar_rect());
@@ -677,6 +726,7 @@ impl Desktop {
             if existing.active {
                 existing.active = false;
                 if let Some(clamped) = existing.bounds.intersect(desktop_bounds) {
+                    self.full_dirty = true;
                     self.damage.mark_dirty(clamped);
                 }
             }
@@ -691,10 +741,10 @@ impl Desktop {
         win.visible = true;
         win.active = true;
         let bounds = win.bounds;
-        self.windows.push(win);
+        insert_window_z_order(&mut self.windows, win);
 
         if switched_ws {
-            self.damage.mark_dirty(self.surface.bounds());
+            self.mark_full_dirty();
         } else {
             self.mark_clamped_dirty(bounds);
             self.mark_clamped_dirty(self.status_bar_rect());
@@ -892,7 +942,7 @@ impl Desktop {
         win.bounds.w = clamped_w;
         win.bounds.h = clamped_h;
         let new_bounds = win.bounds;
-        let new_client = WindowChrome::client_rect(new_bounds);
+        let new_client = win.client_rect();
         let root_id = win.tree.root;
         if let Some(root_node) = win.tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
@@ -1189,11 +1239,19 @@ impl Desktop {
     /// Composites pending changes onto the desktop surface and returns the surface alongside
     /// the drained dirty rectangles from this render pass.
     pub fn render(&mut self) -> (&Surface, &[Rect]) {
-        self.last_damage = self.damage.take_damage();
-        if self.last_damage.is_empty() {
+        if self.can_fast_cursor_render() {
+            self.render_cursor_fast_path();
             return (&self.surface, &self.last_damage);
         }
 
+        self.enqueue_pending_cursor_damage();
+        self.last_damage = self.damage.take_damage();
+        if self.last_damage.is_empty() && !self.full_dirty {
+            self.cursor_only_dirty = false;
+            return (&self.surface, &self.last_damage);
+        }
+
+        self.cursor_save.clear();
         self.surface.clear(self.a11y.desktop_bg(self.theme));
         let a11y = self.a11y;
         let scale_pct = self.scale_pct;
@@ -1219,17 +1277,7 @@ impl Desktop {
         self.render_a11y_pill();
         self.render_magnifier_lens();
         self.render_file_drag_ghost();
-        if self.pointer.visible {
-            draw_cursor(&mut self.surface, self.pointer.x, self.pointer.y);
-            self.cursor_prev_rect = Some(Rect::new(
-                self.pointer.x,
-                self.pointer.y,
-                CURSOR_W,
-                CURSOR_H,
-            ));
-        } else {
-            self.cursor_prev_rect = None;
-        }
+        self.finish_full_render_cursor();
 
         (&self.surface, &self.last_damage)
     }
@@ -1292,22 +1340,13 @@ impl Desktop {
 
     fn mark_clamped_dirty(&mut self, rect: Rect) {
         if let Some(clamped) = rect.intersect(self.surface.bounds()) {
+            self.full_dirty = true;
             self.damage.mark_dirty(clamped);
         }
     }
 
     fn mark_cursor_dirty(&mut self) {
-        if let Some(prev) = self.cursor_prev_rect {
-            self.mark_clamped_dirty(prev);
-        }
-        if self.pointer.visible {
-            self.mark_clamped_dirty(Rect::new(
-                self.pointer.x,
-                self.pointer.y,
-                CURSOR_W,
-                CURSOR_H,
-            ));
-        }
+        self.cursor_only_dirty = true;
     }
 
     fn taskbar_pills(&self) -> Vec<(WindowId, Rect)> {
@@ -1318,7 +1357,7 @@ impl Desktop {
         let mut ids: Vec<WindowId> = self
             .windows
             .iter()
-            .filter(|w| w.workspace == self.active_workspace)
+            .filter(|w| w.workspace == self.active_workspace && (w.flags & WIN_FLAG_OVERLAY) == 0)
             .map(|w| w.id)
             .collect();
         ids.sort_unstable();
@@ -1366,7 +1405,7 @@ impl Desktop {
                 index: 0,
                 original: Some(id),
             });
-            self.damage.mark_dirty(self.surface.bounds());
+            self.mark_full_dirty();
             return Some(id);
         }
         if self.alt_tab.is_none() {
@@ -1395,21 +1434,7 @@ impl Desktop {
             sw.order[sw.index]
         };
         let _ = self.activate_window(target_id);
-        self.damage.mark_dirty(self.surface.bounds());
+        self.mark_full_dirty();
         Some(target_id)
     }
-}
-
-fn validate_window_bounds(bounds: Rect) -> Result<(), UiError> {
-    let min_w = WindowChrome::BORDER_WIDTH * 2 + 16;
-    let min_h = WindowChrome::BORDER_WIDTH * 2 + WindowChrome::TITLE_BAR_HEIGHT + 8;
-    if bounds.w < min_w || bounds.h < min_h {
-        return Err(UiError::InvalidGeometry);
-    }
-    let right = i64::from(bounds.x) + i64::from(bounds.w);
-    let bottom = i64::from(bounds.y) + i64::from(bounds.h);
-    if right > i64::from(i32::MAX) || bottom > i64::from(i32::MAX) {
-        return Err(UiError::InvalidGeometry);
-    }
-    Ok(())
 }
