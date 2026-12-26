@@ -5,10 +5,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::anim::{Q16_ONE, Tween};
+use crate::input::KeyKind;
 use crate::semantic::WindowId;
 use crate::surface::Rect;
 
-use super::{Desktop, DesktopNotification, WORKSPACE_COUNT};
+use super::{Desktop, DesktopNotification, DesktopOutcome, WORKSPACE_COUNT};
 
 /// Maximum entries retained in the floating clipboard history (`Super+V`).
 pub const MAX_CLIPBOARD_HISTORY: usize = 8;
@@ -504,7 +505,170 @@ impl Desktop {
         let ws = self.active_workspace as usize;
         if ws < WORKSPACE_COUNT as usize {
             self.m92.auto_tiling[ws] = enabled;
+            if enabled {
+                self.apply_workspace_tiling();
+            }
             self.mark_full_dirty();
+        }
+    }
+
+    /// Toggles `kind`: closes it if already active, otherwise opens it.
+    pub fn toggle_shell_overlay(&mut self, kind: ShellOverlayKind) {
+        if self.m92.active_overlay == kind {
+            self.set_shell_overlay(ShellOverlayKind::None);
+        } else {
+            self.set_shell_overlay(kind);
+        }
+    }
+
+    /// Clears all notifications from both the Quick Access Drawer inbox and active toasts.
+    pub fn clear_notification_inbox(&mut self) {
+        let changed = !self.m92.notification_inbox.is_empty() || !self.notifications.is_empty();
+        self.m92.notification_inbox.clear();
+        self.notifications.clear();
+        if changed {
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Handles M92 keyboard shortcuts (`Super+Q`, `Super+Z`, `Super+T`, `Super+V`, `Super+Tab`,
+    /// and `Escape` dismissal for active overlays or Snap Assist).
+    pub(super) fn handle_m92_key(&mut self, kind: KeyKind) -> bool {
+        if kind == KeyKind::Escape {
+            if self.m92.active_overlay != ShellOverlayKind::None {
+                self.set_shell_overlay(ShellOverlayKind::None);
+                return true;
+            }
+            if self.m92.snap_assist.take().is_some() {
+                self.mark_full_dirty();
+                return true;
+            }
+            return false;
+        }
+        if self.modifiers.meta && !self.modifiers.ctrl && !self.modifiers.alt {
+            match kind {
+                KeyKind::Char('q' | 'Q') => {
+                    self.toggle_shell_overlay(ShellOverlayKind::QuickAccessDrawer);
+                    return true;
+                }
+                KeyKind::Char('z' | 'Z') => {
+                    self.toggle_shell_overlay(ShellOverlayKind::SnapLayoutsPicker);
+                    return true;
+                }
+                KeyKind::Char('t' | 'T') => {
+                    self.toggle_workspace_tiling();
+                    return true;
+                }
+                KeyKind::Char('v' | 'V') => {
+                    self.toggle_shell_overlay(ShellOverlayKind::ClipboardHistory);
+                    return true;
+                }
+                KeyKind::Tab => {
+                    self.toggle_shell_overlay(ShellOverlayKind::MissionControl);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Handles a left-button press strictly inside an active floating M92 popover (before bars).
+    pub(super) fn handle_m92_popover_inner_click(
+        &mut self,
+        px: i32,
+        py: i32,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) -> bool {
+        match self.m92.active_overlay {
+            ShellOverlayKind::ControlCenter
+                if self
+                    .control_center_rect()
+                    .is_some_and(|r| r.contains_point(px, py)) =>
+            {
+                self.handle_control_center_click(px, py, outcomes)
+            }
+            ShellOverlayKind::QuickAccessDrawer
+                if self
+                    .quick_drawer_rect()
+                    .is_some_and(|r| r.contains_point(px, py)) =>
+            {
+                self.handle_quick_drawer_click(px, py, outcomes)
+            }
+            ShellOverlayKind::SnapLayoutsPicker
+                if self
+                    .snap_picker_rect()
+                    .is_some_and(|r| r.contains_point(px, py)) =>
+            {
+                self.handle_snap_picker_click(px, py, outcomes)
+            }
+            ShellOverlayKind::ClipboardHistory
+                if self
+                    .clipboard_popup_rect()
+                    .is_some_and(|r| r.contains_point(px, py)) =>
+            {
+                self.handle_clipboard_click(px, py)
+            }
+            _ => false,
+        }
+    }
+
+    /// Handles a left-button press for Mission Control or outside-popover dismissal (after top bar).
+    pub(super) fn handle_m92_pointer_down(
+        &mut self,
+        px: i32,
+        py: i32,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) -> bool {
+        match self.m92.active_overlay {
+            ShellOverlayKind::MissionControl => self.handle_mission_control_down(px, py, outcomes),
+            ShellOverlayKind::ControlCenter
+            | ShellOverlayKind::QuickAccessDrawer
+            | ShellOverlayKind::SnapLayoutsPicker
+            | ShellOverlayKind::ClipboardHistory => {
+                self.set_shell_overlay(ShellOverlayKind::None);
+                true
+            }
+            ShellOverlayKind::None => self.handle_snap_assist_click(px, py, outcomes),
+        }
+    }
+
+    /// Handles pointer motion hover/drag repainting for active M92 overlays.
+    pub(super) fn handle_m92_pointer_move(&mut self, px: i32, py: i32) -> bool {
+        match self.m92.active_overlay {
+            ShellOverlayKind::MissionControl => self.handle_mission_control_move(px, py),
+            ShellOverlayKind::ControlCenter => {
+                if let Some(r) = self.control_center_rect() {
+                    self.mark_clamped_dirty(r);
+                }
+                false
+            }
+            ShellOverlayKind::QuickAccessDrawer => {
+                if let Some(r) = self.quick_drawer_rect() {
+                    self.mark_clamped_dirty(r);
+                }
+                false
+            }
+            ShellOverlayKind::SnapLayoutsPicker => {
+                if let Some(r) = self.snap_picker_rect() {
+                    self.mark_clamped_dirty(r);
+                }
+                false
+            }
+            ShellOverlayKind::ClipboardHistory => {
+                if let Some(r) = self.clipboard_popup_rect() {
+                    self.mark_clamped_dirty(r);
+                }
+                false
+            }
+            ShellOverlayKind::None => {
+                if let Some(r) = self.snap_assist_rect()
+                    && r.contains_point(px, py)
+                {
+                    self.mark_clamped_dirty(r);
+                }
+                false
+            }
         }
     }
 

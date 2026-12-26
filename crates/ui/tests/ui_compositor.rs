@@ -1271,8 +1271,8 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
         (1, "settings"),
         (2, "volume"),
         (3, "settings"),
-        (4, "settings"),
-        (5, "power"),
+        (4, "control_center"),
+        (5, "drawer"),
     ];
     for (idx, expected) in expected_tray {
         let rect = desktop.tray_icon_rect(idx).expect("tray icon rect");
@@ -1285,17 +1285,20 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
             button: MouseButton::Left,
             pressed: true,
         });
-        if expected == "volume" {
-            assert_eq!(
-                desktop.active_tray_popup(),
-                Some("volume"),
-                "clicking Volume tray icon must open the interactive Volume popup"
-            );
-        } else {
-            assert!(
+        match expected {
+            "volume" => assert_eq!(desktop.active_tray_popup(), Some("volume")),
+            "control_center" => assert_eq!(
+                desktop.active_overlay(),
+                rustic_ui::ShellOverlayKind::ControlCenter
+            ),
+            "drawer" => assert_eq!(
+                desktop.active_overlay(),
+                rustic_ui::ShellOverlayKind::QuickAccessDrawer
+            ),
+            _ => assert!(
                 out.contains(&DesktopOutcome::LaunchRequested(String::from(expected))),
                 "clicking tray icon {idx} must request {expected}"
-            );
+            ),
         }
         let _ = desktop.handle_input(InputEvent::PointerButton {
             button: MouseButton::Left,

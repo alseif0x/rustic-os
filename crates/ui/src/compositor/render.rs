@@ -3,8 +3,11 @@
 //! frosted card / typography / calendar math helpers (`M91`).
 
 use crate::blur::CachedBlurWallpaper;
-use crate::color::Color;
-use crate::draw::{fill_rounded_rect_clipped, stroke_rounded_rect};
+use crate::color::{Color, blend_argb};
+use crate::draw::{
+    blend_argb_cov, fill_rounded_rect_clipped, fill_rounded_rect_corners, stroke_rounded_rect,
+    walk_rounded_rect,
+};
 use crate::font::GLYPH_HEIGHT;
 use crate::glyph_atlas::{FontFamily, FontWeight, TypographyEngine};
 use crate::semantic::{Role, SemanticNode};
@@ -106,6 +109,102 @@ pub(super) fn draw_frosted_card(
     }
     let bw = if desktop.a11y.high_contrast { 2 } else { 1 };
     stroke_rounded_rect(&mut desktop.surface, rect, r, bw, pal.border_active, clip);
+}
+
+/// Renders a downsampled rounded-corner live preview thumbnail of `desktop.windows[win_idx]`
+/// into `dst` (for Mission Control Overview and Snap Assist).
+pub(super) fn draw_window_thumbnail(
+    desktop: &mut Desktop,
+    win_idx: usize,
+    dst: Rect,
+    radius: u32,
+    pal: &ShellPalette,
+) {
+    if dst.is_empty() || win_idx >= desktop.windows.len() {
+        return;
+    }
+    let clip = desktop.surface.bounds();
+    let r = radius.min(dst.w / 2).min(dst.h / 2);
+    fill_rounded_rect_clipped(&mut desktop.surface, dst, r, pal.window_bg, clip);
+
+    if let Some(ref cs) = desktop.windows[win_idx].client_surface {
+        let (sw, sh) = (cs.width(), cs.height());
+        if sw > 0 && sh > 0 {
+            let src_px = cs.pixels();
+            let src_stride = sw as usize;
+            let dst_w = dst.w.max(1);
+            let dst_h = dst.h.max(1);
+            walk_rounded_rect(
+                &mut desktop.surface,
+                dst,
+                [r; 4],
+                clip,
+                |span, lx0, ly, _, _| {
+                    let sy = ((u64::from(ly) * u64::from(sh)) / u64::from(dst_h)) as usize;
+                    let sy = sy.min(sh as usize - 1);
+                    let row = sy * src_stride;
+                    for (i, d) in span.iter_mut().enumerate() {
+                        let lx = lx0 + i as u32;
+                        let sx = ((u64::from(lx) * u64::from(sw)) / u64::from(dst_w)) as usize;
+                        let s = src_px[row + sx.min(sw as usize - 1)];
+                        *d = blend_argb(s, *d);
+                    }
+                },
+                |dst_px, lx, ly, _, _, cov| {
+                    let sy = (((u64::from(ly) * u64::from(sh)) / u64::from(dst_h)) as usize)
+                        .min(sh as usize - 1);
+                    let sx = (((u64::from(lx) * u64::from(sw)) / u64::from(dst_w)) as usize)
+                        .min(sw as usize - 1);
+                    blend_argb_cov(dst_px, src_px[sy * src_stride + sx], cov);
+                },
+            );
+        }
+    } else {
+        // Miniature live schematic when the window has no offscreen pixel surface yet.
+        let hdr_h = (dst.h / 6).clamp(6, 16);
+        let hdr = Rect::new(dst.x, dst.y, dst.w, hdr_h);
+        fill_rounded_rect_corners(
+            &mut desktop.surface,
+            hdr,
+            [r, r, 0, 0],
+            pal.title_active,
+            clip,
+        );
+        let bar_y = hdr.bottom() + 4;
+        if bar_y + 8 < dst.bottom() && dst.w > 16 {
+            fill_rounded_rect_clipped(
+                &mut desktop.surface,
+                Rect::new(dst.x + 8, bar_y, (dst.w - 16) * 2 / 3, 6),
+                2,
+                pal.capsule_hover,
+                clip,
+            );
+        }
+        if bar_y + 18 < dst.bottom() && dst.w > 16 {
+            fill_rounded_rect_clipped(
+                &mut desktop.surface,
+                Rect::new(dst.x + 8, bar_y + 10, (dst.w - 16) / 2, 5),
+                2,
+                pal.capsule_bg,
+                clip,
+            );
+        }
+    }
+    stroke_rounded_rect(&mut desktop.surface, dst, r, 1, pal.border_inactive, clip);
+}
+
+impl Desktop {
+    /// Renders Aurora Forge v5 M92 overlays in proper z-order above the desktop scene.
+    pub(super) fn render_m92_overlays(&mut self) {
+        self.render_mini_perf_hud();
+        match self.m92.active_overlay {
+            ShellOverlayKind::ControlCenter => self.render_control_center(),
+            ShellOverlayKind::ClipboardHistory => self.render_clipboard_history(),
+            ShellOverlayKind::SnapLayoutsPicker => self.render_snap_layouts_picker(),
+            _ => {}
+        }
+        self.render_quick_drawer();
+    }
 }
 
 impl Desktop {
