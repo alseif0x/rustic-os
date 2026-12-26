@@ -2,7 +2,9 @@
 //! Abstract `compositor` backend trait and Ring-3 IPC + 128 KiB shared-VMO client for `rbus-broker`.
 
 pub mod ext;
+pub mod v5_wire;
 pub use ext::*;
+pub use v5_wire::*;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -117,6 +119,57 @@ pub enum UiSceneCmd {
         /// Little-endian packed `0xAARRGGBB` `u32` pixel bytes (`w * h * 4` bytes).
         argb_bytes: Vec<u8>,
     },
+    RoundedRect {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u16,
+        color: u32,
+    },
+    RoundedBorder {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u16,
+        thickness: u8,
+        color: u32,
+    },
+    Gradient {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u16,
+        dir: u8,
+        c0: u32,
+        c1: u32,
+    },
+    Shadow {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u16,
+        elevation: u8,
+    },
+    Icon {
+        x: i32,
+        y: i32,
+        size: u16,
+        icon_id: u16,
+        color: u32,
+    },
+    TextPx {
+        x: i32,
+        y: i32,
+        px_size: u16,
+        weight: u8,
+        family: u8,
+        color: u32,
+        text: String,
+    },
 }
 
 /// Result metrics returned by [`UiBackend::set_scene`].
@@ -172,6 +225,19 @@ pub trait UiBackend {
         w: u32,
         h: u32,
     ) -> Result<u32, UiCallError>;
+    #[allow(clippy::too_many_arguments)]
+    fn open_window_with_flags(
+        &mut self,
+        owner_pid: u64,
+        title: &str,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        _flags: u8,
+    ) -> Result<u32, UiCallError> {
+        self.open_window(owner_pid, title, x, y, w, h)
+    }
     fn activate_window(&mut self, window_id: u32) -> Result<(), UiCallError>;
     fn close_window(
         &mut self,
@@ -509,6 +575,7 @@ pub fn encode_scene_payload(nodes: &[UiNode], cmds: &[UiSceneCmd]) -> Result<Vec
                 out.extend_from_slice(&(argb_bytes.len() as u32).to_le_bytes());
                 out.extend_from_slice(argb_bytes);
             }
+            other => encode_v5_scene_cmd(&mut out, other)?,
         }
     }
     Ok(out)

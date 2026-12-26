@@ -976,3 +976,294 @@ fn live_confirmation_required_approval_queue_enforces_single_use_admin_only_and_
         Err(RBusError::ConfirmationRequired)
     );
 }
+
+#[test]
+fn ui_open_accepts_optional_flags_and_set_scene_accepts_v5_commands() {
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+
+    struct FlagTrackingUi {
+        inner: MockUi,
+        opened_flags: Rc<RefCell<Vec<u8>>>,
+        last_cmds: Rc<RefCell<Vec<UiSceneCmd>>>,
+    }
+
+    impl UiBackend for FlagTrackingUi {
+        fn info(&mut self) -> Result<crate::ui_client::UiInfo, UiCallError> {
+            self.inner.info()
+        }
+        fn list_windows(&mut self) -> Result<Vec<crate::ui_client::UiWindowSummary>, UiCallError> {
+            self.inner.list_windows()
+        }
+        fn open_window(
+            &mut self,
+            owner_pid: u64,
+            title: &str,
+            x: i32,
+            y: i32,
+            w: u32,
+            h: u32,
+        ) -> Result<u32, UiCallError> {
+            self.inner.open_window(owner_pid, title, x, y, w, h)
+        }
+        fn open_window_with_flags(
+            &mut self,
+            owner_pid: u64,
+            title: &str,
+            x: i32,
+            y: i32,
+            w: u32,
+            h: u32,
+            flags: u8,
+        ) -> Result<u32, UiCallError> {
+            self.opened_flags.borrow_mut().push(flags);
+            self.inner.open_window(owner_pid, title, x, y, w, h)
+        }
+        fn activate_window(&mut self, window_id: u32) -> Result<(), UiCallError> {
+            self.inner.activate_window(window_id)
+        }
+        fn close_window(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+        ) -> Result<(), UiCallError> {
+            self.inner.close_window(window_id, caller_pid, is_admin)
+        }
+        fn set_scene(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+            nodes: &[UiNode],
+            cmds: &[UiSceneCmd],
+        ) -> Result<crate::ui_client::UiSceneResult, UiCallError> {
+            *self.last_cmds.borrow_mut() = cmds.to_vec();
+            self.inner
+                .set_scene(window_id, caller_pid, is_admin, nodes, cmds)
+        }
+        fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError> {
+            self.inner.get_tree(window_id)
+        }
+        fn dispatch_action(
+            &mut self,
+            window_id: u32,
+            node_id: u32,
+            action: &str,
+            arg: &str,
+        ) -> Result<u64, UiCallError> {
+            self.inner.dispatch_action(window_id, node_id, action, arg)
+        }
+        fn poll_event(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+        ) -> Result<crate::ui_client::UiEvent, UiCallError> {
+            self.inner.poll_event(window_id, caller_pid, is_admin)
+        }
+        fn capture(
+            &mut self,
+            window_id: u32,
+            auth_x: i32,
+            auth_y: i32,
+            auth_w: u32,
+            auth_h: u32,
+            x: i32,
+            y: i32,
+            w: u32,
+            h: u32,
+        ) -> Result<crate::ui_client::UiCapture, UiCallError> {
+            self.inner
+                .capture(window_id, auth_x, auth_y, auth_w, auth_h, x, y, w, h)
+        }
+        fn cursor(&mut self) -> Result<crate::ui_client::CursorInfo, UiCallError> {
+            self.inner.cursor()
+        }
+        fn resize_window(
+            &mut self,
+            window_id: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<(u32, u32), UiCallError> {
+            self.inner.resize_window(window_id, w, h)
+        }
+        fn poll_launch(&mut self) -> Result<Option<String>, UiCallError> {
+            self.inner.poll_launch()
+        }
+        fn clipboard_set(&mut self, text: &str) -> Result<u64, UiCallError> {
+            self.inner.clipboard_set(text)
+        }
+        fn clipboard_get(&mut self) -> Result<String, UiCallError> {
+            self.inner.clipboard_get()
+        }
+        fn present_surface(
+            &mut self,
+            window_id: u32,
+            caller_pid: u64,
+            is_admin: bool,
+            width: u32,
+            height: u32,
+            stride_pixels: u32,
+            scale: u32,
+            argb_bytes: &[u8],
+        ) -> Result<u64, UiCallError> {
+            self.inner.present_surface(
+                window_id,
+                caller_pid,
+                is_admin,
+                width,
+                height,
+                stride_pixels,
+                scale,
+                argb_bytes,
+            )
+        }
+        fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
+            self.inner.keymap(layout)
+        }
+    }
+
+    let opened_flags = Rc::new(RefCell::new(Vec::new()));
+    let last_cmds = Rc::new(RefCell::new(Vec::new()));
+    let mut engine = seeded_engine();
+    engine.attach_ui(Box::new(FlagTrackingUi {
+        inner: MockUi::new(),
+        opened_flags: Rc::clone(&opened_flags),
+        last_cmds: Rc::clone(&last_cmds),
+    }));
+
+    // Opening with valid flags forwards flags to UiBackend::open_window_with_flags.
+    let open_flags = CallRequest {
+        service: String::from("ui"),
+        action: String::from("open"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("title"), Value::Str(String::from("Overlay"))),
+            (String::from("x"), Value::U64(0)),
+            (String::from("y"), Value::U64(0)),
+            (String::from("w"), Value::U64(400)),
+            (String::from("h"), Value::U64(300)),
+            (String::from("flags"), Value::U64(0b0000_1101)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = engine.handle_call(ADMIN, &open_flags, 10);
+    assert_eq!(resp.status, Ok(()));
+    assert_eq!(*opened_flags.borrow(), vec![0b0000_1101]);
+    let wid = resp
+        .payload
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    // Out-of-range flags (> 255) is rejected with Invalid.
+    let mut bad_flags = open_flags;
+    bad_flags.args[5] = (String::from("flags"), Value::U64(256));
+    assert_eq!(
+        engine.handle_call(ADMIN, &bad_flags, 11).status,
+        Err(RBusError::Invalid)
+    );
+
+    // Submitting v5 scene commands succeeds and delivers parsed UiSceneCmd values.
+    let v5_scene = CallRequest {
+        service: String::from("ui"),
+        action: String::from("set_scene"),
+        resource: String::from("service:ui"),
+        args: vec![
+            (String::from("window_id"), Value::U64(wid)),
+            (String::from("nodes"), Value::List(Vec::new())),
+            (
+                String::from("cmds"),
+                Value::List(vec![
+                    Value::Map(vec![
+                        (
+                            String::from("kind"),
+                            Value::Str(String::from("rounded_rect")),
+                        ),
+                        (String::from("x"), Value::U64(8)),
+                        (String::from("y"), Value::U64(8)),
+                        (String::from("w"), Value::U64(100)),
+                        (String::from("h"), Value::U64(40)),
+                        (String::from("radius"), Value::U64(6)),
+                        (String::from("color"), Value::U64(0xFF22_3344)),
+                    ]),
+                    Value::Map(vec![
+                        (String::from("kind"), Value::Str(String::from("text_px"))),
+                        (String::from("x"), Value::U64(16)),
+                        (String::from("y"), Value::U64(18)),
+                        (String::from("px_size"), Value::U64(15)),
+                        (String::from("weight"), Value::Str(String::from("medium"))),
+                        (String::from("family"), Value::Str(String::from("sans"))),
+                        (String::from("color"), Value::U64(0xFFFF_FFFF)),
+                        (String::from("text"), Value::Str(String::from("Aurora"))),
+                    ]),
+                ]),
+            ),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(engine.handle_call(ADMIN, &v5_scene, 12).status, Ok(()));
+    assert_eq!(last_cmds.borrow().len(), 2);
+
+    // Thorough parse_ui_cmd rejection checks for invalid v5 fields.
+    let mk = |entries: &[(&str, Value)]| {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (String::from(*k), v.clone()))
+                .collect(),
+        )
+    };
+    let (s, u) = (|v: &str| Value::Str(String::from(v)), Value::U64);
+    assert!(
+        ui_ops::parse_ui_cmd(&mk(&[
+            ("kind", s("gradient")),
+            ("x", u(0)),
+            ("y", u(0)),
+            ("w", u(10)),
+            ("h", u(10)),
+            ("dir", s("radial")),
+            ("c0", u(0)),
+            ("c1", u(0)),
+        ]))
+        .is_err()
+    );
+    assert!(
+        ui_ops::parse_ui_cmd(&mk(&[
+            ("kind", s("text_px")),
+            ("x", u(0)),
+            ("y", u(0)),
+            ("weight", s("black")),
+            ("color", u(0)),
+            ("text", s("x")),
+        ]))
+        .is_err()
+    );
+    assert!(
+        ui_ops::parse_ui_cmd(&mk(&[
+            ("kind", s("text_px")),
+            ("x", u(0)),
+            ("y", u(0)),
+            ("family", u(2)),
+            ("color", u(0)),
+            ("text", s("x")),
+        ]))
+        .is_err()
+    );
+    assert!(
+        ui_ops::parse_ui_cmd(&mk(&[
+            ("kind", s("rounded_rect")),
+            ("x", u(0)),
+            ("y", u(0)),
+            ("w", u(10)),
+            ("h", u(10)),
+            ("color", u(0)),
+        ]))
+        .is_err()
+    );
+}

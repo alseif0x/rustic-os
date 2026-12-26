@@ -248,6 +248,19 @@ impl UiBackend for CompositorClient {
         w: u32,
         h: u32,
     ) -> Result<u32, UiCallError> {
+        self.open_window_with_flags(owner_pid, title, x, y, w, h, 0)
+    }
+
+    fn open_window_with_flags(
+        &mut self,
+        owner_pid: u64,
+        title: &str,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        flags: u8,
+    ) -> Result<u32, UiCallError> {
         let (off, len) = if title.is_empty() {
             (0, 0)
         } else {
@@ -264,7 +277,7 @@ impl UiBackend for CompositorClient {
                 len,
                 pack_i32_pair(x, y),
                 pack_u32_pair(w, h),
-                0,
+                u64::from(flags),
                 0,
             ],
             RPC_TIMEOUT_TICKS,
