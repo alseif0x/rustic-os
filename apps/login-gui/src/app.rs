@@ -2,7 +2,13 @@
 //! Pure `#![no_std]` state machine and `RBus` controller for `/bin/login-gui.elf`.
 
 use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::{
+    rbus::{CallRequest, CallResponse, RBusError, Value},
+    ui_kit::{
+        ShellThemeSnapshot, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, open_window_request,
+        parse_shell_config, query_shell_config_request,
+    },
+};
 
 use crate::scene::build_scene;
 
@@ -14,6 +20,7 @@ pub const NODE_BTN_SIGN_IN: u64 = 4;
 pub const NODE_STATUS: u64 = 5;
 pub const NODE_BTN_REBOOT: u64 = 6;
 pub const NODE_BTN_POWEROFF: u64 = 7;
+pub const NODE_BTN_KEYMAP: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginMode {
@@ -34,10 +41,10 @@ pub struct LoginConfig {
 impl Default for LoginConfig {
     fn default() -> Self {
         Self {
-            x: 370,
-            y: 200,
-            w: 540,
-            h: 380,
+            x: 0,
+            y: 0,
+            w: 1280,
+            h: 800,
             mode: LoginMode::Login,
             max_idle_polls: 0,
         }
@@ -59,8 +66,8 @@ impl LoginConfig {
                     match k {
                         "win_x" => cfg.x = n,
                         "win_y" => cfg.y = n,
-                        "win_w" => cfg.w = n.clamp(460, 900),
-                        "win_h" => cfg.h = n.clamp(320, 640),
+                        "win_w" => cfg.w = n.clamp(460, 3840),
+                        "win_h" => cfg.h = n.clamp(320, 2160),
                         "max_polls" => cfg.max_idle_polls = n,
                         _ => {}
                     }
@@ -74,6 +81,9 @@ impl LoginConfig {
 pub trait LoginBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
     fn sleep_briefly(&mut self);
+    fn wall_secs(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +91,9 @@ pub struct LoginState {
     pub mode: LoginMode,
     pub lang: String,
     pub theme: String,
+    pub keymap: String,
+    pub shell_theme: ShellThemeSnapshot,
+    pub wall_secs: u64,
     pub hostname: String,
     pub timezone: String,
     pub username: String,
@@ -97,6 +110,9 @@ impl LoginState {
             mode,
             lang: String::from("en"),
             theme: String::from("dark"),
+            keymap: String::from("us"),
+            shell_theme: ShellThemeSnapshot::default(),
+            wall_secs: 0,
             hostname: String::from("rustic-os"),
             timezone: String::from("UTC"),
             username: String::from("user"),
@@ -126,25 +142,30 @@ fn rbus_req(
     }
 }
 
-fn open_window(
-    bus: &mut impl LoginBus,
-    cfg: &LoginConfig,
-    title: &str,
-) -> Result<u64, &'static str> {
-    let open = bus
-        .call(&rbus_req(
-            "ui",
-            "open",
-            "service:ui",
-            vec![
-                (String::from("title"), Value::Str(String::from(title))),
-                (String::from("x"), Value::U64(cfg.x)),
-                (String::from("y"), Value::U64(cfg.y)),
-                (String::from("w"), Value::U64(cfg.w)),
-                (String::from("h"), Value::U64(cfg.h)),
-            ],
-        ))
-        .map_err(|_| "open_failed")?;
+fn query_display_bounds(bus: &mut impl LoginBus, cfg: &LoginConfig) -> (u64, u64) {
+    if let Ok(resp) = bus.call(&rbus_req("ui", "info", "service:ui", Vec::new()))
+        && resp.status.is_ok()
+    {
+        let fw = resp
+            .payload
+            .get("width")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let fh = resp
+            .payload
+            .get("height")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if fw >= 640 && fh >= 480 {
+            return (fw.min(3840), fh.min(2160));
+        }
+    }
+    (cfg.w.clamp(460, 3840), cfg.h.clamp(320, 2160))
+}
+
+fn open_window(bus: &mut impl LoginBus, w: u64, h: u64, title: &str) -> Result<u64, &'static str> {
+    let req = open_window_request(title, 0, 0, w, h, WIN_FLAG_FULLSCREEN | WIN_FLAG_FRAMELESS);
+    let open = bus.call(&req).map_err(|_| "open_failed")?;
     if open.status.is_err() {
         return Err("open_rejected");
     }
@@ -180,6 +201,53 @@ fn push_scene(
     Ok(())
 }
 
+fn sync_shell_appearance(bus: &mut impl LoginBus, state: &mut LoginState) {
+    let mut snap = ShellThemeSnapshot::default();
+    let mut theme_from_shell = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        snap = parse_shell_config(&resp.payload);
+        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
+            theme_from_shell = true;
+        }
+        if let Some(layout) = resp.payload.get("layout").and_then(Value::as_str) {
+            snap.layout_mode = String::from(layout);
+        }
+        if let Some(topbar) = resp.payload.get("topbar").and_then(Value::as_str) {
+            snap.top_bar_mode = String::from(topbar);
+        }
+        if let Some(ctrl) = resp.payload.get("controls").and_then(Value::as_str) {
+            snap.controls_side = String::from(ctrl);
+        }
+    }
+    if !theme_from_shell {
+        if let Ok(resp) = bus.call(&rbus_req("ui", "theme", "service:ui", Vec::new()))
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            state.theme = String::from(t);
+            snap.dark = !t.eq_ignore_ascii_case("light");
+        } else {
+            snap.dark = !state.theme.eq_ignore_ascii_case("light");
+        }
+    } else {
+        state.theme = String::from(if snap.dark { "dark" } else { "light" });
+    }
+    state.shell_theme = snap;
+
+    if let Ok(resp) = bus.call(&rbus_req("ui", "keymap", "service:ui", Vec::new()))
+        && resp.status.is_ok()
+        && let Some(km) = resp.payload.get("keymap").and_then(Value::as_str)
+        && !km.is_empty()
+    {
+        state.keymap = String::from(km);
+    } else {
+        state.keymap = String::from(if state.lang == "es" { "es" } else { "us" });
+    }
+}
+
 fn refresh_session_meta(bus: &mut impl LoginBus, state: &mut LoginState) {
     if let Ok(resp) = bus.call(&rbus_req(
         "session",
@@ -206,10 +274,33 @@ fn refresh_session_meta(bus: &mut impl LoginBus, state: &mut LoginState) {
             state.timezone = String::from(tz);
         }
     }
+    sync_shell_appearance(bus, state);
+    state.wall_secs = bus.wall_secs();
     state.status_line = if state.lang == "es" {
         String::from("Introduce tu contrasena para acceder y desbloquear /vault")
     } else {
         String::from("Enter password to sign in and unlock /vault")
+    };
+}
+
+fn toggle_keymap(bus: &mut impl LoginBus, state: &mut LoginState) {
+    let next = if state.keymap.eq_ignore_ascii_case("es") {
+        "us"
+    } else {
+        "es"
+    };
+    let _ = bus.call(&rbus_req(
+        "ui",
+        "keymap",
+        "service:ui",
+        vec![(String::from("layout"), Value::Str(String::from(next)))],
+    ));
+    state.keymap = String::from(next);
+    state.error_flash = false;
+    state.status_line = if state.lang == "es" {
+        format!("Teclado cambiado a {}", next.to_ascii_uppercase())
+    } else {
+        format!("Keyboard layout: {}", next.to_ascii_uppercase())
     };
 }
 
@@ -270,9 +361,8 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
         LoginMode::Login => "RusticOS Login",
         LoginMode::Lock => "RusticOS Lock Screen",
     };
-    let mut window_id = open_window(bus, cfg, title)?;
-    let mut w = cfg.w;
-    let mut h = cfg.h;
+    let (mut w, mut h) = query_display_bounds(bus, cfg);
+    let mut window_id = open_window(bus, w, h, title)?;
     push_scene(bus, window_id, &state, w, h)?;
 
     let mut idle_polls = 0u64;
@@ -329,8 +419,8 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                 if let Some((rw, rh)) = arg.split_once('x')
                     && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                 {
-                    w = nw.clamp(460, 900);
-                    h = nh.clamp(320, 640);
+                    w = nw.clamp(460, 3840);
+                    h = nh.clamp(320, 2160);
                 }
                 continue;
             }
@@ -359,6 +449,9 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                     if state.authenticated {
                         break;
                     }
+                }
+                (NODE_BTN_KEYMAP, "click") => {
+                    toggle_keymap(bus, &mut state);
                 }
                 (NODE_BTN_REBOOT, "click") => {
                     let _ = bus.call(&rbus_req(
@@ -394,7 +487,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
 
         // Prevent lock-screen bypass: if the user clicked [X] without authenticating, reopen!
         if dismissed_unauth {
-            match open_window(bus, cfg, title) {
+            match open_window(bus, w, h, title) {
                 Ok(new_id) => {
                     window_id = new_id;
                     state.error_flash = true;
@@ -410,7 +503,13 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             }
         }
 
-        if handled_any {
+        let now = bus.wall_secs();
+        let clock_changed = now > 0 && (now / 60) != (state.wall_secs / 60);
+        if clock_changed {
+            state.wall_secs = now;
+        }
+
+        if handled_any || clock_changed {
             push_scene(bus, window_id, &state, w, h)?;
             continue;
         }
@@ -438,8 +537,13 @@ mod tests {
     struct MockLoginBus {
         events: VecDeque<(u64, &'static str, &'static str)>,
         opens: u64,
+        last_open_flags: u64,
+        last_open_size: (u64, u64),
+        last_cmd_count: usize,
         closes: u64,
+        keymap: String,
         attempts: Vec<(String, String)>,
+        shell_config_not_found: bool,
     }
 
     fn ok_resp(payload: Value) -> CallResponse {
@@ -463,15 +567,53 @@ mod tests {
     impl LoginBus for MockLoginBus {
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
             match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "info") => Ok(ok_resp(Value::Map(vec![
+                    (String::from("width"), Value::U64(1440)),
+                    (String::from("height"), Value::U64(900)),
+                ]))),
+                ("ui", "shell_config") => {
+                    if self.shell_config_not_found {
+                        Err(RBusError::NotFound)
+                    } else {
+                        Ok(ok_resp(Value::Map(vec![
+                            (String::from("accent"), Value::Str(String::from("ember"))),
+                            (String::from("wallpaper"), Value::Str(String::from("ember"))),
+                        ])))
+                    }
+                }
+                ("ui", "keymap") => {
+                    if let Some(l) = req.arg("layout").and_then(Value::as_str) {
+                        self.keymap = String::from(l);
+                    }
+                    Ok(ok_resp(Value::Map(vec![(
+                        String::from("keymap"),
+                        Value::Str(self.keymap.clone()),
+                    )])))
+                }
                 ("ui", "open") => {
                     self.opens += 1;
+                    self.last_open_flags = req.arg("flags").and_then(Value::as_u64).unwrap_or(0);
+                    self.last_open_size = (
+                        req.arg("w").and_then(Value::as_u64).unwrap_or(0),
+                        req.arg("h").and_then(Value::as_u64).unwrap_or(0),
+                    );
                     Ok(ok_resp(Value::Map(vec![(
                         String::from("window_id"),
                         Value::U64(self.opens),
                     )])))
                 }
                 ("ui", "set_scene") => {
-                    assert!(matches!(req.arg("cmds"), Some(Value::List(v)) if !v.is_empty()));
+                    let cmds = match req.arg("cmds") {
+                        Some(Value::List(v)) => v,
+                        _ => panic!("missing cmds list"),
+                    };
+                    assert!(!cmds.is_empty());
+                    assert!(
+                        cmds.len() < 160,
+                        "login-gui cmds should stay concise, got {}",
+                        cmds.len()
+                    );
+                    self.last_cmd_count = cmds.len();
                     Ok(ok_resp(Value::Null))
                 }
                 ("ui", "close") => {
@@ -523,6 +665,9 @@ mod tests {
             }
         }
         fn sleep_briefly(&mut self) {}
+        fn wall_secs(&self) -> u64 {
+            1_798_325_073 // 2026-12-26T22:44:33Z
+        }
     }
 
     #[test]
@@ -530,14 +675,20 @@ mod tests {
         let mut bus = MockLoginBus {
             events: VecDeque::from(vec![
                 (0, "close", ""), // Attempt to dismiss lock screen -> must reopen!
+                (NODE_BTN_KEYMAP, "click", ""),
                 (NODE_INPUT_PASS, "set_value", "wrong"),
                 (NODE_INPUT_PASS, "submit", ""),
                 (NODE_INPUT_PASS, "set_value", "MiClave2026"),
                 (NODE_BTN_SIGN_IN, "click", ""),
             ]),
             opens: 0,
+            last_open_flags: 0,
+            last_open_size: (0, 0),
+            last_cmd_count: 0,
             closes: 0,
+            keymap: String::from("es"),
             attempts: Vec::new(),
+            shell_config_not_found: true,
         };
         let cfg = LoginConfig {
             mode: LoginMode::Lock,
@@ -549,6 +700,12 @@ mod tests {
             bus.opens, 2,
             "dismissing unauthenticated must reopen window"
         );
+        assert_eq!(
+            bus.last_open_flags,
+            WIN_FLAG_FULLSCREEN | WIN_FLAG_FRAMELESS
+        );
+        assert_eq!(bus.last_open_size, (1440, 900));
+        assert_eq!(bus.keymap, "us");
         assert_eq!(bus.closes, 1, "must close cleanly once authenticated");
         assert_eq!(
             bus.attempts,

@@ -1,25 +1,67 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Semantic tree and coalesced ANSI/VT100 256-color/TrueColor display-list encoder for
-//! `/bin/desktop-term.elf`.
+//! Aurora Forge v5 semantic tree and coalesced ANSI/VT100 256-color/TrueColor display-list
+//! encoder for `/bin/desktop-term.elf`.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_sdk::rbus::Value;
+use rustic_sdk::{
+    rbus::Value,
+    ui_kit::{FAMILY_SANS, ThemePalette, WEIGHT_BOLD, center_text_y, icon},
+};
 
-use crate::vt100::{Cell, DEFAULT_BG, Vt100Screen};
+use crate::vt100::{Cell, DEFAULT_BG, DEFAULT_FG, Vt100Screen};
 
 use super::{
-    BG_COLOR, CHAR_WIDTH, CURSOR_COLOR, DIVIDER_COLOR, HEADER_BANNER, HEADER_BG_COLOR,
-    HEADER_HEIGHT, HEADER_TEXT_COLOR, INPUT_TEXT_COLOR, LINE_HEIGHT, OUTPUT_TEXT_COLOR,
-    OUTPUT_TOP_Y, PROMPT_NODE_ID, PROMPT_PREFIX, PROMPT_TEXT_COLOR, TermState,
+    CHAR_WIDTH, LINE_HEIGHT, PROMPT_NODE_ID, PROMPT_PREFIX, PTY_STRIP_HEIGHT, PTY_TOP_Y,
+    SHELL_TOP_Y, TermState,
 };
 
 /// Upper bound on total draw commands emitted in a single `ui.set_scene` packet so colorful
 /// 256-color/TrueColor frames stay comfortably inside `RBusClient`'s 32 KiB wire budget.
 const MAX_SCENE_CMDS: usize = 260;
+
+struct TermColors {
+    canvas_bg: u32,
+    output_fg: u32,
+    input_fg: u32,
+    prompt_fg: u32,
+    cursor_fg: u32,
+    track_bg: u32,
+    thumb_bg: u32,
+    pal: ThemePalette,
+}
+
+impl TermColors {
+    fn from_state(state: &TermState) -> Self {
+        let pal = state.shell_theme.palette();
+        if pal.dark {
+            Self {
+                canvas_bg: 0xFF12_151C, // Obsidian Mist canvas
+                output_fg: 0xFFEC_F0F6, // Crisp off-white
+                input_fg: 0xFFF8_FAFC,
+                prompt_fg: pal.accent,
+                cursor_fg: pal.accent,
+                track_bg: pal.bg_surface,
+                thumb_bg: pal.border_strong,
+                pal,
+            }
+        } else {
+            Self {
+                canvas_bg: 0xFFF8_FAFC, // Alabaster Mist canvas
+                output_fg: 0xFF0F_172A, // Slate-900
+                input_fg: 0xFF0F_172A,
+                prompt_fg: pal.accent,
+                cursor_fg: pal.accent,
+                track_bg: pal.bg_elevated,
+                thumb_bg: pal.border_strong,
+                pal,
+            }
+        }
+    }
+}
 
 fn semantic_node(
     id: u64,
@@ -58,6 +100,77 @@ fn cmd_fill_rect(x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
     ])
 }
 
+fn cmd_rounded_rect(x: u64, y: u64, w: u64, h: u64, radius: u16, color: u32) -> Value {
+    Value::Map(vec![
+        (
+            String::from("kind"),
+            Value::Str(String::from("rounded_rect")),
+        ),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("w"), Value::U64(w)),
+        (String::from("h"), Value::U64(h)),
+        (String::from("radius"), Value::U64(u64::from(radius))),
+        (String::from("color"), Value::U64(u64::from(color))),
+    ])
+}
+
+fn cmd_rounded_border(
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    radius: u16,
+    thickness: u8,
+    color: u32,
+) -> Value {
+    Value::Map(vec![
+        (
+            String::from("kind"),
+            Value::Str(String::from("rounded_border")),
+        ),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("w"), Value::U64(w)),
+        (String::from("h"), Value::U64(h)),
+        (String::from("radius"), Value::U64(u64::from(radius))),
+        (String::from("thickness"), Value::U64(u64::from(thickness))),
+        (String::from("color"), Value::U64(u64::from(color))),
+    ])
+}
+
+fn cmd_icon(x: u64, y: u64, size: u16, icon_id: u16, color: u32) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("icon"))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("size"), Value::U64(u64::from(size))),
+        (String::from("icon_id"), Value::U64(u64::from(icon_id))),
+        (String::from("color"), Value::U64(u64::from(color))),
+    ])
+}
+
+fn cmd_text_px(
+    x: u64,
+    y: u64,
+    px_size: u16,
+    weight: u64,
+    family: u64,
+    color: u32,
+    text: &str,
+) -> Value {
+    Value::Map(vec![
+        (String::from("kind"), Value::Str(String::from("text_px"))),
+        (String::from("x"), Value::U64(x)),
+        (String::from("y"), Value::U64(y)),
+        (String::from("px_size"), Value::U64(u64::from(px_size))),
+        (String::from("weight"), Value::U64(weight)),
+        (String::from("family"), Value::U64(family)),
+        (String::from("color"), Value::U64(u64::from(color))),
+        (String::from("text"), Value::Str(String::from(text))),
+    ])
+}
+
 fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
     Value::Map(vec![
         (String::from("kind"), Value::Str(String::from("text_mono"))),
@@ -68,15 +181,14 @@ fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
     ])
 }
 
-/// Emits coalesced colored spans (`fill_rect` for non-default backgrounds, `text` for runs of
+/// Emits coalesced colored spans (`fill_rect` for non-default backgrounds, `text_mono` for runs of
 /// consecutive cells sharing `(fg, bg, underline)`, plus underline bars) for one terminal row.
-fn emit_row_spans(cells: &[Cell], y: u64, cmds: &mut Vec<Value>) {
+fn emit_row_spans(cells: &[Cell], y: u64, tc: &TermColors, cmds: &mut Vec<Value>) {
     let mut col = 0usize;
     while col < cells.len() && cmds.len() + 3 < MAX_SCENE_CMDS {
         let (fg, bg) = cells[col].resolved_colors();
         let underline = cells[col].underline;
 
-        // Skip runs of plain spaces with the default background color.
         if cells[col].ch == ' ' && bg == DEFAULT_BG && !underline {
             col += 1;
             continue;
@@ -90,7 +202,6 @@ fn emit_row_spans(cells: &[Cell], y: u64, cmds: &mut Vec<Value>) {
                 break;
             }
             if cells[col].ch == ' ' && bg == DEFAULT_BG && !underline {
-                // Keep single interior spaces inside a text span, stop on multi-space gap.
                 let next_is_space = cells
                     .get(col + 1)
                     .is_none_or(|n| n.ch == ' ' && n.resolved_colors().1 == DEFAULT_BG);
@@ -108,35 +219,45 @@ fn emit_row_spans(cells: &[Cell], y: u64, cmds: &mut Vec<Value>) {
         }
         let x = 8 + (start as u64) * u64::from(CHAR_WIDTH);
         let w = span_cols * u64::from(CHAR_WIDTH);
+        let resolved_fg = if fg == DEFAULT_FG { tc.output_fg } else { fg };
         if bg != DEFAULT_BG {
             cmds.push(cmd_fill_rect(x, y, w, u64::from(LINE_HEIGHT), bg));
         }
         if !run.trim().is_empty() {
-            cmds.push(cmd_text(x, y, fg, &run));
+            cmds.push(cmd_text(x, y, resolved_fg, &run));
         }
         if underline {
-            cmds.push(cmd_fill_rect(x, y + u64::from(LINE_HEIGHT) - 2, w, 1, fg));
+            cmds.push(cmd_fill_rect(
+                x,
+                y + u64::from(LINE_HEIGHT) - 2,
+                w,
+                1,
+                resolved_fg,
+            ));
         }
     }
 }
 
 /// Renders one ANSI-styled shell line by feeding it into a 1-row [`Vt100Screen`].
-fn emit_styled_line(styled: &str, max_cols: usize, y: u64, cmds: &mut Vec<Value>) {
+fn emit_styled_line(styled: &str, max_cols: usize, y: u64, tc: &TermColors, cmds: &mut Vec<Value>) {
     if !styled.contains('\x1b') {
-        let color = if styled.starts_with(PROMPT_PREFIX) {
-            PROMPT_TEXT_COLOR
-        } else {
-            OUTPUT_TEXT_COLOR
-        };
-        if !styled.is_empty() && cmds.len() < MAX_SCENE_CMDS {
-            cmds.push(cmd_text(8, y, color, styled));
+        if let Some(rest) = styled.strip_prefix(PROMPT_PREFIX) {
+            if cmds.len() + 2 <= MAX_SCENE_CMDS {
+                cmds.push(cmd_text(8, y, tc.prompt_fg, PROMPT_PREFIX));
+                if !rest.is_empty() {
+                    let rx = 8 + (PROMPT_PREFIX.len() as u64) * u64::from(CHAR_WIDTH);
+                    cmds.push(cmd_text(rx, y, tc.input_fg, rest));
+                }
+            }
+        } else if !styled.is_empty() && cmds.len() < MAX_SCENE_CMDS {
+            cmds.push(cmd_text(8, y, tc.output_fg, styled));
         }
         return;
     }
     let mut row_vt = Vt100Screen::new(max_cols.max(16), 4);
     row_vt.feed_str(styled);
     if let Some(cells) = row_vt.active_grid().first() {
-        emit_row_spans(cells, y, cmds);
+        emit_row_spans(cells, y, tc, cmds);
     }
 }
 
@@ -148,6 +269,7 @@ pub(super) fn encode_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
 }
 
 fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
+    let tc = TermColors::from_state(state);
     let inner_w = u64::from(state.client_w.saturating_sub(16).max(CHAR_WIDTH));
     let rows = state.vt.rows();
     let cols = state.vt.cols();
@@ -190,7 +312,12 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         "banner",
         &pty_label,
         false,
-        (8, 6, inner_w, u64::from(LINE_HEIGHT)),
+        (
+            6,
+            4,
+            u64::from(state.client_w.saturating_sub(12)),
+            u64::from(PTY_STRIP_HEIGHT),
+        ),
         Vec::new(),
     ));
 
@@ -200,27 +327,43 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         0,
         u64::from(state.client_w),
         u64::from(state.client_h),
-        BG_COLOR,
+        tc.canvas_bg,
     ));
-    cmds.push(cmd_fill_rect(
-        0,
-        0,
-        u64::from(state.client_w),
-        u64::from(HEADER_HEIGHT),
-        HEADER_BG_COLOR,
+
+    // Sleek slim 22px rounded accent PTY status strip.
+    let strip_w = u64::from(state.client_w.saturating_sub(12).max(40));
+    let strip_h = u64::from(PTY_STRIP_HEIGHT);
+    cmds.push(cmd_rounded_rect(
+        6,
+        4,
+        strip_w,
+        strip_h,
+        7,
+        tc.pal.accent_soft,
     ));
-    cmds.push(cmd_fill_rect(
-        0,
-        u64::from(HEADER_HEIGHT),
-        u64::from(state.client_w),
+    cmds.push(cmd_rounded_border(
+        6,
+        4,
+        strip_w,
+        strip_h,
+        7,
         1,
-        DIVIDER_COLOR,
+        tc.pal.accent,
     ));
-    cmds.push(cmd_text(8, 6, HEADER_TEXT_COLOR, &pty_label));
+    cmds.push(cmd_icon(14, 9, 12, icon::TERMINAL, tc.pal.accent));
+    cmds.push(cmd_text_px(
+        32,
+        center_text_y(4, strip_h, 11),
+        11,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        tc.pal.text_primary,
+        &pty_label,
+    ));
 
     let grid = state.vt.active_grid();
     for (r, cells) in grid.iter().enumerate() {
-        let y = u64::from(OUTPUT_TOP_Y) + (r as u64) * u64::from(LINE_HEIGHT);
+        let y = u64::from(PTY_TOP_Y) + (r as u64) * u64::from(LINE_HEIGHT);
         let text = state.vt.row_text(r);
         let name = format!("line_{r}");
         let line_w = ((text.chars().count() as u64) * u64::from(CHAR_WIDTH))
@@ -234,25 +377,25 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
             (8, y, line_w, u64::from(LINE_HEIGHT)),
             Vec::new(),
         ));
-        emit_row_spans(cells, y, &mut cmds);
+        emit_row_spans(cells, y, &tc, &mut cmds);
     }
 
     if state.vt.cursor_visible() && cmds.len() + 2 <= MAX_SCENE_CMDS {
         let (cr, cc) = state.vt.cursor();
         let cx = 8 + (cc as u64) * u64::from(CHAR_WIDTH);
-        let cy = u64::from(OUTPUT_TOP_Y) + (cr as u64) * u64::from(LINE_HEIGHT);
+        let cy = u64::from(PTY_TOP_Y) + (cr as u64) * u64::from(LINE_HEIGHT);
         cmds.push(cmd_fill_rect(
             cx,
             cy,
             u64::from(CHAR_WIDTH),
             u64::from(LINE_HEIGHT),
-            CURSOR_COLOR,
+            tc.cursor_fg,
         ));
         let under = state.vt.cell(cr, cc).ch;
         if under != ' ' {
             let mut s = String::new();
             s.push(under);
-            cmds.push(cmd_text(cx, cy, BG_COLOR, &s));
+            cmds.push(cmd_text(cx, cy, tc.canvas_bg, &s));
         }
     }
 
@@ -260,6 +403,7 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
 }
 
 fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
+    let tc = TermColors::from_state(state);
     let visible = state.visible_lines();
     let visible_ansi = state.visible_ansi_lines();
     let inner_w = u64::from(state.client_w.saturating_sub(16).max(CHAR_WIDTH));
@@ -282,45 +426,29 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         (0, 0, u64::from(state.client_w), u64::from(state.client_h)),
         child_ids,
     ));
+    // Preserve semantic node id=1 name="banner" for accessibility/test contracts while keeping
+    // the visual canvas completely clean (zero bulky internal titlebar/divider chrome).
     nodes.push(semantic_node(
         1,
         "heading",
         "banner",
         &state.title,
         false,
-        (8, 6, inner_w, u64::from(LINE_HEIGHT)),
+        (8, 0, inner_w, u64::from(SHELL_TOP_Y)),
         Vec::new(),
     ));
 
-    let mut cmds = Vec::with_capacity(visible.len() + 12);
+    let mut cmds = Vec::with_capacity(visible.len() + 8);
     cmds.push(cmd_fill_rect(
         0,
         0,
         u64::from(state.client_w),
         u64::from(state.client_h),
-        BG_COLOR,
+        tc.canvas_bg,
     ));
-    cmds.push(cmd_fill_rect(
-        0,
-        0,
-        u64::from(state.client_w),
-        u64::from(HEADER_HEIGHT),
-        HEADER_BG_COLOR,
-    ));
-    cmds.push(cmd_fill_rect(
-        0,
-        u64::from(HEADER_HEIGHT),
-        u64::from(state.client_w),
-        1,
-        DIVIDER_COLOR,
-    ));
-    let banner = format!("{HEADER_BANNER} [{}x{}]", state.vt.cols(), state.vt.rows());
-    let max_hdr = max_cols.saturating_sub(1);
-    let hdr_fit: String = banner.chars().take(max_hdr).collect();
-    cmds.push(cmd_text(8, 6, HEADER_TEXT_COLOR, &hdr_fit));
 
     for (idx, line) in visible.iter().enumerate() {
-        let y = u64::from(OUTPUT_TOP_Y) + (idx as u64) * u64::from(LINE_HEIGHT);
+        let y = u64::from(SHELL_TOP_Y) + (idx as u64) * u64::from(LINE_HEIGHT);
         let line_w = ((line.chars().count() as u64) * u64::from(CHAR_WIDTH))
             .clamp(u64::from(CHAR_WIDTH), inner_w);
         let name = format!("line_{idx}");
@@ -334,10 +462,10 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
             Vec::new(),
         ));
         let styled = visible_ansi.get(idx).map(String::as_str).unwrap_or(line);
-        emit_styled_line(styled, max_cols, y, &mut cmds);
+        emit_styled_line(styled, max_cols, y, &tc, &mut cmds);
     }
 
-    let prompt_y = u64::from(OUTPUT_TOP_Y) + (visible.len() as u64) * u64::from(LINE_HEIGHT);
+    let prompt_y = u64::from(SHELL_TOP_Y) + (visible.len() as u64) * u64::from(LINE_HEIGHT);
     let prompt_text = format!("{PROMPT_PREFIX}{}", state.input_buf);
     let prompt_w = ((prompt_text.chars().count() as u64) * u64::from(CHAR_WIDTH))
         .clamp(u64::from(CHAR_WIDTH), inner_w);
@@ -351,27 +479,28 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         Vec::new(),
     ));
 
-    cmds.push(cmd_text(8, prompt_y, PROMPT_TEXT_COLOR, PROMPT_PREFIX));
+    cmds.push(cmd_text(8, prompt_y, tc.prompt_fg, PROMPT_PREFIX));
     let input_x = 8 + (PROMPT_PREFIX.len() as u64) * u64::from(CHAR_WIDTH);
     if !state.input_buf.is_empty() {
-        cmds.push(cmd_text(
-            input_x,
-            prompt_y,
-            INPUT_TEXT_COLOR,
-            &state.input_buf,
-        ));
+        cmds.push(cmd_text(input_x, prompt_y, tc.input_fg, &state.input_buf));
     }
     let cursor_x = input_x + (state.input_buf.chars().count() as u64) * u64::from(CHAR_WIDTH);
-    cmds.push(cmd_text(cursor_x, prompt_y, CURSOR_COLOR, "_"));
+    cmds.push(cmd_text(cursor_x, prompt_y, tc.cursor_fg, "_"));
 
-    // Right-edge visual scrollbar whenever scrollback exceeds visible rows.
+    // Sleek rounded right-edge scrollbar whenever scrollback exceeds visible rows.
     let cap = state.max_visible_lines();
-    if state.output_lines.len() > cap && state.client_w > 24 && state.client_h > HEADER_HEIGHT + 24
-    {
+    if state.output_lines.len() > cap && state.client_w > 24 && state.client_h > SHELL_TOP_Y + 24 {
         let track_x = u64::from(state.client_w.saturating_sub(9));
-        let track_y = u64::from(HEADER_HEIGHT + 3);
-        let track_h = u64::from(state.client_h.saturating_sub(HEADER_HEIGHT + 6));
-        cmds.push(cmd_fill_rect(track_x, track_y, 7, track_h, HEADER_BG_COLOR));
+        let track_y = u64::from(SHELL_TOP_Y);
+        let track_h = u64::from(state.client_h.saturating_sub(SHELL_TOP_Y * 2));
+        cmds.push(cmd_rounded_rect(
+            track_x,
+            track_y,
+            6,
+            track_h,
+            3,
+            tc.track_bg,
+        ));
         let max_off = state.output_lines.len().saturating_sub(cap).max(1) as u64;
         let off = (state.scroll_offset.min(max_off as usize)) as u64;
         let thumb_h = ((track_h * (cap as u64)) / (state.output_lines.len() as u64))
@@ -379,12 +508,13 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
             .min(track_h);
         let pos_from_top = max_off.saturating_sub(off);
         let thumb_y = track_y + ((track_h.saturating_sub(thumb_h)) * pos_from_top) / max_off;
-        cmds.push(cmd_fill_rect(
+        cmds.push(cmd_rounded_rect(
             track_x + 1,
             thumb_y,
-            5,
+            4,
             thumb_h,
-            DIVIDER_COLOR,
+            2,
+            tc.thumb_bg,
         ));
     }
 

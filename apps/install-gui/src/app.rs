@@ -3,7 +3,13 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_installer::install::InstallPlan;
-use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::{
+    rbus::{CallRequest, CallResponse, RBusError, Value},
+    ui_kit::{
+        ShellThemeSnapshot, WIN_FLAG_CENTERED, open_window_request, parse_shell_config,
+        query_shell_config_request,
+    },
+};
 
 use crate::{
     i18n::{Lang, TIMEZONES, tr},
@@ -117,8 +123,8 @@ impl WizardConfig {
                 match k {
                     "win_x" => cfg.x = n,
                     "win_y" => cfg.y = n,
-                    "win_w" => cfg.w = n.clamp(700, 1200),
-                    "win_h" => cfg.h = n.clamp(460, 740),
+                    "win_w" => cfg.w = n.clamp(700, 1920),
+                    "win_h" => cfg.h = n.clamp(460, 1200),
                     "max_polls" => cfg.max_idle_polls = n,
                     _ => {}
                 }
@@ -140,6 +146,7 @@ pub struct WizardState {
     pub keymap: String,
     pub key_test: String,
     pub theme: String,
+    pub shell_theme: ShellThemeSnapshot,
     pub tz_index: usize,
     pub net_profile: String,
     pub net_mode: String,
@@ -179,6 +186,7 @@ impl Default for WizardState {
             keymap: String::from("es"),
             key_test: String::new(),
             theme: String::from("dark"),
+            shell_theme: ShellThemeSnapshot::default(),
             tz_index: 1, // Europe/Madrid by default when Spanish is selected
             net_profile: String::from("public_dhcp"),
             net_mode: String::from("dhcp"),
@@ -495,23 +503,48 @@ fn push_scene(
     Ok(())
 }
 
+fn sync_shell_theme(bus: &mut impl WizardBus, state: &mut WizardState) {
+    let mut snap = ShellThemeSnapshot::default();
+    let mut theme_from_shell = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        snap = parse_shell_config(&resp.payload);
+        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
+            theme_from_shell = true;
+        }
+        if let Some(layout) = resp.payload.get("layout").and_then(Value::as_str) {
+            snap.layout_mode = String::from(layout);
+        }
+        if let Some(topbar) = resp.payload.get("topbar").and_then(Value::as_str) {
+            snap.top_bar_mode = String::from(topbar);
+        }
+        if let Some(ctrl) = resp.payload.get("controls").and_then(Value::as_str) {
+            snap.controls_side = String::from(ctrl);
+        }
+    }
+    if !theme_from_shell
+        && let Ok(resp) = bus.call(&rbus_req("ui", "theme", "service:ui", Vec::new()))
+        && resp.status.is_ok()
+        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+    {
+        snap.dark = !t.eq_ignore_ascii_case("light");
+    }
+    state.theme = String::from(if snap.dark { "dark" } else { "light" });
+    state.shell_theme = snap;
+}
+
 /// Runs the interactive graphical RusticOS Installer wizard event loop.
 pub fn execute(bus: &mut impl WizardBus, cfg: &WizardConfig) -> Result<(), &'static str> {
     let open = bus
-        .call(&rbus_req(
-            "ui",
-            "open",
-            "service:ui",
-            vec![
-                (
-                    String::from("title"),
-                    Value::Str(String::from("RusticOS Installer")),
-                ),
-                (String::from("x"), Value::U64(cfg.x)),
-                (String::from("y"), Value::U64(cfg.y)),
-                (String::from("w"), Value::U64(cfg.w)),
-                (String::from("h"), Value::U64(cfg.h)),
-            ],
+        .call(&open_window_request(
+            "RusticOS Installer",
+            cfg.x,
+            cfg.y,
+            cfg.w,
+            cfg.h,
+            WIN_FLAG_CENTERED,
         ))
         .map_err(|_| "open_failed")?;
     if open.status.is_err() {
@@ -527,6 +560,7 @@ pub fn execute(bus: &mut impl WizardBus, cfg: &WizardConfig) -> Result<(), &'sta
     let mut h = cfg.h;
     let mut state = WizardState::default();
     probe_hardware(bus, &mut state);
+    sync_shell_theme(bus, &mut state);
     // Default live keymap to match initial Spanish selection if user hasn't changed it.
     let _ = bus.call(&rbus_req(
         "ui",
@@ -675,8 +709,8 @@ fn handle_event(
         if let Some((rw, rh)) = arg.split_once('x')
             && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
         {
-            *w = nw.clamp(700, 1200);
-            *h = nh.clamp(460, 740);
+            *w = nw.clamp(700, 1920);
+            *h = nh.clamp(460, 1200);
         }
         return;
     }
@@ -737,6 +771,7 @@ fn handle_event(
         }
         (NODE_BTN_THEME_DARK, "click") => {
             state.theme = String::from("dark");
+            state.shell_theme.dark = true;
             let _ = bus.call(&rbus_req(
                 "ui",
                 "theme",
@@ -747,6 +782,7 @@ fn handle_event(
         }
         (NODE_BTN_THEME_LIGHT, "click") => {
             state.theme = String::from("light");
+            state.shell_theme.dark = false;
             let _ = bus.call(&rbus_req(
                 "ui",
                 "theme",
