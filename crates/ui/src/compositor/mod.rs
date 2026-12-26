@@ -10,12 +10,14 @@ mod overlays;
 mod render;
 pub mod shell_bar;
 mod shell_bar_draw;
+pub mod shell_state;
 pub mod shell_theme;
 mod types;
 
 pub use a11y::*;
 pub use chrome::*;
 pub use shell_bar::*;
+pub use shell_state::*;
 pub use shell_theme::*;
 pub use types::*;
 
@@ -91,6 +93,7 @@ pub struct Desktop {
     monitors: Vec<MonitorDesc>,
     sr_log: Vec<ScreenReaderEntry>,
     next_sr_seq: u64,
+    pub(super) m92: ShellOverlayState,
 }
 
 impl Desktop {
@@ -148,6 +151,7 @@ impl Desktop {
             monitors: Self::default_monitors(width, height),
             sr_log: Vec::new(),
             next_sr_seq: 1,
+            m92: ShellOverlayState::default(),
         }
     }
 

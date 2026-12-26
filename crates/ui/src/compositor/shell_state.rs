@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Aurora Forge v5 shell overlay, telemetry, snapping, auto-tiling, and animation state (`M92`).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::anim::{Q16_ONE, Tween};
+use crate::semantic::WindowId;
+use crate::surface::Rect;
+
+use super::{Desktop, DesktopNotification, WORKSPACE_COUNT};
+
+/// Maximum entries retained in the floating clipboard history (`Super+V`).
+pub const MAX_CLIPBOARD_HISTORY: usize = 8;
+/// Maximum notifications retained in the Quick Access Drawer inbox.
+pub const MAX_INBOX_NOTIFICATIONS: usize = 16;
+
+/// Active Aurora Forge v5 shell overlay (`M92`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ShellOverlayKind {
+    #[default]
+    None = 0,
+    ControlCenter = 1,
+    QuickAccessDrawer = 2,
+    MissionControl = 3,
+    SnapLayoutsPicker = 4,
+    ClipboardHistory = 5,
+}
+
+impl ShellOverlayKind {
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::None),
+            1 => Some(Self::ControlCenter),
+            2 => Some(Self::QuickAccessDrawer),
+            3 => Some(Self::MissionControl),
+            4 => Some(Self::SnapLayoutsPicker),
+            5 => Some(Self::ClipboardHistory),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ControlCenter => "control_center",
+            Self::QuickAccessDrawer => "drawer",
+            Self::MissionControl => "overview",
+            Self::SnapLayoutsPicker => "snap_picker",
+            Self::ClipboardHistory => "clipboard",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "none" | "close" | "off" => Some(Self::None),
+            "control_center" | "control" | "cc" => Some(Self::ControlCenter),
+            "drawer" | "quick_drawer" | "quick" | "qam" => Some(Self::QuickAccessDrawer),
+            "overview" | "mission_control" | "mc" => Some(Self::MissionControl),
+            "snap_picker" | "snap" | "layouts" => Some(Self::SnapLayoutsPicker),
+            "clipboard" | "clip" => Some(Self::ClipboardHistory),
+            _ => None,
+        }
+    }
+}
+
+/// Active tab inside the SteamOS-inspired Quick Access Drawer (`Super+Q` / Top Bar `•••`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum QuickDrawerTab {
+    #[default]
+    Performance = 0,
+    AiCow = 1,
+    Notifications = 2,
+    Focus = 3,
+}
+
+impl QuickDrawerTab {
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::Performance),
+            1 => Some(Self::AiCow),
+            2 => Some(Self::Notifications),
+            3 => Some(Self::Focus),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Performance => "performance",
+            Self::AiCow => "ai_cow",
+            Self::Notifications => "notifications",
+            Self::Focus => "focus",
+        }
+    }
+}
+
+/// System power profile selectable from the Quick Access Drawer (`POWER_CONTROL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PowerProfile {
+    Powersave = 0,
+    #[default]
+    Balanced = 1,
+    Performance = 2,
+}
+
+impl PowerProfile {
+    pub const fn from_u8(val: u8) -> Self {
+        match val {
+            0 => Self::Powersave,
+            2 => Self::Performance,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Powersave => "powersave",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "powersave" | "low" => Some(Self::Powersave),
+            "balanced" | "normal" => Some(Self::Balanced),
+            "performance" | "perf" | "high" => Some(Self::Performance),
+            _ => None,
+        }
+    }
+}
+
+/// Live system telemetry displayed in Control Center, Quick Access Drawer, and Mini Perf HUD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellTelemetry {
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub pending_approvals: u8,
+    pub fps: u8,
+    pub power_profile: PowerProfile,
+    pub ssh_active: bool,
+    pub cow_healthy: bool,
+    pub net_online: bool,
+    pub bt_enabled: bool,
+}
+
+impl Default for ShellTelemetry {
+    fn default() -> Self {
+        Self {
+            cpu_pct: 12,
+            ram_pct: 28,
+            pending_approvals: 0,
+            fps: 60,
+            power_profile: PowerProfile::Balanced,
+            ssh_active: false,
+            cow_healthy: true,
+            net_online: true,
+            bt_enabled: false,
+        }
+    }
+}
+
+impl ShellTelemetry {
+    /// Packs live shell telemetry into a single `u64` wire word (bit 63 = valid marker).
+    pub const fn pack_u64(self) -> u64 {
+        let cpu = if self.cpu_pct > 100 {
+            100
+        } else {
+            self.cpu_pct
+        } as u64;
+        let ram = if self.ram_pct > 100 {
+            100
+        } else {
+            self.ram_pct
+        } as u64;
+        let appr = self.pending_approvals as u64;
+        let fps = self.fps as u64;
+        let prof = (self.power_profile as u64) & 0x3;
+        let mut flags = prof;
+        if self.ssh_active {
+            flags |= 1 << 2;
+        }
+        if self.cow_healthy {
+            flags |= 1 << 3;
+        }
+        if self.net_online {
+            flags |= 1 << 4;
+        }
+        if self.bt_enabled {
+            flags |= 1 << 5;
+        }
+        (1u64 << 63) | cpu | (ram << 8) | (appr << 16) | (fps << 24) | (flags << 32)
+    }
+
+    /// Unpacks a `u64` wire word into [`ShellTelemetry`] when bit 63 is set.
+    pub const fn unpack_u64(word: u64) -> Option<Self> {
+        if (word & (1u64 << 63)) == 0 {
+            return None;
+        }
+        let raw_cpu = (word & 0xFF) as u8;
+        let raw_ram = ((word >> 8) & 0xFF) as u8;
+        let pending_approvals = ((word >> 16) & 0xFF) as u8;
+        let fps = ((word >> 24) & 0xFF) as u8;
+        let flags = (word >> 32) & 0xFF;
+        Some(Self {
+            cpu_pct: if raw_cpu > 100 { 100 } else { raw_cpu },
+            ram_pct: if raw_ram > 100 { 100 } else { raw_ram },
+            pending_approvals,
+            fps,
+            power_profile: PowerProfile::from_u8((flags & 0x3) as u8),
+            ssh_active: (flags & (1 << 2)) != 0,
+            cow_healthy: (flags & (1 << 3)) != 0,
+            net_online: (flags & (1 << 4)) != 0,
+            bt_enabled: (flags & (1 << 5)) != 0,
+        })
+    }
+}
+
+/// Extended Windows 11-style snap layout zone (`M92`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtendedSnapZone {
+    Left50,
+    Right50,
+    Left65,
+    Right35,
+    ThirdLeft,
+    ThirdCenter,
+    ThirdRight,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Maximize,
+}
+
+impl ExtendedSnapZone {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left50 => "Snap Left 50%",
+            Self::Right50 => "Snap Right 50%",
+            Self::Left65 => "Snap Left 65%",
+            Self::Right35 => "Snap Right 35%",
+            Self::ThirdLeft => "Snap Left Third",
+            Self::ThirdCenter => "Snap Center Third",
+            Self::ThirdRight => "Snap Right Third",
+            Self::TopLeft => "Snap Top-Left",
+            Self::TopRight => "Snap Top-Right",
+            Self::BottomLeft => "Snap Bottom-Left",
+            Self::BottomRight => "Snap Bottom-Right",
+            Self::Maximize => "Maximize",
+        }
+    }
+
+    pub const fn complement(self) -> Option<Self> {
+        match self {
+            Self::Left50 => Some(Self::Right50),
+            Self::Right50 => Some(Self::Left50),
+            Self::Left65 => Some(Self::Right35),
+            Self::Right35 => Some(Self::Left65),
+            Self::ThirdLeft => Some(Self::ThirdCenter),
+            Self::ThirdCenter => Some(Self::ThirdRight),
+            Self::ThirdRight => Some(Self::ThirdLeft),
+            Self::TopLeft => Some(Self::TopRight),
+            Self::TopRight => Some(Self::TopLeft),
+            Self::BottomLeft => Some(Self::BottomRight),
+            Self::BottomRight => Some(Self::BottomLeft),
+            Self::Maximize => None,
+        }
+    }
+}
+
+/// Active Snap Assist overlay offering partner windows in the complementary free zone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapAssistState {
+    pub anchor_win: WindowId,
+    pub target_zone: ExtendedSnapZone,
+    pub candidates: Vec<WindowId>,
+}
+
+/// Active drag of a window card inside Mission Control Overview onto a workspace thumbnail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverviewDragState {
+    pub win_id: WindowId,
+    pub start_x: i32,
+    pub start_y: i32,
+}
+
+/// Consolidated M92 shell overlay, snapping, auto-tiling, clipboard history, and animation state.
+#[derive(Clone, Debug)]
+pub struct ShellOverlayState {
+    pub active_overlay: ShellOverlayKind,
+    pub drawer_tab: QuickDrawerTab,
+    pub drawer_progress: Tween,
+    pub anim_clock_ms: u64,
+    pub reduced_motion: bool,
+    pub perf_hud_enabled: bool,
+    pub do_not_disturb: bool,
+    pub telemetry: ShellTelemetry,
+    pub auto_tiling: [bool; WORKSPACE_COUNT as usize],
+    pub clipboard_history: Vec<String>,
+    pub snap_picker_win: Option<WindowId>,
+    pub snap_picker_anchor: Option<Rect>,
+    pub snap_assist: Option<SnapAssistState>,
+    pub top_snap_bar_active: bool,
+    pub top_snap_bar_hover: Option<ExtendedSnapZone>,
+    pub overview_drag: Option<OverviewDragState>,
+    pub overview_hover_win: Option<WindowId>,
+    pub notification_inbox: Vec<DesktopNotification>,
+    pub window_snaps: Vec<(WindowId, ExtendedSnapZone)>,
+}
+
+impl Default for ShellOverlayState {
+    fn default() -> Self {
+        Self {
+            active_overlay: ShellOverlayKind::None,
+            drawer_tab: QuickDrawerTab::Performance,
+            drawer_progress: Tween::new(0),
+            anim_clock_ms: 0,
+            reduced_motion: false,
+            perf_hud_enabled: false,
+            do_not_disturb: false,
+            telemetry: ShellTelemetry::default(),
+            auto_tiling: [false; WORKSPACE_COUNT as usize],
+            clipboard_history: Vec::new(),
+            snap_picker_win: None,
+            snap_picker_anchor: None,
+            snap_assist: None,
+            top_snap_bar_active: false,
+            top_snap_bar_hover: None,
+            overview_drag: None,
+            overview_hover_win: None,
+            notification_inbox: Vec::new(),
+            window_snaps: Vec::new(),
+        }
+    }
+}
+
+impl ShellOverlayState {
+    pub fn record_clipboard(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.clipboard_history.retain(|s| s != text);
+        self.clipboard_history.insert(0, String::from(text));
+        self.clipboard_history.truncate(MAX_CLIPBOARD_HISTORY);
+    }
+
+    pub fn record_notification(&mut self, note: DesktopNotification) {
+        self.notification_inbox.insert(0, note);
+        self.notification_inbox.truncate(MAX_INBOX_NOTIFICATIONS);
+    }
+
+    pub fn drawer_slide_q16(&self) -> i32 {
+        self.drawer_progress.current_val.clamp(0, Q16_ONE)
+    }
+}
+
+impl Desktop {
+    /// Returns the currently active Aurora Forge M92 shell overlay.
+    pub const fn active_overlay(&self) -> ShellOverlayKind {
+        self.m92.active_overlay
+    }
+
+    /// Returns the active Quick Access Drawer tab.
+    pub const fn drawer_tab(&self) -> QuickDrawerTab {
+        self.m92.drawer_tab
+    }
+
+    /// Selects a tab inside the Quick Access Drawer and schedules a repaint.
+    pub fn set_drawer_tab(&mut self, tab: QuickDrawerTab) {
+        if self.m92.drawer_tab != tab {
+            self.m92.drawer_tab = tab;
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Updates live system telemetry displayed by Control Center, Quick Access Drawer, and Perf HUD.
+    pub fn set_shell_telemetry(&mut self, telemetry: ShellTelemetry) {
+        if self.m92.telemetry != telemetry {
+            self.m92.telemetry = telemetry;
+            if self.m92.perf_hud_enabled
+                || matches!(
+                    self.m92.active_overlay,
+                    ShellOverlayKind::ControlCenter | ShellOverlayKind::QuickAccessDrawer
+                )
+            {
+                self.mark_full_dirty();
+            }
+        }
+    }
+
+    /// Returns the latest live system telemetry snapshot.
+    pub const fn shell_telemetry(&self) -> ShellTelemetry {
+        self.m92.telemetry
+    }
+
+    /// Returns whether the corner Mini Performance HUD pill is enabled.
+    pub const fn perf_hud_enabled(&self) -> bool {
+        self.m92.perf_hud_enabled
+    }
+
+    /// Toggles the corner Mini Performance HUD pill.
+    pub fn set_perf_hud_enabled(&mut self, enabled: bool) {
+        if self.m92.perf_hud_enabled != enabled {
+            self.m92.perf_hud_enabled = enabled;
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Returns whether Do Not Disturb (Focus Mode) is active.
+    pub const fn do_not_disturb(&self) -> bool {
+        self.m92.do_not_disturb
+    }
+
+    /// Toggles Do Not Disturb (Focus Mode), suppressing floating toasts while recording to inbox.
+    pub fn set_do_not_disturb(&mut self, enabled: bool) {
+        if self.m92.do_not_disturb != enabled {
+            self.m92.do_not_disturb = enabled;
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Returns whether per-workspace Auto-Tiling is enabled on the active workspace.
+    pub const fn workspace_tiling_enabled(&self) -> bool {
+        let ws = self.active_workspace as usize;
+        if ws < WORKSPACE_COUNT as usize {
+            self.m92.auto_tiling[ws]
+        } else {
+            false
+        }
+    }
+
+    /// Returns the recent clipboard history entries (most recent first).
+    pub fn clipboard_history(&self) -> &[String] {
+        &self.m92.clipboard_history
+    }
+
+    /// Returns the retained notification inbox entries (most recent first).
+    pub fn notification_inbox(&self) -> &[DesktopNotification] {
+        &self.m92.notification_inbox
+    }
+
+    /// Opens or closes an Aurora Forge M92 shell overlay (with drawer slide animation).
+    pub fn set_shell_overlay(&mut self, kind: ShellOverlayKind) {
+        if self.m92.active_overlay == kind {
+            return;
+        }
+        self.tray_popup = None;
+        self.context_menu = None;
+        self.alt_tab = None;
+        self.m92.snap_assist = None;
+        self.m92.overview_drag = None;
+        self.m92.overview_hover_win = None;
+        let prev = self.m92.active_overlay;
+        self.m92.active_overlay = kind;
+        if kind == ShellOverlayKind::QuickAccessDrawer {
+            let from = self.m92.drawer_slide_q16();
+            let now = self.m92.anim_clock_ms;
+            let rm = self.m92.reduced_motion;
+            self.m92.drawer_progress.start(from, Q16_ONE, now, 180, rm);
+        } else if prev == ShellOverlayKind::QuickAccessDrawer {
+            let from = self.m92.drawer_slide_q16();
+            let now = self.m92.anim_clock_ms;
+            let rm = self.m92.reduced_motion;
+            self.m92.drawer_progress.start(from, 0, now, 140, rm);
+        }
+        if kind == ShellOverlayKind::SnapLayoutsPicker && self.m92.snap_picker_win.is_none() {
+            self.m92.snap_picker_win = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.visible && w.workspace == self.active_workspace)
+                .map(|w| w.id);
+        }
+        if kind != ShellOverlayKind::SnapLayoutsPicker {
+            self.m92.snap_picker_win = None;
+            self.m92.snap_picker_anchor = None;
+        }
+        self.mark_full_dirty();
+    }
+
+    /// Enables or disables reduced motion (instant transitions for overlays/drawers).
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.m92.reduced_motion = reduced;
+        if reduced && self.m92.drawer_progress.active {
+            let target = self.m92.drawer_progress.end_val;
+            self.m92.drawer_progress.current_val = target;
+            self.m92.drawer_progress.active = false;
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Returns whether reduced motion is enabled for shell animations.
+    pub const fn reduced_motion(&self) -> bool {
+        self.m92.reduced_motion
+    }
+
+    /// Enables or disables per-workspace Auto-Tiling on the active workspace.
+    pub fn set_workspace_tiling(&mut self, enabled: bool) {
+        let ws = self.active_workspace as usize;
+        if ws < WORKSPACE_COUNT as usize {
+            self.m92.auto_tiling[ws] = enabled;
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Toggles per-workspace Auto-Tiling on the active workspace and returns the new state.
+    pub fn toggle_workspace_tiling(&mut self) -> bool {
+        let next = !self.workspace_tiling_enabled();
+        self.set_workspace_tiling(next);
+        next
+    }
+
+    /// Returns whether any shell overlay animation (e.g., Quick Access Drawer slide) is active.
+    pub const fn has_active_animations(&self) -> bool {
+        self.m92.drawer_progress.active
+    }
+
+    /// Advances active shell animations by `dt_ms` milliseconds, returning `true` if a frame
+    /// repaint is needed.
+    pub fn tick_animations(&mut self, dt_ms: u32) -> bool {
+        self.m92.anim_clock_ms = self
+            .m92
+            .anim_clock_ms
+            .saturating_add(u64::from(dt_ms.max(1)));
+        if !self.m92.drawer_progress.active {
+            return false;
+        }
+        let now = self.m92.anim_clock_ms;
+        if self.m92.drawer_progress.step(now) {
+            self.mark_full_dirty();
+            true
+        } else {
+            false
+        }
+    }
+}
