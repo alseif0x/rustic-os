@@ -317,3 +317,183 @@ fn editor_v3_mouse_click_drag_multiline_paste_find_and_tabs() {
     assert_eq!(bus.files["/work/cfg.json"].0, "{\"v\": 3}\n");
     assert!(bus.closed);
 }
+
+#[test]
+fn editor_v5_theme_accent_sync_responsive_resize_and_cmd_budget() {
+    use rustic_editor_gui::app::EditorState;
+    use rustic_editor_gui::scene::build_scene;
+    use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot, ThemePalette};
+
+    let mut state = EditorState::new(String::from("/work/main.rs"));
+    let mut dense = String::new();
+    for i in 0..64 {
+        dense.push_str(&format!(
+            "pub fn step_{i}(v: u64) -> Result<usize, String> {{ println!(\"v={{}}\", {i}); /* c */ }}\n"
+        ));
+    }
+    state.tab_mut().buf = TextBuffer::from_text(&dense);
+    state.tab_mut().buf.dirty = true;
+    state.find_open = true;
+    state.find_focused = true;
+    state.find_query = String::from("step");
+
+    // Dark + Copper default vs Light + Emerald theme sync
+    let (_dark_nodes, dark_cmds) = build_scene(&state, 680, 480);
+    assert!(
+        dark_cmds
+            .iter()
+            .any(|c| c.get("kind").and_then(Value::as_str) == Some("icon"))
+    );
+    assert!(
+        dark_cmds
+            .iter()
+            .any(|c| c.get("kind").and_then(Value::as_str) == Some("rounded_rect"))
+    );
+    assert!(
+        dark_cmds.len() < 160,
+        "dark 680x480 cmd count exceeded 160: {}",
+        dark_cmds.len()
+    );
+
+    state.set_shell_theme(ShellThemeSnapshot {
+        dark: false,
+        accent: AccentKind::Emerald,
+        ..ShellThemeSnapshot::default()
+    });
+    let light_pal = ThemePalette::for_theme(false, AccentKind::Emerald);
+    let (light_nodes, light_cmds) = build_scene(&state, 680, 480);
+    assert_eq!(
+        light_cmds[0].get("color").and_then(Value::as_u64),
+        Some(u64::from(light_pal.bg_window))
+    );
+    assert!(
+        light_cmds
+            .iter()
+            .any(|c| c.get("color").and_then(Value::as_u64) == Some(u64::from(light_pal.accent)))
+    );
+    // Find input uses role="text_input" with full interactive actions
+    let find_node = light_nodes
+        .iter()
+        .find(|n| n.get("id") == Some(&Value::U64(NODE_FIND_INPUT)))
+        .expect("find input node");
+    assert_eq!(
+        find_node.get("role").and_then(Value::as_str),
+        Some("text_input")
+    );
+
+    // Responsive resize across 320x240 .. 3840x2160 stays strictly < 160 cmds
+    for (cw, ch) in [(320u64, 240u64), (480, 600), (1280, 800), (3840, 2160)] {
+        let (nodes, cmds) = build_scene(&state, cw + 2, ch + 35);
+        assert_eq!(nodes[0].get("w").and_then(Value::as_u64), Some(cw));
+        assert_eq!(nodes[0].get("h").and_then(Value::as_u64), Some(ch));
+        assert!(
+            cmds.len() < 160,
+            "cmd count at {cw}x{ch} exceeded 160: {}",
+            cmds.len()
+        );
+    }
+
+    // Live execute() loop: ui.shell_config + ui.theme sync + resize event
+    struct LiveThemeBus {
+        events: VecDeque<(u64, &'static str, &'static str)>,
+        last_bg: Option<u64>,
+        last_root_wh: Option<(u64, u64)>,
+        max_cmds: usize,
+    }
+    impl EditorBus for LiveThemeBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => Ok(ok_resp(
+                    Value::Map(vec![(String::from("window_id"), Value::U64(7))]),
+                    None,
+                )),
+                ("ui", "shell_config") => Ok(ok_resp(
+                    Value::Map(vec![(
+                        String::from("accent"),
+                        Value::Str(String::from("azure")),
+                    )]),
+                    None,
+                )),
+                ("ui", "theme") => Ok(ok_resp(
+                    Value::Map(vec![(
+                        String::from("theme"),
+                        Value::Str(String::from("light")),
+                    )]),
+                    None,
+                )),
+                ("ui", "set_scene") => {
+                    if let Some(Value::List(cmds)) = req.arg("cmds") {
+                        self.max_cmds = self.max_cmds.max(cmds.len());
+                        self.last_bg = cmds
+                            .first()
+                            .and_then(|c| c.get("color"))
+                            .and_then(Value::as_u64);
+                    }
+                    if let Some(Value::List(nodes)) = req.arg("nodes")
+                        && let Some(root) = nodes.first()
+                    {
+                        self.last_root_wh = Some((
+                            root.get("w").and_then(Value::as_u64).unwrap_or(0),
+                            root.get("h").and_then(Value::as_u64).unwrap_or(0),
+                        ));
+                    }
+                    Ok(ok_resp(Value::Null, None))
+                }
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.pop_front()
+                        && !act.is_empty()
+                    {
+                        Ok(ok_resp(
+                            Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(nid)),
+                                (String::from("action"), Value::Str(String::from(act))),
+                                (String::from("arg"), Value::Str(String::from(arg))),
+                            ]),
+                            None,
+                        ))
+                    } else {
+                        Ok(ok_resp(
+                            Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                            None,
+                        ))
+                    }
+                }
+                ("vfs", "read") => Ok(ok_resp(
+                    Value::Map(vec![
+                        (
+                            String::from("content"),
+                            Value::Str(String::from("fn hi() {}\n")),
+                        ),
+                        (String::from("version"), Value::U64(1)),
+                    ]),
+                    None,
+                )),
+                _ => Ok(ok_resp(Value::Null, None)),
+            }
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut live_bus = LiveThemeBus {
+        events: VecDeque::from(vec![
+            (0, "resize", "320x240"),
+            (0, "", ""), // flush 320x240 scene
+            (0, "resize", "1440x900"),
+            (0, "", ""), // flush 1440x900 scene
+            (0, "close", ""),
+        ]),
+        last_bg: None,
+        last_root_wh: None,
+        max_cmds: 0,
+    };
+    let cfg = EditorConfig {
+        path: String::from("/work/live.rs"),
+        ..EditorConfig::default()
+    };
+    execute(&mut live_bus, &cfg).unwrap();
+    let azure_light = ThemePalette::for_theme(false, AccentKind::Azure);
+    assert_eq!(live_bus.last_bg, Some(u64::from(azure_light.bg_window)));
+    assert_eq!(live_bus.last_root_wh, Some((1440, 900)));
+    assert!(live_bus.max_cmds > 0 && live_bus.max_cmds < 160);
+}

@@ -8,6 +8,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, parse_shell_config, query_shell_config_request, query_theme_request,
+};
 
 use crate::buffer::{Pos, TextBuffer};
 use crate::highlight::Language;
@@ -63,13 +66,13 @@ pub struct CanvasMetrics {
 
 impl CanvasMetrics {
     pub fn compute(w: u64, h: u64, subbar_open: bool) -> Self {
-        let cw = w.saturating_sub(4).max(360);
-        let ch = h.saturating_sub(28).max(240);
+        let cw = w.saturating_sub(2).clamp(320, 3840);
+        let ch = h.saturating_sub(35).clamp(240, 2160);
         let doc_y = if subbar_open { 100 } else { 70 };
-        let doc_h = ch.saturating_sub(doc_y + STATUS_BAR_H + 6).max(120);
+        let doc_h = ch.saturating_sub(doc_y + STATUS_BAR_H + 6).max(80);
         let doc_w = cw.saturating_sub(16);
         let visible_rows =
-            ((doc_h.saturating_sub(8)) / ROW_H).clamp(4, MAX_VISIBLE_LINES as u64) as usize;
+            ((doc_h.saturating_sub(8)) / ROW_H).clamp(3, MAX_VISIBLE_LINES as u64) as usize;
         let text_px = doc_w.saturating_sub(CODE_X + 12);
         let visible_cols = (text_px / CHAR_W).max(16) as usize;
         Self {
@@ -150,8 +153,8 @@ impl EditorConfig {
                     match k {
                         "win_x" => cfg.x = n,
                         "win_y" => cfg.y = n,
-                        "win_w" => cfg.w = n.clamp(364, 1920),
-                        "win_h" => cfg.h = n.clamp(268, 1200),
+                        "win_w" => cfg.w = n.clamp(322, 3842),
+                        "win_h" => cfg.h = n.clamp(275, 2195),
                         "max_polls" => cfg.max_idle_polls = n,
                         _ => {}
                     }
@@ -209,6 +212,7 @@ impl EditorTab {
 #[derive(Clone, Debug)]
 pub struct EditorState {
     pub theme: String,
+    pub shell_theme: ShellThemeSnapshot,
     pub tabs: Vec<EditorTab>,
     pub active_tab: usize,
     pub status_line: String,
@@ -228,6 +232,7 @@ impl EditorState {
         let parent = parent_dir(&path);
         Self {
             theme: String::from("dark"),
+            shell_theme: ShellThemeSnapshot::default(),
             tabs: vec![EditorTab::new(path)],
             active_tab: 0,
             status_line: String::from(
@@ -243,6 +248,21 @@ impl EditorState {
             open_bar_focused: false,
             open_path_buf: parent,
         }
+    }
+
+    /// Updates the active Aurora Forge Dark/Light + Accent snapshot.
+    pub fn set_shell_theme(&mut self, snap: ShellThemeSnapshot) {
+        self.theme = String::from(if snap.dark { "dark" } else { "light" });
+        self.shell_theme = snap;
+    }
+
+    /// Resolves the effective [`ShellThemeSnapshot`], honoring manual `state.theme` overrides.
+    pub fn effective_shell_theme(&self) -> ShellThemeSnapshot {
+        let mut snap = self.shell_theme.clone();
+        if self.theme.eq_ignore_ascii_case("light") {
+            snap.dark = false;
+        }
+        snap
     }
 
     pub fn tab(&self) -> &EditorTab {
@@ -408,17 +428,39 @@ fn rbus_req(
     }
 }
 
-fn refresh_theme(bus: &mut impl EditorBus, state: &mut EditorState) {
-    if let Ok(resp) = bus.call(&rbus_req(
-        "session",
-        "status",
-        "service:session",
-        Vec::new(),
-    )) && resp.status.is_ok()
+fn refresh_theme(bus: &mut impl EditorBus, state: &mut EditorState) -> bool {
+    let mut next = ShellThemeSnapshot::default();
+    let mut got_theme = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        next = parse_shell_config(&resp.payload);
+    }
+    if !got_theme
+        && let Ok(resp) = bus.call(&query_theme_request())
+        && resp.status.is_ok()
         && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
     {
-        state.theme = String::from(t);
+        next.dark = !t.eq_ignore_ascii_case("light");
+        got_theme = true;
     }
+    if !got_theme
+        && let Ok(resp) = bus.call(&rbus_req(
+            "session",
+            "status",
+            "service:session",
+            Vec::new(),
+        ))
+        && resp.status.is_ok()
+        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+    {
+        next.dark = !t.eq_ignore_ascii_case("light");
+    }
+    let changed = next != state.shell_theme;
+    state.set_shell_theme(next);
+    changed
 }
 
 fn load_tab_from_vfs(bus: &mut impl EditorBus, tab: &mut EditorTab) -> (bool, String) {
@@ -766,8 +808,8 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                 if let Some((rw, rh)) = arg.split_once('x')
                     && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                 {
-                    w = nw.saturating_add(4).clamp(364, 1920);
-                    h = nh.saturating_add(28).clamp(268, 1200);
+                    w = nw.clamp(320, 3840).saturating_add(2);
+                    h = nh.clamp(240, 2160).saturating_add(35);
                 }
                 continue;
             }
@@ -905,6 +947,7 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                     create_snapshot(bus, &mut state);
                 }
                 (NODE_BTN_RELOAD, "click") => {
+                    refresh_theme(bus, &mut state);
                     load_active_file(bus, &mut state);
                 }
                 (NODE_BTN_PAGE_UP, "click") => {
@@ -1059,6 +1102,9 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
         }
 
         idle_polls += 1;
+        if idle_polls.is_multiple_of(24) && refresh_theme(bus, &mut state) {
+            push_scene(bus, window_id, &state, w, h)?;
+        }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(
                 "ui",

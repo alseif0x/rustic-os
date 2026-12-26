@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Semantic tree and syntax-highlighted in-canvas multi-line IDE v3 renderer (`M52`)
-//! for `/bin/editor-gui.elf`.
+//! Aurora Forge v5 semantic tree and syntax-highlighted in-canvas multi-line IDE renderer
+//! for `/bin/editor-gui.elf` (`M93`).
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
+use rustic_sdk::ui_kit::{
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+};
 
 use crate::app::{
     CANVAS_X, CHAR_W, CODE_X, CanvasMetrics, EditorState, MAX_TABS, NODE_BTN_FIND,
@@ -11,95 +15,17 @@ use crate::app::{
     NODE_BTN_OPEN_GO, NODE_BTN_PAGE_DOWN, NODE_BTN_PAGE_UP, NODE_BTN_REDO, NODE_BTN_RELOAD,
     NODE_BTN_SAVE, NODE_BTN_SNAP, NODE_BTN_UNDO, NODE_CANVAS, NODE_FIND_INPUT, NODE_HEADING,
     NODE_IDE_META, NODE_LINE_ROW_BASE, NODE_OPEN_INPUT, NODE_STATUS, NODE_TAB_BASE,
-    NODE_TAB_CLOSE_BASE, NODE_WINDOW, ROW_H, STATUS_BAR_H, find_ascii_ci,
+    NODE_TAB_CLOSE_BASE, ROW_H, STATUS_BAR_H, find_ascii_ci,
 };
 use crate::buffer::{Pos, char_to_byte};
-use crate::highlight::{token_color, tokenize_line};
+use crate::highlight::{TokenKind, token_color, tokenize_line};
 
-struct Palette {
-    bg: u64,
-    toolbar: u64,
-    tab_bar: u64,
-    tab_active: u64,
-    tab_inactive: u64,
-    paper: u64,
-    row_active: u64,
-    selection: u64,
-    bracket_bg: u64,
-    bracket_border: u64,
-    caret: u64,
-    border: u64,
-    accent: u64,
-    active: u64,
-    danger: u64,
-    disabled: u64,
-    input: u64,
-    text: u64,
-    muted: u64,
-    gutter: u64,
-    gutter_active: u64,
-    btn_text: u64,
-    is_light: bool,
-}
-
-fn palette_for(theme: &str) -> Palette {
-    if theme == "light" {
-        Palette {
-            bg: 0xFFF2_F5FA,
-            toolbar: 0xFFE6_EDF7,
-            tab_bar: 0xFFD9_E3F0,
-            tab_active: 0xFFFF_FFFF,
-            tab_inactive: 0xFFCB_D8E8,
-            paper: 0xFFFF_FFFF,
-            row_active: 0xFFE8_F1FD,
-            selection: 0xFFBF_DBFE,
-            bracket_bg: 0xFFBA_E6FD,
-            bracket_border: 0xFF02_84C7,
-            caret: 0xFF02_84C7,
-            border: 0xFFB8_C7DC,
-            accent: 0xFF2B_6CB0,
-            active: 0xFF1F_8A5B,
-            danger: 0xFFC5_3030,
-            disabled: 0xFF94_A3B8,
-            input: 0xFFFF_FFFF,
-            text: 0xFF14_2030,
-            muted: 0xFF4A_607A,
-            gutter: 0xFF64_748B,
-            gutter_active: 0xFF1E_293B,
-            btn_text: 0xFFFF_FFFF,
-            is_light: true,
-        }
-    } else {
-        Palette {
-            bg: 0xFF0E_1622,
-            toolbar: 0xFF16_2232,
-            tab_bar: 0xFF10_1A27,
-            tab_active: 0xFF1D_3554,
-            tab_inactive: 0xFF14_2131,
-            paper: 0xFF0F_1726,
-            row_active: 0xFF17_2840,
-            selection: 0xFF25_63EB,
-            bracket_bg: 0xFF0E_4A66,
-            bracket_border: 0xFF38_BDF8,
-            caret: 0xFF38_BDF8,
-            border: 0xFF2E_4663,
-            accent: 0xFF2D_74C4,
-            active: 0xFF24_8256,
-            danger: 0xFFB8_3B4A,
-            disabled: 0xFF33_4155,
-            input: 0xFF0A_1018,
-            text: 0xFFEA_F2FB,
-            muted: 0xFF8F_A8C4,
-            gutter: 0xFF64_809E,
-            gutter_active: 0xFF38_BDF8,
-            btn_text: 0xFFFF_FFFF,
-            is_light: false,
-        }
-    }
-}
+/// Hard command ceiling before the scrollbar + status footer so `cmds.len()` stays `< 160`
+/// across all viewport sizes (`320x240`..`3840x2160`) and well inside the 32 KiB RBus limit.
+const CMD_BUDGET_BEFORE_FOOTER: usize = 148;
 
 fn fit_line(text: &str, max_px: u64) -> String {
-    let max_chars = (max_px / CHAR_W) as usize;
+    let max_chars = (max_px / 7) as usize;
     if max_chars <= 3 || text.chars().count() <= max_chars {
         return String::from(text);
     }
@@ -108,275 +34,267 @@ fn fit_line(text: &str, max_px: u64) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn node(
+fn set_last_node_children(sb: &mut SceneBuilder, children: &[u64]) {
+    if let Some(Value::Map(fields)) = sb.nodes.last_mut() {
+        for (k, v) in fields.iter_mut() {
+            if k == "children" {
+                *v = Value::List(children.iter().map(|&c| Value::U64(c)).collect());
+                return;
+            }
+        }
+    }
+}
+
+fn set_last_node_value(sb: &mut SceneBuilder, val: String) {
+    if let Some(Value::Map(fields)) = sb.nodes.last_mut() {
+        for (k, v) in fields.iter_mut() {
+            if k == "value" {
+                *v = Value::Str(val);
+                return;
+            }
+        }
+    }
+}
+
+fn push_line_paragraph_node(
+    sb: &mut SceneBuilder,
     id: u64,
-    role: &str,
-    name: &str,
+    line_num: usize,
     text: &str,
-    value: &str,
-    focused: bool,
     bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: &[u64],
-) -> Value {
-    Value::Map(vec![
+) {
+    sb.nodes.push(Value::Map(vec![
         (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
+        (String::from("role"), Value::Str(String::from("paragraph"))),
+        (String::from("name"), Value::Str(format!("Line_{line_num}"))),
         (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::from(value))),
+        (String::from("value"), Value::Str(String::new())),
         (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(focused)),
+        (String::from("focused"), Value::Bool(false)),
         (String::from("x"), Value::U64(bounds.0)),
         (String::from("y"), Value::U64(bounds.1)),
         (String::from("w"), Value::U64(bounds.2)),
         (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (
-            String::from("children"),
-            Value::List(children.iter().map(|&c| Value::U64(c)).collect()),
-        ),
-    ])
+        (String::from("actions"), Value::List(Vec::new())),
+        (String::from("children"), Value::List(Vec::new())),
+    ]));
 }
 
-fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u64) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(color)),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, color: u64, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(color)),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
-fn cmd_mono_text(x: u64, y: u64, color: u64, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text_mono"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(color)),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_btn(
-    nodes: &mut Vec<Value>,
-    children: &mut Vec<u64>,
-    cmds: &mut Vec<Value>,
-    id: u64,
-    name: &str,
-    label: &str,
-    bounds: (u64, u64, u64, u64),
-    bg: u64,
-    border: u64,
-    fg: u64,
+fn render_toolbar(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &EditorState,
+    cw: u64,
+    compact_nav_in_tabs: bool,
 ) {
-    children.push(id);
-    nodes.push(node(
-        id,
-        "button",
-        name,
-        label,
-        "",
-        false,
-        bounds,
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        bounds.0,
-        bounds.1,
-        bounds.2,
-        bounds.3,
-        bg,
-    ));
-    cmds.push(cmd_rect(
-        "border", bounds.0, bounds.1, bounds.2, bounds.3, border,
-    ));
-    cmds.push(cmd_text(bounds.0 + 8, bounds.1 + 5, fg, label));
-}
-
-pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let m = CanvasMetrics::compute(w, h, state.subbar_open());
-    let cw = m.cw;
-    let ch = m.ch;
-    let pal = palette_for(&state.theme);
     let tab = state.tab();
-    let lang = tab.language();
+    sb.fill_rect(0, 0, cw, 40, pal.bg_surface);
+    sb.divider(pal, 0, 39, cw);
 
-    let mut nodes = Vec::new();
-    let mut children = Vec::new();
-    let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
+    // Editor app icon on the left
+    sb.icon(10, 11, 18, icon::EDITOR, pal.accent);
 
-    // Top toolbar (`y = 0..38`)
-    cmds.push(cmd_rect("fill_rect", 0, 0, cw, 38, pal.toolbar));
-    cmds.push(cmd_rect("fill_rect", 0, 37, cw, 1, pal.border));
+    let compact = cw < 560;
+    let gap = if compact { 4u64 } else { 6u64 };
+    let mut x = 34u64;
 
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
+    let save_w = if compact { 44 } else { 52 };
+    sb.button(
         NODE_BTN_SAVE,
         "SaveFile",
         "Save",
-        (8, 6, 54, 26),
-        pal.active,
-        pal.border,
-        pal.btn_text,
+        ButtonStyle::Primary,
+        x,
+        7,
+        save_w,
+        26,
+        pal,
     );
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
+    x += save_w + gap;
+
+    let undo_w = if compact { 40 } else { 48 };
+    sb.button(
         NODE_BTN_UNDO,
         "UndoEdit",
         "Undo",
-        (68, 6, 54, 26),
         if tab.buf.can_undo() {
-            pal.accent
+            ButtonStyle::Secondary
         } else {
-            pal.disabled
+            ButtonStyle::Ghost
         },
-        pal.border,
-        pal.btn_text,
+        x,
+        7,
+        undo_w,
+        26,
+        pal,
     );
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
+    x += undo_w + gap;
+
+    let redo_w = if compact { 40 } else { 48 };
+    sb.button(
         NODE_BTN_REDO,
         "RedoEdit",
         "Redo",
-        (128, 6, 54, 26),
         if tab.buf.can_redo() {
-            pal.accent
+            ButtonStyle::Secondary
         } else {
-            pal.disabled
+            ButtonStyle::Ghost
         },
-        pal.border,
-        pal.btn_text,
+        x,
+        7,
+        redo_w,
+        26,
+        pal,
     );
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
+    x += redo_w + gap;
+
+    let snap_w = if compact { 40 } else { 48 };
+    sb.button(
         NODE_BTN_SNAP,
         "SnapFile",
         "Snap",
-        (188, 6, 52, 26),
-        pal.accent,
-        pal.border,
-        pal.btn_text,
+        ButtonStyle::Secondary,
+        x,
+        7,
+        snap_w,
+        26,
+        pal,
     );
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
+    x += snap_w + gap;
+
+    let reload_w = if compact { 46 } else { 56 };
+    let reload_lbl = if compact { "Load" } else { "Reload" };
+    sb.button(
         NODE_BTN_RELOAD,
         "ReloadFile",
-        "Reload",
-        (246, 6, 62, 26),
-        pal.accent,
-        pal.border,
-        pal.btn_text,
+        reload_lbl,
+        ButtonStyle::Secondary,
+        x,
+        7,
+        reload_w,
+        26,
+        pal,
     );
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
+    x += reload_w + gap;
+
+    let find_w = if compact { 40 } else { 48 };
+    sb.button(
         NODE_BTN_FIND,
         "FindInFile",
         "Find",
-        (314, 6, 52, 26),
         if state.find_open {
-            pal.active
+            ButtonStyle::ActivePill
         } else {
-            pal.accent
+            ButtonStyle::Secondary
         },
-        pal.border,
-        pal.btn_text,
+        x,
+        7,
+        find_w,
+        26,
+        pal,
     );
+    x += find_w + 10;
 
+    let nav_reserve = if compact_nav_in_tabs { 8u64 } else { 86u64 };
     let title_str = if tab.buf.dirty {
         format!("{} *", tab.path)
     } else {
         tab.path.clone()
     };
-    let title_x = 374u64;
-    let title_w = cw.saturating_sub(title_x + 90).max(60);
-    children.push(NODE_HEADING);
-    nodes.push(node(
-        NODE_HEADING,
-        "heading",
-        "EditorTitle",
-        &title_str,
-        "",
-        false,
-        (title_x, 10, title_w, 18),
-        &[],
-        &[],
-    ));
-    cmds.push(cmd_text(
-        title_x,
-        11,
-        pal.text,
-        &fit_line(&title_str, title_w),
-    ));
+    let avail_title_w = cw.saturating_sub(x + nav_reserve);
 
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
-        NODE_BTN_PAGE_UP,
-        "PageUp",
-        "Up",
-        (cw.saturating_sub(82), 6, 36, 26),
-        pal.accent,
-        pal.border,
-        pal.btn_text,
-    );
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
-        NODE_BTN_PAGE_DOWN,
-        "PageDown",
-        "Dn",
-        (cw.saturating_sub(42), 6, 36, 26),
-        pal.accent,
-        pal.border,
-        pal.btn_text,
-    );
+    if avail_title_w >= 80 {
+        let show_badge = avail_title_w >= 164;
+        let badge_w = if show_badge { 66u64 } else { 0u64 };
+        let path_w = avail_title_w.saturating_sub(badge_w + if show_badge { 8 } else { 0 });
+        sb.push_node(
+            NODE_HEADING,
+            "heading",
+            "EditorTitle",
+            &title_str,
+            "",
+            false,
+            (x, 10, path_w, 20),
+            &[],
+        );
+        sb.text_px(
+            x,
+            center_text_y(0, 40, 13),
+            13,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_primary,
+            &fit_line(&tab.path, path_w),
+        );
+        if show_badge {
+            let (lbl, tone) = if tab.buf.dirty {
+                ("Modified", BadgeTone::Warning)
+            } else {
+                ("Saved", BadgeTone::Success)
+            };
+            let bx = x + path_w + 6;
+            sb.badge(lbl, tone, bx, 10, badge_w, 20, pal);
+        }
+    } else {
+        sb.push_node(
+            NODE_HEADING,
+            "heading",
+            "EditorTitle",
+            &title_str,
+            "",
+            false,
+            (x.min(cw.saturating_sub(1)), 10, 1, 20),
+            &[],
+        );
+    }
 
-    // Multi-file Tab Strip (`y = 38..66`)
-    let tab_y = 38u64;
-    cmds.push(cmd_rect("fill_rect", 0, tab_y, cw, 28, pal.tab_bar));
-    cmds.push(cmd_rect("fill_rect", 0, tab_y + 27, cw, 1, pal.border));
+    if !compact_nav_in_tabs {
+        sb.button(
+            NODE_BTN_PAGE_UP,
+            "PageUp",
+            "Up",
+            ButtonStyle::Secondary,
+            cw.saturating_sub(80),
+            7,
+            34,
+            26,
+            pal,
+        );
+        sb.button(
+            NODE_BTN_PAGE_DOWN,
+            "PageDown",
+            "Dn",
+            ButtonStyle::Secondary,
+            cw.saturating_sub(42),
+            7,
+            34,
+            26,
+            pal,
+        );
+    }
+}
+
+fn render_tab_strip(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &EditorState,
+    cw: u64,
+    compact_nav_in_tabs: bool,
+) {
+    let tab_y = 40u64;
+    sb.fill_rect(0, tab_y, cw, 28, pal.bg_sidebar);
+    sb.divider(pal, 0, tab_y + 27, cw);
+
+    let nav_reserve = if compact_nav_in_tabs { 68u64 } else { 8u64 };
+    let new_btn_w = if cw >= 520 { 64u64 } else { 28u64 };
+    let new_btn_lbl = if cw >= 520 { "+ Open" } else { "+" };
+    let max_tabs_right = cw.saturating_sub(nav_reserve + new_btn_w + 10);
+
     let mut cur_x = 8u64;
     let can_close = state.tabs.len() > 1;
-    let max_tab_w = ((cw.saturating_sub(56)) / (state.tabs.len().max(1) as u64)).clamp(90, 176);
+    let max_tab_w =
+        (max_tabs_right.saturating_sub(8) / (state.tabs.len().max(1) as u64)).clamp(76, 176);
+
     for (idx, t) in state.tabs.iter().take(MAX_TABS).enumerate() {
         let is_active = idx == state.active_tab;
         let tab_label = if t.buf.dirty {
@@ -385,58 +303,70 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             String::from(t.file_name())
         };
         let close_w = if can_close { 18u64 } else { 0u64 };
-        let body_w = (((tab_label.chars().count() as u64) * 8 + 18)
-            .clamp(72, max_tab_w.saturating_sub(close_w)))
-        .min(cw.saturating_sub(cur_x + close_w + 36));
+        let wanted = ((tab_label.chars().count() as u64) * 7 + 20)
+            .clamp(68, max_tab_w.saturating_sub(close_w));
+        let body_w = wanted.min(max_tabs_right.saturating_sub(cur_x + close_w));
         if body_w < 36 {
             break;
         }
+        let total_w = body_w + close_w;
         let bg = if is_active {
-            pal.tab_active
+            pal.bg_surface
         } else {
-            pal.tab_inactive
+            pal.bg_window
         };
-        let fg = if is_active { pal.text } else { pal.muted };
+        let border = if is_active {
+            pal.accent
+        } else {
+            pal.border_subtle
+        };
+        let fg = if is_active {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+
         let tid = NODE_TAB_BASE + idx as u64;
-        children.push(tid);
-        nodes.push(node(
+        sb.rounded_rect(cur_x, tab_y + 3, total_w, 22, 6, bg);
+        sb.rounded_border(cur_x, tab_y + 3, total_w, 22, 6, 1, border);
+        sb.text_px(
+            cur_x + 8,
+            center_text_y(tab_y + 3, 22, 12),
+            12,
+            if is_active {
+                WEIGHT_BOLD
+            } else {
+                WEIGHT_REGULAR
+            },
+            FAMILY_SANS,
+            fg,
+            &fit_line(&tab_label, body_w.saturating_sub(10)),
+        );
+        sb.push_node(
             tid,
             "button",
             &format!("Tab_{idx}"),
             &tab_label,
             &t.path,
-            false,
+            is_active,
             (cur_x, tab_y + 3, body_w, 22),
             &["focus", "click"],
-            &[],
-        ));
-        cmds.push(cmd_rect(
-            "fill_rect",
-            cur_x,
-            tab_y + 3,
-            body_w + close_w,
-            22,
-            bg,
-        ));
-        cmds.push(cmd_rect(
-            "border",
-            cur_x,
-            tab_y + 3,
-            body_w + close_w,
-            22,
-            if is_active { pal.accent } else { pal.border },
-        ));
-        cmds.push(cmd_text(
-            cur_x + 6,
-            tab_y + 6,
-            fg,
-            &fit_line(&tab_label, body_w.saturating_sub(8)),
-        ));
+        );
+        set_last_node_value(sb, t.path.clone());
+
         if can_close {
             let cid = NODE_TAB_CLOSE_BASE + idx as u64;
             let cx = cur_x + body_w;
-            children.push(cid);
-            nodes.push(node(
+            sb.text_px(
+                cx + 4,
+                center_text_y(tab_y + 3, 22, 12),
+                12,
+                WEIGHT_BOLD,
+                FAMILY_SANS,
+                pal.danger,
+                "x",
+            );
+            sb.push_node(
                 cid,
                 "button",
                 &format!("CloseTab_{idx}"),
@@ -445,102 +375,123 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 false,
                 (cx, tab_y + 4, close_w.saturating_sub(2), 20),
                 &["focus", "click"],
-                &[],
-            ));
-            cmds.push(cmd_text(cx + 5, tab_y + 6, pal.danger, "x"));
+            );
         }
-        cur_x += body_w + close_w + 4;
+        cur_x += total_w + 5;
     }
-    push_btn(
-        &mut nodes,
-        &mut children,
-        &mut cmds,
+
+    let new_x = cur_x.min(cw.saturating_sub(nav_reserve + new_btn_w));
+    sb.button(
         NODE_BTN_NEW_TAB,
         "NewTab",
-        "+",
-        (cur_x.min(cw.saturating_sub(32)), tab_y + 3, 26, 22),
+        new_btn_lbl,
         if state.open_bar_open {
-            pal.active
+            ButtonStyle::ActivePill
         } else {
-            pal.accent
+            ButtonStyle::Secondary
         },
-        pal.border,
-        pal.btn_text,
+        new_x,
+        tab_y + 3,
+        new_btn_w,
+        22,
+        pal,
     );
 
-    // Optional Open-Tab Bar or Find Bar (`y = 66..96`)
+    if compact_nav_in_tabs {
+        sb.button(
+            NODE_BTN_PAGE_UP,
+            "PageUp",
+            "Up",
+            ButtonStyle::Secondary,
+            cw.saturating_sub(64),
+            tab_y + 3,
+            28,
+            22,
+            pal,
+        );
+        sb.button(
+            NODE_BTN_PAGE_DOWN,
+            "PageDown",
+            "Dn",
+            ButtonStyle::Secondary,
+            cw.saturating_sub(32),
+            tab_y + 3,
+            28,
+            22,
+            pal,
+        );
+    }
+}
+
+fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState, cw: u64) {
+    let sub_y = 68u64;
     if state.open_bar_open {
-        let ob_y = 66u64;
-        cmds.push(cmd_rect("fill_rect", 0, ob_y, cw, 30, pal.toolbar));
-        cmds.push(cmd_rect("fill_rect", 0, ob_y + 29, cw, 1, pal.border));
-        cmds.push(cmd_text(10, ob_y + 7, pal.text, "Open:"));
-        let open_w = cw.saturating_sub(156).max(160);
-        let go_x = 58 + open_w + 6;
-        let cancel_x = go_x + 56;
-        children.push(NODE_OPEN_INPUT);
-        nodes.push(node(
+        sb.fill_rect(0, sub_y, cw, 30, pal.bg_surface);
+        sb.divider(pal, 0, sub_y + 29, cw);
+        sb.text_px(
+            10,
+            center_text_y(sub_y, 30, 12),
+            12,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_secondary,
+            "Open:",
+        );
+        let open_w = cw.saturating_sub(150).max(110);
+        let go_x = 56 + open_w + 6;
+        let cancel_x = go_x + 54;
+        sb.input_field(
             NODE_OPEN_INPUT,
-            "text_input",
             "OpenTabInput",
-            "",
             &state.open_path_buf,
+            "/work/file.rs",
             state.open_bar_focused,
-            (58, ob_y + 3, open_w, 24),
-            &["focus", "click", "set_value", "submit"],
-            &[],
-        ));
-        cmds.push(cmd_rect("fill_rect", 58, ob_y + 3, open_w, 24, pal.input));
-        cmds.push(cmd_rect(
-            "border",
-            58,
-            ob_y + 3,
+            false,
+            56,
+            sub_y + 3,
             open_w,
             24,
-            if state.open_bar_focused {
-                pal.active
-            } else {
-                pal.border
-            },
-        ));
-        cmds.push(cmd_text(
-            64,
-            ob_y + 7,
-            pal.text,
-            &fit_line(&state.open_path_buf, open_w.saturating_sub(12)),
-        ));
-        push_btn(
-            &mut nodes,
-            &mut children,
-            &mut cmds,
+            pal,
+        );
+        sb.button(
             NODE_BTN_OPEN_GO,
             "OpenTabGo",
             "Open",
-            (go_x, ob_y + 3, 50, 24),
-            pal.active,
-            pal.border,
-            pal.btn_text,
+            ButtonStyle::Primary,
+            go_x,
+            sub_y + 3,
+            48,
+            24,
+            pal,
         );
-        push_btn(
-            &mut nodes,
-            &mut children,
-            &mut cmds,
+        sb.button(
             NODE_BTN_OPEN_CANCEL,
             "OpenTabCancel",
             "X",
-            (cancel_x, ob_y + 3, 28, 24),
-            pal.danger,
-            pal.border,
-            pal.btn_text,
+            ButtonStyle::Danger,
+            cancel_x,
+            sub_y + 3,
+            26,
+            24,
+            pal,
         );
     } else if state.find_open {
-        let fb_y = 66u64;
-        cmds.push(cmd_rect("fill_rect", 0, fb_y, cw, 30, pal.toolbar));
-        cmds.push(cmd_rect("fill_rect", 0, fb_y + 29, cw, 1, pal.border));
-        cmds.push(cmd_text(10, fb_y + 7, pal.text, "Find:"));
-        let find_w = cw.saturating_sub(212).max(120);
-        let count_x = 58 + find_w + 8;
-        let next_x = count_x + 52;
-        let close_x = next_x + 56;
+        sb.fill_rect(0, sub_y, cw, 30, pal.bg_surface);
+        sb.divider(pal, 0, sub_y + 29, cw);
+        sb.text_px(
+            10,
+            center_text_y(sub_y, 30, 12),
+            12,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_secondary,
+            "Find:",
+        );
+        let show_badge = cw >= 400;
+        let badge_w = if show_badge { 46u64 } else { 0u64 };
+        let find_w = cw
+            .saturating_sub(150 + badge_w + if show_badge { 6 } else { 0 })
+            .max(96);
         let count_lbl = if state.find_matches.is_empty() {
             String::from("0/0")
         } else {
@@ -550,94 +501,121 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 state.find_matches.len()
             )
         };
-        children.push(NODE_FIND_INPUT);
-        nodes.push(node(
+        sb.input_field(
             NODE_FIND_INPUT,
-            "text_input",
             "EditorFindInput",
-            &count_lbl,
             &state.find_query,
+            "Search in file...",
             state.find_focused,
-            (58, fb_y + 3, find_w, 24),
-            &["focus", "click", "set_value", "submit"],
-            &[],
-        ));
-        cmds.push(cmd_rect("fill_rect", 58, fb_y + 3, find_w, 24, pal.input));
-        cmds.push(cmd_rect(
-            "border",
-            58,
-            fb_y + 3,
+            false,
+            54,
+            sub_y + 3,
             find_w,
             24,
-            if state.find_focused {
-                0xFFF5_9E0B
+            pal,
+        );
+        let mut bx = 54 + find_w + 6;
+        if show_badge {
+            let tone = if state.find_matches.is_empty() {
+                BadgeTone::Neutral
             } else {
-                pal.border
-            },
-        ));
-        cmds.push(cmd_text(
-            64,
-            fb_y + 7,
-            pal.text,
-            &fit_line(&state.find_query, find_w.saturating_sub(12)),
-        ));
-        cmds.push(cmd_text(count_x, fb_y + 7, pal.muted, &count_lbl));
-        push_btn(
-            &mut nodes,
-            &mut children,
-            &mut cmds,
+                BadgeTone::Info
+            };
+            sb.badge(&count_lbl, tone, bx, sub_y + 5, badge_w, 20, pal);
+            bx += badge_w + 6;
+        }
+        sb.button(
             NODE_BTN_FIND_NEXT,
             "FindNext",
             "Next",
-            (next_x, fb_y + 3, 50, 24),
-            pal.accent,
-            pal.border,
-            pal.btn_text,
+            ButtonStyle::Primary,
+            bx,
+            sub_y + 3,
+            48,
+            24,
+            pal,
         );
-        push_btn(
-            &mut nodes,
-            &mut children,
-            &mut cmds,
+        sb.button(
             NODE_BTN_FIND_CLOSE,
             "FindClose",
             "X",
-            (close_x, fb_y + 3, 28, 24),
-            pal.danger,
-            pal.border,
-            pal.btn_text,
+            ButtonStyle::Danger,
+            bx + 54,
+            sub_y + 3,
+            26,
+            24,
+            pal,
         );
     }
+}
 
-    // Full-Height Direct In-Canvas Code Editor
+pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    let m = CanvasMetrics::compute(w, h, state.subbar_open());
+    let cw = m.cw;
+    let ch = m.ch;
+    let pal = state.effective_shell_theme().palette();
+    let is_light = !pal.dark;
+    let tab = state.tab();
+    let lang = tab.language();
+    let compact_nav_in_tabs = cw < 480;
+
+    let mut sb = SceneBuilder::new();
+    sb.window_bg(&pal, cw, ch);
+
+    render_toolbar(&mut sb, &pal, state, cw, compact_nav_in_tabs);
+    render_tab_strip(&mut sb, &pal, state, cw, compact_nav_in_tabs);
+    render_subbar(&mut sb, &pal, state, cw);
+
+    // Code viewport container + rounded line-number gutter
     let canvas_focused = state.canvas_focused();
-    cmds.push(cmd_rect(
-        "fill_rect",
-        CANVAS_X,
-        m.doc_y,
-        m.doc_w,
-        m.doc_h,
-        pal.paper,
-    ));
-    cmds.push(cmd_rect(
-        "fill_rect",
+    let paper_bg = if pal.dark {
+        pal.bg_input
+    } else {
+        pal.bg_surface
+    };
+    let row_active_bg = if pal.dark {
+        pal.bg_elevated
+    } else {
+        0xFFE8_F1FD
+    };
+    let selection_bg = if pal.dark { 0xFF25_4476 } else { 0xFFBF_DBFE };
+    let match_row_tint = if pal.dark {
+        pal.warning_soft
+    } else {
+        0xFFFE_F9C3
+    };
+
+    sb.rounded_rect(CANVAS_X, m.doc_y, m.doc_w, m.doc_h, 8, paper_bg);
+    // Rounded line-number gutter strip on left of code viewport
+    let gutter_w = (CODE_X - 6).saturating_sub(CANVAS_X + 1);
+    sb.rounded_rect(
+        CANVAS_X + 1,
+        m.doc_y + 1,
+        gutter_w,
+        m.doc_h.saturating_sub(2),
+        6,
+        pal.bg_sidebar,
+    );
+    sb.fill_rect(
         CODE_X - 6,
         m.doc_y + 1,
         1,
         m.doc_h.saturating_sub(2),
-        pal.border,
-    ));
-    cmds.push(cmd_rect(
-        "border",
+        pal.border_subtle,
+    );
+    sb.rounded_border(
         CANVAS_X,
         m.doc_y,
         m.doc_w,
         m.doc_h,
+        8,
+        1,
         if canvas_focused {
             pal.accent
         } else {
-            pal.border
+            pal.border_subtle
         },
-    ));
+    );
 
     let has_scrollbar = tab.buf.lines.len() > m.visible_rows;
     let text_area_w = if has_scrollbar {
@@ -649,64 +627,71 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
     let bracket_pair = tab.buf.find_matching_bracket();
     let active_match_line = state.find_matches.get(state.find_match_idx).copied();
     let end = (tab.scroll_top + m.visible_rows).min(tab.buf.lines.len());
+    let total_vis = end.saturating_sub(tab.scroll_top);
 
-    let mut line_node_ids = Vec::new();
+    let mut line_node_ids = Vec::with_capacity(total_vis);
     for (slot, line_idx) in (tab.scroll_top..end).enumerate() {
         let ry = m.doc_y + 4 + (slot as u64) * ROW_H;
         let is_cur_line = line_idx == tab.buf.cursor.line;
         let is_match = state.find_open && state.find_matches.contains(&line_idx);
-        if is_cur_line {
-            cmds.push(cmd_rect(
-                "fill_rect",
-                CANVAS_X + 2,
-                ry,
-                text_area_w,
-                ROW_H,
-                pal.row_active,
-            ));
-        } else if is_match {
-            let tint = if pal.is_light {
-                0xFFFE_F9C3
-            } else {
-                0xFF3B_2B12
-            };
-            cmds.push(cmd_rect(
-                "fill_rect",
-                CANVAS_X + 2,
-                ry,
-                text_area_w,
-                ROW_H,
-                tint,
-            ));
-        }
-
         let line_text = &tab.buf.lines[line_idx];
         let line_chars = line_text.chars().count();
+
+        // Always emit semantic paragraph node for every visible line.
+        let row_id = NODE_LINE_ROW_BASE + slot as u64;
+        line_node_ids.push(row_id);
+        push_line_paragraph_node(
+            &mut sb,
+            row_id,
+            line_idx + 1,
+            line_text,
+            (CODE_X, ry, text_area_w.saturating_sub(CODE_X), ROW_H),
+        );
+
+        let rows_left = total_vis.saturating_sub(slot + 1);
+        let reserve_for_remaining = rows_left.saturating_mul(2);
+
+        // Active line or search match row backdrop
+        if sb.cmds.len() + 2 <= CMD_BUDGET_BEFORE_FOOTER {
+            if is_cur_line {
+                sb.fill_rect(
+                    CODE_X - 5,
+                    ry,
+                    text_area_w.saturating_sub(CODE_X - CANVAS_X - 5),
+                    ROW_H,
+                    row_active_bg,
+                );
+            } else if is_match
+                && sb.cmds.len() + reserve_for_remaining + 3 <= CMD_BUDGET_BEFORE_FOOTER
+            {
+                sb.fill_rect(
+                    CODE_X - 5,
+                    ry,
+                    text_area_w.saturating_sub(CODE_X - CANVAS_X - 5),
+                    ROW_H,
+                    match_row_tint,
+                );
+            }
+        }
 
         // Multi-line selection highlight rectangle on this row
         if let Some((s_pos, e_pos)) = sel_range
             && line_idx >= s_pos.line
             && line_idx <= e_pos.line
+            && sb.cmds.len() + 2 <= CMD_BUDGET_BEFORE_FOOTER
         {
             let col0 = if line_idx == s_pos.line { s_pos.col } else { 0 };
             let col1 = if line_idx == e_pos.line {
                 e_pos.col
             } else {
-                line_chars + 1 // highlight newline indicator on interior lines
+                line_chars + 1
             };
             let vis0 = col0.max(tab.scroll_x);
             let vis1 = col1.min(tab.scroll_x + m.visible_cols);
             if vis1 > vis0 {
                 let sx = CODE_X + ((vis0 - tab.scroll_x) as u64) * CHAR_W;
                 let sw = ((vis1 - vis0) as u64) * CHAR_W;
-                cmds.push(cmd_rect(
-                    "fill_rect",
-                    sx,
-                    ry + 1,
-                    sw,
-                    ROW_H - 2,
-                    pal.selection,
-                ));
+                sb.fill_rect(sx, ry + 1, sw, ROW_H - 2, selection_bg);
             }
         }
 
@@ -716,55 +701,59 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 if bp.line == line_idx
                     && bp.col >= tab.scroll_x
                     && bp.col < tab.scroll_x + m.visible_cols
+                    && sb.cmds.len() + 3 <= CMD_BUDGET_BEFORE_FOOTER
                 {
                     let bx = CODE_X + ((bp.col - tab.scroll_x) as u64) * CHAR_W;
-                    cmds.push(cmd_rect(
-                        "fill_rect",
-                        bx,
-                        ry + 1,
-                        CHAR_W,
-                        ROW_H - 2,
-                        pal.bracket_bg,
-                    ));
-                    cmds.push(cmd_rect(
-                        "border",
-                        bx,
-                        ry + 1,
-                        CHAR_W,
-                        ROW_H - 2,
-                        pal.bracket_border,
-                    ));
+                    sb.rounded_rect(bx, ry + 1, CHAR_W, ROW_H - 2, 2, pal.accent_soft);
+                    sb.rounded_border(bx, ry + 1, CHAR_W, ROW_H - 2, 2, 1, pal.accent);
                 }
             }
         }
 
         // Gutter line number
-        cmds.push(cmd_mono_text(
-            12,
-            ry + 2,
-            if is_cur_line {
-                pal.gutter_active
+        if sb.cmds.len() + 2 <= CMD_BUDGET_BEFORE_FOOTER {
+            let gutter_col = if is_cur_line {
+                pal.accent
             } else {
-                pal.gutter
-            },
-            &format!("{:03}", line_idx + 1),
-        ));
+                pal.text_muted
+            };
+            sb.text_px(
+                14,
+                ry + 3,
+                12,
+                if is_cur_line {
+                    WEIGHT_BOLD
+                } else {
+                    WEIGHT_REGULAR
+                },
+                FAMILY_MONO,
+                gutter_col,
+                &format!("{:>3}", line_idx + 1),
+            );
+        }
 
         // Horizontally sliced syntax-highlighted code tokens (strict 8px mono alignment)
         let start_byte = char_to_byte(line_text, tab.scroll_x);
         let end_byte = char_to_byte(line_text, tab.scroll_x + m.visible_cols);
         let visible_slice = &line_text[start_byte..end_byte];
-        if !visible_slice.is_empty() {
+        if !visible_slice.is_empty() && sb.cmds.len() < CMD_BUDGET_BEFORE_FOOTER {
             let spans = tokenize_line(lang, visible_slice);
-            if spans.is_empty() {
-                cmds.push(cmd_mono_text(CODE_X, ry + 2, pal.text, visible_slice));
+            let can_emit_spans = spans.len() > 1
+                && sb.cmds.len() + spans.len() + reserve_for_remaining <= CMD_BUDGET_BEFORE_FOOTER;
+            if spans.is_empty() || !can_emit_spans {
+                let single_col = if spans.len() == 1 {
+                    token_color(spans[0].kind, is_light) as u32
+                } else {
+                    token_color(TokenKind::Plain, is_light) as u32
+                };
+                sb.text_mono(CODE_X, ry + 2, single_col, visible_slice);
             } else {
                 let mut col_chars = 0u64;
                 for span in spans {
                     let slice = &visible_slice[span.start..span.end];
                     let col_px = CODE_X + col_chars * CHAR_W;
-                    let color = token_color(span.kind, pal.is_light);
-                    cmds.push(cmd_mono_text(col_px, ry + 2, color, slice));
+                    let color = token_color(span.kind, is_light) as u32;
+                    sb.text_mono(col_px, ry + 2, color, slice);
                     col_chars += slice.chars().count() as u64;
                 }
             }
@@ -773,6 +762,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         // Find query highlight overlay
         if state.find_open
             && !state.find_query.is_empty()
+            && sb.cmds.len() + 3 <= CMD_BUDGET_BEFORE_FOOTER
             && let Some(byte_off) = find_ascii_ci(visible_slice, &state.find_query)
         {
             let match_end = (byte_off + state.find_query.len()).min(visible_slice.len());
@@ -780,175 +770,143 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             let col = visible_slice[..byte_off].chars().count() as u64;
             let q_chars = matched.chars().count().max(1) as u64;
             let hl_color = if active_match_line == Some(line_idx) {
-                0xFFFB_923C
+                pal.accent
             } else {
-                0xFFFE_F08A
+                pal.warning
             };
-            cmds.push(cmd_rect(
-                "fill_rect",
+            sb.rounded_rect(
                 CODE_X + col * CHAR_W,
                 ry + 2,
                 q_chars * CHAR_W,
                 16,
+                3,
                 hl_color,
-            ));
-            cmds.push(cmd_mono_text(
-                CODE_X + col * CHAR_W,
-                ry + 2,
-                0xFF0F_172A,
-                matched,
-            ));
+            );
+            sb.text_mono(CODE_X + col * CHAR_W, ry + 2, 0xFF0B_0E14, matched);
         }
 
-        // Crisp 2px in-canvas caret bar on active cursor position
+        // Crisp 2px accent caret bar on active cursor position
         if canvas_focused
             && is_cur_line
             && tab.buf.cursor.col >= tab.scroll_x
             && tab.buf.cursor.col <= tab.scroll_x + m.visible_cols
+            && sb.cmds.len() < CMD_BUDGET_BEFORE_FOOTER
         {
             let caret_x = CODE_X + ((tab.buf.cursor.col - tab.scroll_x) as u64) * CHAR_W;
-            cmds.push(cmd_rect(
-                "fill_rect",
-                caret_x,
-                ry + 1,
-                2,
-                ROW_H - 2,
-                pal.caret,
-            ));
+            sb.fill_rect(caret_x, ry + 1, 2, ROW_H - 2, pal.accent);
         }
-
-        // Non-focusable semantic paragraph for screen-reader & `ui tree` inspection
-        let row_id = NODE_LINE_ROW_BASE + slot as u64;
-        line_node_ids.push(row_id);
-        nodes.push(node(
-            row_id,
-            "paragraph",
-            &format!("Line_{}", line_idx + 1),
-            line_text,
-            "",
-            false,
-            (CODE_X, ry, text_area_w.saturating_sub(CODE_X), ROW_H),
-            &[],
-            &[],
-        ));
     }
 
-    // Interactive CodeCanvas document node (owns focus, click coordinates, drag selection, and key input)
-    children.push(NODE_CANVAS);
+    // Interactive CodeCanvas semantic document node (owns line paragraph children)
     let bracket_hint = match bracket_pair {
         Some((Pos { line: l0, col: c0 }, Pos { line: l1, col: c1 })) => {
             format!("match:{l0}:{c0}-{l1}:{c1}")
         }
         None => String::new(),
     };
-    nodes.push(node(
+    let selected = tab.buf.selected_text();
+    sb.push_node(
         NODE_CANVAS,
         "document",
         "CodeCanvas",
         &bracket_hint,
-        &tab.buf.selected_text(),
+        &selected,
         canvas_focused,
         (CANVAS_X, m.doc_y, m.doc_w, m.doc_h),
         &["focus", "click", "drag", "key"],
-        &line_node_ids,
-    ));
+    );
+    set_last_node_children(&mut sb, &line_node_ids);
 
-    // Vertical scrollbar when file exceeds visible viewport
+    // Rounded vertical scrollbar when file exceeds visible viewport
     if has_scrollbar && m.doc_h > 24 {
         let track_x = CANVAS_X + m.doc_w.saturating_sub(10);
-        let track_y = m.doc_y + 2;
-        let track_h = m.doc_h.saturating_sub(4);
-        cmds.push(cmd_rect(
-            "fill_rect",
-            track_x,
-            track_y,
-            8,
-            track_h,
-            pal.toolbar,
-        ));
+        let track_y = m.doc_y + 4;
+        let track_h = m.doc_h.saturating_sub(8);
+        sb.rounded_rect(track_x, track_y, 6, track_h, 3, pal.bg_elevated);
         let max_scroll = tab.buf.lines.len().saturating_sub(m.visible_rows).max(1) as u64;
         let thumb_h = ((track_h * (m.visible_rows as u64)) / (tab.buf.lines.len() as u64))
             .max(20)
             .min(track_h);
         let top_clamped = (tab.scroll_top as u64).min(max_scroll);
         let thumb_y = track_y + ((track_h.saturating_sub(thumb_h)) * top_clamped) / max_scroll;
-        cmds.push(cmd_rect(
-            "fill_rect",
-            track_x + 1,
-            thumb_y,
-            6,
-            thumb_h,
-            pal.accent,
-        ));
+        sb.rounded_rect(track_x, thumb_y, 6, thumb_h, 3, pal.accent);
     }
 
-    // Bottom IDE Status Bar
+    // Bottom Aurora Forge Status Footer
     let bar_y = ch.saturating_sub(STATUS_BAR_H);
-    cmds.push(cmd_rect(
-        "fill_rect",
-        0,
-        bar_y,
-        cw,
-        STATUS_BAR_H,
-        pal.toolbar,
-    ));
-    cmds.push(cmd_rect("fill_rect", 0, bar_y, cw, 1, pal.border));
+    sb.fill_rect(0, bar_y, cw, STATUS_BAR_H, pal.bg_surface);
+    sb.divider(&pal, 0, bar_y, cw);
 
-    let status_y = bar_y + 6;
+    let status_y = center_text_y(bar_y, STATUS_BAR_H, 12);
     let ide_meta = state.ide_meta_line();
-    let meta_w = ((ide_meta.chars().count() as u64) * CHAR_W + 12).min(cw / 2);
+    let show_lang_pill = cw >= 460;
+    let lang_name = lang.display_name();
+    let lang_pill_w = if show_lang_pill {
+        ((lang_name.chars().count() as u64) * 7 + 16).clamp(48, 86)
+    } else {
+        0
+    };
+    let meta_w = ((ide_meta.chars().count() as u64) * 7 + 10).min(cw / 2);
     let meta_x = cw.saturating_sub(meta_w + 8);
-    let status_w = meta_x.saturating_sub(18).max(120);
+    let pill_x = meta_x.saturating_sub(lang_pill_w + 8);
+    let right_limit = if show_lang_pill { pill_x } else { meta_x };
+    let status_w = right_limit.saturating_sub(18).max(80);
 
-    children.push(NODE_STATUS);
-    nodes.push(node(
+    sb.push_node(
         NODE_STATUS,
         "label",
         "EditorStatus",
         &state.status_line,
         "",
         false,
-        (10, status_y, status_w, 18),
+        (10, bar_y + 4, status_w, 20),
         &[],
-        &[],
-    ));
-    cmds.push(cmd_text(
+    );
+    sb.text_px(
         10,
         status_y,
+        12,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
         if state.status_is_error {
             pal.danger
         } else {
-            pal.muted
+            pal.text_secondary
         },
         &fit_line(&state.status_line, status_w),
-    ));
+    );
 
-    children.push(NODE_IDE_META);
-    nodes.push(node(
+    if show_lang_pill {
+        sb.badge(
+            lang_name,
+            BadgeTone::Accent,
+            pill_x,
+            bar_y + 5,
+            lang_pill_w,
+            18,
+            &pal,
+        );
+    }
+
+    sb.push_node(
         NODE_IDE_META,
         "label",
         "EditorIdeMeta",
         &ide_meta,
         "",
         false,
-        (meta_x, status_y, meta_w, 18),
+        (meta_x, bar_y + 4, meta_w, 20),
         &[],
-        &[],
-    ));
-    cmds.push(cmd_text(meta_x + 4, status_y, pal.accent, &ide_meta));
+    );
+    sb.text_px(
+        meta_x + 4,
+        status_y,
+        12,
+        WEIGHT_MEDIUM,
+        FAMILY_SANS,
+        pal.accent,
+        &fit_line(&ide_meta, meta_w),
+    );
 
-    let mut all_nodes = Vec::with_capacity(nodes.len() + 1);
-    all_nodes.push(node(
-        NODE_WINDOW,
-        "window",
-        "RusticOS Editor",
-        "",
-        "",
-        false,
-        (0, 0, cw, ch),
-        &[],
-        &children,
-    ));
-    all_nodes.extend(nodes);
-    (all_nodes, cmds)
+    sb.finish("RusticOS Editor", cw, ch)
 }
