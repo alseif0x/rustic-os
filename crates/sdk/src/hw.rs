@@ -8,11 +8,12 @@
 
 pub use rustic_abi::hw::{
     BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, DISABLE_INTX, ENABLE_ALL, ENABLE_BUS_MASTER,
-    ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, IRQ_ACK, IRQ_BIND, IRQ_HANDLE_DOMAIN, MAX_BARS,
-    MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PORT_IN8, PORT_OUT8,
-    PS2_DATA_PORT, PS2_STATUS_PORT, PciBarInfo, PciDeviceInfo, VIRTIO_PCI_CAP_COMMON_CFG,
-    VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
-    VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo, is_allowed_io_port,
+    ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, IRQ_ACK, IRQ_BIND, IRQ_HANDLE_DOMAIN, KLOG_READ,
+    MAX_BARS, MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PCI_LIST, PORT_IN8,
+    PORT_OUT8, PS2_DATA_PORT, PS2_STATUS_PORT, PciBarInfo, PciDeviceInfo, PciListEntry,
+    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
+    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo, is_allowed_io_port,
+    pci_class_name,
 };
 pub use rustic_abi::runtime::Error;
 
@@ -20,6 +21,7 @@ pub use rustic_abi::runtime::Error;
 mod guest {
     use super::*;
     use crate::arch;
+    use alloc::{vec, vec::Vec};
     use core::ptr::NonNull;
     use rustic_abi::hw as abi;
 
@@ -570,7 +572,108 @@ mod guest {
         }
         Ok(())
     }
+
+    /// Reads up to `max_bytes` of the Ring-0 kernel log (`dmesg`) ring buffer tail.
+    ///
+    /// Requires the process's kernel `device` capability; returns `Err(Error::Denied)` for
+    /// unauthorized callers.
+    pub fn read_klog(max_bytes: usize) -> Result<Vec<u8>, Error> {
+        const MAX_KLOG_READ: usize = 16 * 1024;
+        let cap = max_bytes.min(MAX_KLOG_READ);
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `buf` is an exclusive initialized heap buffer of `cap` writable bytes
+        // remaining live for the synchronous `KLOG_READ` syscall; kernel never retains it.
+        let copied = Error::decode(unsafe {
+            arch::call(abi::KLOG_READ, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+        })?;
+        let copied = usize::try_from(copied).map_err(|_| Error::Protocol)?;
+        if copied > buf.len() {
+            return Err(Error::Protocol);
+        }
+        buf.truncate(copied);
+        Ok(buf)
+    }
+
+    /// Enumerates all PCIe devices discovered by the kernel during boot, including BAR0
+    /// metadata and whether each device is currently claimed by a Ring-3 driver.
+    ///
+    /// Requires the process's kernel `device` capability; returns `Err(Error::Denied)` for
+    /// unauthorized callers.
+    pub fn list_pci_devices() -> Result<Vec<PciListEntry>, Error> {
+        const CHUNK_ENTRIES: usize = 64;
+        const MAX_TOTAL_ENTRIES: usize = 1024;
+        let entry_len = PciListEntry::ENCODED_LEN;
+        let mut buf = vec![0u8; CHUNK_ENTRIES * entry_len];
+        let mut out = Vec::new();
+        let mut start_index = 0u64;
+
+        loop {
+            // SAFETY: `buf` is an exclusive initialized heap buffer remaining live for the
+            // synchronous `PCI_LIST` syscall; kernel validates bounds and never retains it.
+            let copied = Error::decode(unsafe {
+                arch::call(
+                    abi::PCI_LIST,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    start_index,
+                )
+            })?;
+            let copied = usize::try_from(copied).map_err(|_| Error::Protocol)?;
+            if copied == 0 {
+                break;
+            }
+            if copied > buf.len() || !copied.is_multiple_of(entry_len) {
+                return Err(Error::Protocol);
+            }
+            let count = copied / entry_len;
+            for chunk in buf[..copied].chunks_exact(entry_len) {
+                out.push(PciListEntry::decode(chunk)?);
+            }
+            start_index = start_index
+                .checked_add(count as u64)
+                .ok_or(Error::Protocol)?;
+            if count < CHUNK_ENTRIES || out.len() >= MAX_TOTAL_ENTRIES {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest::{DmaBuffer, Framebuffer, IrqHandle, MmioBar, PciDevice, port_in8, port_out8};
+pub use guest::{
+    DmaBuffer, Framebuffer, IrqHandle, MmioBar, PciDevice, list_pci_devices, port_in8, port_out8,
+    read_klog,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_hw_reexports_klog_and_pci_list_contracts() {
+        assert_eq!(KLOG_READ, 61);
+        assert_eq!(PCI_LIST, 62);
+        assert_eq!(PciListEntry::ENCODED_LEN, 32);
+        assert_eq!(pci_class_name(0x01, 0x08), "NVMe Controller");
+        let entry = PciListEntry {
+            bus: 0,
+            device: 4,
+            function: 0,
+            class: 0x02,
+            subclass: 0x00,
+            prog_if: 0,
+            revision: 1,
+            bar0_kind: BAR_MEM32,
+            vendor_id: 0x8086,
+            device_id: 0x100e,
+            claimed: 1,
+            bar0_addr: 0xfebc_0000,
+            bar0_size: 0x20000,
+        };
+        assert_eq!(PciListEntry::decode(&entry.encode()), Ok(entry));
+    }
+}

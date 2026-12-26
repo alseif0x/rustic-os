@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod audio_cmds;
 pub mod bt_cmds;
 pub mod commands;
+pub mod diag_cmds;
 pub mod fs_cmds;
 pub mod io;
 pub mod jobs;

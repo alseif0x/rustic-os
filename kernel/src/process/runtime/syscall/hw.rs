@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Ring-3 hardware-capability syscalls (`36..=43`, `48..=51`).
+//! Ring-3 hardware-capability syscalls (`36..=43`, `48..=51`, `61..=62`).
 //!
 //! Pure PCIe claim and MMIO/DMA window policy lives in `rustic_kernel::hw`;
-//! this layer enforces the process's `allow_device` capability gate, validates
+//! this layer enforces the process's `allow_device` capability gate (and permits
+//! read-only diagnostics `KLOG_READ`/`PCI_LIST` for the authenticated bootstrap
+//! supervisor without granting device-mutation capabilities), validates
 //! register arguments and user buffers, and coordinates atomic arch ECAM/MMIO/DMA
 //! operations with full rollback on error.
 
@@ -14,23 +16,28 @@ use crate::arch::{
     memory::{Error as MemoryError, Memory, UserSpace},
     pcie,
 };
+use alloc::{vec, vec::Vec};
 use rustic_abi::hw as abi;
 use rustic_abi::runtime::Error;
-use rustic_kernel::{acpi::McfgEntry, hw::HwTable};
+use rustic_kernel::{acpi::McfgEntry, hw::HwTable, klog::KLOG_CAPACITY};
 
 const PCI_CMD_MEMORY_SPACE: u16 = 0x0002;
 const PCI_CMD_BUS_MASTER: u16 = 0x0004;
 const PCI_CMD_INTX_DISABLE: u16 = 0x0400;
+const COPY_CHUNK: usize = 4096;
+const MAX_PCI_LIST_ENTRIES_PER_CALL: usize = 128;
 
 pub(in super::super) fn dispatch(
     number: u64,
     process: &mut Process,
     owner: u64,
+    is_supervisor: bool,
     hw: &mut HwTable,
     mcfg: &[McfgEntry],
     memory: &mut Memory,
 ) -> u64 {
-    if !process.allow_device {
+    let is_read_only_diag = matches!(number, abi::KLOG_READ | abi::PCI_LIST);
+    if !process.allow_device && !(is_read_only_diag && is_supervisor) {
         return Error::Denied.code();
     }
     let args = process.frame.arguments();
@@ -48,6 +55,8 @@ pub(in super::super) fn dispatch(
         abi::IRQ_ACK => irq_ack(args, owner, hw),
         abi::PORT_IN8 => port_in8(args),
         abi::PORT_OUT8 => port_out8(args),
+        abi::KLOG_READ => klog_read(args, space, memory),
+        abi::PCI_LIST => pci_list(args, space, hw, memory),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -332,4 +341,93 @@ fn port_out8(args: [u64; 3]) -> Result<u64, Error> {
     } else {
         Err(Error::Denied)
     }
+}
+
+fn validate_user_writable(
+    memory: &Memory,
+    space: &UserSpace,
+    base: u64,
+    len: usize,
+) -> Result<(), Error> {
+    let mut offset = 0usize;
+    while offset < len {
+        let chunk = (len - offset).min(COPY_CHUNK);
+        let addr = base.checked_add(offset as u64).ok_or(Error::Address)?;
+        memory
+            .validate_buffer(space, addr, chunk, true)
+            .map_err(|_| Error::Address)?;
+        offset += chunk;
+    }
+    Ok(())
+}
+
+fn copy_to_user_chunked(
+    memory: &mut Memory,
+    space: &UserSpace,
+    base: u64,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    validate_user_writable(memory, space, base, bytes.len())?;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let chunk = (bytes.len() - offset).min(COPY_CHUNK);
+        let addr = base.checked_add(offset as u64).ok_or(Error::Address)?;
+        memory
+            .copy_to_user(space, addr, &bytes[offset..offset + chunk])
+            .map_err(|_| Error::Address)?;
+        offset += chunk;
+    }
+    Ok(())
+}
+
+fn klog_read(args: [u64; 3], space: &UserSpace, memory: &mut Memory) -> Result<u64, Error> {
+    let [out_buf_va, out_len_raw, flags] = args;
+    if flags != 0 {
+        return Err(Error::Invalid);
+    }
+    if out_len_raw == 0 {
+        return Ok(0);
+    }
+    let cap = usize::try_from(out_len_raw)
+        .unwrap_or(KLOG_CAPACITY)
+        .min(KLOG_CAPACITY);
+    validate_user_writable(memory, space, out_buf_va, cap)?;
+    let mut scratch = vec![0u8; cap];
+    let copied = crate::drivers::klog::read_tail(&mut scratch);
+    if copied > 0 {
+        copy_to_user_chunked(memory, space, out_buf_va, &scratch[..copied])?;
+    }
+    Ok(copied as u64)
+}
+
+fn pci_list(
+    args: [u64; 3],
+    space: &UserSpace,
+    hw: &HwTable,
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [out_buf_va, out_len_raw, start_index_raw] = args;
+    let entry_len = abi::PciListEntry::ENCODED_LEN;
+    if out_len_raw < entry_len as u64 {
+        return Err(Error::Size);
+    }
+    let max_entries = usize::try_from(out_len_raw / entry_len as u64)
+        .unwrap_or(MAX_PCI_LIST_ENTRIES_PER_CALL)
+        .min(MAX_PCI_LIST_ENTRIES_PER_CALL);
+    let validated_bytes = max_entries * entry_len;
+    validate_user_writable(memory, space, out_buf_va, validated_bytes)?;
+
+    let start = usize::try_from(start_index_raw).unwrap_or(usize::MAX);
+    let entries = hw.pci_list_entries();
+    if start >= entries.len() {
+        return Ok(0);
+    }
+    let end = entries.len().min(start.saturating_add(max_entries));
+    let slice = &entries[start..end];
+    let mut encoded = Vec::with_capacity(slice.len() * entry_len);
+    for entry in slice {
+        encoded.extend_from_slice(&entry.encode());
+    }
+    copy_to_user_chunked(memory, space, out_buf_va, &encoded)?;
+    Ok(encoded.len() as u64)
 }

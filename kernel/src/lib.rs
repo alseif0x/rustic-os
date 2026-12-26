@@ -11,6 +11,7 @@ pub mod boot;
 mod handles;
 pub mod hw;
 pub mod ipc;
+pub mod klog;
 pub mod memory;
 pub mod pci;
 pub mod process;

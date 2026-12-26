@@ -704,6 +704,7 @@ pub(super) fn publish_live_telemetry(
         idempotency_key: None,
         confirmed: false,
     });
+    publish_kernel_diag(rbus, force);
 }
 
 pub(super) fn publish_power_telemetry(
@@ -829,7 +830,88 @@ pub(super) fn publish_power_telemetry(
     });
     if force {
         publish_tpm_telemetry(rbus);
+    } else if desktop_session.last_telemetry_tick == 0 {
+        publish_kernel_diag(rbus, false);
     }
+}
+
+fn bar0_kind_str(kind: u8) -> &'static str {
+    match kind {
+        rustic_sdk::hw::BAR_MEM32 => "mem32",
+        rustic_sdk::hw::BAR_MEM64 => "mem64",
+        rustic_sdk::hw::BAR_IO => "io",
+        _ => "none",
+    }
+}
+
+fn format_bar_size(size: u64) -> String {
+    if size == 0 {
+        String::from("0")
+    } else if size >= 1024 * 1024 && size.is_multiple_of(1024 * 1024) {
+        format!("{}M", size / (1024 * 1024))
+    } else if size >= 1024 && size.is_multiple_of(1024) {
+        format!("{}K", size / 1024)
+    } else {
+        format!("{size}B")
+    }
+}
+
+fn format_pci_list(entries: &[rustic_sdk::hw::PciListEntry]) -> String {
+    const MAX_PCI_TEXT_BYTES: usize = 8 * 1024;
+    let mut out = String::new();
+    for e in entries {
+        let class_name = rustic_sdk::hw::pci_class_name(e.class, e.subclass);
+        let bar_kind = bar0_kind_str(e.bar0_kind);
+        let bar_size = format_bar_size(e.bar0_size);
+        let claim = if e.claimed != 0 { "claimed" } else { "free" };
+        let line = format!(
+            "{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x}:{:02x} [{}] bar0={}@{:#x}({}) {}\n",
+            e.bus,
+            e.device,
+            e.function,
+            e.vendor_id,
+            e.device_id,
+            e.class,
+            e.subclass,
+            e.prog_if,
+            class_name,
+            bar_kind,
+            e.bar0_addr,
+            bar_size,
+            claim,
+        );
+        if out.len().saturating_add(line.len()) > MAX_PCI_TEXT_BYTES {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+pub(super) fn publish_kernel_diag(rbus: &mut RBusStack, include_pci: bool) {
+    let mut args = Vec::new();
+    if let Ok(raw) = rustic_sdk::hw::read_klog(14_336) {
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        args.push((String::from("dmesg"), Value::Str(text)));
+    }
+    if include_pci && let Ok(entries) = rustic_sdk::hw::list_pci_devices() {
+        let count = entries.len() as u64;
+        let pci_text = format_pci_list(&entries);
+        args.push((String::from("pci_text"), Value::Str(pci_text)));
+        args.push((String::from("pci_count"), Value::U64(count)));
+    }
+    if args.is_empty() {
+        return;
+    }
+    let _ = rbus.client.call(&CallRequest {
+        service: String::from("sys"),
+        action: String::from("set_diag"),
+        resource: String::from("service:sys"),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
 }
 
 fn publish_tpm_telemetry(rbus: &mut RBusStack) {

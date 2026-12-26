@@ -802,6 +802,8 @@ fn execute_stage(
         }
         "power" => crate::m58_cmds::cmd_power(args, rbus, out).map(|()| false),
         "tpm" => crate::tpm_cmds::cmd_tpm(args, rbus, out).map(|()| false),
+        "dmesg" => crate::diag_cmds::cmd_dmesg(args, rbus, out).map(|()| false),
+        "lspci" => crate::diag_cmds::cmd_lspci(args, rbus, out).map(|()| false),
         "wifi" => crate::m58_cmds::cmd_wifi(args, rbus, out).map(|()| false),
         "bt" => crate::bt_cmds::cmd_bt(args, rbus, out).map(|()| false),
         "cc" | "rcc" => {

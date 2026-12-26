@@ -239,6 +239,77 @@ pub(super) fn query_session_locked(rbus: &mut RBusStack) -> bool {
         .unwrap_or(false)
 }
 
+fn launch_demo3d_app(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+) {
+    if vfs.client.stat("/bin/demo3d.elf").is_err() {
+        notify_desktop_toast(
+            rbus,
+            "3D Demo Unavailable",
+            "/bin/demo3d.elf is not installed",
+        );
+        return;
+    }
+    let grants = [(
+        ResourceScope::Service(String::from("ui")),
+        ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+        ConfirmationPolicy::None,
+    )];
+    let _ = spawn_launcher_elf(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        LauncherSpec {
+            elf_path: "/bin/demo3d.elf",
+            args: "win_x=140 win_y=72 win_w=380 win_h=330",
+            grants: &grants,
+            admin_rbus: false,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_desktop_launch(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    desktop_session: &mut DesktopSessionState,
+    app: &str,
+) {
+    match app {
+        "install-gui" => {
+            let (_, _, is_admin) = query_active_session(rbus);
+            if !is_admin {
+                notify_desktop_toast(
+                    rbus,
+                    "Admin Required",
+                    "Install RusticOS requires admin role",
+                );
+            } else if vfs.client.stat("/bin/install-gui.elf").is_err() {
+                notify_desktop_toast(
+                    rbus,
+                    "Installer Unavailable",
+                    "RusticOS is already installed (no /bin/install-gui.elf)",
+                );
+            } else {
+                launch_install_gui_app(me, vfs, rbus, jobs, pending_rbus);
+            }
+        }
+        "demo3d" => launch_demo3d_app(me, vfs, rbus, jobs, pending_rbus),
+        other => {
+            dispatch_desktop_app_launch(me, vfs, rbus, jobs, pending_rbus, desktop_session, other)
+        }
+    }
+}
+
 pub(super) fn launch_autostart_entries(
     me: u64,
     vfs: &mut VfsStack,
@@ -251,6 +322,7 @@ pub(super) fn launch_autostart_entries(
     for app in apps {
         match app.as_str() {
             "install-gui" => launch_install_gui_app(me, vfs, rbus, jobs, pending_rbus),
+            "demo3d" => launch_demo3d_app(me, vfs, rbus, jobs, pending_rbus),
             "terminal" => launch_terminal_app(
                 me,
                 vfs,
@@ -446,7 +518,7 @@ pub(super) fn poll_sys_control(
         && !desktop_session.login_gate_active
         && !query_session_locked(rbus)
     {
-        dispatch_desktop_app_launch(
+        dispatch_desktop_launch(
             me,
             vfs,
             rbus,
@@ -987,9 +1059,7 @@ pub(super) fn poll_and_launch_gui_app(
             });
             update_taskbar_status(rbus, desktop_session, true);
         }
-        other => {
-            dispatch_desktop_app_launch(me, vfs, rbus, jobs, pending_rbus, desktop_session, other)
-        }
+        other => dispatch_desktop_launch(me, vfs, rbus, jobs, pending_rbus, desktop_session, other),
     }
     publish_live_telemetry(rbus, jobs, desktop_session, true);
     LaunchOutcome::Handled

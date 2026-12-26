@@ -2,9 +2,10 @@
 //! Ring-3 hardware-capability extension 1: PCIe discovery, BAR MMIO mapping, user DMA,
 //! and UEFI GOP framebuffer discovery/mapping.
 //!
-//! Call numbers live in `36..=43` and `48..=49`, disjoint from process (`0..=3`),
-//! IPC (`4..=8`), block (`9..=14`), runtime (`15..=20`), heap (`21..=23`),
-//! VMO (`24..=29`), thread (`30..=35`, `46..=47`), and time (`44..=45`).
+//! Call numbers live in `36..=43`, `48..=51`, and `61..=62`, disjoint from
+//! process (`0..=3`, `60`), IPC (`4..=8`), block (`9..=14`), runtime (`15..=20`),
+//! heap (`21..=23`, `58`), VMO (`24..=29`), thread (`30..=35`, `46..=47`),
+//! time (`44..=45`), and VM (`52..=57`, `59`).
 //! Errors reuse the [`crate::runtime::Error`] encoding.
 //!
 //! | RAX | Name | RDI | RSI | RDX | Result |
@@ -19,6 +20,10 @@
 //! | 43 | [`FB_MAP`] | 0 | 0 | 0 | Mapped user VA |
 //! | 48 | [`IRQ_BIND`] | `dev_handle` | `msix_entry_index` | 0 | `irq_handle` |
 //! | 49 | [`IRQ_ACK`] | `irq_handle` | 0 | 0 | Pending interrupt count |
+//! | 50 | [`PORT_IN8`] | `port` (`0x60`/`0x64`) | 0 | 0 | Byte read |
+//! | 51 | [`PORT_OUT8`] | `port` (`0x60`/`0x64`) | `value` | 0 | 0 |
+//! | 61 | [`KLOG_READ`] | `out_buf_va` | `out_len` | `flags` (0) | Bytes copied of klog tail |
+//! | 62 | [`PCI_LIST`] | `out_buf_va` | `out_len` | `start_index` | Bytes copied of [`PciListEntry`] records |
 
 pub use crate::runtime::Error;
 
@@ -39,6 +44,12 @@ pub const IRQ_ACK: u64 = 49;
 pub const PORT_IN8: u64 = 50;
 /// Capability-gated 8-bit x86 I/O port write restricted strictly to allowlisted legacy PS/2 ports (`0x60`/`0x64`).
 pub const PORT_OUT8: u64 = 51;
+/// Capability-gated read of the Ring-0 kernel log (`dmesg`) ring buffer tail.
+/// `RDI = out_buf_va`, `RSI = out_len`, `RDX = flags (0)` -> bytes copied.
+pub const KLOG_READ: u64 = 61;
+/// Capability-gated enumeration of all discovered PCIe devices (`lspci`).
+/// `RDI = out_buf_va`, `RSI = out_len`, `RDX = start_index` -> bytes copied of packed [`PciListEntry`] records.
+pub const PCI_LIST: u64 = 62;
 
 /// IBM PC / i8042 PS/2 data port (`0x60`).
 pub const PS2_DATA_PORT: u16 = 0x60;
@@ -419,5 +430,270 @@ impl FramebufferInfo {
             flags,
             size_bytes,
         })
+    }
+}
+
+/// Fixed-size wire descriptor returned by [`PCI_LIST`] for one discovered PCIe device.
+///
+/// Wire layout (`32` bytes, little-endian):
+/// - `0`: `bus` (`u8`)
+/// - `1`: `device` (`u8`, `0..32`)
+/// - `2`: `function` (`u8`, `0..8`)
+/// - `3`: `class` (`u8`)
+/// - `4`: `subclass` (`u8`)
+/// - `5`: `prog_if` (`u8`)
+/// - `6`: `revision` (`u8`)
+/// - `7`: `bar0_kind` (`u8`, `0..=3`)
+/// - `8..10`: `vendor_id` (`u16`)
+/// - `10..12`: `device_id` (`u16`)
+/// - `12`: `claimed` (`u8`, `0` or `1`)
+/// - `13..16`: reserved (`[0u8; 3]`)
+/// - `16..24`: `bar0_addr` (`u64`)
+/// - `24..32`: `bar0_size` (`u64`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciListEntry {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub revision: u8,
+    pub bar0_kind: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub claimed: u8,
+    pub bar0_addr: u64,
+    pub bar0_size: u64,
+}
+
+impl PciListEntry {
+    /// Exact little-endian wire length of one [`PciListEntry`] (`32` bytes).
+    pub const ENCODED_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0] = self.bus;
+        out[1] = self.device;
+        out[2] = self.function;
+        out[3] = self.class;
+        out[4] = self.subclass;
+        out[5] = self.prog_if;
+        out[6] = self.revision;
+        out[7] = self.bar0_kind;
+        out[8..10].copy_from_slice(&self.vendor_id.to_le_bytes());
+        out[10..12].copy_from_slice(&self.device_id.to_le_bytes());
+        out[12] = self.claimed;
+        // Bytes 13..16 remain zeroed reserved bytes.
+        out[16..24].copy_from_slice(&self.bar0_addr.to_le_bytes());
+        out[24..32].copy_from_slice(&self.bar0_size.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return Err(Error::Size);
+        }
+        let bus = bytes[0];
+        let device = bytes[1];
+        let function = bytes[2];
+        let class = bytes[3];
+        let subclass = bytes[4];
+        let prog_if = bytes[5];
+        let revision = bytes[6];
+        let bar0_kind = bytes[7];
+        if device >= 32 || function >= 8 || bar0_kind > BAR_IO {
+            return Err(Error::Protocol);
+        }
+        let vendor_id = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let device_id = u16::from_le_bytes([bytes[10], bytes[11]]);
+        let claimed = bytes[12];
+        if claimed > 1 || bytes[13..16] != [0; 3] {
+            return Err(Error::Protocol);
+        }
+        let bar0_addr = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let bar0_size = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        if bar0_kind == BAR_NONE && (bar0_addr != 0 || bar0_size != 0) {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            bus,
+            device,
+            function,
+            class,
+            subclass,
+            prog_if,
+            revision,
+            bar0_kind,
+            vendor_id,
+            device_id,
+            claimed,
+            bar0_addr,
+            bar0_size,
+        })
+    }
+}
+
+/// Returns a concise human-readable PCI-SIG device class/subclass description.
+pub const fn pci_class_name(class: u8, subclass: u8) -> &'static str {
+    match (class, subclass) {
+        (0x00, 0x01) => "VGA-Compatible",
+        (0x00, _) => "Unclassified",
+        (0x01, 0x00) => "SCSI Storage",
+        (0x01, 0x01) => "IDE Controller",
+        (0x01, 0x04) => "RAID Controller",
+        (0x01, 0x06) => "SATA/AHCI Controller",
+        (0x01, 0x07) => "SAS Controller",
+        (0x01, 0x08) => "NVMe Controller",
+        (0x01, _) => "Mass Storage",
+        (0x02, 0x00) => "Ethernet Controller",
+        (0x02, _) => "Network Controller",
+        (0x03, 0x00) => "VGA Graphics",
+        (0x03, 0x01) => "XGA Graphics",
+        (0x03, 0x02) => "3D Graphics",
+        (0x03, _) => "Display Controller",
+        (0x04, 0x00) => "Multimedia Video",
+        (0x04, 0x01) => "Multimedia Audio",
+        (0x04, 0x03) => "HD Audio Controller",
+        (0x04, _) => "Multimedia Controller",
+        (0x05, 0x00) => "RAM Controller",
+        (0x05, 0x01) => "Flash Controller",
+        (0x05, _) => "Memory Controller",
+        (0x06, 0x00) => "Host Bridge",
+        (0x06, 0x01) => "ISA Bridge",
+        (0x06, 0x04) => "PCI-to-PCI Bridge",
+        (0x06, 0x80) => "Other Bridge",
+        (0x06, _) => "Bridge Device",
+        (0x07, 0x00) => "Serial Controller",
+        (0x07, 0x80) => "Communication Controller",
+        (0x07, _) => "Simple Comm Controller",
+        (0x08, 0x00) => "PIC Controller",
+        (0x08, 0x05) => "SD Host Controller",
+        (0x08, 0x06) => "IOMMU",
+        (0x08, _) => "System Peripheral",
+        (0x09, 0x00) => "Keyboard Controller",
+        (0x09, 0x02) => "Mouse Controller",
+        (0x09, _) => "Input Device",
+        (0x0C, 0x00) => "FireWire Controller",
+        (0x0C, 0x03) => "USB Controller",
+        (0x0C, 0x05) => "SMBus Controller",
+        (0x0C, _) => "Serial Bus Controller",
+        (0x0D, 0x11) => "Bluetooth Controller",
+        (0x0D, 0x20) | (0x0D, 0x21) => "Wi-Fi Controller",
+        (0x0D, _) => "Wireless Controller",
+        (0x0F, _) => "Satellite Controller",
+        (0x10, _) => "Encryption Controller",
+        (0x11, _) => "Signal Processing",
+        (0x12, _) => "Processing Accelerator",
+        (0x13, _) => "Non-Essential Instrumentation",
+        _ => "Unknown PCI Device",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn klog_and_pci_list_syscall_numbers_are_61_and_62() {
+        assert_eq!(KLOG_READ, 61);
+        assert_eq!(PCI_LIST, 62);
+    }
+
+    #[test]
+    fn pci_list_entry_round_trips_and_validates_wire_format() {
+        assert_eq!(PciListEntry::ENCODED_LEN, 32);
+
+        let entry = PciListEntry {
+            bus: 1,
+            device: 14,
+            function: 3,
+            class: 0x01,
+            subclass: 0x08,
+            prog_if: 0x02,
+            revision: 0x01,
+            bar0_kind: BAR_MEM64,
+            vendor_id: 0x144d,
+            device_id: 0xa808,
+            claimed: 1,
+            bar0_addr: 0x0000_0001_fe02_0000,
+            bar0_size: 0x4000,
+        };
+        let wire = entry.encode();
+        assert_eq!(wire.len(), 32);
+        assert_eq!(&wire[13..16], &[0, 0, 0]);
+        assert_eq!(PciListEntry::decode(&wire), Ok(entry));
+
+        let empty_bar = PciListEntry {
+            bus: 0,
+            device: 0,
+            function: 0,
+            class: 0x06,
+            subclass: 0x00,
+            prog_if: 0,
+            revision: 0,
+            bar0_kind: BAR_NONE,
+            vendor_id: 0x8086,
+            device_id: 0x29c0,
+            claimed: 0,
+            bar0_addr: 0,
+            bar0_size: 0,
+        };
+        assert_eq!(PciListEntry::decode(&empty_bar.encode()), Ok(empty_bar));
+
+        // Length errors -> Error::Size.
+        assert_eq!(PciListEntry::decode(&wire[..31]), Err(Error::Size));
+        assert_eq!(PciListEntry::decode(&[0u8; 33]), Err(Error::Size));
+
+        // Invalid device / function -> Error::Protocol.
+        let mut bad = wire;
+        bad[1] = 32;
+        assert_eq!(PciListEntry::decode(&bad), Err(Error::Protocol));
+
+        let mut bad = wire;
+        bad[2] = 8;
+        assert_eq!(PciListEntry::decode(&bad), Err(Error::Protocol));
+
+        // Invalid bar0_kind -> Error::Protocol.
+        let mut bad = wire;
+        bad[7] = BAR_IO + 1;
+        assert_eq!(PciListEntry::decode(&bad), Err(Error::Protocol));
+
+        // Invalid claimed value -> Error::Protocol.
+        let mut bad = wire;
+        bad[12] = 2;
+        assert_eq!(PciListEntry::decode(&bad), Err(Error::Protocol));
+
+        // Non-zero reserved byte -> Error::Protocol.
+        let mut bad = wire;
+        bad[14] = 1;
+        assert_eq!(PciListEntry::decode(&bad), Err(Error::Protocol));
+
+        // BAR_NONE with non-zero address or size -> Error::Protocol.
+        let mut bad = empty_bar.encode();
+        bad[16] = 1;
+        assert_eq!(PciListEntry::decode(&bad), Err(Error::Protocol));
+
+        let mut bad = empty_bar.encode();
+        bad[24] = 1;
+        assert_eq!(PciListEntry::decode(&bad), Err(Error::Protocol));
+    }
+
+    #[test]
+    fn pci_class_name_maps_known_and_fallback_classes() {
+        assert_eq!(pci_class_name(0x01, 0x08), "NVMe Controller");
+        assert_eq!(pci_class_name(0x01, 0x06), "SATA/AHCI Controller");
+        assert_eq!(pci_class_name(0x02, 0x00), "Ethernet Controller");
+        assert_eq!(pci_class_name(0x03, 0x00), "VGA Graphics");
+        assert_eq!(pci_class_name(0x03, 0x80), "Display Controller");
+        assert_eq!(pci_class_name(0x04, 0x03), "HD Audio Controller");
+        assert_eq!(pci_class_name(0x06, 0x00), "Host Bridge");
+        assert_eq!(pci_class_name(0x0C, 0x03), "USB Controller");
+        assert_eq!(pci_class_name(0x0D, 0x20), "Wi-Fi Controller");
+        assert_eq!(pci_class_name(0xFF, 0x00), "Unknown PCI Device");
     }
 }

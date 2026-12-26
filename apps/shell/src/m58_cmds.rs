@@ -714,6 +714,8 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  power [status|mode <...>|sleep]  ACPI power/AML telemetry, HWP mode, S3 probe\n",
         "  poweroff / reboot            Clean ACPI S5 power off or hardware reboot\n",
         "  tpm [status|seal-check]      TPM 2.0 CRB/TIS status and PCR0 vault seal check\n",
+        "  dmesg [lines]                Display Ring-0 kernel diagnostic log tail\n",
+        "  lspci                        List kernel-discovered PCIe bus devices\n",
     );
     out.extend_from_slice(text.as_bytes());
 }
@@ -926,6 +928,8 @@ mod tests {
         let help = core::str::from_utf8(&out).unwrap();
         assert!(help.contains("power [status|mode <...>|sleep]"));
         assert!(help.contains("tpm [status|seal-check]"));
+        assert!(help.contains("dmesg [lines]"));
+        assert!(help.contains("lspci"));
         assert!(help.contains("bt <status|scan|pair|disconnect>"));
     }
 

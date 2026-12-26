@@ -85,3 +85,19 @@ pub const fn tr(lang: Lang, es: &'static str, en: &'static str) -> &'static str 
         Lang::En => en,
     }
 }
+
+/// Bilingual `(title, line1, line2)` copy for the Step 0 Live RAM Mode info banner.
+pub const fn live_mode_banner(lang: Lang) -> (&'static str, &'static str, &'static str) {
+    match lang {
+        Lang::Es => (
+            "Modo Live RAM (ningun disco modificado)",
+            "Pulsa \"Probar Live\" para cerrar y explorar el escritorio.",
+            "Reabrelo desde Launcher -> \"Install RusticOS\".",
+        ),
+        Lang::En => (
+            "Live RAM Mode (no disks modified)",
+            "Click \"Try Live\" to close and explore the full desktop.",
+            "Reopen anytime from Launcher -> \"Install RusticOS\".",
+        ),
+    }
+}
