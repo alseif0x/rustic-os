@@ -37,12 +37,14 @@ pub use compositor::damage_render::{
     CursorSaveUnder, blit_surface_clipped, damage_union, rect_intersects_damage,
 };
 pub use compositor::{
-    ActionEvent, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem, DesktopNotification,
-    DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATIONS,
-    MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PowerStatus, SYSTEM_TRAY_BUTTONS, ThemeMode,
+    AccentPreset, ActionEvent, ChromeButton, DESKTOP_CONTEXT_ITEMS, Desktop, DesktopMenuItem,
+    DesktopNotification, DesktopOutcome, LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES,
+    MAX_NOTIFICATIONS, MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PowerStatus, ResizeEdge,
+    SYSTEM_TRAY_BUTTONS, ShellConfig, ShellLayoutMode, ShellPalette, ThemeMode, TopBarMode,
     TrayButton, UiError, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS,
-    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window, WindowChrome, WindowFlags,
-    WindowSnap, WindowSummary,
+    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window, WindowChrome,
+    WindowControlsSide, WindowCornerMode, WindowFlags, WindowSnap, WindowSummary, dp,
+    render_v5_window, render_v5_window_with_mode, v5_window_radii,
 };
 pub use draw::{
     blit_rounded, draw_line_aa, fill_circle, fill_hexagon, fill_rounded_rect,

@@ -6,8 +6,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::color::Color;
+use crate::icons::{CursorShape, IconId};
 use crate::semantic::{NodeId, SemanticTree, WindowId};
 use crate::surface::{Rect, Surface};
+
+use super::shell_theme::{WindowControlsSide, dp};
 
 /// Minimum outer window width in pixels enforced during resizing.
 pub const MIN_WINDOW_WIDTH: u32 = 160;
@@ -478,6 +481,204 @@ impl WindowChrome {
             inner_w,
             inner_h,
         )
+    }
+
+    /// Aurora Forge v5 logical title bar (`34dp`), floating radius (`12dp`), and resize band (`6dp`).
+    pub const V5_TITLE_BAR_HEIGHT: u32 = 34;
+    pub const V5_CORNER_RADIUS: u32 = 12;
+    pub const V5_RESIZE_EDGE_PX: i32 = 6;
+    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 16;
+    pub const V5_CAPSULE_WIDTH: u32 = 26;
+    pub const V5_CAPSULE_HEIGHT: u32 = 22;
+    pub const V5_CAPSULE_RADIUS: u32 = 6;
+    pub const V5_CAPSULE_GAP: u32 = 4;
+    pub const V5_CAPSULE_PAD: u32 = 8;
+
+    /// Computes the Aurora Forge v5 `34dp` title bar strip rectangle inside `bounds`.
+    pub const fn v5_title_bar_rect(bounds: Rect, scale_pct: u32) -> Rect {
+        let h = dp(Self::V5_TITLE_BAR_HEIGHT, scale_pct);
+        Rect::new(
+            bounds.x,
+            bounds.y,
+            bounds.w,
+            if bounds.h < h { bounds.h } else { h },
+        )
+    }
+
+    /// Computes the 3 Proposal A (`Forge Capsules`, `26x22dp`, `4dp` gap, `8dp` outer pad) button
+    /// rectangles vertically centered inside [`Self::v5_title_bar_rect`]:
+    /// `Right` -> `[Minimize, Maximize, Close]`; `Left` -> `[Close, Minimize, Maximize]`.
+    pub const fn v5_button_rects(
+        bounds: Rect,
+        side: WindowControlsSide,
+        scale_pct: u32,
+    ) -> [(ChromeButton, Rect); 3] {
+        let bar = Self::v5_title_bar_rect(bounds, scale_pct);
+        let bw = dp(Self::V5_CAPSULE_WIDTH, scale_pct);
+        let raw_h = dp(Self::V5_CAPSULE_HEIGHT, scale_pct);
+        let bh = if bar.h < raw_h { bar.h } else { raw_h };
+        let step = bw.saturating_add(dp(Self::V5_CAPSULE_GAP, scale_pct));
+        let pad = dp(Self::V5_CAPSULE_PAD, scale_pct);
+        let y = bar.y.saturating_add_unsigned(bar.h.saturating_sub(bh) / 2);
+        match side {
+            WindowControlsSide::Right => {
+                let cx = bar.right().saturating_sub(pad.saturating_add(bw) as i32);
+                let mx = cx.saturating_sub(step as i32);
+                let nx = mx.saturating_sub(step as i32);
+                [
+                    (ChromeButton::Minimize, fit_capsule(bar, nx, y, bw, bh)),
+                    (ChromeButton::Maximize, fit_capsule(bar, mx, y, bw, bh)),
+                    (ChromeButton::Close, fit_capsule(bar, cx, y, bw, bh)),
+                ]
+            }
+            WindowControlsSide::Left => {
+                let cx = bar.x.saturating_add_unsigned(pad);
+                let nx = cx.saturating_add_unsigned(step);
+                let mx = nx.saturating_add_unsigned(step);
+                [
+                    (ChromeButton::Close, fit_capsule(bar, cx, y, bw, bh)),
+                    (ChromeButton::Minimize, fit_capsule(bar, nx, y, bw, bh)),
+                    (ChromeButton::Maximize, fit_capsule(bar, mx, y, bw, bh)),
+                ]
+            }
+        }
+    }
+
+    /// Hit-tests `(px, py)` against the 3 Proposal A Forge Capsules for `side` and `scale_pct`.
+    pub const fn v5_hit_button(
+        bounds: Rect,
+        px: i32,
+        py: i32,
+        side: WindowControlsSide,
+        scale_pct: u32,
+    ) -> Option<ChromeButton> {
+        let btns = Self::v5_button_rects(bounds, side, scale_pct);
+        let mut i = 0;
+        while i < 3 {
+            if btns[i].1.contains_point(px, py) {
+                return Some(btns[i].0);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Hit-tests `(px, py)` against all 4 perimeter edges (`6dp`) and 4 diagonal corners
+    /// (prioritized within `12dp` along the perimeter band).
+    pub const fn v5_hit_resize_edge(
+        bounds: Rect,
+        px: i32,
+        py: i32,
+        scale_pct: u32,
+    ) -> Option<ResizeEdge> {
+        if !bounds.contains_point(px, py) {
+            return None;
+        }
+        let max_band = (if bounds.w < bounds.h {
+            bounds.w
+        } else {
+            bounds.h
+        } / 2) as i32;
+        if max_band <= 0 {
+            return None;
+        }
+        let re = dp(Self::V5_RESIZE_EDGE_PX as u32, scale_pct) as i32;
+        let rc = dp((Self::V5_RESIZE_EDGE_PX as u32) * 2, scale_pct) as i32;
+        let edge = if re < max_band { re } else { max_band };
+        let corner = if rc < max_band { rc } else { max_band };
+        let (dl, dr) = (px - bounds.x, bounds.right() - 1 - px);
+        let (dt, db) = (py - bounds.y, bounds.bottom() - 1 - py);
+        let (nw, ne, nn, ns) = (dl < edge, dr < edge, dt < edge, db < edge);
+        if !(nw || ne || nn || ns) {
+            return None;
+        }
+        match (dt < corner, db < corner, dl < corner, dr < corner) {
+            (true, _, true, _) => Some(ResizeEdge::NorthWest),
+            (true, _, _, true) => Some(ResizeEdge::NorthEast),
+            (_, true, true, _) => Some(ResizeEdge::SouthWest),
+            (_, true, _, true) => Some(ResizeEdge::SouthEast),
+            _ if nn => Some(ResizeEdge::North),
+            _ if ns => Some(ResizeEdge::South),
+            _ if nw => Some(ResizeEdge::West),
+            _ => Some(ResizeEdge::East),
+        }
+    }
+
+    /// Maps a RusticOS window title to its matching Aurora Forge SDF [`IconId`].
+    pub fn app_icon_for_title(title: &str) -> IconId {
+        const TABLE: &[(&[&str], IconId)] = &[
+            (&["terminal", "shell", "console"], IconId::Terminal),
+            (&["browser", "web"], IconId::Browser),
+            (&["files", "file manager"], IconId::Files),
+            (&["store", "package"], IconId::Store),
+            (&["settings", "preferences"], IconId::Settings),
+            (&["guard", "approval", "security"], IconId::ShieldCheck),
+            (&["copilot", "assistant", "ai "], IconId::Copilot),
+            (&["editor", "notes", "code"], IconId::Editor),
+            (&["sysmon", "system monitor", "monitor"], IconId::SysMon),
+            (&["hwdiag", "hardware", "diag"], IconId::HwDiag),
+            (&["inspector", "rbus"], IconId::Inspector),
+            (&["viewer", "image", "3d"], IconId::Viewer),
+            (&["installer", "install"], IconId::Installer),
+            (&["login", "greeter"], IconId::Login),
+            (&["spotlight", "launcher"], IconId::Search),
+            (&["ssh"], IconId::Ssh),
+        ];
+        if title.eq_ignore_ascii_case("ai") {
+            return IconId::Copilot;
+        }
+        for &(keys, icon) in TABLE {
+            if keys.iter().any(|k| contains_ascii_ci(title, k)) {
+                return icon;
+            }
+        }
+        IconId::HexLogo
+    }
+}
+
+const fn fit_capsule(bar: Rect, x: i32, y: i32, w: u32, h: u32) -> Rect {
+    if w == 0 || h == 0 || x < bar.x || (x as i64) + (w as i64) > (bar.x as i64) + (bar.w as i64) {
+        Rect::new(0, 0, 0, 0)
+    } else {
+        Rect::new(x, y, w, h)
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    !n.is_empty() && n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Interactive Aurora Forge v5 title-bar window control button (`Proposal A: Forge Capsules`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChromeButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Interactive 8-way window perimeter resize edge or corner zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResizeEdge {
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+}
+
+impl ResizeEdge {
+    /// Maps this edge or corner to its directional HiDPI [`CursorShape`].
+    pub const fn cursor_shape(self) -> CursorShape {
+        match self {
+            Self::East | Self::West => CursorShape::ResizeEW,
+            Self::North | Self::South => CursorShape::ResizeNS,
+            Self::NorthWest | Self::SouthEast => CursorShape::ResizeNWSE,
+            Self::NorthEast | Self::SouthWest => CursorShape::ResizeNESW,
+        }
     }
 }
 
