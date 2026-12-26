@@ -177,6 +177,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-ld-rustic",
             "-p",
             "rustic-std-smoke",
+            "-p",
+            "rustic-linux-compat",
             "--features",
             "native",
             "--target",

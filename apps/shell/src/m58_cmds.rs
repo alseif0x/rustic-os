@@ -649,6 +649,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  grep / wc / head / sort      Text pipeline filters\n",
         "  exec <elf> [arg] [&]         Execute disk-resident ELF64 binary\n",
         "  cc <src.c> [-o <out.elf>]    Compile C to W^X ELF64 natively in Ring 3 (rcc)\n",
+        "  linux-run <elf> [--scope /work]  Run static-PIE Linux binary in Ring-3 sandbox\n",
         "  edit <path>                  Open RusticEdit TUI text editor\n",
         "  jobs / kill <pid> / wait <pid> List, terminate, or wait on background jobs\n",
         "  rbus <list|describe|read|write>  Interact with typed RBus services\n",

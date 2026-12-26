@@ -130,6 +130,7 @@ impl Manager {
             reports: 0,
             last_report: 0,
             calls: 0,
+            syscall_trap: None,
         });
     }
 
@@ -220,6 +221,13 @@ impl Manager {
                 }
                 Action::Resume
             }
+            128 if process.syscall_trap.is_some() => match dispatch_syscall_trap(process, memory) {
+                Ok(()) => Action::Resume,
+                Err(exit) => {
+                    self.finish(pid, exit)?;
+                    return Ok(Some(pid));
+                }
+            },
             128 if process.frame.call().0 == rustic_abi::runtime::CONTROL => {
                 self.control(pid, memory)
             }
@@ -578,5 +586,94 @@ pub(super) fn finish_parts(
     block.broker.close_owner(pid.0);
     let _ = refresh_thread_waiters_parts(table, processes, session, broker, block, hw);
     let _ = super::waiters::refresh_waiters_parts(table, processes, session, broker, block, hw);
+    Ok(())
+}
+
+const USER_MIN: u64 = 4096;
+const USER_LIMIT: u64 = 1u64 << 47;
+
+/// Intercepts a Ring-3 `0x0F 0x05` (`syscall`) entry when the process has an armed
+/// `SET_SYSCALL_TRAP` redirector, snapshotting registers into `trap.ctx_va`,
+/// auto-disarming the one-shot trap, and redirecting Ring-3 execution to `handler_rip`.
+///
+/// Fails closed with `Exit::Fault` on any mismatch (such as an `int 0x80` bypass attempt)
+/// or inaccessible `ctx_va`, never falling through to native kernel syscall dispatch.
+pub(super) fn dispatch_syscall_trap(
+    process: &mut Process,
+    memory: &mut Memory,
+) -> Result<(), Exit> {
+    let Some(trap) = process.syscall_trap else {
+        return Err(Exit::Fault {
+            vector: 13,
+            error: 0,
+            address: 0,
+        });
+    };
+    let next_rip = process.frame.rip;
+    let Some(insn_rip) = next_rip.checked_sub(2) else {
+        return Err(Exit::Fault {
+            vector: 13,
+            error: 0,
+            address: 0,
+        });
+    };
+    if !(USER_MIN..USER_LIMIT).contains(&insn_rip) || !(USER_MIN..USER_LIMIT).contains(&next_rip) {
+        return Err(Exit::Fault {
+            vector: 13,
+            error: 0,
+            address: 0,
+        });
+    }
+    let mut insn = [0u8; 2];
+    if memory
+        .copy_from_user(&process.space, insn_rip, &mut insn)
+        .is_err()
+        || insn != [0x0F, 0x05]
+    {
+        return Err(Exit::Fault {
+            vector: 13,
+            error: 0,
+            address: 0,
+        });
+    }
+    let r = &process.frame.registers;
+    let snap = rustic_abi::process::SyscallTrapFrame {
+        r15: r[0],
+        r14: r[1],
+        r13: r[2],
+        r12: r[3],
+        r11: r[4],
+        r10: r[5],
+        r9: r[6],
+        r8: r[7],
+        rdi: r[8],
+        rsi: r[9],
+        rbp: r[10],
+        rdx: r[11],
+        rcx: r[12],
+        rbx: r[13],
+        rax: r[14],
+        rip: next_rip,
+        rsp: process.frame.rsp,
+        rflags: process.frame.flags,
+    };
+    let frame_bytes = snap.to_le_bytes();
+    if memory
+        .copy_to_user(&process.space, trap.ctx_va, &frame_bytes)
+        .is_err()
+    {
+        return Err(Exit::Fault {
+            vector: 14,
+            error: 6,
+            address: trap.ctx_va,
+        });
+    }
+    // One-shot auto-disarm so the Ring-3 trap handler can execute native RusticOS
+    // syscalls via `0x0F 0x05` without recursing; the handler re-arms before resuming.
+    process.syscall_trap = None;
+    process.frame.rip = trap.handler_rip;
+    process.frame.rsp = trap.trap_stack_top;
+    process.frame.registers[8] = trap.ctx_va;
+    process.frame.flags = 0x202;
     Ok(())
 }

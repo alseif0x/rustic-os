@@ -64,6 +64,14 @@ pub(super) struct Thread {
     pub(super) last_cpu: Option<usize>,
 }
 
+/// Registered one-shot Ring-3 redirector for hardware `0x0F 0x05` (`syscall`) traps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SyscallTrap {
+    pub(super) handler_rip: u64,
+    pub(super) ctx_va: u64,
+    pub(super) trap_stack_top: u64,
+}
+
 pub(super) struct Process {
     pub(super) parent: u64,
     pub(super) program: u64,
@@ -116,6 +124,8 @@ pub(super) struct Process {
     pub(super) reports: u64,
     pub(super) last_report: u64,
     pub(super) calls: u64,
+    /// Optional one-shot Ring-3 trap redirector for `0x0F 0x05` (`syscall`) entries.
+    pub(super) syscall_trap: Option<SyscallTrap>,
 }
 
 impl Process {

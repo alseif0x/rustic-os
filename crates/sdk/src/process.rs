@@ -34,3 +34,14 @@ pub fn exit(code: u64) -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// Registers (or clears when `handler_rip == 0`) an OS-agnostic Ring-3 handler
+/// for `#UD` exceptions caused strictly by `0x0F 0x05` (`syscall`) instructions.
+pub fn set_syscall_trap(handler_rip: u64, ctx_va: u64, trap_stack_top: u64) -> Result<(), Error> {
+    // SAFETY: SET_SYSCALL_TRAP takes three canonical user addresses validated by Ring 0.
+    let res = unsafe { arch::call(abi::SET_SYSCALL_TRAP, handler_rip, ctx_va, trap_stack_top) };
+    if decode(res)? != 0 {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}

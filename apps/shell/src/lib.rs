@@ -11,6 +11,7 @@ pub mod commands;
 pub mod fs_cmds;
 pub mod io;
 pub mod jobs;
+pub mod linux_cmds;
 pub mod m19_cmds;
 pub mod m21_cmds;
 pub mod m22_cmds;

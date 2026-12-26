@@ -170,6 +170,7 @@ struct CheckedOutSlice {
     frame: Frame,
     fpu: FpuState,
     fs_base: u64,
+    syscall_trap_armed: bool,
     start_tick: u64,
     fast_calls: u64,
 }
@@ -360,7 +361,7 @@ fn ap_worker(cpu_id: usize) {
 /// Handle stateless read-only syscalls completely lock-free on the calling CPU.
 #[inline]
 fn try_fast_syscall(slice: &mut CheckedOutSlice, event: &UserEvent) -> bool {
-    if event.vector != 128 || slice.frame.arguments() != [0; 3] {
+    if slice.syscall_trap_armed || event.vector != 128 || slice.frame.arguments() != [0; 3] {
         return false;
     }
     let (sysno, _) = slice.frame.call();
@@ -527,6 +528,7 @@ fn checkout_slice(ctx: &SharedContext, cpu_id: usize) -> Option<CheckedOutSlice>
         let fs_base = process.threads[thread_idx].fs_base;
         let tid = process.threads[thread_idx].tid;
         let user_root = process.space.root();
+        let syscall_trap_armed = process.syscall_trap.is_some();
         if let Some(prev_cpu) = process.threads[thread_idx].last_cpu
             && prev_cpu != cpu_id
         {
@@ -544,6 +546,7 @@ fn checkout_slice(ctx: &SharedContext, cpu_id: usize) -> Option<CheckedOutSlice>
             frame,
             fpu,
             fs_base,
+            syscall_trap_armed,
             start_tick: interrupts::ticks(),
             fast_calls: 0,
         })
@@ -656,8 +659,12 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
         }
 
         let sysno = process.frame.call().0;
-        let self_q = process.running_threads > 0 && needs_self_quiesce(event.vector, sysno);
-        let ctrl_target = if event.vector == 128 && sysno == rustic_abi::runtime::CONTROL {
+        let self_q = process.running_threads > 0
+            && (process.syscall_trap.is_some() || needs_self_quiesce(event.vector, sysno));
+        let ctrl_target = if event.vector == 128
+            && process.syscall_trap.is_none()
+            && sysno == rustic_abi::runtime::CONTROL
+        {
             let _mem = MEM_LOCK.lock();
             // SAFETY: `MEM_LOCK (5)` serializes `memory`.
             let memory = unsafe { &*ctx.memory };
@@ -749,6 +756,24 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
                     process.preemptions += 1;
                 }
                 Action::Resume
+            }
+            128 if process.syscall_trap.is_some() => {
+                let outcome = {
+                    let _mem = MEM_LOCK.lock();
+                    // SAFETY: Locks `1, 5` held in strict ascending order (`process`, `memory`).
+                    let memory = unsafe { &mut *ctx.memory };
+                    manager::dispatch_syscall_trap(process, memory)
+                };
+                match outcome {
+                    Ok(()) => Action::Resume,
+                    Err(exit) => {
+                        finish_under_sched(ctx, slice.pid, exit);
+                        drop(sched_guard);
+                        notify_runnable(cpu_id);
+                        smp::resched_others();
+                        return;
+                    }
+                }
             }
             128 if sysno == rustic_abi::runtime::CONTROL => {
                 let _ipc = IPC_LOCK.lock();
@@ -934,7 +959,7 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
     let _ = interrupts::ticks();
 }
 
-/// Dispatches standard syscalls (`0..=51`) while holding `SCHED_LOCK (1)`,
+/// Dispatches standard syscalls (`0..=60`) while holding `SCHED_LOCK (1)`,
 /// acquiring only the minimal subsystem lock set required in ascending order.
 fn dispatch_fine_syscall(
     ctx: &SharedContext,
@@ -954,6 +979,7 @@ fn dispatch_fine_syscall(
             Action::Return(0)
         }
         core_abi::REPORT => Action::Return(core_abi::QUOTA),
+        core_abi::SET_SYSCALL_TRAP => Action::Return(syscall::set_syscall_trap(process)),
         4..=8 => {
             let _ipc = IPC_LOCK.lock();
             let _mem = MEM_LOCK.lock();

@@ -267,6 +267,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-linux-compat"
+version = "3.0.0"
+dependencies = [
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-login-gui"
 version = "3.0.0"
 dependencies = [
