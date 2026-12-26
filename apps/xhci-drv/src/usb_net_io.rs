@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Runtime xHCI USB-Ethernet (`CDC-ECM` + `RNDIS`) initialization, EP0 control
-//! handshake, and Bulk IN/OUT Ethernet frame transport (`#![forbid(unsafe_code)]`).
+//! Runtime xHCI USB-Ethernet (`CDC-ECM`, `CDC-NCM`, `RNDIS`, `RTL8152/8153/8156`,
+//! `AX88179/178A`) initialization, EP0 control handshake, and Bulk IN/OUT Ethernet
+//! frame transport (`#![forbid(unsafe_code)]`).
 
 use alloc::{collections::VecDeque, vec::Vec};
 use core::sync::atomic::{Ordering, fence};
@@ -23,6 +24,15 @@ use crate::{
         rndis_decode_init_complete, rndis_decode_query_mac, rndis_decode_set_complete,
         rndis_encode_init, rndis_encode_query, rndis_encode_set_u32, rndis_unwrap_packets,
         rndis_wrap_packet,
+    },
+    usb_net_ext::{
+        AX88179_MAC_NODE_ID, AX88179_MAC_RX_CTL, AX88179_RX_CTL_DEFAULT, RTL8152_CR_RE_TE,
+        RTL8152_MCU_TYPE_PLA, RTL8152_PLA_CR, RTL8152_PLA_IDR, RTL8152_PLA_RCR,
+        RTL8152_RCR_DEFAULT, USB_CDC_NCM_GET_NTB_PARAMETERS, USB_CDC_NCM_SET_NTB_FORMAT,
+        USB_CDC_NCM_SET_NTB_INPUT_SIZE, ax88179_mac_read_setup, ax88179_mac_write_setup,
+        ax88179_unwrap_rx, ax88179_wrap_tx, ncm_decode_ntb_parameters, ncm_unwrap_ntb,
+        ncm_wrap_ntb16, rtl8152_ocp_read_setup, rtl8152_ocp_write_setup, rtl8152_unwrap_rx,
+        rtl8152_wrap_tx,
     },
 };
 
@@ -50,6 +60,7 @@ pub(crate) struct UsbNetDevice {
     pub(crate) in_ring: ProducerRing,
     pub(crate) rx_trb_phys: [u64; USB_NET_RX_SLOTS],
     pub(crate) rx_queue: VecDeque<Vec<u8>>,
+    pub(crate) ncm_seq: u16,
 }
 
 impl XhciDriver {
@@ -279,6 +290,59 @@ impl XhciDriver {
                 let set_filter = [0x21, 0x43, 0x0f, 0x00, usb_net.comm_iface, 0x00, 0x00, 0x00];
                 let _ = self.control_transfer(slot_id, ep0_ring, set_filter, None);
             }
+            UsbNetProtocol::CdcNcm => {
+                // Best-effort CDC-NCM 1.0 setup: inspect NTB parameters, select NTB-16, set 2 KiB
+                // NTB input size matching our RX slots, and enable Ethernet packet reception.
+                let get_params = [
+                    0xA1,
+                    USB_CDC_NCM_GET_NTB_PARAMETERS,
+                    0x00,
+                    0x00,
+                    usb_net.comm_iface,
+                    0x00,
+                    28,
+                    0x00,
+                ];
+                if self
+                    .control_transfer(slot_id, ep0_ring, get_params, Some(28))
+                    .is_ok()
+                {
+                    let mut pbuf = [0u8; 28];
+                    for (i, dst) in pbuf.iter_mut().enumerate() {
+                        *dst = self.dma.read8(CTRL_DATA_OFFSET + i).unwrap_or(0);
+                    }
+                    let _ = ncm_decode_ntb_parameters(&pbuf);
+                }
+                let set_fmt = [
+                    0x21,
+                    USB_CDC_NCM_SET_NTB_FORMAT,
+                    0x00,
+                    0x00, // NTB-16
+                    usb_net.comm_iface,
+                    0x00,
+                    0x00,
+                    0x00,
+                ];
+                let _ = self.control_transfer(slot_id, ep0_ring, set_fmt, None);
+                let set_in_sz = [
+                    0x21,
+                    USB_CDC_NCM_SET_NTB_INPUT_SIZE,
+                    0x00,
+                    0x00,
+                    usb_net.comm_iface,
+                    0x00,
+                    0x04,
+                    0x00,
+                ];
+                let _ = self.control_transfer_out(
+                    slot_id,
+                    ep0_ring,
+                    set_in_sz,
+                    &(USB_NET_RX_SLOT_BYTES as u32).to_le_bytes(),
+                );
+                let set_filter = [0x21, 0x43, 0x0f, 0x00, usb_net.comm_iface, 0x00, 0x00, 0x00];
+                let _ = self.control_transfer(slot_id, ep0_ring, set_filter, None);
+            }
             UsbNetProtocol::Rndis => {
                 if let Some(rndis_mac) =
                     self.rndis_handshake(slot_id, ep0_ring, usb_net.comm_iface)?
@@ -286,6 +350,58 @@ impl XhciDriver {
                     mac = rndis_mac;
                     self.usb_net_mac = rndis_mac;
                 }
+            }
+            UsbNetProtocol::Rtl8152 => {
+                // Read 6-byte hardware MAC from PLA_IDR (`0xC000`), configure RCR, enable RX/TX.
+                let mac_setup = rtl8152_ocp_read_setup(RTL8152_PLA_IDR, RTL8152_MCU_TYPE_PLA, 6);
+                if self
+                    .control_transfer(slot_id, ep0_ring, mac_setup, Some(6))
+                    .is_ok()
+                {
+                    let mut rtl_mac = [0u8; 6];
+                    for (i, dst) in rtl_mac.iter_mut().enumerate() {
+                        *dst = self.dma.read8(CTRL_DATA_OFFSET + i).unwrap_or(0);
+                    }
+                    if rtl_mac != [0u8; 6] {
+                        mac = rtl_mac;
+                        self.usb_net_mac = rtl_mac;
+                    }
+                }
+                let rcr_setup =
+                    rtl8152_ocp_write_setup(RTL8152_PLA_RCR, RTL8152_MCU_TYPE_PLA, 0x0F, 4);
+                let _ = self.control_transfer_out(
+                    slot_id,
+                    ep0_ring,
+                    rcr_setup,
+                    &RTL8152_RCR_DEFAULT.to_le_bytes(),
+                );
+                let cr_setup =
+                    rtl8152_ocp_write_setup(RTL8152_PLA_CR, RTL8152_MCU_TYPE_PLA, 0x01, 1);
+                let _ = self.control_transfer_out(slot_id, ep0_ring, cr_setup, &[RTL8152_CR_RE_TE]);
+            }
+            UsbNetProtocol::Ax88179 => {
+                // Read 6-byte hardware MAC from AX_NODE_ID (`0x10`) and enable RX in AX_RX_CTL.
+                let mac_setup = ax88179_mac_read_setup(AX88179_MAC_NODE_ID, 6);
+                if self
+                    .control_transfer(slot_id, ep0_ring, mac_setup, Some(6))
+                    .is_ok()
+                {
+                    let mut ax_mac = [0u8; 6];
+                    for (i, dst) in ax_mac.iter_mut().enumerate() {
+                        *dst = self.dma.read8(CTRL_DATA_OFFSET + i).unwrap_or(0);
+                    }
+                    if ax_mac != [0u8; 6] {
+                        mac = ax_mac;
+                        self.usb_net_mac = ax_mac;
+                    }
+                }
+                let rx_ctl_setup = ax88179_mac_write_setup(AX88179_MAC_RX_CTL, 2);
+                let _ = self.control_transfer_out(
+                    slot_id,
+                    ep0_ring,
+                    rx_ctl_setup,
+                    &AX88179_RX_CTL_DEFAULT.to_le_bytes(),
+                );
             }
         }
 
@@ -325,7 +441,7 @@ impl XhciDriver {
             .write32(slot_ctx_off + 4, out_dw1)
             .map_err(|_| DriverError::Hardware(36))?;
 
-        let out_mps = usb_net.bulk_out_mps.clamp(8, 512);
+        let out_mps = usb_net.bulk_out_mps.clamp(8, 1024);
         let out_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_o) + 1) * self.ctx_size;
         self.dma
             .write32(
@@ -340,7 +456,7 @@ impl XhciDriver {
             .write32(out_ep_off + 16, 1560)
             .map_err(|_| DriverError::Hardware(36))?;
 
-        let in_mps = usb_net.bulk_in_mps.clamp(8, 512);
+        let in_mps = usb_net.bulk_in_mps.clamp(8, 1024);
         let in_ep_off = INPUT_CTX_OFFSET + (usize::from(dci_i) + 1) * self.ctx_size;
         self.dma
             .write32(
@@ -391,6 +507,7 @@ impl XhciDriver {
             in_ring,
             rx_trb_phys,
             rx_queue: VecDeque::with_capacity(MAX_NET_RX_QUEUE),
+            ncm_seq: 0,
         });
         Ok(())
     }
@@ -409,12 +526,31 @@ impl XhciDriver {
         if !(MIN_ETH_FRAME_BYTES..=MAX_ETH_FRAME_BYTES).contains(&frame.len()) {
             return Err(NET_STATUS_BOUNDS);
         }
-        let protocol = self.usb_net_dev.as_ref().ok_or(NET_STATUS_IO)?.protocol;
+        let (protocol, ncm_seq) = {
+            let net = self.usb_net_dev.as_mut().ok_or(NET_STATUS_IO)?;
+            let seq = net.ncm_seq;
+            if net.protocol == UsbNetProtocol::CdcNcm {
+                net.ncm_seq = net.ncm_seq.wrapping_add(1);
+            }
+            (net.protocol, seq)
+        };
         let wrapped;
         let wire_bytes: &[u8] = match protocol {
             UsbNetProtocol::CdcEcm => frame,
             UsbNetProtocol::Rndis => {
                 wrapped = rndis_wrap_packet(frame).ok_or(NET_STATUS_BOUNDS)?;
+                &wrapped
+            }
+            UsbNetProtocol::CdcNcm => {
+                wrapped = ncm_wrap_ntb16(frame, ncm_seq).ok_or(NET_STATUS_BOUNDS)?;
+                &wrapped
+            }
+            UsbNetProtocol::Rtl8152 => {
+                wrapped = rtl8152_wrap_tx(frame).ok_or(NET_STATUS_BOUNDS)?;
+                &wrapped
+            }
+            UsbNetProtocol::Ax88179 => {
+                wrapped = ax88179_wrap_tx(frame).ok_or(NET_STATUS_BOUNDS)?;
                 &wrapped
             }
         };
@@ -551,9 +687,26 @@ impl XhciDriver {
                                     net.rx_queue.push_back(raw);
                                 }
                             }
-                            UsbNetProtocol::Rndis => {
+                            UsbNetProtocol::Rndis
+                            | UsbNetProtocol::CdcNcm
+                            | UsbNetProtocol::Rtl8152
+                            | UsbNetProtocol::Ax88179 => {
                                 let mut frames = Vec::new();
-                                rndis_unwrap_packets(&raw, &mut frames);
+                                match net.protocol {
+                                    UsbNetProtocol::Rndis => {
+                                        rndis_unwrap_packets(&raw, &mut frames);
+                                    }
+                                    UsbNetProtocol::CdcNcm => {
+                                        ncm_unwrap_ntb(&raw, &mut frames);
+                                    }
+                                    UsbNetProtocol::Rtl8152 => {
+                                        rtl8152_unwrap_rx(&raw, &mut frames);
+                                    }
+                                    UsbNetProtocol::Ax88179 => {
+                                        ax88179_unwrap_rx(&raw, false, &mut frames);
+                                    }
+                                    UsbNetProtocol::CdcEcm => {}
+                                }
                                 for frame in frames {
                                     if net.rx_queue.len() >= MAX_NET_RX_QUEUE {
                                         let _ = net.rx_queue.pop_front();

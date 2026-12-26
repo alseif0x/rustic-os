@@ -11,6 +11,7 @@ Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-for
 | Document | Status & Scope |
 | --- | --- |
 | [Architecture v2](ARCHITECTURE-V2.md) | Six architectural pillars (`M0`–`M64`), four anti-bloat engineering rules, and traceability to `archive/pre-redesign-v7` |
+| [Master Roadmap `v2.1` → `v3.0`](ROADMAP-V3.md) | **Active (`M65`–`M74`)** — Universal Ring-3 generic drivers (`v2.1`), `x2APIC` & non-destructive Dual-Boot (`v2.2`), and VT-x/VT-d Driver Domain + self-hosting (`v3.0`) |
 | [Master Roadmap `v1.4` → `v2.0`](ROADMAP-V2.md) | **Shipped (`M47`–`M64`)** — Architectural hygiene & SMP/PCM/PTY (`v1.4`), Desktop v3 (`v1.5`), third-party `wasm32-wasip1`/C11 `.rpkg` ecosystem (`v1.6`), HTTP/2 + QuickJS Browser v8 + USB-Net/ACPI (`v1.7`), and AI-Native CoW Missions + SSE Copilot + Live `RBus` Inspector + Per-User Profiles/Vaults (`v2.0`) |
 | [ADR-0004: Capability microkernel & SMP](architecture/ADR-0004-capability-microkernel-and-smp.md) | **Implemented** — SMP, ACPI/LAPIC/IOAPIC/TSC, fine-grained locking, idle `HLT`, kernel `alloc`, `SYSCALL/SYSRET`, `FXSAVE64`, user threads, VMOs, futexes, PCIe ECAM/MSI-X, Ring-3 isolated drivers |
 | [ADR-0005: VFS & `RusticFS` CoW](architecture/ADR-0005-vfs-and-rusticfs-cow.md) | **Implemented** — Ring-3 VFS, crash-safe `RusticFS` CoW (4 KiB blocks, extents/B-tree, CRC32C, O(1) workspace snapshots), ChaCha20-Poly1305 `/vault`, `FAT32`, and `tmpfs` |

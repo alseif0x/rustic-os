@@ -568,6 +568,9 @@ pub(super) fn start_net_stack(
             let label = match words[3] {
                 1 => "usb-cdc-ecm",
                 2 => "usb-rndis",
+                3 => "usb-cdc-ncm",
+                4 => "usb-rtl8152",
+                5 => "usb-ax88179",
                 _ => "usb-eth",
             };
             Some((usb.pid, sup_usb_net_ep, abi::XHCI_DRV, label))
