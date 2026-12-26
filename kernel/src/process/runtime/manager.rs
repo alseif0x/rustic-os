@@ -249,6 +249,7 @@ impl Manager {
                 &mut self.vms,
                 &self.mcfg,
                 pid.0,
+                pid.0 != 0 && pid.0 == self.session.supervisor,
                 memory,
             ),
             14 if self.try_demand_page(slot, event.error, event.address, memory) => Action::Resume,

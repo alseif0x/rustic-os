@@ -17,8 +17,10 @@ use crate::{
         NODE_INPUT_NET_DNS, NODE_INPUT_NET_GW, NODE_INPUT_NET_IP, NODE_INPUT_NET_MASK,
         NODE_INPUT_USER, NODE_INPUT_VAULT, NODE_STATUS, NODE_WINDOW, WizardState,
     },
-    i18n::{TIMEZONES, step_labels, tr},
+    i18n::{TIMEZONES, live_mode_banner, step_labels, tr},
 };
+
+const NODE_LIVE_BANNER: u64 = 3;
 
 struct Palette {
     bg: u64,
@@ -421,10 +423,13 @@ pub fn build_scene(state: &WizardState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
 
 fn render_step_language(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
     let lang = state.lang;
-    sb.card(x, 54, w, 140);
+    let inner_w = w.saturating_sub(28);
+
+    // Card 1: Welcome & Language selection (y = 48..168).
+    sb.card(x, 48, w, 120);
     sb.cmds.push(cmd_text(
         x + 14,
-        68,
+        58,
         sb.pal.text,
         tr(
             lang,
@@ -434,22 +439,28 @@ fn render_step_language(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u
     ));
     sb.cmds.push(cmd_text(
         x + 14,
-        96,
+        80,
         sb.pal.muted,
-        tr(
-            lang,
-            "Elige tu idioma. Podras configurar teclado, zona horaria,",
-            "Choose your language. Next you will configure keyboard, timezone,",
+        &fit_line(
+            tr(
+                lang,
+                "Elige tu idioma. Podras configurar teclado, red,",
+                "Choose your language to configure keyboard, network,",
+            ),
+            inner_w,
         ),
     ));
     sb.cmds.push(cmd_text(
         x + 14,
-        118,
+        100,
         sb.pal.muted,
-        tr(
-            lang,
-            "Internet, drivers, apps, disco GPT y cifrado /vault.",
-            "Internet, drivers, apps, GPT disk, and /vault encryption.",
+        &fit_line(
+            tr(
+                lang,
+                "zona horaria, drivers, apps, disco GPT y /vault.",
+                "timezone, drivers, apps, GPT disk, and /vault.",
+            ),
+            inner_w,
         ),
     ));
 
@@ -467,21 +478,58 @@ fn render_step_language(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u
         NODE_BTN_LANG_ES,
         "LangEs",
         "Espanol (ES)",
-        (x + 14, 148, 170, 32),
+        (x + 14, 124, 170, 30),
         es_col,
     );
     sb.add_button(
         NODE_BTN_LANG_EN,
         "LangEn",
         "English (EN)",
-        (x + 198, 148, 170, 32),
+        (x + 198, 124, 170, 30),
         en_col,
     );
 
-    sb.card(x, 212, w, 130);
+    // Card 2: Live RAM Mode info banner (y = 178..264).
+    let (live_title, live_line1, live_line2) = live_mode_banner(lang);
+    sb.card(x, 178, w, 86);
+    sb.cmds
+        .push(cmd_rect("fill_rect", x, 178, 4, 86, sb.pal.active));
+    sb.child_ids.push(NODE_LIVE_BANNER);
+    sb.nodes.push(node(
+        NODE_LIVE_BANNER,
+        "label",
+        "LiveModeBanner",
+        &format!("{live_title} — {live_line1} {live_line2}"),
+        "",
+        false,
+        (x, 178, w, 86),
+        &[],
+        &[],
+    ));
     sb.cmds.push(cmd_text(
         x + 14,
-        226,
+        189,
+        sb.pal.text,
+        &fit_line(live_title, inner_w),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        213,
+        sb.pal.muted,
+        &fit_line(live_line1, inner_w),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        235,
+        sb.pal.muted,
+        &fit_line(live_line2, inner_w),
+    ));
+
+    // Card 3: Detected hardware summary (y = 274..366, clear above StatusLine at 378+ even at 700x460).
+    sb.card(x, 274, w, 92);
+    sb.cmds.push(cmd_text(
+        x + 14,
+        286,
         sb.pal.text,
         tr(
             lang,
@@ -492,26 +540,32 @@ fn render_step_language(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u
     let disk_count = state.disks.len();
     sb.cmds.push(cmd_text(
         x + 14,
-        254,
+        312,
         sb.pal.muted,
-        &format!(
-            "{}: {} | {}: {}",
-            tr(lang, "Discos", "Disks"),
-            disk_count,
-            tr(lang, "Pantalla", "Display"),
-            state.display_info
+        &fit_line(
+            &format!(
+                "{}: {} | {}: {}",
+                tr(lang, "Discos", "Disks"),
+                disk_count,
+                tr(lang, "Pantalla", "Display"),
+                state.display_info
+            ),
+            inner_w,
         ),
     ));
     sb.cmds.push(cmd_text(
         x + 14,
-        278,
+        336,
         sb.pal.muted,
-        &format!(
-            "{}: {} | Audio: {} | Input: {}",
-            tr(lang, "Red", "Net"),
-            state.net_drv,
-            state.audio_drv,
-            state.input_drv
+        &fit_line(
+            &format!(
+                "{}: {} | Audio: {} | Input: {}",
+                tr(lang, "Red", "Net"),
+                state.net_drv,
+                state.audio_drv,
+                state.input_drv
+            ),
+            inner_w,
         ),
     ));
 }
@@ -1294,5 +1348,105 @@ fn render_step_summary_install(sb: &mut SceneBuilder, state: &WizardState, x: u6
             (bar_x + 194, 342, 170, 34),
             sb.pal.accent,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Lang;
+
+    fn node_bounds(n: &Value) -> (u64, u64, u64, u64) {
+        (
+            n.get("x").and_then(Value::as_u64).unwrap_or(0),
+            n.get("y").and_then(Value::as_u64).unwrap_or(0),
+            n.get("w").and_then(Value::as_u64).unwrap_or(0),
+            n.get("h").and_then(Value::as_u64).unwrap_or(0),
+        )
+    }
+
+    fn rects_overlap(a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) -> bool {
+        let ax2 = a.0 + a.2;
+        let ay2 = a.1 + a.3;
+        let bx2 = b.0 + b.2;
+        let by2 = b.1 + b.3;
+        a.0 < bx2 && b.0 < ax2 && a.1 < by2 && b.1 < ay2
+    }
+
+    #[test]
+    fn step0_live_mode_banner_is_bilingual_and_non_overlapping_across_sizes() {
+        for (w, h) in [(860u64, 560u64), (700, 460)] {
+            for lang in [Lang::Es, Lang::En] {
+                let state = WizardState {
+                    step: 0,
+                    lang,
+                    ..WizardState::default()
+                };
+                let (nodes, cmds) = build_scene(&state, w, h);
+
+                // Every child semantic node on Step 0 must be pairwise disjoint (zero overlap).
+                let children: Vec<&Value> = nodes
+                    .iter()
+                    .filter(|n| n.get("id").and_then(Value::as_u64) != Some(NODE_WINDOW))
+                    .collect();
+                for i in 0..children.len() {
+                    let bi = node_bounds(children[i]);
+                    for j in (i + 1)..children.len() {
+                        let bj = node_bounds(children[j]);
+                        assert!(
+                            !rects_overlap(bi, bj),
+                            "nodes {:?} ({bi:?}) and {:?} ({bj:?}) overlap at {w}x{h} ({lang:?})",
+                            children[i].get("name"),
+                            children[j].get("name"),
+                        );
+                    }
+                }
+
+                // Live Mode banner text must appear untruncated in draw commands and semantic tree.
+                let (title, line1, line2) = live_mode_banner(lang);
+                let text_cmds: Vec<&str> = cmds
+                    .iter()
+                    .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .collect();
+                assert!(
+                    text_cmds.contains(&title),
+                    "missing Live Mode title '{title}' at {w}x{h}"
+                );
+                assert!(
+                    text_cmds.contains(&line1),
+                    "missing Live Mode line1 '{line1}' at {w}x{h}"
+                );
+                assert!(
+                    text_cmds.contains(&line2),
+                    "missing Live Mode line2 '{line2}' at {w}x{h}"
+                );
+
+                let banner_node = children
+                    .iter()
+                    .find(|n| n.get("name").and_then(Value::as_str) == Some("LiveModeBanner"))
+                    .expect("LiveModeBanner node must exist on Step 0");
+                let banner_text = banner_node
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                assert!(banner_text.contains("Install RusticOS"));
+                match lang {
+                    Lang::Es => assert!(banner_text.contains("Probar Live")),
+                    Lang::En => assert!(banner_text.contains("Try Live")),
+                }
+
+                // Hardware card (lowest Step 0 card, y=274..366) must stay strictly above StatusLine.
+                let status_node = children
+                    .iter()
+                    .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_STATUS))
+                    .expect("StatusLine node must exist");
+                let status_y = node_bounds(status_node).1;
+                assert!(
+                    366 < status_y,
+                    "Step 0 cards (bottom=366) must stay strictly above StatusLine (y={status_y}) at {w}x{h}"
+                );
+            }
+        }
     }
 }

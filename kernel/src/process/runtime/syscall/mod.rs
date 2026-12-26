@@ -59,6 +59,7 @@ pub(super) fn dispatch(
     vms: &mut VmTable,
     mcfg: &[McfgEntry],
     owner: u64,
+    is_supervisor: bool,
     memory: &mut Memory,
 ) -> Action {
     process.calls = process.calls.saturating_add(1);
@@ -90,8 +91,16 @@ pub(super) fn dispatch(
             ));
         }
         30..=35 | 46..=47 => return thread::dispatch(number, process, memory),
-        36..=43 | 48..=51 => {
-            return Action::Return(hw::dispatch(number, process, owner, hw, mcfg, memory));
+        36..=43 | 48..=51 | 61..=62 => {
+            return Action::Return(hw::dispatch(
+                number,
+                process,
+                owner,
+                is_supervisor,
+                hw,
+                mcfg,
+                memory,
+            ));
         }
         44..=45 => return time::dispatch(number, process),
         52..=57 | 59 => {

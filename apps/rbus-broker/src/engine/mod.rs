@@ -6,6 +6,7 @@
 mod audio_approval_ops;
 mod audio_capture_ops;
 mod bt_ops;
+pub(crate) mod diag_ops;
 mod local_ai_ops;
 mod net_ops;
 mod pkg_ops;
@@ -211,6 +212,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) ntp_unix_secs: u64,
     pub(crate) app_firewall: AppFirewall,
     pub(crate) sys: SysState,
+    pub(crate) diag: diag_ops::DiagState,
     pub(crate) power: PowerTelemetry,
     pub(crate) tpm: crate::tpm_ops::TpmTelemetry,
     pub(crate) pty: PtyManager,
@@ -261,6 +263,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ntp_unix_secs: 0,
             app_firewall: AppFirewall::new(),
             sys: SysState::new(),
+            diag: diag_ops::DiagState::new(),
             power: PowerTelemetry::new(),
             tpm: crate::tpm_ops::TpmTelemetry::new(),
             pty: PtyManager::new(),
@@ -908,6 +911,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "tpm_info") => self.exec_sys_tpm_info(),
             ("sys", "set_tpm_info") => self.exec_sys_set_tpm_info(caller, req),
             ("sys", "tpm_seal_check") => self.exec_sys_tpm_seal_check(req),
+            ("sys", "dmesg") => self.exec_sys_dmesg(req),
+            ("sys", "lspci") => self.exec_sys_lspci(),
+            ("sys", "set_diag") => self.exec_sys_set_diag(caller, req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "mute") => self.exec_audio_mute(req),
@@ -1039,6 +1045,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     | ("sys", "set_power_info")
                     | ("sys", "tpm_info")
                     | ("sys", "set_tpm_info")
+                    | ("sys", "set_diag")
                     | ("ui", "status_bar")
                     | ("session", "status") => true,
                     _ => false,

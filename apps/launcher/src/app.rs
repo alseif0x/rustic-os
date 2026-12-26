@@ -78,6 +78,16 @@ const BUILTIN_APPS: &[BuiltinApp] = &[
         title: "RBus Inspector",
         keywords: "inspector rbus grants audit events tree workflows",
     },
+    BuiltinApp {
+        id: "install-gui",
+        title: "Install RusticOS",
+        keywords: "install installer setup dualboot disk live",
+    },
+    BuiltinApp {
+        id: "demo3d",
+        title: "3D Demo",
+        keywords: "demo3d 3d gpu virgl cube graphics",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,37 +422,51 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     let q = state.query.trim();
     let mut results = Vec::new();
 
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+
     // 1. Installed `.rpkg` applications discovered under `/apps` and `/opt` (high visibility).
     for app in &state.installed_apps {
-        if q.is_empty()
-            || contains_ascii_ci(&app.name, q)
-            || contains_ascii_ci(&app.desc, q)
-            || contains_ascii_ci(&app.keywords, q)
-        {
-            results.push(SearchResult {
+        let primary_match = q.is_empty() || contains_ascii_ci(&app.name, q);
+        let secondary_match = !primary_match
+            && (contains_ascii_ci(&app.desc, q) || contains_ascii_ci(&app.keywords, q));
+        if primary_match || secondary_match {
+            let item = SearchResult {
                 badge: "PKG",
                 label: app.name.clone(),
                 detail: app.desc.clone(),
                 target: ResultTarget::File(app.exec.clone()),
-            });
+            };
+            if primary_match {
+                primary.push(item);
+            } else {
+                secondary.push(item);
+            }
         }
     }
 
     // 2. Built-in first-party desktop applications.
     for app in BUILTIN_APPS {
-        if q.is_empty()
-            || contains_ascii_ci(app.title, q)
-            || contains_ascii_ci(app.id, q)
-            || contains_ascii_ci(app.keywords, q)
-        {
-            results.push(SearchResult {
+        let primary_match =
+            q.is_empty() || contains_ascii_ci(app.title, q) || contains_ascii_ci(app.id, q);
+        let secondary_match = !primary_match && contains_ascii_ci(app.keywords, q);
+        if primary_match || secondary_match {
+            let item = SearchResult {
                 badge: "APP",
                 label: String::from(app.title),
                 detail: format!("Launch {}", app.title),
                 target: ResultTarget::App(String::from(app.id)),
-            });
+            };
+            if primary_match {
+                primary.push(item);
+            } else {
+                secondary.push(item);
+            }
         }
     }
+
+    results.extend(primary);
+    results.extend(secondary);
 
     // Match cached filenames in user home, Downloads, and active scope.
     for path in &state.cached_files {
@@ -911,5 +935,30 @@ mod tests {
         };
         execute(&mut bus_wasm, &LauncherConfig::default()).unwrap();
         assert_eq!(bus_wasm.opened_files, vec![String::from("/opt/synth.wasm")]);
+    }
+
+    #[test]
+    fn spotlight_finds_and_launches_install_gui_and_demo3d() {
+        let mut bus_install = MockLauncherBus {
+            events: VecDeque::from([
+                ("set_value", NODE_QUERY, "install"),
+                ("submit", NODE_QUERY, "install"),
+            ]),
+            launched_apps: Vec::new(),
+            opened_files: Vec::new(),
+        };
+        execute(&mut bus_install, &LauncherConfig::default()).unwrap();
+        assert_eq!(bus_install.launched_apps, vec![String::from("install-gui")]);
+
+        let mut bus_3d = MockLauncherBus {
+            events: VecDeque::from([
+                ("set_value", NODE_QUERY, "3d"),
+                ("submit", NODE_QUERY, "3d"),
+            ]),
+            launched_apps: Vec::new(),
+            opened_files: Vec::new(),
+        };
+        execute(&mut bus_3d, &LauncherConfig::default()).unwrap();
+        assert_eq!(bus_3d.launched_apps, vec![String::from("demo3d")]);
     }
 }

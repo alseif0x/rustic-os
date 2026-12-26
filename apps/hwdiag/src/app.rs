@@ -459,11 +459,45 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
         .filter(|r| r.status.is_ok())
         .and_then(|r| {
             r.payload
-                .get("summary")
+                .get("hw_summary")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| r.payload.get("summary").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
                 .map(String::from)
         })
         .unwrap_or_else(|| String::from("(sys.hw_info unavailable)"));
+
+    let lspci_text = bus
+        .call(&rbus_req("sys", "lspci", "service:sys", Vec::new()))
+        .ok()
+        .filter(|r| r.status.is_ok())
+        .and_then(|r| {
+            r.payload
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| String::from("(sys.lspci unavailable)"));
+
+    let dmesg_text = bus
+        .call(&rbus_req(
+            "sys",
+            "dmesg",
+            "service:sys",
+            vec![(String::from("lines"), Value::U64(80))],
+        ))
+        .ok()
+        .filter(|r| r.status.is_ok())
+        .and_then(|r| {
+            r.payload
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| String::from("(sys.dmesg unavailable)"));
 
     let ticks = bus.clock_ticks();
     let content = format!(
@@ -480,6 +514,10 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
          {}\n\
          {}\n\
          --- Hardware Inventory (sys.hw_info) ---\n\
+         {}\n\
+         --- PCIe Bus Inventory (lspci) ---\n\
+         {}\n\
+         --- Kernel Boot Log (dmesg) ---\n\
          {}\n",
         rep.passed_count,
         rep.cpu_line,
@@ -491,7 +529,9 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
         rep.power_line,
         rep.wifi_line,
         rep.tpm_line,
-        hw_summary
+        hw_summary.trim_end_matches('\n'),
+        lspci_text.trim_end_matches('\n'),
+        dmesg_text.trim_end_matches('\n'),
     );
     let byte_len = content.len();
 
@@ -954,6 +994,8 @@ mod tests {
         virtio_mac: &'static str,
         exported_path: String,
         exported_body: String,
+        use_legacy_summary_key: bool,
+        last_dmesg_lines: Option<u64>,
         closed: bool,
     }
 
@@ -1040,10 +1082,40 @@ mod tests {
                         Value::Map(vec![(String::from("written"), Value::Bool(true))])
                     }
                 }
-                ("sys", "hw_info") => Value::Map(vec![(
-                    String::from("summary"),
-                    Value::Str(String::from("disk=nvme 512MiB\nnic=rtl8125")),
-                )]),
+                ("sys", "hw_info") => {
+                    let key = if self.use_legacy_summary_key {
+                        "summary"
+                    } else {
+                        "hw_summary"
+                    };
+                    Value::Map(vec![(
+                        String::from(key),
+                        Value::Str(String::from("disk=nvme 512MiB\nnic=rtl8125")),
+                    )])
+                }
+                ("sys", "lspci") => Value::Map(vec![
+                    (String::from("count"), Value::U64(2)),
+                    (
+                        String::from("text"),
+                        Value::Str(String::from(
+                            "00:00.0 8086:29c0 class=06:00:00 [Host Bridge] bar0=none@0x0(0) free\n\
+                             00:04.0 144d:a808 class=01:08:02 [NVMe Controller] bar0=mem64@0xfe020000(16K) claimed\n",
+                        )),
+                    ),
+                ]),
+                ("sys", "dmesg") => {
+                    self.last_dmesg_lines = req.arg("lines").and_then(Value::as_u64);
+                    Value::Map(vec![
+                        (
+                            String::from("text"),
+                            Value::Str(String::from(
+                                "[boot] RUSTIC SMP 4 CPUs online\n[pcie] enumerated 2 devices\n",
+                            )),
+                        ),
+                        (String::from("bytes"), Value::U64(60)),
+                        (String::from("lines"), Value::U64(2)),
+                    ])
+                }
                 ("sys", "power_info") => Value::Map(vec![
                     (String::from("ac_online"), Value::Bool(true)),
                     (String::from("battery_present"), Value::Bool(false)),
@@ -1140,18 +1212,37 @@ mod tests {
             virtio_mac: "52:54:00:79:01:02",
             exported_path: String::new(),
             exported_body: String::new(),
+            use_legacy_summary_key: false,
+            last_dmesg_lines: None,
             closed: false,
         };
         execute(&mut bus, &HwDiagConfig::default()).unwrap();
         assert_eq!(bus.tones, 1);
         assert!(bus.closed);
         assert_eq!(bus.exported_path, "/mnt/usb/rustic-hw-report.txt");
+        assert_eq!(bus.last_dmesg_lines, Some(80));
         assert!(
             bus.exported_body
                 .contains("Bare-Metal Hardware Diagnostic Report")
         );
         assert!(bus.exported_body.contains("usb-cdc-ecm"));
-        assert!(bus.exported_body.contains("disk=nvme"));
+        assert!(bus.exported_body.contains("disk=nvme 512MiB"));
+        assert!(
+            bus.exported_body
+                .contains("--- PCIe Bus Inventory (lspci) ---")
+        );
+        assert!(
+            bus.exported_body
+                .contains("00:04.0 144d:a808 class=01:08:02 [NVMe Controller]")
+        );
+        assert!(
+            bus.exported_body
+                .contains("--- Kernel Boot Log (dmesg) ---")
+        );
+        assert!(
+            bus.exported_body
+                .contains("[boot] RUSTIC SMP 4 CPUs online")
+        );
         assert!(bus.exported_body.contains(
             "[OK] DriverVM: vtx-driver-vm [linux-bzimage] VT-x=1 VT-d=1 mmio=42 tx/rx=3/5"
         ));
@@ -1159,6 +1250,14 @@ mod tests {
             bus.exported_body
                 .contains("[OK] TPM 2.0: crb vendor=0x1014")
         );
+
+        // Legacy fallback: when `sys.hw_info` uses `summary` instead of `hw_summary`, export still succeeds.
+        bus.use_legacy_summary_key = true;
+        bus.exported_body.clear();
+        let legacy_rep = probe_all(&mut bus, false);
+        let _ = export_diagnostic_report(&mut bus, &legacy_rep);
+        assert!(bus.exported_body.contains("disk=nvme 512MiB"));
+        bus.use_legacy_summary_key = false;
 
         // Without USB mounted, export cleanly falls back to `/tmp/rustic-hw-report.txt`.
         bus.usb_mounted = false;

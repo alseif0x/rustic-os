@@ -22,7 +22,7 @@ use drivers::{
 };
 use launchers::reap_launcher_jobs;
 use telemetry::{
-    parse_requested_disk_driver, poll_driver_watchdog, publish_live_telemetry,
+    parse_requested_disk_driver, poll_driver_watchdog, publish_kernel_diag, publish_live_telemetry,
     publish_power_telemetry, run_installer_process, shutdown_rbus_mcp_and_net, shutdown_vfs_stack,
     update_taskbar_status,
 };
@@ -775,6 +775,10 @@ pub fn run() -> u64 {
             audio_drv_id,
             input_drv_id,
         );
+    }
+
+    if let Some(rbus_stack) = rbus.as_mut() {
+        publish_kernel_diag(rbus_stack, true);
     }
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {

@@ -959,7 +959,7 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
     let _ = interrupts::ticks();
 }
 
-/// Dispatches standard syscalls (`0..=60`) while holding `SCHED_LOCK (1)`,
+/// Dispatches standard syscalls (`0..=62`) while holding `SCHED_LOCK (1)`,
 /// acquiring only the minimal subsystem lock set required in ascending order.
 fn dispatch_fine_syscall(
     ctx: &SharedContext,
@@ -1030,19 +1030,26 @@ fn dispatch_fine_syscall(
             let memory = unsafe { &mut *ctx.memory };
             syscall::thread::dispatch(sysno, process, memory)
         }
-        36..=43 | 48..=51 => {
+        36..=43 | 48..=51 | 61..=62 => {
             let _hw = HW_LOCK.lock();
             let _mem = MEM_LOCK.lock();
-            // SAFETY: Locks `1, 4, 5` held (`process`, `hw`, `mcfg`, `memory`).
-            let (hw, mcfg, memory) = unsafe {
+            // SAFETY: Locks `1, 4, 5` held (`process`, `session`, `hw`, `mcfg`, `memory`).
+            let (is_supervisor, hw, mcfg, memory) = unsafe {
                 (
+                    owner != 0 && owner == (*ctx.manager).session.supervisor,
                     &mut (*ctx.manager).hw,
                     &(*ctx.manager).mcfg,
                     &mut *ctx.memory,
                 )
             };
             Action::Return(syscall::hw::dispatch(
-                sysno, process, owner, hw, mcfg, memory,
+                sysno,
+                process,
+                owner,
+                is_supervisor,
+                hw,
+                mcfg,
+                memory,
             ))
         }
         44..=45 => syscall::time::dispatch(sysno, process),

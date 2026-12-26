@@ -84,6 +84,20 @@ fn set_syscall_trap_number_is_60_and_disjoint_from_all_prior_syscalls() {
         assert!(number < process::SET_SYSCALL_TRAP);
     }
     assert!(!(0..=59).contains(&process::SET_SYSCALL_TRAP));
+
+    assert_eq!(hw::KLOG_READ, 61);
+    assert_eq!(hw::PCI_LIST, 62);
+    let mut all = [0u64; 63];
+    all[..60].copy_from_slice(&prior);
+    all[60] = process::SET_SYSCALL_TRAP;
+    all[61] = hw::KLOG_READ;
+    all[62] = hw::PCI_LIST;
+    all.sort_unstable();
+    let expected_all: [u64; 63] = core::array::from_fn(|i| i as u64);
+    assert_eq!(
+        all, expected_all,
+        "all syscalls including SET_SYSCALL_TRAP, KLOG_READ, and PCI_LIST must cover 0..=62 uniquely"
+    );
 }
 
 #[test]

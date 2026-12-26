@@ -76,6 +76,7 @@ impl Serial {
 
 impl fmt::Write for Serial {
     fn write_str(&mut self, text: &str) -> fmt::Result {
+        crate::drivers::klog::record(text.as_bytes());
         for byte in text.bytes() {
             if byte == b'\n' {
                 self.byte(b'\r')?;

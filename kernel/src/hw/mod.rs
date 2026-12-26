@@ -12,8 +12,9 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use rustic_abi::hw::{
-    BAR_IO, BAR_MEM32, BAR_MEM64, FramebufferInfo, IRQ_HANDLE_DOMAIN, MAX_BARS, MAX_MSIX_VECTORS,
-    MAX_VIRTIO_CAPS, PCI_MATCH_CLASS, PciBarInfo, PciDeviceInfo, VirtioCapInfo, dma_pages_valid,
+    BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, FramebufferInfo, IRQ_HANDLE_DOMAIN, MAX_BARS,
+    MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PCI_MATCH_CLASS, PciBarInfo, PciDeviceInfo, PciListEntry,
+    VirtioCapInfo, dma_pages_valid,
 };
 
 /// First virtual address of the per-process 256 MiB user MMIO mapping window.
@@ -292,6 +293,45 @@ impl HwTable {
     /// Number of registered PCIe devices known to this table.
     pub fn device_count(&self) -> usize {
         self.devices.len()
+    }
+
+    /// Returns a fixed-size telemetry summary for every discovered PCIe device,
+    /// including BAR0 metadata and whether a Ring-3 driver currently holds a claim.
+    pub fn pci_list_entries(&self) -> Vec<PciListEntry> {
+        self.devices
+            .iter()
+            .enumerate()
+            .map(|(idx, dev)| {
+                let (bar0_kind, bar0_addr, bar0_size) = match dev.bars[0] {
+                    Some(bar) => (
+                        match bar.kind {
+                            BarKind::Memory32 => BAR_MEM32,
+                            BarKind::Memory64 => BAR_MEM64,
+                            BarKind::Io => BAR_IO,
+                        },
+                        bar.address,
+                        bar.size,
+                    ),
+                    None => (BAR_NONE, 0, 0),
+                };
+                let claimed = u8::from(self.claimed_by.get(idx).copied().flatten().is_some());
+                PciListEntry {
+                    bus: dev.bdf.bus,
+                    device: dev.bdf.device,
+                    function: dev.bdf.function,
+                    class: dev.class,
+                    subclass: dev.subclass,
+                    prog_if: dev.prog_if,
+                    revision: dev.revision,
+                    bar0_kind,
+                    vendor_id: dev.vendor_id,
+                    device_id: dev.device_id,
+                    claimed,
+                    bar0_addr,
+                    bar0_size,
+                }
+            })
+            .collect()
     }
 
     /// Finds the `index`-th enumerated PCIe device matching `(vendor_id, device_id)`
@@ -820,5 +860,106 @@ fn allocate_window_va(
             Some(next) => candidate = next,
             None => return Ok(candidate),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pci::Bar;
+
+    fn sample_device(
+        bdf: Bdf,
+        vendor_id: u16,
+        device_id: u16,
+        class: u8,
+        subclass: u8,
+        bar0: Option<Bar>,
+    ) -> PciDevice {
+        let mut bars = [None; 6];
+        bars[0] = bar0;
+        PciDevice {
+            bdf,
+            vendor_id,
+            device_id,
+            class,
+            subclass,
+            prog_if: 0x02,
+            revision: 0x01,
+            header_type: 0,
+            interrupt_line: 10,
+            interrupt_pin: 1,
+            bars,
+            virtio_caps: Vec::new(),
+            msix: None,
+            msi: None,
+        }
+    }
+
+    #[test]
+    fn pci_list_entries_reports_all_devices_bar0_and_live_claim_status() {
+        let mut table = HwTable::new();
+        assert!(table.pci_list_entries().is_empty());
+
+        table.register_devices(vec![
+            sample_device(
+                Bdf {
+                    bus: 0,
+                    device: 0,
+                    function: 0,
+                },
+                0x8086,
+                0x29c0,
+                0x06,
+                0x00,
+                None,
+            ),
+            sample_device(
+                Bdf {
+                    bus: 0,
+                    device: 4,
+                    function: 0,
+                },
+                0x144d,
+                0xa808,
+                0x01,
+                0x08,
+                Some(Bar {
+                    index: 0,
+                    kind: BarKind::Memory64,
+                    address: 0xfe02_0000,
+                    size: 0x4000,
+                    prefetchable: false,
+                }),
+            ),
+        ]);
+
+        let before = table.pci_list_entries();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].vendor_id, 0x8086);
+        assert_eq!(before[0].bar0_kind, BAR_NONE);
+        assert_eq!(before[0].bar0_addr, 0);
+        assert_eq!(before[0].bar0_size, 0);
+        assert_eq!(before[0].claimed, 0);
+
+        assert_eq!(before[1].bus, 0);
+        assert_eq!(before[1].device, 4);
+        assert_eq!(before[1].class, 0x01);
+        assert_eq!(before[1].subclass, 0x08);
+        assert_eq!(before[1].prog_if, 0x02);
+        assert_eq!(before[1].revision, 0x01);
+        assert_eq!(before[1].bar0_kind, BAR_MEM64);
+        assert_eq!(before[1].bar0_addr, 0xfe02_0000);
+        assert_eq!(before[1].bar0_size, 0x4000);
+        assert_eq!(before[1].claimed, 0);
+
+        let handle = table.find_and_claim(7, 0x144d, 0xa808, 0).unwrap();
+        let claimed = table.pci_list_entries();
+        assert_eq!(claimed[0].claimed, 0);
+        assert_eq!(claimed[1].claimed, 1);
+
+        table.release_device(7, handle).unwrap();
+        let released = table.pci_list_entries();
+        assert_eq!(released[1].claimed, 0);
     }
 }

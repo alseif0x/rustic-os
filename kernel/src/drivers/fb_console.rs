@@ -114,8 +114,13 @@ pub(crate) fn init(
     Some(desc)
 }
 
-/// Appends one early-boot status line to the UEFI GOP console if still owned by Ring 0.
+/// Appends one early-boot status line to the UEFI GOP console if still owned by Ring 0,
+/// mirroring it into the global Ring-0 kernel log ring (`dmesg`).
 pub(crate) fn log_line(line: &str) {
+    crate::drivers::klog::record(line.as_bytes());
+    if !line.ends_with('\n') {
+        crate::drivers::klog::record(b"\n");
+    }
     if HANDED_OFF.load(Ordering::Acquire) {
         return;
     }
@@ -158,19 +163,22 @@ pub(crate) fn render_panic(build: &str, banner: &str, message: &str) {
     let Some(desc) = (unsafe { *PANIC_DESC.0.get() }) else {
         return;
     };
-    // Best-effort lock-free snapshot of the early boot log ring (skipped if another CPU
-    // died while holding `CONSOLE_LOCK`, guaranteeing deadlock-free panic rendering).
-    let log_snapshot = if CONSOLE_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-    {
-        // SAFETY: Protected by `CONSOLE_LOCK`.
-        let snap = unsafe { (*CONSOLE.0.get()).as_ref().map(|(_, con)| *con.log_ring()) };
-        CONSOLE_LOCK.store(false, Ordering::Release);
-        snap
-    } else {
-        None
-    };
+    // Prefer the rich global Ring-0 `klog` tail (`dmesg`), falling back to `CONSOLE`'s
+    // early boot log ring if `klog` is empty or contended — strictly non-blocking so
+    // bare-metal panic rendering can never deadlock.
+    let log_snapshot = crate::drivers::klog::snapshot_console_ring().or_else(|| {
+        if CONSOLE_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: Protected by `CONSOLE_LOCK`.
+            let snap = unsafe { (*CONSOLE.0.get()).as_ref().map(|(_, con)| *con.log_ring()) };
+            CONSOLE_LOCK.store(false, Ordering::Release);
+            snap
+        } else {
+            None
+        }
+    });
     let mut sink = MmioFbSink { va_base, desc };
     render_panic_screen_with_log(&mut sink, build, banner, message, log_snapshot.as_ref());
 }
