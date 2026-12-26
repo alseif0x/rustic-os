@@ -37,7 +37,7 @@ impl AccentKind {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Copper => "copper",
+            Self::Copper => "ember",
             Self::Azure => "azure",
             Self::Emerald => "emerald",
             Self::Amethyst => "amethyst",
@@ -238,6 +238,19 @@ pub fn set_shell_config_request(args: Vec<(String, Value)>) -> CallRequest {
     }
 }
 
+/// Builds an `RBus` request to query the active desktop theme (`ui.theme`).
+pub fn query_theme_request() -> CallRequest {
+    CallRequest {
+        service: String::from("ui"),
+        action: String::from("theme"),
+        resource: String::from("service:ui"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }
+}
+
 /// Parses a `ui.shell_config` (or `ui.set_shell_config`) payload into [`ShellThemeSnapshot`].
 pub fn parse_shell_config(payload: &Value) -> ShellThemeSnapshot {
     let mut snap = ShellThemeSnapshot::default();
@@ -250,13 +263,25 @@ pub fn parse_shell_config(payload: &Value) -> ShellThemeSnapshot {
     if let Some(wp) = payload.get("wallpaper").and_then(Value::as_str) {
         snap.wallpaper = String::from(wp);
     }
-    if let Some(layout) = payload.get("layout_mode").and_then(Value::as_str) {
+    if let Some(layout) = payload
+        .get("layout")
+        .or_else(|| payload.get("layout_mode"))
+        .and_then(Value::as_str)
+    {
         snap.layout_mode = String::from(layout);
     }
-    if let Some(tb) = payload.get("top_bar_mode").and_then(Value::as_str) {
+    if let Some(tb) = payload
+        .get("topbar")
+        .or_else(|| payload.get("top_bar_mode"))
+        .and_then(Value::as_str)
+    {
         snap.top_bar_mode = String::from(tb);
     }
-    if let Some(ctrl) = payload.get("controls_side").and_then(Value::as_str) {
+    if let Some(ctrl) = payload
+        .get("controls")
+        .or_else(|| payload.get("controls_side"))
+        .and_then(Value::as_str)
+    {
         snap.controls_side = String::from(ctrl);
     }
     snap

@@ -519,13 +519,13 @@ impl SceneBuilder {
         self.text_px(x + 12, ty, 13, WEIGHT_REGULAR, FAMILY_SANS, fg, &display);
         self.push_node(
             id,
-            "input",
+            "text_input",
             name,
             &display,
             value,
             focused,
             (x, y, w, h),
-            &["click", "type"],
+            &["focus", "click", "set_value", "submit"],
         );
     }
 

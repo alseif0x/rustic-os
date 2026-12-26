@@ -15,5 +15,5 @@ pub use scene::{
 pub use tokens::{
     AccentKind, ShellThemeSnapshot, ThemePalette, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED,
     WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, icon, open_window_request,
-    parse_shell_config, query_shell_config_request, set_shell_config_request,
+    parse_shell_config, query_shell_config_request, query_theme_request, set_shell_config_request,
 };
