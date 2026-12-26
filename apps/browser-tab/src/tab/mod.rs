@@ -136,7 +136,7 @@ impl TabConfig {
             }
             match key {
                 "url" => {
-                    if !is_about_url(value) {
+                    if !is_about_url(value) && !is_file_url(value) {
                         let parsed = parse_url(value).map_err(|_| "invalid_url")?;
                         if parsed.scheme != "https" {
                             return Err("unsupported_scheme");
@@ -379,6 +379,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
             page,
             html,
             cached_stylesheets: Vec::new(),
+            cached_scripts: Vec::new(),
             cached_images: Vec::new(),
         }
     } else {
@@ -503,8 +504,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
 
     let mut events_handled = 0usize;
     if config.mode == TabMode::Interactive {
+        let loop_start_ticks = bus.clock_ticks();
         let deadline = (config.timeout_ticks > 0)
-            .then(|| bus.clock_ticks().saturating_add(config.timeout_ticks));
+            .then(|| loop_start_ticks.saturating_add(config.timeout_ticks));
         let mut closed_cleanly = false;
         let mut pending_redraw = false;
 
@@ -541,6 +543,15 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !has_event {
+                let elapsed_ms = bus
+                    .clock_ticks()
+                    .saturating_sub(loop_start_ticks)
+                    .saturating_mul(10);
+                if browser.current().page.pending_timer_count() > 0
+                    && browser.current_mut().page.tick_timers(elapsed_ms) > 0
+                {
+                    pending_redraw = true;
+                }
                 if pending_redraw {
                     replaced_chars = match push_scene(window_id, &browser, bus) {
                         Ok(r) => r,
@@ -685,6 +696,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                 page,
                                 html,
                                 cached_stylesheets: Vec::new(),
+                                cached_scripts: Vec::new(),
                                 cached_images: Vec::new(),
                             },
                             cw,
@@ -768,6 +780,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                                     page,
                                     html,
                                     cached_stylesheets: Vec::new(),
+                                    cached_scripts: Vec::new(),
                                     cached_images: Vec::new(),
                                 })
                             } else {

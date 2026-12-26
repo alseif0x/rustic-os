@@ -13,6 +13,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, RBusError, Value};
 use rustic_web::dom_bridge::{
@@ -21,13 +22,15 @@ use rustic_web::dom_bridge::{
 use rustic_web::{HttpMethod, WebPage, resolve_url};
 
 use super::TabBus;
-use super::network::{TabFetchBridge, fetch_https_raw};
+use super::network::{TabFetchBridge, fetch_https_raw, fetch_url_bytes};
 
 const MAX_ORIGINS: usize = 16;
 const MAX_ORIGIN_KEYS: usize = 64;
 const MAX_POLL_WAIT_TICKS: u64 = 1500;
 const MAX_FETCH_URLS_PER_PASS: usize = 8;
 const MAX_PREFETCH_BODY_BYTES: usize = 16_384;
+const MAX_EXTERNAL_SCRIPTS: usize = 8;
+const MAX_EXTERNAL_SCRIPT_BYTES: usize = 32_768;
 
 /// Origin-scoped in-memory `localStorage` (`scheme://host:port` -> key/value map).
 #[derive(Clone, Debug, Default)]
@@ -132,6 +135,7 @@ fn submit_and_poll_job(
 
 fn execute_quickjs_bridge(
     page: &mut WebPage,
+    scripts: &[String],
     ip: Option<&str>,
     storage: &mut OriginStorageStore,
     click_event: Option<(usize, Option<&str>)>,
@@ -139,7 +143,6 @@ fn execute_quickjs_bridge(
 ) -> BridgeOutcome {
     let origin = origin_key(page.base_url());
     let current_storage = storage.get_origin(page.base_url());
-    let scripts = page.inline_scripts();
     let click_arg = click_event.map(|(nid, eid)| (nid, eid.unwrap_or("")));
     let mut prefetched: BTreeMap<String, (u16, String)> = BTreeMap::new();
 
@@ -147,7 +150,7 @@ fn execute_quickjs_bridge(
         let payload = serialize_dom_job(
             page.dom(),
             &origin,
-            &scripts,
+            scripts,
             &current_storage,
             &prefetched,
             click_arg,
@@ -184,18 +187,66 @@ fn execute_quickjs_bridge(
     BridgeOutcome::Unavailable
 }
 
-/// Runs inline page scripts using the isolated Ring-3 QuickJS worker when installed,
-/// falling back seamlessly to `rustic-web`'s built-in JS engine otherwise.
+/// Collects external `<script src="...">` (fetched over HTTPS or VFS `file://`)
+/// and inline `<script>` sources in document order.
+fn collect_ordered_scripts(
+    page: &WebPage,
+    ip: Option<&str>,
+    bus: &mut impl TabBus,
+) -> (Vec<String>, Vec<String>) {
+    let ext_urls = page.external_script_srcs();
+    let mut ext_iter = ext_urls.into_iter();
+    let mut ext_fetched = 0usize;
+    let mut ordered = Vec::new();
+    let mut external_bodies = Vec::new();
+
+    for sid in page.dom().find_by_tag("script") {
+        let has_src = page
+            .dom()
+            .attr(sid, "src")
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_src {
+            if let Some(resolved) = ext_iter.next()
+                && ext_fetched < MAX_EXTERNAL_SCRIPTS
+            {
+                ext_fetched += 1;
+                if let Ok((status, mut bytes)) =
+                    fetch_url_bytes(&resolved, ip, HttpMethod::Get, None, bus)
+                    && (200..300).contains(&status)
+                {
+                    bytes.truncate(MAX_EXTERNAL_SCRIPT_BYTES);
+                    if let Ok(text) = String::from_utf8(bytes)
+                        && !text.trim().is_empty()
+                    {
+                        ordered.push(text.clone());
+                        external_bodies.push(text);
+                    }
+                }
+            }
+        } else {
+            let inline = page.dom().text_content(sid);
+            if !inline.trim().is_empty() {
+                ordered.push(inline);
+            }
+        }
+    }
+    (ordered, external_bodies)
+}
+
+/// Runs external `<script src="...">` and inline page scripts in document order using
+/// the isolated Ring-3 QuickJS worker when installed, falling back seamlessly to
+/// `rustic-web`'s built-in JS engine (supporting Canvas2D & timers) otherwise.
 pub(super) fn run_page_scripts(
     page: &mut WebPage,
     ip: Option<&str>,
     storage: &mut OriginStorageStore,
     bus: &mut impl TabBus,
-) {
-    if page.inline_scripts().is_empty() {
-        return;
+) -> Vec<String> {
+    let (ordered_scripts, external_bodies) = collect_ordered_scripts(page, ip, bus);
+    if ordered_scripts.is_empty() {
+        return Vec::new();
     }
-    match execute_quickjs_bridge(page, ip, storage, None, bus) {
+    match execute_quickjs_bridge(page, &ordered_scripts, ip, storage, None, bus) {
         BridgeOutcome::Applied => {}
         BridgeOutcome::Unavailable => {
             let mut bridge = TabFetchBridge {
@@ -203,9 +254,12 @@ pub(super) fn run_page_scripts(
                 ip: ip.map(String::from),
                 bus,
             };
-            page.exec_inline_scripts(Some(&mut bridge));
+            for src in &ordered_scripts {
+                page.exec_script_source(src, Some(&mut bridge));
+            }
         }
     }
+    external_bodies
 }
 
 /// Dispatches a DOM click event through QuickJS if `node_id` has an attached QuickJS
@@ -221,8 +275,16 @@ pub(super) fn dispatch_quickjs_click(
         return false;
     }
     let elem_id = page.dom().attr(node_id, "id").map(String::from);
+    let scripts = page.inline_scripts();
     matches!(
-        execute_quickjs_bridge(page, ip, storage, Some((node_id, elem_id.as_deref())), bus),
+        execute_quickjs_bridge(
+            page,
+            &scripts,
+            ip,
+            storage,
+            Some((node_id, elem_id.as_deref())),
+            bus
+        ),
         BridgeOutcome::Applied
     )
 }

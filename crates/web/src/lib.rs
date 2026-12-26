@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod canvas2d;
 pub mod css;
 pub mod dom;
 pub mod dom_bridge;
@@ -24,12 +25,17 @@ mod jpeg;
 pub mod js;
 mod js_json;
 pub mod layout;
+pub mod layout_v9;
 mod png;
 pub mod svg;
 pub mod typography;
 pub mod url;
 pub mod webp;
 
+pub use crate::canvas2d::{
+    Canvas2d, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, MAX_CANVAS_HEIGHT, MAX_CANVAS_WIDTH,
+    canvas_node_src,
+};
 pub use crate::css::{
     AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, GridTrack, JustifyContent, Rgba,
     StyleSheet, compute_style, parse_color,
@@ -46,6 +52,10 @@ pub use crate::image::{DecodedImage, MAX_IMAGE_DIM, decode_image};
 pub use crate::js::{JsError, JsFetchHandler, JsRuntime, JsValue, MAX_CALL_DEPTH, MAX_STEPS};
 pub use crate::layout::{
     CHAR_WIDTH, DrawCmd, LINE_HEIGHT, LayoutBox, LayoutResult, compute_layout,
+};
+pub use crate::layout_v9::{
+    CssLength, OverflowMode, PositionMode, parse_css_length, parse_overflow_mode,
+    parse_position_mode, resolve_length,
 };
 pub use crate::svg::{MAX_SVG_DIM, rasterize_svg_node, svg_node_src};
 pub use crate::url::{ParsedUrl, parse_url, percent_encode_form, resolve_url};

@@ -299,6 +299,11 @@ pub(super) fn launch_assistant_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("ai")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Service(String::from("mission")),
             ActionMask::READ | ActionMask::SNAPSHOT,
             ConfirmationPolicy::None,

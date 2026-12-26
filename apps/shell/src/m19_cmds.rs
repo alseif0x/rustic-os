@@ -736,3 +736,241 @@ pub fn cmd_workflow(
         _ => Err(format!("workflow: unknown subcommand '{sub}'")),
     }
 }
+
+/// Executes `ai <info|infer <prompt...>|plan <goal...>>` against the on-device Q8 `ai.*` service.
+pub fn cmd_ai(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> Result<(), String> {
+    require_rbus(rbus)?;
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(String::from(
+            "usage: ai <info|infer <prompt...>|plan <goal...>>",
+        ));
+    };
+    let rest = &args[1..];
+    let mut call_ai = |action: &str, label: &str, call_args: Vec<(String, Value)>| {
+        let req = CallRequest {
+            service: String::from("ai"),
+            action: String::from(action),
+            resource: String::from("service:ai"),
+            args: call_args,
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = rbus.call(&req).map_err(|e| format!("ai {label}: {e}"))?;
+        if let Err(err) = resp.status {
+            return Err(format!("ai {label}: {err}"));
+        }
+        Ok(resp.payload)
+    };
+    match sub {
+        "info" => {
+            if !rest.is_empty() {
+                return Err(String::from("usage: ai info"));
+            }
+            let p = call_ai("info", "info", Vec::new())?;
+            let s = |k, d| p.get(k).and_then(Value::as_str).unwrap_or(d);
+            let u = |k, d| p.get(k).and_then(Value::as_u64).unwrap_or(d);
+            let off = u8::from(p.get("offline").and_then(Value::as_bool).unwrap_or(true));
+            let line = format!(
+                "ai engine={} quant={} offline={off} params={} intents={} inferences={} macs={}\n",
+                s("engine", "rustic-ai-local-q8"),
+                s("quant_format", "Q8_0"),
+                u("params", 0),
+                u("intents", 8),
+                u("inferences_run", 0),
+                u("total_macs", 0),
+            );
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "infer" => {
+            if rest.is_empty() {
+                return Err(String::from("usage: ai infer <prompt...>"));
+            }
+            let p = call_ai(
+                "infer",
+                "infer",
+                vec![(String::from("prompt"), Value::Str(rest.join(" ")))],
+            )?;
+            let s = |k, d| p.get(k).and_then(Value::as_str).unwrap_or(d);
+            let u = |k| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let off = u8::from(p.get("offline").and_then(Value::as_bool).unwrap_or(true));
+            let text = format!(
+                "ai intent={} conf={}% quant={} offline={off} tokens={} macs={}\n  {}\n",
+                s("intent", "general_help"),
+                u("confidence_pct"),
+                s("quant_format", "Q8_0"),
+                u("tokens"),
+                u("macs"),
+                s("reply", ""),
+            );
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        "plan" => {
+            if rest.is_empty() {
+                return Err(String::from("usage: ai plan <goal...>"));
+            }
+            let (scope, goal_slice) = if let Some(sc) = rest[0].strip_prefix("scope=") {
+                if rest.len() < 2 {
+                    return Err(String::from("usage: ai plan [scope=/path] <goal...>"));
+                }
+                (String::from(sc), &rest[1..])
+            } else {
+                (String::from("/work"), rest)
+            };
+            let p = call_ai(
+                "plan_mission",
+                "plan",
+                vec![
+                    (String::from("goal"), Value::Str(goal_slice.join(" "))),
+                    (String::from("scope"), Value::Str(scope)),
+                ],
+            )?;
+            let s = |k, d| p.get(k).and_then(Value::as_str).unwrap_or(d);
+            let conf = p.get("confidence_pct").and_then(Value::as_u64).unwrap_or(0);
+            let steps = p.get("steps").and_then(Value::as_list).unwrap_or(&[]);
+            let mut text = format!(
+                "ai plan intent={} conf={conf}% scope={} steps={}\n",
+                s("intent", "mission_plan"),
+                s("scope", "/work"),
+                steps.len()
+            );
+            for (idx, step) in steps.iter().enumerate() {
+                let _ = writeln!(text, "  {}. {}", idx + 1, step.as_str().unwrap_or(""));
+            }
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        _ => Err(format!("ai: unknown subcommand '{sub}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustic_sdk::rbus::{
+        AuditEntry, CallResponse, GrantId, GrantIssuePayload, GrantRecord, RBusError, ServiceDesc,
+        SubjectId,
+    };
+
+    struct MockAiBus(u64);
+
+    fn kv(k: &str, v: Value) -> (String, Value) {
+        (String::from(k), v)
+    }
+
+    impl ShellRBus for MockAiBus {
+        fn available(&self) -> bool {
+            true
+        }
+        fn mcp_pid(&self) -> u64 {
+            1
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+        fn list(&mut self) -> Result<Vec<String>, RBusError> {
+            Ok(Vec::new())
+        }
+        fn describe(&mut self, _s: &str) -> Result<ServiceDesc, RBusError> {
+            Err(RBusError::NotFound)
+        }
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            assert_eq!(
+                (req.service.as_str(), req.resource.as_str()),
+                ("ai", "service:ai")
+            );
+            let payload = match req.action.as_str() {
+                "info" => Value::Map(vec![
+                    kv("engine", Value::Str(String::from("rustic-ai-local-q8"))),
+                    kv("quant_format", Value::Str(String::from("Q8_0"))),
+                    kv("offline", Value::Bool(true)),
+                    kv("params", Value::U64(2344)),
+                    kv("intents", Value::U64(8)),
+                    kv("inferences_run", Value::U64(self.0)),
+                    kv("total_macs", Value::U64(self.0 * 2304)),
+                ]),
+                "infer" => {
+                    self.0 += 1;
+                    Value::Map(vec![
+                        kv("intent", Value::Str(String::from("network_diag"))),
+                        kv("confidence_pct", Value::U64(94)),
+                        kv("quant_format", Value::Str(String::from("Q8_0"))),
+                        kv("offline", Value::Bool(true)),
+                        kv("tokens", Value::U64(9)),
+                        kv("macs", Value::U64(2304)),
+                        kv("reply", Value::Str(String::from("Check wifi status."))),
+                    ])
+                }
+                "plan_mission" => {
+                    self.0 += 1;
+                    let sc = req.arg("scope").and_then(Value::as_str).unwrap_or("/work");
+                    Value::Map(vec![
+                        kv("intent", Value::Str(String::from("mission_plan"))),
+                        kv("confidence_pct", Value::U64(91)),
+                        kv("scope", Value::Str(String::from(sc))),
+                        kv(
+                            "steps",
+                            Value::List(vec![
+                                Value::Str(String::from("Create CoW snapshot")),
+                                Value::Str(String::from("Stage changes and review diff")),
+                            ]),
+                        ),
+                    ])
+                }
+                _ => return Err(RBusError::NotFound),
+            };
+            Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload,
+                audit_seq: 1,
+            })
+        }
+        fn grant_issue(&mut self, _p: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+            Err(RBusError::Unsupported)
+        }
+        fn grant_revoke(&mut self, _id: GrantId) -> Result<(), RBusError> {
+            Err(RBusError::Unsupported)
+        }
+        fn revoke_subject(&mut self, _s: SubjectId) -> Result<u64, RBusError> {
+            Err(RBusError::Unsupported)
+        }
+        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+            Ok(Vec::new())
+        }
+        fn audit_tail(&mut self, _max: usize) -> Result<Vec<AuditEntry>, RBusError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn cmd_ai_handles_info_infer_plan_and_usage_errors() {
+        let mut bus = MockAiBus(0);
+        let args = |xs: &[&str]| xs.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+        let mut out = Vec::new();
+        cmd_ai(&args(&["infer", "check", "wifi"]), &mut bus, &mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            s.contains("ai intent=network_diag conf=94% quant=Q8_0 offline=1 tokens=9 macs=2304")
+        );
+        assert!(s.contains("  Check wifi status."));
+
+        let mut out = Vec::new();
+        cmd_ai(&args(&["plan", "refactor", "docs"]), &mut bus, &mut out).unwrap();
+        let p = String::from_utf8(out).unwrap();
+        assert!(p.contains("ai plan intent=mission_plan conf=91% scope=/work steps=2"));
+        assert!(p.contains("  1. Create CoW snapshot"));
+
+        let mut out = Vec::new();
+        cmd_ai(&args(&["info"]), &mut bus, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "ai engine=rustic-ai-local-q8 quant=Q8_0 offline=1 params=2344 intents=8 inferences=2 macs=4608\n"
+        );
+        assert!(cmd_ai(&[], &mut bus, &mut Vec::new()).is_err());
+        assert!(cmd_ai(&args(&["infer"]), &mut bus, &mut Vec::new()).is_err());
+        assert!(cmd_ai(&args(&["plan"]), &mut bus, &mut Vec::new()).is_err());
+    }
+}

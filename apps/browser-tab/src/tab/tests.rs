@@ -28,6 +28,7 @@ struct MockTabBus {
     posted_bodies: Vec<(String, String)>,
     get_paths: Vec<String>,
     written_files: BTreeMap<String, Vec<u8>>,
+    vfs_files: BTreeMap<String, Vec<u8>>,
     notifications: Vec<(String, String)>,
     session_home: Option<String>,
     js_responses: VecDeque<String>,
@@ -53,6 +54,7 @@ impl MockTabBus {
             posted_bodies: Vec::new(),
             get_paths: Vec::new(),
             written_files: BTreeMap::new(),
+            vfs_files: BTreeMap::new(),
             notifications: Vec::new(),
             session_home: Some(String::from("/home/joe")),
             js_responses: VecDeque::new(),
@@ -82,7 +84,18 @@ impl TabBus for MockTabBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
         match (req.service.as_str(), req.action.as_str()) {
             ("vfs", "read") => {
-                if self.vfs_allow {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                if let Some(bytes) = self.vfs_files.get(path) {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(vec![(
+                            String::from("content"),
+                            Value::Bytes(bytes.clone()),
+                        )]),
+                        audit_seq: 1,
+                    })
+                } else if self.vfs_allow {
                     Ok(CallResponse {
                         status: Ok(()),
                         new_version: Some(1),
@@ -1221,5 +1234,86 @@ fn m59_quickjs_two_phase_fetch_origin_storage_click_and_truetype_typography() {
     assert!(bus.last_scene_cmds.iter().any(|c| {
         c.get("kind").and_then(Value::as_str) == Some("text")
             && c.get("text").and_then(Value::as_str) == Some("clicked-alpha")
+    }));
+}
+
+#[test]
+fn m85_browser_v9_canvas2d_external_script_and_live_timer_repaint() {
+    let mut bus = MockTabBus::new();
+    let html = concat!(
+        "<!DOCTYPE html><html><head><title>V9 Live</title></head><body>",
+        "<p id=\"tick\">boot</p>",
+        "<canvas id=\"cv\" width=\"60\" height=\"40\"></canvas>",
+        "<script src=\"/app.js\"></script>",
+        "</body></html>"
+    );
+    let ext_js = concat!(
+        "const ctx = document.getElementById(\"cv\").getContext(\"2d\");",
+        "ctx.fillStyle = \"#ff0000\";",
+        "ctx.fillRect(0, 0, 20, 20);",
+        "requestAnimationFrame(function() {",
+        "  document.getElementById(\"tick\").textContent = \"raf-ticked\";",
+        "  const c2 = document.getElementById(\"cv\").getContext(\"2d\");",
+        "  c2.fillStyle = \"#00ff00\";",
+        "  c2.fillRect(20, 0, 20, 20);",
+        "});"
+    );
+    bus.pages
+        .insert(String::from("/v9"), Value::Str(String::from(html)));
+    bus.pages
+        .insert(String::from("/app.js"), Value::Str(String::from(ext_js)));
+
+    // Run interactively with timeout_ticks=30: poll sleeps advance clock by +10 ticks (+100ms),
+    // firing the rAF callback, mutating DOM + Canvas2D, and repainting the scene!
+    let cfg = TabConfig::parse(
+        "url=https://fixture.rustic.test:8443/v9 mode=interactive timeout_ticks=30",
+    )
+    .unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert!(bus.get_paths.iter().any(|p| p == "/app.js"));
+    assert!(bus.scene_pushes >= 2, "expected live timer repaint");
+    assert_eq!(report.final_url, "https://fixture.rustic.test:8443/v9");
+
+    // Verify timer-updated DOM text appears in the repainted scene.
+    assert!(bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("text")
+            && c.get("text").and_then(Value::as_str) == Some("raf-ticked")
+    }));
+
+    // Verify Canvas2D emitted a bounded `image` cmd carrying both red (initial) and green (rAF) pixels.
+    let img_cmd = bus
+        .last_scene_cmds
+        .iter()
+        .find(|c| c.get("kind").and_then(Value::as_str) == Some("image"))
+        .expect("missing canvas2d image draw command");
+    let Some(Value::Bytes(argb)) = img_cmd.get("argb") else {
+        panic!("canvas image missing argb bytes");
+    };
+    assert_eq!(argb.len(), 60 * 40 * 4);
+    assert!(argb.len() <= 65_536);
+    // Pixel (0, 0) = 0xFFFF0000 (red), pixel (20, 0) = 0xFF00FF00 (green).
+    let px0 = u32::from_le_bytes(argb[0..4].try_into().unwrap());
+    let px20 = u32::from_le_bytes(argb[20 * 4..20 * 4 + 4].try_into().unwrap());
+    assert_eq!(px0, 0xFFFF_0000);
+    assert_eq!(px20, 0xFF00_FF00);
+}
+
+#[test]
+fn m85_browser_v9_local_file_url_loads_relative_external_script_over_vfs() {
+    let mut bus = MockTabBus::new();
+    bus.vfs_files.insert(
+        String::from("/home/joe/demo/index.html"),
+        b"<!DOCTYPE html><html><head><title>Local V9</title></head><body><p id=\"msg\">before</p><script src=\"main.js\"></script></body></html>".to_vec(),
+    );
+    bus.vfs_files.insert(
+        String::from("/home/joe/demo/main.js"),
+        b"document.getElementById(\"msg\").textContent = \"vfs-script-ok\";".to_vec(),
+    );
+    let cfg = TabConfig::parse("url=file:///home/joe/demo/index.html mode=once").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.final_url, "file:///home/joe/demo/index.html");
+    assert!(bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("text")
+            && c.get("text").and_then(Value::as_str) == Some("vfs-script-ok")
     }));
 }

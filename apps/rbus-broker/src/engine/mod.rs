@@ -6,6 +6,7 @@
 mod audio_approval_ops;
 mod audio_capture_ops;
 mod bt_ops;
+mod local_ai_ops;
 mod net_ops;
 mod pkg_ops;
 mod schema;
@@ -218,6 +219,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
     pub(crate) bt: bt_ops::BtDomainState,
+    pub(crate) ai_stats: local_ai_ops::LocalAiStats,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -267,6 +269,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
             bt: bt_ops::BtDomainState::new(),
+            ai_stats: local_ai_ops::LocalAiStats::new(),
         }
     }
 
@@ -949,6 +952,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("index", "stats") => self.exec_index_stats(),
             ("llm", "info") => self.exec_llm_info(),
             ("llm", "complete") => self.exec_llm_complete(req),
+            ("ai", "info") => self.exec_ai_info(),
+            ("ai", "infer") => self.exec_ai_infer(req),
+            ("ai", "plan_mission") => self.exec_ai_plan_mission(req),
             ("workflow", "add_rule") => self.exec_workflow_add_rule(caller, &raw_path, req),
             ("workflow", "del_rule") => self.exec_workflow_del_rule(caller, req),
             ("workflow", "list") => self.exec_workflow_list(),
@@ -1342,6 +1348,11 @@ pub(super) fn resolve_scope(
         "llm" => Ok((
             ResourceScope::Service(String::from("llm")),
             String::from("service:llm"),
+            String::new(),
+        )),
+        "ai" => Ok((
+            ResourceScope::Service(String::from("ai")),
+            String::from("service:ai"),
             String::new(),
         )),
         "workflow" => match req.action.as_str() {

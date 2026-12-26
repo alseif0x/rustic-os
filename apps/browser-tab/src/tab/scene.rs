@@ -1053,7 +1053,10 @@ fn encode_draw_cmd(
         }
         DrawCmd::DrawImage { x, y, src, .. } => {
             let img = page.image(src)?;
-            let (out_w, out_h, argb) = fit_image_to_budget(img, image_budget)?;
+            // Enforce strict compositor `MAX_IMAGE_BYTES = 65_536` and `RBusClient` inline budget
+            // so `<canvas>` and raster images NEVER hit `UI_STATUS_BOUNDS`.
+            let safe_budget = image_budget.min(65_536);
+            let (out_w, out_h, argb) = fit_image_to_budget(img, safe_budget)?;
             let y0 = y.saturating_add(y_offset);
             let y1 = y0.saturating_add(out_h as i32);
             if y1 <= chrome_i32 {

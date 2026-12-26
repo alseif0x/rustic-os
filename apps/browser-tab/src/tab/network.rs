@@ -128,6 +128,64 @@ pub(super) fn fetch_https_raw(
     Ok((status, bytes))
 }
 
+pub(super) fn is_file_url(url: &str) -> bool {
+    file_url_path(url).is_some()
+}
+
+pub(super) fn file_url_path(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let path = trimmed.strip_prefix("file://")?;
+    if !path.starts_with('/')
+        || path.len() < 2
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        || path.contains("..")
+    {
+        return None;
+    }
+    Some(path)
+}
+
+pub(super) fn fetch_vfs_file_bytes(
+    path: &str,
+    bus: &mut impl TabBus,
+) -> Result<Vec<u8>, (RBusError, String)> {
+    let req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("read"),
+        resource: String::from(path),
+        args: vec![(String::from("path"), Value::Str(String::from(path)))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus
+        .call(&req)
+        .map_err(|err| (err, String::from(err.as_str())))?;
+    if let Err(err) = resp.status {
+        return Err((err, String::from(call_error_detail(&resp, err))));
+    }
+    let bytes = match resp.payload.get("content") {
+        Some(Value::Str(s)) => s.as_bytes().to_vec(),
+        Some(Value::Bytes(b)) => b.clone(),
+        _ => Vec::new(),
+    };
+    Ok(bytes)
+}
+
+pub(super) fn fetch_url_bytes(
+    url: &str,
+    ip: Option<&str>,
+    method: HttpMethod,
+    post_body: Option<&str>,
+    bus: &mut impl TabBus,
+) -> Result<(u64, Vec<u8>), (RBusError, String)> {
+    if let Some(path) = file_url_path(url) {
+        let bytes = fetch_vfs_file_bytes(path, bus)?;
+        return Ok((200, bytes));
+    }
+    fetch_https_raw(url, ip, method, post_body, bus)
+}
+
 pub(super) fn fetch_html_document(
     url: &str,
     ip: Option<&str>,
@@ -136,7 +194,7 @@ pub(super) fn fetch_html_document(
     bus: &mut impl TabBus,
 ) -> Result<String, TabFailure> {
     let (status, bytes) =
-        fetch_https_raw(url, ip, method, post_body, bus).map_err(|(_, reason)| TabFailure {
+        fetch_url_bytes(url, ip, method, post_body, bus).map_err(|(_, reason)| TabFailure {
             stage: "fetch",
             reason,
             exit_code: 3,
@@ -181,6 +239,7 @@ pub(super) struct LoadedDocument {
     pub(super) page: WebPage,
     pub(super) html: String,
     pub(super) cached_stylesheets: Vec<String>,
+    pub(super) cached_scripts: Vec<String>,
     pub(super) cached_images: Vec<(String, Vec<u8>)>,
 }
 
@@ -196,7 +255,7 @@ pub(super) fn load_page_with_assets(
     let mut page = WebPage::load_deferred_scripts(url, &html, client_w, page_h);
     let mut cached_stylesheets = Vec::new();
     for css_url in page.stylesheet_urls().into_iter().take(8) {
-        if let Ok((status, bytes)) = fetch_https_raw(&css_url, ip, HttpMethod::Get, None, bus)
+        if let Ok((status, bytes)) = fetch_url_bytes(&css_url, ip, HttpMethod::Get, None, bus)
             && (200..300).contains(&status)
             && let Ok(css_text) = String::from_utf8(bytes)
         {
@@ -204,13 +263,13 @@ pub(super) fn load_page_with_assets(
             cached_stylesheets.push(css_text);
         }
     }
-    run_page_scripts(&mut page, ip, storage, bus);
+    let cached_scripts = run_page_scripts(&mut page, ip, storage, bus);
     let mut cached_images = Vec::new();
 
     for raw_src in page.image_sources() {
         let resolved = resolve_url(page.base_url(), &raw_src);
         let (status, bytes) =
-            fetch_https_raw(&resolved, ip, HttpMethod::Get, None, bus).map_err(|(_, reason)| {
+            fetch_url_bytes(&resolved, ip, HttpMethod::Get, None, bus).map_err(|(_, reason)| {
                 TabFailure {
                     stage: "image",
                     reason,
@@ -247,6 +306,7 @@ pub(super) fn load_page_with_assets(
         page,
         html,
         cached_stylesheets,
+        cached_scripts,
         cached_images,
     })
 }
@@ -298,6 +358,7 @@ pub(super) struct TabSession {
     pub(super) page: WebPage,
     pub(super) current_html: String,
     pub(super) cached_stylesheets: Vec<String>,
+    pub(super) cached_scripts: Vec<String>,
     pub(super) cached_images: Vec<(String, Vec<u8>)>,
     pub(super) history_back: Vec<String>,
     pub(super) history_forward: Vec<String>,
@@ -321,6 +382,7 @@ impl TabSession {
             page: doc.page,
             current_html: doc.html,
             cached_stylesheets: doc.cached_stylesheets,
+            cached_scripts: doc.cached_scripts,
             cached_images: doc.cached_images,
             history_back: Vec::new(),
             history_forward: Vec::new(),
@@ -409,6 +471,7 @@ impl TabSession {
         self.page = doc.page;
         self.current_html = doc.html;
         self.cached_stylesheets = doc.cached_stylesheets;
+        self.cached_scripts = doc.cached_scripts;
         self.cached_images = doc.cached_images;
     }
 
@@ -416,7 +479,7 @@ impl TabSession {
         self.client_w = new_w.max(64);
         self.client_h = new_h.max(64);
         let prev_focused = self.page.focused_node();
-        let mut resized = WebPage::load(
+        let mut resized = WebPage::load_deferred_scripts(
             self.page.base_url(),
             &self.current_html,
             self.client_w,
@@ -425,6 +488,10 @@ impl TabSession {
         for css in &self.cached_stylesheets {
             resized.add_stylesheet(css);
         }
+        for script in &self.cached_scripts {
+            resized.exec_script_source(script, None);
+        }
+        resized.exec_inline_scripts(None);
         for (src, bytes) in &self.cached_images {
             let _ = resized.attach_image(src, bytes);
         }
@@ -457,28 +524,33 @@ impl TabSession {
                     page,
                     html,
                     cached_stylesheets: Vec::new(),
+                    cached_scripts: Vec::new(),
                     cached_images: Vec::new(),
                 },
                 record_history,
             );
             return true;
         }
-        let Ok(parsed) = parse_url(target) else {
-            return false;
-        };
-        if parsed.scheme != "https" {
-            return false;
-        }
-        if is_downloadable_url(target) {
-            match download_url_to_home(target, "", ip, bus) {
-                Ok((dest, len)) => {
-                    *downloads_saved = downloads_saved.saturating_add(1);
-                    record_download_entry(downloads, target, &dest, len, "Saved", home_dir, bus);
-                    self.url_input = String::from(self.page.base_url());
-                    self.url_focused = false;
-                    return true;
+        if !is_file_url(target) {
+            let Ok(parsed) = parse_url(target) else {
+                return false;
+            };
+            if parsed.scheme != "https" {
+                return false;
+            }
+            if is_downloadable_url(target) {
+                match download_url_to_home(target, "", ip, bus) {
+                    Ok((dest, len)) => {
+                        *downloads_saved = downloads_saved.saturating_add(1);
+                        record_download_entry(
+                            downloads, target, &dest, len, "Saved", home_dir, bus,
+                        );
+                        self.url_input = String::from(self.page.base_url());
+                        self.url_focused = false;
+                        return true;
+                    }
+                    Err(_) => return false,
                 }
-                Err(_) => return false,
             }
         }
         let Ok(html) = fetch_html_document(target, ip, HttpMethod::Get, None, bus) else {
@@ -733,6 +805,7 @@ pub(super) fn apply_click_outcome(
                         page,
                         html,
                         cached_stylesheets: Vec::new(),
+                        cached_scripts: Vec::new(),
                         cached_images: Vec::new(),
                     },
                     true,

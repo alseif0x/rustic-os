@@ -6,6 +6,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::dom::{Dom, NodeId, NodeKind};
+use crate::layout_v9::{
+    CssLength, OverflowMode, PositionMode, parse_css_length, parse_overflow_mode,
+    parse_position_mode, resolve_length,
+};
 
 /// 8-bit sRGBA color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,15 @@ pub struct ComputedStyle {
     pub border_color: Option<Rgba>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub width_len: Option<CssLength>,
+    pub height_len: Option<CssLength>,
+    pub position: PositionMode,
+    pub top: Option<CssLength>,
+    pub left: Option<CssLength>,
+    pub right: Option<CssLength>,
+    pub bottom: Option<CssLength>,
+    pub z_index: i32,
+    pub overflow: OverflowMode,
     pub margin: Edges,
     pub padding: Edges,
     pub font_scale: u32,
@@ -501,6 +514,15 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
         border_color: None,
         width: None,
         height: None,
+        width_len: None,
+        height_len: None,
+        position: PositionMode::Static,
+        top: None,
+        left: None,
+        right: None,
+        bottom: None,
+        z_index: 0,
+        overflow: OverflowMode::Visible,
         margin: Edges::default(),
         padding: Edges::default(),
         font_scale: 1,
@@ -574,7 +596,7 @@ fn user_agent_style(dom: &Dom, node_id: NodeId, parent_color: Rgba) -> ComputedS
                 left: 0,
             };
         }
-        "img" | "svg" => {
+        "img" | "svg" | "canvas" => {
             style.display = DisplayMode::Block;
             style.margin = Edges::symmetric(4, 0);
         }
@@ -746,15 +768,52 @@ fn apply_declaration(
         "width" => {
             if raw_val.eq_ignore_ascii_case("auto") {
                 style.width = None;
-            } else if let Some(px) = parse_px_nonneg(raw_val) {
-                style.width = Some(px);
+                style.width_len = None;
+            } else if let Some(len) = parse_css_length(raw_val) {
+                style.width_len = Some(len);
+                if matches!(len, CssLength::Px(_) | CssLength::Rem(_) | CssLength::Em(_)) {
+                    let px = resolve_length(len, 0, 0, 0, style.font_scale.max(1) * 16);
+                    if px >= 0 {
+                        style.width = Some(px as u32);
+                    }
+                }
             }
         }
         "height" => {
             if raw_val.eq_ignore_ascii_case("auto") {
                 style.height = None;
-            } else if let Some(px) = parse_px_nonneg(raw_val) {
-                style.height = Some(px);
+                style.height_len = None;
+            } else if let Some(len) = parse_css_length(raw_val) {
+                style.height_len = Some(len);
+                if matches!(len, CssLength::Px(_) | CssLength::Rem(_) | CssLength::Em(_)) {
+                    let px = resolve_length(len, 0, 0, 0, style.font_scale.max(1) * 16);
+                    if px >= 0 {
+                        style.height = Some(px as u32);
+                    }
+                }
+            }
+        }
+        "position" => {
+            if let Some(pos) = parse_position_mode(raw_val) {
+                style.position = pos;
+            }
+        }
+        "top" => style.top = parse_css_length(raw_val),
+        "left" => style.left = parse_css_length(raw_val),
+        "right" => style.right = parse_css_length(raw_val),
+        "bottom" => style.bottom = parse_css_length(raw_val),
+        "z-index" => {
+            if raw_val.eq_ignore_ascii_case("auto") {
+                style.z_index = 0;
+            } else if let Ok(z) = raw_val.parse::<i32>() {
+                style.z_index = z;
+            }
+        }
+        "overflow" | "overflow-x" | "overflow-y" => {
+            if let Some(tok) = raw_val.split_whitespace().next()
+                && let Some(ov) = parse_overflow_mode(tok)
+            {
+                style.overflow = ov;
             }
         }
         "margin" => {
