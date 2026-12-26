@@ -5,7 +5,7 @@
 //! optional `PM1b_CNT_BLK`, `DSDT`/`X_DSDT` physical address, ACPI `RESET_REG`
 //! Generic Address Structure, and the `\_S5` sleep-type package from DSDT AML.
 
-use super::{AcpiError, SDT_HEADER_LEN, validate_sdt};
+use super::{AcpiError, AmlNamespace, SDT_HEADER_LEN, validate_sdt};
 
 const FADT_MIN_LEN: usize = 116;
 const FADT_RESET_LEN: usize = 129;
@@ -79,24 +79,31 @@ pub struct S5SleepType {
     pub slp_typb: u8,
 }
 
-/// Combined ACPI power-off and reset configuration ready for the architecture layer.
+/// Combined ACPI power-off, S3 suspend, and reset configuration ready for the architecture layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcpiPowerInfo {
     pub pm1a_cnt_blk: u16,
     pub pm1b_cnt_blk: Option<u16>,
     pub s5: Option<S5SleepType>,
+    pub s3: Option<S5SleepType>,
     pub reset_io_port: Option<u16>,
     pub reset_value: u8,
 }
 
 impl AcpiPowerInfo {
-    /// Combines validated [`Fadt`] fields and optional parsed [`S5SleepType`].
+    /// Combines validated [`Fadt`] fields and optional parsed [`S5SleepType`] (with `s3: None`).
     pub fn from_fadt(fadt: Fadt, s5: Option<S5SleepType>) -> Self {
+        Self::with_sleep_states(fadt, s5, None)
+    }
+
+    /// Combines validated [`Fadt`] fields with optional parsed `_S5_` and `_S3_` sleep states.
+    pub fn with_sleep_states(fadt: Fadt, s5: Option<S5SleepType>, s3: Option<S5SleepType>) -> Self {
         let reset_io_port = fadt.reset_reg.and_then(GenericAddress::io_port);
         Self {
             pm1a_cnt_blk: fadt.pm1a_cnt_blk,
             pm1b_cnt_blk: fadt.pm1b_cnt_blk,
             s5,
+            s3,
             reset_io_port,
             reset_value: fadt.reset_value,
         }
@@ -113,7 +120,7 @@ impl AcpiPowerInfo {
         Some((((s5.slp_typa & 0x07) as u16) << 10) | PM1_CNT_SLP_EN)
     }
 
-    /// Computes the optional 16-bit `PM1b_CNT` write value (`(SLP_TYPb << 10) | SLP_EN`).
+    /// Computes the optional 16-bit `PM1b_CNT` write value (`(SLP_TYPb << 10) | SLP_EN`) for S5.
     pub const fn pm1b_s5_command(self) -> Option<u16> {
         let (Some(s5), Some(port)) = (self.s5, self.pm1b_cnt_blk) else {
             return None;
@@ -122,6 +129,28 @@ impl AcpiPowerInfo {
             return None;
         }
         Some((((s5.slp_typb & 0x07) as u16) << 10) | PM1_CNT_SLP_EN)
+    }
+
+    /// Computes the 16-bit `PM1a_CNT` write value (`(SLP_TYPa << 10) | SLP_EN`) for S3 suspend.
+    pub const fn pm1a_s3_command(self) -> Option<u16> {
+        let Some(s3) = self.s3 else {
+            return None;
+        };
+        if self.pm1a_cnt_blk == 0 {
+            return None;
+        }
+        Some((((s3.slp_typa & 0x07) as u16) << 10) | PM1_CNT_SLP_EN)
+    }
+
+    /// Computes the optional 16-bit `PM1b_CNT` write value (`(SLP_TYPb << 10) | SLP_EN`) for S3.
+    pub const fn pm1b_s3_command(self) -> Option<u16> {
+        let (Some(s3), Some(port)) = (self.s3, self.pm1b_cnt_blk) else {
+            return None;
+        };
+        if port == 0 {
+            return None;
+        }
+        Some((((s3.slp_typb & 0x07) as u16) << 10) | PM1_CNT_SLP_EN)
     }
 }
 
@@ -216,16 +245,43 @@ pub fn parse_dsdt_s5(bytes: &[u8]) -> Result<S5SleepType, AcpiError> {
     parse_aml_s5(aml)
 }
 
-/// Scans an AML bytecode stream for `Name(\_S5_, Package(...) { SLP_TYPa, SLP_TYPb, ... })`.
+/// Validates a `DSDT` table and extracts the `\_S3` sleep-type package from its AML bytecode.
+pub fn parse_dsdt_s3(bytes: &[u8]) -> Result<S5SleepType, AcpiError> {
+    let header = validate_sdt(bytes)?;
+    if &header.signature != b"DSDT" {
+        return Err(AcpiError::InvalidSignature);
+    }
+    let aml = &bytes[SDT_HEADER_LEN..header.length as usize];
+    parse_aml_s3(aml)
+}
+
+/// Evaluates or scans an AML bytecode stream for `\_S5_` (`Name` or `Method`), falling back
+/// to the legacy package scanner if structured parsing did not locate it.
 pub fn parse_aml_s5(aml: &[u8]) -> Result<S5SleepType, AcpiError> {
+    if let Some(s5) = AmlNamespace::parse_aml(aml).evaluate_sleep_state(b"_S5_") {
+        return Ok(s5);
+    }
+    scan_aml_sleep_legacy(aml, b"_S5_")
+}
+
+/// Evaluates or scans an AML bytecode stream for `\_S3_` (`Name` or `Method`), falling back
+/// to the legacy package scanner if structured parsing did not locate it.
+pub fn parse_aml_s3(aml: &[u8]) -> Result<S5SleepType, AcpiError> {
+    if let Some(s3) = AmlNamespace::parse_aml(aml).evaluate_sleep_state(b"_S3_") {
+        return Ok(s3);
+    }
+    scan_aml_sleep_legacy(aml, b"_S3_")
+}
+
+fn scan_aml_sleep_legacy(aml: &[u8], tag: &[u8; 4]) -> Result<S5SleepType, AcpiError> {
     let mut i = 0usize;
     while i + 4 <= aml.len() {
-        if &aml[i..i + 4] == b"_S5_" {
-            // Confirm this `_S5_` belongs to a NameOp (`0x08 _S5_` or `0x08 0x5C _S5_`).
+        if &aml[i..i + 4] == tag {
+            // Confirm this sleep object belongs to a NameOp (`0x08 _Sx_` or `0x08 0x5C _Sx_`).
             let has_name_op = (i >= 1 && aml[i - 1] == 0x08)
                 || (i >= 2 && aml[i - 2] == 0x08 && aml[i - 1] == 0x5c);
-            if has_name_op && let Some(s5) = decode_s5_package(&aml[i + 4..]) {
-                return Ok(s5);
+            if has_name_op && let Some(s) = decode_s5_package(&aml[i + 4..]) {
+                return Ok(s);
             }
         }
         i += 1;
@@ -429,5 +485,58 @@ mod tests {
         assert_eq!(parse_dsdt_s5(&bad_csum), Err(AcpiError::MalformedRecord));
         bad_csum[9] ^= 1;
         assert_eq!(parse_dsdt_s5(&bad_csum), Err(AcpiError::InvalidChecksum));
+    }
+
+    #[test]
+    fn parses_dsdt_s3_and_builds_s3_pm1_commands() {
+        let mut dsdt = vec![0u8; SDT_HEADER_LEN];
+        dsdt[0..4].copy_from_slice(b"DSDT");
+        // Name(\_S3_, Package(4){ 1, 2, 0, 0 })
+        dsdt.extend_from_slice(&[
+            0x08, 0x5c, b'_', b'S', b'3', b'_', 0x12, 0x07, 0x04, 0x01, 0x0a, 0x02, 0x00, 0x00,
+        ]);
+        let dsdt = finalize_sdt(dsdt);
+        let s3 = parse_dsdt_s3(&dsdt).unwrap();
+        assert_eq!(
+            s3,
+            S5SleepType {
+                slp_typa: 1,
+                slp_typb: 2,
+            }
+        );
+
+        let fadt = Fadt {
+            preferred_pm_profile: 2,
+            dsdt_addr: 0x1000,
+            pm1a_cnt_blk: 0x0604,
+            pm1b_cnt_blk: Some(0x0608),
+            century: 0,
+            flags: 0,
+            reset_reg: None,
+            reset_value: 0,
+        };
+        let info = AcpiPowerInfo::with_sleep_states(
+            fadt,
+            Some(S5SleepType {
+                slp_typa: 5,
+                slp_typb: 0,
+            }),
+            Some(s3),
+        );
+        assert_eq!(info.pm1a_s3_command(), Some((1 << 10) | PM1_CNT_SLP_EN));
+        assert_eq!(info.pm1b_s3_command(), Some((2 << 10) | PM1_CNT_SLP_EN));
+
+        // Method-defined `_S3_` is also evaluated cleanly via AML interpreter.
+        let method_aml = [
+            0x14, 0x0E, b'_', b'S', b'3', b'_', 0x00, 0xA4, 0x12, 0x06, 0x02, 0x0A, 0x03, 0x0A,
+            0x04,
+        ];
+        assert_eq!(
+            parse_aml_s3(&method_aml),
+            Ok(S5SleepType {
+                slp_typa: 3,
+                slp_typb: 4,
+            })
+        );
     }
 }

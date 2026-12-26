@@ -9,7 +9,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use rustic_kernel::acpi::{
     AcpiPlatformTelemetry, AcpiPowerInfo, EcBatteryMap, EcPortIo, NOMINAL_ACPI_TEMP_DECI_C,
-    PM1_CNT_SLP_EN, read_ec_live_snapshot,
+    PM1_CNT_SLP_EN, POWER_MODE_BALANCED, POWER_MODE_PERFORMANCE, POWER_MODE_POWERSAVE,
+    read_ec_live_snapshot,
 };
 
 use super::{halt, io};
@@ -22,11 +23,23 @@ const KBD_CMD_RESET_CPU: u8 = 0xfe;
 const IA32_THERM_STATUS_MSR: u32 = 0x019c;
 const IA32_TEMPERATURE_TARGET_MSR: u32 = 0x01a2;
 
+/// Intel Hardware P-States (HWP) MSRs (accessed strictly when `CPUID.06H.EAX[7] == 1`).
+const IA32_PM_ENABLE_MSR: u32 = 0x0770;
+const IA32_HWP_CAPABILITIES_MSR: u32 = 0x0771;
+const IA32_HWP_REQUEST_MSR: u32 = 0x0774;
+
 static PM1A_CNT_PORT: AtomicU16 = AtomicU16::new(0);
 static PM1B_CNT_PORT: AtomicU16 = AtomicU16::new(0);
 static PM1A_S5_CMD: AtomicU16 = AtomicU16::new(0);
 static PM1B_S5_CMD: AtomicU16 = AtomicU16::new(0);
 static HAS_S5: AtomicBool = AtomicBool::new(false);
+static PM1A_S3_CMD: AtomicU16 = AtomicU16::new(0);
+static PM1B_S3_CMD: AtomicU16 = AtomicU16::new(0);
+static HAS_S3: AtomicBool = AtomicBool::new(false);
+static S3_SLP_TYPA: AtomicU8 = AtomicU8::new(0);
+static AML_OBJECTS: AtomicU16 = AtomicU16::new(0);
+static HWP_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static POWER_MODE: AtomicU8 = AtomicU8::new(POWER_MODE_BALANCED);
 static RESET_IO_PORT: AtomicU16 = AtomicU16::new(0);
 static RESET_VALUE: AtomicU8 = AtomicU8::new(0);
 
@@ -88,7 +101,7 @@ impl EcPortIo for Ring0EcIo {
     }
 }
 
-/// Records the validated ACPI FADT + DSDT `\_S5` power configuration discovered at boot.
+/// Records the validated ACPI FADT + DSDT `\_S5`/`\_S3` power configuration discovered at boot.
 pub(crate) fn initialize(info: AcpiPowerInfo) {
     PM1A_CNT_PORT.store(info.pm1a_cnt_blk, Ordering::Relaxed);
     PM1B_CNT_PORT.store(info.pm1b_cnt_blk.unwrap_or(0), Ordering::Relaxed);
@@ -101,6 +114,18 @@ pub(crate) fn initialize(info: AcpiPowerInfo) {
         PM1B_S5_CMD.store(0, Ordering::Relaxed);
         HAS_S5.store(false, Ordering::Release);
     }
+    if let Some(cmd_a) = info.pm1a_s3_command() {
+        PM1A_S3_CMD.store(cmd_a, Ordering::Relaxed);
+        PM1B_S3_CMD.store(info.pm1b_s3_command().unwrap_or(0), Ordering::Relaxed);
+        S3_SLP_TYPA.store(info.s3.map_or(0, |s| s.slp_typa & 0x07), Ordering::Relaxed);
+        HAS_S3.store(true, Ordering::Release);
+    } else {
+        PM1A_S3_CMD.store(0, Ordering::Relaxed);
+        PM1B_S3_CMD.store(0, Ordering::Relaxed);
+        S3_SLP_TYPA.store(0, Ordering::Relaxed);
+        HAS_S3.store(false, Ordering::Release);
+    }
+    HWP_SUPPORTED.store(detect_hwp(), Ordering::Release);
     RESET_IO_PORT.store(info.reset_io_port.unwrap_or(0), Ordering::Relaxed);
     RESET_VALUE.store(info.reset_value, Ordering::Relaxed);
 }
@@ -110,7 +135,9 @@ pub(crate) fn initialize_telemetry(t: AcpiPlatformTelemetry) {
     let meta = u64::from(t.fadt_present)
         | (u64::from(t.has_s5) << 1)
         | (u64::from(t.has_reset) << 2)
-        | (u64::from(t.pm_profile) << 8);
+        | (u64::from(t.has_s3) << 3)
+        | (u64::from(t.pm_profile) << 8)
+        | (u64::from(t.s3_slp_typa) << 16);
     let counts = u64::from(t.ac_adapters)
         | (u64::from(t.batteries) << 8)
         | (u64::from(t.thermal_zones) << 16)
@@ -118,6 +145,8 @@ pub(crate) fn initialize_telemetry(t: AcpiPlatformTelemetry) {
     let ports = u64::from(t.pm1a_cnt_blk)
         | (u64::from(t.ec_cmd_port) << 16)
         | (u64::from(t.ec_data_port) << 32);
+    AML_OBJECTS.store(t.aml_objects, Ordering::Relaxed);
+    HWP_SUPPORTED.store(detect_hwp(), Ordering::Release);
     TELEMETRY_COUNTS.store(counts, Ordering::Relaxed);
     TELEMETRY_PORTS.store(ports, Ordering::Relaxed);
     TELEMETRY_EC_MAP.store(pack_ec_map(t.ec_map), Ordering::Relaxed);
@@ -129,6 +158,13 @@ fn load_telemetry() -> AcpiPlatformTelemetry {
     let counts = TELEMETRY_COUNTS.load(Ordering::Relaxed);
     let ports = TELEMETRY_PORTS.load(Ordering::Relaxed);
     let ec_map = unpack_ec_map(TELEMETRY_EC_MAP.load(Ordering::Relaxed));
+    let meta_has_s3 = (meta & (1 << 3)) != 0;
+    let has_s3 = meta_has_s3 || HAS_S3.load(Ordering::Acquire);
+    let s3_slp_typa = if meta_has_s3 {
+        ((meta >> 16) & 0xFF) as u8
+    } else {
+        S3_SLP_TYPA.load(Ordering::Acquire)
+    };
     AcpiPlatformTelemetry {
         fadt_present: (meta & 1) != 0,
         has_s5: (meta & (1 << 1)) != 0,
@@ -142,6 +178,143 @@ fn load_telemetry() -> AcpiPlatformTelemetry {
         ec_cmd_port: ((ports >> 16) & 0xFFFF) as u16,
         ec_data_port: ((ports >> 32) & 0xFFFF) as u16,
         ec_map,
+        has_s3,
+        s3_slp_typa,
+        aml_objects: AML_OBJECTS.load(Ordering::Acquire),
+        hwp_supported: HWP_SUPPORTED.load(Ordering::Acquire),
+        power_mode: POWER_MODE.load(Ordering::Acquire),
+    }
+}
+
+/// Checks whether the CPU strictly advertises Intel Hardware P-States (`GenuineIntel` +
+/// `CPUID.06H.EAX[7] == 1`). Never touches HWP MSRs when unsupported.
+pub(crate) fn detect_hwp() -> bool {
+    let leaf0 = core::arch::x86_64::__cpuid(0);
+    let is_intel = leaf0.ebx == u32::from_le_bytes(*b"Genu")
+        && leaf0.edx == u32::from_le_bytes(*b"ineI")
+        && leaf0.ecx == u32::from_le_bytes(*b"ntel");
+    if !is_intel || leaf0.eax < 6 {
+        return false;
+    }
+    let leaf6 = core::arch::x86_64::__cpuid(6);
+    (leaf6.eax & (1 << 7)) != 0
+}
+
+/// Updates the active power scaling profile (`0 = balanced`, `1 = powersave`, `2 = performance`).
+/// Programs `IA32_PM_ENABLE` (`0x770`) and `IA32_HWP_REQUEST` (`0x774`) EPP byte strictly when
+/// Intel HWP (`CPUID.06H.EAX[7] == 1`) is supported.
+#[allow(dead_code)] // Wired via `runtime::POWER_CONTROL`.
+pub(crate) fn set_power_mode(mode: u8) -> Option<(u8, bool)> {
+    let epp: u8 = match mode {
+        POWER_MODE_BALANCED => 0x80,
+        POWER_MODE_POWERSAVE => 0xC0,
+        POWER_MODE_PERFORMANCE => 0x20,
+        _ => return None,
+    };
+    POWER_MODE.store(mode, Ordering::Release);
+    let hwp = HWP_SUPPORTED.load(Ordering::Acquire) && detect_hwp();
+    if hwp {
+        // SAFETY: Ring-0 path strictly gated by `detect_hwp()` confirming Intel vendor and
+        // `CPUID.06H.EAX[7] == 1` before touching `IA32_PM_ENABLE`, `IA32_HWP_CAPABILITIES`,
+        // or `IA32_HWP_REQUEST`.
+        unsafe {
+            let pm_enable = read_msr(IA32_PM_ENABLE_MSR);
+            if (pm_enable & 1) == 0 {
+                write_msr(IA32_PM_ENABLE_MSR, pm_enable | 1);
+            }
+            let mut req = read_msr(IA32_HWP_REQUEST_MSR);
+            if (req & 0xFFFF) == 0 {
+                let caps = read_msr(IA32_HWP_CAPABILITIES_MSR);
+                let lowest = (caps >> 24) & 0xFF;
+                let highest = caps & 0xFF;
+                req |= lowest | (highest << 8);
+            }
+            req = (req & !(0xFFu64 << 24)) | (u64::from(epp) << 24);
+            write_msr(IA32_HWP_REQUEST_MSR, req);
+        }
+        Some((mode, true))
+    } else {
+        Some((mode, false))
+    }
+}
+
+/// Returns `(has_s3, pm1a_cnt_port, s3_slp_typa, pm1a_s3_cmd)`.
+#[allow(dead_code)] // Wired via boot/runtime diagnostics and `POWER_CONTROL`.
+pub(crate) fn s3_status() -> (bool, u16, u8, u16) {
+    (
+        HAS_S3.load(Ordering::Acquire),
+        PM1A_CNT_PORT.load(Ordering::Acquire),
+        S3_SLP_TYPA.load(Ordering::Acquire),
+        PM1A_S3_CMD.load(Ordering::Acquire),
+    )
+}
+
+/// Returns the number of AML namespace objects discovered during ACPI DSDT/SSDT parsing.
+#[allow(dead_code)] // Wired via boot/runtime diagnostics and `POWER_CONTROL`.
+pub(crate) fn aml_object_count() -> u16 {
+    AML_OBJECTS.load(Ordering::Acquire)
+}
+
+/// Returns `true` when Intel HWP (`CPUID.06H.EAX[7] == 1`) is supported by the host CPU.
+#[allow(dead_code)] // Wired via boot/runtime diagnostics and `POWER_CONTROL`.
+pub(crate) fn hwp_supported() -> bool {
+    HWP_SUPPORTED.load(Ordering::Acquire)
+}
+
+/// Handles `runtime::POWER_CONTROL` sub-operations:
+/// - `0`: query `[mode, hwp, has_s3, pm1a, s3_slp_typa, aml_objs, 0, 0]`
+/// - `1`: set power mode (`arg` in `0..=2`), returning `[applied_mode, hwp_applied, hwp, 0, 0, 0, 0, 0]`
+/// - `2`: honest S3 readiness dry-run `[ready, pm1a, s3_slp_typa, s3_cmd, aml_objs, 0, 0, 0]`
+#[allow(dead_code)] // Wired via `runtime::POWER_CONTROL` in `control.rs`.
+pub(crate) fn power_control_words(subop: u64, arg: u64) -> Option<[u64; 8]> {
+    match subop {
+        0 => {
+            let mode = u64::from(POWER_MODE.load(Ordering::Acquire));
+            let hwp = hwp_supported();
+            let (has_s3, pm1a, slp_typa, _) = s3_status();
+            let aml_objs = u64::from(aml_object_count());
+            Some([
+                mode,
+                u64::from(hwp),
+                u64::from(has_s3),
+                u64::from(pm1a),
+                u64::from(slp_typa),
+                aml_objs,
+                0,
+                0,
+            ])
+        }
+        1 => {
+            let mode = u8::try_from(arg).ok()?;
+            let (applied_mode, hwp_applied) = set_power_mode(mode)?;
+            let hwp = hwp_supported();
+            Some([
+                u64::from(applied_mode),
+                u64::from(hwp_applied),
+                u64::from(hwp),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ])
+        }
+        2 => {
+            let (has_s3, pm1a, slp_typa, s3_cmd) = s3_status();
+            let ready = has_s3 && pm1a != 0;
+            let aml_objs = u64::from(aml_object_count());
+            Some([
+                u64::from(ready),
+                u64::from(pm1a),
+                u64::from(slp_typa),
+                u64::from(s3_cmd),
+                aml_objs,
+                0,
+                0,
+                0,
+            ])
+        }
+        _ => None,
     }
 }
 
@@ -160,13 +333,16 @@ fn read_cpu_dts_temp() -> Option<(u16, u8)> {
     if (leaf6.eax & 1) == 0 {
         return None;
     }
-    let therm_status = read_msr(IA32_THERM_STATUS_MSR);
+    // SAFETY: Intel vendor and `CPUID.06H.EAX[0] == 1` verified above for architectural
+    // Intel Digital Thermal Sensor MSRs `0x19C` and `0x1A2`.
+    let therm_status = unsafe { read_msr(IA32_THERM_STATUS_MSR) };
     // Bit 31: Reading Valid. Bits 22:16: Digital Readout (degrees below TjMax).
     if (therm_status & (1 << 31)) == 0 {
         return None;
     }
     let readout = ((therm_status >> 16) & 0x7f) as u8;
-    let target = read_msr(IA32_TEMPERATURE_TARGET_MSR);
+    // SAFETY: Intel vendor and `CPUID.06H.EAX[0] == 1` verified above.
+    let target = unsafe { read_msr(IA32_TEMPERATURE_TARGET_MSR) };
     let raw_tj_max = ((target >> 16) & 0xff) as u8;
     let tj_max = if (60..=115).contains(&raw_tj_max) {
         raw_tj_max
@@ -177,12 +353,13 @@ fn read_cpu_dts_temp() -> Option<(u16, u8)> {
     Some((u16::from(temp_c) * 10, tj_max))
 }
 
+/// # Safety
+/// Caller must run in Ring-0 and verify CPUID architectural support for `msr`.
 #[inline]
-fn read_msr(msr: u32) -> u64 {
+unsafe fn read_msr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: Called exclusively in Ring-0 after verifying Intel vendor and `CPUID.06H.EAX[0] == 1`
-    // for the architectural Intel Digital Thermal Sensor MSRs `0x19C` and `0x1A2`.
+    // SAFETY: Upheld by caller verifying Ring-0 privilege and CPUID feature gate for `msr`.
     unsafe {
         core::arch::asm!(
             "rdmsr",
@@ -193,6 +370,25 @@ fn read_msr(msr: u32) -> u64 {
         );
     }
     (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// # Safety
+/// Caller must run in Ring-0, verify CPUID architectural support for `msr`, and provide
+/// a valid architectural bit pattern in `value`.
+#[inline]
+unsafe fn write_msr(msr: u32, value: u64) {
+    let lo = value as u32;
+    let hi = (value >> 32) as u32;
+    // SAFETY: Upheld by caller verifying Ring-0 privilege, CPUID feature gate, and valid value.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 /// Returns the 8-word `runtime::POWER_INFO` control snapshot for `supervisor`.

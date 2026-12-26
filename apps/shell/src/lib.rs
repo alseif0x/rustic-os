@@ -20,6 +20,7 @@ pub mod m61_cmds;
 pub mod m63_cmds;
 pub mod parser;
 pub mod rbus_cmds;
+pub mod tpm_cmds;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod session {

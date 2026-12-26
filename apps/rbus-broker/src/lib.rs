@@ -25,6 +25,7 @@ pub mod profiles;
 pub mod pty;
 pub mod server;
 pub mod sys_ops;
+pub mod tpm_ops;
 pub mod ui_client;
 pub mod wav;
 pub mod workflow;

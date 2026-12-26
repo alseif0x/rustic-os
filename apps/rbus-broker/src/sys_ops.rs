@@ -362,6 +362,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
         },
     ];
     crate::power_ops::register_power_actions(&mut actions);
+    crate::tpm_ops::register_tpm_actions(&mut actions);
     registry.register(ServiceDesc {
         name: String::from("sys"),
         version: String::from("0.1.0"),
@@ -505,6 +506,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let eject_usb = core::mem::replace(&mut self.sys.pending_usb_eject, false);
         let kill_pid = self.sys.pending_kill_pid.take().unwrap_or(0);
         let restart_driver = self.sys.pending_restart_driver.take();
+        let power_mode = self.power.take_pending_power_mode();
         let pty_spawn = self.pty.take_pending_spawn();
         let (pty_id, pty_elf, pty_args, pty_cols, pty_rows) = match pty_spawn {
             Some(sp) => (
@@ -540,6 +542,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (
                 String::from("restart_driver"),
                 Value::Str(restart_driver.unwrap_or_default()),
+            ),
+            (
+                String::from("power_mode"),
+                Value::Str(power_mode.unwrap_or_default()),
             ),
             (String::from("pty_spawn_id"), Value::U64(pty_id)),
             (String::from("pty_spawn_elf"), Value::Str(pty_elf)),

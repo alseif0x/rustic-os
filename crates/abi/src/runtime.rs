@@ -36,6 +36,10 @@ pub const CPU_INFO: u64 = 17;
 pub const PROC_MEM: u64 = 18;
 /// Query ACPI AC/battery/thermal/EC and CPU DTS power telemetry.
 pub const POWER_INFO: u64 = 19;
+/// Query/configure Intel HWP/P-state power mode and ACPI S3 readiness.
+pub const POWER_CONTROL: u64 = 20;
+/// Query kernel-probed TPM 2.0 CRB/TIS status and PCR0 boot digest.
+pub const TPM_INFO: u64 = 21;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
@@ -110,9 +114,10 @@ impl Error {
 /// Strict shape validation is shared with host contract tests.
 pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     let end = match w[0] {
-        INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT | CPU_INFO | POWER_INFO => 1,
+        INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT | CPU_INFO | POWER_INFO
+        | TPM_INFO => 1,
         SPAWN | CONSOLE_GRANT | PROCESS | PROC_MEM | KILL | REAP => 2,
-        CONNECT | CLOSE_ENDPOINT => 3,
+        CONNECT | CLOSE_ENDPOINT | POWER_CONTROL => 3,
         SPAWN_ELF_VMO => {
             if w[1] == 0 || w[2] == 0 || w[3] != 0 {
                 return Err(Error::Invalid);

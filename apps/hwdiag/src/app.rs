@@ -18,6 +18,7 @@ pub const NODE_CPU: u64 = 10;
 pub const NODE_POWER: u64 = 11;
 pub const NODE_BTN_EXPORT_USB: u64 = 12;
 pub const NODE_WIFI: u64 = 13;
+pub const NODE_TPM: u64 = 14;
 
 const COLOR_BG: u64 = 0xFF0E_1620;
 const COLOR_CARD: u64 = 0xFF16_2230;
@@ -86,6 +87,7 @@ pub struct DiagReport {
     pub storage_line: String,
     pub power_line: String,
     pub wifi_line: String,
+    pub tpm_line: String,
     pub status_line: String,
     pub passed_count: u32,
 }
@@ -354,11 +356,53 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         _ => String::from("[WARN] DriverVM: net.wifi_status unavailable"),
     };
 
+    let tpm_line = match bus.call(&rbus_req("sys", "tpm_info", "service:sys", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            passed += 1;
+            let hw_present = r
+                .payload
+                .get("hw_present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let iface = r
+                .payload
+                .get("interface")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
+            let vendor = r
+                .payload
+                .get("vendor_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let startup = u8::from(
+                r.payload
+                    .get("startup_ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let pcr0 = r
+                .payload
+                .get("pcr0_hex")
+                .and_then(Value::as_str)
+                .unwrap_or("000000000000");
+            let pcr0_prefix: String = pcr0.chars().take(12).collect();
+            if hw_present {
+                format!(
+                    "[OK] TPM 2.0: {iface} vendor=0x{vendor:04x} startup={startup} PCR0={pcr0_prefix}..."
+                )
+            } else {
+                format!("[INFO] TPM 2.0: absent (no hw/swtpm) | SW boot-hash={pcr0_prefix}...")
+            }
+        }
+        _ => String::from("[WARN] TPM 2.0: sys.tpm_info unavailable"),
+    };
+
     let ticks = bus.clock_ticks();
     let status_line = if run_tone {
-        format!("Self-Test PASS ({passed}/8 subsystems) @ tick={ticks}")
+        format!("Self-Test PASS ({passed}/9 subsystems) @ tick={ticks}")
     } else {
-        format!("Diagnostics ready ({passed}/8 subsystems online) @ tick={ticks}")
+        format!("Diagnostics ready ({passed}/9 subsystems online) @ tick={ticks}")
     };
 
     DiagReport {
@@ -370,6 +414,7 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         storage_line,
         power_line,
         wifi_line,
+        tpm_line,
         status_line,
         passed_count: passed,
     }
@@ -395,7 +440,8 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
     let content = format!(
         "=== RusticOS Bare-Metal Hardware Diagnostic Report ===\n\
          tick={ticks}\n\
-         passed={}/8\n\
+         passed={}/9\n\
+         {}\n\
          {}\n\
          {}\n\
          {}\n\
@@ -415,6 +461,7 @@ pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> S
         rep.storage_line,
         rep.power_line,
         rep.wifi_line,
+        rep.tpm_line,
         hw_summary
     );
     let byte_len = content.len();
@@ -460,6 +507,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
                 NODE_STORAGE,
                 NODE_POWER,
                 NODE_WIFI,
+                NODE_TPM,
                 NODE_SELFTEST_STATUS,
                 NODE_BTN_SELFTEST,
                 NODE_BTN_EXPORT_USB,
@@ -566,13 +614,24 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &[],
         ),
         node(
+            NODE_TPM,
+            "label",
+            "TpmDiag",
+            &rep.tpm_line,
+            "",
+            false,
+            (22, 286, card_w.saturating_sub(16), 22),
+            &[],
+            &[],
+        ),
+        node(
             NODE_SELFTEST_STATUS,
             "label",
             "DiagStatus",
             &rep.status_line,
             "",
             false,
-            (14, 300, card_w, 22),
+            (14, 330, card_w, 22),
             &[],
             &[],
         ),
@@ -583,7 +642,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Run Self-Test",
             "",
             false,
-            (14, 336, 136, 32),
+            (14, 366, 136, 32),
             &["focus", "click"],
             &[],
         ),
@@ -594,7 +653,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Export USB Report",
             "",
             false,
-            (158, 336, 166, 32),
+            (158, 366, 166, 32),
             &["focus", "click"],
             &[],
         ),
@@ -605,7 +664,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             "Close",
             "",
             false,
-            (332, 336, 96, 32),
+            (332, 366, 96, 32),
             &["focus", "click"],
             &[],
         ),
@@ -622,11 +681,16 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
         }
     };
 
+    let tpm_color = if rep.tpm_line.starts_with("[OK]") {
+        COLOR_OK_TEXT
+    } else {
+        COLOR_TEXT
+    };
     let cmds = vec![
         cmd_rect("fill_rect", 0, 0, cw, ch, COLOR_BG),
         cmd_text(14, 12, COLOR_TEXT, "RusticOS Hardware Diagnostics"),
-        cmd_rect("fill_rect", 14, 40, card_w, 248, COLOR_CARD),
-        cmd_rect("border", 14, 40, card_w, 248, COLOR_BORDER),
+        cmd_rect("fill_rect", 14, 40, card_w, 278, COLOR_CARD),
+        cmd_rect("border", 14, 40, card_w, 278, COLOR_BORDER),
         cmd_text(22, 48, COLOR_OK_TEXT, &fit(&rep.cpu_line)),
         cmd_text(22, 78, COLOR_TEXT, &fit(&rep.display_line)),
         cmd_text(22, 108, COLOR_TEXT, &fit(&rep.input_line)),
@@ -635,13 +699,14 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
         cmd_text(22, 198, COLOR_TEXT, &fit(&rep.storage_line)),
         cmd_text(22, 228, COLOR_OK_TEXT, &fit(&rep.power_line)),
         cmd_text(22, 258, COLOR_OK_TEXT, &fit(&rep.wifi_line)),
-        cmd_text(14, 302, COLOR_OK_TEXT, &rep.status_line),
-        cmd_rect("fill_rect", 14, 336, 136, 32, COLOR_GREEN),
-        cmd_text(28, 345, COLOR_TEXT, "Run Self-Test"),
-        cmd_rect("fill_rect", 158, 336, 166, 32, COLOR_ACCENT),
-        cmd_text(172, 345, COLOR_TEXT, "Export USB Report"),
-        cmd_rect("fill_rect", 332, 336, 96, 32, COLOR_DANGER),
-        cmd_text(358, 345, COLOR_TEXT, "Close"),
+        cmd_text(22, 288, tpm_color, &fit(&rep.tpm_line)),
+        cmd_text(14, 332, COLOR_OK_TEXT, &rep.status_line),
+        cmd_rect("fill_rect", 14, 366, 136, 32, COLOR_GREEN),
+        cmd_text(28, 375, COLOR_TEXT, "Run Self-Test"),
+        cmd_rect("fill_rect", 158, 366, 166, 32, COLOR_ACCENT),
+        cmd_text(172, 375, COLOR_TEXT, "Export USB Report"),
+        cmd_rect("fill_rect", 332, 366, 96, 32, COLOR_DANGER),
+        cmd_text(358, 375, COLOR_TEXT, "Close"),
     ];
 
     (nodes, cmds)
@@ -851,6 +916,7 @@ mod tests {
         events: Vec<(u64, &'static str, &'static str)>,
         tones: u64,
         usb_mounted: bool,
+        tpm_hw_present: bool,
         exported_path: String,
         exported_body: String,
         closed: bool,
@@ -941,6 +1007,33 @@ mod tests {
                         Value::Str(String::from("usb-cdc-ecm")),
                     ),
                 ]),
+                ("sys", "tpm_info") => Value::Map(vec![
+                    (
+                        String::from("acpi_present"),
+                        Value::Bool(self.tpm_hw_present),
+                    ),
+                    (String::from("hw_present"), Value::Bool(self.tpm_hw_present)),
+                    (
+                        String::from("interface"),
+                        Value::Str(String::from(if self.tpm_hw_present {
+                            "crb"
+                        } else {
+                            "none"
+                        })),
+                    ),
+                    (
+                        String::from("vendor_id"),
+                        Value::U64(if self.tpm_hw_present { 0x1014 } else { 0 }),
+                    ),
+                    (String::from("startup_ok"), Value::Bool(self.tpm_hw_present)),
+                    (String::from("pcr0_hw"), Value::Bool(self.tpm_hw_present)),
+                    (
+                        String::from("pcr0_hex"),
+                        Value::Str(String::from(
+                            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                        )),
+                    ),
+                ]),
                 ("ui", "poll_event") => {
                     if let Some((nid, act, arg)) = self.events.first().copied() {
                         self.events.remove(0);
@@ -985,6 +1078,7 @@ mod tests {
             ],
             tones: 0,
             usb_mounted: true,
+            tpm_hw_present: true,
             exported_path: String::new(),
             exported_body: String::new(),
             closed: false,
@@ -999,17 +1093,41 @@ mod tests {
         );
         assert!(bus.exported_body.contains("usb-cdc-ecm"));
         assert!(bus.exported_body.contains("disk=nvme"));
+        assert!(
+            bus.exported_body
+                .contains("[OK] TPM 2.0: crb vendor=0x1014")
+        );
 
         // Without USB mounted, export cleanly falls back to `/tmp/rustic-hw-report.txt`.
         bus.usb_mounted = false;
         bus.exported_path.clear();
         let rep = probe_all(&mut bus, false);
-        assert_eq!(rep.passed_count, 8);
+        assert_eq!(rep.passed_count, 9);
         assert!(rep.net_line.contains("usb-cdc-ecm"));
         assert!(rep.wifi_line.contains("vtx-driver-vm"));
         assert!(rep.power_line.contains("AC 100%") && rep.power_line.contains("38.0C"));
+        assert!(
+            rep.tpm_line
+                .contains("[OK] TPM 2.0: crb vendor=0x1014 startup=1 PCR0=abcdef012345...")
+        );
+        let (nodes, _) = build_scene(&rep, 600, 460);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.get("id") == Some(&Value::U64(NODE_TPM)))
+        );
         let msg = export_diagnostic_report(&mut bus, &rep);
         assert_eq!(bus.exported_path, "/tmp/rustic-hw-report.txt");
         assert!(msg.contains("/tmp/rustic-hw-report.txt"));
+
+        // Honest degradation when no hardware/swtpm TPM 2.0 is attached.
+        bus.tpm_hw_present = false;
+        let rep_no_tpm = probe_all(&mut bus, false);
+        assert_eq!(rep_no_tpm.passed_count, 9);
+        assert!(
+            rep_no_tpm
+                .tpm_line
+                .contains("[INFO] TPM 2.0: absent (no hw/swtpm) | SW boot-hash=abcdef012345...")
+        );
     }
 }

@@ -815,6 +815,10 @@ fn execute_stage(
             crate::m58_cmds::cmd_power(args, rbus, out)?;
             Ok(false)
         }
+        "tpm" => {
+            crate::tpm_cmds::cmd_tpm(args, rbus, out)?;
+            Ok(false)
+        }
         "wifi" => {
             crate::m58_cmds::cmd_wifi(args, rbus, out)?;
             Ok(false)

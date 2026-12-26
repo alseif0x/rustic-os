@@ -4,6 +4,7 @@
 //! Operates exclusively on validated byte slices with zero `unsafe` code;
 //! physical-to-virtual mapping belongs to the architecture memory owner.
 
+mod aml;
 mod dmar;
 mod ec;
 mod fadt;
@@ -13,7 +14,12 @@ mod mcfg;
 mod power;
 mod rsdp;
 mod tables;
+mod tpm2;
 
+pub use aml::{
+    AML_REGION_EMBEDDED_CONTROL, AmlError, AmlEvaluator, AmlNamespace, AmlObject, AmlRegionIo,
+    AmlValue, MAX_AML_DEPTH, MAX_AML_STEPS, NoopRegionIo,
+};
 pub use dmar::{
     DMAR_HEADER_LEN, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRHD_FLAG_INCLUDE_PCI_ALL, DeviceScope, Dmar,
     DrhdUnit, RmrrEntry, parse_dmar,
@@ -26,7 +32,8 @@ pub use ec::{
 
 pub use fadt::{
     AcpiPowerInfo, FADT_FLAG_RESET_REG_SUP, Fadt, GAS_SPACE_SYSTEM_IO, GAS_SPACE_SYSTEM_MEMORY,
-    GenericAddress, PM1_CNT_SLP_EN, S5SleepType, parse_aml_s5, parse_dsdt_s5, parse_fadt,
+    GenericAddress, PM1_CNT_SLP_EN, S5SleepType, parse_aml_s3, parse_aml_s5, parse_dsdt_s3,
+    parse_dsdt_s5, parse_fadt,
 };
 pub use ivrs::{
     IVRS_HEADER_LEN, IVRS_TYPE_IVHD_10, IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, IvhdUnit, Ivrs,
@@ -36,16 +43,21 @@ pub use madt::{IoApicEntry, IsoEntry, LocalApicEntry, LocalX2ApicEntry, Madt, pa
 pub use mcfg::{McfgEntry, parse_mcfg};
 pub use power::{
     AcpiPlatformTelemetry, AmlPowerSummary, EcdtInfo, NOMINAL_ACPI_TEMP_DECI_C,
-    POWER_FLAG_AC_ONLINE, POWER_FLAG_BATTERY_CHARGING, POWER_FLAG_BATTERY_DISCHARGING,
-    POWER_FLAG_BATTERY_PRESENT, POWER_FLAG_EC_LIVE, POWER_FLAG_FADT_PRESENT,
-    POWER_FLAG_HAS_BACKLIGHT, POWER_FLAG_HAS_EC, POWER_FLAG_HAS_RESET, POWER_FLAG_HAS_S5,
-    POWER_FLAG_TEMP_HW_DTS, parse_ecdt, pm_profile_name, scan_aml_power_devices,
-    scan_sdt_power_devices,
+    POWER_FLAG_AC_ONLINE, POWER_FLAG_AML_PARSED, POWER_FLAG_BATTERY_CHARGING,
+    POWER_FLAG_BATTERY_DISCHARGING, POWER_FLAG_BATTERY_PRESENT, POWER_FLAG_EC_LIVE,
+    POWER_FLAG_FADT_PRESENT, POWER_FLAG_HAS_BACKLIGHT, POWER_FLAG_HAS_EC, POWER_FLAG_HAS_RESET,
+    POWER_FLAG_HAS_S3, POWER_FLAG_HAS_S5, POWER_FLAG_HWP_SUPPORTED, POWER_FLAG_TEMP_HW_DTS,
+    POWER_MODE_BALANCED, POWER_MODE_PERFORMANCE, POWER_MODE_POWERSAVE, parse_ecdt, pm_profile_name,
+    power_mode_name, scan_aml_power_devices, scan_sdt_power_devices,
 };
 pub use rsdp::{RSDP_V1_LEN, RSDP_V2_LEN, Rsdp, parse_rsdp};
 pub use tables::{
     SDT_HEADER_LEN, SdtHeader, parse_rsdt_entries, parse_xsdt_entries, sdt_header_unchecked,
     validate_sdt,
+};
+pub use tpm2::{
+    TPM2_START_METHOD_ACPI, TPM2_START_METHOD_CRB, TPM2_START_METHOD_CRB_ACPI,
+    TPM2_START_METHOD_TIS, Tpm2Table, parse_tpm2, start_method_name,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
