@@ -4,6 +4,7 @@
 //! and tears down in clean reverse dependency order.
 
 mod desktop;
+mod disk_probe;
 mod drivers;
 mod launchers;
 mod telemetry;

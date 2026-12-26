@@ -52,6 +52,8 @@ pub const NODE_BTN_DISK_BASE: u64 = 70;
 pub const NODE_INPUT_HOST: u64 = 74;
 pub const NODE_INPUT_USER: u64 = 75;
 pub const NODE_INPUT_VAULT: u64 = 76;
+pub const NODE_BTN_MODE_ERASE: u64 = 77;
+pub const NODE_BTN_MODE_DUALBOOT: u64 = 78;
 
 pub const NODE_BTN_INSTALL: u64 = 80;
 pub const NODE_BTN_REBOOT: u64 = 81;
@@ -62,6 +64,26 @@ pub struct DetectedDisk {
     pub driver: String,
     pub sectors: u64,
     pub mib: u64,
+    pub has_gpt: bool,
+    pub has_esp: bool,
+    pub part_count: u32,
+    pub free_mib: u64,
+    pub os_label: String,
+}
+
+impl DetectedDisk {
+    /// Returns whether this disk has a valid existing GPT table with enough aligned free space
+    /// for a non-destructive Dual-Boot installation (`>= 64 MiB` with existing ESP, or `>= 128 MiB` without).
+    pub fn supports_dualboot(&self) -> bool {
+        if !self.has_gpt || self.part_count == 0 {
+            return false;
+        }
+        if self.has_esp {
+            self.free_mib >= 64
+        } else {
+            self.free_mib >= 128
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +154,7 @@ pub struct WizardState {
     pub input_drv: String,
     pub disks: Vec<DetectedDisk>,
     pub selected_disk: usize,
+    pub install_mode: String,
     pub profile: String,
     pub app_browser: bool,
     pub app_ai: bool,
@@ -170,6 +193,7 @@ impl Default for WizardState {
             input_drv: String::from("none"),
             disks: Vec::new(),
             selected_disk: 0,
+            install_mode: String::from("erase"),
             profile: String::from("full"),
             app_browser: true,
             app_ai: true,
@@ -217,6 +241,16 @@ impl WizardState {
             .get(self.selected_disk)
             .map(|d| d.driver.clone())
             .unwrap_or_else(|| String::from("auto"));
+        let install_mode = if self.install_mode == "dualboot"
+            && self
+                .disks
+                .get(self.selected_disk)
+                .is_some_and(DetectedDisk::supports_dualboot)
+        {
+            String::from("dualboot")
+        } else {
+            String::from("erase")
+        };
         let mut apps = Vec::new();
         if self.app_browser {
             apps.push(String::from("browser-tab"));
@@ -235,6 +269,7 @@ impl WizardState {
         }
         InstallPlan {
             disk_driver,
+            install_mode,
             lang: String::from(self.lang.code()),
             keymap: self.keymap.clone(),
             theme: self.theme.clone(),
@@ -252,6 +287,18 @@ impl WizardState {
             apps,
             ai_policy: self.ai_policy.clone(),
             vault_passphrase: self.vault_pass.clone(),
+        }
+    }
+
+    fn sync_default_install_mode(&mut self) {
+        if self
+            .disks
+            .get(self.selected_disk)
+            .is_some_and(DetectedDisk::supports_dualboot)
+        {
+            self.install_mode = String::from("dualboot");
+        } else {
+            self.install_mode = String::from("erase");
         }
     }
 
@@ -285,6 +332,7 @@ fn rbus_req(
 
 pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
     state.disks.clear();
+    let mut gpt_lines: Vec<&str> = Vec::new();
     for line in summary.lines().map(str::trim) {
         if let Some(csv) = line.strip_prefix("disks=") {
             for entry in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -297,9 +345,16 @@ pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
                         driver: String::from(drv),
                         sectors,
                         mib,
+                        has_gpt: false,
+                        has_esp: false,
+                        part_count: 0,
+                        free_mib: mib,
+                        os_label: String::from("Blank"),
                     });
                 }
             }
+        } else if let Some(csv) = line.strip_prefix("disk_gpt=") {
+            gpt_lines.push(csv);
         } else if let Some(v) = line.strip_prefix("net_drv=") {
             state.net_drv = String::from(v);
         } else if let Some(v) = line.strip_prefix("audio_drv=") {
@@ -308,9 +363,38 @@ pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
             state.input_drv = String::from(v);
         }
     }
+    for csv in gpt_lines {
+        for entry in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let mut parts = entry.split(':');
+            if let (
+                Some(drv),
+                Some(has_gpt_s),
+                Some(has_esp_s),
+                Some(cnt_s),
+                Some(free_s),
+                Some(os_lbl),
+            ) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) && let Some(disk) = state.disks.iter_mut().find(|d| d.driver == drv)
+                && let (Ok(cnt), Ok(free_mib)) = (cnt_s.parse::<u32>(), free_s.parse::<u64>())
+            {
+                disk.has_gpt = has_gpt_s == "1";
+                disk.has_esp = has_esp_s == "1";
+                disk.part_count = cnt;
+                disk.free_mib = free_mib;
+                disk.os_label = String::from(os_lbl);
+            }
+        }
+    }
     if state.selected_disk >= state.disks.len() {
         state.selected_disk = 0;
     }
+    state.sync_default_install_mode();
 }
 
 pub fn probe_hardware(bus: &mut impl WizardBus, state: &mut WizardState) {
@@ -802,11 +886,46 @@ fn handle_event(
             let idx = (id - NODE_BTN_DISK_BASE) as usize;
             if idx < state.disks.len() {
                 state.selected_disk = idx;
-                state.status_line = format!(
-                    "Disk: {} ({} MiB)",
-                    state.disks[idx].driver, state.disks[idx].mib
-                );
+                state.sync_default_install_mode();
+                let d = &state.disks[idx];
+                state.status_line = if d.supports_dualboot() {
+                    format!(
+                        "Disk: {} ({} MiB, {}, {} MiB free -> Dual-Boot ready)",
+                        d.driver, d.mib, d.os_label, d.free_mib
+                    )
+                } else {
+                    format!("Disk: {} ({} MiB)", d.driver, d.mib)
+                };
             }
+        }
+        (NODE_BTN_MODE_DUALBOOT, "click") => {
+            if state
+                .disks
+                .get(state.selected_disk)
+                .is_some_and(DetectedDisk::supports_dualboot)
+            {
+                state.install_mode = String::from("dualboot");
+                state.status_line = String::from(tr(
+                    state.lang,
+                    "Modo Dual-Boot: conserva particiones existentes e instala en espacio libre",
+                    "Dual-Boot mode: preserves existing partitions & installs in free space",
+                ));
+            } else {
+                state.install_mode = String::from("erase");
+                state.status_line = String::from(tr(
+                    state.lang,
+                    "Dual-Boot requiere GPT previo con >= 64 MiB libres sin asignar",
+                    "Dual-Boot requires an existing GPT table with >= 64 MiB unallocated space",
+                ));
+            }
+        }
+        (NODE_BTN_MODE_ERASE, "click") => {
+            state.install_mode = String::from("erase");
+            state.status_line = String::from(tr(
+                state.lang,
+                "Modo Borrar Disco: creara una tabla GPT nueva en el disco seleccionado",
+                "Erase Disk mode: creates a fresh UEFI GPT layout on the selected disk",
+            ));
         }
         (NODE_INPUT_HOST, "focus") => state.focused_input = NODE_INPUT_HOST,
         (NODE_INPUT_HOST, "set_value") => {
@@ -1055,5 +1174,81 @@ mod tests {
         assert!(bus.keymap_calls.contains(&String::from("es")));
         assert!(bus.theme_calls.contains(&String::from("light")));
         assert!(bus.status_polls >= 1);
+        assert_eq!(plan.install_mode, "erase");
+    }
+
+    #[test]
+    fn dualboot_gpt_detection_auto_selects_and_toggles_install_mode() {
+        let mut state = WizardState::default();
+        parse_hw_summary(
+            "live=1\n\
+             disks=ahci:786432:384,nvme:524288:256\n\
+             disk_gpt=ahci:1:1:2:190:Windows,nvme:0:0:0:256:Blank\n\
+             net_drv=virtio-net-drv\n",
+            &mut state,
+        );
+        assert_eq!(state.disks.len(), 2);
+        assert!(state.disks[0].supports_dualboot());
+        assert!(!state.disks[1].supports_dualboot());
+        assert_eq!(state.install_mode, "dualboot");
+        assert_eq!(state.build_install_plan().install_mode, "dualboot");
+
+        // Switching to the blank NVMe disk falls back cleanly to erase mode.
+        let mut bus = MockWizardBus::new(Vec::new());
+        let (mut w, mut h) = (860, 560);
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_DISK_BASE + 1,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.install_mode, "erase");
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_MODE_DUALBOOT,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.install_mode, "erase");
+
+        // Switching back to the Windows AHCI disk re-enables Dual-Boot cleanly.
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_DISK_BASE,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.install_mode, "dualboot");
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_MODE_ERASE,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.install_mode, "erase");
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_MODE_DUALBOOT,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.install_mode, "dualboot");
+        let (nodes, cmds) = build_scene(&state, 860, 560);
+        assert!(!nodes.is_empty() && !cmds.is_empty());
     }
 }

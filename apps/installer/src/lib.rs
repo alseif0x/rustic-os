@@ -11,5 +11,6 @@
 
 extern crate alloc;
 
+pub mod dualboot;
 pub mod install;
 pub mod target_blk;

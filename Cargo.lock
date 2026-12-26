@@ -419,6 +419,7 @@ dependencies = [
 name = "rustic-supervisor"
 version = "2.0.0"
 dependencies = [
+ "rustic-rusticfs",
  "rustic-sdk",
 ]
 

@@ -1275,25 +1275,40 @@ pub(super) fn publish_live_hardware_inventory(
     input_drv_id: Option<u64>,
 ) {
     let mut disks_csv = String::new();
+    let mut disk_gpt_csv = String::new();
     for driver_id in [abi::AHCI_DRV, abi::NVME_DRV, abi::VIRTIO_BLK_DRV] {
         if driver_id == root_driver_id {
             continue;
         }
         if let Some((blk_pid, sup_ep, sectors)) = spawn_and_probe_block_driver(me, driver_id) {
             let ep = Endpoint::from_bootstrap(sup_ep);
+            let gpt = super::disk_probe::probe_disk_gpt(&ep, blk_pid, sectors);
             send_driver_exit(&ep, BLK_OP_EXIT);
             let _ = ep.close();
             reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+            let drv = driver_short_name(driver_id);
             let mib = (sectors * 512) / (1024 * 1024);
             if !disks_csv.is_empty() {
                 disks_csv.push(',');
             }
-            disks_csv.push_str(&format!("{}:{sectors}:{mib}", driver_short_name(driver_id)));
+            disks_csv.push_str(&format!("{drv}:{sectors}:{mib}"));
+            if !disk_gpt_csv.is_empty() {
+                disk_gpt_csv.push(',');
+            }
+            disk_gpt_csv.push_str(&format!(
+                "{drv}:{}:{}:{}:{}:{}",
+                u8::from(gpt.has_gpt),
+                u8::from(gpt.has_esp),
+                gpt.part_count,
+                gpt.free_mib,
+                gpt.os_label
+            ));
         }
     }
     let summary = format!(
         "live=1\n\
          disks={disks_csv}\n\
+         disk_gpt={disk_gpt_csv}\n\
          net_drv={}\n\
          audio_drv={}\n\
          input_drv={}\n",

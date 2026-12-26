@@ -58,6 +58,7 @@ pub const VAULT_PHYS_BLOCKS: usize = 96;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallPlan {
     pub disk_driver: String,
+    pub install_mode: String,
     pub lang: String,
     pub keymap: String,
     pub theme: String,
@@ -81,6 +82,7 @@ impl Default for InstallPlan {
     fn default() -> Self {
         Self {
             disk_driver: String::from("auto"),
+            install_mode: String::from("erase"),
             lang: String::from("en"),
             keymap: String::from("us"),
             theme: String::from("dark"),
@@ -174,6 +176,9 @@ impl InstallPlan {
                 "disk_driver" if matches!(v, "auto" | "ahci" | "nvme" | "virtio") => {
                     plan.disk_driver = String::from(v);
                 }
+                "install_mode" if matches!(v, "erase" | "dualboot") => {
+                    plan.install_mode = String::from(v);
+                }
                 "lang" if matches!(v, "es" | "en") => {
                     plan.lang = String::from(v);
                 }
@@ -252,6 +257,7 @@ impl InstallPlan {
             .collect();
         format!(
             "disk_driver={}\n\
+             install_mode={}\n\
              lang={}\n\
              keymap={}\n\
              theme={}\n\
@@ -270,6 +276,11 @@ impl InstallPlan {
              ai_policy={}\n\
              vault_pass={}\n",
             sanitize_ident(&self.disk_driver, "auto"),
+            if self.install_mode == "dualboot" {
+                "dualboot"
+            } else {
+                "erase"
+            },
             if self.lang == "es" { "es" } else { "en" },
             if self.keymap == "es" { "es" } else { "us" },
             if self.theme == "light" {
@@ -362,6 +373,9 @@ pub enum InstallError {
     RootFormat,
     CopyFailed,
     VerifyFailed(&'static str),
+    DualBootNoGpt,
+    DualBootNoFreeSpace,
+    DualBootEspMount,
 }
 
 /// Abstract read-only source of the Live OS tree (VFS in guest, mock map in host tests).
@@ -655,7 +669,7 @@ fn build_encrypted_vault_image(passphrase: &str, hostname: &str) -> Result<Vec<u
     Ok(fs.device().inner().to_bytes())
 }
 
-fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
+pub(crate) fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
     disk: &CachedTargetDisk<T>,
     layout: &DiskLayout,
     source: &mut S,
@@ -819,6 +833,7 @@ fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
 
     let marker = format!(
         "installed=1\n\
+         install_mode={}\n\
          esp_lba={}..{}\n\
          rootfs_lba={}..{}\n\
          disk_sectors={}\n\
@@ -831,6 +846,11 @@ fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
          net_profile={}\n\
          ai_policy={}\n\
          vault_init={}\n",
+        if plan.install_mode == "dualboot" {
+            "dualboot"
+        } else {
+            "erase"
+        },
         layout.esp_first_lba,
         layout.esp_last_lba,
         layout.rootfs_first_lba,
@@ -977,6 +997,9 @@ pub fn install_rusticos_with_plan<T: RawBlockTarget, S: LiveSource, P: ProgressS
     plan: &InstallPlan,
     progress: &mut P,
 ) -> Result<InstallReport, InstallError> {
+    if plan.install_mode == "dualboot" {
+        return crate::dualboot::install_dualboot(target, source, plan, progress);
+    }
     let total_sectors = target.total_sectors();
     let disk_mib = (total_sectors * SECTOR_BYTES as u64) / (1024 * 1024);
     let m1 = format!("[1/5] Target disk detected: {total_sectors} sectors ({disk_mib} MiB)");
