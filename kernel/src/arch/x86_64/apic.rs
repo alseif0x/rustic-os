@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-//! x86_64 Local APIC (xAPIC MMIO), I/O APIC MMIO probe, IPIs, and PIT-calibrated TSC.
+//! x86_64 Local APIC (xAPIC MMIO & native x2APIC MSR), I/O APIC MMIO probe, IPIs, and PIT-calibrated TSC.
 use super::{
     interrupts::{self, Mask, PIT_DIVISOR, PIT_INPUT_HZ, dispatch::VECTOR_LAPIC_SPURIOUS},
     memory::Memory,
     msr, percpu,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rustic_kernel::{acpi::Madt, memory::PAGE_SIZE};
 
 const IA32_APIC_BASE: u32 = 0x0000_001b;
 const APIC_BASE_X2APIC: u64 = 1 << 10;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
+const CPUID_FEAT_ECX_X2APIC: u32 = 1 << 21;
+
+/// Base MSR for x2APIC register bank (`MSR = 0x800 + (xapic_offset >> 4)`).
+const X2APIC_MSR_BASE: u32 = 0x800;
+const X2APIC_MSR_ID: u32 = 0x802;
+const X2APIC_MSR_EOI: u32 = 0x80b;
+const X2APIC_MSR_ESR: u32 = 0x828;
+const X2APIC_MSR_ICR: u32 = 0x830;
 
 const LAPIC_ID: usize = 0x020;
 const LAPIC_VER: usize = 0x030;
@@ -40,6 +48,7 @@ const IOAPIC_IOWIN_OFFSET: usize = 0x10;
 const CALIBRATION_TICKS: u64 = 2;
 
 static LAPIC_VA: AtomicU64 = AtomicU64::new(0);
+static X2APIC_ENABLED: AtomicBool = AtomicBool::new(false);
 static IOAPIC_VA: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
@@ -51,21 +60,54 @@ static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct ApicInfo {
     pub(crate) bsp_apic_id: u32,
     pub(crate) lapic_version: u8,
+    pub(crate) x2apic: bool,
     pub(crate) ioapic_id: u8,
     pub(crate) ioapic_version: u8,
     pub(crate) ioapic_redirections: u16,
     pub(crate) tsc_hz: u64,
 }
 
-fn read_lapic(va: u64, offset: usize) -> u32 {
-    debug_assert!(va != 0 && offset < PAGE_SIZE as usize && offset.is_multiple_of(16));
+/// Returns `true` when the CPU advertises native x2APIC support (`CPUID.01H:ECX[21]`).
+fn cpu_supports_x2apic() -> bool {
+    let leaf0 = core::arch::x86_64::__cpuid(0);
+    if leaf0.eax < 1 {
+        return false;
+    }
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    (leaf1.ecx & CPUID_FEAT_ECX_X2APIC) != 0
+}
+
+/// Returns `true` when the kernel has activated native x2APIC MSR mode.
+pub(crate) fn is_x2apic() -> bool {
+    X2APIC_ENABLED.load(Ordering::Acquire)
+}
+
+fn read_lapic_reg(offset: usize) -> u32 {
+    debug_assert!(offset < PAGE_SIZE as usize && offset.is_multiple_of(16));
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        let reg_msr = X2APIC_MSR_BASE + (offset >> 4) as u32;
+        // SAFETY: Ring-0 caller with `IA32_APIC_BASE.EXTD == 1` (x2APIC active);
+        // `offset` names an architectural Local APIC register mapped to `0x800..0x83F`.
+        return unsafe { msr::read(reg_msr) as u32 };
+    }
+    let va = LAPIC_VA.load(Ordering::Acquire);
+    assert!(va != 0, "LAPIC MMIO not mapped");
     // SAFETY: `va` was mapped uncached via `Memory::map_mmio` for the 4 KiB
     // xAPIC register page and remains mapped for the kernel lifetime.
     unsafe { ((va as usize + offset) as *const u32).read_volatile() }
 }
 
-fn write_lapic(va: u64, offset: usize, value: u32) {
-    debug_assert!(va != 0 && offset < PAGE_SIZE as usize && offset.is_multiple_of(16));
+fn write_lapic_reg(offset: usize, value: u32) {
+    debug_assert!(offset < PAGE_SIZE as usize && offset.is_multiple_of(16));
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        let reg_msr = X2APIC_MSR_BASE + (offset >> 4) as u32;
+        // SAFETY: Ring-0 caller with `IA32_APIC_BASE.EXTD == 1` (x2APIC active);
+        // `offset` names a writable 32-bit architectural x2APIC register.
+        unsafe { msr::write(reg_msr, u64::from(value)) };
+        return;
+    }
+    let va = LAPIC_VA.load(Ordering::Acquire);
+    assert!(va != 0, "LAPIC MMIO not mapped");
     // SAFETY: `va` is the mapped uncached 4 KiB xAPIC page and `offset` names
     // an aligned writable 32-bit Local APIC register on the executing CPU.
     unsafe { ((va as usize + offset) as *mut u32).write_volatile(value) }
@@ -83,29 +125,45 @@ fn read_ioapic(va: u64, register: u32) -> u32 {
     }
 }
 
-fn wait_icr_idle(va: u64) {
+fn wait_icr_idle() {
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     for _ in 0..1_000_000 {
-        if read_lapic(va, LAPIC_ICR_LOW) & ICR_DELIVERY_PENDING == 0 {
+        if read_lapic_reg(LAPIC_ICR_LOW) & ICR_DELIVERY_PENDING == 0 {
             return;
         }
         core::hint::spin_loop();
     }
 }
 
-/// Map LAPIC and first I/O APIC MMIO pages from MADT, enable BSP LAPIC,
+/// Map LAPIC (for xAPIC) and first I/O APIC MMIO pages from MADT, enable BSP LAPIC
+/// (activating native `x2APIC` MSR mode automatically when supported by CPUID or firmware),
 /// validate live I/O APIC registers without disturbing PIC IRQ0, and calibrate TSC.
 pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &'static str> {
-    if madt.lapic_address == 0 || !madt.lapic_address.is_multiple_of(PAGE_SIZE) {
-        return Err("invalid_lapic_address");
+    // SAFETY: Ring-0 BSP read of architectural `IA32_APIC_BASE` MSR (`0x1B`).
+    let fw_x2apic = unsafe { (msr::read(IA32_APIC_BASE) & APIC_BASE_X2APIC) != 0 };
+    let use_x2apic = fw_x2apic || cpu_supports_x2apic();
+
+    if !use_x2apic {
+        if madt.lapic_address == 0 || !madt.lapic_address.is_multiple_of(PAGE_SIZE) {
+            return Err("invalid_lapic_address");
+        }
+        let lapic_va = memory
+            .map_mmio(madt.lapic_address, 1)
+            .map_err(|_| "map_lapic_mmio")?;
+        LAPIC_VA.store(lapic_va, Ordering::Release);
+    } else if madt.lapic_address != 0
+        && madt.lapic_address.is_multiple_of(PAGE_SIZE)
+        && let Ok(lapic_va) = memory.map_mmio(madt.lapic_address, 1)
+    {
+        LAPIC_VA.store(lapic_va, Ordering::Release);
     }
-    let lapic_va = memory
-        .map_mmio(madt.lapic_address, 1)
-        .map_err(|_| "map_lapic_mmio")?;
-    LAPIC_VA.store(lapic_va, Ordering::Release);
+    X2APIC_ENABLED.store(use_x2apic, Ordering::Release);
     enable_local();
 
     let bsp_apic_id = lapic_id();
-    let lapic_version = (read_lapic(lapic_va, LAPIC_VER) & 0xff) as u8;
+    let lapic_version = (read_lapic_reg(LAPIC_VER) & 0xff) as u8;
     if lapic_version == 0 {
         return Err("invalid_lapic_version");
     }
@@ -133,7 +191,7 @@ pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &
         return Err("invalid_ioapic_registers");
     }
 
-    let (calibrated, lapic_per_ms) = calibrate_timers(lapic_va);
+    let (calibrated, lapic_per_ms) = calibrate_timers();
     if calibrated == 0 {
         return Err("tsc_calibration_failed");
     }
@@ -147,6 +205,7 @@ pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &
     Ok(ApicInfo {
         bsp_apic_id,
         lapic_version,
+        x2apic: use_x2apic,
         ioapic_id,
         ioapic_version,
         ioapic_redirections,
@@ -154,78 +213,114 @@ pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &
     })
 }
 
-/// Software-enable the calling CPU's Local APIC in xAPIC MMIO mode.
+/// Software-enable the calling CPU's Local APIC in x2APIC MSR or xAPIC MMIO mode.
 ///
 /// Leaves `LVT_LINT0`/`LVT_LINT1` untouched so Virtual Wire Mode PIC IRQ0 stays
 /// intact on the BSP, while ensuring `LVT_TIMER` stays masked and `SVR` points
 /// spurious interrupts to vector `255`.
 pub(crate) fn enable_local() {
-    let va = LAPIC_VA.load(Ordering::Acquire);
-    assert!(va != 0, "LAPIC MMIO not mapped");
-    // SAFETY: Ring-0 caller; IA32_APIC_BASE exists on every x86_64 CPU. Ensure
-    // xAPIC global enable (bit 11) is set without enabling x2APIC (bit 10).
+    let use_x2apic = X2APIC_ENABLED.load(Ordering::Acquire);
+    // SAFETY: Ring-0 caller; `IA32_APIC_BASE` exists on every x86_64 CPU.
+    // Intel SDM §10.12.5.1 requires transitioning disabled -> xAPIC -> x2APIC in order.
     unsafe {
         let base = msr::read(IA32_APIC_BASE);
-        if base & APIC_BASE_ENABLE == 0 {
-            msr::write(
-                IA32_APIC_BASE,
-                (base | APIC_BASE_ENABLE) & !APIC_BASE_X2APIC,
+        if use_x2apic {
+            if base & APIC_BASE_ENABLE == 0 {
+                msr::write(IA32_APIC_BASE, base | APIC_BASE_ENABLE);
+            }
+            if base & APIC_BASE_X2APIC == 0 {
+                msr::write(IA32_APIC_BASE, base | APIC_BASE_ENABLE | APIC_BASE_X2APIC);
+            }
+        } else {
+            assert!(
+                LAPIC_VA.load(Ordering::Acquire) != 0,
+                "LAPIC MMIO not mapped"
             );
+            if base & APIC_BASE_ENABLE == 0 {
+                msr::write(
+                    IA32_APIC_BASE,
+                    (base | APIC_BASE_ENABLE) & !APIC_BASE_X2APIC,
+                );
+            }
         }
     }
-    write_lapic(va, LAPIC_TPR, 0);
-    write_lapic(va, LAPIC_ESR, 0);
-    let timer = read_lapic(va, LAPIC_LVT_TIMER);
-    write_lapic(va, LAPIC_LVT_TIMER, timer | LVT_MASKED);
+    write_lapic_reg(LAPIC_TPR, 0);
+    write_lapic_reg(LAPIC_ESR, 0);
+    let timer = read_lapic_reg(LAPIC_LVT_TIMER);
+    write_lapic_reg(LAPIC_LVT_TIMER, timer | LVT_MASKED);
     let svr =
-        (read_lapic(va, LAPIC_SVR) & !0xff) | SVR_APIC_ENABLE | u32::from(VECTOR_LAPIC_SPURIOUS);
-    write_lapic(va, LAPIC_SVR, svr);
-    let _ = read_lapic(va, LAPIC_SVR);
+        (read_lapic_reg(LAPIC_SVR) & !0xff) | SVR_APIC_ENABLE | u32::from(VECTOR_LAPIC_SPURIOUS);
+    write_lapic_reg(LAPIC_SVR, svr);
+    let _ = read_lapic_reg(LAPIC_SVR);
 }
 
-/// Return the calling CPU's 8-bit xAPIC ID.
+/// Return the calling CPU's Local APIC ID (full 32-bit in x2APIC mode, 8-bit in xAPIC mode).
 pub(crate) fn lapic_id() -> u32 {
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        // SAFETY: x2APIC mode active on this CPU; `0x802` returns the 32-bit x2APIC ID.
+        return unsafe { msr::read(X2APIC_MSR_ID) as u32 };
+    }
     let va = LAPIC_VA.load(Ordering::Acquire);
     if va == 0 {
         return 0;
     }
-    (read_lapic(va, LAPIC_ID) >> 24) & 0xff
+    (read_lapic_reg(LAPIC_ID) >> 24) & 0xff
 }
 
 /// Signal End Of Interrupt to the calling CPU's Local APIC.
 pub(crate) fn eoi() {
-    let va = LAPIC_VA.load(Ordering::Acquire);
-    if va != 0 {
-        write_lapic(va, LAPIC_EOI, 0);
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        // SAFETY: x2APIC mode active on this CPU; writing 0 to MSR `0x80B` signals EOI.
+        unsafe { msr::write(X2APIC_MSR_EOI, 0) };
+        return;
+    }
+    if LAPIC_VA.load(Ordering::Acquire) != 0 {
+        write_lapic_reg(LAPIC_EOI, 0);
     }
 }
 
 /// Send a fixed-delivery edge-triggered IPI with `vector` to one target APIC ID.
 pub(crate) fn send_ipi(dest_apic_id: u32, vector: u8) {
-    let va = LAPIC_VA.load(Ordering::Acquire);
-    assert!(va != 0, "LAPIC MMIO not mapped");
     let _guard = Mask::acquire();
-    wait_icr_idle(va);
-    write_lapic(va, LAPIC_ESR, 0);
-    write_lapic(va, LAPIC_ICR_HIGH, (dest_apic_id & 0xff) << 24);
-    write_lapic(va, LAPIC_ICR_LOW, u32::from(vector) | ICR_LEVEL_ASSERT);
-    wait_icr_idle(va);
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        let icr = (u64::from(dest_apic_id) << 32) | u64::from(vector) | u64::from(ICR_LEVEL_ASSERT);
+        // SAFETY: Intel SDM §10.12.3 requires `mfence; lfence` before x2APIC ICR WRMSR (`0x830`)
+        // to ensure prior memory stores (e.g. IPI payloads / shootdown slots) are globally visible.
+        unsafe {
+            core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
+            msr::write(X2APIC_MSR_ESR, 0);
+            msr::write(X2APIC_MSR_ICR, icr);
+        }
+        return;
+    }
+    wait_icr_idle();
+    write_lapic_reg(LAPIC_ESR, 0);
+    write_lapic_reg(LAPIC_ICR_HIGH, (dest_apic_id & 0xff) << 24);
+    write_lapic_reg(LAPIC_ICR_LOW, u32::from(vector) | ICR_LEVEL_ASSERT);
+    wait_icr_idle();
 }
 
 /// Broadcast a fixed-delivery IPI with `vector` to all CPUs excluding the sender.
 pub(crate) fn broadcast_ipi_others(vector: u8) {
-    let va = LAPIC_VA.load(Ordering::Acquire);
-    assert!(va != 0, "LAPIC MMIO not mapped");
     let _guard = Mask::acquire();
-    wait_icr_idle(va);
-    write_lapic(va, LAPIC_ESR, 0);
-    write_lapic(va, LAPIC_ICR_HIGH, 0);
-    write_lapic(
-        va,
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        let icr = u64::from(vector) | u64::from(ICR_LEVEL_ASSERT | ICR_DEST_ALL_EXCL_SELF);
+        // SAFETY: Same x2APIC `mfence; lfence` + ICR WRMSR (`0x830`) ordering invariant as `send_ipi`.
+        unsafe {
+            core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
+            msr::write(X2APIC_MSR_ESR, 0);
+            msr::write(X2APIC_MSR_ICR, icr);
+        }
+        return;
+    }
+    wait_icr_idle();
+    write_lapic_reg(LAPIC_ESR, 0);
+    write_lapic_reg(LAPIC_ICR_HIGH, 0);
+    write_lapic_reg(
         LAPIC_ICR_LOW,
         u32::from(vector) | ICR_LEVEL_ASSERT | ICR_DEST_ALL_EXCL_SELF,
     );
-    wait_icr_idle(va);
+    wait_icr_idle();
 }
 
 /// Serialized read of the architectural x86_64 Time Stamp Counter.
@@ -248,8 +343,7 @@ pub(crate) fn read_tsc() -> u64 {
 /// Start this CPU's Local APIC timer in periodic preemption mode firing `vector`
 /// every `interval_ms` milliseconds (calibrated against PIT during boot).
 pub(crate) fn start_periodic_timer(vector: u8, interval_ms: u32) {
-    let va = LAPIC_VA.load(Ordering::Acquire);
-    if va == 0 {
+    if !X2APIC_ENABLED.load(Ordering::Acquire) && LAPIC_VA.load(Ordering::Acquire) == 0 {
         return;
     }
     let per_ms = u64::from(LAPIC_TICKS_PER_MS.load(Ordering::Acquire)).max(5_000);
@@ -257,36 +351,35 @@ pub(crate) fn start_periodic_timer(vector: u8, interval_ms: u32) {
         .saturating_mul(u64::from(interval_ms.max(1)))
         .clamp(10_000, u64::from(u32::MAX)) as u32;
     let _guard = Mask::acquire();
-    write_lapic(va, LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
-    write_lapic(va, LAPIC_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(vector));
-    write_lapic(va, LAPIC_TIMER_INIT_COUNT, init);
+    write_lapic_reg(LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
+    write_lapic_reg(LAPIC_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(vector));
+    write_lapic_reg(LAPIC_TIMER_INIT_COUNT, init);
 }
 
 /// Mask and stop this CPU's Local APIC timer.
 pub(crate) fn stop_timer() {
-    let va = LAPIC_VA.load(Ordering::Acquire);
-    if va == 0 {
+    if !X2APIC_ENABLED.load(Ordering::Acquire) && LAPIC_VA.load(Ordering::Acquire) == 0 {
         return;
     }
     let _guard = Mask::acquire();
-    write_lapic(va, LAPIC_LVT_TIMER, LVT_MASKED);
-    write_lapic(va, LAPIC_TIMER_INIT_COUNT, 0);
+    write_lapic_reg(LAPIC_LVT_TIMER, LVT_MASKED);
+    write_lapic_reg(LAPIC_TIMER_INIT_COUNT, 0);
 }
 
-fn calibrate_timers(lapic_va: u64) -> (u64, u32) {
-    write_lapic(lapic_va, LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
-    write_lapic(lapic_va, LAPIC_LVT_TIMER, LVT_MASKED);
+fn calibrate_timers() -> (u64, u32) {
+    write_lapic_reg(LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
+    write_lapic_reg(LAPIC_LVT_TIMER, LVT_MASKED);
     let start_tick = interrupts::wait_next_tick();
     let tsc_start = read_tsc();
-    write_lapic(lapic_va, LAPIC_TIMER_INIT_COUNT, u32::MAX);
+    write_lapic_reg(LAPIC_TIMER_INIT_COUNT, u32::MAX);
     let target_tick = start_tick.saturating_add(CALIBRATION_TICKS);
     let mut end_tick = start_tick;
     while end_tick < target_tick {
         end_tick = interrupts::wait_next_tick();
     }
     let tsc_end = read_tsc();
-    let lapic_cur = read_lapic(lapic_va, LAPIC_TIMER_CURRENT_COUNT);
-    write_lapic(lapic_va, LAPIC_TIMER_INIT_COUNT, 0);
+    let lapic_cur = read_lapic_reg(LAPIC_TIMER_CURRENT_COUNT);
+    write_lapic_reg(LAPIC_TIMER_INIT_COUNT, 0);
     let elapsed_ticks = end_tick.saturating_sub(start_tick);
     let delta_tsc = tsc_end.saturating_sub(tsc_start);
     if elapsed_ticks == 0 || delta_tsc == 0 {

@@ -18,7 +18,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use rustic_kernel::{
-    boot::fb_console::{BootConsole, FbPixelSink, render_panic_screen},
+    boot::fb_console::{BootConsole, FbPixelSink, render_panic_screen_with_log},
     hw::FramebufferDesc,
     memory::PAGE_SIZE,
 };
@@ -158,8 +158,21 @@ pub(crate) fn render_panic(build: &str, banner: &str, message: &str) {
     let Some(desc) = (unsafe { *PANIC_DESC.0.get() }) else {
         return;
     };
+    // Best-effort lock-free snapshot of the early boot log ring (skipped if another CPU
+    // died while holding `CONSOLE_LOCK`, guaranteeing deadlock-free panic rendering).
+    let log_snapshot = if CONSOLE_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        // SAFETY: Protected by `CONSOLE_LOCK`.
+        let snap = unsafe { (*CONSOLE.0.get()).as_ref().map(|(_, con)| *con.log_ring()) };
+        CONSOLE_LOCK.store(false, Ordering::Release);
+        snap
+    } else {
+        None
+    };
     let mut sink = MmioFbSink { va_base, desc };
-    render_panic_screen(&mut sink, build, banner, message);
+    render_panic_screen_with_log(&mut sink, build, banner, message, log_snapshot.as_ref());
 }
 
 fn format_boot_info(buf: &mut [u8; 96], desc: FramebufferDesc, usable_bytes: u64) -> &str {

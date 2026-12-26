@@ -243,13 +243,15 @@ impl NvmeDriver {
                 let io_cq_db = doorbell_offset(IO_QID, true, cap.dstrd, bar0.len())
                     .map_err(|_| DriverError::Protocol)?;
 
-                // 1. Disable controller (`CC.EN = 0`) and wait until `CSTS.RDY == 0`.
+                // 1. Disable controller (`CC.EN = 0`) and wait until `CSTS.RDY == 0`
+                //    honoring `CAP.TO` (500ms units) for real bare-metal NVMe SSDs.
+                let ready_ticks = cap.ready_timeout_ticks();
                 let cc = bar0.read32(REG_CC).map_err(|_| DriverError::Hardware)?;
                 if cc & CC_EN != 0 {
                     bar0.write32(REG_CC, cc & !CC_EN)
                         .map_err(|_| DriverError::Hardware)?;
                 }
-                poll_csts_ready(&bar0, false)?;
+                poll_csts_ready(&bar0, false, ready_ticks)?;
 
                 // Mask legacy/MSI interrupts since Ring-3 polls CQ completions.
                 bar0.write32(REG_INTMS, 0xffff_ffff)
@@ -272,7 +274,7 @@ impl NvmeDriver {
                 // 3. Enable controller (`EN=1, MPS=0, IOSQES=6, IOCQES=4`) and wait `CSTS.RDY == 1`.
                 bar0.write32(REG_CC, CC_ENABLE_NVM)
                     .map_err(|_| DriverError::Hardware)?;
-                poll_csts_ready(&bar0, true)?;
+                poll_csts_ready(&bar0, true, ready_ticks)?;
 
                 let mut admin_q =
                     QueuePair::new(ADMIN_SQ_OFFSET, ADMIN_CQ_OFFSET, admin_sq_db, admin_cq_db);
@@ -539,8 +541,14 @@ impl NvmeDriver {
     }
 }
 
-fn poll_csts_ready(bar0: &MmioBar, expect_ready: bool) -> Result<(), DriverError> {
-    for _ in 0..CTRL_POLL_BUDGET {
+fn poll_csts_ready(
+    bar0: &MmioBar,
+    expect_ready: bool,
+    timeout_ticks: u64,
+) -> Result<(), DriverError> {
+    let deadline = sdk_runtime::clock().saturating_add(timeout_ticks.max(200));
+    let mut spins = 0usize;
+    loop {
         let csts = bar0.read32(REG_CSTS).map_err(|_| DriverError::Hardware)?;
         if csts & CSTS_CFS != 0 {
             return Err(DriverError::Hardware);
@@ -549,9 +557,12 @@ fn poll_csts_ready(bar0: &MmioBar, expect_ready: bool) -> Result<(), DriverError
         if is_ready == expect_ready {
             return Ok(());
         }
+        spins += 1;
+        if spins >= CTRL_POLL_BUDGET && sdk_runtime::clock() >= deadline {
+            return Err(DriverError::Hardware);
+        }
         core::hint::spin_loop();
     }
-    Err(DriverError::Hardware)
 }
 
 fn normal_shutdown(bar0: &MmioBar) -> Result<(), DriverError> {
@@ -572,7 +583,7 @@ fn disable_controller(bar0: &MmioBar) -> Result<(), DriverError> {
     let cc = bar0.read32(REG_CC).map_err(|_| DriverError::Hardware)?;
     bar0.write32(REG_CC, cc & !CC_EN)
         .map_err(|_| DriverError::Hardware)?;
-    poll_csts_ready(bar0, false)
+    poll_csts_ready(bar0, false, 200)
 }
 
 fn dma_copy_from(dma: &DmaBuffer, mut offset: usize, mut dst: &mut [u8]) -> Result<(), u64> {

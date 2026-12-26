@@ -1308,6 +1308,16 @@ pub(super) fn launch_hwdiag_app(
             ActionMask::READ,
             ConfirmationPolicy::None,
         ),
+        (
+            ResourceScope::Workspace(String::from("/mnt/usb")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/tmp")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ConfirmationPolicy::None,
+        ),
     ];
     let _ = spawn_launcher_elf(
         me,

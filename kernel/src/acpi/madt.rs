@@ -10,6 +10,7 @@ const RECORD_LOCAL_APIC: u8 = 0;
 const RECORD_IO_APIC: u8 = 1;
 const RECORD_ISO: u8 = 2;
 const RECORD_LAPIC_ADDR_OVERRIDE: u8 = 5;
+const RECORD_LOCAL_X2APIC: u8 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalApicEntry {
@@ -50,13 +51,43 @@ pub struct IsoEntry {
     pub flags: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalX2ApicEntry {
+    pub x2apic_id: u32,
+    pub flags: u32,
+    pub acpi_uid: u32,
+}
+
+impl LocalX2ApicEntry {
+    pub const fn enabled(self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub const fn online_capable(self) -> bool {
+        self.flags & 2 != 0
+    }
+
+    pub const fn usable(self) -> bool {
+        self.enabled() || self.online_capable()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Madt {
     pub lapic_address: u64,
     pub flags: u32,
     pub local_apics: Vec<LocalApicEntry>,
+    pub local_x2apics: Vec<LocalX2ApicEntry>,
     pub io_apics: Vec<IoApicEntry>,
     pub overrides: Vec<IsoEntry>,
+}
+
+impl Madt {
+    /// Total usable logical CPUs advertised across xAPIC (type 0) and x2APIC (type 9) records.
+    pub fn usable_cpu_count(&self) -> usize {
+        self.local_apics.iter().filter(|e| e.usable()).count()
+            + self.local_x2apics.iter().filter(|e| e.usable()).count()
+    }
 }
 
 /// Validates and parses an ACPI `MADT` (`"APIC"`) table.
@@ -78,6 +109,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, AcpiError> {
     ]));
     let flags = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
     let mut local_apics = Vec::new();
+    let mut local_x2apics = Vec::new();
     let mut io_apics = Vec::new();
     let mut overrides = Vec::new();
 
@@ -135,6 +167,16 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, AcpiError> {
                     record[11],
                 ]);
             }
+            RECORD_LOCAL_X2APIC => {
+                if record_len != 16 {
+                    return Err(AcpiError::MalformedRecord);
+                }
+                local_x2apics.push(LocalX2ApicEntry {
+                    x2apic_id: u32::from_le_bytes([record[4], record[5], record[6], record[7]]),
+                    flags: u32::from_le_bytes([record[8], record[9], record[10], record[11]]),
+                    acpi_uid: u32::from_le_bytes([record[12], record[13], record[14], record[15]]),
+                });
+            }
             _ => {}
         }
         offset += record_len;
@@ -144,7 +186,40 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, AcpiError> {
         lapic_address,
         flags,
         local_apics,
+        local_x2apics,
         io_apics,
         overrides,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn parses_madt_local_x2apic_type_9_records() {
+        let mut table = vec![0u8; MADT_HEADER_LEN];
+        table[0..4].copy_from_slice(b"APIC");
+        table[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        // Type 9: Local x2APIC (16 bytes), x2apic_id=0x104, flags=1 (enabled), uid=7
+        let mut rec = [0u8; 16];
+        rec[0] = RECORD_LOCAL_X2APIC;
+        rec[1] = 16;
+        rec[4..8].copy_from_slice(&0x104u32.to_le_bytes());
+        rec[8..12].copy_from_slice(&1u32.to_le_bytes());
+        rec[12..16].copy_from_slice(&7u32.to_le_bytes());
+        table.extend_from_slice(&rec);
+        let len = table.len() as u32;
+        table[4..8].copy_from_slice(&len.to_le_bytes());
+        let sum = table.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        table[9] = 0u8.wrapping_sub(sum);
+
+        let parsed = parse_madt(&table).unwrap();
+        assert_eq!(parsed.local_x2apics.len(), 1);
+        assert_eq!(parsed.local_x2apics[0].x2apic_id, 0x104);
+        assert_eq!(parsed.local_x2apics[0].acpi_uid, 7);
+        assert!(parsed.local_x2apics[0].usable());
+        assert_eq!(parsed.usable_cpu_count(), 1);
+    }
 }
