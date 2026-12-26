@@ -34,6 +34,7 @@ struct MockTabBus {
     js_responses: VecDeque<String>,
     js_submitted: Vec<String>,
     next_js_job_id: u64,
+    shell_config: Option<Value>,
     ticks: u64,
 }
 
@@ -60,6 +61,7 @@ impl MockTabBus {
             js_responses: VecDeque::new(),
             js_submitted: Vec::new(),
             next_js_job_id: 1,
+            shell_config: None,
             ticks: 100,
         }
     }
@@ -164,6 +166,18 @@ impl TabBus for MockTabBus {
                     payload: Value::Map(vec![(String::from("home"), Value::Str(home))]),
                     audit_seq: 1,
                 })
+            }
+            ("ui", "shell_config") => {
+                if let Some(cfg) = self.shell_config.clone() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: cfg,
+                        audit_seq: 1,
+                    })
+                } else {
+                    Err(RBusError::NotFound)
+                }
             }
             ("ui", "notify") => {
                 let title = req
@@ -1315,5 +1329,54 @@ fn m85_browser_v9_local_file_url_loads_relative_external_script_over_vfs() {
     assert!(bus.last_scene_cmds.iter().any(|c| {
         c.get("kind").and_then(Value::as_str) == Some("text")
             && c.get("text").and_then(Value::as_str) == Some("vfs-script-ok")
+    }));
+}
+
+#[test]
+fn m93_browser_chrome_adapts_to_dark_light_accent_and_emits_v5_vectors() {
+    use rustic_sdk::ui_kit::ThemePalette;
+
+    let html = "<html><head><title>Adaptive</title></head><body><h1>Hello</h1></body></html>";
+    let mut dark_bus = MockTabBus::new();
+    dark_bus
+        .pages
+        .insert(String::from("/t"), Value::Str(String::from(html)));
+    let cfg = TabConfig::parse("url=https://fixture.rustic.test:8443/t mode=once").unwrap();
+    execute(&cfg, &mut dark_bus).unwrap();
+
+    let dark_pal = ThemePalette::dark();
+    assert!(dark_bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+            && c.get("color").and_then(Value::as_u64) == Some(u64::from(dark_pal.bg_surface))
+    }));
+    assert!(
+        dark_bus
+            .last_scene_cmds
+            .iter()
+            .any(|c| c.get("kind").and_then(Value::as_str) == Some("icon"))
+    );
+    assert!(
+        dark_bus.last_scene_cmds.len() < 160,
+        "expected < 160 cmds, got {}",
+        dark_bus.last_scene_cmds.len()
+    );
+
+    let mut light_bus = MockTabBus::new();
+    light_bus
+        .pages
+        .insert(String::from("/t"), Value::Str(String::from(html)));
+    light_bus.shell_config = Some(Value::Map(vec![
+        (String::from("theme"), Value::Str(String::from("light"))),
+        (String::from("accent"), Value::Str(String::from("azure"))),
+    ]));
+    execute(&cfg, &mut light_bus).unwrap();
+    let light_pal = ThemePalette::for_theme(false, rustic_sdk::ui_kit::AccentKind::Azure);
+    assert!(light_bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+            && c.get("color").and_then(Value::as_u64) == Some(u64::from(light_pal.bg_sidebar))
+    }));
+    assert!(light_bus.last_scene_cmds.iter().any(|c| {
+        c.get("kind").and_then(Value::as_str) == Some("rounded_rect")
+            && c.get("color").and_then(Value::as_u64) == Some(u64::from(light_pal.accent))
     }));
 }

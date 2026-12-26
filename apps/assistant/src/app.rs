@@ -15,11 +15,12 @@ use alloc::vec::Vec;
 
 use rustic_net::SseDecoder;
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::ShellThemeSnapshot;
 use rustic_ui::{Rect, WindowChrome};
 
 use crate::client::{AssistantReply, EndpointSpec, ToolCall, parse_chat_response};
 use crate::providers::{AgentMessage, LlmProvider, StreamTurnAccumulator, encode_provider_request};
-use crate::render::{SceneSnapshot, render_copilot_scene, ui_req};
+use crate::render::{SceneSnapshot, render_copilot_scene, sync_copilot_theme, ui_req};
 use crate::tools::{MissionContext, execute_os_tool};
 
 const DEFAULT_WIN_X: u64 = 64;
@@ -41,6 +42,7 @@ pub const NODE_PROV_ANTHROPIC: u64 = 7;
 pub const NODE_PROV_GEMINI: u64 = 8;
 pub const NODE_PROV_OLLAMA: u64 = 9;
 pub const NODE_MISSION_BADGE: u64 = 10;
+pub const NODE_CLEAR: u64 = 11;
 
 /// Abstract `RBus` backend consumed by [`execute`].
 pub trait AssistantBus {
@@ -162,8 +164,10 @@ struct AssistantState {
     client_w: u32,
     client_h: u32,
     provider: LlmProvider,
+    model: String,
     prompt: String,
     transcript: Vec<String>,
+    scroll_offset: usize,
     history: Vec<AgentMessage>,
     mission: MissionContext,
     status_line: String,
@@ -172,6 +176,7 @@ struct AssistantState {
     prompts_sent: usize,
     approved_mutations: usize,
     streamed_chunks: usize,
+    theme: ShellThemeSnapshot,
 }
 
 impl AssistantState {
@@ -191,15 +196,17 @@ impl AssistantState {
             client_w,
             client_h,
             provider: config.provider,
+            model: config.model.clone(),
             prompt: String::from("Update /work/welcome.txt with M14 AI note"),
             transcript: vec![
                 intro,
                 String::from("SSE Copilot: edits stage in CoW Missions or Agent Guard."),
             ],
+            scroll_offset: 0,
             history: Vec::new(),
             mission: MissionContext::default(),
             status_line: format!(
-                "Ready [{}] — type prompt and click Ask AI",
+                "Ready [{}] — type prompt and click Send",
                 config.provider.label()
             ),
             snap_seq: 0,
@@ -207,6 +214,7 @@ impl AssistantState {
             prompts_sent: 0,
             approved_mutations: 0,
             streamed_chunks: 0,
+            theme: ShellThemeSnapshot::default(),
         }
     }
 
@@ -215,6 +223,14 @@ impl AssistantState {
             self.transcript.remove(0);
         }
         self.transcript.push(line);
+        self.scroll_offset = 0;
+    }
+
+    fn clear_chat(&mut self) {
+        self.transcript.clear();
+        self.history.clear();
+        self.scroll_offset = 0;
+        self.status_line = format!("Conversation cleared [{}]", self.provider.label());
     }
 
     fn update_streaming_line(&mut self, line_idx: Option<&mut usize>, text: &str) {
@@ -810,11 +826,14 @@ impl AssistantState {
             client_w: self.client_w,
             client_h: self.client_h,
             provider: self.provider,
+            model: &self.model,
             prompt: &self.prompt,
             transcript: &self.transcript,
+            scroll_offset: self.scroll_offset,
             mission_id: self.mission.mission_id,
             mission_badge: &badge,
             status_line: &self.status_line,
+            theme: &self.theme,
         })
     }
 }
@@ -868,10 +887,12 @@ pub fn execute(
             exit_code: 2,
         })?;
 
-    let mut state = AssistantState::new(client.w.max(240), client.h.max(180), config);
+    let mut state = AssistantState::new(client.w.max(280), client.h.max(220), config);
+    sync_copilot_theme(bus, &mut state.theme);
     push_scene(window_id, &state, bus)?;
 
     let mut events_handled = 0usize;
+    let mut idle_polls = 0u32;
     loop {
         if config.max_events > 0 && events_handled >= config.max_events {
             close_window(window_id, bus);
@@ -894,9 +915,17 @@ pub fn execute(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !has_event {
+            idle_polls = idle_polls.saturating_add(1);
+            if idle_polls >= 24 {
+                idle_polls = 0;
+                if sync_copilot_theme(bus, &mut state.theme) {
+                    let _ = push_scene(window_id, &state, bus);
+                }
+            }
             bus.sleep_briefly();
             continue;
         }
+        idle_polls = 0;
 
         events_handled += 1;
         let node_id = poll_resp
@@ -924,9 +953,23 @@ pub fn execute(
                 if let Some((w_s, h_s)) = arg.trim().split_once('x')
                     && let (Ok(nw), Ok(nh)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
                 {
-                    state.client_w = nw.max(240);
-                    state.client_h = nh.max(180);
+                    state.client_w = nw.max(280);
+                    state.client_h = nh.max(220);
                     let _ = push_scene(window_id, &state, bus);
+                }
+            }
+            "scroll" => {
+                if let Ok(delta) = arg.trim().parse::<i32>() {
+                    let max_off = state.transcript.len().saturating_sub(1);
+                    let prev = state.scroll_offset;
+                    if delta > 0 {
+                        state.scroll_offset = state.scroll_offset.saturating_add(1).min(max_off);
+                    } else if delta < 0 {
+                        state.scroll_offset = state.scroll_offset.saturating_sub(1);
+                    }
+                    if state.scroll_offset != prev {
+                        let _ = push_scene(window_id, &state, bus);
+                    }
                 }
             }
             "set_value" if node_id == NODE_PROMPT_INPUT => {
@@ -961,6 +1004,7 @@ pub fn execute(
                         state.provider = LlmProvider::Ollama;
                         state.status_line = String::from("Provider switched: Ollama NDJSON");
                     }
+                    NODE_CLEAR => state.clear_chat(),
                     _ => {}
                 }
                 let _ = push_scene(window_id, &state, bus);

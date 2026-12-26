@@ -7,6 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, RBusError, Value};
+use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 
 use super::diff::{ActiveDiffView, MissionItem};
 use super::{
@@ -85,6 +86,7 @@ pub(super) struct GuardState {
     pub(super) diff_summary: String,
     pub(super) status_line: String,
     pub(super) decisions: usize,
+    pub(super) theme: ShellThemeSnapshot,
 }
 
 impl GuardState {
@@ -108,6 +110,55 @@ impl GuardState {
             ),
             status_line: String::from("Monitoring ADR-0002 approvals & CoW missions"),
             decisions: 0,
+            theme: ShellThemeSnapshot::default(),
+        }
+    }
+
+    pub(super) fn sync_theme(&mut self, bus: &mut impl GuardBus) -> bool {
+        let mut next = ShellThemeSnapshot::default();
+        let mut got_theme_from_shell = false;
+        if let Ok(resp) = bus.call(&query_shell_config_request())
+            && resp.status.is_ok()
+        {
+            got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some();
+            next = parse_shell_config(&resp.payload);
+        }
+        if !got_theme_from_shell
+            && let Ok(resp) = bus.call(&CallRequest {
+                service: String::from("ui"),
+                action: String::from("theme"),
+                resource: String::from("service:ui"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            })
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !t.eq_ignore_ascii_case("light");
+            got_theme_from_shell = true;
+        }
+        if !got_theme_from_shell
+            && let Ok(resp) = bus.call(&CallRequest {
+                service: String::from("session"),
+                action: String::from("status"),
+                resource: String::from("service:session"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            })
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !t.eq_ignore_ascii_case("light");
+        }
+        if next != self.theme {
+            self.theme = next;
+            true
+        } else {
+            false
         }
     }
 

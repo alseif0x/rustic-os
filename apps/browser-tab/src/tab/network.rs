@@ -7,6 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 use rustic_web::{
     ClickOutcome, FormSubmission, HttpMethod, JsFetchHandler, WebPage, parse_url, resolve_url,
 };
@@ -583,6 +584,7 @@ pub(super) struct BrowserWindow {
     pub(super) downloads: Vec<DownloadEntry>,
     pub(super) home_dir: Option<String>,
     pub(super) origin_storage: OriginStorageStore,
+    pub(super) theme: ShellThemeSnapshot,
 }
 
 impl BrowserWindow {
@@ -602,6 +604,55 @@ impl BrowserWindow {
             downloads,
             home_dir,
             origin_storage,
+            theme: ShellThemeSnapshot::default(),
+        }
+    }
+
+    pub(super) fn sync_theme(&mut self, bus: &mut impl TabBus) -> bool {
+        let mut next = ShellThemeSnapshot::default();
+        let mut got_theme_from_shell = false;
+        if let Ok(resp) = bus.call(&query_shell_config_request())
+            && resp.status.is_ok()
+        {
+            got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some();
+            next = parse_shell_config(&resp.payload);
+        }
+        if !got_theme_from_shell
+            && let Ok(resp) = bus.call(&CallRequest {
+                service: String::from("ui"),
+                action: String::from("theme"),
+                resource: String::from("service:ui"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            })
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !t.eq_ignore_ascii_case("light");
+            got_theme_from_shell = true;
+        }
+        if !got_theme_from_shell
+            && let Ok(resp) = bus.call(&CallRequest {
+                service: String::from("session"),
+                action: String::from("status"),
+                resource: String::from("service:session"),
+                args: Vec::new(),
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            })
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            next.dark = !t.eq_ignore_ascii_case("light");
+        }
+        if next != self.theme {
+            self.theme = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -679,6 +730,7 @@ pub(super) fn push_scene(
 ) -> Result<u64, TabFailure> {
     let session = browser.current();
     let titles = browser.tab_titles();
+    let pal = browser.theme.palette();
     let (nodes, cmds) = encode_browser_scene_v6(
         &session.page,
         &titles,
@@ -693,6 +745,7 @@ pub(super) fn push_scene(
         session.client_w,
         session.client_h,
         session.scroll_y,
+        &pal,
     );
     let req = CallRequest {
         service: String::from("ui"),

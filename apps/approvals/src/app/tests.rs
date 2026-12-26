@@ -17,6 +17,8 @@ struct MockGuardBus {
     mission_state: &'static str,
     decided: Vec<(u64, &'static str)>,
     last_scene_nodes: Vec<Value>,
+    last_scene_cmds: Vec<Value>,
+    shell_config: Option<Value>,
 }
 
 impl MockGuardBus {
@@ -27,6 +29,8 @@ impl MockGuardBus {
             mission_state: "open",
             decided: Vec::new(),
             last_scene_nodes: Vec::new(),
+            last_scene_cmds: Vec::new(),
+            shell_config: None,
         }
     }
 }
@@ -34,6 +38,18 @@ impl MockGuardBus {
 impl GuardBus for MockGuardBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
         match (req.service.as_str(), req.action.as_str()) {
+            ("ui", "shell_config") => {
+                if let Some(cfg) = self.shell_config.clone() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: cfg,
+                        audit_seq: 1,
+                    })
+                } else {
+                    Err(RBusError::NotFound)
+                }
+            }
             ("ui", "open") => Ok(CallResponse {
                 status: Ok(()),
                 new_version: None,
@@ -43,6 +59,9 @@ impl GuardBus for MockGuardBus {
             ("ui", "set_scene") => {
                 if let Some(nodes) = req.arg("nodes").and_then(Value::as_list) {
                     self.last_scene_nodes = nodes.to_vec();
+                }
+                if let Some(cmds) = req.arg("cmds").and_then(Value::as_list) {
+                    self.last_scene_cmds = cmds.to_vec();
                 }
                 Ok(CallResponse {
                     status: Ok(()),
@@ -452,5 +471,40 @@ fn guard_app_missions_tab_inspects_side_by_side_diff_merges_and_rolls_back() {
     assert!(
         diff_label.contains("/work/notes.txt"),
         "expected switched file in diff_view_summary, got: {diff_label}"
+    );
+}
+
+#[test]
+fn guard_syncs_light_theme_adapts_diff_colors_resizes_and_stays_under_cmd_budget() {
+    use rustic_sdk::ui_kit::ThemePalette;
+
+    let mut bus = MockGuardBus::new([
+        (NODE_TAB_MISSIONS, "click", ""),
+        (NODE_MISSION_DIFF_BASE, "click", ""),
+        (0, "resize", "480x360"),
+        (0, "resize", "1920x1080"),
+        (0, "close", ""),
+    ]);
+    bus.shell_config = Some(Value::Map(vec![
+        (String::from("theme"), Value::Str(String::from("light"))),
+        (String::from("accent"), Value::Str(String::from("emerald"))),
+    ]));
+    let cfg = GuardConfig::parse("").unwrap();
+    execute(&cfg, &mut bus).unwrap();
+
+    assert!(
+        bus.last_scene_cmds.len() < 160,
+        "expected < 160 cmds, got {}",
+        bus.last_scene_cmds.len()
+    );
+    assert_eq!(
+        bus.last_scene_cmds[0].get("color").and_then(Value::as_u64),
+        Some(u64::from(ThemePalette::light().bg_window))
+    );
+    let (_, _, light_add_bg, _) = super::diff::diff_line_colors(&ThemePalette::light());
+    assert!(
+        bus.last_scene_cmds
+            .iter()
+            .any(|c| { c.get("color").and_then(Value::as_u64) == Some(u64::from(light_add_bg)) })
     );
 }

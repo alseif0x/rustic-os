@@ -5,6 +5,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use rustic_sdk::ui_kit::icon;
+
 use super::{
     BADGE_AUDIO_COLOR, BADGE_BIN_COLOR, BADGE_CODE_COLOR, BADGE_DIR_COLOR, BADGE_IMG_COLOR,
     BADGE_PKG_COLOR, DirRow,
@@ -81,6 +83,42 @@ pub(super) fn file_badge_color(entry: &DirRow) -> u32 {
         BADGE_CODE_COLOR
     } else {
         BADGE_BIN_COLOR
+    }
+}
+
+pub(super) fn file_icon_id(entry: &DirRow) -> u16 {
+    if entry.is_dir {
+        return icon::FOLDER;
+    }
+    let ext = entry.name.rsplit('.').next().unwrap_or("");
+    if is_tar_gz_path(&entry.name)
+        || ext.eq_ignore_ascii_case("wasm")
+        || ext.eq_ignore_ascii_case("rpkg")
+    {
+        icon::PACKAGE
+    } else if ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("ppm")
+        || ext.eq_ignore_ascii_case("svg")
+        || ext.eq_ignore_ascii_case("wav")
+    {
+        icon::VIEWER
+    } else if ext.eq_ignore_ascii_case("rs")
+        || ext.eq_ignore_ascii_case("c")
+        || ext.eq_ignore_ascii_case("h")
+        || ext.eq_ignore_ascii_case("py")
+        || ext.eq_ignore_ascii_case("js")
+        || ext.eq_ignore_ascii_case("json")
+        || ext.eq_ignore_ascii_case("toml")
+        || ext.eq_ignore_ascii_case("html")
+        || ext.eq_ignore_ascii_case("css")
+        || ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("cfg")
+    {
+        icon::CODE
+    } else {
+        icon::FILE
     }
 }
 

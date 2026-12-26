@@ -64,23 +64,6 @@ pub(super) const MAX_VISIBLE_SUBJECTS: usize = 4;
 pub(super) const MAX_VISIBLE_AUDIT: usize = 7;
 pub(super) const MAX_VISIBLE_FW: usize = 8;
 
-pub(super) const TAB_INACTIVE_BG: u32 = 0xFF33_4155;
-pub(super) const WARN_TEXT: u32 = 0xFFF5_9E0B;
-pub(super) const DENIED_TEXT: u32 = 0xFFF8_7171;
-pub(super) const ALLOWED_TEXT: u32 = 0xFF4A_DE80;
-pub(super) const CYAN_TEXT: u32 = 0xFF38_BDF8;
-
-pub(super) const BG_COLOR: u32 = 0xFF14_1923;
-pub(super) const HEADER_BG: u32 = 0xFF1F_2937;
-pub(super) const ROW_BG: u32 = 0xFF1C_2433;
-pub(super) const BORDER_COLOR: u32 = 0xFF37_4151;
-pub(super) const TEXT_PRIMARY: u32 = 0xFFF3_F4F6;
-pub(super) const TEXT_MUTED: u32 = 0xFF9C_A3AF;
-pub(super) const APPROVE_BG: u32 = 0xFF15_803D;
-pub(super) const DENY_BG: u32 = 0xFFB9_1C1C;
-pub(super) const REFRESH_BG: u32 = 0xFF25_63EB;
-pub(super) const STATUS_BG: u32 = 0xFF0F_172A;
-
 /// Abstract `RBus` backend consumed by [`execute`].
 pub trait GuardBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
@@ -204,7 +187,8 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             exit_code: 2,
         })?;
 
-    let mut state = GuardState::new(client.w.max(120), client.h.max(80));
+    let mut state = GuardState::new(client.w.max(320), client.h.max(240));
+    state.sync_theme(bus);
     state.refresh(bus);
     push_scene(window_id, &state, bus)?;
 
@@ -241,8 +225,10 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 let prev_subjects = state.subjects.clone();
                 let prev_audit = state.audit_rows.clone();
                 let prev_fw = state.fw_rows.clone();
+                let theme_changed = state.sync_theme(bus);
                 state.refresh(bus);
-                if (state.items != prev_items
+                if (theme_changed
+                    || state.items != prev_items
                     || state.branches != prev_branches
                     || state.missions != prev_missions
                     || state.snapshots != prev_snaps
@@ -284,8 +270,8 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 if let Some((w_s, h_s)) = arg.trim().split_once('x')
                     && let (Ok(nw), Ok(nh)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
                 {
-                    state.client_w = nw.max(120);
-                    state.client_h = nh.max(80);
+                    state.client_w = nw.max(320);
+                    state.client_h = nh.max(240);
                     let _ = push_scene(window_id, &state, bus);
                 }
             }
@@ -318,6 +304,7 @@ fn handle_click(state: &mut GuardState, node_id: u64, bus: &mut impl GuardBus) {
         state.tab = GuardTab::Firewall;
         state.refresh(bus);
     } else if node_id == NODE_REFRESH {
+        state.sync_theme(bus);
         state.refresh(bus);
     } else if node_id == NODE_DIFF_PREV_FILE {
         state.step_diff_file(-1);
@@ -469,59 +456,4 @@ pub(super) fn ui_req(action: &str, args: Vec<(String, Value)>) -> CallRequest {
         idempotency_key: None,
         confirmed: false,
     }
-}
-
-pub(super) fn cmd_rect(kind: &str, x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from(kind))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
-}
-
-pub(super) fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(u64::from(color))),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
-pub(super) fn make_node(
-    id: u64,
-    role: &str,
-    name: &str,
-    text: &str,
-    bounds: (u64, u64, u64, u64),
-    actions: &[&str],
-    children: Vec<Value>,
-) -> Value {
-    Value::Map(vec![
-        (String::from("id"), Value::U64(id)),
-        (String::from("role"), Value::Str(String::from(role))),
-        (String::from("name"), Value::Str(String::from(name))),
-        (String::from("text"), Value::Str(String::from(text))),
-        (String::from("value"), Value::Str(String::new())),
-        (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(false)),
-        (String::from("x"), Value::U64(bounds.0)),
-        (String::from("y"), Value::U64(bounds.1)),
-        (String::from("w"), Value::U64(bounds.2)),
-        (String::from("h"), Value::U64(bounds.3)),
-        (
-            String::from("actions"),
-            Value::List(
-                actions
-                    .iter()
-                    .map(|&a| Value::Str(String::from(a)))
-                    .collect(),
-            ),
-        ),
-        (String::from("children"), Value::List(children)),
-    ])
 }
