@@ -61,7 +61,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
         reg.list_services(),
         vec![
             "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
-            "llm", "workflow", "keyring", "session", "sys", "pty", "js", "mission"
+            "llm", "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai"
         ]
     );
 
@@ -220,6 +220,10 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "capture_stop",
         ]
     );
+
+    let ai = reg.describe("ai").unwrap();
+    let ai_actions: Vec<&str> = ai.actions.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(ai_actions, vec!["info", "infer", "plan_mission"]);
 }
 
 #[test]

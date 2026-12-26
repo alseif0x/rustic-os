@@ -32,7 +32,12 @@ use crate::protocol::{
     negotiate_features_with_virgl, notify_doorbell_offset, select_queue_size,
     validate_mode_dimensions,
 };
-use crate::virgl::{encode_ctx_create, encode_ctx_destroy, encode_submit_3d};
+use crate::virgl::{
+    CapsetInfo, PIPE_BIND_RENDER_TARGET, PIPE_BIND_SAMPLER_VIEW, PIPE_TEXTURE_2D, ResourceCreate3d,
+    decode_capset_info, encode_ctx_attach_resource, encode_ctx_create, encode_ctx_destroy,
+    encode_ctx_detach_resource, encode_get_capset_info, encode_resource_create_3d,
+    encode_submit_3d,
+};
 
 const RESET_POLL_BUDGET: usize = 500_000;
 const CMD_SPIN_BUDGET: usize = 300_000;
@@ -67,6 +72,8 @@ pub struct VirtioGpuDriver {
     backing: Vec<BackingChunk>,
     active_resource_id: u32,
     virgl_ctx_id: Option<u32>,
+    virgl_render_res_id: Option<u32>,
+    virgl_capset: Option<CapsetInfo>,
     info: DisplayInfo,
     flushes: u64,
     submits_3d: u64,
@@ -291,6 +298,8 @@ impl VirtioGpuDriver {
             backing: Vec::new(),
             active_resource_id: 0,
             virgl_ctx_id: None,
+            virgl_render_res_id: None,
+            virgl_capset: None,
             info: DisplayInfo {
                 width: 0,
                 height: 0,
@@ -320,6 +329,15 @@ impl VirtioGpuDriver {
         let (width, height, scanout_count) =
             decode_display_info(&resp).map_err(|_| DriverError::Protocol)?;
         self.info.scanout_count = scanout_count;
+        if self.info.virgl_enabled {
+            let mut cap_resp = [0u8; 40];
+            if self
+                .send_ctrl(&encode_get_capset_info(0), &mut cap_resp)
+                .is_ok()
+            {
+                self.virgl_capset = decode_capset_info(&cap_resp).ok();
+            }
+        }
         self.activate_scanout_mode(width, height)
             .map_err(|_| DriverError::Hardware)?;
         Ok(())
@@ -428,6 +446,9 @@ impl VirtioGpuDriver {
     }
 
     /// Submits a validated Gallium VirGL 3D command stream via `VIRTIO_GPU_CMD_SUBMIT_3D`.
+    ///
+    /// Returns `Err(STATUS_UNSUPPORTED)` cleanly when QEMU/hardware did not offer
+    /// `VIRTIO_GPU_F_VIRGL` (standard 2D `virtio-gpu-pci` mode).
     pub fn submit_3d(&mut self, ctx_id: u32, cmd_stream: &[u8]) -> Result<u64, u64> {
         if !self.info.virgl_enabled {
             return Err(STATUS_UNSUPPORTED);
@@ -435,24 +456,62 @@ impl VirtioGpuDriver {
         if ctx_id == 0 {
             return Err(STATUS_INVALID);
         }
+        let submit_cmd = encode_submit_3d(ctx_id, cmd_stream).map_err(|_| STATUS_INVALID)?;
         let mut ack = [0u8; CTRL_HDR_BYTES];
         if self.virgl_ctx_id != Some(ctx_id) {
-            if let Some(prev) = self.virgl_ctx_id.take() {
-                let _ = self.send_ctrl(&encode_ctx_destroy(prev), &mut ack);
-            }
+            self.teardown_virgl_context();
             self.send_ctrl(&encode_ctx_create(ctx_id, "rustic-virgl"), &mut ack)?;
             if decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA {
                 return Err(STATUS_IO);
             }
             self.virgl_ctx_id = Some(ctx_id);
+            let render_res_id = 0x1000u32.saturating_add(ctx_id);
+            let spec = ResourceCreate3d {
+                resource_id: render_res_id,
+                target: PIPE_TEXTURE_2D,
+                format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+                bind: PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+                width: self.info.width.max(360),
+                height: self.info.height.max(240),
+                depth: 1,
+                array_size: 1,
+                last_level: 0,
+                nr_samples: 0,
+                flags: 0,
+            };
+            if self
+                .send_ctrl(&encode_resource_create_3d(spec), &mut ack)
+                .is_ok()
+                && decode_resp_type(&ack).is_ok_and(|t| t == VIRTIO_GPU_RESP_OK_NODATA)
+            {
+                if self
+                    .send_ctrl(&encode_ctx_attach_resource(ctx_id, render_res_id), &mut ack)
+                    .is_ok()
+                    && decode_resp_type(&ack).is_ok_and(|t| t == VIRTIO_GPU_RESP_OK_NODATA)
+                {
+                    self.virgl_render_res_id = Some(render_res_id);
+                } else {
+                    let _ = self.send_ctrl(&encode_resource_unref(render_res_id), &mut ack);
+                }
+            }
         }
-        let submit_cmd = encode_submit_3d(ctx_id, cmd_stream).map_err(|_| STATUS_INVALID)?;
         self.send_ctrl(&submit_cmd, &mut ack)?;
         if decode_resp_type(&ack).map_err(|_| STATUS_IO)? != VIRTIO_GPU_RESP_OK_NODATA {
             return Err(STATUS_IO);
         }
         self.submits_3d = self.submits_3d.saturating_add(1);
         Ok(self.submits_3d)
+    }
+
+    fn teardown_virgl_context(&mut self) {
+        let mut ack = [0u8; CTRL_HDR_BYTES];
+        if let Some(ctx) = self.virgl_ctx_id.take() {
+            if let Some(res_id) = self.virgl_render_res_id.take() {
+                let _ = self.send_ctrl(&encode_ctx_detach_resource(ctx, res_id), &mut ack);
+                let _ = self.send_ctrl(&encode_resource_unref(res_id), &mut ack);
+            }
+            let _ = self.send_ctrl(&encode_ctx_destroy(ctx), &mut ack);
+        }
     }
 
     pub const fn info(&self) -> DisplayInfo {
@@ -598,10 +657,7 @@ impl VirtioGpuDriver {
     }
 
     pub fn shutdown(mut self) {
-        if let Some(ctx) = self.virgl_ctx_id.take() {
-            let mut ack = [0u8; CTRL_HDR_BYTES];
-            let _ = self.send_ctrl(&encode_ctx_destroy(ctx), &mut ack);
-        }
+        self.teardown_virgl_context();
         if self.active_resource_id != 0 {
             let mut ack = [0u8; CTRL_HDR_BYTES];
             let empty = Rect {

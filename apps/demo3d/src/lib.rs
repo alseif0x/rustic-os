@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Interactive Ring-3 3D Demo (`/bin/demo3d.elf`, `M85`) exercising `VirGL` 3D command
+//! encoding with shaded software 3D fallback over zero-copy shared-VMO surfaces.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod app;
+pub mod renderer;
+pub mod virgl_cmd;
+
+use alloc::string::String;
+
+/// Decodes UTF-8 space-separated invocation arguments from the bootstrap argument VMO.
+pub fn decode_arg_vmo(vmo_bytes: &[u8], arg_len: u64) -> Option<String> {
+    let len = usize::try_from(arg_len).ok()?;
+    if len == 0 || len > vmo_bytes.len() {
+        return None;
+    }
+    let raw = core::str::from_utf8(&vmo_bytes[..len]).ok()?.trim();
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(String::from(raw))
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod guest {
+    use alloc::string::String;
+    use rustic_sdk::{
+        rbus::{CallRequest, CallResponse, RBusClient, RBusError},
+        runtime, thread,
+        vmo::Vmo,
+    };
+
+    use super::decode_arg_vmo;
+    use crate::app::{Demo3dBus, Demo3dConfig, execute};
+
+    struct GuestDemo3dBus {
+        client: RBusClient,
+    }
+
+    impl Demo3dBus for GuestDemo3dBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            self.client.call(req)
+        }
+
+        fn sleep_briefly(&mut self) {
+            let ep = self.client.endpoint_token();
+            if ep != 0 {
+                let _ = runtime::wait_set(&[ep], 4);
+            } else {
+                thread::yield_now();
+            }
+        }
+    }
+
+    pub fn run(rbus_ep: u64, arg_vmo_handle: u64, arg_len: u64) -> u64 {
+        let raw_args = if arg_vmo_handle != 0 {
+            let vmo = Vmo::from_handle(arg_vmo_handle);
+            let decoded = if arg_len == 0 {
+                String::new()
+            } else {
+                match vmo.map(false) {
+                    Ok(mapping) => {
+                        let s = decode_arg_vmo(mapping.as_slice(), arg_len).unwrap_or_default();
+                        let _ = mapping.unmap();
+                        s
+                    }
+                    Err(_) => String::new(),
+                }
+            };
+            let _ = vmo.close();
+            decoded
+        } else {
+            String::new()
+        };
+
+        if rbus_ep == 0 {
+            return 1;
+        }
+        let Ok(client) = RBusClient::connect(rbus_ep) else {
+            return 2;
+        };
+        let cfg = Demo3dConfig::parse(&raw_args);
+        let mut bus = GuestDemo3dBus { client };
+        match execute(&mut bus, &cfg) {
+            Ok(_) => 0,
+            Err(_) => 3,
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use guest::run;

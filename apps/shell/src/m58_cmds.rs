@@ -630,6 +630,34 @@ pub(crate) fn cmd_hwdiag(
     )
 }
 
+/// Launches the standalone Ring-3 3D Demo app (`/bin/demo3d.elf`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_demo3d(
+    cwd: &str,
+    args: &[String],
+    jobs: &mut JobTable,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    launch_scoped_gui_app(
+        "demo3d",
+        "/bin/demo3d.elf",
+        cwd,
+        args,
+        &[(
+            ResourceScope::service("ui").expect("ui"),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+        )],
+        jobs,
+        sup,
+        vfs,
+        rbus,
+        out,
+    )
+}
+
 pub(crate) fn write_help(out: &mut Vec<u8>) {
     let text = concat!(
         "Commands:\n",
@@ -675,6 +703,8 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  store [elf] [bg=1]           Launch native Ring-3 Graphical App Store & A/B Updater\n",
         "  editor [elf] [bg=1] [path=]  Launch native Ring-3 Graphical Text Editor\n",
         "  hwdiag [elf] [bg=1]          Launch native Ring-3 Hardware Diagnostics GUI app\n",
+        "  demo3d [elf] [bg=1]          Launch native Ring-3 VirGL / SW-3D Cube Demo app\n",
+        "  ai <info|infer|plan> [...]   Run offline quantized Q8 on-device AI inference\n",
         "  date                         Show UTC date/time from hardware CMOS RTC\n",
         "  whoami / passwd              Show active user or update KDF password in /etc/shadow.cfg\n",
         "  useradd / userdel / sudo     Manage admin/standard users and elevated commands\n",

@@ -17,6 +17,7 @@ members = [
     "crates/ui",
     "crates/web",
     "crates/wasm",
+    "crates/ai-local",
     "apps/sdk-probe",
     "apps/supervisor",
     "apps/shell",
@@ -66,6 +67,7 @@ members = [
     "apps/ld-rustic",
     "apps/std-smoke",
     "apps/linux-compat",
+    "apps/demo3d",
     "tools/xtask",
     "tools/mkfs",
 ]

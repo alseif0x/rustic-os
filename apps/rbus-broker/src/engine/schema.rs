@@ -1350,6 +1350,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     register_pty_schema(&mut registry);
     register_js_schema(&mut registry);
     register_mission_schema(&mut registry);
+    registry.register(super::local_ai_ops::ai_service_desc());
 
     registry
 }

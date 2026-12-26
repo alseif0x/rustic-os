@@ -87,6 +87,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-ai-local"
+version = "3.0.0"
+
+[[package]]
 name = "rustic-approvals"
 version = "3.0.0"
 dependencies = [
@@ -126,6 +130,13 @@ name = "rustic-crypto"
 version = "3.0.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "rustic-demo3d"
+version = "3.0.0"
+dependencies = [
+ "rustic-sdk",
 ]
 
 [[package]]
@@ -349,6 +360,7 @@ version = "3.0.0"
 name = "rustic-rbus-broker"
 version = "3.0.0"
 dependencies = [
+ "rustic-ai-local",
  "rustic-crypto",
  "rustic-net",
  "rustic-pkg",

@@ -6,12 +6,16 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::canvas2d::canvas_node_src;
 use crate::css::{
     AlignItems, ComputedStyle, DisplayMode, Edges, FlexDirection, GridTrack, JustifyContent, Rgba,
-    StyleSheet, compute_style,
+    StyleSheet,
 };
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::image::DecodedImage;
+use crate::layout_v9::{
+    NodeSpan, PositionMode, compute_style_v9, finalize_layout_v9, shift_draw_cmd,
+};
 use crate::svg::svg_node_src;
 use crate::typography::{
     collapse_inline_text, collect_table_cells, effective_block_text_scale, list_item_marker,
@@ -128,6 +132,7 @@ pub fn compute_layout(
             display_list: Vec::new(),
             content_height: 0,
         },
+        v9_spans: Vec::new(),
     };
 
     // Reserve viewport background fill at index 0.
@@ -155,6 +160,14 @@ pub fn compute_layout(
         inline.flush(&mut cursor_y);
     }
 
+    finalize_layout_v9(
+        dom,
+        sheet,
+        &ctx.v9_spans,
+        &mut ctx.result,
+        ctx.viewport_w,
+        viewport_h,
+    );
     ctx.result.content_height = ctx.result.content_height.max(cursor_y.max(0) as u32);
     let bg_h = ctx.result.content_height.max(viewport_h);
     if let Some(DrawCmd::FillRect { h, .. }) = ctx.result.display_list.get_mut(0) {
@@ -215,9 +228,22 @@ struct LayoutCtx<'a> {
     viewport_w: u32,
     viewport_h: u32,
     result: LayoutResult,
+    v9_spans: Vec<NodeSpan>,
 }
 
 impl<'a> LayoutCtx<'a> {
+    fn style_of(&self, id: NodeId, color: Rgba, avail_w: u32) -> ComputedStyle {
+        compute_style_v9(
+            self.dom,
+            id,
+            self.sheet,
+            color,
+            avail_w,
+            self.viewport_w,
+            self.viewport_h,
+        )
+    }
+
     fn layout_child_in_flow(
         &mut self,
         node_id: NodeId,
@@ -268,16 +294,20 @@ impl<'a> LayoutCtx<'a> {
                     return;
                 }
 
-                let style = compute_style(self.dom, node_id, self.sheet, parent_color);
+                let style = self.style_of(node_id, parent_color, avail_w);
                 if style.display == DisplayMode::None {
                     return;
                 }
-
+                let (box_start, cmd_start) =
+                    (self.result.boxes.len(), self.result.display_list.len());
                 if style.display == DisplayMode::Inline {
                     self.layout_inline_element(node_id, &style, inline);
                 } else {
-                    inline.flush(block_y);
-                    let next_y = self.layout_block_element(
+                    let o = matches!(style.position, PositionMode::Absolute | PositionMode::Fixed);
+                    if !o {
+                        inline.flush(block_y);
+                    }
+                    let ny = self.layout_block_element(
                         node_id,
                         &el.tag,
                         &style,
@@ -285,9 +315,18 @@ impl<'a> LayoutCtx<'a> {
                         *block_y,
                         avail_w,
                     );
-                    *block_y = next_y;
-                    inline.sync_to_block(*block_y);
+                    if !o {
+                        *block_y = ny;
+                        inline.sync_to_block(*block_y);
+                    }
                 }
+                self.v9_spans.push(NodeSpan {
+                    node_id,
+                    box_start,
+                    box_end: self.result.boxes.len(),
+                    cmd_start,
+                    cmd_end: self.result.display_list.len(),
+                });
             }
         }
     }
@@ -366,7 +405,7 @@ impl<'a> LayoutCtx<'a> {
                         inline.x = inline.left_x;
                         inline.has_content = false;
                     } else {
-                        let child_style = compute_style(self.dom, child, self.sheet, style.color);
+                        let child_style = self.style_of(child, style.color, inline.avail_w);
                         if child_style.display != DisplayMode::None {
                             self.layout_inline_element(child, &child_style, inline);
                         }
@@ -421,7 +460,16 @@ impl<'a> LayoutCtx<'a> {
     ) -> i32 {
         match tag {
             "img" => self.layout_img(node_id, style, container_x, cursor_y),
-            "svg" => self.layout_svg(node_id, style, container_x, cursor_y),
+            "svg" => {
+                self.layout_raster(node_id, style, container_x, cursor_y, svg_node_src(node_id))
+            }
+            "canvas" => self.layout_raster(
+                node_id,
+                style,
+                container_x,
+                cursor_y,
+                canvas_node_src(node_id),
+            ),
             "hr" => self.layout_hr(node_id, style, container_x, cursor_y, avail_w),
             "button" => self.layout_button(node_id, style, container_x, cursor_y, avail_w),
             "input" | "textarea" => {
@@ -440,14 +488,14 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    fn layout_svg(
+    fn layout_raster(
         &mut self,
         node_id: NodeId,
         style: &ComputedStyle,
         container_x: i32,
         cursor_y: i32,
+        src: String,
     ) -> i32 {
-        let src = svg_node_src(node_id);
         let decoded = self.images.get(&src);
         let svg_w = style
             .width
@@ -579,7 +627,7 @@ impl<'a> LayoutCtx<'a> {
                 };
                 match &child.kind {
                     NodeKind::Element(_) => {
-                        let cstyle = compute_style(self.dom, child_id, self.sheet, style.color);
+                        let cstyle = self.style_of(child_id, style.color, inner_w);
                         if cstyle.display != DisplayMode::None {
                             flex_items.push(child_id);
                         }
@@ -600,7 +648,8 @@ impl<'a> LayoutCtx<'a> {
             0
         };
 
-        let mut fragments: Vec<(LayoutResult, u32, u32)> = Vec::with_capacity(item_count);
+        let mut fragments: Vec<(LayoutResult, Vec<NodeSpan>, u32, u32)> =
+            Vec::with_capacity(item_count);
         for &child_id in &flex_items {
             let item_avail_w = match style.flex_direction {
                 FlexDirection::Row => {
@@ -610,7 +659,7 @@ impl<'a> LayoutCtx<'a> {
                         .unwrap_or(inner_w)
                         .max(CHAR_WIDTH);
                     if let Some(NodeKind::Element(_)) = self.dom.get(child_id).map(|n| &n.kind) {
-                        let cs = compute_style(self.dom, child_id, self.sheet, style.color);
+                        let cs = self.style_of(child_id, style.color, inner_w);
                         cs.width.unwrap_or(per_slot).min(inner_w)
                     } else {
                         per_slot
@@ -628,6 +677,7 @@ impl<'a> LayoutCtx<'a> {
                 viewport_w: item_avail_w,
                 viewport_h: self.viewport_h,
                 result: LayoutResult::default(),
+                v9_spans: Vec::new(),
             };
             let mut sub_y = 0i32;
             let mut sub_inline = InlineCursor::new(0, 0, item_avail_w);
@@ -647,16 +697,16 @@ impl<'a> LayoutCtx<'a> {
                 .first()
                 .map(|b| (b.x.max(0) as u32).saturating_add(b.w))
                 .unwrap_or(item_avail_w);
-            fragments.push((sub.result, frag_w, frag_h));
+            fragments.push((sub.result, sub.v9_spans, frag_w, frag_h));
         }
 
         let content_h = match style.flex_direction {
             FlexDirection::Row => {
                 let sum_w: u32 = fragments
                     .iter()
-                    .map(|(_, w, _)| *w)
+                    .map(|(_, _, w, _)| *w)
                     .fold(0u32, u32::saturating_add);
-                let row_h = fragments.iter().map(|(_, _, h)| *h).max().unwrap_or(0);
+                let row_h = fragments.iter().map(|(_, _, _, h)| *h).max().unwrap_or(0);
                 let total_used = sum_w.saturating_add(total_gaps);
                 let free_w = inner_w.saturating_sub(total_used);
 
@@ -673,20 +723,20 @@ impl<'a> LayoutCtx<'a> {
                     }
                 };
 
-                for (frag, fw, fh) in fragments {
+                for (frag, spans, fw, fh) in fragments {
                     let dy = match style.align_items {
                         AlignItems::Stretch | AlignItems::FlexStart => inner_y,
                         AlignItems::Center => inner_y + (row_h.saturating_sub(fh) / 2) as i32,
                         AlignItems::FlexEnd => inner_y + row_h.saturating_sub(fh) as i32,
                     };
-                    self.append_shifted_fragment(frag, cur_x, dy);
+                    self.append_shifted_fragment(frag, spans, cur_x, dy);
                     cur_x += fw as i32 + step_gap as i32;
                 }
                 row_h
             }
             FlexDirection::Column => {
                 let mut cur_y = inner_y;
-                for (idx, (frag, fw, fh)) in fragments.into_iter().enumerate() {
+                for (idx, (frag, spans, fw, fh)) in fragments.into_iter().enumerate() {
                     if idx > 0 {
                         cur_y += gap as i32;
                     }
@@ -695,7 +745,7 @@ impl<'a> LayoutCtx<'a> {
                         AlignItems::Center => inner_x + (inner_w.saturating_sub(fw) / 2) as i32,
                         AlignItems::FlexEnd => inner_x + inner_w.saturating_sub(fw) as i32,
                     };
-                    self.append_shifted_fragment(frag, dx, cur_y);
+                    self.append_shifted_fragment(frag, spans, dx, cur_y);
                     cur_y += fh as i32;
                 }
                 (cur_y - inner_y).max(0) as u32
@@ -797,7 +847,7 @@ impl<'a> LayoutCtx<'a> {
                 };
                 match &child.kind {
                     NodeKind::Element(_) => {
-                        let cstyle = compute_style(self.dom, child_id, self.sheet, style.color);
+                        let cstyle = self.style_of(child_id, style.color, inner_w);
                         if cstyle.display != DisplayMode::None {
                             grid_items.push(child_id);
                         }
@@ -858,7 +908,8 @@ impl<'a> LayoutCtx<'a> {
         let mut cur_y = inner_y;
         for row_items in grid_items.chunks(col_count) {
             let mut row_h = 0u32;
-            let mut row_frags: Vec<(usize, LayoutResult)> = Vec::with_capacity(row_items.len());
+            let mut row_frags: Vec<(usize, LayoutResult, Vec<NodeSpan>)> =
+                Vec::with_capacity(row_items.len());
             for (c_idx, &child_id) in row_items.iter().enumerate() {
                 let cell_w = col_widths[c_idx];
                 let mut sub = LayoutCtx {
@@ -870,6 +921,7 @@ impl<'a> LayoutCtx<'a> {
                     viewport_w: cell_w,
                     viewport_h: self.viewport_h,
                     result: LayoutResult::default(),
+                    v9_spans: Vec::new(),
                 };
                 let mut sub_y = 0i32;
                 let mut sub_inline = InlineCursor::new(0, 0, cell_w);
@@ -884,10 +936,10 @@ impl<'a> LayoutCtx<'a> {
                 sub_inline.flush(&mut sub_y);
                 let fh = sub.result.content_height.max(sub_y.max(0) as u32);
                 row_h = row_h.max(fh);
-                row_frags.push((c_idx, sub.result));
+                row_frags.push((c_idx, sub.result, sub.v9_spans));
             }
-            for (c_idx, frag) in row_frags {
-                self.append_shifted_fragment(frag, col_x[c_idx], cur_y);
+            for (c_idx, frag, spans) in row_frags {
+                self.append_shifted_fragment(frag, spans, col_x[c_idx], cur_y);
             }
             cur_y += row_h as i32 + gap as i32;
         }
@@ -924,7 +976,22 @@ impl<'a> LayoutCtx<'a> {
         next_y
     }
 
-    fn append_shifted_fragment(&mut self, frag: LayoutResult, dx: i32, dy: i32) {
+    fn append_shifted_fragment(
+        &mut self,
+        frag: LayoutResult,
+        spans: Vec<NodeSpan>,
+        dx: i32,
+        dy: i32,
+    ) {
+        let b_off = self.result.boxes.len();
+        let c_off = self.result.display_list.len();
+        for mut s in spans {
+            s.box_start += b_off;
+            s.box_end += b_off;
+            s.cmd_start += c_off;
+            s.cmd_end += c_off;
+            self.v9_spans.push(s);
+        }
         for mut b in frag.boxes {
             b.x += dx;
             b.y += dy;
@@ -932,56 +999,9 @@ impl<'a> LayoutCtx<'a> {
             self.result.content_height = self.result.content_height.max(bottom);
             self.result.boxes.push(b);
         }
-        for cmd in frag.display_list {
-            let shifted = match cmd {
-                DrawCmd::FillRect { x, y, w, h, color } => DrawCmd::FillRect {
-                    x: x + dx,
-                    y: y + dy,
-                    w,
-                    h,
-                    color,
-                },
-                DrawCmd::DrawBorder { x, y, w, h, color } => DrawCmd::DrawBorder {
-                    x: x + dx,
-                    y: y + dy,
-                    w,
-                    h,
-                    color,
-                },
-                DrawCmd::DrawText { x, y, color, text } => DrawCmd::DrawText {
-                    x: x + dx,
-                    y: y + dy,
-                    color,
-                    text,
-                },
-                DrawCmd::DrawTextScaled {
-                    x,
-                    y,
-                    color,
-                    scale,
-                    text,
-                } => DrawCmd::DrawTextScaled {
-                    x: x + dx,
-                    y: y + dy,
-                    color,
-                    scale,
-                    text,
-                },
-                DrawCmd::DrawTextMono { x, y, color, text } => DrawCmd::DrawTextMono {
-                    x: x + dx,
-                    y: y + dy,
-                    color,
-                    text,
-                },
-                DrawCmd::DrawImage { x, y, w, h, src } => DrawCmd::DrawImage {
-                    x: x + dx,
-                    y: y + dy,
-                    w,
-                    h,
-                    src,
-                },
-            };
-            self.result.display_list.push(shifted);
+        for mut cmd in frag.display_list {
+            shift_draw_cmd(&mut cmd, dx, dy);
+            self.result.display_list.push(cmd);
         }
     }
 
@@ -1619,7 +1639,7 @@ impl<'a> LayoutCtx<'a> {
                 } else {
                     col_w
                 };
-                let mut cell_style = compute_style(self.dom, cell_id, self.sheet, style.color);
+                let mut cell_style = self.style_of(cell_id, style.color, cell_w);
                 cell_style.margin = Edges::default();
                 cell_style.width = Some(cell_w);
                 let before_boxes = self.result.boxes.len();
@@ -1757,7 +1777,9 @@ impl<'a> LayoutCtx<'a> {
             n.children.iter().any(|&cid| {
                 matches!(
                     self.dom.tag_name(cid),
-                    Some("a" | "button" | "input" | "select" | "textarea" | "img" | "svg")
+                    Some(
+                        "a" | "button" | "input" | "select" | "textarea" | "img" | "svg" | "canvas"
+                    )
                 )
             })
         });

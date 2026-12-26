@@ -5,7 +5,7 @@ use crate::protocol::{
     DisplayInfo, Rect, Reply, Request, STATUS_BOUNDS, STATUS_INVALID, STATUS_NO_VMO,
     validate_mode_dimensions, validate_present_rect,
 };
-use crate::virgl::MAX_SUBMIT_3D_BYTES;
+use crate::virgl::{MAX_SUBMIT_3D_BYTES, validate_virgl_stream};
 
 pub trait GpuBackend {
     fn info(&self) -> DisplayInfo;
@@ -86,6 +86,9 @@ pub fn dispatch_gpu_request(
             };
             if end > buf.len() {
                 return Reply::error(STATUS_BOUNDS);
+            }
+            if validate_virgl_stream(&buf[off..end]).is_err() {
+                return Reply::error(STATUS_INVALID);
             }
             match backend.submit_3d(ctx_id, &buf[off..end]) {
                 Ok(count) => Reply::submitted_3d(count),
@@ -434,5 +437,51 @@ mod tests {
         );
         assert_eq!(s_ok.words[0], STATUS_OK);
         assert_eq!(s_ok.words[1], 1);
+
+        // Full VirGL 3D draw command stream submits cleanly; truncated header is rejected.
+        let mut stream = crate::virgl::VirglCmdStream::new();
+        stream
+            .set_viewport_state(0, &[crate::virgl::ViewportState::from_dims(360, 240)])
+            .clear(
+                crate::virgl::PIPE_CLEAR_COLOR0,
+                [0.1, 0.2, 0.3, 1.0],
+                1.0,
+                0,
+            )
+            .draw_vbo(crate::virgl::DrawVboDesc {
+                start: 0,
+                count: 36,
+                mode: crate::virgl::PIPE_PRIM_TRIANGLES,
+                indexed: false,
+                instance_count: 1,
+                index_bias: 0,
+                start_instance: 0,
+                min_index: 0,
+                max_index: 35,
+            });
+        let raw = stream.to_le_bytes().unwrap();
+        let s_draw = dispatch_gpu_request(
+            &mut gpu,
+            Request::Submit3d {
+                ctx_id: 1,
+                vmo_offset: 0,
+                byte_len: raw.len() as u32,
+            },
+            Some(&raw),
+        );
+        assert_eq!(s_draw.words[0], STATUS_OK);
+        assert_eq!(s_draw.words[1], 2);
+
+        let bad_hdr = crate::virgl::virgl_cmd0(crate::virgl::VIRGL_CCMD_CLEAR, 0, 8).to_le_bytes();
+        let s_bad = dispatch_gpu_request(
+            &mut gpu,
+            Request::Submit3d {
+                ctx_id: 1,
+                vmo_offset: 0,
+                byte_len: 4,
+            },
+            Some(&bad_hdr),
+        );
+        assert_eq!(s_bad.words[0], STATUS_INVALID);
     }
 }

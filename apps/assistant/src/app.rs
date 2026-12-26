@@ -272,7 +272,7 @@ impl AssistantState {
         self.push_line(format!("You: {prompt_owned}"));
         self.history.push(AgentMessage {
             role: "user",
-            content: prompt_owned,
+            content: prompt_owned.clone(),
         });
         while self.history.len() > 10 {
             self.history.remove(0);
@@ -301,6 +301,11 @@ impl AssistantState {
                 match self.call_provider_turn(window_id, config, &body, &headers, bus) {
                     Ok(v) => v,
                     Err(msg) => {
+                        if !msg.starts_with("LLM parse error:")
+                            && self.try_offline_q8_fallback(&prompt_owned, &ctx_summary, bus)
+                        {
+                            return;
+                        }
                         self.status_line = msg;
                         return;
                     }
@@ -350,6 +355,58 @@ impl AssistantState {
             "Agent loop finished ({MAX_AGENT_TURNS} turns, mission #{})",
             self.mission.mission_id
         );
+    }
+
+    fn try_offline_q8_fallback(
+        &mut self,
+        prompt: &str,
+        context: &str,
+        bus: &mut impl AssistantBus,
+    ) -> bool {
+        let req = CallRequest {
+            service: String::from("ai"),
+            action: String::from("infer"),
+            resource: String::from("service:ai"),
+            args: vec![
+                (String::from("prompt"), Value::Str(String::from(prompt))),
+                (String::from("context"), Value::Str(String::from(context))),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            return false;
+        };
+        if resp.status.is_err() {
+            return false;
+        }
+        let reply = resp
+            .payload
+            .get("reply")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if reply.is_empty() {
+            return false;
+        }
+        let intent = resp
+            .payload
+            .get("intent")
+            .and_then(Value::as_str)
+            .unwrap_or("general_help");
+        let conf = resp
+            .payload
+            .get("confidence_pct")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.push_line(format!("AI [Q8]: {reply}"));
+        self.history.push(AgentMessage {
+            role: "assistant",
+            content: String::from(reply),
+        });
+        self.status_line = format!("[Offline Q8] intent={intent} conf={conf}%");
+        true
     }
 
     fn call_provider_turn(
@@ -970,6 +1027,9 @@ mod tests {
         active_chunks: VecDeque<&'static str>,
         staged_paths: Vec<String>,
         scene_updates: usize,
+        network_offline: bool,
+        ai_infer_prompts: Vec<String>,
+        last_scene_texts: Vec<String>,
     }
 
     impl MockAssistantBus {
@@ -983,6 +1043,9 @@ mod tests {
                 active_chunks: VecDeque::new(),
                 staged_paths: Vec::new(),
                 scene_updates: 0,
+                network_offline: false,
+                ai_infer_prompts: Vec::new(),
+                last_scene_texts: Vec::new(),
             }
         }
     }
@@ -998,6 +1061,14 @@ mod tests {
                 }),
                 ("ui", "set_scene") => {
                     self.scene_updates += 1;
+                    self.last_scene_texts.clear();
+                    if let Some(nodes) = req.arg("nodes").and_then(Value::as_list) {
+                        for n in nodes {
+                            if let Some(t) = n.get("text").and_then(Value::as_str) {
+                                self.last_scene_texts.push(String::from(t));
+                            }
+                        }
+                    }
                     Ok(CallResponse {
                         status: Ok(()),
                         new_version: None,
@@ -1083,20 +1154,45 @@ mod tests {
                         audit_seq: 4,
                     })
                 }
-                ("net", "https_post") => Ok(CallResponse {
-                    status: Ok(()),
-                    new_version: None,
-                    payload: Value::Map(vec![
-                        (String::from("status"), Value::U64(200)),
-                        (
-                            String::from("body"),
-                            Value::Str(String::from(
-                                r#"{"choices":[{"message":{"content":"Writing note.","tool_calls":[{"function":{"name":"vfs.write","arguments":"{\"path\":\"/work/welcome.txt\",\"content\":\"AI Approved Update\\n\"}"}}]}}]}"#,
-                            )),
-                        ),
-                    ]),
-                    audit_seq: 4,
-                }),
+                ("net", "https_post") => {
+                    if self.network_offline {
+                        return Err(RBusError::Unsupported);
+                    }
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("status"), Value::U64(200)),
+                            (
+                                String::from("body"),
+                                Value::Str(String::from(
+                                    r#"{"choices":[{"message":{"content":"Writing note.","tool_calls":[{"function":{"name":"vfs.write","arguments":"{\"path\":\"/work/welcome.txt\",\"content\":\"AI Approved Update\\n\"}"}}]}}]}"#,
+                                )),
+                            ),
+                        ]),
+                        audit_seq: 4,
+                    })
+                }
+                ("ai", "infer") => {
+                    let prompt = req.arg("prompt").and_then(Value::as_str).unwrap_or("");
+                    self.ai_infer_prompts.push(String::from(prompt));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (
+                                String::from("intent"),
+                                Value::Str(String::from("system_diag")),
+                            ),
+                            (String::from("confidence_pct"), Value::U64(92)),
+                            (
+                                String::from("reply"),
+                                Value::Str(String::from("Offline Q8 telemetry guidance ready.")),
+                            ),
+                        ]),
+                        audit_seq: 4,
+                    })
+                }
                 ("sys", "power_info") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
@@ -1237,6 +1333,40 @@ mod tests {
         assert!(
             bus.scene_updates >= 6,
             "expected progressive streaming scene updates"
+        );
+    }
+
+    #[test]
+    fn offline_fallback_invokes_local_q8_ai_when_network_unsupported() {
+        let mut bus = MockAssistantBus::new([
+            (NODE_PROMPT_INPUT, "set_value", "check cpu telemetry"),
+            (NODE_ASK, "click", ""),
+            (0, "close", ""),
+        ]);
+        bus.network_offline = true;
+        let cfg = AssistantConfig::parse(
+            "url=https://fixture.rustic.test:8443/v1/chat/completions ip=10.0.2.2",
+        )
+        .unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(report.prompts_sent, 1);
+        assert_eq!(
+            bus.ai_infer_prompts,
+            vec![String::from("check cpu telemetry")]
+        );
+        assert!(
+            bus.last_scene_texts
+                .iter()
+                .any(|t| t.contains("AI [Q8]: Offline Q8 telemetry guidance ready.")),
+            "expected offline Q8 reply in transcript: {:?}",
+            bus.last_scene_texts
+        );
+        assert!(
+            bus.last_scene_texts
+                .iter()
+                .any(|t| t.contains("[Offline Q8]")),
+            "expected [Offline Q8] badge in status bar: {:?}",
+            bus.last_scene_texts
         );
     }
 }

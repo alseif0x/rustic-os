@@ -720,6 +720,15 @@ fn execute_stage(
             crate::m58_cmds::cmd_hwdiag(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "demo3d" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "demo3d: pipelines and redirections are not supported",
+                ));
+            }
+            crate::m58_cmds::cmd_demo3d(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         "inspector" => {
             crate::m63_cmds::cmd_inspector(args, rbus, out)?;
             Ok(false)
@@ -733,34 +742,14 @@ fn execute_stage(
             m21_cmds::dispatch_runner_cmd(name, &state.cwd, args, sup, vfs, rbus, out)?;
             Ok(false)
         }
-        "branch" => {
-            m19_cmds::cmd_branch(&state.cwd, args, rbus, out)?;
-            Ok(false)
-        }
-        "index" => {
-            m19_cmds::cmd_index(&state.cwd, args, rbus, out)?;
-            Ok(false)
-        }
-        "llm" => {
-            m19_cmds::cmd_llm(args, rbus, out)?;
-            Ok(false)
-        }
-        "workflow" => {
-            m19_cmds::cmd_workflow(&state.cwd, args, rbus, out)?;
-            Ok(false)
-        }
-        "session" => {
-            m22_cmds::cmd_session(args, rbus, out)?;
-            Ok(false)
-        }
-        "passwd" => {
-            m22_cmds::cmd_passwd(args, rbus, out)?;
-            Ok(false)
-        }
-        "whoami" => {
-            m22_cmds::cmd_whoami(args, rbus, out)?;
-            Ok(false)
-        }
+        "branch" => m19_cmds::cmd_branch(&state.cwd, args, rbus, out).map(|()| false),
+        "index" => m19_cmds::cmd_index(&state.cwd, args, rbus, out).map(|()| false),
+        "llm" => m19_cmds::cmd_llm(args, rbus, out).map(|()| false),
+        "ai" => m19_cmds::cmd_ai(args, rbus, out).map(|()| false),
+        "workflow" => m19_cmds::cmd_workflow(&state.cwd, args, rbus, out).map(|()| false),
+        "session" => m22_cmds::cmd_session(args, rbus, out).map(|()| false),
+        "passwd" => m22_cmds::cmd_passwd(args, rbus, out).map(|()| false),
+        "whoami" => m22_cmds::cmd_whoami(args, rbus, out).map(|()| false),
         "useradd" => {
             m22_cmds::cmd_useradd(args, false, rbus, out)?;
             Ok(false)
