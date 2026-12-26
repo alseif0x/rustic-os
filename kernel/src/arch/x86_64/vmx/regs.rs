@@ -2,7 +2,12 @@
 //! Intel VT-x MSR constants, VMCS field encodings, and CPUID/MSR capability probing.
 
 use crate::arch::msr;
-use rustic_abi::vm::{CAP_EPT, CAP_IOMMU, CAP_UNRESTRICTED_GUEST, CAP_VMX, CAP_VPID};
+use rustic_abi::vm::{
+    CAP_EPT, CAP_IOMMU, CAP_IRQ_INJECT, CAP_UNRESTRICTED_GUEST, CAP_VMRESUME, CAP_VMX, CAP_VPID,
+};
+
+// Host SYSCALL compatibility-mode MSR not defined in arch::msr.
+pub(super) const IA32_CSTAR: u32 = 0xC000_0083;
 
 // Intel SDM Vol 3C VMX capability MSRs
 pub(super) const IA32_FEATURE_CONTROL: u32 = 0x0000_003A;
@@ -30,9 +35,19 @@ pub(super) const FEATURE_CONTROL_VMXON_OUTSIDE_SMX: u64 = 1 << 2;
 pub(super) const PIN_BASED_EXT_INTR_EXITING: u32 = 1 << 0;
 
 // Primary Processor-Based VM-Execution Control bits
+pub(super) const CPU_BASED_INTR_WINDOW_EXITING: u32 = 1 << 2;
 pub(super) const CPU_BASED_HLT_EXITING: u32 = 1 << 7;
 pub(super) const CPU_BASED_UNCOND_IO_EXITING: u32 = 1 << 24;
 pub(super) const CPU_BASED_ACTIVATE_SECONDARY: u32 = 1 << 31;
+
+// IA32_VMX_EPT_VPID_CAP INVEPT capability bits
+pub(super) const EPT_VPID_CAP_INVEPT: u64 = 1 << 20;
+pub(super) const EPT_VPID_CAP_INVEPT_SINGLE: u64 = 1 << 25;
+pub(super) const EPT_VPID_CAP_INVEPT_ALL: u64 = 1 << 26;
+
+// INVEPT invalidation types (Intel SDM Vol 3C Section 30.3)
+pub(super) const INVEPT_TYPE_SINGLE_CONTEXT: u64 = 1;
+pub(super) const INVEPT_TYPE_ALL_CONTEXT: u64 = 2;
 
 // Secondary Processor-Based VM-Execution Control bits
 pub(super) const SECONDARY_EXEC_ENABLE_EPT: u32 = 1 << 1;
@@ -81,6 +96,9 @@ pub(super) const CPU_BASED_VM_EXEC_CONTROL: u64 = 0x4002;
 pub(super) const EXCEPTION_BITMAP: u64 = 0x4004;
 pub(super) const VM_EXIT_CONTROLS: u64 = 0x400C;
 pub(super) const VM_ENTRY_CONTROLS: u64 = 0x4012;
+pub(super) const VM_ENTRY_INTR_INFO_FIELD: u64 = 0x4016;
+pub(super) const VM_ENTRY_EXCEPTION_ERR_CODE: u64 = 0x4018;
+pub(super) const VM_ENTRY_INSTRUCTION_LEN: u64 = 0x401A;
 pub(super) const SECONDARY_VM_EXEC_CONTROL: u64 = 0x401E;
 
 // 32-bit Read-Only Exit-Info fields
@@ -160,6 +178,8 @@ pub(crate) struct VmxCaps {
     pub(crate) unrestricted_guest: bool,
     pub(crate) vpid: bool,
     pub(crate) true_ctls: bool,
+    pub(crate) invept_single: bool,
+    pub(crate) invept_all: bool,
     pub(crate) revision_id: u32,
 }
 
@@ -171,6 +191,9 @@ impl VmxCaps {
         }
         if self.ept {
             bits |= CAP_EPT;
+        }
+        if self.vmx && self.ept {
+            bits |= CAP_IRQ_INJECT | CAP_VMRESUME;
         }
         if self.unrestricted_guest {
             bits |= CAP_UNRESTRICTED_GUEST;
@@ -231,6 +254,8 @@ pub(crate) fn probe_caps() -> VmxCaps {
         let mut ept_wb = false;
         let mut unrestricted_guest = false;
         let mut vpid = false;
+        let mut invept_single = false;
+        let mut invept_all = false;
         if has_secondary {
             let sec_allowed1 = (msr::read(IA32_VMX_PROCBASED_CTLS2) >> 32) as u32;
             if (sec_allowed1 & SECONDARY_EXEC_ENABLE_EPT) != 0 {
@@ -240,6 +265,10 @@ pub(crate) fn probe_caps() -> VmxCaps {
                     ept = true;
                     // Bit 14 = EPT Write-Back (WB) memory type support.
                     ept_wb = (ept_cap & (1 << 14)) != 0;
+                    if (ept_cap & EPT_VPID_CAP_INVEPT) != 0 {
+                        invept_single = (ept_cap & EPT_VPID_CAP_INVEPT_SINGLE) != 0;
+                        invept_all = (ept_cap & EPT_VPID_CAP_INVEPT_ALL) != 0;
+                    }
                 }
             }
             unrestricted_guest = (sec_allowed1 & SECONDARY_EXEC_UNRESTRICTED_GUEST) != 0;
@@ -253,6 +282,8 @@ pub(crate) fn probe_caps() -> VmxCaps {
             unrestricted_guest,
             vpid,
             true_ctls,
+            invept_single,
+            invept_all,
             revision_id,
         }
     }

@@ -1020,7 +1020,7 @@ fn dispatch_fine_syscall(
             ))
         }
         44..=45 => syscall::time::dispatch(sysno, process),
-        52..=57 => {
+        52..=57 | 59 => {
             let _vmo = VMO_LOCK.lock();
             let _hw = HW_LOCK.lock();
             let _mem = MEM_LOCK.lock();

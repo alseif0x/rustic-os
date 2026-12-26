@@ -63,7 +63,7 @@ pub(super) fn dispatch(
             return Action::Return(hw::dispatch(number, process, owner, hw, mcfg, memory));
         }
         44..=45 => return time::dispatch(number, process),
-        52..=57 => {
+        52..=57 | 59 => {
             return Action::Return(vm::dispatch(number, process, owner, vmos, hw, vms, memory));
         }
         _ => abi::NOT_SUPPORTED,

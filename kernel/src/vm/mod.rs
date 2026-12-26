@@ -8,6 +8,8 @@
 //! teardown reclaim 100% of frames with zero leaks.
 
 use alloc::vec::Vec;
+
+pub mod svm;
 use rustic_abi::vm::{
     EPT_EXEC, EPT_READ, EPT_RWX, EPT_WRITE, MAX_GUEST_PHYS_ADDR, MAX_VMS, VM_HANDLE_DOMAIN,
 };
@@ -123,7 +125,8 @@ pub const fn decode_io_qualification(qual: u64) -> (u16, u8, bool) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VmId(u64);
 
-/// Physical frames, pinned VMO IDs, and VT-d passthrough PCIe BDFs owned by one hardware VM.
+/// Physical frames, pinned VMO IDs, VMCS execution state, and VT-d passthrough PCIe BDFs
+/// owned by one hardware VM.
 #[derive(Clone, Debug)]
 pub struct VmRecord {
     id: VmId,
@@ -134,6 +137,11 @@ pub struct VmRecord {
     pub pinned_vmos: Vec<u64>,
     pub attached_pci_bdfs: Vec<(u8, u8, u8)>,
     pub mapped_guest_pages: u64,
+    pub vmcs_launched: bool,
+    pub vmcs_cpu: Option<usize>,
+    pub ept_dirty: bool,
+    pub vmresume_count: u32,
+    pub is_svm: bool,
 }
 
 impl VmRecord {
@@ -149,6 +157,7 @@ pub struct VmTeardown {
     pub frames: Vec<u64>,
     pub pinned_vmos: Vec<u64>,
     pub detached_pci_bdfs: Vec<(u8, u8, u8)>,
+    pub launched_vmcs: Vec<(u64, Option<usize>)>,
 }
 
 /// Pure owner-scoped capability and resource table for hardware VT-x VMs (`domain = 5`).
@@ -188,13 +197,26 @@ impl VmTable {
         Ok(())
     }
 
-    /// Registers a newly allocated VM and grants its domain-5 capability handle to `owner`.
+    /// Registers a newly allocated Intel VT-x VM and grants its domain-5 capability handle to `owner`.
     pub fn register(
         &mut self,
         owner: u64,
         vmxon_phys: u64,
         vmcs_phys: u64,
         ept_root_phys: u64,
+    ) -> Result<u64, VmError> {
+        self.register_with_backend(owner, vmxon_phys, vmcs_phys, ept_root_phys, false)
+    }
+
+    /// Registers a newly allocated VM (`is_svm == false` for Intel VT-x, `true` for AMD-V SVM)
+    /// and grants its domain-5 capability handle to `owner`.
+    pub fn register_with_backend(
+        &mut self,
+        owner: u64,
+        vmxon_phys: u64,
+        vmcs_phys: u64,
+        ept_root_phys: u64,
+        is_svm: bool,
     ) -> Result<u64, VmError> {
         self.can_create()?;
         let id = VmId(self.next_id);
@@ -209,6 +231,11 @@ impl VmTable {
             pinned_vmos: Vec::new(),
             attached_pci_bdfs: Vec::new(),
             mapped_guest_pages: 0,
+            vmcs_launched: false,
+            vmcs_cpu: None,
+            ept_dirty: true,
+            vmresume_count: 0,
+            is_svm,
         };
         if let Some(slot) = self.vms.iter_mut().find(|s| s.is_none()) {
             *slot = Some(record);
@@ -273,6 +300,9 @@ impl VmTable {
     }
 
     fn collect_teardown(vm: VmRecord, out: &mut VmTeardown) {
+        if !vm.is_svm && vm.vmcs_launched {
+            out.launched_vmcs.push((vm.vmcs_phys, vm.vmcs_cpu));
+        }
         out.detached_pci_bdfs.extend(vm.attached_pci_bdfs);
         out.frames.push(vm.vmxon_phys);
         out.frames.push(vm.vmcs_phys);
@@ -364,6 +394,52 @@ mod tests {
 
         let all = table.close_owner(10);
         assert_eq!(all.frames.len(), (MAX_VMS - 1) * 3);
+        assert_eq!(table.live_count(), 0);
+    }
+
+    #[test]
+    fn vm_teardown_records_launched_vmcs_only_for_launched_vmx() {
+        let mut table = VmTable::new();
+        let h_vmx_launched = table.register(1, 0x1000, 0x2000, 0x3000).unwrap();
+        let h_vmx_cold = table.register(1, 0x4000, 0x5000, 0x6000).unwrap();
+        let h_svm_launched = table
+            .register_with_backend(1, 0x7000, 0x8000, 0x9000, true)
+            .unwrap();
+
+        {
+            let vm = table.get_mut(1, h_vmx_launched).unwrap();
+            assert!(!vm.vmcs_launched);
+            assert_eq!(vm.vmcs_cpu, None);
+            assert!(vm.ept_dirty);
+            assert_eq!(vm.vmresume_count, 0);
+            assert!(!vm.is_svm);
+            vm.vmcs_launched = true;
+            vm.vmcs_cpu = Some(2);
+            vm.vmresume_count = 42;
+        }
+        {
+            let vm = table.get_mut(1, h_svm_launched).unwrap();
+            assert!(vm.is_svm);
+            vm.vmcs_launched = true;
+            vm.vmcs_cpu = Some(1);
+        }
+
+        let td_launched = table.destroy(1, h_vmx_launched).unwrap();
+        assert_eq!(td_launched.launched_vmcs, alloc::vec![(0x2000, Some(2))]);
+        assert_eq!(td_launched.frames, alloc::vec![0x1000, 0x2000, 0x3000]);
+
+        let td_cold = table.destroy(1, h_vmx_cold).unwrap();
+        assert!(td_cold.launched_vmcs.is_empty());
+
+        // Re-create one launched VMX VM alongside the launched SVM VM and verify close_owner.
+        let h_vmx_owner = table.register(1, 0xA000, 0xB000, 0xC000).unwrap();
+        {
+            let vm = table.get_mut(1, h_vmx_owner).unwrap();
+            vm.vmcs_launched = true;
+            vm.vmcs_cpu = Some(0);
+        }
+        let td_owner = table.close_owner(1);
+        assert_eq!(td_owner.launched_vmcs, alloc::vec![(0xB000, Some(0))]);
         assert_eq!(table.live_count(), 0);
     }
 }
