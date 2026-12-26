@@ -8,7 +8,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use rustic_kernel::acpi::{
-    AcpiPlatformTelemetry, AcpiPowerInfo, NOMINAL_ACPI_TEMP_DECI_C, PM1_CNT_SLP_EN,
+    AcpiPlatformTelemetry, AcpiPowerInfo, EcBatteryMap, EcPortIo, NOMINAL_ACPI_TEMP_DECI_C,
+    PM1_CNT_SLP_EN, read_ec_live_snapshot,
 };
 
 use super::{halt, io};
@@ -33,6 +34,59 @@ static RESET_VALUE: AtomicU8 = AtomicU8::new(0);
 static TELEMETRY_META: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_COUNTS: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_PORTS: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_EC_MAP: AtomicU64 = AtomicU64::new(0);
+
+const fn pack_opt_u8(val: Option<u8>, shift: u32) -> u64 {
+    match val {
+        Some(v) => ((1u64 << 8) | (v as u64)) << shift,
+        None => 0,
+    }
+}
+
+const fn unpack_opt_u8(packed: u64, shift: u32) -> Option<u8> {
+    let field = (packed >> shift) & 0x1FF;
+    if (field & (1 << 8)) != 0 {
+        Some((field & 0xFF) as u8)
+    } else {
+        None
+    }
+}
+
+const fn pack_ec_map(map: EcBatteryMap) -> u64 {
+    pack_opt_u8(map.rem_cap_off, 0)
+        | pack_opt_u8(map.full_cap_off, 9)
+        | pack_opt_u8(map.state_off, 18)
+        | pack_opt_u8(map.ac_off, 27)
+        | pack_opt_u8(map.backlight_off, 36)
+        | ((map.has_acpi_backlight as u64) << 45)
+}
+
+const fn unpack_ec_map(packed: u64) -> EcBatteryMap {
+    EcBatteryMap {
+        rem_cap_off: unpack_opt_u8(packed, 0),
+        full_cap_off: unpack_opt_u8(packed, 9),
+        state_off: unpack_opt_u8(packed, 18),
+        ac_off: unpack_opt_u8(packed, 27),
+        backlight_off: unpack_opt_u8(packed, 36),
+        has_acpi_backlight: ((packed >> 45) & 1) != 0,
+    }
+}
+
+struct Ring0EcIo;
+
+impl EcPortIo for Ring0EcIo {
+    fn in8(&mut self, port: u16) -> u8 {
+        // SAFETY: Invoked exclusively in Ring-0 using EC I/O ports parsed from the
+        // checksum-validated ACPI `ECDT` table.
+        unsafe { io::read_u8(port) }
+    }
+
+    fn out8(&mut self, port: u16, val: u8) {
+        // SAFETY: Invoked exclusively in Ring-0 using EC I/O ports parsed from the
+        // checksum-validated ACPI `ECDT` table.
+        unsafe { io::write_u8(port, val) }
+    }
+}
 
 /// Records the validated ACPI FADT + DSDT `\_S5` power configuration discovered at boot.
 pub(crate) fn initialize(info: AcpiPowerInfo) {
@@ -66,6 +120,7 @@ pub(crate) fn initialize_telemetry(t: AcpiPlatformTelemetry) {
         | (u64::from(t.ec_data_port) << 32);
     TELEMETRY_COUNTS.store(counts, Ordering::Relaxed);
     TELEMETRY_PORTS.store(ports, Ordering::Relaxed);
+    TELEMETRY_EC_MAP.store(pack_ec_map(t.ec_map), Ordering::Relaxed);
     TELEMETRY_META.store(meta, Ordering::Release);
 }
 
@@ -73,6 +128,7 @@ fn load_telemetry() -> AcpiPlatformTelemetry {
     let meta = TELEMETRY_META.load(Ordering::Acquire);
     let counts = TELEMETRY_COUNTS.load(Ordering::Relaxed);
     let ports = TELEMETRY_PORTS.load(Ordering::Relaxed);
+    let ec_map = unpack_ec_map(TELEMETRY_EC_MAP.load(Ordering::Relaxed));
     AcpiPlatformTelemetry {
         fadt_present: (meta & 1) != 0,
         has_s5: (meta & (1 << 1)) != 0,
@@ -85,6 +141,7 @@ fn load_telemetry() -> AcpiPlatformTelemetry {
         pm1a_cnt_blk: (ports & 0xFFFF) as u16,
         ec_cmd_port: ((ports >> 16) & 0xFFFF) as u16,
         ec_data_port: ((ports >> 32) & 0xFFFF) as u16,
+        ec_map,
     }
 }
 
@@ -141,10 +198,27 @@ fn read_msr(msr: u32) -> u64 {
 /// Returns the 8-word `runtime::POWER_INFO` control snapshot for `supervisor`.
 pub(crate) fn power_info_words() -> [u64; 8] {
     let telemetry = load_telemetry();
-    if let Some((deci_c, tj_max)) = read_cpu_dts_temp() {
-        telemetry.pack_abi_words(deci_c, true, tj_max)
+    let ec_live = if telemetry.ec_cmd_port != 0
+        && telemetry.ec_data_port != 0
+        && (telemetry.ec_map.has_battery_fields()
+            || telemetry.ec_map.ac_off.is_some()
+            || telemetry.ec_map.backlight_off.is_some())
+    {
+        let mut ec_io = Ring0EcIo;
+        read_ec_live_snapshot(
+            &mut ec_io,
+            telemetry.ec_cmd_port,
+            telemetry.ec_data_port,
+            telemetry.ec_map,
+            telemetry.default_ac_online(),
+        )
     } else {
-        telemetry.pack_abi_words(NOMINAL_ACPI_TEMP_DECI_C, false, 100)
+        None
+    };
+    if let Some((deci_c, tj_max)) = read_cpu_dts_temp() {
+        telemetry.pack_abi_words_with_ec(deci_c, true, tj_max, ec_live)
+    } else {
+        telemetry.pack_abi_words_with_ec(NOMINAL_ACPI_TEMP_DECI_C, false, 100, ec_live)
     }
 }
 

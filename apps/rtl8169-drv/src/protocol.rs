@@ -1,22 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure Realtek `RTL8168`/`RTL8169`/`RTL8136` GbE PCIe and `RTL8139` register constants,
-//! descriptor/ring codecs, MAC decoding, and 64-byte Ethernet IPC wire codec (matching `e1000e-drv`).
+//! Pure Realtek `RTL8125/8125B/8126` 2.5G/5G, `RTL8168`/`RTL8169`/`RTL8136` GbE PCIe,
+//! and `RTL8139` register constants, descriptor/ring codecs, MAC decoding, and 64-byte
+//! Ethernet IPC wire codec (matching `e1000e-drv`).
 
 use rustic_sdk::abi::runtime;
 
 /// Realtek Semiconductor PCI Vendor ID.
 pub const REALTEK_VENDOR_ID: u16 = 0x10ec;
-/// Supported Realtek PCI Ethernet Device IDs (preferring PCIe GbE first, then RTL8139).
+/// PCI Ethernet Controller class/subclass (`02:00`).
+pub const PCI_CLASS_ETHERNET: u16 = 0x0200;
+/// Supported Realtek PCI Ethernet Device IDs (2.5GbE/5GbE, PCIe GbE, and RTL8139).
+pub const RTL8125_DEVICE_ID: u16 = 0x8125;
+pub const RTL8125_KILLER_DEVICE_ID: u16 = 0x3000;
+pub const RTL8126_DEVICE_ID: u16 = 0x8126;
+pub const RTL8161_DEVICE_ID: u16 = 0x8161;
+pub const RTL8162_DEVICE_ID: u16 = 0x8162;
 pub const RTL8168_DEVICE_ID: u16 = 0x8168;
 pub const RTL8169_DEVICE_ID: u16 = 0x8169;
 pub const RTL8136_DEVICE_ID: u16 = 0x8136;
 pub const RTL8139_DEVICE_ID: u16 = 0x8139;
-pub const SUPPORTED_DEVICE_IDS: [u16; 4] = [
+pub const SUPPORTED_DEVICE_IDS: [u16; 9] = [
+    RTL8125_DEVICE_ID,
+    RTL8125_KILLER_DEVICE_ID,
+    RTL8126_DEVICE_ID,
     RTL8168_DEVICE_ID,
     RTL8169_DEVICE_ID,
+    RTL8161_DEVICE_ID,
+    RTL8162_DEVICE_ID,
     RTL8136_DEVICE_ID,
     RTL8139_DEVICE_ID,
 ];
+
+/// Chip family wire codes returned in `Reply.words[3]` for `OP_INFO`.
+pub const CHIP_CODE_RTL8169: u64 = 0;
+pub const CHIP_CODE_RTL8139: u64 = 1;
+pub const CHIP_CODE_RTL8125: u64 = 2;
 
 pub const MAX_PCI_SCAN_INDEX: u64 = 8;
 pub const MIN_MMIO_BYTES: usize = 0x100;
@@ -41,10 +59,13 @@ pub const REG_8139_RBSTART: usize = 0x30;
 pub const REG_8139_CAPR: usize = 0x38;
 pub const REG_8139_CBR: usize = 0x3a;
 
-/// `RTL8168`/`RTL8169` 64-bit descriptor-ring register offsets.
+/// `RTL8168`/`RTL8169` and `RTL8125` 64-bit descriptor-ring register offsets.
 pub const REG_8169_TNPDS_LO: usize = 0x20;
 pub const REG_8169_TNPDS_HI: usize = 0x24;
 pub const REG_8169_TPPOLL: usize = 0x38;
+pub const REG_8125_IMR0: usize = 0x38;
+pub const REG_8125_ISR0: usize = 0x3c;
+pub const REG_8125_TPPOLL: usize = 0x90;
 pub const REG_8169_RMS: usize = 0xda;
 pub const REG_8169_CPCR: usize = 0xe0;
 pub const REG_8169_RDSAR_LO: usize = 0xe4;
@@ -71,8 +92,10 @@ pub const R8169_DESC_EOR: u32 = 1 << 30;
 pub const R8169_DESC_FS: u32 = 1 << 29;
 pub const R8169_DESC_LS: u32 = 1 << 28;
 pub const R8169_RCR_CONFIG: u32 = 0x0000_e70f; // MXDMA unlimited, RXFTH none, AB|AM|APM|AAP
+pub const R8125_RCR_CONFIG: u32 = R8169_RCR_CONFIG | (1 << 16); // Enable RTL8125 RxFetch8
 pub const R8169_TCR_CONFIG: u32 = 0x0300_0700; // IFG standard, MXDMA unlimited
 pub const R8169_TPPOLL_NPQ: u8 = 1 << 6;
+pub const R8125_TPPOLL_NPQ: u16 = 1 << 0;
 
 /// Standard Ethernet II MTU and raw frame bounds (excluding 4-byte FCS).
 pub const ETH_MTU: u64 = 1500;
@@ -123,14 +146,34 @@ pub const STATUS_TIMEOUT: u64 = 5;
 pub enum ChipFamily {
     Rtl8139,
     Rtl8169,
+    Rtl8125,
 }
 
 impl ChipFamily {
     pub const fn from_device_id(device_id: u16) -> Option<Self> {
         match device_id {
             RTL8139_DEVICE_ID => Some(Self::Rtl8139),
-            RTL8168_DEVICE_ID | RTL8169_DEVICE_ID | RTL8136_DEVICE_ID => Some(Self::Rtl8169),
+            RTL8168_DEVICE_ID | RTL8169_DEVICE_ID | RTL8161_DEVICE_ID | RTL8162_DEVICE_ID
+            | RTL8136_DEVICE_ID => Some(Self::Rtl8169),
+            RTL8125_DEVICE_ID | RTL8125_KILLER_DEVICE_ID | RTL8126_DEVICE_ID => Some(Self::Rtl8125),
             _ => None,
+        }
+    }
+
+    pub const fn wire_code(self) -> u64 {
+        match self {
+            Self::Rtl8169 => CHIP_CODE_RTL8169,
+            Self::Rtl8139 => CHIP_CODE_RTL8139,
+            Self::Rtl8125 => CHIP_CODE_RTL8125,
+        }
+    }
+
+    /// Returns `(offset, value, is_16bit)` for triggering Normal Priority Queue TX poll.
+    pub const fn tx_poll_target(self) -> Option<(usize, u16, bool)> {
+        match self {
+            Self::Rtl8139 => None,
+            Self::Rtl8169 => Some((REG_8169_TPPOLL, R8169_TPPOLL_NPQ as u16, false)),
+            Self::Rtl8125 => Some((REG_8125_TPPOLL, R8125_TPPOLL_NPQ, true)),
         }
     }
 }
@@ -145,6 +188,7 @@ pub enum ProtocolError {
 pub struct NetInfo {
     pub mac: [u8; 6],
     pub mtu: u64,
+    pub chip_code: u64,
 }
 
 pub const fn decode_idr_mac(idr0: u32, idr4: u32) -> [u8; 6] {
@@ -288,8 +332,12 @@ impl Reply {
     }
 
     pub const fn info(mac: [u8; 6], mtu: u64) -> Self {
+        Self::info_with_chip(mac, mtu, CHIP_CODE_RTL8169)
+    }
+
+    pub const fn info_with_chip(mac: [u8; 6], mtu: u64, chip_code: u64) -> Self {
         Self {
-            words: [STATUS_OK, pack_mac(mac), mtu, 0, 0, 0, 0, 0],
+            words: [STATUS_OK, pack_mac(mac), mtu, chip_code, 0, 0, 0, 0],
         }
     }
 
@@ -363,6 +411,26 @@ mod tests {
         assert_eq!(
             ChipFamily::from_device_id(RTL8139_DEVICE_ID),
             Some(ChipFamily::Rtl8139)
+        );
+        assert_eq!(
+            ChipFamily::from_device_id(RTL8125_DEVICE_ID),
+            Some(ChipFamily::Rtl8125)
+        );
+        assert_eq!(
+            ChipFamily::from_device_id(RTL8125_KILLER_DEVICE_ID),
+            Some(ChipFamily::Rtl8125)
+        );
+        assert_eq!(
+            ChipFamily::from_device_id(RTL8126_DEVICE_ID),
+            Some(ChipFamily::Rtl8125)
+        );
+        assert_eq!(
+            ChipFamily::Rtl8125.tx_poll_target(),
+            Some((REG_8125_TPPOLL, R8125_TPPOLL_NPQ, true))
+        );
+        assert_eq!(
+            ChipFamily::Rtl8169.tx_poll_target(),
+            Some((REG_8169_TPPOLL, R8169_TPPOLL_NPQ as u16, false))
         );
 
         let mac = decode_idr_mac(0x4433_2211, 0x0000_6655);

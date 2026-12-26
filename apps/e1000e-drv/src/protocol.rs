@@ -1,24 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure Intel `e1000e` (`8086:10D3` / `8086:100E`) register constants, 16-page
-//! legacy RX/TX descriptor ring DMA layout math, MAC decoding, and 64-byte
-//! Ethernet IPC wire codec (identical to `virtio-net-drv`).
+//! Pure Intel `e1000e` (`82574L`/`82540EM`), `I217`/`I218`/`I219` PCH GbE, and
+//! `I225`/`I226` 2.5GbE (`igc`) register constants, 16-page RX/TX descriptor ring
+//! DMA layout math, MAC decoding, and 64-byte Ethernet IPC wire codec.
 
 use rustic_sdk::abi::runtime;
 
 /// Intel PCI Vendor ID.
 pub const INTEL_VENDOR_ID: u16 = 0x8086;
+/// PCI Ethernet Controller class/subclass (`02:00`).
+pub const PCI_CLASS_ETHERNET: u16 = 0x0200;
 /// Intel 82574L Gigabit PCIe Ethernet (`e1000e`).
 pub const E1000E_82574L_DEVICE_ID: u16 = 0x10d3;
 /// Intel 82540EM Gigabit Ethernet (`e1000`, secondary fallback).
 pub const E1000_82540EM_DEVICE_ID: u16 = 0x100e;
+/// Intel I219-V / I219-LM PCH Gigabit Ethernet representative IDs.
+pub const INTEL_I219_V_DEVICE_ID: u16 = 0x15b8;
+pub const INTEL_I219_LM_DEVICE_ID: u16 = 0x15b7;
+/// Intel I225-V / I226-V 2.5GbE (`igc`) representative IDs.
+pub const INTEL_I225_V_DEVICE_ID: u16 = 0x15f3;
+pub const INTEL_I226_V_DEVICE_ID: u16 = 0x125c;
 /// Maximum PCI scan index when searching for Intel NICs.
-pub const MAX_PCI_SCAN_INDEX: u64 = 8;
+pub const MAX_PCI_SCAN_INDEX: u64 = 16;
 /// Minimum BAR0 MMIO size covering MAC/RAL/RAH/MTA/RX/TX rings.
 pub const MIN_BAR0_BYTES: usize = 0x1_0000;
 
-/// Intel `e1000e` BAR0 MMIO register offsets.
+/// Intel NIC family wire codes returned in `Reply.w3` for `OP_INFO`.
+pub const INTEL_FAMILY_E1000E: u64 = 0;
+pub const INTEL_FAMILY_I219: u64 = 1;
+pub const INTEL_FAMILY_I225: u64 = 2;
+
+/// Intel `e1000e` / `I219` / `I225` BAR0 MMIO register offsets.
 pub const REG_CTRL: usize = 0x0000;
 pub const REG_STATUS: usize = 0x0008;
+pub const REG_CTRL_EXT: usize = 0x0018;
 pub const REG_ICR: usize = 0x00c0;
 pub const REG_IMS: usize = 0x00d0;
 pub const REG_IMC: usize = 0x00d8;
@@ -35,10 +49,31 @@ pub const REG_TDBAH: usize = 0x3804;
 pub const REG_TDLEN: usize = 0x3808;
 pub const REG_TDH: usize = 0x3810;
 pub const REG_TDT: usize = 0x3818;
+/// Intel `I225` / `I226` (`igc`) Queue 0 split RX/TX ring register offsets.
+pub const REG_IGC_RDBAL0: usize = 0xc000;
+pub const REG_IGC_RDBAH0: usize = 0xc004;
+pub const REG_IGC_RDLEN0: usize = 0xc008;
+pub const REG_IGC_SRRCTL0: usize = 0xc00c;
+pub const REG_IGC_RDH0: usize = 0xc010;
+pub const REG_IGC_RDT0: usize = 0xc018;
+pub const REG_IGC_RXDCTL0: usize = 0xc028;
+pub const REG_IGC_TDBAL0: usize = 0xe000;
+pub const REG_IGC_TDBAH0: usize = 0xe004;
+pub const REG_IGC_TDLEN0: usize = 0xe008;
+pub const REG_IGC_TDH0: usize = 0xe010;
+pub const REG_IGC_TDT0: usize = 0xe018;
+pub const REG_IGC_TXDCTL0: usize = 0xe028;
 pub const REG_MTA_BASE: usize = 0x5200;
 pub const REG_MTA_DWORDS: usize = 128;
 pub const REG_RAL0: usize = 0x5400;
 pub const REG_RAH0: usize = 0x5404;
+
+/// `CTRL_EXT` / `IGC` queue enable bits.
+pub const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
+pub const IGC_RXDCTL_ENABLE: u32 = 1 << 25;
+pub const IGC_TXDCTL_ENABLE: u32 = 1 << 25;
+/// `SRRCTL`: 2 KiB packet buffer size (value `2`) + Legacy Descriptor Type (`0 << 25`).
+pub const IGC_SRRCTL_LEGACY_2K: u32 = 2;
 
 /// `CTRL` register bits.
 pub const CTRL_LRST: u32 = 1 << 3;
@@ -128,9 +163,107 @@ pub enum ProtocolError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntelNicFamily {
+    E1000e,
+    I219,
+    I225,
+}
+
+/// Queue 0 RX/TX descriptor ring register map for a specific Intel NIC generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntelRingRegs {
+    pub rdbal: usize,
+    pub rdbah: usize,
+    pub rdlen: usize,
+    pub rdh: usize,
+    pub rdt: usize,
+    pub rxdctl: Option<usize>,
+    pub srrctl: Option<usize>,
+    pub tdbal: usize,
+    pub tdbah: usize,
+    pub tdlen: usize,
+    pub tdh: usize,
+    pub tdt: usize,
+    pub txdctl: Option<usize>,
+}
+
+impl IntelNicFamily {
+    /// Classifies supported Intel PCI Ethernet Device IDs across `e1000e`, `I217/I218/I219`, and `I225/I226`.
+    pub const fn from_device_id(device_id: u16) -> Option<Self> {
+        match device_id {
+            E1000E_82574L_DEVICE_ID | E1000_82540EM_DEVICE_ID | 0x10ea | 0x1502 | 0x1503 => {
+                Some(Self::E1000e)
+            }
+            0x153a
+            | 0x153b
+            | 0x1559
+            | 0x155a
+            | 0x15a0..=0x15a3
+            | 0x156f
+            | 0x1570
+            | 0x15b7..=0x15b9
+            | 0x15bb..=0x15be
+            | 0x15d6..=0x15d8
+            | 0x15e3
+            | 0x0d4c..=0x0d55
+            | 0x15f9..=0x15fd
+            | 0x1a1c..=0x1a1f
+            | 0x550a..=0x550f => Some(Self::I219),
+            0x15f2 | 0x15f3 | 0x15f7 | 0x15f8 | 0x3100 | 0x125b | 0x125c | 0x125d | 0x5502
+            | 0x5503 => Some(Self::I225),
+            _ => None,
+        }
+    }
+
+    pub const fn wire_code(self) -> u64 {
+        match self {
+            Self::E1000e => INTEL_FAMILY_E1000E,
+            Self::I219 => INTEL_FAMILY_I219,
+            Self::I225 => INTEL_FAMILY_I225,
+        }
+    }
+
+    pub const fn ring_regs(self) -> IntelRingRegs {
+        match self {
+            Self::E1000e | Self::I219 => IntelRingRegs {
+                rdbal: REG_RDBAL,
+                rdbah: REG_RDBAH,
+                rdlen: REG_RDLEN,
+                rdh: REG_RDH,
+                rdt: REG_RDT,
+                rxdctl: None,
+                srrctl: None,
+                tdbal: REG_TDBAL,
+                tdbah: REG_TDBAH,
+                tdlen: REG_TDLEN,
+                tdh: REG_TDH,
+                tdt: REG_TDT,
+                txdctl: None,
+            },
+            Self::I225 => IntelRingRegs {
+                rdbal: REG_IGC_RDBAL0,
+                rdbah: REG_IGC_RDBAH0,
+                rdlen: REG_IGC_RDLEN0,
+                rdh: REG_IGC_RDH0,
+                rdt: REG_IGC_RDT0,
+                rxdctl: Some(REG_IGC_RXDCTL0),
+                srrctl: Some(REG_IGC_SRRCTL0),
+                tdbal: REG_IGC_TDBAL0,
+                tdbah: REG_IGC_TDBAH0,
+                tdlen: REG_IGC_TDLEN0,
+                tdh: REG_IGC_TDH0,
+                tdt: REG_IGC_TDT0,
+                txdctl: Some(REG_IGC_TXDCTL0),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetInfo {
     pub mac: [u8; 6],
     pub mtu: u64,
+    pub family_code: u64,
 }
 
 /// Decodes the 6-byte Ethernet MAC address stored in Intel `RAL0`/`RAH0`.
@@ -296,11 +429,15 @@ impl Reply {
     }
 
     pub const fn info(mac: [u8; 6], mtu: u64) -> Self {
+        Self::info_with_family(mac, mtu, INTEL_FAMILY_E1000E)
+    }
+
+    pub const fn info_with_family(mac: [u8; 6], mtu: u64, family_code: u64) -> Self {
         Self {
             status: STATUS_OK,
             w1: pack_mac(mac),
             w2: mtu,
-            w3: 0,
+            w3: family_code,
             w4: 0,
         }
     }
@@ -428,5 +565,28 @@ mod tests {
         assert_eq!(validate_send_range(0, 60, 4096), Ok((0, 60)));
         assert_eq!(validate_send_range(0, 13, 4096), Err(STATUS_BOUNDS));
         assert_eq!(validate_recv_range(0, 1514, 4096), Ok((0, 1514)));
+
+        assert_eq!(
+            IntelNicFamily::from_device_id(E1000E_82574L_DEVICE_ID),
+            Some(IntelNicFamily::E1000e)
+        );
+        assert_eq!(
+            IntelNicFamily::from_device_id(INTEL_I219_V_DEVICE_ID),
+            Some(IntelNicFamily::I219)
+        );
+        assert_eq!(
+            IntelNicFamily::from_device_id(INTEL_I225_V_DEVICE_ID),
+            Some(IntelNicFamily::I225)
+        );
+        assert_eq!(
+            IntelNicFamily::from_device_id(INTEL_I226_V_DEVICE_ID),
+            Some(IntelNicFamily::I225)
+        );
+        let igc = IntelNicFamily::I225.ring_regs();
+        assert_eq!(igc.rdbal, REG_IGC_RDBAL0);
+        assert_eq!(igc.tdbal, REG_IGC_TDBAL0);
+        assert_eq!(igc.rxdctl, Some(REG_IGC_RXDCTL0));
+        assert_eq!(igc.txdctl, Some(REG_IGC_TXDCTL0));
+        assert_eq!(igc.srrctl, Some(REG_IGC_SRRCTL0));
     }
 }

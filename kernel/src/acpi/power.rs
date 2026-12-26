@@ -2,7 +2,10 @@
 //! Pure `#![no_std]` ACPI AC/Battery/Thermal/EC discovery (`ECDT`, `DSDT`/`SSDT` AML scan,
 //! `FADT` PM profile) and `POWER_INFO` ABI word packing (`#![forbid(unsafe_code)]`).
 
-use super::{AcpiError, GenericAddress, SDT_HEADER_LEN, validate_sdt};
+use super::{
+    AcpiError, EcBatteryMap, EcLiveSnapshot, GenericAddress, SDT_HEADER_LEN,
+    scan_aml_ec_battery_map, validate_sdt,
+};
 
 /// Minimum length of an ACPI `ECDT` (Embedded Controller Boot Resources Table).
 const ECDT_MIN_LEN: usize = 65;
@@ -15,6 +18,10 @@ pub const POWER_FLAG_HAS_RESET: u64 = 1 << 3;
 pub const POWER_FLAG_HAS_EC: u64 = 1 << 4;
 pub const POWER_FLAG_TEMP_HW_DTS: u64 = 1 << 5;
 pub const POWER_FLAG_FADT_PRESENT: u64 = 1 << 6;
+pub const POWER_FLAG_BATTERY_CHARGING: u64 = 1 << 7;
+pub const POWER_FLAG_BATTERY_DISCHARGING: u64 = 1 << 8;
+pub const POWER_FLAG_EC_LIVE: u64 = 1 << 9;
+pub const POWER_FLAG_HAS_BACKLIGHT: u64 = 1 << 10;
 
 /// Nominal thermal baseline in tenths of °C (`38.0°C`) when hardware CPU DTS is unavailable
 /// (e.g. virtualized QEMU guests without `CPUID.06H.EAX[0]`).
@@ -72,6 +79,7 @@ pub struct AmlPowerSummary {
     pub batteries: u8,
     pub thermal_zones: u8,
     pub embedded_controllers: u8,
+    pub ec_map: EcBatteryMap,
 }
 
 impl AmlPowerSummary {
@@ -82,6 +90,7 @@ impl AmlPowerSummary {
         self.embedded_controllers = self
             .embedded_controllers
             .saturating_add(other.embedded_controllers);
+        self.ec_map.merge(other.ec_map);
     }
 }
 
@@ -143,6 +152,7 @@ pub fn scan_aml_power_devices(aml: &[u8]) -> AmlPowerSummary {
         }
         i += 1;
     }
+    out.ec_map = scan_aml_ec_battery_map(aml);
     out
 }
 
@@ -186,22 +196,66 @@ pub struct AcpiPlatformTelemetry {
     pub embedded_controllers: u8,
     pub ec_cmd_port: u16,
     pub ec_data_port: u16,
+    pub ec_map: EcBatteryMap,
 }
 
 impl AcpiPlatformTelemetry {
+    /// Default AC mains expectation before any live EC register readout.
+    pub const fn default_ac_online(self) -> bool {
+        let battery_present = self.batteries > 0;
+        !battery_present || self.ac_adapters > 0 || self.pm_profile != 2
+    }
+
     /// Packs platform ACPI telemetry and live thermal sensor data into the 8-word
-    /// `runtime::POWER_INFO` control reply.
+    /// `runtime::POWER_INFO` control reply (without live EC overrides).
     pub const fn pack_abi_words(
         self,
         temp_deci_c: u16,
         temp_from_dts: bool,
         dts_tj_max_c: u8,
     ) -> [u64; 8] {
+        self.pack_abi_words_with_ec(temp_deci_c, temp_from_dts, dts_tj_max_c, None)
+    }
+
+    /// Packs platform ACPI telemetry, live CPU thermal sensor data, and optional live
+    /// Embedded Controller battery/AC/backlight state into the 8-word `POWER_INFO` reply.
+    pub const fn pack_abi_words_with_ec(
+        self,
+        temp_deci_c: u16,
+        temp_from_dts: bool,
+        dts_tj_max_c: u8,
+        ec_live: Option<EcLiveSnapshot>,
+    ) -> [u64; 8] {
         let battery_present = self.batteries > 0;
         let has_ec = self.ec_cmd_port != 0 || self.embedded_controllers > 0;
-        // Desktop/server/VM platforms without batteries (or with an AC adapter present)
-        // operate on mains AC power at 100%.
-        let ac_online = !battery_present || self.ac_adapters > 0 || self.pm_profile != 2;
+        let (ac_online, battery_pct, charging, discharging, from_ec, backlight_pct) = match ec_live
+        {
+            Some(snap) => (
+                snap.ac_online,
+                if snap.battery_pct > 100 {
+                    100u64
+                } else {
+                    snap.battery_pct as u64
+                },
+                snap.charging,
+                snap.discharging,
+                snap.from_ec,
+                if snap.backlight_pct > 100 {
+                    100u64
+                } else {
+                    snap.backlight_pct as u64
+                },
+            ),
+            None => (
+                self.default_ac_online(),
+                100u64,
+                false,
+                false,
+                false,
+                100u64,
+            ),
+        };
+        let has_backlight = self.ec_map.has_acpi_backlight || self.ec_map.backlight_off.is_some();
         let mut flags = 0u64;
         if ac_online {
             flags |= POWER_FLAG_AC_ONLINE;
@@ -224,7 +278,18 @@ impl AcpiPlatformTelemetry {
         if self.fadt_present {
             flags |= POWER_FLAG_FADT_PRESENT;
         }
-        let battery_pct = 100u64;
+        if charging {
+            flags |= POWER_FLAG_BATTERY_CHARGING;
+        }
+        if discharging {
+            flags |= POWER_FLAG_BATTERY_DISCHARGING;
+        }
+        if from_ec {
+            flags |= POWER_FLAG_EC_LIVE;
+        }
+        if has_backlight {
+            flags |= POWER_FLAG_HAS_BACKLIGHT;
+        }
         let counts = (self.ac_adapters as u64)
             | ((self.batteries as u64) << 8)
             | ((self.thermal_zones as u64) << 16)
@@ -240,7 +305,7 @@ impl AcpiPlatformTelemetry {
             counts,
             ports,
             dts_tj_max_c as u64,
-            0,
+            backlight_pct,
         ]
     }
 }
@@ -323,6 +388,7 @@ mod tests {
             embedded_controllers: summary.embedded_controllers,
             ec_cmd_port: 0x66,
             ec_data_port: 0x62,
+            ec_map: summary.ec_map,
         };
         let words = telemetry.pack_abi_words(435, true, 100);
         assert_ne!(words[0] & POWER_FLAG_AC_ONLINE, 0);
@@ -341,5 +407,29 @@ mod tests {
         assert_eq!((words[5] >> 16) & 0xFFFF, 0x66);
         assert_eq!((words[5] >> 32) & 0xFFFF, 0x62);
         assert_eq!(words[6], 100);
+        assert_eq!(words[7], 100);
+
+        let mut laptop = telemetry;
+        laptop.ec_map.has_acpi_backlight = true;
+        let ec_words = laptop.pack_abi_words_with_ec(
+            410,
+            true,
+            100,
+            Some(EcLiveSnapshot {
+                ac_online: false,
+                charging: false,
+                discharging: true,
+                battery_pct: 63,
+                backlight_pct: 70,
+                from_ec: true,
+            }),
+        );
+        assert_eq!(ec_words[0] & POWER_FLAG_AC_ONLINE, 0);
+        assert_ne!(ec_words[0] & POWER_FLAG_BATTERY_DISCHARGING, 0);
+        assert_eq!(ec_words[0] & POWER_FLAG_BATTERY_CHARGING, 0);
+        assert_ne!(ec_words[0] & POWER_FLAG_EC_LIVE, 0);
+        assert_ne!(ec_words[0] & POWER_FLAG_HAS_BACKLIGHT, 0);
+        assert_eq!(ec_words[1], 63);
+        assert_eq!(ec_words[7], 70);
     }
 }

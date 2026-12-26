@@ -729,8 +729,13 @@ pub(super) fn publish_power_telemetry(
     let has_ec = (flags & (1 << 4)) != 0;
     let temp_hw_dts = (flags & (1 << 5)) != 0;
     let fadt_present = (flags & (1 << 6)) != 0;
+    let charging = (flags & (1 << 7)) != 0;
+    let discharging = (flags & (1 << 8)) != 0;
+    let ec_live = (flags & (1 << 9)) != 0;
+    let has_backlight = (flags & (1 << 10)) != 0;
     let battery_pct = words[1].min(100);
     let temp_deci_c = words[2].min(2000);
+    let backlight_pct = words[7].min(100);
     let pm_profile = match words[3] {
         1 => "Desktop",
         2 => "Mobile",
@@ -774,6 +779,11 @@ pub(super) fn publish_power_telemetry(
                 Value::Bool(battery_present),
             ),
             (String::from("battery_pct"), Value::U64(battery_pct)),
+            (String::from("charging"), Value::Bool(charging)),
+            (String::from("discharging"), Value::Bool(discharging)),
+            (String::from("ec_live"), Value::Bool(ec_live)),
+            (String::from("has_backlight"), Value::Bool(has_backlight)),
+            (String::from("backlight_pct"), Value::U64(backlight_pct)),
             (String::from("temp_deci_c"), Value::U64(temp_deci_c)),
             (
                 String::from("temp_source"),
