@@ -65,6 +65,7 @@ members = [
     "apps/rcc",
     "apps/ld-rustic",
     "apps/std-smoke",
+    "apps/linux-compat",
     "tools/xtask",
     "tools/mkfs",
 ]

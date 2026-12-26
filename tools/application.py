@@ -62,6 +62,7 @@ STANDALONE_APPS = (
     "rcc",
     "ld-rustic",
     "std-smoke",
+    "linux-compat",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024
 

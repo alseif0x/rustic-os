@@ -381,6 +381,7 @@ def _locate_standalone_bins():
         "bin/rbus-inspector.elf": shell_runner.locate_standalone_elf("rbus-inspector", ROOT),
         "bin/rcc.elf": shell_runner.locate_standalone_elf("rcc", ROOT),
         "bin/std-smoke.elf": shell_runner.locate_standalone_elf("std-smoke", ROOT),
+        "bin/linux-run.elf": shell_runner.locate_standalone_elf("linux-compat", ROOT),
         "lib/ld-rustic.so": shell_runner.locate_standalone_elf("ld-rustic", ROOT),
     }
 

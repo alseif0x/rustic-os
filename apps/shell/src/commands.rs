@@ -824,6 +824,10 @@ fn execute_stage(
             crate::m58_cmds::cmd_cc(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
             Ok(false)
         }
+        "linux-run" => {
+            crate::linux_cmds::cmd_linux_run(stage, is_single, state, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }
