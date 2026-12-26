@@ -480,7 +480,7 @@ pub(super) fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack>
     Some(McpStack { vsock_pid, mcp_pid })
 }
 
-pub(super) fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64, u64)> {
+pub(super) fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64, u64, u64)> {
     for driver_id in [abi::VIRTIO_NET_DRV, abi::E1000E_DRV, abi::RTL8169_DRV] {
         let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
             continue;
@@ -497,8 +497,8 @@ pub(super) fn spawn_and_probe_net_driver(me: u64) -> Option<(u64, u64, u64)> {
             continue;
         }
         let probe = Endpoint::from_bootstrap(sup_ep);
-        if probe_driver_info(&probe, pid) {
-            return Some((pid, sup_ep, driver_id));
+        if let Some(words) = probe_driver_info_words(&probe, pid) {
+            return Some((pid, sup_ep, driver_id, words[3]));
         }
         let _ = probe.close();
         reap_with_grace(pid, SHUTDOWN_GRACE_TICKS);
@@ -549,14 +549,18 @@ pub(super) fn start_net_stack(
         return None;
     }
 
-    // 2. Probe Ethernet NIC driver (`virtio-net-drv`, `e1000e-drv`, `rtl8169-drv`,
-    //    or USB-Ethernet CDC-ECM / RNDIS via `xhci-drv`).
-    let nic_found = if let Some((pid, ep, id)) = spawn_and_probe_net_driver(me) {
+    // 2. Probe Ethernet NIC driver (`virtio-net-drv`, `e1000e-drv` incl. I219/I225/I226,
+    //    `rtl8169-drv` incl. RTL8139/RTL8125/RTL8126, or USB-Ethernet via `xhci-drv`).
+    let nic_found = if let Some((pid, ep, id, chip_code)) = spawn_and_probe_net_driver(me) {
         close_unused_usb_net(usb_storage);
-        let label = match id {
-            abi::VIRTIO_NET_DRV => "virtio-net",
-            abi::E1000E_DRV => "e1000e",
-            abi::RTL8169_DRV => "rtl8169",
+        let label = match (id, chip_code) {
+            (abi::VIRTIO_NET_DRV, _) => "virtio-net",
+            (abi::E1000E_DRV, 1) => "intel-i219",
+            (abi::E1000E_DRV, 2) => "intel-i225",
+            (abi::E1000E_DRV, _) => "e1000e",
+            (abi::RTL8169_DRV, 1) => "rtl8139",
+            (abi::RTL8169_DRV, 2) => "rtl8125",
+            (abi::RTL8169_DRV, _) => "rtl8169",
             _ => "pci-eth",
         };
         Some((pid, ep, id, label))

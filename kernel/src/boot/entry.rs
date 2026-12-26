@@ -327,6 +327,7 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
             embedded_controllers: aml_power.embedded_controllers,
             ec_cmd_port: ecdt.map_or(0, |e| e.cmd_port),
             ec_data_port: ecdt.map_or(0, |e| e.data_port),
+            ec_map: aml_power.ec_map,
         });
     }
 

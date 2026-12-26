@@ -12,14 +12,15 @@ use rustic_sdk::{
 use crate::protocol::{
     CR_BUFE, CR_RE, CR_RST, CR_TE, ChipFamily, DMA_BYTES, DMA_PAGES, ETH_MTU, MAX_ETH_FRAME_BYTES,
     MAX_PCI_SCAN_INDEX, MIN_ETH_FRAME_BYTES, MIN_MMIO_BYTES, MIN_WIRE_TX_BYTES, NetInfo,
-    R8169_DESC_BYTES, R8169_DESC_OWN, R8169_RCR_CONFIG, R8169_RING_SIZE, R8169_RX_BUF_OFFSET,
-    R8169_RX_RING_OFFSET, R8169_RX_SLOT_BYTES, R8169_TCR_CONFIG, R8169_TPPOLL_NPQ,
-    R8169_TX_BUF_OFFSET, R8169_TX_RING_OFFSET, RCR_8139_CONFIG, REALTEK_VENDOR_ID, REG_8139_CAPR,
-    REG_8139_RBSTART, REG_8139_TSAD0, REG_8139_TSD0, REG_8169_CPCR, REG_8169_MTPS,
-    REG_8169_RDSAR_HI, REG_8169_RDSAR_LO, REG_8169_RMS, REG_8169_TNPDS_HI, REG_8169_TNPDS_LO,
-    REG_8169_TPPOLL, REG_CFG9346, REG_CONFIG1, REG_CR, REG_IDR0, REG_IDR4, REG_IMR, REG_ISR,
-    REG_MAR0, REG_MAR4, REG_RCR, REG_TCR, RTL8139_RX_BUF_OFFSET, RTL8139_TX_BUF_BASE,
-    RTL8139_TX_SLOTS, STATUS_INVALID, STATUS_IO, STATUS_TIMEOUT, SUPPORTED_DEVICE_IDS,
+    PCI_CLASS_ETHERNET, R8125_RCR_CONFIG, R8125_TPPOLL_NPQ, R8169_DESC_BYTES, R8169_DESC_OWN,
+    R8169_RCR_CONFIG, R8169_RING_SIZE, R8169_RX_BUF_OFFSET, R8169_RX_RING_OFFSET,
+    R8169_RX_SLOT_BYTES, R8169_TCR_CONFIG, R8169_TPPOLL_NPQ, R8169_TX_BUF_OFFSET,
+    R8169_TX_RING_OFFSET, RCR_8139_CONFIG, REALTEK_VENDOR_ID, REG_8125_IMR0, REG_8125_ISR0,
+    REG_8125_TPPOLL, REG_8139_CAPR, REG_8139_RBSTART, REG_8139_TSAD0, REG_8139_TSD0, REG_8169_CPCR,
+    REG_8169_MTPS, REG_8169_RDSAR_HI, REG_8169_RDSAR_LO, REG_8169_RMS, REG_8169_TNPDS_HI,
+    REG_8169_TNPDS_LO, REG_8169_TPPOLL, REG_CFG9346, REG_CONFIG1, REG_CR, REG_IDR0, REG_IDR4,
+    REG_IMR, REG_ISR, REG_MAR0, REG_MAR4, REG_RCR, REG_TCR, RTL8139_RX_BUF_OFFSET,
+    RTL8139_TX_BUF_BASE, RTL8139_TX_SLOTS, STATUS_INVALID, STATUS_IO, STATUS_TIMEOUT,
     TCR_8139_CONFIG, TSD_OWN, TSD_TOK, TX_SLOT_STRIDE, advance_rtl8139_rx, decode_idr_mac,
     encode_r8169_rx_desc, encode_r8169_tx_desc,
 };
@@ -45,20 +46,31 @@ pub struct Rtl8169Driver {
 
 impl Rtl8169Driver {
     pub fn open() -> Result<Self, DriverError> {
-        for device_id in SUPPORTED_DEVICE_IDS {
-            let Some(family) = ChipFamily::from_device_id(device_id) else {
+        for index in 0..MAX_PCI_SCAN_INDEX {
+            let dev = match PciDevice::find(
+                rustic_sdk::abi::hw::PCI_MATCH_CLASS,
+                PCI_CLASS_ETHERNET,
+                index,
+            ) {
+                Ok(d) => d,
+                Err(hw::Error::NotFound | hw::Error::Denied) => break,
+                Err(_) => continue,
+            };
+            let Ok(info) = dev.info() else {
+                let _ = dev.release();
                 continue;
             };
-            for index in 0..MAX_PCI_SCAN_INDEX {
-                let dev = match PciDevice::find(REALTEK_VENDOR_ID, device_id, index) {
-                    Ok(d) => d,
-                    Err(hw::Error::NotFound | hw::Error::Denied) => break,
-                    Err(_) => continue,
-                };
-                match Self::init_device(dev, family) {
-                    Ok(driver) => return Ok(driver),
-                    Err(_) => continue,
-                }
+            if info.vendor_id != REALTEK_VENDOR_ID {
+                let _ = dev.release();
+                continue;
+            }
+            let Some(family) = ChipFamily::from_device_id(info.device_id) else {
+                let _ = dev.release();
+                continue;
+            };
+            match Self::init_device(dev, family) {
+                Ok(driver) => return Ok(driver),
+                Err(_) => continue,
             }
         }
         Err(DriverError::NotFound)
@@ -129,10 +141,17 @@ impl Rtl8169Driver {
             let mac = decode_idr_mac(idr0, idr4);
 
             // Disable IRQs and clear pending status.
-            bar.write16(REG_IMR, 0x0000)
-                .map_err(|_| DriverError::Hardware)?;
-            bar.write16(REG_ISR, 0xffff)
-                .map_err(|_| DriverError::Hardware)?;
+            if family == ChipFamily::Rtl8125 {
+                bar.write32(REG_8125_IMR0, 0x0000_0000)
+                    .map_err(|_| DriverError::Hardware)?;
+                bar.write32(REG_8125_ISR0, 0xffff_ffff)
+                    .map_err(|_| DriverError::Hardware)?;
+            } else {
+                bar.write16(REG_IMR, 0x0000)
+                    .map_err(|_| DriverError::Hardware)?;
+                bar.write16(REG_ISR, 0xffff)
+                    .map_err(|_| DriverError::Hardware)?;
+            }
 
             let dma_phys = dma.phys();
             match family {
@@ -159,7 +178,7 @@ impl Rtl8169Driver {
                     bar.write8(REG_CR, CR_RE | CR_TE)
                         .map_err(|_| DriverError::Hardware)?;
                 }
-                ChipFamily::Rtl8169 => {
+                ChipFamily::Rtl8169 | ChipFamily::Rtl8125 => {
                     // Populate 16 RX descriptors (OWN=1, EOR on last) and 16 idle TX descriptors.
                     for i in 0..R8169_RING_SIZE {
                         let eor = i + 1 == R8169_RING_SIZE;
@@ -203,7 +222,12 @@ impl Rtl8169Driver {
                         .map_err(|_| DriverError::Hardware)?;
                     bar.write32(REG_MAR4, 0xffff_ffff)
                         .map_err(|_| DriverError::Hardware)?;
-                    bar.write32(REG_RCR, R8169_RCR_CONFIG)
+                    let rcr = if family == ChipFamily::Rtl8125 {
+                        R8125_RCR_CONFIG
+                    } else {
+                        R8169_RCR_CONFIG
+                    };
+                    bar.write32(REG_RCR, rcr)
                         .map_err(|_| DriverError::Hardware)?;
                     bar.write32(REG_TCR, R8169_TCR_CONFIG)
                         .map_err(|_| DriverError::Hardware)?;
@@ -239,6 +263,7 @@ impl Rtl8169Driver {
         NetInfo {
             mac: self.mac,
             mtu: ETH_MTU,
+            chip_code: self.family.wire_code(),
         }
     }
 
@@ -287,7 +312,7 @@ impl Rtl8169Driver {
                 }
                 Ok(frame.len())
             }
-            ChipFamily::Rtl8169 => {
+            ChipFamily::Rtl8169 | ChipFamily::Rtl8125 => {
                 let slot = self.tx_slot;
                 dma_copy_to(&self.dma, R8169_TX_BUF_OFFSET, frame)?;
                 if wire_len > frame.len() {
@@ -307,8 +332,13 @@ impl Rtl8169Driver {
                 let desc_off = R8169_TX_RING_OFFSET + slot * R8169_DESC_BYTES;
                 write_r8169_desc(&self.dma, desc_off, desc).map_err(|_| STATUS_IO)?;
                 fence(Ordering::SeqCst);
-                bar.write8(REG_8169_TPPOLL, R8169_TPPOLL_NPQ)
-                    .map_err(|_| STATUS_IO)?;
+                if self.family == ChipFamily::Rtl8125 {
+                    bar.write16(REG_8125_TPPOLL, R8125_TPPOLL_NPQ)
+                        .map_err(|_| STATUS_IO)?;
+                } else {
+                    bar.write8(REG_8169_TPPOLL, R8169_TPPOLL_NPQ)
+                        .map_err(|_| STATUS_IO)?;
+                }
 
                 let mut sent = false;
                 for _ in 0..TX_SPIN_BUDGET {
@@ -375,7 +405,7 @@ impl Rtl8169Driver {
                     Ok(None)
                 }
             }
-            ChipFamily::Rtl8169 => {
+            ChipFamily::Rtl8169 | ChipFamily::Rtl8125 => {
                 let slot = self.rx_cursor;
                 let desc_off = R8169_RX_RING_OFFSET + slot * R8169_DESC_BYTES;
                 fence(Ordering::Acquire);
@@ -412,7 +442,11 @@ impl Rtl8169Driver {
     pub fn shutdown(mut self) {
         if let Some(bar) = self.bar.take() {
             let _ = bar.write8(REG_CR, 0x00);
-            let _ = bar.write16(REG_IMR, 0x0000);
+            if self.family == ChipFamily::Rtl8125 {
+                let _ = bar.write32(REG_8125_IMR0, 0x0000_0000);
+            } else {
+                let _ = bar.write16(REG_IMR, 0x0000);
+            }
             fence(Ordering::SeqCst);
         }
         let _ = self.dev.release();

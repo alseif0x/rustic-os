@@ -13,15 +13,14 @@ use rustic_sdk::{
 };
 
 use crate::protocol::{
-    CTRL_ASDE, CTRL_ILOS, CTRL_LRST, CTRL_RST, CTRL_SLU, DMA_PAGES, E1000_82540EM_DEVICE_ID,
-    E1000E_82574L_DEVICE_ID, ETH_MTU, INTEL_VENDOR_ID, MAX_ETH_FRAME_BYTES, MAX_PCI_SCAN_INDEX,
-    MAX_RX_FRAMES, MIN_BAR0_BYTES, MIN_ETH_FRAME_BYTES, NetInfo, RAH_AV, RCTL_CONFIG, REG_CTRL,
-    REG_ICR, REG_IMC, REG_MTA_BASE, REG_MTA_DWORDS, REG_RAH0, REG_RAL0, REG_RCTL, REG_RDBAH,
-    REG_RDBAL, REG_RDH, REG_RDLEN, REG_RDT, REG_TCTL, REG_TDBAH, REG_TDBAL, REG_TDH, REG_TDLEN,
-    REG_TDT, REG_TIPG, RING_BYTES, RING_SIZE, RX_RING_OFFSET, RXD_STAT_DD, RXD_STAT_EOP,
-    STATUS_BOUNDS, STATUS_IO, STATUS_TIMEOUT, TCTL_CONFIG, TIPG_COPPER, TX_BUF_OFFSET,
-    TX_RING_OFFSET, TXD_CMD_SEND, TXD_STAT_DD, decode_ral_rah_mac, rx_desc_offset, rx_slot_offset,
-    tx_desc_offset,
+    CTRL_ASDE, CTRL_EXT_DRV_LOAD, CTRL_ILOS, CTRL_LRST, CTRL_RST, CTRL_SLU, DMA_PAGES, ETH_MTU,
+    IGC_RXDCTL_ENABLE, IGC_SRRCTL_LEGACY_2K, IGC_TXDCTL_ENABLE, INTEL_VENDOR_ID, IntelNicFamily,
+    IntelRingRegs, MAX_ETH_FRAME_BYTES, MAX_PCI_SCAN_INDEX, MAX_RX_FRAMES, MIN_BAR0_BYTES,
+    MIN_ETH_FRAME_BYTES, NetInfo, PCI_CLASS_ETHERNET, RAH_AV, RCTL_CONFIG, REG_CTRL, REG_CTRL_EXT,
+    REG_ICR, REG_IMC, REG_MTA_BASE, REG_MTA_DWORDS, REG_RAH0, REG_RAL0, REG_RCTL, REG_TCTL,
+    REG_TIPG, RING_BYTES, RING_SIZE, RX_RING_OFFSET, RXD_STAT_DD, RXD_STAT_EOP, STATUS_BOUNDS,
+    STATUS_IO, STATUS_TIMEOUT, TCTL_CONFIG, TIPG_COPPER, TX_BUF_OFFSET, TX_RING_OFFSET,
+    TXD_CMD_SEND, TXD_STAT_DD, decode_ral_rah_mac, rx_desc_offset, rx_slot_offset, tx_desc_offset,
 };
 
 const RESET_POLL_BUDGET: usize = 500_000;
@@ -39,6 +38,8 @@ pub struct E1000eDriver {
     dev: PciDevice,
     bar0: Option<MmioBar>,
     dma: DmaBuffer,
+    family: IntelNicFamily,
+    rings: IntelRingRegs,
     mac: [u8; 6],
     rx_cur: usize,
     tx_tail: usize,
@@ -46,25 +47,41 @@ pub struct E1000eDriver {
 }
 
 impl E1000eDriver {
-    /// Claims and initializes the first Intel `e1000e` (`8086:10D3`) or `e1000` (`8086:100E`) NIC.
+    /// Claims and initializes the first supported Intel PCIe Ethernet NIC
+    /// (`82574L`/`82540EM`, `I217`/`I218`/`I219`, or `I225`/`I226` 2.5GbE).
     pub fn open() -> Result<Self, DriverError> {
-        for dev_id in [E1000E_82574L_DEVICE_ID, E1000_82540EM_DEVICE_ID] {
-            for index in 0..MAX_PCI_SCAN_INDEX {
-                let dev = match PciDevice::find(INTEL_VENDOR_ID, dev_id, index) {
-                    Ok(device) => device,
-                    Err(hw::Error::NotFound | hw::Error::Denied) => break,
-                    Err(_) => continue,
-                };
-                match Self::init_device(dev) {
-                    Ok(driver) => return Ok(driver),
-                    Err(_) => continue,
-                }
+        for index in 0..MAX_PCI_SCAN_INDEX {
+            let dev = match PciDevice::find(
+                rustic_sdk::abi::hw::PCI_MATCH_CLASS,
+                PCI_CLASS_ETHERNET,
+                index,
+            ) {
+                Ok(device) => device,
+                Err(hw::Error::NotFound | hw::Error::Denied) => break,
+                Err(_) => continue,
+            };
+            let Ok(info) = dev.info() else {
+                let _ = dev.release();
+                continue;
+            };
+            if info.vendor_id != INTEL_VENDOR_ID {
+                let _ = dev.release();
+                continue;
+            }
+            let Some(family) = IntelNicFamily::from_device_id(info.device_id) else {
+                let _ = dev.release();
+                continue;
+            };
+            match Self::init_device(dev, family) {
+                Ok(driver) => return Ok(driver),
+                Err(_) => continue,
             }
         }
         Err(DriverError::NotFound)
     }
 
-    fn init_device(dev: PciDevice) -> Result<Self, DriverError> {
+    fn init_device(dev: PciDevice, family: IntelNicFamily) -> Result<Self, DriverError> {
+        let rings = family.ring_regs();
         if dev
             .enable(ENABLE_MEM | ENABLE_BUS_MASTER | DISABLE_INTX)
             .is_err()
@@ -165,31 +182,54 @@ impl E1000eDriver {
 
             fence(Ordering::SeqCst);
 
+            // Notify Intel ME / AMT firmware that the OS driver owns the NIC (`I219` / `I225`).
+            if matches!(family, IntelNicFamily::I219 | IntelNicFamily::I225) {
+                let ext = bar0
+                    .read32(REG_CTRL_EXT)
+                    .map_err(|_| DriverError::Hardware)?;
+                bar0.write32(REG_CTRL_EXT, ext | CTRL_EXT_DRV_LOAD)
+                    .map_err(|_| DriverError::Hardware)?;
+            }
+
             // Program RX ring registers (RDT = RING_SIZE - 1 so all 16 descriptors are armed).
             let rx_phys = dma_phys + RX_RING_OFFSET as u64;
-            bar0.write32(REG_RDBAL, rx_phys as u32)
+            bar0.write32(rings.rdbal, rx_phys as u32)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_RDBAH, (rx_phys >> 32) as u32)
+            bar0.write32(rings.rdbah, (rx_phys >> 32) as u32)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_RDLEN, RING_BYTES)
+            bar0.write32(rings.rdlen, RING_BYTES)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_RDH, 0)
+            if let Some(srrctl) = rings.srrctl {
+                bar0.write32(srrctl, IGC_SRRCTL_LEGACY_2K)
+                    .map_err(|_| DriverError::Hardware)?;
+            }
+            bar0.write32(rings.rdh, 0)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_RDT, (RING_SIZE - 1) as u32)
+            bar0.write32(rings.rdt, (RING_SIZE - 1) as u32)
                 .map_err(|_| DriverError::Hardware)?;
+            if let Some(rxdctl) = rings.rxdctl {
+                let cur = bar0.read32(rxdctl).map_err(|_| DriverError::Hardware)?;
+                bar0.write32(rxdctl, cur | IGC_RXDCTL_ENABLE)
+                    .map_err(|_| DriverError::Hardware)?;
+            }
 
             // Program TX ring registers.
             let tx_phys = dma_phys + TX_RING_OFFSET as u64;
-            bar0.write32(REG_TDBAL, tx_phys as u32)
+            bar0.write32(rings.tdbal, tx_phys as u32)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_TDBAH, (tx_phys >> 32) as u32)
+            bar0.write32(rings.tdbah, (tx_phys >> 32) as u32)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_TDLEN, RING_BYTES)
+            bar0.write32(rings.tdlen, RING_BYTES)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_TDH, 0)
+            bar0.write32(rings.tdh, 0)
                 .map_err(|_| DriverError::Hardware)?;
-            bar0.write32(REG_TDT, 0)
+            bar0.write32(rings.tdt, 0)
                 .map_err(|_| DriverError::Hardware)?;
+            if let Some(txdctl) = rings.txdctl {
+                let cur = bar0.read32(txdctl).map_err(|_| DriverError::Hardware)?;
+                bar0.write32(txdctl, cur | IGC_TXDCTL_ENABLE)
+                    .map_err(|_| DriverError::Hardware)?;
+            }
             bar0.write32(REG_TIPG, TIPG_COPPER)
                 .map_err(|_| DriverError::Hardware)?;
 
@@ -208,6 +248,8 @@ impl E1000eDriver {
                 dev,
                 bar0: Some(bar0),
                 dma,
+                family,
+                rings,
                 mac,
                 rx_cur: 0,
                 tx_tail: 0,
@@ -227,6 +269,7 @@ impl E1000eDriver {
         NetInfo {
             mac: self.mac,
             mtu: ETH_MTU,
+            family_code: self.family.wire_code(),
         }
     }
 
@@ -265,7 +308,7 @@ impl E1000eDriver {
             // Re-arm descriptor and advance RDT to this completed slot.
             let _ = self.dma.write64(desc_off + 8, 0);
             fence(Ordering::SeqCst);
-            let _ = bar0.write32(REG_RDT, self.rx_cur as u32);
+            let _ = bar0.write32(self.rings.rdt, self.rx_cur as u32);
             self.rx_cur = (self.rx_cur + 1) % RING_SIZE;
         }
     }
@@ -297,7 +340,7 @@ impl E1000eDriver {
 
         self.tx_tail = (slot + 1) % RING_SIZE;
         fence(Ordering::SeqCst);
-        bar0.write32(REG_TDT, self.tx_tail as u32)
+        bar0.write32(self.rings.tdt, self.tx_tail as u32)
             .map_err(|_| STATUS_IO)?;
 
         let mut done = false;

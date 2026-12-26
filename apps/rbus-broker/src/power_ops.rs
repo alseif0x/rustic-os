@@ -26,6 +26,11 @@ pub(crate) struct PowerTelemetry {
     pub ac_online: bool,
     pub battery_present: bool,
     pub battery_pct: u64,
+    pub charging: bool,
+    pub discharging: bool,
+    pub ec_live: bool,
+    pub has_backlight: bool,
+    pub backlight_pct: u64,
     pub temp_deci_c: u64,
     pub temp_source: String,
     pub pm_profile: String,
@@ -52,6 +57,11 @@ impl PowerTelemetry {
             ac_online: true,
             battery_present: false,
             battery_pct: 100,
+            charging: false,
+            discharging: false,
+            ec_live: false,
+            has_backlight: false,
+            backlight_pct: 100,
             temp_deci_c: 380,
             temp_source: String::from("acpi-nominal"),
             pm_profile: String::from("Unspecified"),
@@ -103,6 +113,36 @@ pub(crate) fn register_power_actions(actions: &mut Vec<ActionDesc>) {
                 "True when ACPI battery detected",
             ),
             p("battery_pct", ParamType::U64, true, "Charge level 0..100"),
+            p(
+                "charging",
+                ParamType::Bool,
+                false,
+                "Battery actively charging",
+            ),
+            p(
+                "discharging",
+                ParamType::Bool,
+                false,
+                "Battery actively discharging",
+            ),
+            p(
+                "ec_live",
+                ParamType::Bool,
+                false,
+                "Telemetry read live from ACPI Embedded Controller",
+            ),
+            p(
+                "has_backlight",
+                ParamType::Bool,
+                false,
+                "ACPI panel backlight control available",
+            ),
+            p(
+                "backlight_pct",
+                ParamType::U64,
+                false,
+                "Panel backlight brightness 0..100",
+            ),
             p(
                 "temp_deci_c",
                 ParamType::U64,
@@ -174,6 +214,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Value::Bool(t.battery_present),
             ),
             (String::from("battery_pct"), Value::U64(t.battery_pct)),
+            (String::from("charging"), Value::Bool(t.charging)),
+            (String::from("discharging"), Value::Bool(t.discharging)),
+            (String::from("ec_live"), Value::Bool(t.ec_live)),
+            (String::from("has_backlight"), Value::Bool(t.has_backlight)),
+            (String::from("backlight_pct"), Value::U64(t.backlight_pct)),
             (String::from("temp_deci_c"), Value::U64(t.temp_deci_c)),
             (
                 String::from("temp_source"),
@@ -214,6 +259,21 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         if let Some(v) = req.arg("battery_pct").and_then(Value::as_u64) {
             self.power.battery_pct = v.min(100);
+        }
+        if let Some(v) = req.arg("charging").and_then(Value::as_bool) {
+            self.power.charging = v;
+        }
+        if let Some(v) = req.arg("discharging").and_then(Value::as_bool) {
+            self.power.discharging = v;
+        }
+        if let Some(v) = req.arg("ec_live").and_then(Value::as_bool) {
+            self.power.ec_live = v;
+        }
+        if let Some(v) = req.arg("has_backlight").and_then(Value::as_bool) {
+            self.power.has_backlight = v;
+        }
+        if let Some(v) = req.arg("backlight_pct").and_then(Value::as_u64) {
+            self.power.backlight_pct = v.min(100);
         }
         if let Some(v) = req.arg("temp_deci_c").and_then(Value::as_u64) {
             self.power.temp_deci_c = v.min(2000);
@@ -332,6 +392,11 @@ mod tests {
                 (String::from("ac_online"), Value::Bool(true)),
                 (String::from("battery_present"), Value::Bool(true)),
                 (String::from("battery_pct"), Value::U64(87)),
+                (String::from("charging"), Value::Bool(true)),
+                (String::from("discharging"), Value::Bool(false)),
+                (String::from("ec_live"), Value::Bool(true)),
+                (String::from("has_backlight"), Value::Bool(true)),
+                (String::from("backlight_pct"), Value::U64(80)),
                 (String::from("temp_deci_c"), Value::U64(425)),
                 (
                     String::from("temp_source"),
@@ -384,6 +449,11 @@ mod tests {
         let resp = engine.handle_call(app, &read_req, 4);
         assert!(resp.status.is_ok());
         assert_eq!(resp.payload.get("battery_pct"), Some(&Value::U64(87)));
+        assert_eq!(resp.payload.get("charging"), Some(&Value::Bool(true)));
+        assert_eq!(resp.payload.get("discharging"), Some(&Value::Bool(false)));
+        assert_eq!(resp.payload.get("ec_live"), Some(&Value::Bool(true)));
+        assert_eq!(resp.payload.get("has_backlight"), Some(&Value::Bool(true)));
+        assert_eq!(resp.payload.get("backlight_pct"), Some(&Value::U64(80)));
         assert_eq!(resp.payload.get("temp_deci_c"), Some(&Value::U64(425)));
         assert_eq!(
             resp.payload.get("pm_profile"),

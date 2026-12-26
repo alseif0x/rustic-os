@@ -20,7 +20,7 @@ pub fn dispatch_net_request(
     match request {
         Request::Info => {
             let info = backend.info();
-            Reply::info(info.mac, info.mtu)
+            Reply::info_with_family(info.mac, info.mtu, info.family_code)
         }
         Request::SendFrame { vmo_offset, len } => {
             let Some(buf) = vmo else {
@@ -269,6 +269,7 @@ mod tests {
             NetInfo {
                 mac: [0x52, 0x54, 0x00, 0x11, 0x22, 0x33],
                 mtu: ETH_MTU,
+                family_code: crate::protocol::INTEL_FAMILY_I225,
             }
         }
         fn send_frame(&mut self, frame: &[u8]) -> Result<usize, u64> {
