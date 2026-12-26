@@ -299,10 +299,30 @@ impl<D: SectorDevice> Fat32<D> {
             let sec_off = in_cluster % SECTOR_SIZE;
             let sec_num = self.bpb.cluster_to_sector(chain[chain_idx])? + sec_in_cluster as u64;
 
-            self.dev.read_sector(sec_num, &mut sec_buf)?;
-            let take = (SECTOR_SIZE - sec_off).min(to_read - copied);
-            out[copied..copied + take].copy_from_slice(&sec_buf[sec_off..sec_off + take]);
-            copied += take;
+            if sec_off == 0 && (to_read - copied) >= SECTOR_SIZE {
+                let max_secs = ((to_read - copied) / SECTOR_SIZE).min(8);
+                let mut run_secs = 1usize;
+                while run_secs < max_secs {
+                    let next_pos = file_pos + (run_secs as u64) * (SECTOR_SIZE as u64);
+                    let next_idx = (next_pos / cluster_size) as usize;
+                    let next_sec_in_cluster = ((next_pos % cluster_size) as usize) / SECTOR_SIZE;
+                    let next_sec =
+                        self.bpb.cluster_to_sector(chain[next_idx])? + next_sec_in_cluster as u64;
+                    if next_sec != sec_num + (run_secs as u64) {
+                        break;
+                    }
+                    run_secs += 1;
+                }
+                let run_bytes = run_secs * SECTOR_SIZE;
+                self.dev
+                    .read_sectors(sec_num, &mut out[copied..copied + run_bytes])?;
+                copied += run_bytes;
+            } else {
+                self.dev.read_sector(sec_num, &mut sec_buf)?;
+                let take = (SECTOR_SIZE - sec_off).min(to_read - copied);
+                out[copied..copied + take].copy_from_slice(&sec_buf[sec_off..sec_off + take]);
+                copied += take;
+            }
         }
         Ok(copied)
     }
@@ -343,17 +363,20 @@ impl<D: SectorDevice> Fat32<D> {
                 &mut self.fs_info,
                 last,
                 extra,
-                true,
+                false,
             )?;
             chain.extend_from_slice(&added);
         }
+        let new_allocated_bytes = (chain.len() as u64) * cluster_size;
 
-        // Zero any stale bytes between old EOF and write offset inside previously allocated clusters.
+        // Zero any sparse hole between old EOF and write offset (covering both existing and newly
+        // allocated clusters), plus any trailing unwritten bytes in newly allocated clusters.
         if offset > old_size {
-            let zero_end = offset.min(old_allocated_bytes);
-            if zero_end > old_size {
-                self.zero_file_range(&chain, old_size, zero_end)?;
-            }
+            self.zero_file_range(&chain, old_size, offset)?;
+        }
+        let tail_zero_start = end.max(old_allocated_bytes);
+        if tail_zero_start < new_allocated_bytes {
+            self.zero_file_range(&chain, tail_zero_start, new_allocated_bytes)?;
         }
 
         let mut written = 0usize;
@@ -365,16 +388,32 @@ impl<D: SectorDevice> Fat32<D> {
             let sec_in_cluster = in_cluster / SECTOR_SIZE;
             let sec_off = in_cluster % SECTOR_SIZE;
             let sec_num = self.bpb.cluster_to_sector(chain[chain_idx])? + sec_in_cluster as u64;
-            let take = (SECTOR_SIZE - sec_off).min(data.len() - written);
 
-            if sec_off == 0 && take == SECTOR_SIZE {
-                sec_buf.copy_from_slice(&data[written..written + SECTOR_SIZE]);
+            if sec_off == 0 && (data.len() - written) >= SECTOR_SIZE {
+                let max_secs = ((data.len() - written) / SECTOR_SIZE).min(8);
+                let mut run_secs = 1usize;
+                while run_secs < max_secs {
+                    let next_pos = file_pos + (run_secs as u64) * (SECTOR_SIZE as u64);
+                    let next_idx = (next_pos / cluster_size) as usize;
+                    let next_sec_in_cluster = ((next_pos % cluster_size) as usize) / SECTOR_SIZE;
+                    let next_sec =
+                        self.bpb.cluster_to_sector(chain[next_idx])? + next_sec_in_cluster as u64;
+                    if next_sec != sec_num + (run_secs as u64) {
+                        break;
+                    }
+                    run_secs += 1;
+                }
+                let run_bytes = run_secs * SECTOR_SIZE;
+                self.dev
+                    .write_sectors(sec_num, &data[written..written + run_bytes])?;
+                written += run_bytes;
             } else {
+                let take = (SECTOR_SIZE - sec_off).min(data.len() - written);
                 self.dev.read_sector(sec_num, &mut sec_buf)?;
                 sec_buf[sec_off..sec_off + take].copy_from_slice(&data[written..written + take]);
+                self.dev.write_sector(sec_num, &sec_buf)?;
+                written += take;
             }
-            self.dev.write_sector(sec_num, &sec_buf)?;
-            written += take;
         }
 
         let new_first = chain.first().copied().unwrap_or(0);

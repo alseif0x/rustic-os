@@ -320,121 +320,138 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ],
     });
 
+    let mut pkg_actions = vec![
+        ActionDesc {
+            name: String::from("install"),
+            description: String::from(
+                "Verify and atomically install a signed .rpkg archive with CoW pre-snapshot",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param("path", ParamType::Str, true, "Absolute path to .rpkg file"),
+                param(
+                    "pubkey_path",
+                    ParamType::Str,
+                    false,
+                    "Trusted Ed25519 public key file (defaults to /etc/pkg/trusted.pub)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("rollback"),
+            description: String::from("Roll back RusticFS to a pre-install package snapshot"),
+            required_action: ActionMask::ROLLBACK,
+            params: vec![param(
+                "snapshot",
+                ParamType::Str,
+                true,
+                "Pre-install snapshot name to restore",
+            )],
+        },
+        ActionDesc {
+            name: String::from("list"),
+            description: String::from("List installed package receipts under /var/pkg"),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("repo_list"),
+            description: String::from(
+                "Fetch and verify an Ed25519-signed HTTPS package repository index",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![
+                param("host", ParamType::Str, true, "Repository HTTPS hostname"),
+                param("port", ParamType::U64, true, "Repository HTTPS port"),
+                param("path", ParamType::Str, true, "Signed index URL path"),
+                param(
+                    "ip",
+                    ParamType::Str,
+                    false,
+                    "Optional IPv4 address override",
+                ),
+                param(
+                    "pubkey_path",
+                    ParamType::Str,
+                    false,
+                    "Trusted Ed25519 pubkey file (defaults to /etc/pkg/trusted.pub)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("fetch"),
+            description: String::from(
+                "Fetch, verify SHA-256 and Ed25519 signature of a package from a signed HTTPS repo",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param("host", ParamType::Str, true, "Repository HTTPS hostname"),
+                param("port", ParamType::U64, true, "Repository HTTPS port"),
+                param("index_path", ParamType::Str, true, "Signed index URL path"),
+                param("name", ParamType::Str, true, "Package name to fetch"),
+                param(
+                    "ip",
+                    ParamType::Str,
+                    false,
+                    "Optional IPv4 address override",
+                ),
+                param(
+                    "pubkey_path",
+                    ParamType::Str,
+                    false,
+                    "Trusted Ed25519 pubkey file",
+                ),
+                param("dest", ParamType::Str, false, "Destination .rpkg path"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("slots"),
+            description: String::from("Inspect atomic A/B system update slot metadata"),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("upgrade"),
+            description: String::from(
+                "Atomically apply a signed update package to the inactive A/B slot with CoW snapshot",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                param(
+                    "path",
+                    ParamType::Str,
+                    true,
+                    "Absolute path to signed .rpkg",
+                ),
+                param(
+                    "pubkey_path",
+                    ParamType::Str,
+                    false,
+                    "Trusted Ed25519 pubkey file",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("health_confirm"),
+            description: String::from("Confirm active A/B system slot as healthy"),
+            required_action: ActionMask::ADMIN,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("slot_rollback"),
+            description: String::from(
+                "Roll back an unconfirmed/unhealthy A/B slot atomically to the previous healthy slot",
+            ),
+            required_action: ActionMask::ROLLBACK,
+            params: Vec::new(),
+        },
+    ];
+    super::ota_ops::register_ota_actions(&mut pkg_actions);
     registry.register(ServiceDesc {
         name: String::from("pkg"),
         version: String::from("0.1.0"),
         description: String::from("Ed25519-signed atomic package installation and rollback"),
-        actions: vec![
-            ActionDesc {
-                name: String::from("install"),
-                description: String::from(
-                    "Verify and atomically install a signed .rpkg archive with CoW pre-snapshot",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param("path", ParamType::Str, true, "Absolute path to .rpkg file"),
-                    param(
-                        "pubkey_path",
-                        ParamType::Str,
-                        false,
-                        "Trusted Ed25519 public key file (defaults to /etc/pkg/trusted.pub)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("rollback"),
-                description: String::from("Roll back RusticFS to a pre-install package snapshot"),
-                required_action: ActionMask::ROLLBACK,
-                params: vec![param(
-                    "snapshot",
-                    ParamType::Str,
-                    true,
-                    "Pre-install snapshot name to restore",
-                )],
-            },
-            ActionDesc {
-                name: String::from("list"),
-                description: String::from("List installed package receipts under /var/pkg"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("repo_list"),
-                description: String::from(
-                    "Fetch and verify an Ed25519-signed HTTPS package repository index",
-                ),
-                required_action: ActionMask::READ,
-                params: vec![
-                    param("host", ParamType::Str, true, "Repository HTTPS hostname"),
-                    param("port", ParamType::U64, true, "Repository HTTPS port"),
-                    param("path", ParamType::Str, true, "Signed index URL path"),
-                    param("ip", ParamType::Str, false, "Optional IPv4 address override"),
-                    param(
-                        "pubkey_path",
-                        ParamType::Str,
-                        false,
-                        "Trusted Ed25519 pubkey file (defaults to /etc/pkg/trusted.pub)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("fetch"),
-                description: String::from(
-                    "Fetch, verify SHA-256 and Ed25519 signature of a package from a signed HTTPS repo",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param("host", ParamType::Str, true, "Repository HTTPS hostname"),
-                    param("port", ParamType::U64, true, "Repository HTTPS port"),
-                    param("index_path", ParamType::Str, true, "Signed index URL path"),
-                    param("name", ParamType::Str, true, "Package name to fetch"),
-                    param("ip", ParamType::Str, false, "Optional IPv4 address override"),
-                    param(
-                        "pubkey_path",
-                        ParamType::Str,
-                        false,
-                        "Trusted Ed25519 pubkey file",
-                    ),
-                    param("dest", ParamType::Str, false, "Destination .rpkg path"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("slots"),
-                description: String::from("Inspect atomic A/B system update slot metadata"),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("upgrade"),
-                description: String::from(
-                    "Atomically apply a signed update package to the inactive A/B slot with CoW snapshot",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    param("path", ParamType::Str, true, "Absolute path to signed .rpkg"),
-                    param(
-                        "pubkey_path",
-                        ParamType::Str,
-                        false,
-                        "Trusted Ed25519 pubkey file",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("health_confirm"),
-                description: String::from("Confirm active A/B system slot as healthy"),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("slot_rollback"),
-                description: String::from(
-                    "Roll back an unconfirmed/unhealthy A/B slot atomically to the previous healthy slot",
-                ),
-                required_action: ActionMask::ROLLBACK,
-                params: Vec::new(),
-            },
-        ],
+        actions: pkg_actions,
     });
 
     let mut net_actions = vec![

@@ -14,6 +14,7 @@ use rustic_rbus::{CallRequest, RBusError, Value};
 use rustic_sdk::vfs::VfsError;
 
 use super::net_ops::{TargetIp, parse_target_ip, perform_dual_stack_https, require_port_arg};
+use super::ota_ops::fetch_https_bytes_streaming;
 use super::*;
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -241,17 +242,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let (resp, _) =
-            perform_dual_stack_https(net, HttpMethod::Get, host, ip, port, &entry.path, &[])
-                .map_err(ExecFailure::from_net)?;
-        if !(200..300).contains(&resp.status) {
-            return Err(ExecFailure::with_detail(
-                RBusError::NotFound,
-                "pkg_http_error",
-            ));
-        }
-        entry.verify_bytes(&resp.body).map_err(map_pkg_error)?;
-        let verified = Package::decode_and_verify(&resp.body, &trusted).map_err(map_pkg_error)?;
+        let body =
+            fetch_https_bytes_streaming(net, host, ip, port, &entry.path, Some(entry.size_bytes))?;
+        entry.verify_bytes(&body).map_err(map_pkg_error)?;
+        let verified = Package::decode_and_verify(&body, &trusted).map_err(map_pkg_error)?;
         if verified.name != entry.name || verified.version != entry.version {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
@@ -262,7 +256,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let mut pkg_fs = BrokerPkgFs(&mut self.fs);
         let _ = pkg_fs.mkdir("/packages");
         pkg_fs
-            .write_file(&dest_path, &resp.body, false)
+            .write_file(&dest_path, &body, false)
             .map_err(map_pkg_error)?;
         self.versions.clear();
 
@@ -270,45 +264,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("name"), Value::Str(verified.name)),
             (String::from("version"), Value::Str(verified.version)),
             (String::from("dest"), Value::Str(dest_path.clone())),
-            (String::from("bytes"), Value::U64(resp.body.len() as u64)),
+            (String::from("bytes"), Value::U64(body.len() as u64)),
         ]);
         Ok((None, payload, dest_path))
     }
 
-    pub(super) fn format_slots_payload(slots: &SystemSlots) -> Value {
-        Value::Map(vec![
-            (
-                String::from("active_slot"),
-                Value::Str(String::from(slots.active_slot.as_str())),
-            ),
-            (
-                String::from("active_version"),
-                Value::Str(slots.active_version.clone()),
-            ),
-            (
-                String::from("pending_slot"),
-                Value::Str(
-                    slots
-                        .pending_slot
-                        .map(|s| String::from(s.as_str()))
-                        .unwrap_or_else(|| String::from("-")),
-                ),
-            ),
-            (
-                String::from("rollback_snapshot"),
-                Value::Str(
-                    slots
-                        .rollback_snapshot
-                        .clone()
-                        .unwrap_or_else(|| String::from("-")),
-                ),
-            ),
-            (
-                String::from("health_confirmed"),
-                Value::Bool(slots.health_confirmed),
-            ),
-            (String::from("upgrade_seq"), Value::U64(slots.upgrade_seq)),
-        ])
+    pub(super) fn format_slots_payload(&mut self, slots: &SystemSlots) -> Value {
+        self.format_slots_payload_enriched(slots)
     }
 
     pub(super) fn load_system_slots(&mut self) -> Result<SystemSlots, ExecFailure> {
@@ -324,11 +286,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(super) fn exec_pkg_slots(&mut self) -> Result<ExecSuccess, ExecFailure> {
         let slots = self.load_system_slots()?;
-        Ok((
-            None,
-            Self::format_slots_payload(&slots),
-            String::from("service:pkg"),
-        ))
+        let payload = self.format_slots_payload(&slots);
+        Ok((None, payload, String::from("service:pkg")))
     }
 
     pub(super) fn exec_pkg_upgrade(
@@ -345,35 +304,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .read_file(&pkg_path)
             .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "package_not_found"))?;
 
-        let mut slots = self.load_system_slots()?;
-        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
-        let _receipt = slots
-            .stage_and_activate_upgrade(
-                &mut pkg_fs,
-                &mut self.pkg_manager,
-                &pkg_bytes,
-                &trusted,
-                tick,
-            )
-            .map_err(map_pkg_error)?;
-        self.versions.clear();
-        Ok((None, Self::format_slots_payload(&slots), pkg_path))
+        self.apply_verified_system_upgrade(pkg_bytes, &trusted, tick, pkg_path)
     }
 
     pub(super) fn exec_pkg_health_confirm(&mut self) -> Result<ExecSuccess, ExecFailure> {
         let mut slots = self.load_system_slots()?;
-        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
-        slots.confirm_health(&mut pkg_fs).map_err(map_pkg_error)?;
+        {
+            let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+            slots.confirm_health(&mut pkg_fs).map_err(map_pkg_error)?;
+        }
+        self.confirm_esp_health()?;
         self.versions.clear();
-        Ok((
-            None,
-            Self::format_slots_payload(&slots),
-            String::from("service:pkg"),
-        ))
+        let payload = self.format_slots_payload(&slots);
+        Ok((None, payload, String::from("service:pkg")))
     }
 
     pub(super) fn exec_pkg_slot_rollback(&mut self) -> Result<ExecSuccess, ExecFailure> {
         let mut slots = self.load_system_slots()?;
+        let pre_boot_meta = self.load_boot_slot_meta();
         let rolled = {
             let mut pkg_fs = BrokerPkgFs(&mut self.fs);
             slots
@@ -381,29 +329,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 .map_err(map_pkg_error)?
         };
         let restored = self.load_system_slots()?;
+        self.rollback_esp_slot(pre_boot_meta, restored.active_slot)?;
         self.versions.clear();
         self.idempotency.clear();
         self.index.clear();
-        let payload = Value::Map(vec![
-            (String::from("rolled_snapshot"), Value::Str(rolled.clone())),
-            (
-                String::from("active_slot"),
-                Value::Str(String::from(restored.active_slot.as_str())),
-            ),
-            (
-                String::from("active_version"),
-                Value::Str(restored.active_version.clone()),
-            ),
-            (
-                String::from("health_confirmed"),
-                Value::Bool(restored.health_confirmed),
-            ),
-        ]);
-        Ok((None, payload, rolled))
+        let mut fields = vec![(String::from("rolled_snapshot"), Value::Str(rolled.clone()))];
+        fields.extend(self.format_slots_entries(&restored));
+        Ok((None, Value::Map(fields), rolled))
     }
 }
 
-struct BrokerPkgFs<'a, F: BrokerFs>(&'a mut F);
+pub(super) struct BrokerPkgFs<'a, F: BrokerFs>(pub(super) &'a mut F);
 
 impl<F: BrokerFs> PkgFs for BrokerPkgFs<'_, F> {
     fn mkdir(&mut self, path: &str) -> Result<(), PkgError> {
@@ -445,7 +381,7 @@ impl<F: BrokerFs> PkgFs for BrokerPkgFs<'_, F> {
     }
 }
 
-fn map_pkg_error(err: PkgError) -> ExecFailure {
+pub(super) fn map_pkg_error(err: PkgError) -> ExecFailure {
     match err {
         PkgError::InvalidSignature => {
             ExecFailure::with_detail(RBusError::Denied, "invalid_signature")

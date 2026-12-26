@@ -422,16 +422,26 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         };
         let mut entry = self.streams.entries.remove(pos);
 
-        if entry.pending_body.is_empty() && !entry.done {
+        if entry.pending_body.len() < max_bytes && !entry.done {
             let slice_deadline = self
                 .clock
                 .now_ticks()
                 .saturating_add(STREAM_POLL_SLICE_TICKS)
                 .min(entry.deadline_tick);
             loop {
-                self.pump(POLL_STEP_TICKS)?;
+                let wait = if entry.pending_body.is_empty() {
+                    POLL_STEP_TICKS
+                } else {
+                    0
+                };
+                self.pump(wait)?;
                 let incoming = self.stack.tcp_recv(entry.slot.conn);
-                if !incoming.is_empty() {
+                let got_bytes = !incoming.is_empty();
+                if got_bytes {
+                    entry.deadline_tick = self
+                        .clock
+                        .now_ticks()
+                        .saturating_add(HTTP_RESPONSE_TIMEOUT_TICKS);
                     if let Err(err) = entry
                         .slot
                         .tls
@@ -514,7 +524,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 if peer_eof {
                     entry.done = true;
                 }
-                if !entry.pending_body.is_empty() || entry.done {
+                if entry.done
+                    || entry.pending_body.len() >= max_bytes
+                    || (!entry.pending_body.is_empty() && !got_bytes)
+                {
                     break;
                 }
                 let now = self.clock.now_ticks();

@@ -94,7 +94,7 @@ mod guest {
     };
 
     /// Maximum ticks to wait for one synchronous `RBus` RPC round-trip.
-    const RPC_TIMEOUT_TICKS: u64 = 2000;
+    const RPC_TIMEOUT_TICKS: u64 = 6000;
 
     /// Synchronous Ring-3 client for `rbus-broker`.
     ///

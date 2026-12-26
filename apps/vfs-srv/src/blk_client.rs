@@ -4,7 +4,10 @@
 
 use rustic_rusticfs::{
     BLOCK_SIZE, Error,
-    gpt::{GPT_ARRAY_SECTORS, find_rusticos_root_partition},
+    gpt::{
+        EFI_SYSTEM_TYPE_GUID, GPT_ARRAY_SECTORS, find_partition_by_type_guid,
+        find_rusticos_root_partition,
+    },
 };
 use rustic_sdk::abi::runtime;
 
@@ -235,13 +238,34 @@ pub fn resolve_gpt_partition_blocks(
     (0, total_sectors / SECTORS_PER_BLOCK)
 }
 
+/// Resolves `(first_lba, sector_count)` for the UEFI EFI System Partition (ESP)
+/// inside a validated GPT disk, or `None` on raw/non-GPT disks or out-of-range tables.
+pub fn resolve_gpt_esp_sectors(
+    total_sectors: u64,
+    mbr: &[u8; 512],
+    primary_hdr: &[u8; 512],
+    entries: &[u8],
+) -> Option<(u64, u64)> {
+    let part = find_partition_by_type_guid(mbr, primary_hdr, entries, &EFI_SYSTEM_TYPE_GUID)?;
+    if part.last_lba >= total_sectors {
+        return None;
+    }
+    let sectors = part.sector_count();
+    if sectors == 0 {
+        return None;
+    }
+    Some((part.first_lba, sectors))
+}
+
 /// Number of initial 512-byte sectors needed to inspect MBR + Primary GPT header + 128 entries.
 pub const GPT_PROBE_SECTORS: u64 = 2 + GPT_ARRAY_SECTORS;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
-    use core::cell::Cell;
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+    use rustic_fat32::{Error as FatError, SECTOR_SIZE as FAT_SECTOR_SIZE, SectorDevice};
     use rustic_rusticfs::BlockDevice;
     use rustic_sdk::{
         abi::ipc as ipc_abi,
@@ -250,115 +274,23 @@ mod guest {
         vmo::{RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
     };
 
-    /// Synchronous 4 KiB [`BlockDevice`] backed by a Ring-3 block driver over IPC + a 1-page shared VMO.
-    pub struct IpcBlockClient {
+    /// Shared single-threaded Ring-3 IPC + 4 KiB VMO transport to `virtio-blk-drv`
+    /// (or AHCI/NVMe block service). Drops cleanly once the last partition view closes,
+    /// sending `OP_EXIT` exactly once.
+    struct RawIpcBlock {
         endpoint: Option<Endpoint>,
         blk_pid: u64,
         vmo: Option<Vmo>,
         mapping: Option<VmoMapping>,
-        lba_offset: u64,
-        block_count: u64,
-        next_corr: Cell<u64>,
+        next_corr: u64,
         shutdown_peer_on_drop: bool,
     }
 
-    impl IpcBlockClient {
-        /// Connects to a Ring-3 block driver, shares a 1-page (4 KiB) RW VMO via `OP_ATTACH_VMO`,
-        /// queries disk geometry via `OP_GEOMETRY`, and resolves any UEFI GPT `RusticFS` partition.
-        pub fn new(blk_channel: u64, blk_pid: u64) -> Result<Self, Error> {
-            if blk_channel == 0 {
-                return Err(Error::InvalidArg);
-            }
-            let endpoint = Endpoint::from_bootstrap(blk_channel);
-            let Ok(vmo) = Vmo::create(1) else {
-                let _ = endpoint.close();
-                return Err(Error::Io);
-            };
-            let Ok(mapping) = vmo.map(true) else {
-                let _ = vmo.close();
-                let _ = endpoint.close();
-                return Err(Error::Io);
-            };
-            if mapping.len() < BLOCK_SIZE {
-                let _ = mapping.unmap();
-                let _ = vmo.close();
-                let _ = endpoint.close();
-                return Err(Error::Io);
-            }
-            let Ok(peer_handle) = vmo.share(&endpoint, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) else {
-                let _ = mapping.unmap();
-                let _ = vmo.close();
-                let _ = endpoint.close();
-                return Err(Error::Io);
-            };
-
-            let mut client = Self {
-                endpoint: Some(endpoint),
-                blk_pid,
-                vmo: Some(vmo),
-                mapping: Some(mapping),
-                lba_offset: 0,
-                block_count: 0,
-                next_corr: Cell::new(1),
-                shutdown_peer_on_drop: false,
-            };
-
-            let attach_reply = client.rpc(BlkRequest::AttachVmo {
-                handle: peer_handle,
-            })?;
-            map_status(attach_reply.status)?;
-            client.shutdown_peer_on_drop = true;
-
-            let geom_reply = client.rpc(BlkRequest::Geometry)?;
-            let raw_blocks = parse_geometry(geom_reply)?;
-            let total_sectors = geom_reply.w1;
-            client.block_count = raw_blocks;
-
-            if total_sectors >= GPT_PROBE_SECTORS {
-                let mut probe =
-                    alloc::vec![0u8; (GPT_PROBE_SECTORS as usize) * (SECTOR_BYTES as usize)];
-                let mut ok = true;
-                let mut sec = 0u64;
-                while sec < GPT_PROBE_SECTORS {
-                    let count = (GPT_PROBE_SECTORS - sec).min(SECTORS_PER_BLOCK);
-                    let Ok(reply) = client.rpc(BlkRequest::Read {
-                        sector: sec,
-                        count,
-                        vmo_offset: 0,
-                    }) else {
-                        ok = false;
-                        break;
-                    };
-                    if map_status(reply.status).is_err() {
-                        ok = false;
-                        break;
-                    }
-                    let Some(mapping) = client.mapping.as_ref() else {
-                        ok = false;
-                        break;
-                    };
-                    let bytes = (count as usize) * (SECTOR_BYTES as usize);
-                    let dst_off = (sec as usize) * (SECTOR_BYTES as usize);
-                    probe[dst_off..dst_off + bytes].copy_from_slice(&mapping.as_slice()[..bytes]);
-                    sec += count;
-                }
-                if ok {
-                    let mbr: &[u8; 512] = probe[0..512].try_into().unwrap();
-                    let hdr: &[u8; 512] = probe[512..1024].try_into().unwrap();
-                    let entries = &probe[1024..];
-                    let (offset, blocks) =
-                        resolve_gpt_partition_blocks(total_sectors, mbr, hdr, entries);
-                    client.lba_offset = offset;
-                    client.block_count = blocks;
-                }
-            }
-            Ok(client)
-        }
-
-        fn rpc(&self, request: BlkRequest) -> Result<BlkReply, Error> {
+    impl RawIpcBlock {
+        fn rpc(&mut self, request: BlkRequest) -> Result<BlkReply, Error> {
             let endpoint = self.endpoint.as_ref().ok_or(Error::Io)?;
-            let corr = self.next_corr.get();
-            self.next_corr.set(corr.wrapping_add(1).max(1));
+            let corr = self.next_corr;
+            self.next_corr = corr.wrapping_add(1).max(1);
             let message = Message::new(corr, &request.encode()).map_err(|_| Error::Io)?;
 
             loop {
@@ -389,16 +321,14 @@ mod guest {
                 }
             }
         }
-    }
 
-    impl BlockDevice for IpcBlockClient {
-        fn block_count(&self) -> u64 {
-            self.block_count
-        }
-
-        fn read_block(&self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), Error> {
-            let (rel_sector, count) = block_to_sector_range(block, self.block_count)?;
-            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
+        fn read_sectors(&mut self, sector: u64, count: u64, out: &mut [u8]) -> Result<(), Error> {
+            if count == 0
+                || count > SECTORS_PER_BLOCK
+                || out.len() != (count as usize) * (SECTOR_BYTES as usize)
+            {
+                return Err(Error::InvalidArg);
+            }
             let reply = self.rpc(BlkRequest::Read {
                 sector,
                 count,
@@ -406,16 +336,22 @@ mod guest {
             })?;
             map_status(reply.status)?;
             let mapping = self.mapping.as_ref().ok_or(Error::Io)?;
-            out.copy_from_slice(&mapping.as_slice()[..BLOCK_SIZE]);
+            out.copy_from_slice(&mapping.as_slice()[..out.len()]);
             Ok(())
         }
 
-        fn write_block(&mut self, block: u64, data: &[u8; BLOCK_SIZE]) -> Result<(), Error> {
-            let (rel_sector, count) = block_to_sector_range(block, self.block_count)?;
-            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
-            let mapping = self.mapping.as_mut().ok_or(Error::Io)?;
-            let dst = mapping.as_mut_slice().ok_or(Error::Io)?;
-            dst[..BLOCK_SIZE].copy_from_slice(data);
+        fn write_sectors(&mut self, sector: u64, count: u64, data: &[u8]) -> Result<(), Error> {
+            if count == 0
+                || count > SECTORS_PER_BLOCK
+                || data.len() != (count as usize) * (SECTOR_BYTES as usize)
+            {
+                return Err(Error::InvalidArg);
+            }
+            {
+                let mapping = self.mapping.as_mut().ok_or(Error::Io)?;
+                let dst = mapping.as_mut_slice().ok_or(Error::Io)?;
+                dst[..data.len()].copy_from_slice(data);
+            }
             let reply = self.rpc(BlkRequest::Write {
                 sector,
                 count,
@@ -429,13 +365,7 @@ mod guest {
             map_status(reply.status)
         }
 
-        fn discard(&mut self, start_block: u64, block_count: u64) -> Result<(), Error> {
-            if block_count == 0 {
-                return Ok(());
-            }
-            let (rel_sector, count) =
-                block_range_to_sector_range(start_block, block_count, self.block_count)?;
-            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
+        fn discard(&mut self, sector: u64, count: u64) -> Result<(), Error> {
             let reply = self.rpc(BlkRequest::Discard { sector, count })?;
             match reply.status {
                 STATUS_OK | STATUS_UNSUPPORTED => Ok(()),
@@ -444,7 +374,7 @@ mod guest {
         }
     }
 
-    impl Drop for IpcBlockClient {
+    impl Drop for RawIpcBlock {
         fn drop(&mut self) {
             if self.shutdown_peer_on_drop {
                 let _ = self.rpc(BlkRequest::Exit);
@@ -461,10 +391,262 @@ mod guest {
             }
         }
     }
+
+    /// Partition-scoped 512-byte [`SectorDevice`] for the GPT EFI System Partition (ESP)
+    /// sharing the primary [`IpcBlockClient`]'s single IPC endpoint and 4 KiB VMO.
+    pub struct EspSectorDevice {
+        raw: Rc<RefCell<RawIpcBlock>>,
+        first_lba: u64,
+        sector_count: u64,
+    }
+
+    impl SectorDevice for EspSectorDevice {
+        fn sector_count(&self) -> u64 {
+            self.sector_count
+        }
+
+        fn read_sector(
+            &self,
+            sector: u64,
+            out: &mut [u8; FAT_SECTOR_SIZE],
+        ) -> Result<(), FatError> {
+            if sector >= self.sector_count {
+                return Err(FatError::OutOfBounds);
+            }
+            let abs_sector = self
+                .first_lba
+                .checked_add(sector)
+                .ok_or(FatError::OutOfBounds)?;
+            self.raw
+                .borrow_mut()
+                .read_sectors(abs_sector, 1, out)
+                .map_err(|_| FatError::Io)
+        }
+
+        fn write_sector(
+            &mut self,
+            sector: u64,
+            data: &[u8; FAT_SECTOR_SIZE],
+        ) -> Result<(), FatError> {
+            if sector >= self.sector_count {
+                return Err(FatError::OutOfBounds);
+            }
+            let abs_sector = self
+                .first_lba
+                .checked_add(sector)
+                .ok_or(FatError::OutOfBounds)?;
+            self.raw
+                .borrow_mut()
+                .write_sectors(abs_sector, 1, data)
+                .map_err(|_| FatError::Io)
+        }
+
+        fn read_sectors(&self, start_sector: u64, out: &mut [u8]) -> Result<(), FatError> {
+            if !out.len().is_multiple_of(FAT_SECTOR_SIZE) {
+                return Err(FatError::InvalidArg);
+            }
+            let total_secs = (out.len() / FAT_SECTOR_SIZE) as u64;
+            let end_sector = start_sector
+                .checked_add(total_secs)
+                .ok_or(FatError::OutOfBounds)?;
+            if end_sector > self.sector_count {
+                return Err(FatError::OutOfBounds);
+            }
+            let mut done = 0u64;
+            let mut raw = self.raw.borrow_mut();
+            while done < total_secs {
+                let chunk = (total_secs - done).min(SECTORS_PER_BLOCK);
+                let abs_sector = self
+                    .first_lba
+                    .checked_add(start_sector + done)
+                    .ok_or(FatError::OutOfBounds)?;
+                let byte_start = (done as usize) * FAT_SECTOR_SIZE;
+                let byte_end = byte_start + (chunk as usize) * FAT_SECTOR_SIZE;
+                raw.read_sectors(abs_sector, chunk, &mut out[byte_start..byte_end])
+                    .map_err(|_| FatError::Io)?;
+                done += chunk;
+            }
+            Ok(())
+        }
+
+        fn write_sectors(&mut self, start_sector: u64, data: &[u8]) -> Result<(), FatError> {
+            if !data.len().is_multiple_of(FAT_SECTOR_SIZE) {
+                return Err(FatError::InvalidArg);
+            }
+            let total_secs = (data.len() / FAT_SECTOR_SIZE) as u64;
+            let end_sector = start_sector
+                .checked_add(total_secs)
+                .ok_or(FatError::OutOfBounds)?;
+            if end_sector > self.sector_count {
+                return Err(FatError::OutOfBounds);
+            }
+            let mut done = 0u64;
+            let mut raw = self.raw.borrow_mut();
+            while done < total_secs {
+                let chunk = (total_secs - done).min(SECTORS_PER_BLOCK);
+                let abs_sector = self
+                    .first_lba
+                    .checked_add(start_sector + done)
+                    .ok_or(FatError::OutOfBounds)?;
+                let byte_start = (done as usize) * FAT_SECTOR_SIZE;
+                let byte_end = byte_start + (chunk as usize) * FAT_SECTOR_SIZE;
+                raw.write_sectors(abs_sector, chunk, &data[byte_start..byte_end])
+                    .map_err(|_| FatError::Io)?;
+                done += chunk;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), FatError> {
+            self.raw.borrow_mut().flush().map_err(|_| FatError::Io)
+        }
+    }
+
+    /// Synchronous 4 KiB [`BlockDevice`] backed by a Ring-3 block driver over IPC + a 1-page shared VMO.
+    pub struct IpcBlockClient {
+        raw: Rc<RefCell<RawIpcBlock>>,
+        lba_offset: u64,
+        block_count: u64,
+        esp_range: Option<(u64, u64)>,
+    }
+
+    impl IpcBlockClient {
+        /// Connects to a Ring-3 block driver, shares a 1-page (4 KiB) RW VMO via `OP_ATTACH_VMO`,
+        /// queries disk geometry via `OP_GEOMETRY`, and resolves any UEFI GPT `RusticFS` & ESP partitions.
+        pub fn new(blk_channel: u64, blk_pid: u64) -> Result<Self, Error> {
+            if blk_channel == 0 {
+                return Err(Error::InvalidArg);
+            }
+            let endpoint = Endpoint::from_bootstrap(blk_channel);
+            let Ok(vmo) = Vmo::create(1) else {
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            };
+            let Ok(mapping) = vmo.map(true) else {
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            };
+            if mapping.len() < BLOCK_SIZE {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            }
+            let Ok(peer_handle) = vmo.share(&endpoint, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) else {
+                let _ = mapping.unmap();
+                let _ = vmo.close();
+                let _ = endpoint.close();
+                return Err(Error::Io);
+            };
+
+            let mut raw = RawIpcBlock {
+                endpoint: Some(endpoint),
+                blk_pid,
+                vmo: Some(vmo),
+                mapping: Some(mapping),
+                next_corr: 1,
+                shutdown_peer_on_drop: false,
+            };
+
+            let attach_reply = raw.rpc(BlkRequest::AttachVmo {
+                handle: peer_handle,
+            })?;
+            map_status(attach_reply.status)?;
+            raw.shutdown_peer_on_drop = true;
+
+            let geom_reply = raw.rpc(BlkRequest::Geometry)?;
+            let raw_blocks = parse_geometry(geom_reply)?;
+            let total_sectors = geom_reply.w1;
+            let mut lba_offset = 0u64;
+            let mut block_count = raw_blocks;
+            let mut esp_range = None;
+
+            if total_sectors >= GPT_PROBE_SECTORS {
+                let mut probe =
+                    alloc::vec![0u8; (GPT_PROBE_SECTORS as usize) * (SECTOR_BYTES as usize)];
+                let mut ok = true;
+                let mut sec = 0u64;
+                while sec < GPT_PROBE_SECTORS {
+                    let count = (GPT_PROBE_SECTORS - sec).min(SECTORS_PER_BLOCK);
+                    let bytes = (count as usize) * (SECTOR_BYTES as usize);
+                    let dst_off = (sec as usize) * (SECTOR_BYTES as usize);
+                    if raw
+                        .read_sectors(sec, count, &mut probe[dst_off..dst_off + bytes])
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    sec += count;
+                }
+                if ok {
+                    let mbr: &[u8; 512] = probe[0..512].try_into().unwrap();
+                    let hdr: &[u8; 512] = probe[512..1024].try_into().unwrap();
+                    let entries = &probe[1024..];
+                    let (offset, blocks) =
+                        resolve_gpt_partition_blocks(total_sectors, mbr, hdr, entries);
+                    lba_offset = offset;
+                    block_count = blocks;
+                    esp_range = resolve_gpt_esp_sectors(total_sectors, mbr, hdr, entries);
+                }
+            }
+            Ok(Self {
+                raw: Rc::new(RefCell::new(raw)),
+                lba_offset,
+                block_count,
+                esp_range,
+            })
+        }
+
+        /// Returns a partition-scoped 512-byte [`EspSectorDevice`] covering the discovered
+        /// GPT EFI System Partition (`[first_lba, first_lba + sector_count)`), or `None` if
+        /// the backing disk has no valid GPT ESP (e.g. raw RusticFS or Live RAMDisk).
+        pub fn esp_sector_device(&self) -> Option<EspSectorDevice> {
+            let (first_lba, sector_count) = self.esp_range?;
+            Some(EspSectorDevice {
+                raw: Rc::clone(&self.raw),
+                first_lba,
+                sector_count,
+            })
+        }
+    }
+
+    impl BlockDevice for IpcBlockClient {
+        fn block_count(&self) -> u64 {
+            self.block_count
+        }
+
+        fn read_block(&self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), Error> {
+            let (rel_sector, count) = block_to_sector_range(block, self.block_count)?;
+            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
+            self.raw.borrow_mut().read_sectors(sector, count, out)
+        }
+
+        fn write_block(&mut self, block: u64, data: &[u8; BLOCK_SIZE]) -> Result<(), Error> {
+            let (rel_sector, count) = block_to_sector_range(block, self.block_count)?;
+            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
+            self.raw.borrow_mut().write_sectors(sector, count, data)
+        }
+
+        fn flush(&mut self) -> Result<(), Error> {
+            self.raw.borrow_mut().flush()
+        }
+
+        fn discard(&mut self, start_block: u64, block_count: u64) -> Result<(), Error> {
+            if block_count == 0 {
+                return Ok(());
+            }
+            let (rel_sector, count) =
+                block_range_to_sector_range(start_block, block_count, self.block_count)?;
+            let sector = self.lba_offset.checked_add(rel_sector).ok_or(Error::Io)?;
+            self.raw.borrow_mut().discard(sector, count)
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest::IpcBlockClient;
+pub use guest::{EspSectorDevice, IpcBlockClient};
 
 #[cfg(test)]
 mod tests {
@@ -652,6 +834,122 @@ mod tests {
                 &alloc::vec![0u8; 128 * 128],
             ),
             (0, 16_384)
+        );
+    }
+
+    #[test]
+    fn gpt_esp_resolution_finds_esp_on_erase_and_dual_boot_and_none_on_raw_disks() {
+        use rustic_rusticfs::gpt::{
+            DEFAULT_DISK_GUID, DEFAULT_ESP_PART_GUID, DEFAULT_ROOT_PART_GUID, EFI_SYSTEM_TYPE_GUID,
+            GptPartitionSpec, RUSTICFS_TYPE_GUID, build_gpt_metadata,
+        };
+
+        // 1. Standard Erase-Install GPT disk.
+        let total_sectors = 266_240u64;
+        let erase_parts = [
+            GptPartitionSpec {
+                type_guid: EFI_SYSTEM_TYPE_GUID,
+                unique_guid: DEFAULT_ESP_PART_GUID,
+                first_lba: 2048,
+                last_lba: 133_119,
+                name: "RusticOS EFI",
+            },
+            GptPartitionSpec {
+                type_guid: RUSTICFS_TYPE_GUID,
+                unique_guid: DEFAULT_ROOT_PART_GUID,
+                first_lba: 133_120,
+                last_lba: 264_191,
+                name: "RusticOS Root",
+            },
+        ];
+        let erase_meta =
+            build_gpt_metadata(total_sectors, DEFAULT_DISK_GUID, &erase_parts).unwrap();
+        assert_eq!(
+            resolve_gpt_esp_sectors(
+                total_sectors,
+                &erase_meta.protective_mbr,
+                &erase_meta.primary_header,
+                &erase_meta.entries,
+            ),
+            Some((2048, 131_072))
+        );
+        // Out-of-bounds total_sectors rejects the ESP safely.
+        assert_eq!(
+            resolve_gpt_esp_sectors(
+                100_000,
+                &erase_meta.protective_mbr,
+                &erase_meta.primary_header,
+                &erase_meta.entries,
+            ),
+            None
+        );
+
+        // 2. Dual-Boot GPT disk with shared ESP + Linux + RusticOS Root.
+        let dual_sectors = 786_432u64;
+        let dual_parts = [
+            GptPartitionSpec {
+                type_guid: EFI_SYSTEM_TYPE_GUID,
+                unique_guid: *b"LNX_ESP_PART_001",
+                first_lba: 2048,
+                last_lba: 206_847,
+                name: "EFI System",
+            },
+            GptPartitionSpec {
+                type_guid: RUSTICFS_TYPE_GUID,
+                unique_guid: *b"LINUX_ROOT_EXT42",
+                first_lba: 206_848,
+                last_lba: 468_991,
+                name: "Linux Root",
+            },
+            GptPartitionSpec {
+                type_guid: RUSTICFS_TYPE_GUID,
+                unique_guid: DEFAULT_ROOT_PART_GUID,
+                first_lba: 468_992,
+                last_lba: 731_135,
+                name: "RusticOS Root",
+            },
+        ];
+        let dual_meta =
+            build_gpt_metadata(dual_sectors, *b"DUAL_BOOT_DISK02", &dual_parts).unwrap();
+        assert_eq!(
+            resolve_gpt_esp_sectors(
+                dual_sectors,
+                &dual_meta.protective_mbr,
+                &dual_meta.primary_header,
+                &dual_meta.entries,
+            ),
+            Some((2048, 204_800))
+        );
+
+        // 3. GPT disk without an ESP returns None.
+        let no_esp_parts = [GptPartitionSpec {
+            type_guid: RUSTICFS_TYPE_GUID,
+            unique_guid: DEFAULT_ROOT_PART_GUID,
+            first_lba: 2048,
+            last_lba: 133_119,
+            name: "RusticOS Root",
+        }];
+        let no_esp_meta =
+            build_gpt_metadata(total_sectors, DEFAULT_DISK_GUID, &no_esp_parts).unwrap();
+        assert_eq!(
+            resolve_gpt_esp_sectors(
+                total_sectors,
+                &no_esp_meta.protective_mbr,
+                &no_esp_meta.primary_header,
+                &no_esp_meta.entries,
+            ),
+            None
+        );
+
+        // 4. Raw unpartitioned RusticFS disk returns None.
+        assert_eq!(
+            resolve_gpt_esp_sectors(
+                131_072,
+                &[0u8; 512],
+                &[0u8; 512],
+                &alloc::vec![0u8; 128 * 128],
+            ),
+            None
         );
     }
 }

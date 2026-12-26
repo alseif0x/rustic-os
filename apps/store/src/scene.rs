@@ -5,10 +5,11 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 
 use crate::app::{
-    MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REFRESH,
-    NODE_BTN_ROLLBACK_SLOT, NODE_BTN_TAB_APPS, NODE_BTN_TAB_SYSTEM, NODE_HEADING,
-    NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE,
-    NODE_STATUS, NODE_WINDOW, PkgKind, StoreState, StoreTab,
+    MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CHECK_OTA, NODE_BTN_CONFIRM_HEALTH,
+    NODE_BTN_REFRESH, NODE_BTN_ROLLBACK_SLOT, NODE_BTN_SYS_UPGRADE, NODE_BTN_TAB_APPS,
+    NODE_BTN_TAB_SYSTEM, NODE_HEADING, NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH,
+    NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE, NODE_STATUS, NODE_WINDOW, PkgKind, StoreState,
+    StoreTab,
 };
 
 struct Palette {
@@ -386,12 +387,12 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
             }
         }
         StoreTab::SystemAb => {
-            // A/B System Slots card
-            cmds.push(cmd_rect("fill_rect", pad, 58, card_w, 134, pal.card));
-            cmds.push(cmd_rect("border", pad, 58, card_w, 134, pal.border));
+            // A/B System Slots & ESP Boot Partition card (y=54..194)
+            cmds.push(cmd_rect("fill_rect", pad, 54, card_w, 140, pal.card));
+            cmds.push(cmd_rect("border", pad, 54, card_w, 140, pal.border));
             cmds.push(cmd_text(
                 pad + 14,
-                70,
+                62,
                 pal.text,
                 "Atomic A/B System Slots (RusticFS CoW + Ed25519 Verified)",
             ));
@@ -402,29 +403,88 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
             };
             cmds.push(cmd_text(
                 pad + 14,
-                98,
+                82,
                 pal.text,
-                &format!(
-                    "Active Slot: {}   |   OS Version: {}   |   Pending: {}",
-                    state.slots.active_slot, state.slots.active_version, state.slots.pending_slot
+                &fit_line(
+                    &format!(
+                        "Active Slot: {}   |   OS Version: {}   |   Pending: {}",
+                        state.slots.active_slot,
+                        state.slots.active_version,
+                        state.slots.pending_slot
+                    ),
+                    card_w.saturating_sub(28),
                 ),
             ));
             cmds.push(cmd_text(
                 pad + 14,
-                124,
+                102,
                 if state.slots.health_confirmed {
                     pal.active
                 } else {
                     pal.warn
                 },
-                &format!(
-                    "Health Status: {}   (upgrade_seq={})",
-                    health_str, state.slots.upgrade_seq
+                &fit_line(
+                    &format!(
+                        "Health Status: {}   (upgrade_seq={})",
+                        health_str, state.slots.upgrade_seq
+                    ),
+                    card_w.saturating_sub(28),
                 ),
+            ));
+            let esp_line = if state.slots.esp_mounted {
+                "ESP Boot Partition: Mounted (/boot/esp)"
+            } else {
+                "ESP Boot Partition: Not mounted (Live RAM)"
+            };
+            cmds.push(cmd_text(
+                pad + 14,
+                122,
+                if state.slots.esp_mounted {
+                    pal.active
+                } else {
+                    pal.muted
+                },
+                &fit_line(esp_line, card_w.saturating_sub(28)),
+            ));
+            let boot_active = if state.slots.boot_active_slot.is_empty() {
+                state.slots.active_slot.as_str()
+            } else {
+                state.slots.boot_active_slot.as_str()
+            };
+            let boot_healthy = if state.slots.boot_healthy_slot.is_empty() {
+                boot_active
+            } else {
+                state.slots.boot_healthy_slot.as_str()
+            };
+            let os_raw = if state.slots.os_version.is_empty() {
+                state.slots.active_version.as_str()
+            } else {
+                state.slots.os_version.as_str()
+            };
+            let os_label = if os_raw.starts_with('v') {
+                String::from(os_raw)
+            } else {
+                format!("v{os_raw}")
+            };
+            let boot_line = if state.slots.update_available
+                && !state.slots.available_version.is_empty()
+            {
+                format!(
+                    "Boot Slot: {boot_active} (Healthy: {boot_healthy}) | OS: {os_label} | OTA: v{}",
+                    state.slots.available_version
+                )
+            } else {
+                format!("Boot Slot: {boot_active} (Healthy: {boot_healthy}) | OS: {os_label}")
+            };
+            cmds.push(cmd_text(
+                pad + 14,
+                142,
+                pal.text,
+                &fit_line(&boot_line, card_w.saturating_sub(28)),
             ));
             cmds.push(cmd_text(
                 pad + 14,
-                150,
+                162,
                 pal.muted,
                 &fit_line(
                     &format!("Rollback CoW Snapshot: {}", state.slots.rollback_snapshot),
@@ -432,14 +492,14 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
                 ),
             ));
 
-            // Upgrade Controls Card
-            cmds.push(cmd_rect("fill_rect", pad, 206, card_w, 152, pal.card));
-            cmds.push(cmd_rect("border", pad, 206, card_w, 152, pal.border));
+            // Upgrade & OTA Controls Card (y=204..360)
+            cmds.push(cmd_rect("fill_rect", pad, 204, card_w, 156, pal.card));
+            cmds.push(cmd_rect("border", pad, 204, card_w, 156, pal.border));
             cmds.push(cmd_text(
                 pad + 14,
-                218,
+                212,
                 pal.text,
-                "Apply Signed System Update (.rpkg) to Inactive Slot:",
+                "Apply Signed System Update (.rpkg local or HTTPS OTA):",
             ));
             let up_in_w = card_w.saturating_sub(28);
             let up_focused = state.focused_input == NODE_INPUT_UPGRADE_PATH;
@@ -451,26 +511,27 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
                 "",
                 &state.upgrade_path,
                 up_focused,
-                (pad + 14, 246, up_in_w, 28),
+                (pad + 14, 234, up_in_w, 26),
                 &["focus", "set_value", "submit"],
                 &[],
             ));
-            cmds.push(cmd_rect("fill_rect", pad + 14, 246, up_in_w, 28, pal.input));
+            cmds.push(cmd_rect("fill_rect", pad + 14, 234, up_in_w, 26, pal.input));
             cmds.push(cmd_rect(
                 "border",
                 pad + 14,
-                246,
+                234,
                 up_in_w,
-                28,
+                26,
                 if up_focused { pal.accent } else { pal.border },
             ));
             cmds.push(cmd_text(
                 pad + 22,
-                253,
+                240,
                 pal.text,
                 &fit_line(&state.upgrade_path, up_in_w.saturating_sub(16)),
             ));
 
+            // Row 1: Local A/B Upgrade, Confirm Health, Rollback Slot (y=272..302)
             children.push(NODE_BTN_APPLY_UPGRADE);
             nodes.push(node(
                 NODE_BTN_APPLY_UPGRADE,
@@ -479,13 +540,13 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
                 "Apply A/B Upgrade",
                 "",
                 false,
-                (pad + 14, 294, 178, 32),
+                (pad + 14, 272, 174, 30),
                 &["focus", "click"],
                 &[],
             ));
-            cmds.push(cmd_rect("fill_rect", pad + 14, 294, 178, 32, pal.active));
-            cmds.push(cmd_rect("border", pad + 14, 294, 178, 32, pal.border));
-            cmds.push(cmd_text(pad + 28, 302, pal.btn_text, "Apply A/B Upgrade"));
+            cmds.push(cmd_rect("fill_rect", pad + 14, 272, 174, 30, pal.active));
+            cmds.push(cmd_rect("border", pad + 14, 272, 174, 30, pal.border));
+            cmds.push(cmd_text(pad + 32, 279, pal.btn_text, "Apply A/B Upgrade"));
 
             children.push(NODE_BTN_CONFIRM_HEALTH);
             nodes.push(node(
@@ -495,13 +556,13 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
                 "Confirm Healthy",
                 "",
                 false,
-                (pad + 204, 294, 156, 32),
+                (pad + 198, 272, 152, 30),
                 &["focus", "click"],
                 &[],
             ));
-            cmds.push(cmd_rect("fill_rect", pad + 204, 294, 156, 32, pal.accent));
-            cmds.push(cmd_rect("border", pad + 204, 294, 156, 32, pal.border));
-            cmds.push(cmd_text(pad + 218, 302, pal.btn_text, "Confirm Healthy"));
+            cmds.push(cmd_rect("fill_rect", pad + 198, 272, 152, 30, pal.accent));
+            cmds.push(cmd_rect("border", pad + 198, 272, 152, 30, pal.border));
+            cmds.push(cmd_text(pad + 214, 279, pal.btn_text, "Confirm Healthy"));
 
             children.push(NODE_BTN_ROLLBACK_SLOT);
             nodes.push(node(
@@ -511,13 +572,70 @@ pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
                 "Rollback Slot",
                 "",
                 false,
-                (pad + 372, 294, 146, 32),
+                (pad + 360, 272, 142, 30),
                 &["focus", "click"],
                 &[],
             ));
-            cmds.push(cmd_rect("fill_rect", pad + 372, 294, 146, 32, pal.danger));
-            cmds.push(cmd_rect("border", pad + 372, 294, 146, 32, pal.border));
-            cmds.push(cmd_text(pad + 388, 302, pal.btn_text, "Rollback Slot"));
+            cmds.push(cmd_rect("fill_rect", pad + 360, 272, 142, 30, pal.danger));
+            cmds.push(cmd_rect("border", pad + 360, 272, 142, 30, pal.border));
+            cmds.push(cmd_text(pad + 378, 279, pal.btn_text, "Rollback Slot"));
+
+            // Row 2: HTTPS OTA Check & Install (y=314..344)
+            children.push(NODE_BTN_CHECK_OTA);
+            nodes.push(node(
+                NODE_BTN_CHECK_OTA,
+                "button",
+                "CheckOta",
+                "Check OTA",
+                "",
+                false,
+                (pad + 14, 314, 136, 30),
+                &["focus", "click"],
+                &[],
+            ));
+            cmds.push(cmd_rect("fill_rect", pad + 14, 314, 136, 30, pal.accent));
+            cmds.push(cmd_rect("border", pad + 14, 314, 136, 30, pal.border));
+            cmds.push(cmd_text(pad + 46, 321, pal.btn_text, "Check OTA"));
+
+            children.push(NODE_BTN_SYS_UPGRADE);
+            nodes.push(node(
+                NODE_BTN_SYS_UPGRADE,
+                "button",
+                "InstallOta",
+                "Install OTA",
+                "",
+                false,
+                (pad + 162, 314, 144, 30),
+                &["focus", "click"],
+                &[],
+            ));
+            cmds.push(cmd_rect(
+                "fill_rect",
+                pad + 162,
+                314,
+                144,
+                30,
+                if state.slots.update_available {
+                    pal.active
+                } else {
+                    pal.warn
+                },
+            ));
+            cmds.push(cmd_rect("border", pad + 162, 314, 144, 30, pal.border));
+            cmds.push(cmd_text(pad + 190, 321, pal.btn_text, "Install OTA"));
+
+            let ota_hint =
+                if state.slots.update_available && !state.slots.available_version.is_empty() {
+                    format!("Update ready: v{}", state.slots.available_version)
+                } else {
+                    format!("Repo: {}", state.repo_url)
+                };
+            cmds.push(cmd_text(
+                pad + 318,
+                321,
+                pal.muted,
+                &fit_line(&ota_hint, card_w.saturating_sub(332)),
+            ));
         }
     }
 

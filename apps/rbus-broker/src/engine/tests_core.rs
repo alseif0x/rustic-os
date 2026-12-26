@@ -114,7 +114,9 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "slots",
             "upgrade",
             "health_confirm",
-            "slot_rollback"
+            "slot_rollback",
+            "check_update",
+            "sys_upgrade",
         ]
     );
 

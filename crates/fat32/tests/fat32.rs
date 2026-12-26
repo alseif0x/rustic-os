@@ -260,3 +260,78 @@ fn block_4k_to_sector_adapter_supports_full_fat32_lifecycle() {
     assert_eq!(fs.read_at("/hello.txt", 0, &mut out).unwrap(), 20);
     assert_eq!(&out, b"via-4k-block-adapter");
 }
+
+#[test]
+fn multi_sector_batched_large_write_sparse_hole_and_free_chain_preserve_both_fats() {
+    let dev = MemorySectorDevice::new(8192); // 4 MiB FAT32 volume
+    let mut fs = Fat32::format(dev, "OTABATCH").unwrap();
+    let initial_free = fs.stats().free_clusters;
+
+    fs.mkdir("/boot").unwrap();
+    fs.mkdir("/boot/slot-b").unwrap();
+    fs.create_file("/boot/slot-b/kernel.elf").unwrap();
+
+    // Write 192 KiB across 3 x 64 KiB chunks (spanning multiple 8-sector runs and FAT sectors).
+    let payload_len = 192 * 1024 + 333;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| ((i * 17 + (i >> 8) * 5 + 3) & 0xFF) as u8)
+        .collect();
+    let mut off = 0usize;
+    while off < payload.len() {
+        let end = (off + 65_536).min(payload.len());
+        let written = fs
+            .write_at("/boot/slot-b/kernel.elf", off as u64, &payload[off..end])
+            .unwrap();
+        assert_eq!(written, end - off);
+        off = end;
+    }
+    assert_eq!(
+        fs.stat("/boot/slot-b/kernel.elf").unwrap().size,
+        payload_len as u64
+    );
+
+    let mut readback = vec![0u8; payload_len];
+    assert_eq!(
+        fs.read_at("/boot/slot-b/kernel.elf", 0, &mut readback)
+            .unwrap(),
+        payload_len
+    );
+    assert_eq!(readback, payload);
+
+    // Sparse write past current EOF must zero-fill the gap across newly allocated clusters.
+    let sparse_off = (payload_len as u64) + 5000;
+    fs.write_at("/boot/slot-b/kernel.elf", sparse_off, b"SPARSE-TAIL")
+        .unwrap();
+    let mut gap = vec![0xFFu8; 5000];
+    assert_eq!(
+        fs.read_at("/boot/slot-b/kernel.elf", payload_len as u64, &mut gap)
+            .unwrap(),
+        5000
+    );
+    assert!(gap.iter().all(|&b| b == 0));
+    let mut tail = [0u8; 11];
+    assert_eq!(
+        fs.read_at("/boot/slot-b/kernel.elf", sparse_off, &mut tail)
+            .unwrap(),
+        11
+    );
+    assert_eq!(&tail, b"SPARSE-TAIL");
+
+    // Batched free_chain on unlink must reclaim every cluster cleanly and keep FAT0 == FAT1.
+    fs.unlink("/boot/slot-b/kernel.elf").unwrap();
+    fs.rmdir("/boot/slot-b").unwrap();
+    fs.rmdir("/boot").unwrap();
+    assert_eq!(fs.stats().free_clusters, initial_free);
+
+    let bpb = *fs.bpb();
+    let dev = fs.into_device();
+    for rel in 0..u64::from(bpb.fat_size_sectors) {
+        let mut fat0 = [0u8; SECTOR_SIZE];
+        let mut fat1 = [0u8; SECTOR_SIZE];
+        dev.read_sector(bpb.fat_start_sector(0) + rel, &mut fat0)
+            .unwrap();
+        dev.read_sector(bpb.fat_start_sector(1) + rel, &mut fat1)
+            .unwrap();
+        assert_eq!(fat0, fat1, "FAT copies diverged at sector {rel}");
+    }
+}

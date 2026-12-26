@@ -17,6 +17,8 @@ pub const NODE_BTN_APPLY_UPGRADE: u64 = 7;
 pub const NODE_BTN_CONFIRM_HEALTH: u64 = 8;
 pub const NODE_BTN_ROLLBACK_SLOT: u64 = 9;
 pub const NODE_STATUS: u64 = 10;
+pub const NODE_BTN_CHECK_OTA: u64 = 11;
+pub const NODE_BTN_SYS_UPGRADE: u64 = 12;
 pub const NODE_ROW_ACTION_BASE: u64 = 40;
 pub const NODE_ROW_LAUNCH_BASE: u64 = 80;
 pub const MAX_VISIBLE_ROWS: usize = 6;
@@ -55,6 +57,12 @@ pub struct SlotInfo {
     pub rollback_snapshot: String,
     pub health_confirmed: bool,
     pub upgrade_seq: u64,
+    pub esp_mounted: bool,
+    pub boot_active_slot: String,
+    pub boot_healthy_slot: String,
+    pub os_version: String,
+    pub available_version: String,
+    pub update_available: bool,
 }
 
 impl Default for SlotInfo {
@@ -66,6 +74,12 @@ impl Default for SlotInfo {
             rollback_snapshot: String::from("-"),
             health_confirmed: true,
             upgrade_seq: 0,
+            esp_mounted: false,
+            boot_active_slot: String::from("A"),
+            boot_healthy_slot: String::from("A"),
+            os_version: String::from("0.1.0"),
+            available_version: String::new(),
+            update_available: false,
         }
     }
 }
@@ -316,6 +330,37 @@ fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
     }
     if let Some(seq) = payload.get("upgrade_seq").and_then(Value::as_u64) {
         slots.upgrade_seq = seq;
+    }
+    if let Some(esp) = payload.get("esp_mounted").and_then(Value::as_bool) {
+        slots.esp_mounted = esp;
+    }
+    if let Some(bs) = payload
+        .get("boot_active_slot")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        slots.boot_active_slot = String::from(bs);
+    }
+    if let Some(bh) = payload
+        .get("boot_healthy_slot")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        slots.boot_healthy_slot = String::from(bh);
+    }
+    if let Some(ov) = payload
+        .get("os_version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        slots.os_version = String::from(ov);
+    } else if let Some(av) = payload
+        .get("active_version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && slots.os_version == "0.1.0"
+    {
+        slots.os_version = String::from(av);
     }
 }
 
@@ -690,6 +735,149 @@ fn rollback_ab_slot(bus: &mut impl StoreBus, state: &mut StoreState) {
     }
 }
 
+fn build_ota_args(state: &StoreState) -> Option<Vec<(String, Value)>> {
+    let (host, port, index_path) = parse_https_url(&state.repo_url)?;
+    let mut args = vec![
+        (String::from("host"), Value::Str(host)),
+        (String::from("port"), Value::U64(port)),
+        (String::from("index_path"), Value::Str(index_path)),
+    ];
+    if !state.repo_ip.is_empty() {
+        args.push((String::from("ip"), Value::Str(state.repo_ip.clone())));
+    }
+    Some(args)
+}
+
+fn check_ota_update(bus: &mut impl StoreBus, state: &mut StoreState) {
+    let Some(args) = build_ota_args(state) else {
+        state.status_is_error = true;
+        state.status_line = String::from("Invalid HTTPS OTA repository URL");
+        return;
+    };
+    match bus.call(&rbus_req("pkg", "check_update", "service:pkg", args)) {
+        Ok(resp) if resp.status.is_ok() => {
+            let update_available = resp
+                .payload
+                .get("update_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let current = resp
+                .payload
+                .get("current_version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&state.slots.active_version);
+            let available = resp
+                .payload
+                .get("available_version")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let size_bytes = resp
+                .payload
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            state.slots.update_available = update_available;
+            state.slots.available_version = String::from(available);
+            state.status_is_error = false;
+            if update_available {
+                let size_str = if size_bytes >= 1024 {
+                    format!("{} KiB", size_bytes.div_ceil(1024))
+                } else {
+                    format!("{size_bytes} B")
+                };
+                state.status_line = format!(
+                    "OTA update available: v{available} (current v{current}, {size_str}) — click Install OTA"
+                );
+            } else {
+                state.status_line = format!("System up to date (v{current})");
+            }
+        }
+        Ok(resp) => {
+            state.status_is_error = true;
+            state.status_line = format!(
+                "OTA check failed: {}",
+                err_detail(&resp, resp.status.err().unwrap_or(RBusError::Invalid))
+            );
+        }
+        Err(_) => {
+            state.status_is_error = true;
+            state.status_line = String::from("OTA check IPC error");
+        }
+    }
+}
+
+fn install_ota_upgrade(
+    bus: &mut impl StoreBus,
+    window_id: u64,
+    w: u64,
+    h: u64,
+    state: &mut StoreState,
+) {
+    let Some(args) = build_ota_args(state) else {
+        state.status_is_error = true;
+        state.status_line = String::from("Invalid HTTPS OTA repository URL");
+        return;
+    };
+    state.status_is_error = false;
+    state.status_line = String::from("Installing signed OTA update over TLS 1.3...");
+    let _ = push_scene(bus, window_id, state, w, h);
+
+    match bus.call(&rbus_req("pkg", "sys_upgrade", "service:pkg", args)) {
+        Ok(resp) if resp.status.is_ok() => {
+            apply_slots_payload(&resp.payload, &mut state.slots);
+            let reboot_required = resp
+                .payload
+                .get("reboot_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let esp_flashed = resp
+                .payload
+                .get("esp_flashed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target_slot = resp
+                .payload
+                .get("boot_active_slot")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    resp.payload
+                        .get("active_slot")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(String::from)
+                .unwrap_or_else(|| state.slots.active_slot.clone());
+            refresh_slots(bus, state);
+            state.slots.update_available = false;
+            state.status_is_error = false;
+            if reboot_required || esp_flashed {
+                state.status_line = format!(
+                    "OTA installed to Slot {target_slot} (v{}) — reboot to activate",
+                    state.slots.active_version
+                );
+            } else {
+                state.status_line = format!(
+                    "OTA installed to Slot {target_slot} (v{}) — confirm health or rollback!",
+                    state.slots.active_version
+                );
+            }
+        }
+        Ok(resp) => {
+            state.status_is_error = true;
+            state.status_line = format!(
+                "OTA install failed: {}",
+                err_detail(&resp, resp.status.err().unwrap_or(RBusError::Invalid))
+            );
+        }
+        Err(_) => {
+            state.status_is_error = true;
+            state.status_line = String::from("OTA install IPC error");
+        }
+    }
+}
+
 fn push_scene(
     bus: &mut impl StoreBus,
     window_id: u64,
@@ -851,6 +1039,12 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 (NODE_BTN_ROLLBACK_SLOT, "click") => {
                     rollback_ab_slot(bus, &mut state);
                 }
+                (NODE_BTN_CHECK_OTA, "click") => {
+                    check_ota_update(bus, &mut state);
+                }
+                (NODE_BTN_SYS_UPGRADE, "click") => {
+                    install_ota_upgrade(bus, window_id, w, h, &mut state);
+                }
                 (id, "click")
                     if (NODE_ROW_ACTION_BASE..NODE_ROW_ACTION_BASE + MAX_VISIBLE_ROWS as u64)
                         .contains(&id) =>
@@ -906,8 +1100,21 @@ mod tests {
         events: VecDeque<(u64, &'static str, &'static str)>,
         installed: bool,
         active_slot: &'static str,
+        active_version: &'static str,
+        esp_mounted: bool,
         health_confirmed: bool,
         calls: Vec<String>,
+        seen_statuses: Vec<String>,
+    }
+
+    fn sv(k: &str, v: &str) -> (String, Value) {
+        (String::from(k), Value::Str(String::from(v)))
+    }
+    fn bv(k: &str, v: bool) -> (String, Value) {
+        (String::from(k), Value::Bool(v))
+    }
+    fn uv(k: &str, v: u64) -> (String, Value) {
+        (String::from(k), Value::U64(v))
     }
 
     fn ok_resp(payload: Value) -> CallResponse {
@@ -926,27 +1133,27 @@ mod tests {
                 self.calls.push(key);
             }
             match (req.service.as_str(), req.action.as_str()) {
-                ("ui", "open") => Ok(ok_resp(Value::Map(vec![(
-                    String::from("window_id"),
-                    Value::U64(9),
-                )]))),
+                ("ui", "open") => Ok(ok_resp(Value::Map(vec![uv("window_id", 9)]))),
                 ("ui", "set_scene") => {
                     assert!(matches!(req.arg("cmds"), Some(Value::List(v)) if !v.is_empty()));
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        for n in nodes {
+                            if n.get("id").and_then(Value::as_u64) == Some(NODE_STATUS)
+                                && let Some(txt) = n.get("text").and_then(Value::as_str)
+                            {
+                                self.seen_statuses.push(String::from(txt));
+                            }
+                        }
+                    }
                     Ok(ok_resp(Value::Null))
                 }
-                ("session", "status") => Ok(ok_resp(Value::Map(vec![(
-                    String::from("theme"),
-                    Value::Str(String::from("light")),
-                )]))),
+                ("session", "status") => Ok(ok_resp(Value::Map(vec![sv("theme", "light")]))),
                 ("pkg", "list") => {
                     let pkgs = if self.installed {
                         vec![Value::Map(vec![
-                            (String::from("name"), Value::Str(String::from("demo"))),
-                            (String::from("version"), Value::Str(String::from("1.0.0"))),
-                            (
-                                String::from("snapshot"),
-                                Value::Str(String::from("pkg-pre-1")),
-                            ),
+                            sv("name", "demo"),
+                            sv("version", "1.0.0"),
+                            sv("snapshot", "pkg-pre-1"),
                         ])]
                     } else {
                         Vec::new()
@@ -960,10 +1167,7 @@ mod tests {
                     let entries = if req.arg("path").and_then(Value::as_str) == Some("/apps")
                         && self.installed
                     {
-                        vec![Value::Map(vec![(
-                            String::from("name"),
-                            Value::Str(String::from("demo.elf")),
-                        )])]
+                        vec![Value::Map(vec![sv("name", "demo.elf")])]
                     } else {
                         Vec::new()
                     };
@@ -973,91 +1177,120 @@ mod tests {
                     )])))
                 }
                 ("pkg", "repo_list") => Ok(ok_resp(Value::Map(vec![
-                    (String::from("channel"), Value::Str(String::from("stable"))),
+                    sv("channel", "stable"),
                     (
                         String::from("entries"),
                         Value::List(vec![Value::Map(vec![
-                            (String::from("name"), Value::Str(String::from("demo"))),
-                            (String::from("version"), Value::Str(String::from("1.0.0"))),
-                            (
-                                String::from("path"),
-                                Value::Str(String::from("/repo/demo.rpkg")),
-                            ),
-                            (String::from("size"), Value::U64(113_598)),
+                            sv("name", "demo"),
+                            sv("version", "1.0.0"),
+                            sv("path", "/repo/demo.rpkg"),
+                            uv("size", 113_598),
                         ])]),
                     ),
                 ]))),
-                ("pkg", "fetch") => Ok(ok_resp(Value::Map(vec![(
-                    String::from("dest"),
-                    Value::Str(String::from("/packages/demo.rpkg")),
-                )]))),
+                ("pkg", "fetch") => {
+                    Ok(ok_resp(Value::Map(vec![sv("dest", "/packages/demo.rpkg")])))
+                }
                 ("pkg", "install") => {
                     self.installed = true;
-                    Ok(ok_resp(Value::Map(vec![(
-                        String::from("version"),
-                        Value::Str(String::from("1.0.0")),
-                    )])))
+                    Ok(ok_resp(Value::Map(vec![sv("version", "1.0.0")])))
                 }
                 ("pkg", "slots") => Ok(ok_resp(Value::Map(vec![
-                    (
-                        String::from("active_slot"),
-                        Value::Str(String::from(self.active_slot)),
-                    ),
-                    (
-                        String::from("active_version"),
-                        Value::Str(String::from(if self.active_slot == "B" {
-                            "0.2.0"
-                        } else {
-                            "0.1.0"
-                        })),
-                    ),
-                    (
-                        String::from("health_confirmed"),
-                        Value::Bool(self.health_confirmed),
-                    ),
+                    sv("active_slot", self.active_slot),
+                    sv("active_version", self.active_version),
+                    bv("health_confirmed", self.health_confirmed),
+                    bv("esp_mounted", self.esp_mounted),
+                    sv("boot_active_slot", self.active_slot),
+                    sv("boot_healthy_slot", "A"),
+                    sv("os_version", self.active_version),
                 ]))),
+                ("pkg", "check_update") => {
+                    assert_eq!(
+                        req.arg("host").and_then(Value::as_str),
+                        Some("ota.rustic.local")
+                    );
+                    assert_eq!(req.arg("port").and_then(Value::as_u64), Some(8443));
+                    assert_eq!(
+                        req.arg("index_path").and_then(Value::as_str),
+                        Some("/repo/index.sig")
+                    );
+                    assert_eq!(req.arg("ip").and_then(Value::as_str), Some("10.0.2.2"));
+                    Ok(ok_resp(Value::Map(vec![
+                        bv("update_available", true),
+                        sv("current_version", self.active_version),
+                        sv("available_version", "4.1.1"),
+                        sv("pkg_name", "sys-update"),
+                        sv("path", "/repo/sys-update.rpkg"),
+                        uv("size_bytes", 262_144),
+                        sv("sha256", "abcd1234"),
+                    ])))
+                }
+                ("pkg", "sys_upgrade") => {
+                    assert_eq!(
+                        req.arg("host").and_then(Value::as_str),
+                        Some("ota.rustic.local")
+                    );
+                    assert_eq!(req.arg("port").and_then(Value::as_u64), Some(8443));
+                    assert_eq!(
+                        req.arg("index_path").and_then(Value::as_str),
+                        Some("/repo/index.sig")
+                    );
+                    assert_eq!(req.arg("ip").and_then(Value::as_str), Some("10.0.2.2"));
+                    self.active_slot = "B";
+                    self.active_version = "4.1.1";
+                    self.health_confirmed = false;
+                    self.esp_mounted = true;
+                    Ok(ok_resp(Value::Map(vec![
+                        sv("active_slot", "B"),
+                        sv("active_version", "4.1.1"),
+                        sv("pending_slot", "B"),
+                        bv("health_confirmed", false),
+                        uv("upgrade_seq", 1),
+                        bv("esp_mounted", true),
+                        sv("boot_active_slot", "B"),
+                        sv("boot_healthy_slot", "A"),
+                        sv("os_version", "4.1.1"),
+                        bv("esp_flashed", true),
+                        bv("reboot_required", true),
+                    ])))
+                }
                 ("pkg", "upgrade") => {
                     self.active_slot = "B";
+                    self.active_version = "0.2.0";
                     self.health_confirmed = false;
                     Ok(ok_resp(Value::Map(vec![
-                        (String::from("active_slot"), Value::Str(String::from("B"))),
-                        (
-                            String::from("active_version"),
-                            Value::Str(String::from("0.2.0")),
-                        ),
-                        (String::from("health_confirmed"), Value::Bool(false)),
+                        sv("active_slot", "B"),
+                        sv("active_version", "0.2.0"),
+                        bv("health_confirmed", false),
                     ])))
                 }
                 ("pkg", "health_confirm") => {
                     self.health_confirmed = true;
                     Ok(ok_resp(Value::Map(vec![
-                        (String::from("active_slot"), Value::Str(String::from("B"))),
-                        (String::from("health_confirmed"), Value::Bool(true)),
+                        sv("active_slot", "B"),
+                        bv("health_confirmed", true),
                     ])))
                 }
                 ("pkg", "slot_rollback") => {
                     self.active_slot = "A";
+                    self.active_version = "0.1.0";
                     self.health_confirmed = true;
                     Ok(ok_resp(Value::Map(vec![
-                        (String::from("active_slot"), Value::Str(String::from("A"))),
-                        (String::from("health_confirmed"), Value::Bool(true)),
+                        sv("active_slot", "A"),
+                        bv("health_confirmed", true),
                     ])))
                 }
-                ("ui", "poll_event") => {
-                    if let Some((nid, act, arg)) = self.events.pop_front() {
-                        Ok(ok_resp(Value::Map(vec![
-                            (String::from("has_event"), Value::Bool(true)),
-                            (String::from("node_id"), Value::U64(nid)),
-                            (String::from("action"), Value::Str(String::from(act))),
-                            (String::from("arg"), Value::Str(String::from(arg))),
-                        ])))
-                    } else {
-                        Ok(ok_resp(Value::Map(vec![(
-                            String::from("has_event"),
-                            Value::Bool(false),
-                        )])))
+                ("ui", "poll_event") => match self.events.pop_front() {
+                    Some((_, "idle", _)) | None => {
+                        Ok(ok_resp(Value::Map(vec![bv("has_event", false)])))
                     }
-                }
+                    Some((nid, act, arg)) => Ok(ok_resp(Value::Map(vec![
+                        bv("has_event", true),
+                        uv("node_id", nid),
+                        sv("action", act),
+                        sv("arg", arg),
+                    ]))),
+                },
                 _ => Ok(ok_resp(Value::Null)),
             }
         }
@@ -1087,8 +1320,11 @@ mod tests {
             ]),
             installed: false,
             active_slot: "A",
+            active_version: "0.1.0",
+            esp_mounted: false,
             health_confirmed: true,
             calls: Vec::new(),
+            seen_statuses: Vec::new(),
         };
         execute(&mut bus, &StoreConfig::default()).unwrap();
         assert!(bus.installed);
@@ -1100,5 +1336,136 @@ mod tests {
         assert!(bus.calls.iter().any(|c| c == "pkg.upgrade"));
         assert!(bus.calls.iter().any(|c| c == "pkg.health_confirm"));
         assert!(bus.calls.iter().any(|c| c == "pkg.slot_rollback"));
+    }
+
+    #[test]
+    fn store_ota_check_update_and_install_ota_drive_sys_upgrade() {
+        let cfg = StoreConfig {
+            repo_url: String::from("https://ota.rustic.local:8443/repo/index.sig"),
+            repo_ip: String::from("10.0.2.2"),
+            ..StoreConfig::default()
+        };
+        let mut bus = MockStoreBus {
+            events: VecDeque::from(vec![
+                (NODE_BTN_TAB_SYSTEM, "click", ""),
+                (0, "idle", ""),
+                (NODE_BTN_CHECK_OTA, "click", ""),
+                (0, "idle", ""),
+                (NODE_BTN_SYS_UPGRADE, "click", ""),
+                (0, "idle", ""),
+                (0, "close", ""),
+            ]),
+            installed: false,
+            active_slot: "A",
+            active_version: "4.1.0",
+            esp_mounted: true,
+            health_confirmed: true,
+            calls: Vec::new(),
+            seen_statuses: Vec::new(),
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert_eq!(bus.active_slot, "B");
+        assert_eq!(bus.active_version, "4.1.1");
+        assert!(bus.calls.iter().any(|c| c == "pkg.check_update"));
+        assert!(bus.calls.iter().any(|c| c == "pkg.sys_upgrade"));
+        assert!(
+            bus.seen_statuses
+                .iter()
+                .any(|s| s.contains("OTA update available: v4.1.1")),
+            "missing check_update status in {:?}",
+            bus.seen_statuses
+        );
+        assert!(
+            bus.seen_statuses
+                .iter()
+                .any(|s| s.contains("OTA installed to Slot B") && s.contains("reboot to activate")),
+            "missing install_ota status in {:?}",
+            bus.seen_statuses
+        );
+    }
+
+    #[test]
+    fn system_ab_scene_has_non_overlapping_bounds_and_esp_metadata() {
+        let cfg = StoreConfig::default();
+        let mut state = StoreState::new(&cfg);
+        state.tab = StoreTab::SystemAb;
+        state.slots.esp_mounted = true;
+        state.slots.boot_active_slot = String::from("A");
+        state.slots.boot_healthy_slot = String::from("A");
+        state.slots.os_version = String::from("4.1.0");
+        state.slots.available_version = String::from("4.1.1");
+        state.slots.update_available = true;
+
+        for (w, h) in [(680u64, 480u64), (600u64, 400u64)] {
+            let (nodes, cmds) = build_scene(&state, w, h);
+            let cw = w.saturating_sub(4).max(600);
+            let ch = h.saturating_sub(28).max(400);
+
+            let mut rects = Vec::new();
+            let mut has_check_ota = false;
+            let mut has_install_ota = false;
+            for n in &nodes {
+                let id = n.get("id").and_then(Value::as_u64).unwrap();
+                if id == NODE_WINDOW {
+                    continue;
+                }
+                if id == NODE_BTN_CHECK_OTA {
+                    assert_eq!(n.get("name").and_then(Value::as_str), Some("CheckOta"));
+                    has_check_ota = true;
+                }
+                if id == NODE_BTN_SYS_UPGRADE {
+                    assert_eq!(n.get("name").and_then(Value::as_str), Some("InstallOta"));
+                    has_install_ota = true;
+                }
+                let x = n.get("x").and_then(Value::as_u64).unwrap();
+                let y = n.get("y").and_then(Value::as_u64).unwrap();
+                let nw = n.get("w").and_then(Value::as_u64).unwrap();
+                let nh = n.get("h").and_then(Value::as_u64).unwrap();
+                assert!(nw > 0 && nh > 0, "empty bounds for node {id}");
+                assert!(
+                    x + nw <= cw && y + nh <= ch,
+                    "node {id} ({x},{y},{nw},{nh}) overflows canvas ({cw}x{ch})"
+                );
+                rects.push((id, x, y, nw, nh));
+            }
+            assert!(has_check_ota && has_install_ota);
+
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (id_a, ax, ay, aw, ah) = rects[i];
+                    let (id_b, bx, by, bw, bh) = rects[j];
+                    let overlaps = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+                    assert!(
+                        !overlaps,
+                        "nodes {id_a} and {id_b} overlap at {w}x{h}: {:?} vs {:?}",
+                        rects[i], rects[j]
+                    );
+                }
+            }
+
+            let texts: Vec<&str> = cmds
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("ESP Boot Partition: Mounted (/boot/esp)"))
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Boot Slot: A (Healthy: A) | OS: v4.1.0"))
+            );
+        }
+
+        state.slots.esp_mounted = false;
+        let (_, cmds_ram) = build_scene(&state, 680, 480);
+        assert!(
+            cmds_ram
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .any(|t| t.contains("Not mounted (Live RAM)"))
+        );
     }
 }

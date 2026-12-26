@@ -9,6 +9,7 @@ mod bt_ops;
 pub(crate) mod diag_ops;
 mod local_ai_ops;
 mod net_ops;
+mod ota_ops;
 mod pkg_ops;
 mod schema;
 mod ssh_ops;
@@ -105,6 +106,9 @@ pub trait BrokerFs {
     }
     fn rename(&mut self, _old: &str, _new: &str) -> Result<(), VfsError> {
         Err(VfsError::Unsupported)
+    }
+    fn sync_path(&mut self, _path: &str) -> Result<(), VfsError> {
+        Ok(())
     }
     fn snap_create(&mut self, path: &str, name: &str) -> Result<(u64, u64), VfsError>;
     fn snap_list(&mut self, path: &str) -> Result<Vec<SnapshotInfo>, VfsError>;
@@ -815,6 +819,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("pkg", "upgrade") => self.exec_pkg_upgrade(req, tick),
             ("pkg", "health_confirm") => self.exec_pkg_health_confirm(),
             ("pkg", "slot_rollback") => self.exec_pkg_slot_rollback(),
+            ("pkg", "check_update") => self.exec_pkg_check_update(req),
+            ("pkg", "sys_upgrade") => self.exec_pkg_sys_upgrade(req, tick),
             ("net", "info") => self.exec_net_info(),
             ("net", "load_trust") => self.exec_net_load_trust(req),
             ("net", "allow_egress") => self.exec_net_allow_egress(req),
