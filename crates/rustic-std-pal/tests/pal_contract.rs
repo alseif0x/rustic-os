@@ -61,7 +61,7 @@ impl TcpTransport for LoopbackTransport {
 
 #[test]
 fn pal_os_sync_io_random_and_poll_contracts_hold() {
-    assert_eq!(PAL_ABI_VERSION, 1);
+    assert_eq!(PAL_ABI_VERSION, 2);
     assert_eq!(TARGET_TRIPLE, "x86_64-unknown-rustic");
 
     let mut env = ProcessEnv::new("/work");

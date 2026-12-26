@@ -807,6 +807,15 @@ fn execute_stage(
             crate::m58_cmds::cmd_wifi(args, rbus, out)?;
             Ok(false)
         }
+        "cc" | "rcc" => {
+            if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
+                return Err(String::from(
+                    "cc: pipelines and redirections are not supported",
+                ));
+            }
+            crate::m58_cmds::cmd_cc(&state.cwd, args, &mut state.jobs, sup, vfs, rbus, out)?;
+            Ok(false)
+        }
         _ => Err(format!("unknown command: {cmd} (try 'help')")),
     }
 }

@@ -171,6 +171,8 @@ pub(super) fn run() -> Result<(), String> {
             "rustic-launcher",
             "-p",
             "rustic-rbus-inspector",
+            "-p",
+            "rustic-rcc",
             "--features",
             "native",
             "--target",

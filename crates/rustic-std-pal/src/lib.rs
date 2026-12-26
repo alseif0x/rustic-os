@@ -15,11 +15,12 @@ pub mod fs;
 pub mod io;
 pub mod net;
 pub mod os;
+pub mod process;
 pub mod sync;
 pub mod thread;
 pub mod time;
 
-/// PAL contract version matching `targets/x86_64-unknown-rustic.json`.
-pub const PAL_ABI_VERSION: u32 = 1;
+/// PAL contract version matching `targets/x86_64-unknown-rustic.json` (v2 adds `process`).
+pub const PAL_ABI_VERSION: u32 = 2;
 /// Canonical target triple supported by this PAL.
 pub const TARGET_TRIPLE: &str = "x86_64-unknown-rustic";

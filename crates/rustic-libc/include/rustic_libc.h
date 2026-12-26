@@ -340,6 +340,44 @@ static inline int printf(const char *fmt, ...) {
     return n;
 }
 
+static inline int putchar(int c) {
+    char ch = (char)c;
+    return rustic_console_write(&ch, 1u) == 1 ? (int)(unsigned char)ch : -1;
+}
+
+static inline int puts(const char *s) {
+    if (s == NULL) {
+        s = "(null)";
+    }
+    size_t len = strlen(s);
+    if (len > 0u && rustic_console_write(s, len) < 0) {
+        return -1;
+    }
+    return putchar('\n') < 0 ? -1 : 0;
+}
+
+static inline int atoi(const char *s) {
+    if (s == NULL) {
+        return 0;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+        s += 1;
+    }
+    int sign = 1;
+    if (*s == '-') {
+        sign = -1;
+        s += 1;
+    } else if (*s == '+') {
+        s += 1;
+    }
+    int acc = 0;
+    while (*s >= '0' && *s <= '9') {
+        acc = acc * 10 + (int)(*s - '0');
+        s += 1;
+    }
+    return sign * acc;
+}
+
 #ifdef __cplusplus
 }
 #endif

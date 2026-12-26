@@ -61,6 +61,41 @@ impl ProcessEnv {
         self.cwd = dir;
         Ok(())
     }
+
+    /// Returns the scoped temporary directory (`TMPDIR` if canonical, else `/tmp`).
+    pub fn temp_dir(&self) -> &str {
+        self.var("TMPDIR")
+            .filter(|p| p.starts_with('/') && !p.contains(".."))
+            .unwrap_or("/tmp")
+    }
+
+    /// Returns the scoped home directory (`HOME` if canonical, else `/work`).
+    pub fn home_dir(&self) -> &str {
+        self.var("HOME")
+            .filter(|p| p.starts_with('/') && !p.contains(".."))
+            .unwrap_or("/work")
+    }
+}
+
+/// Joins canonical path entries with `:` (matching POSIX `PATH` convention).
+pub fn join_paths<'a, I>(paths: I) -> Result<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut out = String::new();
+    for (idx, p) in paths.into_iter().enumerate() {
+        if p.contains(':') || p.contains('\0') {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "path entry contains illegal separator",
+            ));
+        }
+        if idx > 0 {
+            out.push(':');
+        }
+        out.push_str(p);
+    }
+    Ok(out)
 }
 
 /// Fills `dst` strictly from a capability-granted [`EntropyProvider`], failing closed on denial.
