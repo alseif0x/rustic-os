@@ -660,6 +660,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  audit [limit]                Inspect append-only RBus audit log\n",
         "  net <info|load-trust|allow|clear|dns|get|post>  Capability-scoped TLS/DNS networking\n",
         "  wifi <status|scan|connect|disconnect>  VT-d Driver Domain VM Wi-Fi/BT bridge\n",
+        "  bt <status|scan|pair|disconnect>  Bluetooth LE / Audio HCI control plane\n",
         "  pkg <install|rollback|list>  Manage Ed25519-signed atomic packages\n",
         "  agent <elf> [args...]        Run scoped Ring-3 guest agent over RBus\n",
         "  ui <info|cursor|windows|open|activate|resize|close|demo|tree|action|capture>  Semantic GUI compositor\n",
@@ -894,6 +895,7 @@ mod tests {
         let help = core::str::from_utf8(&out).unwrap();
         assert!(help.contains("power [status|mode <...>|sleep]"));
         assert!(help.contains("tpm [status|seal-check]"));
+        assert!(help.contains("bt <status|scan|pair|disconnect>"));
     }
 
     #[test]

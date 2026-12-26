@@ -16,12 +16,91 @@ struct MockSettingsBus {
     net_rules: Vec<String>,
     wifi_connected: bool,
     wifi_ssid: String,
+    bt_enabled: bool,
+    bt_backend: String,
+    bt_controller_addr: String,
+    bt_audio_profile: String,
+    bt_paired_addr: String,
+    bt_paired_name: String,
+    bt_devices: Vec<(String, String, String, String)>,
+    bt_hci_cmds: u64,
+    bt_hci_events: u64,
     display_w: u64,
     display_h: u64,
     ejected_usb: bool,
     logged_out: bool,
     events: Vec<(u64, &'static str, &'static str)>,
     closed: bool,
+}
+
+impl Default for MockSettingsBus {
+    fn default() -> Self {
+        Self {
+            keymap: String::from("us"),
+            theme: String::from("dark"),
+            timezone: String::from("UTC"),
+            volume: 80,
+            tones: 0,
+            vault_unlocked: true,
+            passwd_updated: false,
+            users: vec![(String::from("joe"), String::from("admin"))],
+            net_profile: String::from("offline"),
+            net_rules: Vec::new(),
+            wifi_connected: false,
+            wifi_ssid: String::new(),
+            bt_enabled: true,
+            bt_backend: String::from("hci-virtio-bt"),
+            bt_controller_addr: String::from("02:52:55:53:42:54"),
+            bt_audio_profile: String::from("standby"),
+            bt_paired_addr: String::new(),
+            bt_paired_name: String::new(),
+            bt_devices: vec![(
+                String::from("AA:BB:CC:DD:EE:01"),
+                String::from("RusticPods Pro"),
+                String::from("-48"),
+                String::from("audio-headset"),
+            )],
+            bt_hci_cmds: 4,
+            bt_hci_events: 6,
+            display_w: 1024,
+            display_h: 768,
+            ejected_usb: false,
+            logged_out: false,
+            events: Vec::new(),
+            closed: false,
+        }
+    }
+}
+
+impl MockSettingsBus {
+    fn bt_status_payload(&self) -> Value {
+        Value::Map(vec![
+            (String::from("enabled"), Value::Bool(self.bt_enabled)),
+            (String::from("backend"), Value::Str(self.bt_backend.clone())),
+            (
+                String::from("controller_addr"),
+                Value::Str(self.bt_controller_addr.clone()),
+            ),
+            (
+                String::from("audio_profile"),
+                Value::Str(self.bt_audio_profile.clone()),
+            ),
+            (
+                String::from("paired_addr"),
+                Value::Str(self.bt_paired_addr.clone()),
+            ),
+            (
+                String::from("paired_name"),
+                Value::Str(self.bt_paired_name.clone()),
+            ),
+            (
+                String::from("devices_count"),
+                Value::U64(self.bt_devices.len() as u64),
+            ),
+            (String::from("hci_cmds"), Value::U64(self.bt_hci_cmds)),
+            (String::from("hci_events"), Value::U64(self.bt_hci_events)),
+        ])
+    }
 }
 
 impl SettingsBus for MockSettingsBus {
@@ -289,6 +368,18 @@ impl SettingsBus for MockSettingsBus {
                     Value::Str(String::from("WPA3-SAE")),
                 ),
                 (String::from("rssi_dbm"), Value::Str(String::from("-42"))),
+                (
+                    String::from("guest_kind"),
+                    Value::Str(String::from("linux-bzimage")),
+                ),
+                (String::from("virtio_mmio_exits"), Value::U64(42)),
+                (String::from("tx_frames"), Value::U64(3)),
+                (String::from("rx_frames"), Value::U64(5)),
+                (String::from("vmresume_count"), Value::U64(18)),
+                (
+                    String::from("virtio_mac"),
+                    Value::Str(String::from("52:54:00:79:01:02")),
+                ),
             ]),
             ("net", "wifi_scan") => Value::Map(vec![
                 (String::from("vm_running"), Value::Bool(true)),
@@ -327,6 +418,78 @@ impl SettingsBus for MockSettingsBus {
                 self.wifi_ssid.clear();
                 Value::Map(vec![(String::from("connected"), Value::Bool(false))])
             }
+            ("net", "bt_status") => self.bt_status_payload(),
+            ("net", "bt_scan") => {
+                self.bt_hci_cmds += 1;
+                self.bt_hci_events += 1;
+                Value::Map(vec![
+                    (String::from("enabled"), Value::Bool(self.bt_enabled)),
+                    (String::from("backend"), Value::Str(self.bt_backend.clone())),
+                    (
+                        String::from("count"),
+                        Value::U64(self.bt_devices.len() as u64),
+                    ),
+                    (
+                        String::from("devices"),
+                        Value::List(
+                            self.bt_devices
+                                .iter()
+                                .map(|(addr, name, rssi, class)| {
+                                    Value::Map(vec![
+                                        (String::from("addr"), Value::Str(addr.clone())),
+                                        (String::from("name"), Value::Str(name.clone())),
+                                        (String::from("rssi_dbm"), Value::Str(rssi.clone())),
+                                        (String::from("class"), Value::Str(class.clone())),
+                                        (
+                                            String::from("paired"),
+                                            Value::Bool(self.bt_paired_addr == *addr),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])
+            }
+            ("net", "bt_pair") => {
+                if !self.bt_enabled && self.bt_devices.is_empty() {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Unsupported),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("bt_controller_inactive")),
+                        )]),
+                        audit_seq: 1,
+                    });
+                }
+                let addr = req.arg("addr").and_then(Value::as_str).unwrap_or("").into();
+                let name = req
+                    .arg("name")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| {
+                        self.bt_devices
+                            .iter()
+                            .find(|(a, _, _, _)| *a == addr)
+                            .map(|(_, n, _, _)| n.clone())
+                    })
+                    .unwrap_or_else(|| String::from("BT-Audio"));
+                self.bt_hci_cmds += 1;
+                self.bt_hci_events += 1;
+                self.bt_paired_addr = addr;
+                self.bt_paired_name = name;
+                self.bt_audio_profile = String::from("a2dp-sbc");
+                self.bt_status_payload()
+            }
+            ("net", "bt_disconnect") => {
+                self.bt_hci_cmds += 1;
+                self.bt_hci_events += 1;
+                self.bt_paired_addr.clear();
+                self.bt_paired_name.clear();
+                self.bt_audio_profile = String::from("standby");
+                self.bt_status_payload()
+            }
             _ => Value::Null,
         };
         Ok(CallResponse {
@@ -343,22 +506,7 @@ impl SettingsBus for MockSettingsBus {
 #[test]
 fn settings_switches_keymap_theme_timezone_audio_vault_and_password() {
     let mut bus = MockSettingsBus {
-        keymap: String::from("us"),
-        theme: String::from("dark"),
-        timezone: String::from("UTC"),
-        volume: 80,
-        tones: 0,
         vault_unlocked: false,
-        passwd_updated: false,
-        users: vec![(String::from("joe"), String::from("admin"))],
-        net_profile: String::from("offline"),
-        net_rules: Vec::new(),
-        wifi_connected: false,
-        wifi_ssid: String::new(),
-        display_w: 1024,
-        display_h: 768,
-        ejected_usb: false,
-        logged_out: false,
         events: vec![
             (NODE_BTN_ES, "click", ""),
             (NODE_BTN_THEME_LIGHT, "click", ""),
@@ -373,7 +521,7 @@ fn settings_switches_keymap_theme_timezone_audio_vault_and_password() {
             (NODE_BTN_PASSWD, "click", ""),
             (NODE_BTN_CLOSE, "click", ""),
         ],
-        closed: false,
+        ..MockSettingsBus::default()
     };
     execute(&mut bus, &SettingsConfig::default()).unwrap();
     assert_eq!(bus.keymap, "es");
@@ -390,22 +538,6 @@ fn settings_switches_keymap_theme_timezone_audio_vault_and_password() {
 #[test]
 fn settings_users_tab_creates_deletes_ejects_usb_and_switches_user() {
     let mut bus = MockSettingsBus {
-        keymap: String::from("us"),
-        theme: String::from("dark"),
-        timezone: String::from("UTC"),
-        volume: 80,
-        tones: 0,
-        vault_unlocked: true,
-        passwd_updated: false,
-        users: vec![(String::from("joe"), String::from("admin"))],
-        net_profile: String::from("offline"),
-        net_rules: Vec::new(),
-        wifi_connected: false,
-        wifi_ssid: String::new(),
-        display_w: 1024,
-        display_h: 768,
-        ejected_usb: false,
-        logged_out: false,
         events: vec![
             (NODE_TAB_USERS, "click", ""),
             (NODE_NEW_USER_INPUT, "set_value", "alice"),
@@ -415,7 +547,7 @@ fn settings_users_tab_creates_deletes_ejects_usb_and_switches_user() {
             (NODE_BTN_DELETE_USER, "click", ""),
             (NODE_BTN_LOGOUT, "click", ""),
         ],
-        closed: false,
+        ..MockSettingsBus::default()
     };
     execute(&mut bus, &SettingsConfig::default()).unwrap();
     assert_eq!(bus.users.len(), 1);
@@ -428,22 +560,6 @@ fn settings_users_tab_creates_deletes_ejects_usb_and_switches_user() {
 #[test]
 fn settings_network_tab_switches_profiles_and_manages_egress_rules() {
     let mut bus = MockSettingsBus {
-        keymap: String::from("us"),
-        theme: String::from("dark"),
-        timezone: String::from("UTC"),
-        volume: 80,
-        tones: 0,
-        vault_unlocked: true,
-        passwd_updated: false,
-        users: vec![(String::from("joe"), String::from("admin"))],
-        net_profile: String::from("offline"),
-        net_rules: Vec::new(),
-        wifi_connected: false,
-        wifi_ssid: String::new(),
-        display_w: 1024,
-        display_h: 768,
-        ejected_usb: false,
-        logged_out: false,
         events: vec![
             (NODE_TAB_NETWORK, "click", ""),
             (NODE_BTN_NET_STRICT, "click", ""),
@@ -454,7 +570,7 @@ fn settings_network_tab_switches_profiles_and_manages_egress_rules() {
             (NODE_BTN_NET_CLEAR, "click", ""),
             (NODE_BTN_CLOSE, "click", ""),
         ],
-        closed: false,
+        ..MockSettingsBus::default()
     };
     execute(&mut bus, &SettingsConfig::default()).unwrap();
     assert_eq!(bus.net_profile, "offline");
@@ -465,22 +581,6 @@ fn settings_network_tab_switches_profiles_and_manages_egress_rules() {
 #[test]
 fn settings_wifi_tab_scans_selects_connects_and_disconnects() {
     let mut bus = MockSettingsBus {
-        keymap: String::from("us"),
-        theme: String::from("dark"),
-        timezone: String::from("UTC"),
-        volume: 80,
-        tones: 0,
-        vault_unlocked: true,
-        passwd_updated: false,
-        users: vec![(String::from("joe"), String::from("admin"))],
-        net_profile: String::from("offline"),
-        net_rules: Vec::new(),
-        wifi_connected: false,
-        wifi_ssid: String::new(),
-        display_w: 1024,
-        display_h: 768,
-        ejected_usb: false,
-        logged_out: false,
         events: vec![
             (NODE_TAB_WIFI, "click", ""),
             (NODE_BTN_WIFI_SCAN, "click", ""),
@@ -489,10 +589,229 @@ fn settings_wifi_tab_scans_selects_connects_and_disconnects() {
             (NODE_BTN_WIFI_CONNECT, "click", ""),
             (NODE_BTN_CLOSE, "click", ""),
         ],
-        closed: false,
+        ..MockSettingsBus::default()
     };
     execute(&mut bus, &SettingsConfig::default()).unwrap();
     assert!(bus.wifi_connected);
     assert_eq!(bus.wifi_ssid, "RusticOS-VTx-Bridge");
     assert!(bus.closed);
+}
+
+#[test]
+fn settings_wifi_dataplane_bluetooth_flow_and_non_overlapping_scene_bounds() {
+    // 1. Interactive BT scan -> select -> pair flow.
+    let mut bus = MockSettingsBus {
+        events: vec![
+            (NODE_TAB_WIFI, "click", ""),
+            (NODE_BTN_BT_SCAN, "click", ""),
+            (NODE_BT_ROW_BASE, "click", ""),
+            (NODE_BTN_BT_PAIR, "click", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        ..MockSettingsBus::default()
+    };
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert_eq!(bus.bt_paired_addr, "AA:BB:CC:DD:EE:01");
+    assert_eq!(bus.bt_paired_name, "RusticPods Pro");
+    assert_eq!(bus.bt_audio_profile, "a2dp-sbc");
+    assert!(bus.closed);
+
+    // 2. BT disconnect clears paired state cleanly.
+    bus.closed = false;
+    bus.events = vec![
+        (NODE_TAB_WIFI, "click", ""),
+        (NODE_BTN_BT_DISCONNECT, "click", ""),
+        (NODE_BTN_CLOSE, "click", ""),
+    ];
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert!(bus.bt_paired_addr.is_empty());
+    assert_eq!(bus.bt_audio_profile, "standby");
+    assert!(bus.closed);
+
+    // 3. Standby BT controller reports honest bt_controller_inactive status.
+    let mut standby_bus = MockSettingsBus {
+        bt_enabled: false,
+        bt_backend: String::from("hci-standby"),
+        bt_devices: Vec::new(),
+        ..MockSettingsBus::default()
+    };
+    let mut standby_state = SettingsState {
+        active_tab: SettingsTab::Wifi,
+        ..SettingsState::default()
+    };
+    refresh_wifi(&mut standby_bus, &mut standby_state);
+    bt_pair(&mut standby_bus, &mut standby_state);
+    assert!(
+        standby_state.status_line.contains("bt_controller_inactive"),
+        "expected honest standby error, got: {}",
+        standby_state.status_line
+    );
+    let (_, standby_cmds) = build_scene(&standby_state, 600, 548);
+    assert!(
+        standby_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("No Bluetooth HCI controller or LE devices discovered"))
+        }),
+        "expected honest standby BT placeholder text"
+    );
+
+    // 4. Verify Wi-Fi data-plane telemetry & BT rendering + zero overlap at default 600x548
+    //    with full 3 Wi-Fi APs and 3 BT devices.
+    let mut full_state = SettingsState {
+        active_tab: SettingsTab::Wifi,
+        ..SettingsState::default()
+    };
+    refresh_wifi(&mut bus, &mut full_state);
+    full_state.wifi_aps = vec![
+        WifiApRow {
+            ssid: String::from("RusticOS-VTx-1"),
+            bssid: String::from("02:52:55:53:56:01"),
+            channel: 36,
+            rssi_dbm: String::from("-42"),
+            security: String::from("WPA3-SAE"),
+        },
+        WifiApRow {
+            ssid: String::from("RusticOS-VTx-2"),
+            bssid: String::from("02:52:55:53:56:02"),
+            channel: 44,
+            rssi_dbm: String::from("-55"),
+            security: String::from("WPA2-PSK"),
+        },
+        WifiApRow {
+            ssid: String::from("RusticOS-VTx-3"),
+            bssid: String::from("02:52:55:53:56:03"),
+            channel: 149,
+            rssi_dbm: String::from("-68"),
+            security: String::from("Open"),
+        },
+    ];
+    full_state.bt_devices = vec![
+        BtDeviceRow {
+            addr: String::from("AA:BB:CC:DD:EE:01"),
+            name: String::from("RusticPods Pro"),
+            rssi_dbm: String::from("-48"),
+            class: String::from("audio-headset"),
+            paired: true,
+        },
+        BtDeviceRow {
+            addr: String::from("AA:BB:CC:DD:EE:02"),
+            name: String::from("Keychron K8"),
+            rssi_dbm: String::from("-54"),
+            class: String::from("hid-keyboard"),
+            paired: false,
+        },
+        BtDeviceRow {
+            addr: String::from("AA:BB:CC:DD:EE:03"),
+            name: String::from("BLE Sensor"),
+            rssi_dbm: String::from("-67"),
+            class: String::from("le-peripheral"),
+            paired: false,
+        },
+    ];
+    full_state.bt_paired_addr = String::from("AA:BB:CC:DD:EE:01");
+    full_state.bt_paired_name = String::from("RusticPods Pro");
+    full_state.bt_audio_profile = String::from("a2dp-sbc");
+
+    let cfg = SettingsConfig::default();
+    let (nodes, cmds) = build_scene(&full_state, cfg.w, cfg.h);
+    let texts: Vec<&str> = cmds
+        .iter()
+        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("MMIO=42 TX=3 RX=5 VMRESUME=18 MAC=52:54:00:79:01:02")),
+        "missing data-plane telemetry line: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Guest: linux-bzimage")),
+        "missing guest_kind telemetry line: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t
+                .contains("Bluetooth LE/Audio: ACTIVE (hci-virtio-bt) | Paired: RusticPods Pro")),
+        "missing BT header line: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("[*] RusticPods Pro | AA:BB:CC:DD:EE:01")),
+        "missing paired BT device row: {texts:?}"
+    );
+
+    // Verify all child IDs exist in nodes and no interactive nodes overlap each other.
+    let win = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_WINDOW))
+        .expect("window node");
+    let win_w = win.get("w").and_then(Value::as_u64).unwrap();
+    let win_h = win.get("h").and_then(Value::as_u64).unwrap();
+    let child_ids: Vec<u64> = match win.get("children") {
+        Some(Value::List(list)) => list.iter().filter_map(Value::as_u64).collect(),
+        _ => Vec::new(),
+    };
+    let mut rects: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+    for n in &nodes {
+        let id = n.get("id").and_then(Value::as_u64).unwrap();
+        if id == NODE_WINDOW {
+            continue;
+        }
+        assert!(
+            child_ids.contains(&id),
+            "node {id} missing from NODE_WINDOW children"
+        );
+        let x = n.get("x").and_then(Value::as_u64).unwrap();
+        let y = n.get("y").and_then(Value::as_u64).unwrap();
+        let w = n.get("w").and_then(Value::as_u64).unwrap();
+        let h = n.get("h").and_then(Value::as_u64).unwrap();
+        assert!(
+            x + w <= win_w && y + h <= win_h,
+            "node {id} ({x},{y},{w},{h}) exceeds window ({win_w}x{win_h})"
+        );
+        rects.push((id, x, y, w, h));
+    }
+    assert_eq!(rects.len(), child_ids.len());
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let (id_a, ax, ay, aw, ah) = rects[i];
+            let (id_b, bx, by, bw, bh) = rects[j];
+            let overlap = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+            assert!(
+                !overlap,
+                "nodes {id_a} ({ax},{ay},{aw},{ah}) and {id_b} ({bx},{by},{bw},{bh}) overlap"
+            );
+        }
+    }
+
+    // Verify all text commands (16px glyph height) do not vertically overlap within overlapping X spans.
+    let text_boxes: Vec<(u64, u64, u64, &str)> = cmds
+        .iter()
+        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("text"))
+        .map(|c| {
+            let x = c.get("x").and_then(Value::as_u64).unwrap();
+            let y = c.get("y").and_then(Value::as_u64).unwrap();
+            let s = c.get("text").and_then(Value::as_str).unwrap();
+            let w = (s.chars().count() as u64) * 8;
+            (x, y, w, s)
+        })
+        .collect();
+    for i in 0..text_boxes.len() {
+        let (ax, ay, aw, as_str) = text_boxes[i];
+        assert!(
+            ay + 16 <= win_h,
+            "text '{as_str}' at y={ay} overflows window height {win_h}"
+        );
+        for &(bx, by, bw, bs_str) in text_boxes.iter().skip(i + 1) {
+            let overlap = ax < bx + bw && bx < ax + aw && ay < by + 16 && by < ay + 16;
+            assert!(
+                !overlap,
+                "text '{as_str}' ({ax},{ay},w={aw}) overlaps '{bs_str}' ({bx},{by},w={bw})"
+            );
+        }
+    }
 }

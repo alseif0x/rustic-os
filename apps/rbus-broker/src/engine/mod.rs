@@ -4,6 +4,7 @@
 //! and append-only audit logging persisted to `/var/audit.log`.
 
 mod audio_approval_ops;
+mod bt_ops;
 mod net_ops;
 mod pkg_ops;
 mod schema;
@@ -214,6 +215,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) missions: MissionManager,
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
+    pub(crate) bt: bt_ops::BtDomainState,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -262,6 +264,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             missions: MissionManager::new(),
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
+            bt: bt_ops::BtDomainState::new(),
         }
     }
 
@@ -828,6 +831,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "wifi_connect") => self.exec_net_wifi_connect(req),
             ("net", "wifi_disconnect") => self.exec_net_wifi_disconnect(),
             ("net", "set_wifi_domain") => self.exec_net_set_wifi_domain(req),
+            ("net", "bt_status") => self.exec_net_bt_status(),
+            ("net", "bt_scan") => self.exec_net_bt_scan(),
+            ("net", "bt_pair") => self.exec_net_bt_pair(req),
+            ("net", "bt_disconnect") => self.exec_net_bt_disconnect(req),
+            ("net", "set_bt_domain") => self.exec_net_set_bt_domain(req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
             ("ui", "open") => self.exec_ui_open(caller, req),

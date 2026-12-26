@@ -75,7 +75,12 @@ pub const NODE_WIFI_SSID_INPUT: u64 = 73;
 pub const NODE_WIFI_PASS_INPUT: u64 = 74;
 pub const NODE_BTN_WIFI_CONNECT: u64 = 75;
 pub const NODE_WIFI_ROW_BASE: u64 = 80;
-pub const MAX_VISIBLE_WIFI_APS: usize = 5;
+pub const MAX_VISIBLE_WIFI_APS: usize = 3;
+pub const NODE_BTN_BT_SCAN: u64 = 90;
+pub const NODE_BTN_BT_PAIR: u64 = 91;
+pub const NODE_BTN_BT_DISCONNECT: u64 = 92;
+pub const NODE_BT_ROW_BASE: u64 = 96;
+pub const MAX_VISIBLE_BT_DEVICES: usize = 3;
 pub const MAX_VISIBLE_NET_RULES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +101,15 @@ pub struct WifiApRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtDeviceRow {
+    pub addr: String,
+    pub name: String,
+    pub rssi_dbm: String,
+    pub class: String,
+    pub paired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserAccount {
     pub username: String,
     pub role: String,
@@ -110,10 +124,10 @@ mod scene_wifi;
 mod tests;
 
 use actions::{
-    add_net_rule, apply_static_net, clear_net_rules, create_user, delete_selected_user, eject_usb,
-    lock_vault, logout_session, play_test_tone, renew_dhcp_net, set_display_mode, set_keymap,
-    set_net_profile, set_theme, set_timezone, set_volume, sync_ntp_clock, unlock_vault,
-    update_password, wifi_connect, wifi_disconnect, wifi_scan,
+    add_net_rule, apply_static_net, bt_disconnect, bt_pair, bt_scan, clear_net_rules, create_user,
+    delete_selected_user, eject_usb, lock_vault, logout_session, play_test_tone, renew_dhcp_net,
+    set_display_mode, set_keymap, set_net_profile, set_theme, set_timezone, set_volume,
+    sync_ntp_clock, unlock_vault, update_password, wifi_connect, wifi_disconnect, wifi_scan,
 };
 pub use scene::build_scene;
 
@@ -230,6 +244,20 @@ pub struct SettingsState {
     pub wifi_aps: Vec<WifiApRow>,
     pub wifi_ssid_input: String,
     pub wifi_pass_input: String,
+    pub wifi_guest_kind: String,
+    pub wifi_mmio_exits: u64,
+    pub wifi_tx_frames: u64,
+    pub wifi_rx_frames: u64,
+    pub wifi_vmresume: u64,
+    pub wifi_virtio_mac: String,
+    pub bt_enabled: bool,
+    pub bt_backend: String,
+    pub bt_controller_addr: String,
+    pub bt_audio_profile: String,
+    pub bt_paired_addr: String,
+    pub bt_paired_name: String,
+    pub bt_devices: Vec<BtDeviceRow>,
+    pub bt_selected_addr: String,
     pub focused_input: u64,
     pub status_line: String,
 }
@@ -301,6 +329,20 @@ impl Default for SettingsState {
             wifi_aps: Vec::new(),
             wifi_ssid_input: String::new(),
             wifi_pass_input: String::new(),
+            wifi_guest_kind: String::from("none"),
+            wifi_mmio_exits: 0,
+            wifi_tx_frames: 0,
+            wifi_rx_frames: 0,
+            wifi_vmresume: 0,
+            wifi_virtio_mac: String::from("none"),
+            bt_enabled: false,
+            bt_backend: String::from("hci-standby"),
+            bt_controller_addr: String::from("00:00:00:00:00:00"),
+            bt_audio_profile: String::from("standby"),
+            bt_paired_addr: String::new(),
+            bt_paired_name: String::new(),
+            bt_devices: Vec::new(),
+            bt_selected_addr: String::new(),
             focused_input: NODE_VAULT_INPUT,
             status_line: String::from("Ready"),
         }
@@ -476,6 +518,40 @@ pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| String::from("0"));
+        state.wifi_guest_kind = resp
+            .payload
+            .get("guest_kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| String::from("none"));
+        state.wifi_mmio_exits = resp
+            .payload
+            .get("virtio_mmio_exits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.wifi_tx_frames = resp
+            .payload
+            .get("tx_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.wifi_rx_frames = resp
+            .payload
+            .get("rx_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.wifi_vmresume = resp
+            .payload
+            .get("vmresume_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.wifi_virtio_mac = resp
+            .payload
+            .get("virtio_mac")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| String::from("none"));
     }
     if let Ok(resp) = bus.call(&rbus_req("net", "wifi_scan", "service:net", Vec::new()))
         && resp.status.is_ok()
@@ -507,6 +583,107 @@ pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             }
         }
         state.wifi_aps = aps;
+    }
+    refresh_bt(bus, state);
+}
+
+pub(super) fn apply_bt_status_payload(state: &mut SettingsState, payload: &Value) {
+    state.bt_enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(s) = payload
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        state.bt_backend = String::from(s);
+    }
+    if let Some(s) = payload
+        .get("controller_addr")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        state.bt_controller_addr = String::from(s);
+    }
+    if let Some(s) = payload
+        .get("audio_profile")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        state.bt_audio_profile = String::from(s);
+    }
+    state.bt_paired_addr = payload
+        .get("paired_addr")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_default();
+    state.bt_paired_name = payload
+        .get("paired_name")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_default();
+}
+
+pub(super) fn apply_bt_scan_payload(state: &mut SettingsState, payload: &Value) {
+    if let Some(en) = payload.get("enabled").and_then(Value::as_bool) {
+        state.bt_enabled = en;
+    }
+    if let Some(s) = payload
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        state.bt_backend = String::from(s);
+    }
+    let mut devices = Vec::new();
+    if let Some(Value::List(items)) = payload.get("devices") {
+        for item in items {
+            if let Some(addr) = item.get("addr").and_then(Value::as_str) {
+                devices.push(BtDeviceRow {
+                    addr: String::from(addr),
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| String::from("BT-Device")),
+                    rssi_dbm: item
+                        .get("rssi_dbm")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| String::from("-60")),
+                    class: item
+                        .get("class")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| String::from("audio")),
+                    paired: item.get("paired").and_then(Value::as_bool).unwrap_or(false),
+                });
+            }
+        }
+    }
+    state.bt_devices = devices;
+    if !state.bt_selected_addr.is_empty()
+        && !state
+            .bt_devices
+            .iter()
+            .any(|d| d.addr == state.bt_selected_addr)
+    {
+        state.bt_selected_addr.clear();
+    }
+}
+
+pub fn refresh_bt(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if let Ok(resp) = bus.call(&rbus_req("net", "bt_status", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        apply_bt_status_payload(state, &resp.payload);
+    }
+    if let Ok(resp) = bus.call(&rbus_req("net", "bt_scan", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        apply_bt_scan_payload(state, &resp.payload);
     }
 }
 
@@ -849,6 +1026,22 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                         state.status_line = format!(
                             "Selected Wi-Fi '{}' ({}, Ch {}, {} dBm)",
                             ap.ssid, ap.security, ap.channel, ap.rssi_dbm
+                        );
+                    }
+                }
+                (NODE_BTN_BT_SCAN, "click") => bt_scan(bus, &mut state),
+                (NODE_BTN_BT_PAIR, "click") => bt_pair(bus, &mut state),
+                (NODE_BTN_BT_DISCONNECT, "click") => bt_disconnect(bus, &mut state),
+                (id, "click")
+                    if (NODE_BT_ROW_BASE..NODE_BT_ROW_BASE + MAX_VISIBLE_BT_DEVICES as u64)
+                        .contains(&id) =>
+                {
+                    let idx = (id - NODE_BT_ROW_BASE) as usize;
+                    if let Some(dev) = state.bt_devices.get(idx) {
+                        state.bt_selected_addr = dev.addr.clone();
+                        state.status_line = format!(
+                            "Selected Bluetooth '{}' ({}, {} dBm, {})",
+                            dev.name, dev.addr, dev.rssi_dbm, dev.class
                         );
                     }
                 }

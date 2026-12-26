@@ -62,6 +62,13 @@ pub struct DriverDomainReport {
     pub rx_frames: u64,
     pub vmresume_count: u64,
     pub virtio_mac: String,
+    pub bt_backend: String,
+    pub bt_controller_addr: String,
+    pub bt_hci_cmds: u64,
+    pub bt_hci_events: u64,
+    pub bt_devices_encoded: String,
+    pub l2_bridged_tx: u64,
+    pub l2_bridged_rx: u64,
 }
 
 /// Encodes one AP row in the line-delimited wire format parsed by `rbus-broker`.
