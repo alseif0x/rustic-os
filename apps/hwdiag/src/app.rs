@@ -16,10 +16,12 @@ pub const NODE_BTN_SELFTEST: u64 = 8;
 pub const NODE_BTN_CLOSE: u64 = 9;
 pub const NODE_CPU: u64 = 10;
 pub const NODE_POWER: u64 = 11;
+pub const NODE_BTN_EXPORT_USB: u64 = 12;
 
 const COLOR_BG: u64 = 0xFF0E_1620;
 const COLOR_CARD: u64 = 0xFF16_2230;
 const COLOR_BORDER: u64 = 0xFF2D_4660;
+const COLOR_ACCENT: u64 = 0xFF2E_7AD1;
 const COLOR_GREEN: u64 = 0xFF25_7A4F;
 const COLOR_DANGER: u64 = 0xFFB8_3B4A;
 const COLOR_TEXT: u64 = 0xFFE8_F1FA;
@@ -122,10 +124,17 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
                 .get("gop")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            format!(
-                "[OK] Display: {w}x{h}@32 {}",
-                if gop { "UEFI GOP" } else { "Headless" }
-            )
+            let backend = r
+                .payload
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or(if gop { "UEFI GOP" } else { "Headless" });
+            let hz = r
+                .payload
+                .get("vsync_hz")
+                .and_then(Value::as_u64)
+                .unwrap_or(60);
+            format!("[OK] Display: {w}x{h}@32 {backend} ({hz}Hz)")
         }
         _ => String::from("[FAIL] Display: ui.info unavailable"),
     };
@@ -271,6 +280,12 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             );
+            let ec_live = u8::from(
+                r.payload
+                    .get("ec_live")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
             let pwr_src = if bat && !ac {
                 format!("BAT {pct}%")
             } else if bat {
@@ -279,7 +294,7 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
                 String::from("AC 100%")
             };
             format!(
-                "[OK] Power: {pwr_src} | {}.{}C | {prof} | S5={s5}",
+                "[OK] Power: {pwr_src} | {}.{}C | {prof} | S5={s5} EC={ec_live}",
                 temp / 10,
                 temp % 10
             )
@@ -305,6 +320,64 @@ pub fn probe_all(bus: &mut impl HwDiagBus, run_tone: bool) -> DiagReport {
         status_line,
         passed_count: passed,
     }
+}
+
+/// Formats a complete bare-metal hardware diagnostic report for offline inspection
+/// and writes it to `/mnt/usb/rustic-hw-report.txt` (falling back to `/tmp/rustic-hw-report.txt`
+/// when no FAT32 USB drive is mounted).
+pub fn export_diagnostic_report(bus: &mut impl HwDiagBus, rep: &DiagReport) -> String {
+    let hw_summary = bus
+        .call(&rbus_req("sys", "hw_info", "service:sys", Vec::new()))
+        .ok()
+        .filter(|r| r.status.is_ok())
+        .and_then(|r| {
+            r.payload
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .unwrap_or_else(|| String::from("(sys.hw_info unavailable)"));
+
+    let ticks = bus.clock_ticks();
+    let content = format!(
+        "=== RusticOS Bare-Metal Hardware Diagnostic Report ===\n\
+         tick={ticks}\n\
+         passed={}/7\n\
+         {}\n\
+         {}\n\
+         {}\n\
+         {}\n\
+         {}\n\
+         {}\n\
+         {}\n\
+         --- Hardware Inventory (sys.hw_info) ---\n\
+         {}\n",
+        rep.passed_count,
+        rep.cpu_line,
+        rep.display_line,
+        rep.input_line,
+        rep.audio_line,
+        rep.net_line,
+        rep.storage_line,
+        rep.power_line,
+        hw_summary
+    );
+    let byte_len = content.len();
+
+    for path in ["/mnt/usb/rustic-hw-report.txt", "/tmp/rustic-hw-report.txt"] {
+        let req = rbus_req(
+            "vfs",
+            "write",
+            path,
+            vec![(String::from("content"), Value::Str(content.clone()))],
+        );
+        if let Ok(resp) = bus.call(&req)
+            && resp.status.is_ok()
+        {
+            return format!("Exported report to {path} ({byte_len} bytes)");
+        }
+    }
+    String::from("Export failed: /mnt/usb and /tmp write unavailable")
 }
 
 pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
@@ -333,6 +406,7 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
                 NODE_POWER,
                 NODE_SELFTEST_STATUS,
                 NODE_BTN_SELFTEST,
+                NODE_BTN_EXPORT_USB,
                 NODE_BTN_CLOSE,
             ],
         ),
@@ -447,13 +521,24 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
             &[],
         ),
         node(
+            NODE_BTN_EXPORT_USB,
+            "button",
+            "ExportUsbReport",
+            "Export USB Report",
+            "",
+            false,
+            (158, 306, 166, 32),
+            &["focus", "click"],
+            &[],
+        ),
+        node(
             NODE_BTN_CLOSE,
             "button",
             "Close",
             "Close",
             "",
             false,
-            (162, 306, 96, 32),
+            (332, 306, 96, 32),
             &["focus", "click"],
             &[],
         ),
@@ -485,8 +570,10 @@ pub fn build_scene(rep: &DiagReport, w: u64, h: u64) -> (Vec<Value>, Vec<Value>)
         cmd_text(14, 272, COLOR_OK_TEXT, &rep.status_line),
         cmd_rect("fill_rect", 14, 306, 136, 32, COLOR_GREEN),
         cmd_text(28, 315, COLOR_TEXT, "Run Self-Test"),
-        cmd_rect("fill_rect", 162, 306, 96, 32, COLOR_DANGER),
-        cmd_text(188, 315, COLOR_TEXT, "Close"),
+        cmd_rect("fill_rect", 158, 306, 166, 32, COLOR_ACCENT),
+        cmd_text(172, 315, COLOR_TEXT, "Export USB Report"),
+        cmd_rect("fill_rect", 332, 306, 96, 32, COLOR_DANGER),
+        cmd_text(358, 315, COLOR_TEXT, "Close"),
     ];
 
     (nodes, cmds)
@@ -593,6 +680,9 @@ pub fn execute(bus: &mut impl HwDiagBus, cfg: &HwDiagConfig) -> Result<(), &'sta
         } else if node_id == NODE_BTN_SELFTEST && action == "click" {
             rep = probe_all(bus, true);
             push_scene(bus, window_id, &rep, w, h)?;
+        } else if node_id == NODE_BTN_EXPORT_USB && action == "click" {
+            rep.status_line = export_diagnostic_report(bus, &rep);
+            push_scene(bus, window_id, &rep, w, h)?;
         }
     }
     Ok(())
@@ -692,17 +782,26 @@ mod tests {
     struct MockDiagBus {
         events: Vec<(u64, &'static str, &'static str)>,
         tones: u64,
+        usb_mounted: bool,
+        exported_path: String,
+        exported_body: String,
         closed: bool,
     }
 
     impl HwDiagBus for MockDiagBus {
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let mut status = Ok(());
             let payload = match (req.service.as_str(), req.action.as_str()) {
                 ("ui", "open") => Value::Map(vec![(String::from("window_id"), Value::U64(8))]),
                 ("ui", "info") => Value::Map(vec![
                     (String::from("width"), Value::U64(1280)),
                     (String::from("height"), Value::U64(800)),
                     (String::from("gop"), Value::Bool(true)),
+                    (
+                        String::from("backend"),
+                        Value::Str(String::from("virtio-gpu")),
+                    ),
+                    (String::from("vsync_hz"), Value::U64(60)),
                 ]),
                 ("ui", "cursor") => Value::Map(vec![
                     (String::from("devices"), Value::U64(2)),
@@ -728,6 +827,24 @@ mod tests {
                     (String::from("unlocked"), Value::Bool(false)),
                     (String::from("exists"), Value::Bool(true)),
                 ]),
+                ("vfs", "write") => {
+                    if req.resource.starts_with("/mnt/usb/") && !self.usb_mounted {
+                        status = Err(RBusError::NotFound);
+                        Value::Null
+                    } else {
+                        self.exported_path = req.resource.clone();
+                        if let Some(Value::Str(s)) = req.arg("content") {
+                            self.exported_body = s.clone();
+                        } else if let Some(Value::Bytes(raw)) = req.arg("content") {
+                            self.exported_body = String::from_utf8_lossy(raw).into_owned();
+                        }
+                        Value::Map(vec![(String::from("written"), Value::Bool(true))])
+                    }
+                }
+                ("sys", "hw_info") => Value::Map(vec![(
+                    String::from("summary"),
+                    Value::Str(String::from("disk=nvme 512MiB\nnic=rtl8125")),
+                )]),
                 ("sys", "power_info") => Value::Map(vec![
                     (String::from("ac_online"), Value::Bool(true)),
                     (String::from("battery_present"), Value::Bool(false)),
@@ -738,6 +855,7 @@ mod tests {
                         Value::Str(String::from("Desktop")),
                     ),
                     (String::from("has_s5"), Value::Bool(true)),
+                    (String::from("ec_live"), Value::Bool(false)),
                     (
                         String::from("nic_driver"),
                         Value::Str(String::from("usb-cdc-ecm")),
@@ -763,7 +881,7 @@ mod tests {
                 _ => Value::Null,
             };
             Ok(CallResponse {
-                status: Ok(()),
+                status,
                 new_version: None,
                 payload,
                 audit_seq: 1,
@@ -778,21 +896,39 @@ mod tests {
     }
 
     #[test]
-    fn hwdiag_probes_all_subsystems_and_runs_selftest() {
+    fn hwdiag_probes_all_subsystems_runs_selftest_and_exports_usb_report() {
         let mut bus = MockDiagBus {
             events: vec![
                 (NODE_BTN_SELFTEST, "click", ""),
+                (NODE_BTN_EXPORT_USB, "click", ""),
                 (NODE_BTN_CLOSE, "click", ""),
             ],
             tones: 0,
+            usb_mounted: true,
+            exported_path: String::new(),
+            exported_body: String::new(),
             closed: false,
         };
         execute(&mut bus, &HwDiagConfig::default()).unwrap();
         assert_eq!(bus.tones, 1);
         assert!(bus.closed);
+        assert_eq!(bus.exported_path, "/mnt/usb/rustic-hw-report.txt");
+        assert!(
+            bus.exported_body
+                .contains("Bare-Metal Hardware Diagnostic Report")
+        );
+        assert!(bus.exported_body.contains("usb-cdc-ecm"));
+        assert!(bus.exported_body.contains("disk=nvme"));
+
+        // Without USB mounted, export cleanly falls back to `/tmp/rustic-hw-report.txt`.
+        bus.usb_mounted = false;
+        bus.exported_path.clear();
         let rep = probe_all(&mut bus, false);
         assert_eq!(rep.passed_count, 7);
         assert!(rep.net_line.contains("usb-cdc-ecm"));
         assert!(rep.power_line.contains("AC 100%") && rep.power_line.contains("38.0C"));
+        let msg = export_diagnostic_report(&mut bus, &rep);
+        assert_eq!(bus.exported_path, "/tmp/rustic-hw-report.txt");
+        assert!(msg.contains("/tmp/rustic-hw-report.txt"));
     }
 }

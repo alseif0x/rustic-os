@@ -342,14 +342,15 @@ fn verify_platform(memory: &mut Memory) {
     let (madt, mcfg_entries) = parse_acpi_tables(memory);
     let iommu_status = arch::iommu::status();
     let madt = madt.expect("missing ACPI MADT");
-    let madt_cpus = madt
-        .local_apics
-        .iter()
-        .filter(|entry| entry.usable())
-        .count();
+    let madt_cpus = madt.usable_cpu_count();
     let has_mcfg = !mcfg_entries.is_empty();
 
     let apic_info = arch::apic::initialize(memory, &madt).expect("APIC initialization");
+    crate::drivers::fb_console::log_line(if arch::apic::is_x2apic() {
+        "APIC: native x2APIC MSR mode active"
+    } else {
+        "APIC: xAPIC MMIO mode active"
+    });
     let _ = arch::rtc::initialize();
     assert!(
         apic_info.lapic_version != 0
@@ -374,11 +375,12 @@ fn verify_platform(memory: &mut Memory) {
     if let Some(mut serial) = Serial::take() {
         let _ = writeln!(
             serial,
-            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={} iommu_units={} iommu_te={}",
+            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 x2apic={} ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={} iommu_units={} iommu_te={}",
             u8::from(smp_report.verified),
             smp_report.total_cpus,
             smp_report.online,
             apic_info.bsp_apic_id,
+            u8::from(apic_info.x2apic),
             madt_cpus,
             u8::from(has_mcfg),
             pci_devices.len(),

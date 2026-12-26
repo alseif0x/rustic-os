@@ -13,6 +13,93 @@ pub const CELL_W: u32 = 8;
 /// Pixel height of one rendered character cell (row-doubled 8x8 glyph).
 pub const CELL_H: u32 = 16;
 
+/// Fixed zero-heap scrollback buffer dimensions for bare-metal UEFI GOP diagnostics.
+pub const LOG_RING_LINES: usize = 32;
+pub const LOG_RING_COLS: usize = 96;
+
+/// Zero-heap circular line buffer capturing recent early-boot UEFI GOP log lines
+/// for smooth scrolling and post-mortem bare-metal panic screens.
+#[derive(Clone, Copy, Debug)]
+pub struct ConsoleLogRing {
+    lines: [[u8; LOG_RING_COLS]; LOG_RING_LINES],
+    lens: [u8; LOG_RING_LINES],
+    head: usize,
+    count: usize,
+}
+
+impl Default for ConsoleLogRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConsoleLogRing {
+    pub const fn new() -> Self {
+        Self {
+            lines: [[0u8; LOG_RING_COLS]; LOG_RING_LINES],
+            lens: [0u8; LOG_RING_LINES],
+            head: 0,
+            count: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.count = 0;
+        self.lens = [0u8; LOG_RING_LINES];
+    }
+
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Appends one printable ASCII byte to the active line.
+    pub fn push_byte(&mut self, byte: u8) {
+        if self.count == 0 {
+            self.count = 1;
+            self.lens[0] = 0;
+        }
+        let cur = (self.head + self.count - 1) % LOG_RING_LINES;
+        let len = usize::from(self.lens[cur]);
+        if len < LOG_RING_COLS {
+            self.lines[cur][len] = byte;
+            self.lens[cur] = (len + 1) as u8;
+        }
+    }
+
+    /// Starts a fresh empty line, evicting the oldest line once full.
+    pub fn advance_line(&mut self) {
+        if self.count == 0 {
+            self.count = 1;
+            self.lens[0] = 0;
+            return;
+        }
+        if self.count < LOG_RING_LINES {
+            let next = (self.head + self.count) % LOG_RING_LINES;
+            self.lens[next] = 0;
+            self.count += 1;
+        } else {
+            let next = self.head;
+            self.head = (self.head + 1) % LOG_RING_LINES;
+            self.lens[next] = 0;
+        }
+    }
+
+    /// Returns the `idx`-th oldest buffered line (`0..self.len()`).
+    pub fn line(&self, idx: usize) -> Option<&str> {
+        if idx >= self.count {
+            return None;
+        }
+        let slot = (self.head + idx) % LOG_RING_LINES;
+        let len = usize::from(self.lens[slot]).min(LOG_RING_COLS);
+        core::str::from_utf8(&self.lines[slot][..len]).ok()
+    }
+}
+
 /// Abstract linear framebuffer byte/pixel sink (MMIO in Ring 0, slice in tests).
 pub trait FbPixelSink {
     fn desc(&self) -> FramebufferDesc;
@@ -44,8 +131,10 @@ pub struct BootConsole {
     rows: u32,
     col: u32,
     row: u32,
+    scrolls: u32,
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
+    log: ConsoleLogRing,
 }
 
 impl BootConsole {
@@ -65,8 +154,10 @@ impl BootConsole {
             rows: if rows < 3 { 3 } else { rows },
             col: 0,
             row: Self::BODY_START_ROW,
+            scrolls: 0,
             fg_rgb: (224, 236, 248),
             bg_rgb: (11, 19, 32),
+            log: ConsoleLogRing::new(),
         }
     }
 
@@ -76,6 +167,14 @@ impl BootConsole {
 
     pub const fn cursor(&self) -> (u32, u32) {
         (self.col, self.row)
+    }
+
+    pub const fn scrolls(&self) -> u32 {
+        self.scrolls
+    }
+
+    pub const fn log_ring(&self) -> &ConsoleLogRing {
+        &self.log
     }
 
     /// Clears the screen to a deep slate backdrop and draws the RusticOS UEFI boot banner.
@@ -96,6 +195,8 @@ impl BootConsole {
         );
         self.col = 0;
         self.row = Self::BODY_START_ROW;
+        self.scrolls = 0;
+        self.log.clear();
     }
 
     /// Writes a text string with line wrapping and newline handling.
@@ -127,24 +228,51 @@ impl BootConsole {
         let x = Self::MARGIN_X + self.col * CELL_W;
         let y = Self::MARGIN_Y + self.row * CELL_H;
         draw_glyph(sink, x, y, byte, self.fg_rgb, self.bg_rgb);
+        self.log.push_byte(byte);
         self.col += 1;
     }
 
     fn newline(&mut self, sink: &mut impl FbPixelSink) {
         self.col = 0;
-        self.row += 1;
-        if self.row >= self.rows {
-            self.row = Self::BODY_START_ROW;
-            let body_y = Self::MARGIN_Y + Self::BODY_START_ROW * CELL_H;
-            let clear_h = self.desc.height.saturating_sub(body_y);
-            fill_rect(sink, 0, body_y, self.desc.width, clear_h, self.bg_rgb);
+        self.log.advance_line();
+        if self.row + 1 < self.rows {
+            self.row += 1;
+            return;
         }
+        // Smooth line-by-line scrollback: repaint the last visible window from `self.log`
+        // so early-boot diagnostics stay readable on serial-less bare-metal laptops.
+        self.scrolls = self.scrolls.saturating_add(1);
+        let visible_rows = (self.rows - Self::BODY_START_ROW) as usize;
+        let body_y = Self::MARGIN_Y + Self::BODY_START_ROW * CELL_H;
+        let clear_h = self.desc.height.saturating_sub(body_y);
+        fill_rect(sink, 0, body_y, self.desc.width, clear_h, self.bg_rgb);
+        let total = self.log.len();
+        let start = total.saturating_sub(visible_rows);
+        for (idx, ring_idx) in (start..total).enumerate() {
+            if let Some(line) = self.log.line(ring_idx) {
+                let y = Self::MARGIN_Y + (Self::BODY_START_ROW + idx as u32) * CELL_H;
+                draw_text_at(sink, Self::MARGIN_X, y, line, self.fg_rgb, self.bg_rgb);
+            }
+        }
+        self.row = self.rows - 1;
     }
 }
 
 /// Renders a high-contrast bare-metal kernel panic / fatal diagnostic screen
 /// directly onto the UEFI GOP framebuffer using zero heap allocations.
 pub fn render_panic_screen(sink: &mut impl FbPixelSink, build: &str, banner: &str, message: &str) {
+    render_panic_screen_with_log(sink, build, banner, message, None);
+}
+
+/// Renders a bare-metal kernel panic screen with an optional scrollable early-boot
+/// log tail (`ConsoleLogRing`) so serial-less PCs show the exact preceding boot trace.
+pub fn render_panic_screen_with_log(
+    sink: &mut impl FbPixelSink,
+    build: &str,
+    banner: &str,
+    message: &str,
+    log: Option<&ConsoleLogRing>,
+) {
     let desc = sink.desc();
     let bg = (18, 21, 28);
     let hdr_bg = (138, 24, 34);
@@ -210,6 +338,27 @@ pub fn render_panic_screen(sink: &mut impl FbPixelSink, build: &str, banner: &st
     }
 
     let footer_y = desc.height.saturating_sub(CELL_H + 14);
+    if let Some(ring) = log
+        && !ring.is_empty()
+    {
+        y = y.saturating_add(CELL_H + 14);
+        if y + CELL_H * 2 < footer_y {
+            draw_text_at(sink, margin_x, y, "Recent Boot Log:", amber, bg);
+            y = y.saturating_add(CELL_H + 4);
+            let avail_rows = (footer_y.saturating_sub(y) / (CELL_H + 2)) as usize;
+            let total = ring.len();
+            let start = total.saturating_sub(avail_rows);
+            for ring_idx in start..total {
+                if let Some(line) = ring.line(ring_idx)
+                    && !line.is_empty()
+                {
+                    draw_text_at(sink, margin_x, y, line, muted, bg);
+                    y = y.saturating_add(CELL_H + 2);
+                }
+            }
+        }
+    }
+
     if footer_y > hdr_h + CELL_H {
         draw_text_at(
             sink,
@@ -542,7 +691,7 @@ mod tests {
         assert_eq!(fb.pixel_u32(0, 0), pack_rgb(&fb.desc, 24, 54, 92));
         con.write_line(&mut fb, "SMP online=2 ACPI=ok PCIe=6");
         assert_eq!(con.cursor(), (0, 3));
-        // Writing long text wraps without panicking or indexing OOB.
+        // Writing long text scrolls smoothly without panicking or indexing OOB.
         for _ in 0..25 {
             con.write_line(
                 &mut fb,
@@ -550,6 +699,25 @@ mod tests {
             );
         }
         assert!(con.cursor().1 >= 2);
+        assert!(
+            con.scrolls() > 0,
+            "expected true line scrolling when screen fills"
+        );
+        assert!(!con.log_ring().is_empty());
+
+        // Panic screen with boot log ring renders cleanly without panicking.
+        let mut fb_panic = MockFb::new(640, 480, 32, 16, 8, 0);
+        render_panic_screen_with_log(
+            &mut fb_panic,
+            "m69-scroll",
+            "RUSTICOS KERNEL PANIC",
+            "bare-metal crash trace",
+            Some(con.log_ring()),
+        );
+        assert_eq!(
+            fb_panic.pixel_u32(0, 0),
+            pack_rgb(&fb_panic.desc, 138, 24, 34)
+        );
     }
 
     #[test]

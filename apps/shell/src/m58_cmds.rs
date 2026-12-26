@@ -235,6 +235,14 @@ pub(crate) fn cmd_hwdiag(
                 ResourceScope::workspace("/vault").expect("vault"),
                 ActionMask::READ,
             ),
+            (
+                ResourceScope::workspace("/mnt/usb").expect("usb"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ),
+            (
+                ResourceScope::workspace("/tmp").expect("tmp"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ),
         ],
         jobs,
         sup,

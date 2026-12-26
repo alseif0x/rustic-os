@@ -27,7 +27,7 @@ pub use fadt::{
     AcpiPowerInfo, FADT_FLAG_RESET_REG_SUP, Fadt, GAS_SPACE_SYSTEM_IO, GAS_SPACE_SYSTEM_MEMORY,
     GenericAddress, PM1_CNT_SLP_EN, S5SleepType, parse_aml_s5, parse_dsdt_s5, parse_fadt,
 };
-pub use madt::{IoApicEntry, IsoEntry, LocalApicEntry, Madt, parse_madt};
+pub use madt::{IoApicEntry, IsoEntry, LocalApicEntry, LocalX2ApicEntry, Madt, parse_madt};
 pub use mcfg::{McfgEntry, parse_mcfg};
 pub use power::{
     AcpiPlatformTelemetry, AmlPowerSummary, EcdtInfo, NOMINAL_ACPI_TEMP_DECI_C,

@@ -158,9 +158,22 @@ impl Capabilities {
         self.mpsmin == 0
     }
 
-    /// Returns `true` if the controller supports the standard NVM Command Set (`CSS` bit 0).
+    /// Returns `true` if the controller supports the standard NVM Command Set (`CSS` bit 0 or NVMe 2.0 bit 6).
     pub const fn supports_nvm_command_set(self) -> bool {
-        (self.css & 1) != 0
+        (self.css & 0x41) != 0
+    }
+
+    /// Controller ready timeout converted from `CAP.TO` (500ms units) to 100 Hz kernel ticks,
+    /// clamped to `2s..=15s` so slow bare-metal consumer NVMe SSDs never time out prematurely.
+    pub const fn ready_timeout_ticks(self) -> u64 {
+        let raw = (self.timeout_500ms as u64).saturating_mul(50);
+        if raw < 200 {
+            200
+        } else if raw > 1_500 {
+            1_500
+        } else {
+            raw
+        }
     }
 }
 
