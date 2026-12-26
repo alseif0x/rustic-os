@@ -503,3 +503,47 @@ fn ansi_demo_and_ring3_pty_edit_lifecycle_render_and_restore_cleanly() {
             .any(|t| t.contains("[pty #4 exited code=0]"))
     );
 }
+
+#[test]
+fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
+    use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot};
+
+    let mut dark_state = TermState::new(String::from(DEFAULT_TITLE), 640, 400);
+    let (dark_nodes, dark_cmds) = dark_state.encode_scene();
+    assert_eq!(dark_nodes[1].get("id").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        dark_nodes[1].get("name").and_then(Value::as_str),
+        Some("banner")
+    );
+    // Canvas is Obsidian Mist (#12151C) with zero duplicate HEADER_BANNER text drawn.
+    assert_eq!(
+        dark_cmds[0].get("color").and_then(Value::as_u64),
+        Some(0xFF12_151C)
+    );
+    assert!(
+        !dark_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("VT100/256 PTY Terminal"))
+        }),
+        "normal shell mode should not draw bulky internal HEADER_BANNER"
+    );
+    // First output line starts cleanly at y=8 (SHELL_TOP_Y).
+    assert_eq!(dark_nodes[2].get("y").and_then(Value::as_u64), Some(8));
+
+    // Light mode switches canvas to Alabaster Mist (#F8FAFC) with live accent prompt.
+    dark_state.set_shell_theme(ShellThemeSnapshot {
+        dark: false,
+        accent: AccentKind::Copper,
+        ..ShellThemeSnapshot::default()
+    });
+    let (_, light_cmds) = dark_state.encode_scene();
+    assert_eq!(
+        light_cmds[0].get("color").and_then(Value::as_u64),
+        Some(0xFFF8_FAFC)
+    );
+    assert!(light_cmds.iter().any(|c| {
+        c.get("text").and_then(Value::as_str) == Some(PROMPT_PREFIX)
+            && c.get("color").and_then(Value::as_u64) == Some(0xFFE8_703A)
+    }));
+}

@@ -11,7 +11,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::{
+    rbus::{CallRequest, CallResponse, RBusError, Value},
+    ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request},
+};
 use rustic_ui::{Rect, WindowChrome};
 
 use crate::vt100::Vt100Screen;
@@ -26,15 +29,15 @@ pub const DEFAULT_WIN_H: u64 = 440;
 /// `0` means interactive unlimited mode until `exit` or window `[X]` close.
 pub const DEFAULT_MAX_EVENTS: usize = 0;
 
-/// Terminal surface palette (ARGB8888).
-pub const BG_COLOR: u32 = 0xFF14_1824;
-pub const HEADER_BG_COLOR: u32 = 0xFF1C_2334;
-pub const DIVIDER_COLOR: u32 = 0xFF2E_3A54;
-pub const HEADER_TEXT_COLOR: u32 = 0xFF93_C5FD;
-pub const OUTPUT_TEXT_COLOR: u32 = 0xFFD8_E1EE;
-pub const PROMPT_TEXT_COLOR: u32 = 0xFF4A_DE80;
+/// Terminal surface palette (Aurora Forge Dark defaults, ARGB8888).
+pub const BG_COLOR: u32 = 0xFF12_151C;
+pub const HEADER_BG_COLOR: u32 = 0xFF17_1B24;
+pub const DIVIDER_COLOR: u32 = 0xFF26_2E3E;
+pub const HEADER_TEXT_COLOR: u32 = 0xFFE8_703A;
+pub const OUTPUT_TEXT_COLOR: u32 = 0xFFEC_F0F6;
+pub const PROMPT_TEXT_COLOR: u32 = 0xFFE8_703A;
 pub const INPUT_TEXT_COLOR: u32 = 0xFFF8_FAFC;
-pub const CURSOR_COLOR: u32 = 0xFF4A_DE80;
+pub const CURSOR_COLOR: u32 = 0xFFE8_703A;
 
 /// Top header banner displayed inside the terminal surface.
 pub const HEADER_BANNER: &str = "RusticOS VT100/256 PTY Terminal (type 'help', 'ansi', 'edit')";
@@ -55,8 +58,9 @@ pub const MAX_INPUT_CHARS: usize = 72;
 pub const PROMPT_NODE_ID: u64 = 100;
 
 const MIN_WIN_DIM: u64 = 48;
-pub(super) const HEADER_HEIGHT: u32 = 28;
-pub(super) const OUTPUT_TOP_Y: u32 = 34;
+pub(super) const SHELL_TOP_Y: u32 = 8;
+pub(super) const PTY_STRIP_HEIGHT: u32 = 22;
+pub(super) const PTY_TOP_Y: u32 = 30;
 const MAX_LS_ENTRIES: usize = 32;
 const MAX_CAT_LINES: usize = 32;
 
@@ -229,6 +233,7 @@ pub struct TermState {
     commands_run: usize,
     pub(super) vt: Vt100Screen,
     pub(super) active_pty: Option<ActivePty>,
+    pub(super) shell_theme: ShellThemeSnapshot,
 }
 
 impl TermState {
@@ -250,7 +255,13 @@ impl TermState {
             commands_run: 0,
             vt: Vt100Screen::new(cols, rows),
             active_pty: None,
+            shell_theme: ShellThemeSnapshot::default(),
         }
+    }
+
+    /// Updates the live Aurora Forge Dark/Light + Accent snapshot.
+    pub fn set_shell_theme(&mut self, snap: ShellThemeSnapshot) {
+        self.shell_theme = snap;
     }
 
     /// Returns the current live input line text.
@@ -966,7 +977,7 @@ pub(super) fn compute_grid_cols(client_w: u32) -> usize {
 }
 
 pub(super) fn compute_grid_rows(client_h: u32) -> usize {
-    ((client_h.saturating_sub(OUTPUT_TOP_Y + 4)) / LINE_HEIGHT).clamp(4, 60) as usize
+    ((client_h.saturating_sub(PTY_TOP_Y + 4)) / LINE_HEIGHT).clamp(4, 60) as usize
 }
 
 /// Strips ANSI CSI/OSC escape sequences to yield plain UTF-8 text for semantic nodes.
@@ -1193,6 +1204,28 @@ fn close_term_window(window_id: u64, state: &TermState, bus: &mut impl TermBus) 
     ));
 }
 
+fn query_live_shell_theme(bus: &mut impl TermBus) -> ShellThemeSnapshot {
+    let mut snap = ShellThemeSnapshot::default();
+    let mut has_theme = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        snap = parse_shell_config(&resp.payload);
+        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
+            has_theme = true;
+        }
+    }
+    if !has_theme
+        && let Ok(resp) = bus.call(&ui_request("theme", Vec::new()))
+        && resp.status.is_ok()
+        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+    {
+        snap.dark = !t.eq_ignore_ascii_case("light");
+    }
+    snap
+}
+
 /// Runs the native graphical VT100/PTY terminal event loop over `bus`.
 pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport, TermFailure> {
     let start_tick = bus.clock_ticks();
@@ -1208,6 +1241,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
 
     let window_id = open_term_window(config, bus)?;
     let mut state = TermState::new(config.title.clone(), client_w, client_h);
+    state.set_shell_theme(query_live_shell_theme(bus));
     match push_term_scene(window_id, &state, bus) {
         Ok(ScenePushOutcome::Ok) => {}
         Ok(ScenePushOutcome::WindowClosed) => {

@@ -2,7 +2,13 @@
 //! Pure `#![no_std]` state machine and `RBus` controller for `/bin/launcher.elf` (Spotlight).
 
 use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::{
+    rbus::{CallRequest, CallResponse, RBusError, Value},
+    ui_kit::{
+        ShellThemeSnapshot, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS, WIN_FLAG_OVERLAY,
+        open_window_request, parse_shell_config, query_shell_config_request,
+    },
+};
 
 use crate::scene::build_scene;
 
@@ -104,9 +110,9 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             x: 340,
-            y: 110,
+            y: 120,
             w: 600,
-            h: 360,
+            h: 420,
             scope: String::from("/work"),
             max_idle_polls: 0,
         }
@@ -124,8 +130,8 @@ impl LauncherConfig {
                     match k {
                         "win_x" => cfg.x = n,
                         "win_y" => cfg.y = n,
-                        "win_w" => cfg.w = n.clamp(440, 1000),
-                        "win_h" => cfg.h = n.clamp(280, 680),
+                        "win_w" => cfg.w = n.clamp(440, 1200),
+                        "win_h" => cfg.h = n.clamp(300, 800),
                         "max_polls" => cfg.max_idle_polls = n,
                         _ => {}
                     }
@@ -166,6 +172,7 @@ pub struct InstalledApp {
 #[derive(Clone, Debug)]
 pub struct LauncherState {
     pub theme: String,
+    pub shell_theme: ShellThemeSnapshot,
     pub query: String,
     pub scope: String,
     pub user_home: String,
@@ -180,6 +187,7 @@ impl LauncherState {
     fn new(scope: String) -> Self {
         Self {
             theme: String::from("dark"),
+            shell_theme: ShellThemeSnapshot::default(),
             query: String::new(),
             scope,
             user_home: String::from("/home/rustic"),
@@ -188,7 +196,7 @@ impl LauncherState {
             results: Vec::new(),
             selected: 0,
             status_line: String::from(
-                "Type to search apps, packages & files | Enter: Launch | Esc: Close",
+                "Type to search apps, packages & files · Enter: Launch · Esc: Close",
             ),
         }
     }
@@ -389,6 +397,43 @@ fn discover_installed_apps(bus: &mut impl LauncherBus, state: &mut LauncherState
     state.installed_apps = discovered;
 }
 
+fn sync_shell_theme(bus: &mut impl LauncherBus, state: &mut LauncherState) {
+    let mut snap = ShellThemeSnapshot::default();
+    let mut theme_from_shell = false;
+    if let Ok(resp) = bus.call(&query_shell_config_request())
+        && resp.status.is_ok()
+        && resp.payload.as_map().is_some()
+    {
+        snap = parse_shell_config(&resp.payload);
+        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
+            theme_from_shell = true;
+        }
+        if let Some(layout) = resp.payload.get("layout").and_then(Value::as_str) {
+            snap.layout_mode = String::from(layout);
+        }
+        if let Some(topbar) = resp.payload.get("topbar").and_then(Value::as_str) {
+            snap.top_bar_mode = String::from(topbar);
+        }
+        if let Some(ctrl) = resp.payload.get("controls").and_then(Value::as_str) {
+            snap.controls_side = String::from(ctrl);
+        }
+    }
+    if !theme_from_shell {
+        if let Ok(resp) = bus.call(&rbus_req("ui", "theme", "service:ui", Vec::new()))
+            && resp.status.is_ok()
+            && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
+        {
+            state.theme = String::from(t);
+            snap.dark = !t.eq_ignore_ascii_case("light");
+        } else {
+            snap.dark = !state.theme.eq_ignore_ascii_case("light");
+        }
+    } else {
+        state.theme = String::from(if snap.dark { "dark" } else { "light" });
+    }
+    state.shell_theme = snap;
+}
+
 fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     if let Ok(resp) = bus.call(&rbus_req(
         "session",
@@ -406,6 +451,7 @@ fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState)
             state.user_home = String::from(h);
         }
     }
+    sync_shell_theme(bus, state);
     discover_installed_apps(bus, state);
     let mut files = Vec::new();
     collect_dir_files(bus, &state.user_home, &mut files);
@@ -530,10 +576,10 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
         state.selected = 0;
     }
     state.status_line = if state.results.is_empty() {
-        format!("No matches for '{q}' — press Esc to close")
+        format!("No matches for '{q}' · Esc to close")
     } else {
         format!(
-            "{} result(s) — Enter or click to launch",
+            "{} result(s) · Enter or click to launch",
             state.results.len()
         )
     };
@@ -589,17 +635,13 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
     rebuild_results(bus, &mut state);
 
     let open = bus
-        .call(&rbus_req(
-            "ui",
-            "open",
-            "service:ui",
-            vec![
-                (String::from("title"), Value::Str(String::from("Spotlight"))),
-                (String::from("x"), Value::U64(cfg.x)),
-                (String::from("y"), Value::U64(cfg.y)),
-                (String::from("w"), Value::U64(cfg.w)),
-                (String::from("h"), Value::U64(cfg.h)),
-            ],
+        .call(&open_window_request(
+            "Spotlight",
+            cfg.x,
+            cfg.y,
+            cfg.w,
+            cfg.h,
+            WIN_FLAG_FRAMELESS | WIN_FLAG_OVERLAY | WIN_FLAG_CENTERED,
         ))
         .map_err(|_| "ui_open_ipc")?;
     if open.status.is_err() {
@@ -612,7 +654,9 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
         .filter(|&id| id > 0)
         .ok_or("missing_window_id")?;
 
-    push_scene(bus, window_id, &state, cfg.w, cfg.h)?;
+    let mut w = cfg.w;
+    let mut h = cfg.h;
+    push_scene(bus, window_id, &state, w, h)?;
 
     let mut idle_polls = 0u64;
     loop {
@@ -681,6 +725,15 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
         let mut dirty = false;
 
         match action {
+            "resize" => {
+                if let Some((rw, rh)) = arg.split_once('x')
+                    && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
+                {
+                    w = nw.clamp(440, 1200);
+                    h = nh.clamp(300, 800);
+                    dirty = true;
+                }
+            }
             "set_value" if node_id == NODE_QUERY => {
                 state.query = String::from(arg);
                 state.selected = 0;
@@ -756,7 +809,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
             break;
         }
         if dirty {
-            push_scene(bus, window_id, &state, cfg.w, cfg.h)?;
+            push_scene(bus, window_id, &state, w, h)?;
         }
     }
 
@@ -772,6 +825,22 @@ mod tests {
         events: VecDeque<(&'static str, u64, &'static str)>,
         launched_apps: Vec<String>,
         opened_files: Vec<String>,
+        open_flags: u64,
+        open_size: (u64, u64),
+        last_cmds_len: usize,
+    }
+
+    impl MockLauncherBus {
+        fn with_events(events: impl Into<VecDeque<(&'static str, u64, &'static str)>>) -> Self {
+            Self {
+                events: events.into(),
+                launched_apps: Vec::new(),
+                opened_files: Vec::new(),
+                open_flags: 0,
+                open_size: (0, 0),
+                last_cmds_len: 0,
+            }
+        }
     }
 
     impl LauncherBus for MockLauncherBus {
@@ -785,6 +854,7 @@ mod tests {
                 })
             };
             match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "shell_config") => Err(RBusError::NotFound),
                 ("session", "status") => ok(Value::Map(vec![
                     (String::from("theme"), Value::Str(String::from("dark"))),
                     (String::from("home"), Value::Str(String::from("/home/joe"))),
@@ -839,8 +909,22 @@ mod tests {
                         ok(Value::Map(Vec::new()))
                     }
                 }
-                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))])),
-                ("ui", "set_scene") | ("ui", "close") => ok(Value::Map(Vec::new())),
+                ("ui", "open") => {
+                    self.open_flags = req.arg("flags").and_then(Value::as_u64).unwrap_or(0);
+                    self.open_size = (
+                        req.arg("w").and_then(Value::as_u64).unwrap_or(0),
+                        req.arg("h").and_then(Value::as_u64).unwrap_or(0),
+                    );
+                    ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))]))
+                }
+                ("ui", "set_scene") => {
+                    if let Some(Value::List(cmds)) = req.arg("cmds") {
+                        self.last_cmds_len = cmds.len();
+                        assert!(cmds.len() < 160, "launcher cmds bloated: {}", cmds.len());
+                    }
+                    ok(Value::Map(Vec::new()))
+                }
+                ("ui", "close") => ok(Value::Map(Vec::new())),
                 ("ui", "poll_event") => {
                     if let Some((action, node_id, arg)) = self.events.pop_front() {
                         ok(Value::Map(vec![
@@ -883,81 +967,64 @@ mod tests {
 
     #[test]
     fn spotlight_filters_and_launches_matching_app_on_enter() {
-        let mut bus = MockLauncherBus {
-            events: VecDeque::from([
-                ("set_value", NODE_QUERY, "sysm"),
-                ("submit", NODE_QUERY, "sysm"),
-            ]),
-            launched_apps: Vec::new(),
-            opened_files: Vec::new(),
-        };
+        let mut bus = MockLauncherBus::with_events([
+            ("resize", 0, "640x440"),
+            ("set_value", NODE_QUERY, "sysm"),
+            ("submit", NODE_QUERY, "sysm"),
+        ]);
         execute(&mut bus, &LauncherConfig::default()).unwrap();
         assert_eq!(bus.launched_apps, vec![String::from("sysmon")]);
+        assert_eq!(
+            bus.open_flags,
+            WIN_FLAG_FRAMELESS | WIN_FLAG_OVERLAY | WIN_FLAG_CENTERED
+        );
+        assert_eq!(bus.open_size, (600, 420));
+        assert!(bus.last_cmds_len > 0 && bus.last_cmds_len < 160);
     }
 
     #[test]
     fn spotlight_finds_and_opens_user_file() {
-        let mut bus = MockLauncherBus {
-            events: VecDeque::from([
-                ("set_value", NODE_QUERY, "photo"),
-                ("click", NODE_RESULT_BASE, ""),
-            ]),
-            launched_apps: Vec::new(),
-            opened_files: Vec::new(),
-        };
+        let mut bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "photo"),
+            ("click", NODE_RESULT_BASE, ""),
+        ]);
         execute(&mut bus, &LauncherConfig::default()).unwrap();
         assert_eq!(bus.opened_files, vec![String::from("/home/joe/photo.jpg")]);
     }
 
     #[test]
     fn spotlight_discovers_installed_rpkg_manifest_and_raw_binaries() {
-        let mut bus = MockLauncherBus {
-            events: VecDeque::from([
-                ("set_value", NODE_QUERY, "c11"),
-                ("submit", NODE_QUERY, "c11"),
-            ]),
-            launched_apps: Vec::new(),
-            opened_files: Vec::new(),
-        };
+        let mut bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "c11"),
+            ("submit", NODE_QUERY, "c11"),
+        ]);
         execute(&mut bus, &LauncherConfig::default()).unwrap();
         assert_eq!(
             bus.opened_files,
             vec![String::from("/apps/c11-gui-demo.elf")]
         );
 
-        let mut bus_wasm = MockLauncherBus {
-            events: VecDeque::from([
-                ("set_value", NODE_QUERY, "synth"),
-                ("submit", NODE_QUERY, "synth"),
-            ]),
-            launched_apps: Vec::new(),
-            opened_files: Vec::new(),
-        };
+        let mut bus_wasm = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "synth"),
+            ("submit", NODE_QUERY, "synth"),
+        ]);
         execute(&mut bus_wasm, &LauncherConfig::default()).unwrap();
         assert_eq!(bus_wasm.opened_files, vec![String::from("/opt/synth.wasm")]);
     }
 
     #[test]
     fn spotlight_finds_and_launches_install_gui_and_demo3d() {
-        let mut bus_install = MockLauncherBus {
-            events: VecDeque::from([
-                ("set_value", NODE_QUERY, "install"),
-                ("submit", NODE_QUERY, "install"),
-            ]),
-            launched_apps: Vec::new(),
-            opened_files: Vec::new(),
-        };
+        let mut bus_install = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "install"),
+            ("submit", NODE_QUERY, "install"),
+        ]);
         execute(&mut bus_install, &LauncherConfig::default()).unwrap();
         assert_eq!(bus_install.launched_apps, vec![String::from("install-gui")]);
 
-        let mut bus_3d = MockLauncherBus {
-            events: VecDeque::from([
-                ("set_value", NODE_QUERY, "3d"),
-                ("submit", NODE_QUERY, "3d"),
-            ]),
-            launched_apps: Vec::new(),
-            opened_files: Vec::new(),
-        };
+        let mut bus_3d = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "3d"),
+            ("submit", NODE_QUERY, "3d"),
+        ]);
         execute(&mut bus_3d, &LauncherConfig::default()).unwrap();
         assert_eq!(bus_3d.launched_apps, vec![String::from("demo3d")]);
     }

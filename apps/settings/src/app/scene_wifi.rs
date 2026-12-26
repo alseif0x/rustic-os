@@ -1,73 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Wi-Fi Data-Plane & Bluetooth LE/Audio tab semantic scene renderer for RusticOS Settings (`M72`/`M80`).
+//! Aurora Forge v5 Wi-Fi Data-Plane & Bluetooth LE/Audio tab renderer for RusticOS Settings.
 
-use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::Value;
+use alloc::{format, string::String, vec::Vec};
+use rustic_sdk::{
+    rbus::Value,
+    ui_kit::{ButtonStyle, FAMILY_SANS, WEIGHT_BOLD, WEIGHT_REGULAR, center_text_y},
+};
 
-use super::scene::{cmd_rect, cmd_text, fit_line, header_nodes_and_cmds, node, palette_for};
+use super::scene::{begin_settings_shell, draw_input, finish_settings_shell, fit_line};
 use super::*;
 
 pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4).max(500);
-    let ch = h.saturating_sub(28).max(420);
-    let card_w = cw.saturating_sub(28);
-    let pal = palette_for(&state.theme);
-    let footer_y = ch.saturating_sub(40);
-    let (hdr_nodes, hdr_cmds) = header_nodes_and_cmds(state, cw, &pal);
+    let (mut sb, pal, lay) = begin_settings_shell(state, w, h, "Wi-Fi & Bluetooth");
+    let x = lay.main_x;
+    let cw = lay.main_w;
+    let inner_x = x + 12;
+    let text_w = cw.saturating_sub(24);
 
-    let mut children = vec![
-        NODE_HEADING,
-        NODE_TAB_GENERAL,
-        NODE_TAB_USERS,
-        NODE_TAB_NETWORK,
-        NODE_TAB_WIFI,
-        NODE_BTN_SWITCH_USER,
-        NODE_BTN_WIFI_SCAN,
-        NODE_BTN_WIFI_DISCONNECT,
-        NODE_WIFI_SSID_INPUT,
-        NODE_WIFI_PASS_INPUT,
-        NODE_BTN_WIFI_CONNECT,
-        NODE_BTN_BT_SCAN,
-        NODE_BTN_BT_PAIR,
-        NODE_BTN_BT_DISCONNECT,
-        NODE_STATUS,
-        NODE_BTN_CLOSE,
-    ];
-    let visible_aps = state.wifi_aps.len().min(MAX_VISIBLE_WIFI_APS);
-    for idx in 0..visible_aps {
-        children.push(NODE_WIFI_ROW_BASE + idx as u64);
-    }
-    let visible_bt = state.bt_devices.len().min(MAX_VISIBLE_BT_DEVICES);
-    for idx in 0..visible_bt {
-        children.push(NODE_BT_ROW_BASE + idx as u64);
-    }
-
-    let mut nodes = vec![node(
-        NODE_WINDOW,
-        "window",
-        "Settings",
-        "",
-        "",
-        false,
-        (0, 0, cw, ch),
-        &[],
-        &children,
-    )];
-    nodes.extend(hdr_nodes);
-
-    let mut cmds = vec![cmd_rect("fill_rect", 0, 0, cw, ch, pal.bg)];
-    cmds.extend(hdr_cmds);
-
-    let ok_fg = if state.theme == "light" {
-        pal.green
-    } else {
-        0xFF6E_E7B7
-    };
-    let text_w = card_w.saturating_sub(16);
-
-    // Card 1 (y = 36, h = 112, bottom = 148): Driver Domain VM & VirtIO-MMIO Data Plane
-    cmds.push(cmd_rect("fill_rect", 14, 36, card_w, 112, pal.card));
-    cmds.push(cmd_rect("border", 14, 36, card_w, 112, pal.border));
+    // Card 1 (y = 32..148): Driver Domain VM & VirtIO-MMIO Data Plane.
+    sb.card(&pal, x, 32, cw, 116, 10);
     let vm_line = format!(
         "Driver VM: {} ({}) | Exits: {}",
         if state.wifi_vm_running {
@@ -101,89 +52,110 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     } else {
         format!("Wi-Fi: Disconnected | PCI: {}", state.wifi_pci)
     };
-    cmds.push(cmd_text(
-        22,
-        42,
+    sb.text_px(
+        inner_x,
+        38,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
         if state.wifi_vm_running {
-            ok_fg
+            pal.success
         } else {
-            pal.text
+            pal.text_primary
         },
         &fit_line(&vm_line, text_w),
-    ));
-    cmds.push(cmd_text(22, 59, pal.muted, &fit_line(&hw_line, text_w)));
-    cmds.push(cmd_text(22, 76, pal.muted, &fit_line(&dp_line, text_w)));
-    cmds.push(cmd_text(
-        22,
-        93,
+    );
+    sb.text_px(
+        inner_x,
+        56,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        pal.text_secondary,
+        &fit_line(&hw_line, text_w),
+    );
+    sb.text_px(
+        inner_x,
+        74,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        pal.text_muted,
+        &fit_line(&dp_line, text_w),
+    );
+    sb.text_px(
+        inner_x,
+        92,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
         if state.wifi_connected {
-            ok_fg
+            pal.success
         } else {
-            pal.text
+            pal.text_primary
         },
         &fit_line(&conn_line, text_w),
-    ));
+    );
 
-    nodes.push(node(
+    sb.button(
         NODE_BTN_WIFI_SCAN,
-        "button",
         "WifiScan",
-        "Scan Networks",
-        "",
-        false,
-        (22, 114, 126, 24),
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_rect("fill_rect", 22, 114, 126, 24, pal.accent));
-    cmds.push(cmd_text(33, 118, pal.btn_text, "Scan Networks"));
-
-    nodes.push(node(
+        "Scan Wi-Fi",
+        ButtonStyle::Primary,
+        inner_x,
+        116,
+        122,
+        24,
+        &pal,
+    );
+    sb.button(
         NODE_BTN_WIFI_DISCONNECT,
-        "button",
         "WifiDisconnect",
         "Disconnect",
-        "",
-        false,
-        (156, 114, 104, 24),
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        156,
-        114,
-        104,
-        24,
         if state.wifi_connected {
-            pal.danger
+            ButtonStyle::Danger
         } else {
-            pal.border
+            ButtonStyle::Ghost
         },
-    ));
-    cmds.push(cmd_text(168, 118, pal.btn_text, "Disconnect"));
+        inner_x + 130,
+        116,
+        110,
+        24,
+        &pal,
+    );
 
-    // Card 2 (y = 154, h = 154, bottom = 308): Wi-Fi Networks & Connect
-    cmds.push(cmd_rect("fill_rect", 14, 154, card_w, 154, pal.card));
-    cmds.push(cmd_rect("border", 14, 154, card_w, 154, pal.border));
+    // Card 2 (y = 154..308): Wi-Fi Networks & Connect.
+    sb.card(&pal, x, 154, cw, 154, 10);
     let ap_hdr = format!(
         "Available Wi-Fi Networks ({}) — click a row to select:",
         state.wifi_aps.len()
     );
-    cmds.push(cmd_text(22, 160, pal.text, &fit_line(&ap_hdr, text_w)));
+    sb.text_px(
+        inner_x,
+        160,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_line(&ap_hdr, text_w),
+    );
+    let visible_aps = state.wifi_aps.len().min(MAX_VISIBLE_WIFI_APS);
     if visible_aps == 0 {
-        cmds.push(cmd_text(
-            22,
+        sb.text_px(
+            inner_x,
             190,
-            pal.muted,
+            11,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_muted,
             &fit_line(
-                "No Wi-Fi APs reported yet (requires Intel VT-x/EPT hardware or Scan).",
+                "No Wi-Fi APs reported yet (requires Intel VT-x/EPT or Scan).",
                 text_w,
             ),
-        ));
+        );
     } else {
         for (idx, ap) in state.wifi_aps.iter().take(visible_aps).enumerate() {
-            let row_y = 179 + (idx as u64) * 24;
+            let row_y = 180 + (idx as u64) * 23;
             let row_id = NODE_WIFI_ROW_BASE + idx as u64;
             let is_conn = state.wifi_connected && state.wifi_ssid == ap.ssid;
             let is_sel = state.wifi_ssid_input == ap.ssid;
@@ -192,45 +164,57 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
                 "[{badge}] {}  |  Ch {:>2}  |  {} dBm  |  {}",
                 ap.ssid, ap.channel, ap.rssi_dbm, ap.security
             );
-            nodes.push(node(
+            let row_bg = if is_conn {
+                pal.success_soft
+            } else if is_sel {
+                pal.accent_soft
+            } else {
+                pal.bg_elevated
+            };
+            sb.rounded_rect(inner_x, row_y, text_w, 20, 6, row_bg);
+            if is_conn || is_sel {
+                sb.rounded_border(
+                    inner_x,
+                    row_y,
+                    text_w,
+                    20,
+                    6,
+                    1,
+                    if is_conn { pal.success } else { pal.accent },
+                );
+            }
+            sb.text_px(
+                inner_x + 8,
+                center_text_y(row_y, 20, 11),
+                11,
+                if is_conn || is_sel {
+                    WEIGHT_BOLD
+                } else {
+                    WEIGHT_REGULAR
+                },
+                FAMILY_SANS,
+                if is_conn {
+                    pal.success
+                } else {
+                    pal.text_primary
+                },
+                &fit_line(&label, text_w.saturating_sub(16)),
+            );
+            sb.push_node(
                 row_id,
                 "button",
                 &format!("WifiRow{idx}"),
                 &ap.ssid,
                 "",
                 is_sel,
-                (22, row_y, text_w, 21),
+                (inner_x, row_y, text_w, 20),
                 &["focus", "click"],
-                &[],
-            ));
-            let row_bg = if is_conn {
-                pal.green
-            } else if is_sel {
-                pal.accent
-            } else {
-                pal.input
-            };
-            let row_fg = if is_conn || is_sel {
-                pal.btn_text
-            } else {
-                pal.text
-            };
-            cmds.push(cmd_rect("fill_rect", 22, row_y, text_w, 21, row_bg));
-            cmds.push(cmd_text(
-                30,
-                row_y + 3,
-                row_fg,
-                &fit_line(&label, card_w.saturating_sub(32)),
-            ));
+            );
         }
     }
 
-    let ssid_w = 206u64;
-    let pass_x = 236u64;
-    let pass_w = 186u64;
-    let btn_x = 430u64;
-    let btn_w = (14 + card_w).saturating_sub(btn_x + 8).clamp(84, 144);
-
+    let btn_w = 96u64;
+    let in_w = (text_w.saturating_sub(btn_w + 16)) / 2;
     let ssid_disp = if state.wifi_ssid_input.is_empty() {
         String::from("(SSID)")
     } else {
@@ -241,109 +225,58 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     } else {
         "*".repeat(state.wifi_pass_input.len().min(20))
     };
-
-    nodes.push(node(
+    draw_input(
+        &mut sb,
+        &pal,
         NODE_WIFI_SSID_INPUT,
-        "textbox",
         "WifiSsid",
+        "textbox",
         "SSID",
         &state.wifi_ssid_input,
+        &ssid_disp,
+        state.wifi_ssid_input.is_empty(),
         state.focused_input == NODE_WIFI_SSID_INPUT,
-        (22, 256, ssid_w, 24),
-        &["focus", "click", "set_value", "submit"],
-        &[],
-    ));
-    cmds.push(cmd_rect("fill_rect", 22, 256, ssid_w, 24, pal.input));
-    cmds.push(cmd_rect(
-        "border",
-        22,
-        256,
-        ssid_w,
-        24,
-        if state.focused_input == NODE_WIFI_SSID_INPUT {
-            pal.accent
-        } else {
-            pal.border
-        },
-    ));
-    cmds.push(cmd_text(
-        30,
-        260,
-        if state.wifi_ssid_input.is_empty() {
-            pal.muted
-        } else {
-            pal.text
-        },
-        &fit_line(&ssid_disp, ssid_w.saturating_sub(14)),
-    ));
-
-    nodes.push(node(
+        (inner_x, 254, in_w, 24),
+    );
+    draw_input(
+        &mut sb,
+        &pal,
         NODE_WIFI_PASS_INPUT,
-        "textbox",
         "WifiPassphrase",
+        "textbox",
         "Passphrase",
         "",
+        &pass_disp,
+        state.wifi_pass_input.is_empty(),
         state.focused_input == NODE_WIFI_PASS_INPUT,
-        (pass_x, 256, pass_w, 24),
-        &["focus", "click", "set_value", "submit"],
-        &[],
-    ));
-    cmds.push(cmd_rect("fill_rect", pass_x, 256, pass_w, 24, pal.input));
-    cmds.push(cmd_rect(
-        "border",
-        pass_x,
-        256,
-        pass_w,
-        24,
-        if state.focused_input == NODE_WIFI_PASS_INPUT {
-            pal.accent
-        } else {
-            pal.border
-        },
-    ));
-    cmds.push(cmd_text(
-        pass_x + 8,
-        260,
-        if state.wifi_pass_input.is_empty() {
-            pal.muted
-        } else {
-            pal.text
-        },
-        &fit_line(&pass_disp, pass_w.saturating_sub(14)),
-    ));
-
-    nodes.push(node(
+        (inner_x + in_w + 8, 254, in_w, 24),
+    );
+    sb.button(
         NODE_BTN_WIFI_CONNECT,
-        "button",
         "WifiConnect",
         "Connect",
-        "",
-        false,
-        (btn_x, 256, btn_w, 24),
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_rect("fill_rect", btn_x, 256, btn_w, 24, pal.green));
-    cmds.push(cmd_text(
-        btn_x + btn_w.saturating_sub(56) / 2,
-        260,
-        pal.btn_text,
-        "Connect",
-    ));
-
-    cmds.push(cmd_text(
-        22,
+        ButtonStyle::Success,
+        inner_x + 2 * in_w + 16,
+        254,
+        btn_w,
+        24,
+        &pal,
+    );
+    sb.text_px(
+        inner_x,
         286,
-        pal.muted,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        pal.text_muted,
         &fit_line(
             "Passphrases stay in RAM only; profile saved to /etc/net/wifi.cfg",
             text_w,
         ),
-    ));
+    );
 
-    // Card 3 (y = 314, h = 156, bottom = 470, 10px above footer_y = 480): Bluetooth LE / Audio
-    cmds.push(cmd_rect("fill_rect", 14, 314, card_w, 156, pal.card));
-    cmds.push(cmd_rect("border", 14, 314, card_w, 156, pal.border));
+    // Card 3 (y = 314..474): Bluetooth LE / Audio.
+    sb.card(&pal, x, 314, cw, 160, 10);
     let bt_paired_label = if !state.bt_paired_name.is_empty() {
         state.bt_paired_name.as_str()
     } else if !state.bt_paired_addr.is_empty() {
@@ -367,91 +300,88 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         state.bt_audio_profile,
         state.bt_devices.len(),
     );
-    cmds.push(cmd_text(
-        22,
+    sb.text_px(
+        inner_x,
         320,
-        if state.bt_enabled { ok_fg } else { pal.text },
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        if state.bt_enabled {
+            pal.success
+        } else {
+            pal.text_primary
+        },
         &fit_line(&bt_hdr, text_w),
-    ));
-    cmds.push(cmd_text(22, 337, pal.muted, &fit_line(&bt_ctrl, text_w)));
+    );
+    sb.text_px(
+        inner_x,
+        338,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        pal.text_muted,
+        &fit_line(&bt_ctrl, text_w),
+    );
 
-    nodes.push(node(
+    sb.button(
         NODE_BTN_BT_SCAN,
-        "button",
         "BtScan",
         "BT Scan",
-        "",
-        false,
-        (22, 356, 92, 24),
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_rect("fill_rect", 22, 356, 92, 24, pal.accent));
-    cmds.push(cmd_text(40, 360, pal.btn_text, "BT Scan"));
-
-    nodes.push(node(
-        NODE_BTN_BT_PAIR,
-        "button",
-        "BtPair",
-        "BT Pair",
-        "",
-        false,
-        (122, 356, 92, 24),
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        122,
-        356,
+        ButtonStyle::Secondary,
+        inner_x,
+        360,
         92,
         24,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_BT_PAIR,
+        "BtPair",
+        "BT Pair",
         if state.bt_enabled {
-            pal.green
+            ButtonStyle::Success
         } else {
-            pal.accent
+            ButtonStyle::Secondary
         },
-    ));
-    cmds.push(cmd_text(140, 360, pal.btn_text, "BT Pair"));
-
-    nodes.push(node(
+        inner_x + 100,
+        360,
+        92,
+        24,
+        &pal,
+    );
+    sb.button(
         NODE_BTN_BT_DISCONNECT,
-        "button",
         "BtDisconnect",
         "BT Disconnect",
-        "",
-        false,
-        (222, 356, 122, 24),
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        222,
-        356,
-        122,
-        24,
         if !state.bt_paired_addr.is_empty() {
-            pal.danger
+            ButtonStyle::Danger
         } else {
-            pal.border
+            ButtonStyle::Ghost
         },
-    ));
-    cmds.push(cmd_text(231, 360, pal.btn_text, "BT Disconnect"));
+        inner_x + 200,
+        360,
+        134,
+        24,
+        &pal,
+    );
 
+    let visible_bt = state.bt_devices.len().min(MAX_VISIBLE_BT_DEVICES);
     if visible_bt == 0 {
-        cmds.push(cmd_text(
-            22,
+        sb.text_px(
+            inner_x,
             402,
-            pal.muted,
+            11,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_muted,
             &fit_line(
-                "No Bluetooth HCI controller or LE devices discovered (standby).",
+                "No Bluetooth HCI controller or LE devices discovered.",
                 text_w,
             ),
-        ));
+        );
     } else {
         for (idx, dev) in state.bt_devices.iter().take(visible_bt).enumerate() {
-            let row_y = 388 + (idx as u64) * 24;
+            let row_y = 392 + (idx as u64) * 24;
             let row_id = NODE_BT_ROW_BASE + idx as u64;
             let is_paired = dev.paired
                 || (!state.bt_paired_addr.is_empty() && state.bt_paired_addr == dev.addr);
@@ -461,82 +391,54 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
                 "[{badge}] {} | {} | {} dBm | {}",
                 dev.name, dev.addr, dev.rssi_dbm, dev.class
             );
-            nodes.push(node(
+            let row_bg = if is_paired {
+                pal.success_soft
+            } else if is_sel {
+                pal.accent_soft
+            } else {
+                pal.bg_elevated
+            };
+            sb.rounded_rect(inner_x, row_y, text_w, 21, 6, row_bg);
+            if is_paired || is_sel {
+                sb.rounded_border(
+                    inner_x,
+                    row_y,
+                    text_w,
+                    21,
+                    6,
+                    1,
+                    if is_paired { pal.success } else { pal.accent },
+                );
+            }
+            sb.text_px(
+                inner_x + 8,
+                center_text_y(row_y, 21, 11),
+                11,
+                if is_paired || is_sel {
+                    WEIGHT_BOLD
+                } else {
+                    WEIGHT_REGULAR
+                },
+                FAMILY_SANS,
+                if is_paired {
+                    pal.success
+                } else {
+                    pal.text_primary
+                },
+                &fit_line(&label, text_w.saturating_sub(16)),
+            );
+            sb.push_node(
                 row_id,
                 "button",
                 &format!("BtRow{idx}"),
                 &dev.name,
                 &dev.addr,
                 is_sel,
-                (22, row_y, text_w, 21),
+                (inner_x, row_y, text_w, 21),
                 &["focus", "click"],
-                &[],
-            ));
-            let row_bg = if is_paired {
-                pal.green
-            } else if is_sel {
-                pal.accent
-            } else {
-                pal.input
-            };
-            let row_fg = if is_paired || is_sel {
-                pal.btn_text
-            } else {
-                pal.text
-            };
-            cmds.push(cmd_rect("fill_rect", 22, row_y, text_w, 21, row_bg));
-            cmds.push(cmd_text(
-                30,
-                row_y + 3,
-                row_fg,
-                &fit_line(&label, card_w.saturating_sub(32)),
-            ));
+            );
         }
     }
 
-    // Footer
-    nodes.push(node(
-        NODE_STATUS,
-        "label",
-        "Status",
-        &state.status_line,
-        "",
-        false,
-        (14, footer_y + 4, card_w.saturating_sub(100), 22),
-        &[],
-        &[],
-    ));
-    nodes.push(node(
-        NODE_BTN_CLOSE,
-        "button",
-        "Close",
-        "Close",
-        "",
-        false,
-        (cw.saturating_sub(102), footer_y, 88, 28),
-        &["focus", "click"],
-        &[],
-    ));
-    cmds.push(cmd_text(
-        14,
-        footer_y + 6,
-        pal.muted,
-        &fit_line(&state.status_line, card_w.saturating_sub(100)),
-    ));
-    cmds.push(cmd_rect(
-        "fill_rect",
-        cw.saturating_sub(102),
-        footer_y,
-        88,
-        28,
-        pal.danger,
-    ));
-    cmds.push(cmd_text(
-        cw.saturating_sub(78),
-        footer_y + 6,
-        pal.btn_text,
-        "Close",
-    ));
-
-    (nodes, cmds)
+    finish_settings_shell(sb, &pal, &lay, state)
 }
