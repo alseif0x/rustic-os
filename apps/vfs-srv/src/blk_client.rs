@@ -4,7 +4,7 @@
 
 use rustic_rusticfs::{
     BLOCK_SIZE, Error,
-    gpt::{GPT_ARRAY_SECTORS, RUSTICFS_TYPE_GUID, find_partition_by_type_guid},
+    gpt::{GPT_ARRAY_SECTORS, find_rusticos_root_partition},
 };
 use rustic_sdk::abi::runtime;
 
@@ -187,7 +187,7 @@ pub fn resolve_gpt_partition_blocks(
     primary_hdr: &[u8; 512],
     entries: &[u8],
 ) -> (u64, u64) {
-    if let Some(part) = find_partition_by_type_guid(mbr, primary_hdr, entries, &RUSTICFS_TYPE_GUID)
+    if let Some(part) = find_rusticos_root_partition(mbr, primary_hdr, entries)
         && part.last_lba < total_sectors
     {
         let blocks = part.sector_count() / SECTORS_PER_BLOCK;
@@ -511,7 +511,7 @@ mod tests {
     fn gpt_partition_resolution_handles_gpt_and_raw_disks() {
         use rustic_rusticfs::gpt::{
             DEFAULT_DISK_GUID, DEFAULT_ESP_PART_GUID, DEFAULT_ROOT_PART_GUID, EFI_SYSTEM_TYPE_GUID,
-            GptPartitionSpec, build_gpt_metadata,
+            GptPartitionSpec, RUSTICFS_TYPE_GUID, build_gpt_metadata,
         };
 
         let total_sectors = 266_240u64;
@@ -540,6 +540,43 @@ mod tests {
                 &meta.entries,
             ),
             (133_120, 16_384)
+        );
+
+        // Dual-boot Linux + RusticOS disk resolves RusticOS Root rather than the earlier Linux partition.
+        let dual_sectors = 786_432u64;
+        let dual_parts = [
+            GptPartitionSpec {
+                type_guid: EFI_SYSTEM_TYPE_GUID,
+                unique_guid: *b"LNX_ESP_PART_001",
+                first_lba: 2048,
+                last_lba: 133_119,
+                name: "EFI",
+            },
+            GptPartitionSpec {
+                type_guid: RUSTICFS_TYPE_GUID,
+                unique_guid: *b"LINUX_ROOT_EXT42",
+                first_lba: 133_120,
+                last_lba: 395_263,
+                name: "Linux Root",
+            },
+            GptPartitionSpec {
+                type_guid: RUSTICFS_TYPE_GUID,
+                unique_guid: DEFAULT_ROOT_PART_GUID,
+                first_lba: 395_264,
+                last_lba: 657_407,
+                name: "RusticOS Root",
+            },
+        ];
+        let dual_meta =
+            build_gpt_metadata(dual_sectors, *b"DUAL_BOOT_DISK01", &dual_parts).unwrap();
+        assert_eq!(
+            resolve_gpt_partition_blocks(
+                dual_sectors,
+                &dual_meta.protective_mbr,
+                &dual_meta.primary_header,
+                &dual_meta.entries,
+            ),
+            (395_264, 32_768)
         );
 
         // Raw non-GPT disk falls back cleanly to whole-disk layout at LBA 0.

@@ -9,13 +9,13 @@ use crate::{
         NODE_BTN_AI_CONFIRM, NODE_BTN_AI_OFF, NODE_BTN_AI_RO, NODE_BTN_APP_AI,
         NODE_BTN_APP_BROWSER, NODE_BTN_APP_TOOLS, NODE_BTN_APP_WASM, NODE_BTN_AUDIO_TEST,
         NODE_BTN_BACK, NODE_BTN_DISK_BASE, NODE_BTN_INSTALL, NODE_BTN_KEYMAP_ES,
-        NODE_BTN_KEYMAP_US, NODE_BTN_LANG_EN, NODE_BTN_LANG_ES, NODE_BTN_NET_OFFLINE,
-        NODE_BTN_NET_PUBLIC, NODE_BTN_NET_STATIC_MODE, NODE_BTN_NET_TEST, NODE_BTN_NEXT,
-        NODE_BTN_POWEROFF, NODE_BTN_PROFILE_FULL, NODE_BTN_PROFILE_MIN, NODE_BTN_REBOOT,
-        NODE_BTN_THEME_DARK, NODE_BTN_THEME_LIGHT, NODE_BTN_TRY_LIVE, NODE_BTN_TZ_BASE,
-        NODE_HEADING, NODE_INPUT_HOST, NODE_INPUT_KEYTEST, NODE_INPUT_NET_DNS, NODE_INPUT_NET_GW,
-        NODE_INPUT_NET_IP, NODE_INPUT_NET_MASK, NODE_INPUT_USER, NODE_INPUT_VAULT, NODE_STATUS,
-        NODE_WINDOW, WizardState,
+        NODE_BTN_KEYMAP_US, NODE_BTN_LANG_EN, NODE_BTN_LANG_ES, NODE_BTN_MODE_DUALBOOT,
+        NODE_BTN_MODE_ERASE, NODE_BTN_NET_OFFLINE, NODE_BTN_NET_PUBLIC, NODE_BTN_NET_STATIC_MODE,
+        NODE_BTN_NET_TEST, NODE_BTN_NEXT, NODE_BTN_POWEROFF, NODE_BTN_PROFILE_FULL,
+        NODE_BTN_PROFILE_MIN, NODE_BTN_REBOOT, NODE_BTN_THEME_DARK, NODE_BTN_THEME_LIGHT,
+        NODE_BTN_TRY_LIVE, NODE_BTN_TZ_BASE, NODE_HEADING, NODE_INPUT_HOST, NODE_INPUT_KEYTEST,
+        NODE_INPUT_NET_DNS, NODE_INPUT_NET_GW, NODE_INPUT_NET_IP, NODE_INPUT_NET_MASK,
+        NODE_INPUT_USER, NODE_INPUT_VAULT, NODE_STATUS, NODE_WINDOW, WizardState,
     },
     i18n::{TIMEZONES, step_labels, tr},
 };
@@ -954,21 +954,21 @@ fn render_step_hardware_apps(sb: &mut SceneBuilder, state: &WizardState, x: u64,
 
 fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, w: u64) {
     let lang = state.lang;
-    sb.card(x, 54, w, 128);
+    sb.card(x, 50, w, 166);
     sb.cmds.push(cmd_text(
         x + 14,
-        66,
+        60,
         sb.pal.text,
         tr(
             lang,
-            "Selecciona el disco destino (UEFI GPT: 64 MiB EFI + RusticFS):",
-            "Select target disk (UEFI GPT: 64 MiB EFI + RusticFS):",
+            "Selecciona el disco y modo de instalacion (UEFI GPT):",
+            "Select target disk & install mode (UEFI GPT):",
         ),
     ));
     if state.disks.is_empty() {
         sb.cmds.push(cmd_text(
             x + 14,
-            100,
+            96,
             sb.pal.danger,
             tr(
                 lang,
@@ -978,38 +978,110 @@ fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, 
         ));
     } else {
         for (idx, disk) in state.disks.iter().take(3).enumerate() {
-            let bx = x + 14 + (idx as u64) * 188;
+            let bx = x + 14 + (idx as u64) * 190;
             let bg = if state.selected_disk == idx {
                 sb.pal.active
             } else {
                 sb.pal.accent
             };
-            let label = format!("{} ({} MiB)", disk.driver.to_ascii_uppercase(), disk.mib);
+            let label = if disk.has_gpt && disk.part_count > 0 {
+                format!(
+                    "{} {}M [{}]",
+                    disk.driver.to_ascii_uppercase(),
+                    disk.mib,
+                    disk.os_label
+                )
+            } else {
+                format!("{} ({} MiB)", disk.driver.to_ascii_uppercase(), disk.mib)
+            };
+            let fit = fit_line(&label, 164);
             sb.add_button(
                 NODE_BTN_DISK_BASE + idx as u64,
                 &format!("Disk_{}", disk.driver),
-                &label,
-                (bx, 96, 178, 34),
+                &fit,
+                (bx, 84, 180, 32),
                 bg,
             );
         }
+
         let sel = &state.disks[state.selected_disk.min(state.disks.len() - 1)];
-        let root_mib = sel.mib.saturating_sub(66).min(256);
-        sb.cmds.push(cmd_text(
-            x + 14,
-            146,
-            sb.pal.muted,
-            &format!(
+        let dual_ok = sel.supports_dualboot();
+        let dual_col = if state.install_mode == "dualboot" && dual_ok {
+            sb.pal.active
+        } else if dual_ok {
+            sb.pal.accent
+        } else {
+            sb.pal.bar_bg
+        };
+        let erase_col = if state.install_mode != "dualboot" {
+            sb.pal.danger
+        } else {
+            sb.pal.accent
+        };
+        sb.add_button(
+            NODE_BTN_MODE_DUALBOOT,
+            "ModeDualBoot",
+            tr(
+                lang,
+                "Dual-Boot (Conservar SO)",
+                "Dual-Boot (Keep Existing OS)",
+            ),
+            (x + 14, 124, 276, 28),
+            dual_col,
+        );
+        sb.add_button(
+            NODE_BTN_MODE_ERASE,
+            "ModeErase",
+            tr(lang, "Borrar disco completo", "Erase Full Disk"),
+            (x + 300, 124, 240, 28),
+            erase_col,
+        );
+
+        let info_line = if sel.has_gpt && sel.part_count > 0 {
+            format!(
+                "{}: {} ({} parts, ESP={}, {} MiB {})",
+                tr(lang, "Detectado", "Detected"),
+                sel.os_label,
+                sel.part_count,
+                if sel.has_esp { "OK" } else { "new" },
+                sel.free_mib,
+                tr(lang, "libres", "free")
+            )
+        } else {
+            String::from(tr(
+                lang,
+                "Disco vacio / sin tabla GPT previa (listo para GPT limpio)",
+                "Blank disk / no prior GPT table (ready for clean UEFI GPT)",
+            ))
+        };
+        let info_fit = fit_line(&info_line, w.saturating_sub(28));
+        sb.cmds.push(cmd_text(x + 14, 160, sb.pal.text, &info_fit));
+
+        let plan_line = if state.install_mode == "dualboot" && dual_ok {
+            let root_mib = if sel.has_esp {
+                sel.free_mib.min(256)
+            } else {
+                sel.free_mib.saturating_sub(64).min(256)
+            };
+            format!(
+                "Dual-Boot: {} + /EFI/RusticOS + [{} MiB RusticFS]",
+                sel.os_label, root_mib
+            )
+        } else {
+            let root_mib = sel.mib.saturating_sub(66).min(256);
+            format!(
                 "GPT: [Part 1: 64 MiB FAT32 EFI A/B] + [Part 2: {} MiB RusticFS CoW]",
                 root_mib
-            ),
-        ));
+            )
+        };
+        let plan_fit = fit_line(&plan_line, w.saturating_sub(28));
+        sb.cmds.push(cmd_text(x + 14, 184, sb.pal.muted, &plan_fit));
     }
 
-    sb.card(x, 196, w, 196);
+    sb.card(x, 224, w, 192);
     sb.cmds.push(cmd_text(
         x + 14,
-        208,
+        234,
         sb.pal.text,
         tr(
             lang,
@@ -1019,7 +1091,7 @@ fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, 
     ));
     sb.cmds.push(cmd_text(
         x + 14,
-        238,
+        264,
         sb.pal.muted,
         tr(lang, "Equipo (hostname):", "Hostname:"),
     ));
@@ -1029,11 +1101,11 @@ fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, 
         &state.hostname,
         &state.hostname,
         state.focused_input == NODE_INPUT_HOST,
-        (x + 186, 232, 260, 28),
+        (x + 186, 258, 260, 28),
     );
     sb.cmds.push(cmd_text(
         x + 14,
-        278,
+        302,
         sb.pal.muted,
         tr(lang, "Usuario:", "Username:"),
     ));
@@ -1043,11 +1115,11 @@ fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, 
         &state.username,
         &state.username,
         state.focused_input == NODE_INPUT_USER,
-        (x + 186, 272, 260, 28),
+        (x + 186, 296, 260, 28),
     );
     sb.cmds.push(cmd_text(
         x + 14,
-        318,
+        340,
         sb.pal.muted,
         tr(lang, "Clave login/vault:", "Login & /vault:"),
     ));
@@ -1062,11 +1134,11 @@ fn render_step_disk_account(sb: &mut SceneBuilder, state: &WizardState, x: u64, 
         &masked,
         &state.vault_pass,
         state.focused_input == NODE_INPUT_VAULT,
-        (x + 186, 312, 260, 28),
+        (x + 186, 334, 260, 28),
     );
     sb.cmds.push(cmd_text(
         x + 14,
-        356,
+        376,
         sb.pal.muted,
         tr(
             lang,
@@ -1109,28 +1181,49 @@ fn render_step_summary_install(sb: &mut SceneBuilder, state: &WizardState, x: u6
         sb.pal.muted,
         &format!("Zona/TZ: {} | Red/Net: {}", tz.id, state.net_profile),
     ));
+    let mode_desc = if state.install_mode == "dualboot" {
+        tr(
+            lang,
+            "Dual-Boot (conservar SO existente)",
+            "Dual-Boot (preserve existing OS)",
+        )
+    } else {
+        tr(lang, "Borrar disco (GPT limpio)", "Erase Disk (clean GPT)")
+    };
     sb.cmds.push(cmd_text(
         x + 14,
         144,
         sb.pal.muted,
-        &format!(
-            "Disco: {} | Equipo: {} | Usuario: {}",
-            disk_desc, state.hostname, state.username
+        &fit_line(
+            &format!("Disco: {} | Modo: {}", disk_desc, mode_desc),
+            w.saturating_sub(28),
         ),
     ));
     sb.cmds.push(cmd_text(
         x + 14,
         168,
         sb.pal.muted,
-        &format!(
-            "Apps: {} | IA: {} | /vault: {}",
-            state.apps_summary(),
-            state.ai_policy,
-            if state.vault_pass.is_empty() {
-                "off"
-            } else {
-                "ChaCha20-Poly1305"
-            }
+        &fit_line(
+            &format!(
+                "Equipo: {} | Usuario: {} | /vault: {}",
+                state.hostname,
+                state.username,
+                if state.vault_pass.is_empty() {
+                    "off"
+                } else {
+                    "ChaCha20"
+                }
+            ),
+            w.saturating_sub(28),
+        ),
+    ));
+    sb.cmds.push(cmd_text(
+        x + 14,
+        192,
+        sb.pal.muted,
+        &fit_line(
+            &format!("Apps: {} | IA: {}", state.apps_summary(), state.ai_policy),
+            w.saturating_sub(28),
         ),
     ));
 
@@ -1162,12 +1255,29 @@ fn render_step_summary_install(sb: &mut SceneBuilder, state: &WizardState, x: u6
     sb.cmds.push(cmd_text(bar_x, 310, sb.pal.muted, &msg_fit));
 
     if state.install_state == "idle" || state.install_state == "failed" {
+        let (btn_lbl, btn_col, btn_w) = if state.install_mode == "dualboot" {
+            (
+                tr(
+                    lang,
+                    "Instalar Dual-Boot (Seguro)",
+                    "Install Dual-Boot (Safe)",
+                ),
+                sb.pal.active,
+                258,
+            )
+        } else {
+            (
+                tr(lang, "Borrar disco e Instalar", "Erase Disk & Install"),
+                sb.pal.danger,
+                236,
+            )
+        };
         sb.add_button(
             NODE_BTN_INSTALL,
             "InstallNow",
-            tr(lang, "Borrar disco e Instalar", "Erase Disk & Install"),
-            (bar_x, 342, 236, 34),
-            sb.pal.danger,
+            btn_lbl,
+            (bar_x, 342, btn_w, 34),
+            btn_col,
         );
     } else if state.install_state == "done" {
         sb.add_button(
