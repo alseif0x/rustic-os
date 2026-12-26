@@ -19,6 +19,7 @@ pub mod rsa;
 pub mod sha512;
 pub mod shadow;
 pub mod tls13;
+pub mod tpm2;
 pub mod x509;
 
 pub use aes_gcm::{AES_BLOCK_LEN, AES128_KEY_LEN, Aes128, Aes128Gcm, GCM_NONCE_LEN, GCM_TAG_LEN};
@@ -40,6 +41,15 @@ pub use shadow::{
     derive_shadow_verifier, encode_shadow_file, parse_shadow_file,
 };
 pub use tls13::Tls13Client;
+pub use tpm2::{
+    TPM_ALG_SHA256, TPM_CAP_TPM_PROPERTIES, TPM_CC_GET_CAPABILITY, TPM_CC_GET_RANDOM,
+    TPM_CC_PCR_EXTEND, TPM_CC_PCR_READ, TPM_CC_SELF_TEST, TPM_CC_STARTUP, TPM_RC_INITIALIZE,
+    TPM_RC_SUCCESS, TPM_RS_PW, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS, TPM_SU_CLEAR, Tpm2Client,
+    TpmError, TpmResponseHeader, TpmTransport, build_get_capability_properties, build_get_random,
+    build_pcr_extend_sha256, build_pcr_read_sha256, build_self_test, build_startup_clear,
+    derive_pcr_bound_vault_key, parse_get_random_response, parse_pcr_read_sha256_response,
+    parse_response_header, pcr_extend_sha256, seal_vault_blob, unseal_vault_blob,
+};
 pub use x509::{
     OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_EC_PUBLIC_KEY, OID_ECDSA_WITH_SHA256, OID_ED25519,
     OID_PRIME256V1, OID_RSA_ENCRYPTION, OID_RSASSA_PSS, OID_SHA256_WITH_RSA, OID_SUBJECT_ALT_NAME,

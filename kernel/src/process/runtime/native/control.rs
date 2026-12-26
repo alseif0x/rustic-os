@@ -330,6 +330,12 @@ impl Manager {
             POWER_INFO => {
                 r = crate::arch::power::power_info_words();
             }
+            POWER_CONTROL => {
+                r = crate::arch::power::power_control_words(w[1], w[2]).ok_or(Error::Invalid)?;
+            }
+            TPM_INFO => {
+                r = crate::arch::tpm2::tpm_info_words();
+            }
             _ => return Err(Error::Invalid),
         }
         Ok(r)

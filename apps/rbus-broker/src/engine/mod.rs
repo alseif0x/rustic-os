@@ -208,6 +208,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) app_firewall: AppFirewall,
     pub(crate) sys: SysState,
     pub(crate) power: PowerTelemetry,
+    pub(crate) tpm: crate::tpm_ops::TpmTelemetry,
     pub(crate) pty: PtyManager,
     pub(crate) js: JsJobQueue,
     pub(crate) missions: MissionManager,
@@ -255,6 +256,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             app_firewall: AppFirewall::new(),
             sys: SysState::new(),
             power: PowerTelemetry::new(),
+            tpm: crate::tpm_ops::TpmTelemetry::new(),
             pty: PtyManager::new(),
             js: JsJobQueue::new(),
             missions: MissionManager::new(),
@@ -882,6 +884,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "restart_driver") => self.exec_sys_restart_driver(req),
             ("sys", "power_info") => self.exec_sys_power_info(),
             ("sys", "set_power_info") => self.exec_sys_set_power_info(caller, req),
+            ("sys", "power_mode") => self.exec_sys_power_mode(req),
+            ("sys", "power_sleep") => self.exec_sys_power_sleep(req),
+            ("sys", "tpm_info") => self.exec_sys_tpm_info(),
+            ("sys", "set_tpm_info") => self.exec_sys_set_tpm_info(caller, req),
+            ("sys", "tpm_seal_check") => self.exec_sys_tpm_seal_check(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "mute") => self.exec_audio_mute(req),
@@ -977,6 +984,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                                 .unwrap_or("")
                                 .is_empty()
                             && payload
+                                .get("power_mode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                            && payload
                                 .get("session_event")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
@@ -999,6 +1011,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     | ("sys", "set_telemetry")
                     | ("sys", "power_info")
                     | ("sys", "set_power_info")
+                    | ("sys", "tpm_info")
+                    | ("sys", "set_tpm_info")
                     | ("ui", "status_bar")
                     | ("session", "status") => true,
                     _ => false,

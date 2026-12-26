@@ -735,6 +735,14 @@ pub(super) fn publish_power_telemetry(
     let discharging = (flags & (1 << 8)) != 0;
     let ec_live = (flags & (1 << 9)) != 0;
     let has_backlight = (flags & (1 << 10)) != 0;
+    let has_s3 = (flags & (1 << 11)) != 0;
+    let hwp_supported = (flags & (1 << 12)) != 0;
+    let aml_parsed = (flags & (1 << 13)) != 0;
+    let power_mode = match (flags >> 16) & 0x3 {
+        1 => "powersave",
+        2 => "performance",
+        _ => "balanced",
+    };
     let battery_pct = words[1].min(100);
     let temp_deci_c = words[2].min(2000);
     let backlight_pct = words[7].min(100);
@@ -752,7 +760,9 @@ pub(super) fn publish_power_telemetry(
     let ac_adapters = words[4] & 0xFF;
     let batteries = (words[4] >> 8) & 0xFF;
     let thermal_zones = (words[4] >> 16) & 0xFF;
+    let aml_objects = (words[4] >> 32) & 0xFFFF;
     let pm1a_port = words[5] & 0xFFFF;
+    let s3_slp_typa = (words[5] >> 48) & 0xFF;
     let temp_source = if temp_hw_dts {
         "cpu-dts"
     } else {
@@ -796,6 +806,15 @@ pub(super) fn publish_power_telemetry(
                 Value::Str(String::from(pm_profile)),
             ),
             (String::from("has_s5"), Value::Bool(has_s5)),
+            (String::from("has_s3"), Value::Bool(has_s3)),
+            (String::from("s3_slp_typa"), Value::U64(s3_slp_typa)),
+            (String::from("hwp_supported"), Value::Bool(hwp_supported)),
+            (String::from("aml_parsed"), Value::Bool(aml_parsed)),
+            (String::from("aml_objects"), Value::U64(aml_objects)),
+            (
+                String::from("power_mode"),
+                Value::Str(String::from(power_mode)),
+            ),
             (String::from("has_reset"), Value::Bool(has_reset)),
             (String::from("has_ec"), Value::Bool(has_ec)),
             (String::from("pm1a_port"), Value::U64(pm1a_port)),
@@ -803,6 +822,67 @@ pub(super) fn publish_power_telemetry(
             (String::from("batteries"), Value::U64(batteries)),
             (String::from("thermal_zones"), Value::U64(thermal_zones)),
             (String::from("nic_driver"), Value::Str(String::from(nic))),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
+    if force {
+        publish_tpm_telemetry(rbus);
+    }
+}
+
+fn publish_tpm_telemetry(rbus: &mut RBusStack) {
+    let Ok(words) = runtime::control([abi::TPM_INFO, 0, 0, 0, 0, 0, 0, 0]) else {
+        return;
+    };
+    let flags = words[0];
+    let acpi_present = (flags & (1 << 0)) != 0;
+    let hw_present = (flags & (1 << 1)) != 0;
+    let is_crb = (flags & (1 << 2)) != 0;
+    let is_tis = (flags & (1 << 3)) != 0;
+    let startup_ok = (flags & (1 << 4)) != 0;
+    let pcr0_hw = (flags & (1 << 5)) != 0;
+    let rng_ok = (flags & (1 << 6)) != 0;
+    let start_method = words[1] & 0xFFFF;
+    let vendor_id = (words[1] >> 16) & 0xFFFF;
+    let device_id = (words[1] >> 32) & 0xFFFF;
+    let control_area_addr = words[2];
+    let interface = if is_crb {
+        "crb"
+    } else if is_tis {
+        "tis"
+    } else {
+        "none"
+    };
+    let mut pcr0_hex = String::with_capacity(64);
+    for word in &words[3..7] {
+        for byte in word.to_le_bytes() {
+            let _ = core::fmt::Write::write_fmt(&mut pcr0_hex, format_args!("{byte:02x}"));
+        }
+    }
+    let _ = rbus.client.call(&CallRequest {
+        service: String::from("sys"),
+        action: String::from("set_tpm_info"),
+        resource: String::from("service:sys"),
+        args: vec![
+            (String::from("acpi_present"), Value::Bool(acpi_present)),
+            (String::from("hw_present"), Value::Bool(hw_present)),
+            (
+                String::from("interface"),
+                Value::Str(String::from(interface)),
+            ),
+            (String::from("start_method"), Value::U64(start_method)),
+            (String::from("vendor_id"), Value::U64(vendor_id)),
+            (String::from("device_id"), Value::U64(device_id)),
+            (
+                String::from("control_area_addr"),
+                Value::U64(control_area_addr),
+            ),
+            (String::from("startup_ok"), Value::Bool(startup_ok)),
+            (String::from("pcr0_hw"), Value::Bool(pcr0_hw)),
+            (String::from("rng_ok"), Value::Bool(rng_ok)),
+            (String::from("pcr0_hex"), Value::Str(pcr0_hex)),
         ],
         expected_version: None,
         idempotency_key: None,

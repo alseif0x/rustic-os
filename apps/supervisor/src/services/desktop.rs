@@ -330,6 +330,20 @@ pub(super) fn poll_sys_control(
             return Some(ShutdownAction::PowerOff);
         }
     }
+    if let Some(mode_str) = resp.payload.get("power_mode").and_then(Value::as_str)
+        && !mode_str.is_empty()
+    {
+        let mode_code = match mode_str {
+            "powersave" => Some(1u64),
+            "performance" => Some(2u64),
+            "balanced" => Some(0u64),
+            _ => None,
+        };
+        if let Some(code) = mode_code {
+            let _ = runtime::control([abi::POWER_CONTROL, 1, code, 0, 0, 0, 0, 0]);
+            publish_power_telemetry(rbus, desktop_session, true);
+        }
+    }
     if let Some(sess_ev) = resp.payload.get("session_event").and_then(Value::as_str) {
         if sess_ev == "login_ok" {
             desktop_session.login_gui_pid = None;

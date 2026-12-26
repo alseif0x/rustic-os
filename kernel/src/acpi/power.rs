@@ -3,8 +3,8 @@
 //! `FADT` PM profile) and `POWER_INFO` ABI word packing (`#![forbid(unsafe_code)]`).
 
 use super::{
-    AcpiError, EcBatteryMap, EcLiveSnapshot, GenericAddress, SDT_HEADER_LEN,
-    scan_aml_ec_battery_map, validate_sdt,
+    AcpiError, AmlNamespace, EcBatteryMap, EcLiveSnapshot, GenericAddress, S5SleepType,
+    SDT_HEADER_LEN, parse_aml_s3, parse_aml_s5, scan_aml_ec_battery_map, validate_sdt,
 };
 
 /// Minimum length of an ACPI `ECDT` (Embedded Controller Boot Resources Table).
@@ -22,6 +22,23 @@ pub const POWER_FLAG_BATTERY_CHARGING: u64 = 1 << 7;
 pub const POWER_FLAG_BATTERY_DISCHARGING: u64 = 1 << 8;
 pub const POWER_FLAG_EC_LIVE: u64 = 1 << 9;
 pub const POWER_FLAG_HAS_BACKLIGHT: u64 = 1 << 10;
+pub const POWER_FLAG_HAS_S3: u64 = 1 << 11;
+pub const POWER_FLAG_HWP_SUPPORTED: u64 = 1 << 12;
+pub const POWER_FLAG_AML_PARSED: u64 = 1 << 13;
+
+/// Active CPU power/performance scaling mode constants encoded in `POWER_INFO` flags bits `16..18`.
+pub const POWER_MODE_BALANCED: u8 = 0;
+pub const POWER_MODE_POWERSAVE: u8 = 1;
+pub const POWER_MODE_PERFORMANCE: u8 = 2;
+
+/// Human-readable label for a RusticOS CPU power scaling mode.
+pub const fn power_mode_name(mode: u8) -> &'static str {
+    match mode {
+        POWER_MODE_POWERSAVE => "powersave",
+        POWER_MODE_PERFORMANCE => "performance",
+        _ => "balanced",
+    }
+}
 
 /// Nominal thermal baseline in tenths of °C (`38.0°C`) when hardware CPU DTS is unavailable
 /// (e.g. virtualized QEMU guests without `CPUID.06H.EAX[0]`).
@@ -72,7 +89,7 @@ pub fn parse_ecdt(bytes: &[u8]) -> Result<EcdtInfo, AcpiError> {
     })
 }
 
-/// Power and thermal device counts discovered by scanning `DSDT`/`SSDT` AML streams.
+/// Power and thermal device counts discovered by parsing/scanning `DSDT`/`SSDT` AML streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AmlPowerSummary {
     pub ac_adapters: u8,
@@ -80,6 +97,9 @@ pub struct AmlPowerSummary {
     pub thermal_zones: u8,
     pub embedded_controllers: u8,
     pub ec_map: EcBatteryMap,
+    pub aml_objects: u16,
+    pub s5: Option<S5SleepType>,
+    pub s3: Option<S5SleepType>,
 }
 
 impl AmlPowerSummary {
@@ -91,6 +111,13 @@ impl AmlPowerSummary {
             .embedded_controllers
             .saturating_add(other.embedded_controllers);
         self.ec_map.merge(other.ec_map);
+        self.aml_objects = self.aml_objects.saturating_add(other.aml_objects);
+        if self.s5.is_none() {
+            self.s5 = other.s5;
+        }
+        if self.s3.is_none() {
+            self.s3 = other.s3;
+        }
     }
 }
 
@@ -104,12 +131,31 @@ pub fn scan_sdt_power_devices(bytes: &[u8]) -> Result<AmlPowerSummary, AcpiError
     Ok(scan_aml_power_devices(aml))
 }
 
-/// Scans an AML bytecode stream for standard ACPI power/thermal hardware identifiers:
+/// Parses an AML bytecode stream via [`AmlNamespace`] and merges with the legacy byte scanner
+/// so both structured DSDT/SSDT trees and minimal synthetic fragments are discovered cleanly:
 /// - `ACPI0003` (AC Adapter)
 /// - `PNP0C0A` / EISAID `0x0A0CD041` (Control Method Battery)
 /// - `PNP0C09` / EISAID `0x090CD041` (Embedded Controller)
 /// - `ExtOpPrefix 0x5B` + `ThermalZoneOp 0x85` followed by a valid `PkgLength`
+/// - `_S5_` / `_S3_` sleep states and EC `Field` battery/AC/backlight map
 pub fn scan_aml_power_devices(aml: &[u8]) -> AmlPowerSummary {
+    let mut parsed = AmlNamespace::parse_aml(aml).summarize_power_devices();
+    let legacy = scan_aml_power_devices_legacy(aml);
+    parsed.ac_adapters = parsed.ac_adapters.max(legacy.ac_adapters);
+    parsed.batteries = parsed.batteries.max(legacy.batteries);
+    parsed.thermal_zones = parsed.thermal_zones.max(legacy.thermal_zones);
+    parsed.embedded_controllers = parsed.embedded_controllers.max(legacy.embedded_controllers);
+    parsed.ec_map.merge(legacy.ec_map);
+    if parsed.s5.is_none() {
+        parsed.s5 = parse_aml_s5(aml).ok();
+    }
+    if parsed.s3.is_none() {
+        parsed.s3 = parse_aml_s3(aml).ok();
+    }
+    parsed
+}
+
+fn scan_aml_power_devices_legacy(aml: &[u8]) -> AmlPowerSummary {
     let mut out = AmlPowerSummary::default();
     let mut i = 0usize;
     while i < aml.len() {
@@ -197,6 +243,11 @@ pub struct AcpiPlatformTelemetry {
     pub ec_cmd_port: u16,
     pub ec_data_port: u16,
     pub ec_map: EcBatteryMap,
+    pub has_s3: bool,
+    pub s3_slp_typa: u8,
+    pub aml_objects: u16,
+    pub hwp_supported: bool,
+    pub power_mode: u8,
 }
 
 impl AcpiPlatformTelemetry {
@@ -290,13 +341,25 @@ impl AcpiPlatformTelemetry {
         if has_backlight {
             flags |= POWER_FLAG_HAS_BACKLIGHT;
         }
+        if self.has_s3 {
+            flags |= POWER_FLAG_HAS_S3;
+        }
+        if self.hwp_supported {
+            flags |= POWER_FLAG_HWP_SUPPORTED;
+        }
+        if self.aml_objects > 0 {
+            flags |= POWER_FLAG_AML_PARSED;
+        }
+        flags |= ((self.power_mode as u64) & 0x3) << 16;
         let counts = (self.ac_adapters as u64)
             | ((self.batteries as u64) << 8)
             | ((self.thermal_zones as u64) << 16)
-            | ((self.embedded_controllers as u64) << 24);
+            | ((self.embedded_controllers as u64) << 24)
+            | ((self.aml_objects as u64) << 32);
         let ports = (self.pm1a_cnt_blk as u64)
             | ((self.ec_cmd_port as u64) << 16)
-            | ((self.ec_data_port as u64) << 32);
+            | ((self.ec_data_port as u64) << 32)
+            | ((self.s3_slp_typa as u64) << 48);
         [
             flags,
             battery_pct,
@@ -389,6 +452,7 @@ mod tests {
             ec_cmd_port: 0x66,
             ec_data_port: 0x62,
             ec_map: summary.ec_map,
+            ..Default::default()
         };
         let words = telemetry.pack_abi_words(435, true, 100);
         assert_ne!(words[0] & POWER_FLAG_AC_ONLINE, 0);
@@ -431,5 +495,44 @@ mod tests {
         assert_ne!(ec_words[0] & POWER_FLAG_HAS_BACKLIGHT, 0);
         assert_eq!(ec_words[1], 63);
         assert_eq!(ec_words[7], 70);
+    }
+
+    #[test]
+    fn packs_s3_hwp_aml_and_power_mode_abi_words() {
+        let mut dsdt = vec![0u8; SDT_HEADER_LEN];
+        dsdt[0..4].copy_from_slice(b"DSDT");
+        dsdt.extend_from_slice(&[
+            0x08, 0x5C, b'_', b'S', b'3', b'_', 0x12, 0x06, 0x04, 0x01, 0x01, 0x00, 0x00,
+        ]);
+        dsdt.extend_from_slice(&[
+            0x08, 0x5C, b'_', b'S', b'5', b'_', 0x12, 0x07, 0x04, 0x0A, 0x05, 0x00, 0x00, 0x00,
+        ]);
+        let dsdt = finalize_sdt(dsdt);
+        let summary = scan_sdt_power_devices(&dsdt).unwrap();
+        assert_eq!(summary.aml_objects, 2);
+        assert_eq!(summary.s3.unwrap().slp_typa, 1);
+        assert_eq!(summary.s5.unwrap().slp_typa, 5);
+
+        let telemetry = AcpiPlatformTelemetry {
+            fadt_present: true,
+            pm1a_cnt_blk: 0x0604,
+            has_s5: true,
+            has_s3: true,
+            s3_slp_typa: 1,
+            aml_objects: 42,
+            hwp_supported: true,
+            power_mode: POWER_MODE_PERFORMANCE,
+            ..Default::default()
+        };
+        let words = telemetry.pack_abi_words(400, false, 100);
+        assert_ne!(words[0] & POWER_FLAG_HAS_S3, 0);
+        assert_ne!(words[0] & POWER_FLAG_HWP_SUPPORTED, 0);
+        assert_ne!(words[0] & POWER_FLAG_AML_PARSED, 0);
+        assert_eq!((words[0] >> 16) & 0x3, u64::from(POWER_MODE_PERFORMANCE));
+        assert_eq!((words[4] >> 32) & 0xFFFF, 42);
+        assert_eq!((words[5] >> 48) & 0xFF, 1);
+        assert_eq!(power_mode_name(POWER_MODE_BALANCED), "balanced");
+        assert_eq!(power_mode_name(POWER_MODE_POWERSAVE), "powersave");
+        assert_eq!(power_mode_name(POWER_MODE_PERFORMANCE), "performance");
     }
 }

@@ -262,6 +262,7 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
     let mut dmar = None;
     let mut ivrs = None;
     let mut ecdt = None;
+    let mut tpm2 = None;
     let mut aml_power = acpi::AmlPowerSummary::default();
     for addr in sdt_addresses {
         if addr == 0 {
@@ -303,6 +304,12 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
             && let Ok(parsed) = acpi::parse_ecdt(&table)
         {
             ecdt = Some(parsed);
+        } else if header.signature == *b"TPM2"
+            && tpm2.is_none()
+            && let Ok(table) = read_acpi_table(memory, addr)
+            && let Ok(parsed) = acpi::parse_tpm2(&table)
+        {
+            tpm2 = Some(parsed);
         } else if header.signature == *b"SSDT"
             && let Ok(table) = read_acpi_table(memory, addr)
             && let Ok(found) = acpi::scan_sdt_power_devices(&table)
@@ -313,21 +320,37 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
 
     if let Some(parsed_fadt) = fadt {
         let mut s5 = None;
+        let mut s3 = None;
         if parsed_fadt.dsdt_addr != 0
             && let Ok(dsdt) = read_acpi_table(memory, parsed_fadt.dsdt_addr)
         {
-            s5 = acpi::parse_dsdt_s5(&dsdt).ok();
             if let Ok(found) = acpi::scan_sdt_power_devices(&dsdt) {
+                if found.s5.is_some() {
+                    s5 = found.s5;
+                }
+                if found.s3.is_some() {
+                    s3 = found.s3;
+                }
                 aml_power.merge(found);
             }
+            if s5.is_none() {
+                s5 = acpi::parse_dsdt_s5(&dsdt).ok();
+            }
+            if s3.is_none() {
+                s3 = acpi::parse_dsdt_s3(&dsdt).ok();
+            }
         }
-        let power_info = acpi::AcpiPowerInfo::from_fadt(parsed_fadt, s5);
+        let s5 = s5.or(aml_power.s5);
+        let s3 = s3.or(aml_power.s3);
+        let power_info = acpi::AcpiPowerInfo::with_sleep_states(parsed_fadt, s5, s3);
         arch::power::initialize(power_info);
         arch::power::initialize_telemetry(acpi::AcpiPlatformTelemetry {
             fadt_present: true,
             pm_profile: parsed_fadt.preferred_pm_profile,
             pm1a_cnt_blk: parsed_fadt.pm1a_cnt_blk,
             has_s5: power_info.pm1a_s5_command().is_some(),
+            has_s3: power_info.pm1a_s3_command().is_some(),
+            s3_slp_typa: s3.map_or(0, |v| v.slp_typa),
             has_reset: power_info.reset_io_port.is_some(),
             ac_adapters: aml_power.ac_adapters,
             batteries: aml_power.batteries,
@@ -336,8 +359,15 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
             ec_cmd_port: ecdt.map_or(0, |e| e.cmd_port),
             ec_data_port: ecdt.map_or(0, |e| e.data_port),
             ec_map: aml_power.ec_map,
+            aml_objects: aml_power.aml_objects,
+            hwp_supported: arch::power::hwp_supported(),
+            power_mode: acpi::POWER_MODE_BALANCED,
         });
     }
+
+    let boot_seed =
+        rsdp.rsdt_addr ^ rsdp.xsdt_addr.unwrap_or(0) ^ (u64::from(aml_power.aml_objects) << 32);
+    arch::tpm2::initialize(memory, tpm2, boot_seed);
 
     if let Some(parsed_dmar) = dmar {
         let _ = arch::iommu::initialize(memory, &parsed_dmar);
@@ -383,13 +413,17 @@ fn verify_platform(memory: &mut Memory) {
     );
 
     let (acpi_pm1a, acpi_s5, acpi_reset) = arch::power::status();
+    let (acpi_s3, _, _, _) = arch::power::s3_status();
+    let aml_objs = arch::power::aml_object_count();
+    let hwp_sup = arch::power::hwp_supported();
+    let tpm_st = arch::tpm2::status();
     let cpu_hardening = arch::memory::hardening_status();
     let fpu_caps = arch::fpu::caps();
     let phys_gib = memory.address_limit_bytes().div_ceil(1 << 30);
     if let Some(mut serial) = Serial::take() {
         let _ = writeln!(
             serial,
-            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 x2apic={} ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_reset={} iommu_units={} iommu_te={} smep={} smap={} umip={} xsave={} avx={} phys_gib={} vtd_units={} ivrs={}",
+            "RUSTIC SMP verified={} cpus={} online={} bsp_apic={} lapic=1 x2apic={} ioapic=1 madt_cpus={} mcfg={} pci_devices={} tsc_khz={} ipi_acks={} tlb_shootdowns={} acpi_pm1a={} acpi_s5={} acpi_s3={} acpi_reset={} aml_objs={} hwp={} tpm={} iommu_units={} iommu_te={} smep={} smap={} umip={} xsave={} avx={} phys_gib={} vtd_units={} ivrs={}",
             u8::from(smp_report.verified),
             smp_report.total_cpus,
             smp_report.online,
@@ -403,7 +437,11 @@ fn verify_platform(memory: &mut Memory) {
             smp_report.tlb_shootdowns,
             acpi_pm1a,
             u8::from(acpi_s5),
+            u8::from(acpi_s3),
             u8::from(acpi_reset),
+            aml_objs,
+            u8::from(hwp_sup),
+            u8::from(tpm_st.hw_present),
             iommu_status.units,
             u8::from(iommu_status.enabled),
             u8::from(cpu_hardening.smep),
