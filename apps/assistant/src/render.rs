@@ -227,7 +227,7 @@ fn render_action_strip(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnaps
     sb.fill_rect(0, strip_y, w, 34, pal.bg_sidebar);
     sb.divider(pal, 0, strip_y + 33, w);
 
-    let apply_w = if w < 440 { 104u64 } else { 124u64 };
+    let apply_w = if w < 440 { 116u64 } else { 138u64 };
     let insp_w = if w < 440 { 76u64 } else { 90u64 };
     sb.button(
         NODE_APPLY_APPROVED,

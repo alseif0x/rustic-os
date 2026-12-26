@@ -148,14 +148,32 @@ impl<S: BlitSink> CompositorService<S> {
                 }
                 self.desktop.set_shell_overlay(kind);
             }
-            SHELL_CTRL_SET_TILING if arg2 == 0 => match arg1 {
-                0 => self.desktop.set_workspace_tiling(false),
-                1 => self.desktop.set_workspace_tiling(true),
-                2 => {
-                    let _ = self.desktop.toggle_workspace_tiling();
+            SHELL_CTRL_SET_TILING if arg2 == 0 => {
+                let before: alloc::vec::Vec<_> = self
+                    .desktop
+                    .list_windows()
+                    .into_iter()
+                    .map(|w| (w.id, w.bounds))
+                    .collect();
+                match arg1 {
+                    0 => self.desktop.set_workspace_tiling(false),
+                    1 => self.desktop.set_workspace_tiling(true),
+                    2 => {
+                        let _ = self.desktop.toggle_workspace_tiling();
+                    }
+                    _ => return Reply::error(UI_STATUS_INVALID),
                 }
-                _ => return Reply::error(UI_STATUS_INVALID),
-            },
+                let after = self.desktop.list_windows();
+                for w in after {
+                    let changed = before
+                        .iter()
+                        .find(|&&(id, _)| id == w.id)
+                        .is_none_or(|&(_, b)| b != w.bounds);
+                    if changed {
+                        self.push_window_resize_event(w.id);
+                    }
+                }
+            }
             SHELL_CTRL_SET_PERF_HUD if arg1 <= 1 && arg2 == 0 => {
                 self.desktop.set_perf_hud_enabled(arg1 == 1);
             }
@@ -179,6 +197,15 @@ impl<S: BlitSink> CompositorService<S> {
         if mask != 0 {
             self.desktop.set_shell_config_packed(packed);
             self.shell_cfg_packed = self.desktop.shell_config().pack_u64();
+            let wids: alloc::vec::Vec<_> = self
+                .desktop
+                .list_windows()
+                .into_iter()
+                .map(|w| w.id)
+                .collect();
+            for wid in wids {
+                self.push_window_resize_event(wid);
+            }
             self.render_and_blit();
         } else {
             self.shell_cfg_packed = self.desktop.shell_config().pack_u64();

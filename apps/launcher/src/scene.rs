@@ -231,7 +231,7 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         sb.icon(row_x + 10, ry + 8, 18, ico, icon_fg);
 
         let (right_lbl, right_tone) = result_shortcut_or_badge(item);
-        let badge_w = ((right_lbl.len() as u64) * 7 + 16).clamp(42, 86);
+        let badge_w = ((right_lbl.len() as u64) * 8 + 18).clamp(46, 100);
         let badge_x = row_x + row_w.saturating_sub(badge_w + 8);
         sb.badge(right_lbl, right_tone, badge_x, ry + 7, badge_w, 20, &pal);
 

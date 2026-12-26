@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
     DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, Keymap, PixelFormat, Rect,
-    SemanticTree, Surface, UiError, WindowChrome, WindowId, decode_evdev, scaled_px_size,
+    SemanticTree, Surface, UiError, WindowId, decode_evdev, scaled_px_size,
 };
 
 use crate::wire::{
@@ -204,9 +204,10 @@ impl<S: BlitSink> CompositorService<S> {
                     }
                     self.launch_queue.push_back(app);
                 }
-                DesktopOutcome::WindowMoved { .. }
-                | DesktopOutcome::WindowResized { .. }
-                | DesktopOutcome::WindowActivated(_) => {}
+                DesktopOutcome::WindowResized { id, .. } => {
+                    self.push_window_resize_event(id);
+                }
+                DesktopOutcome::WindowMoved { .. } | DesktopOutcome::WindowActivated(_) => {}
             }
         }
     }
@@ -902,7 +903,8 @@ impl<S: BlitSink> CompositorService<S> {
 
         let mut replaced_chars: u64 = 0;
         if !cmds.is_empty() {
-            let mut surface = Surface::new(client_rect.w, client_rect.h, Color::WHITE);
+            let bg = self.desktop.shell_palette().window_bg;
+            let mut surface = Surface::new(client_rect.w, client_rect.h, bg);
             for cmd in cmds {
                 match cmd {
                     SceneCmd::FillRect { x, y, w, h, color } => {
@@ -1232,20 +1234,33 @@ impl<S: BlitSink> CompositorService<S> {
         Reply::error(UI_STATUS_NOT_FOUND)
     }
 
+    pub(super) fn push_window_resize_event(&mut self, window_id: WindowId) {
+        let Some(client) = self.desktop.window(window_id).map(|w| w.client_rect()) else {
+            return;
+        };
+        let q = self.events.entry(window_id).or_default();
+        let arg = format!("{}x{}", client.w, client.h);
+        if let Some(last) = q.back_mut()
+            && last.action == "resize"
+        {
+            last.arg = arg;
+            return;
+        }
+        if q.len() >= MAX_EVENTS_PER_WINDOW {
+            let _ = q.pop_front();
+        }
+        q.push_back(ActionEvent {
+            window_id,
+            node_id: 0,
+            action: String::from("resize"),
+            arg,
+        });
+    }
+
     fn handle_resize_window(&mut self, window_id: WindowId, w: u32, h: u32) -> Reply {
         match self.desktop.resize_window(window_id, w, h) {
             Ok(bounds) => {
-                let client = WindowChrome::client_rect(bounds);
-                let q = self.events.entry(window_id).or_default();
-                if q.len() >= MAX_EVENTS_PER_WINDOW {
-                    let _ = q.pop_front();
-                }
-                q.push_back(ActionEvent {
-                    window_id,
-                    node_id: 0,
-                    action: String::from("resize"),
-                    arg: format!("{}x{}", client.w, client.h),
-                });
+                self.push_window_resize_event(window_id);
                 self.render_and_blit();
                 Reply::resized(bounds.w, bounds.h)
             }

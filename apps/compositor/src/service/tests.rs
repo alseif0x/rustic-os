@@ -4,6 +4,7 @@
 use super::*;
 use crate::wire::{UI_STATUS_OK, decode_action_payload, encode_action_payload, encode_scene};
 use alloc::vec;
+use rustic_ui::WindowChrome;
 use rustic_ui::{Role, SemanticNode};
 
 struct MockGopSink {

@@ -27,8 +27,8 @@ pub(super) struct SettingsLayout {
 
 impl SettingsLayout {
     pub(super) fn compute(w: u64, h: u64) -> Self {
-        let cw = w.saturating_sub(4).max(596);
-        let ch = h.saturating_sub(28).max(520);
+        let cw = w.saturating_sub(4).max(460);
+        let ch = h.saturating_sub(28).max(460);
         let sidebar_w = if cw >= 680 { 188 } else { 118 };
         let main_x = sidebar_w + 10;
         let main_w = cw.saturating_sub(main_x + 12);
