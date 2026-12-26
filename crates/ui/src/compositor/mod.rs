@@ -3,12 +3,16 @@
 //! and strictly bounded authorized visual capture (`ADR-0006`, `R09`).
 
 mod a11y;
+pub mod chrome;
 pub mod damage_render;
 mod input;
 mod render;
+pub mod shell_theme;
 mod types;
 
 pub use a11y::*;
+pub use chrome::*;
+pub use shell_theme::*;
 pub use types::*;
 
 use alloc::string::String;
