@@ -607,6 +607,10 @@ fn execute_stage(
             Ok(false)
         }
         "agent" => {
+            if crate::agent_cmds::is_agent_session_subcommand(args) {
+                crate::agent_cmds::cmd_agent_session(args, rbus, out)?;
+                return Ok(false);
+            }
             if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
                 return Err(String::from(
                     "agent: pipelines and redirections are not supported",

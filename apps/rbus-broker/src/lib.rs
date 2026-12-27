@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+pub mod agent_schema;
+pub mod agent_session_ops;
 pub mod ai_ops;
 pub mod app_firewall;
 pub mod archive_ops;

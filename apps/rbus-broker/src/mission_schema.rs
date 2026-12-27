@@ -311,6 +311,10 @@ pub(crate) fn mission_summary_fields(
             Value::Str(m.display_branch()),
         ),
         (String::from("subject_pid"), Value::U64(m.owner_pid)),
+        (
+            String::from("session_id"),
+            m.session_id.map_or(Value::Null, Value::U64),
+        ),
         (String::from("scope"), Value::Str(m.scope.clone())),
         (
             String::from("state"),

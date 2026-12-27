@@ -400,10 +400,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let title = sanitize_mission_name(&format!("wf:{name}"))
             .unwrap_or_else(|_| String::from("workflow"));
         let max_steps = (steps.len() as u64).max(1);
+        let caller_sid = self.active_agent_session_id(caller.subject);
         let mission = self.open_persistent_mission(
             OpenMissionSpec {
                 name: title,
                 owner: caller.subject,
+                session_id: caller_sid,
                 scope: scope.clone(),
                 max_steps,
                 expires_tick: None,

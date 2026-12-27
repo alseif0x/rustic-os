@@ -256,26 +256,60 @@ impl MissionRegistry {
             })
     }
 
-    /// Finds an active `Open` mission owned by `owner` matching `name` and `scope`.
+    /// Finds the most recent mission matching `raw` owned by `(owner, session_id)`, falling
+    /// back to any mission matching `raw` so callers attempting cross-session access hit
+    /// explicit ownership denial instead of silent lookup confusion.
+    pub fn find_by_name_for_session(
+        &self,
+        raw: &str,
+        owner: SubjectId,
+        session_id: Option<u64>,
+    ) -> Option<&MissionRecord> {
+        if let Some(id) = parse_mission_alias_id(raw) {
+            return self.get(id);
+        }
+        self.missions
+            .iter()
+            .rev()
+            .find(|m| {
+                m.name == raw
+                    && m.state.is_active()
+                    && m.owner() == owner
+                    && m.session_id == session_id
+            })
+            .or_else(|| {
+                self.missions
+                    .iter()
+                    .rev()
+                    .find(|m| m.name == raw && m.owner() == owner && m.session_id == session_id)
+            })
+            .or_else(|| self.find_by_name(raw, None))
+    }
+
+    /// Finds an active `Open` mission owned by `(owner, session_id)` matching `name` and `scope`.
     pub fn find_open_by_name_and_scope(
         &self,
         name: &str,
         owner: SubjectId,
+        session_id: Option<u64>,
         scope: &str,
     ) -> Option<&MissionRecord> {
         self.missions.iter().rev().find(|m| {
             m.name == name
                 && m.owner() == owner
+                && m.session_id == session_id
                 && m.scope == scope
                 && matches!(m.state, MissionState::Open)
         })
     }
 
-    /// Resolves a mission targeted by `mission_id`, `name`, or legacy `branch` argument.
-    pub fn resolve_request_target(
+    /// Resolves a mission targeted by `mission_id`, `name`, or legacy `branch` argument,
+    /// preferring missions belonging to `(caller, caller_session_id)` for non-admin callers.
+    pub fn resolve_request_target_for_session(
         &self,
         req: &CallRequest,
         caller: SubjectId,
+        caller_session_id: Option<u64>,
         is_admin: bool,
     ) -> Option<&MissionRecord> {
         if let Some(id) = req
@@ -285,22 +319,30 @@ impl MissionRegistry {
         {
             return self.get(id);
         }
-        let owner_filter = (!is_admin).then_some(caller);
-        if let Some(name) = req
+        let target_name = req
             .arg("name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-        {
-            return self.find_by_name(name, owner_filter);
+            .or_else(|| {
+                req.arg("branch")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })?;
+        if is_admin {
+            self.find_by_name(target_name, None)
+        } else {
+            self.find_by_name_for_session(target_name, caller, caller_session_id)
         }
-        if let Some(branch) = req
-            .arg("branch")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            return self.find_by_name(branch, owner_filter);
-        }
-        None
+    }
+
+    /// Resolves a mission targeted by `mission_id`, `name`, or legacy `branch` argument.
+    pub fn resolve_request_target(
+        &self,
+        req: &CallRequest,
+        caller: SubjectId,
+        is_admin: bool,
+    ) -> Option<&MissionRecord> {
+        self.resolve_request_target_for_session(req, caller, None, is_admin)
     }
 
     pub fn all(&self) -> &[MissionRecord] {
@@ -324,6 +366,7 @@ impl MissionRegistry {
         &self,
         id: MissionId,
         caller: SubjectId,
+        caller_session_id: Option<u64>,
         is_admin: bool,
         tick: u64,
     ) -> Result<&MissionRecord, (RBusError, &'static str)> {
@@ -335,6 +378,9 @@ impl MissionRegistry {
         }
         if !is_admin && mission.owner() != caller {
             return Err((RBusError::Denied, "mission_subject_mismatch"));
+        }
+        if !is_admin && mission.session_id != caller_session_id {
+            return Err((RBusError::Denied, "mission_session_mismatch"));
         }
         if mission.is_expired(tick) {
             return Err((RBusError::Expired, "mission_expired"));

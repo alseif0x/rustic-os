@@ -154,17 +154,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
         caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
+        let caller_sid = self.active_agent_session_id(caller.subject);
         let mission = self
             .missions
-            .resolve_request_target(req, caller.subject, caller.is_admin)
+            .resolve_request_target_for_session(req, caller.subject, caller_sid, caller.is_admin)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "mission_not_found"))?
             .clone();
-        if !caller.is_admin && mission.owner() != caller.subject {
-            return Err(ExecFailure::with_detail(
-                RBusError::Denied,
-                "mission_subject_mismatch",
-            ));
-        }
+        self.check_mission_ownership(caller, &mission)?;
 
         let changes = match self.fs.branch_changes(mission.branch_id) {
             Ok(list) => list,

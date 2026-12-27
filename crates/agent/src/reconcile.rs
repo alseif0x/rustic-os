@@ -347,6 +347,7 @@ mod tests {
             name: format!("m-{id}"),
             scope: String::from("/work"),
             owner: SubjectId::new(1, 20 + id),
+            session_id: None,
             created_tick: 10,
             expires_tick: None,
             max_steps: 16,
