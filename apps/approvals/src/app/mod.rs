@@ -22,6 +22,9 @@ mod render_work;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_mock;
+mod trusted;
 
 use alloc::format;
 use alloc::string::String;
@@ -74,6 +77,7 @@ pub(super) const NODE_MISSION_RESUME_ACTIVE: u64 = 205;
 pub(super) const NODE_MISSION_SEND_CHANGES: u64 = 206;
 pub(super) const NODE_FEEDBACK_CANCEL: u64 = 207;
 pub(super) const NODE_FEEDBACK_INPUT: u64 = 208;
+pub(super) const NODE_MISSION_SUBMIT_ACTIVE: u64 = 209;
 pub(super) const NODE_FEEDBACK_PRESET_BASE: u64 = 210;
 pub(super) const NODE_DIFF_PREV_FILE: u64 = 220;
 pub(super) const NODE_DIFF_NEXT_FILE: u64 = 221;
@@ -100,6 +104,9 @@ pub(super) const NODE_APPROVAL_NEXT: u64 = 401;
 pub(super) const NODE_APPROVAL_APPROVE_ONCE: u64 = 402;
 pub(super) const NODE_APPROVAL_APPROVE_MISSION: u64 = 403;
 pub(super) const NODE_APPROVAL_DENY: u64 = 404;
+pub(super) const NODE_APPROVAL_CONTENT_UP: u64 = 405;
+pub(super) const NODE_APPROVAL_CONTENT_DOWN: u64 = 406;
+pub(super) const NODE_APPROVAL_CONTENT_LABEL: u64 = 407;
 pub(super) const NODE_PERM_SUB_GRANTS: u64 = 410;
 pub(super) const NODE_PERM_SUB_POLICY: u64 = 411;
 pub(super) const NODE_PERM_SUB_FIREWALL: u64 = 412;
@@ -255,7 +262,14 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
     let mut events_handled = 0usize;
     let mut idle_polls = 0usize;
     loop {
+        if state.has_pending_trusted_prompt()
+            && state.poll_trusted_prompt(bus)
+            && push_scene(window_id, &state, bus).is_err()
+        {
+            break;
+        }
         if config.max_events > 0 && events_handled >= config.max_events {
+            state.dismiss_pending_trusted_prompt(bus);
             close_window(window_id, bus);
             break;
         }
@@ -264,9 +278,11 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             vec![(String::from("window_id"), Value::U64(window_id))],
         );
         let Ok(poll_resp) = bus.call(&poll_req) else {
+            state.dismiss_pending_trusted_prompt(bus);
             break;
         };
         if poll_resp.status.is_err() {
+            state.dismiss_pending_trusted_prompt(bus);
             close_window(window_id, bus);
             break;
         }
@@ -277,7 +293,8 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             .unwrap_or(false);
         if !has_event {
             idle_polls += 1;
-            if idle_polls.is_multiple_of(15)
+            if !state.has_pending_trusted_prompt()
+                && idle_polls.is_multiple_of(15)
                 && refresh_on_idle(&mut state, bus)
                 && push_scene(window_id, &state, bus).is_err()
             {
@@ -308,6 +325,7 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
 
         match action {
             "close" => {
+                state.dismiss_pending_trusted_prompt(bus);
                 close_window(window_id, bus);
                 break;
             }
@@ -374,6 +392,10 @@ fn refresh_on_idle(state: &mut GuardState, bus: &mut impl GuardBus) -> bool {
     let prev_sessions = state.sessions.clone();
     let prev_items = state.items.clone();
     let prev_missions = state.missions.clone();
+    let prev_diff_key = state
+        .active_diff
+        .as_ref()
+        .map(|d| (d.mission_id, d.state.clone(), d.review_digest.clone()));
     let prev_orphans = state.orphans.clone();
     let prev_runs = state.runs.clone();
     let prev_policy = state.policy_status.clone();
@@ -383,10 +405,15 @@ fn refresh_on_idle(state: &mut GuardState, bus: &mut impl GuardBus) -> bool {
     let prev_fw = state.fw_rows.clone();
     let theme_changed = state.sync_theme(bus);
     state.refresh(bus);
+    let next_diff_key = state
+        .active_diff
+        .as_ref()
+        .map(|d| (d.mission_id, d.state.clone(), d.review_digest.clone()));
     theme_changed
         || state.sessions != prev_sessions
         || state.items != prev_items
         || state.missions != prev_missions
+        || next_diff_key != prev_diff_key
         || state.orphans != prev_orphans
         || state.runs != prev_runs
         || state.policy_status != prev_policy
@@ -404,6 +431,7 @@ pub(super) fn is_privileged_decision_node(node_id: u64) -> bool {
         NODE_SESSION_PAUSE
             | NODE_SESSION_STOP
             | NODE_MISSION_MERGE_ACTIVE
+            | NODE_MISSION_SUBMIT_ACTIVE
             | NODE_MISSION_REQUEST_CHANGES
             | NODE_MISSION_REFRESH_ACTIVE
             | NODE_MISSION_UNDO_ACTIVE
@@ -438,7 +466,8 @@ fn handle_scroll(state: &mut GuardState, arg: &str) {
     match state.tab {
         AgentsTab::Changes => state.scroll_diff(step),
         AgentsTab::Runs => state.scroll_run_output(step),
-        AgentsTab::Permissions | AgentsTab::History => {}
+        AgentsTab::Permissions => state.scroll_approval_content(step),
+        AgentsTab::History => {}
     }
 }
 
@@ -502,7 +531,18 @@ fn handle_key(
                 _ => {}
             }
         }
-        AgentsTab::Permissions | AgentsTab::History => {}
+        AgentsTab::Permissions => {
+            let (_, vis) = state.estimated_approval_content_metrics();
+            let page = (vis as isize).max(2);
+            match arg {
+                "Up" => state.scroll_approval_content(-1),
+                "Down" => state.scroll_approval_content(1),
+                "PageUp" => state.scroll_approval_content(-page),
+                "PageDown" => state.scroll_approval_content(page),
+                _ => {}
+            }
+        }
+        AgentsTab::History => {}
     }
 }
 
@@ -574,6 +614,11 @@ fn handle_click(
         NODE_MISSION_MERGE_ACTIVE => {
             if let Some(mid) = state.selected_mission_id {
                 state.merge_mission(mid, bus);
+            }
+        }
+        NODE_MISSION_SUBMIT_ACTIVE => {
+            if let Some(mid) = state.selected_mission_id {
+                state.submit_mission(mid, bus);
             }
         }
         NODE_MISSION_REQUEST_CHANGES => {
@@ -674,6 +719,8 @@ fn handle_click(
                 state.deny_approval(id, bus);
             }
         }
+        NODE_APPROVAL_CONTENT_UP => state.scroll_approval_content(-1),
+        NODE_APPROVAL_CONTENT_DOWN => state.scroll_approval_content(1),
         NODE_PERM_SUB_GRANTS => state.perm_subview = PermSubview::Grants,
         NODE_PERM_SUB_POLICY => {
             state.perm_subview = PermSubview::Policy;

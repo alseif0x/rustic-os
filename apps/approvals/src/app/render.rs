@@ -37,47 +37,6 @@ pub(super) fn clip_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Wraps `text` into up to `max_lines` lines of at most `max_chars` characters, preferring
-/// whitespace breaks so paths, commands, and SHA-256 digests remain readable.
-pub(super) fn wrap_chars(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
-    let width = max_chars.max(12);
-    let limit = max_lines.max(1);
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return alloc::vec![String::new()];
-    }
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    while start < chars.len() && lines.len() < limit {
-        let remaining = chars.len() - start;
-        if remaining <= width {
-            lines.push(chars[start..].iter().collect());
-            return lines;
-        }
-        if lines.len() + 1 == limit {
-            let mut last: String = chars[start..start + width.saturating_sub(3)]
-                .iter()
-                .collect();
-            last.push_str("...");
-            lines.push(last);
-            return lines;
-        }
-        let end = start + width;
-        let split = (start..end)
-            .rev()
-            .find(|&i| chars[i] == ' ')
-            .filter(|&i| i > start + width / 3);
-        if let Some(sp) = split {
-            lines.push(chars[start..sp].iter().collect());
-            start = sp + 1;
-        } else {
-            lines.push(chars[start..end].iter().collect());
-            start = end;
-        }
-    }
-    lines
-}
-
 pub(super) fn session_state_tone(state: &str) -> BadgeTone {
     match state {
         "Active" => BadgeTone::Success,

@@ -18,9 +18,9 @@ use super::{
     MAX_VISIBLE_RUNS, NODE_FEEDBACK_CANCEL, NODE_FEEDBACK_INPUT, NODE_FEEDBACK_PRESET_BASE,
     NODE_MISSION_ABANDON_ACTIVE, NODE_MISSION_MERGE_ACTIVE, NODE_MISSION_REFRESH_ACTIVE,
     NODE_MISSION_REQUEST_CHANGES, NODE_MISSION_RESUME_ACTIVE, NODE_MISSION_SEND_CHANGES,
-    NODE_MISSION_UNDO_ACTIVE, NODE_RUN_CANCEL_ACTIVE, NODE_RUN_CANCEL_BASE, NODE_RUN_FILTER_TOGGLE,
-    NODE_RUN_NEXT, NODE_RUN_OUT_DOWN, NODE_RUN_OUT_PGDN, NODE_RUN_OUT_PGUP, NODE_RUN_OUT_UP,
-    NODE_RUN_PREV, NODE_RUN_SELECT_BASE,
+    NODE_MISSION_SUBMIT_ACTIVE, NODE_MISSION_UNDO_ACTIVE, NODE_RUN_CANCEL_ACTIVE,
+    NODE_RUN_CANCEL_BASE, NODE_RUN_FILTER_TOGGLE, NODE_RUN_NEXT, NODE_RUN_OUT_DOWN,
+    NODE_RUN_OUT_PGDN, NODE_RUN_OUT_PGUP, NODE_RUN_OUT_UP, NODE_RUN_PREV, NODE_RUN_SELECT_BASE,
 };
 
 fn run_state_tone(state: &str) -> BadgeTone {
@@ -121,9 +121,20 @@ impl GuardState {
         };
         sb.card(pal, x, y0, card_w, header_h, 10);
 
-        // Line 1: Mission title + State badge + short review_digest.
+        // Line 1: Mission title + State badge + short review_digest (from active diff when loaded).
         let mut right_x = x + card_w.saturating_sub(12);
-        let digest = m.short_digest();
+        let digest = self
+            .active_diff
+            .as_ref()
+            .filter(|d| d.mission_id == m.id && !d.review_digest.is_empty())
+            .map(|d| {
+                if d.review_digest.len() > 12 {
+                    &d.review_digest[..12]
+                } else {
+                    d.review_digest.as_str()
+                }
+            })
+            .unwrap_or_else(|| m.short_digest());
         if !digest.is_empty() && card_w >= 340 {
             let dig_lbl = format!("sha:{digest}");
             let dig_w = (dig_lbl.len() as u64) * 7 + 12;
@@ -240,20 +251,44 @@ impl GuardState {
             }
         };
 
-        if m.state == "open" || m.state == "submitted" {
-            place_btn(
-                NODE_MISSION_MERGE_ACTIVE,
-                "mission_merge_active",
-                "Approve & Merge",
-                ButtonStyle::Primary,
-                146,
-            );
+        if m.state == "submitted" {
+            if self.can_merge_selected_mission(m) {
+                place_btn(
+                    NODE_MISSION_MERGE_ACTIVE,
+                    "mission_merge_active",
+                    "Approve & Merge",
+                    ButtonStyle::Primary,
+                    146,
+                );
+            }
             place_btn(
                 NODE_MISSION_REQUEST_CHANGES,
                 "mission_request_changes",
                 "Request Changes",
                 ButtonStyle::Warning,
                 146,
+            );
+            place_btn(
+                NODE_MISSION_REFRESH_ACTIVE,
+                "mission_refresh_active",
+                "Refresh",
+                ButtonStyle::Secondary,
+                76,
+            );
+            place_btn(
+                NODE_MISSION_ABANDON_ACTIVE,
+                "mission_abandon_active",
+                "Abandon",
+                ButtonStyle::Danger,
+                86,
+            );
+        } else if m.state == "open" {
+            place_btn(
+                NODE_MISSION_SUBMIT_ACTIVE,
+                "mission_submit_active",
+                "Submit for Review",
+                ButtonStyle::Primary,
+                156,
             );
             place_btn(
                 NODE_MISSION_REFRESH_ACTIVE,

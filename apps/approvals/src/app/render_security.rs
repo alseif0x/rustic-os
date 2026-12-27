@@ -5,6 +5,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use rustic_sdk::ui_kit::{
     BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
@@ -12,17 +13,69 @@ use rustic_sdk::ui_kit::{
 };
 
 use super::model::{ApprovalItem, AuditVerifyStatus, PermSubview};
-use super::render::{clip_chars, mission_state_tone, render_section_row_text, wrap_chars};
+use super::render::{clip_chars, mission_state_tone, render_section_row_text};
 use super::state::GuardState;
 use super::{
     MAX_HISTORY_MISSIONS, MAX_VISIBLE_APPROVALS, MAX_VISIBLE_AUDIT, MAX_VISIBLE_FW,
     MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS, NODE_APPROVAL_APPROVE_MISSION,
-    NODE_APPROVAL_APPROVE_ONCE, NODE_APPROVAL_DENY, NODE_APPROVAL_NEXT, NODE_APPROVAL_PREV,
+    NODE_APPROVAL_APPROVE_ONCE, NODE_APPROVAL_CONTENT_DOWN, NODE_APPROVAL_CONTENT_LABEL,
+    NODE_APPROVAL_CONTENT_UP, NODE_APPROVAL_DENY, NODE_APPROVAL_NEXT, NODE_APPROVAL_PREV,
     NODE_APPROVAL_SELECT_BASE, NODE_APPROVE_BASE, NODE_AUDIT_VERIFY, NODE_AUDIT_VERIFY_LABEL,
     NODE_DENY_BASE, NODE_DIFF_BASE, NODE_DIFF_LABEL, NODE_FW_ALLOW_BASE, NODE_FW_DENY_BASE,
     NODE_HISTORY_UNDO_BASE, NODE_PERM_SUB_FIREWALL, NODE_PERM_SUB_GRANTS, NODE_PERM_SUB_POLICY,
     NODE_POLICY_RELOAD, NODE_REVOKE_BASE, NODE_ROLLBACK_BASE,
 };
+
+/// Wraps full approval payload text into an untruncated sequence of lines (preserving explicit
+/// newlines) so humans can scroll and inspect long payloads without blind 120-char truncation.
+pub(super) fn wrap_full_content_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let width = max_chars.max(12);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        let cleaned: String = raw_line
+            .trim_end_matches('\r')
+            .chars()
+            .map(|c| {
+                if c == '\t' {
+                    ' '
+                } else if c.is_control() {
+                    '?'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let chars: Vec<char> = cleaned.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut start = 0usize;
+        while start < chars.len() {
+            let rem = chars.len() - start;
+            if rem <= width {
+                out.push(chars[start..].iter().collect());
+                break;
+            }
+            let end = start + width;
+            let split = (start..end)
+                .rev()
+                .find(|&i| chars[i] == ' ')
+                .filter(|&i| i > start + width / 3);
+            if let Some(sp) = split {
+                out.push(chars[start..sp].iter().collect());
+                start = sp + 1;
+            } else {
+                out.push(chars[start..end].iter().collect());
+                start = end;
+            }
+        }
+    }
+    out
+}
 
 impl GuardState {
     pub(super) fn render_permissions_tab(
@@ -251,9 +304,38 @@ impl GuardState {
         let mut right_x = x + w.saturating_sub(8);
         if !sel.short_code.is_empty() {
             let code_lbl = format!("CODE {}", sel.short_code);
-            let cw = 96u64;
+            let cw = 90u64;
             right_x = right_x.saturating_sub(cw);
             sb.badge(&code_lbl, BadgeTone::Accent, right_x, y + 6, cw, 18, pal);
+            right_x = right_x.saturating_sub(6);
+        }
+        // Scroll controls (`Up` / `Down`) for full exact-content inspection (`P1 #6`).
+        if right_x >= x + 150 {
+            right_x = right_x.saturating_sub(34);
+            sb.button(
+                NODE_APPROVAL_CONTENT_DOWN,
+                "approval_content_down",
+                "Dn",
+                ButtonStyle::Secondary,
+                right_x,
+                y + 5,
+                34,
+                18,
+                pal,
+            );
+            right_x = right_x.saturating_sub(4);
+            right_x = right_x.saturating_sub(34);
+            sb.button(
+                NODE_APPROVAL_CONTENT_UP,
+                "approval_content_up",
+                "Up",
+                ButtonStyle::Secondary,
+                right_x,
+                y + 5,
+                34,
+                18,
+                pal,
+            );
             right_x = right_x.saturating_sub(6);
         }
         let call_summary = format!(
@@ -274,20 +356,64 @@ impl GuardState {
         );
 
         let mut cy = y + 25;
-        let max_ch = (w.saturating_sub(20) / 7).max(18) as usize;
-        let target_body = if sel.preview.is_empty() {
+        let max_ch = (w.saturating_sub(24) / 7).max(18) as usize;
+        let btn_reserve = if sel.is_pending() { 30u64 } else { 6u64 };
+        let reason_reserve = if sel.agent_reason.is_some() && h >= 132 {
+            40u64
+        } else {
+            0u64
+        };
+        let pre_reserve = 14u64;
+
+        // Target resource + line counter header.
+        let content_raw = sel.inspectable_content();
+        let all_lines = wrap_full_content_lines(content_raw, max_ch);
+        let content_budget_h =
+            (y + h).saturating_sub(cy + 14 + pre_reserve + reason_reserve + btn_reserve);
+        let vis_lines = (content_budget_h / 13).clamp(1, 10) as usize;
+        let total_lines = all_lines.len();
+        let max_off = total_lines.saturating_sub(vis_lines);
+        let start_idx = self.approval_content_scroll.min(max_off);
+        let end_idx = (start_idx + vis_lines).min(total_lines);
+
+        let target_hdr = if total_lines > vis_lines {
+            format!(
+                "Target: {}  [lines {}-{}/{} | {} B{}]",
+                sel.resource,
+                start_idx + 1,
+                end_idx,
+                total_lines,
+                sel.content_bytes,
+                if sel.content_truncated { " trunc" } else { "" }
+            )
+        } else if sel.content_truncated {
+            format!("Target: {}  [{} B trunc]", sel.resource, sel.content_bytes)
+        } else {
             format!("Target: {}", sel.resource)
-        } else {
-            format!("Target: {} | {}", sel.resource, sel.preview)
         };
-        let target_lines = if sel.agent_reason.is_some() && h < 142 {
-            1
+        sb.text_px(
+            x + 10,
+            cy,
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_MONO,
+            pal.accent,
+            &clip_chars(&target_hdr, max_ch),
+        );
+        cy += 14;
+
+        // Scrollable full-content viewport (no 120-char blind truncation).
+        let box_top = cy;
+        let shown_slice = if all_lines.is_empty() {
+            &[][..]
         } else {
-            2
+            &all_lines[start_idx..end_idx]
         };
-        let wrapped_target = wrap_chars(&target_body, max_ch, target_lines);
-        for line in &wrapped_target {
-            if cy + 13 > y + h.saturating_sub(30) {
+        let content_rows_h = (shown_slice.len().max(1) as u64) * 13;
+        let content_limit_y = (y + h).saturating_sub(pre_reserve + reason_reserve + btn_reserve);
+        let mut rendered_lines = Vec::new();
+        for line in shown_slice {
+            if cy + 13 > content_limit_y {
                 break;
             }
             sb.text_px(
@@ -299,8 +425,25 @@ impl GuardState {
                 pal.text_primary,
                 line,
             );
+            rendered_lines.push(line.as_str());
             cy += 13;
         }
+        let semantic_content = rendered_lines.join("\n");
+        sb.push_node(
+            NODE_APPROVAL_CONTENT_LABEL,
+            "label",
+            "approval_content_view",
+            &semantic_content,
+            "",
+            false,
+            (
+                x + 10,
+                box_top,
+                w.saturating_sub(20),
+                content_rows_h.min(content_limit_y.saturating_sub(box_top).max(1)),
+            ),
+            &[],
+        );
 
         let pre_txt = if !sel.precondition_summary.is_empty() {
             format!("Precondition: {}", sel.precondition_summary)
@@ -309,7 +452,7 @@ impl GuardState {
         } else {
             String::from("Precondition: none")
         };
-        if cy + 13 <= y + h.saturating_sub(28) {
+        if cy + 13 <= y + h.saturating_sub(btn_reserve) {
             sb.text_px(
                 x + 10,
                 cy,
@@ -323,7 +466,6 @@ impl GuardState {
         }
 
         // Clearly boxed UNTRUSTED AGENT RATIONALE warning container.
-        let btn_reserve = if sel.is_pending() { 30u64 } else { 6u64 };
         let avail_for_reason = (y + h).saturating_sub(cy + btn_reserve);
         if let Some(ref reason) = sel.agent_reason
             && avail_for_reason >= 28

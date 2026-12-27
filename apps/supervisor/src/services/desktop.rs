@@ -155,6 +155,7 @@ pub(super) fn poll_and_spawn_js_workers(
                 args: &child_args,
                 grants: &js_grants,
                 admin_rbus: false,
+                expires_tick: None,
             },
             Some(ChildBinding::JsWorker { job_id }),
         )
@@ -310,6 +311,7 @@ fn launch_demo3d_app(
             args: "win_x=140 win_y=72 win_w=380 win_h=330",
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -624,6 +626,7 @@ pub(super) fn poll_sys_control(
                     args: &child_args,
                     grants: &grants,
                     admin_rbus: false,
+                    expires_tick: None,
                 },
                 Some(ChildBinding::PtySlave { pty_id }),
             )

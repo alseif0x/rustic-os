@@ -98,8 +98,6 @@ pub struct EngineStepResult {
 pub(crate) enum AuthResolution {
     /// Broker injects the secret header directly after enforcing `allowed_hosts` matching.
     BrokerCredential(String),
-    /// Direct legacy header value ONLY when target host strictly matches provider canonical hosts.
-    DirectKey(String),
     /// No credentials attached (local fixture, Ollama, or mismatched host).
     None,
 }
@@ -167,13 +165,19 @@ impl AssistantEngine {
         }
     }
 
-    /// Resolves host-bound authentication for `(self.provider, self.endpoint.host)`.
+    /// Resolves host-bound broker credential injection for `(self.provider, self.endpoint.host)`.
     ///
-    /// Never leaks provider A's key to provider B:
-    /// 1. Prefers broker-side host-bound credential injection (`keyring.list` + `credential` arg)
-    ///    when a binding matches both `self.provider` and `self.endpoint.host`.
-    /// 2. Falls back to legacy `keyring.get` ONLY when `self.endpoint.host` strictly matches
-    ///    `self.provider.canonical_hosts()`.
+    /// Security invariants (`P1 #5`):
+    /// - NEVER calls `keyring.get` and NEVER reads raw secret material into assistant memory.
+    /// - Never leaks provider A's credential to provider B or to any untrusted host:
+    ///   1. When `keyring.list` metadata is readable, selects a host-bound credential whose
+    ///      name matches `self.provider` AND whose `allowed_hosts` explicitly contains
+    ///      `self.endpoint.host`.
+    ///   2. When `keyring.list` is denied/unavailable (default least-privilege launch with
+    ///      zero `service:keyring` grant), passes the provider's canonical credential key name
+    ///      ONLY when `self.endpoint.host` strictly matches `self.provider.canonical_hosts()`
+    ///      (excluding local Ollama), leaving host verification and header injection exclusively
+    ///      to `rbus-broker`'s `credential_inject`.
     pub(crate) fn resolve_auth_for_current_endpoint(
         &self,
         bus: &mut impl AssistantBus,
@@ -186,7 +190,7 @@ impl AssistantEngine {
             return AuthResolution::None;
         }
 
-        // 1. Inspect host-bound credentials via `keyring.list` (never exposes raw secrets).
+        // 1. Inspect host-bound credential metadata via `keyring.list` (never exposes raw secrets).
         let list_req = CallRequest {
             service: String::from("keyring"),
             action: String::from("list"),
@@ -196,63 +200,44 @@ impl AssistantEngine {
             idempotency_key: None,
             confirmed: false,
         };
-        if let Ok(resp) = bus.call(&list_req)
-            && resp.status.is_ok()
-            && let Some(creds) = resp.payload.get("credentials").and_then(Value::as_list)
-        {
-            for cred in creds {
-                let Some(name) = cred.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !self.provider.matches_credential_name(name) {
-                    continue;
+        match bus.call(&list_req) {
+            Ok(resp) if resp.status.is_ok() => {
+                if let Some(creds) = resp.payload.get("credentials").and_then(Value::as_list) {
+                    for cred in creds {
+                        let Some(name) = cred.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if !self.provider.matches_credential_name(name) {
+                            continue;
+                        }
+                        let host_allowed = cred
+                            .get("allowed_hosts")
+                            .and_then(Value::as_list)
+                            .is_some_and(|hosts| {
+                                hosts.iter().any(|h| {
+                                    h.as_str()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(target_host))
+                                })
+                            });
+                        if host_allowed {
+                            return AuthResolution::BrokerCredential(String::from(name));
+                        }
+                    }
                 }
-                let host_allowed = cred
-                    .get("allowed_hosts")
-                    .and_then(Value::as_list)
-                    .is_some_and(|hosts| {
-                        hosts.iter().any(|h| {
-                            h.as_str()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(target_host))
-                        })
-                    });
-                if host_allowed {
-                    return AuthResolution::BrokerCredential(String::from(name));
+                AuthResolution::None
+            }
+            // Without `service:keyring` READ grant, rely directly on broker host-bound
+            // `credential_inject` strictly on the provider's canonical API host.
+            Ok(_) | Err(_) => {
+                if self.provider != crate::providers::LlmProvider::Ollama
+                    && self.provider.matches_canonical_host(target_host)
+                {
+                    AuthResolution::BrokerCredential(String::from(self.provider.keyring_key()))
+                } else {
+                    AuthResolution::None
                 }
             }
         }
-
-        // 2. Legacy plain keyring fallback ONLY on the provider's canonical API host.
-        if !self.provider.matches_canonical_host(target_host) {
-            return AuthResolution::None;
-        }
-        let get_req = CallRequest {
-            service: String::from("keyring"),
-            action: String::from("get"),
-            resource: String::from("service:keyring"),
-            args: vec![
-                (String::from("app"), Value::Str(String::from("assistant"))),
-                (
-                    String::from("key"),
-                    Value::Str(String::from(self.provider.keyring_key())),
-                ),
-            ],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        if let Ok(resp) = bus.call(&get_req)
-            && resp.status.is_ok()
-            && let Some(val) = resp
-                .payload
-                .get("value")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        {
-            return AuthResolution::DirectKey(String::from(val));
-        }
-
-        AuthResolution::None
     }
 
     fn step_starting_request(&mut self, bus: &mut impl AssistantBus) -> EngineStepResult {
@@ -315,7 +300,6 @@ impl AssistantEngine {
             AuthResolution::BrokerCredential(cred) => {
                 (self.provider.build_headers(None), Some(cred))
             }
-            AuthResolution::DirectKey(key) => (self.provider.build_headers(Some(&key)), None),
             AuthResolution::None => (self.provider.build_headers(None), None),
         };
 

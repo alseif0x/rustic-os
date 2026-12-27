@@ -15,6 +15,7 @@ use rustic_sdk::rbus::{CallRequest, RBusError, Value};
 use super::GuardBus;
 use super::model::{AuditVerifyStatus, format_stop_stage};
 use super::state::GuardState;
+use super::trusted::PendingTrustedKind;
 
 impl GuardState {
     // --- Agent Session Controls ---
@@ -208,23 +209,124 @@ impl GuardState {
 
     // --- Mission Actions ---
 
-    pub(super) fn merge_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
+    pub(super) fn submit_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
         let title = self
             .missions
             .iter()
             .find(|m| m.id == mission_id)
             .map(|m| m.title.clone())
             .unwrap_or_else(|| format!("#{mission_id}"));
-        let mut args = vec![(String::from("mission_id"), Value::U64(mission_id))];
-        if let Some(m) = self.missions.iter().find(|m| m.id == mission_id)
-            && m.state == "submitted"
-            && !m.review_digest.is_empty()
-        {
-            args.push((
-                String::from("expected_digest"),
-                Value::Str(m.review_digest.clone()),
-            ));
+        let req = CallRequest {
+            service: String::from("mission"),
+            action: String::from("submit"),
+            resource: String::from("service:mission"),
+            args: vec![(String::from("mission_id"), Value::U64(mission_id))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.decisions += 1;
+                self.active_diff = None;
+                self.refresh(bus);
+                let _ = self.load_mission_diff(mission_id, bus);
+                self.status_line = format!("Submitted mission {title} for review");
+            }
+            _ => {
+                self.status_line = format!("Failed to submit mission {title} for review");
+            }
         }
+    }
+
+    /// Initiates a compositor Trusted System Prompt for `Approve & Merge`, strictly requiring
+    /// a `Submitted` mission whose currently displayed diff carries a matching non-empty
+    /// `review_digest` (`P1 #4`, `P1 #8`).
+    pub(super) fn merge_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
+        let Some(mission) = self.missions.iter().find(|m| m.id == mission_id).cloned() else {
+            self.status_line = format!("Mission #{mission_id} not found");
+            return;
+        };
+        if mission.state != "submitted" {
+            self.status_line = format!(
+                "Mission {} must be Submitted before merge (click Submit for Review first)",
+                mission.title
+            );
+            return;
+        }
+        let Some(diff) = self
+            .active_diff
+            .as_ref()
+            .filter(|d| d.mission_id == mission_id)
+            .cloned()
+        else {
+            self.status_line = format!(
+                "Load the diff for mission {} before merging (click Refresh)",
+                mission.title
+            );
+            return;
+        };
+        if diff.state != "submitted" || diff.review_digest.is_empty() {
+            self.status_line = format!(
+                "Displayed diff for mission {} lacks a sealed review_digest — click Refresh",
+                mission.title
+            );
+            return;
+        }
+        if !mission.review_digest.is_empty() && diff.review_digest != mission.review_digest {
+            self.active_diff = None;
+            self.status_line = format!(
+                "Displayed diff for mission {} is stale — click Refresh before merge",
+                mission.title
+            );
+            return;
+        }
+
+        let spec = self.build_merge_trusted_spec(&mission, &diff);
+        self.begin_trusted_prompt(
+            spec,
+            PendingTrustedKind::MergeMission {
+                mission_id,
+                title: mission.title,
+                expected_review_digest: diff.review_digest,
+            },
+            bus,
+        );
+    }
+
+    /// Executes `mission.merge` strictly AFTER the compositor Trusted System Prompt returns
+    /// hardware confirmation, passing the exact `expected_review_digest` displayed on screen.
+    pub(super) fn execute_merge_mission(
+        &mut self,
+        mission_id: u64,
+        title: &str,
+        expected_review_digest: &str,
+        bus: &mut impl GuardBus,
+    ) {
+        if expected_review_digest.is_empty() {
+            self.status_line = format!("Merge aborted: missing review_digest for {title}");
+            return;
+        }
+        let diff_still_matches = self.active_diff.as_ref().is_some_and(|d| {
+            d.mission_id == mission_id
+                && d.state == "submitted"
+                && d.review_digest == expected_review_digest
+        });
+        if !diff_still_matches {
+            self.status_line = format!("Merge aborted: displayed diff changed for {title}");
+            return;
+        }
+        let args = vec![
+            (String::from("mission_id"), Value::U64(mission_id)),
+            (
+                String::from("expected_review_digest"),
+                Value::Str(String::from(expected_review_digest)),
+            ),
+            (
+                String::from("expected_digest"),
+                Value::Str(String::from(expected_review_digest)),
+            ),
+        ];
         let req = CallRequest {
             service: String::from("mission"),
             action: String::from("merge"),
@@ -499,13 +601,35 @@ impl GuardState {
     // --- Exact-Content Approval Actions ---
 
     pub(super) fn approve_once(&mut self, id: u64, bus: &mut impl GuardBus) {
-        let code = self.short_code_for_ticket(id);
+        let Some(ticket) = self
+            .selected_approval_detail
+            .as_ref()
+            .filter(|t| t.id == id)
+            .or_else(|| self.items.iter().find(|t| t.id == id))
+            .cloned()
+        else {
+            self.status_line = format!("Approval ticket #{id} not found");
+            return;
+        };
+        let short_code = self.short_code_for_ticket(id);
+        let spec = self.build_approval_trusted_spec(&ticket, None);
+        self.begin_trusted_prompt(
+            spec,
+            PendingTrustedKind::ApproveOnce {
+                ticket_id: id,
+                short_code,
+            },
+            bus,
+        );
+    }
+
+    pub(super) fn execute_approved_once(&mut self, id: u64, code: &str, bus: &mut impl GuardBus) {
         let mut args = vec![
             (String::from("id"), Value::U64(id)),
             (String::from("mode"), Value::Str(String::from("once"))),
         ];
         if !code.is_empty() {
-            args.push((String::from("code"), Value::Str(code)));
+            args.push((String::from("code"), Value::Str(String::from(code))));
         }
         let req = CallRequest {
             service: String::from("approval"),
@@ -522,6 +646,7 @@ impl GuardState {
                 self.approval_offset = 0;
                 self.selected_approval_id = None;
                 self.selected_approval_detail = None;
+                self.approval_content_scroll = 0;
                 self.refresh(bus);
                 self.status_line = format!("Ticket #{id} approved (once)");
             }
@@ -546,6 +671,26 @@ impl GuardState {
             self.status_line = format!("No active mission available for ticket #{id}");
             return;
         };
+        let short_code = ticket.short_code.clone();
+        let spec = self.build_approval_trusted_spec(&ticket, Some(mid));
+        self.begin_trusted_prompt(
+            spec,
+            PendingTrustedKind::ApproveForMission {
+                ticket_id: id,
+                mission_id: mid,
+                short_code,
+            },
+            bus,
+        );
+    }
+
+    pub(super) fn execute_approved_for_mission(
+        &mut self,
+        id: u64,
+        mid: u64,
+        code: &str,
+        bus: &mut impl GuardBus,
+    ) {
         let mut args = vec![
             (String::from("id"), Value::U64(id)),
             (
@@ -554,8 +699,8 @@ impl GuardState {
             ),
             (String::from("mission_id"), Value::U64(mid)),
         ];
-        if !ticket.short_code.is_empty() {
-            args.push((String::from("code"), Value::Str(ticket.short_code)));
+        if !code.is_empty() {
+            args.push((String::from("code"), Value::Str(String::from(code))));
         }
         let req = CallRequest {
             service: String::from("approval"),
@@ -572,6 +717,7 @@ impl GuardState {
                 self.approval_offset = 0;
                 self.selected_approval_id = None;
                 self.selected_approval_detail = None;
+                self.approval_content_scroll = 0;
                 self.refresh(bus);
                 self.status_line = format!("Ticket #{id} approved for mission #{mid}");
             }

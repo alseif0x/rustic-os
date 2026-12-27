@@ -4,6 +4,7 @@
 //! and tears down in clean reverse dependency order.
 
 mod assistant_launch;
+mod assistant_policy;
 mod child_binding;
 mod desktop;
 mod disk_probe;
@@ -132,6 +133,7 @@ pub(super) struct LauncherSpec<'a> {
     pub(super) args: &'a str,
     pub(super) grants: &'a [(ResourceScope, ActionMask, ConfirmationPolicy)],
     pub(super) admin_rbus: bool,
+    pub(super) expires_tick: Option<u64>,
 }
 
 #[derive(Default)]

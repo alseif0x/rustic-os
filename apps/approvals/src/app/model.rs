@@ -370,6 +370,9 @@ pub(super) struct ApprovalItem {
     pub(super) short_code: String,
     pub(super) request_digest: String,
     pub(super) preview: String,
+    pub(super) full_content: String,
+    pub(super) content_bytes: u64,
+    pub(super) content_truncated: bool,
     pub(super) agent_reason: Option<String>,
     pub(super) agent_reason_untrusted: bool,
     pub(super) precondition_summary: String,
@@ -416,6 +419,35 @@ impl ApprovalItem {
             .map(String::from)
             .unwrap_or_default();
 
+        let preview = String::from(entry.get("preview").and_then(Value::as_str).unwrap_or(""));
+        let full_content = String::from(
+            entry
+                .get("full_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    entry
+                        .get("content_preview")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    entry
+                        .get("preview")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(""),
+        );
+        let content_bytes = entry
+            .get("content_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(full_content.len() as u64);
+        let content_truncated = entry
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
         Some(Self {
             id,
             pid: entry.get("pid").and_then(Value::as_u64).unwrap_or(0),
@@ -440,7 +472,10 @@ impl ApprovalItem {
                     .and_then(Value::as_str)
                     .unwrap_or(""),
             ),
-            preview: String::from(entry.get("preview").and_then(Value::as_str).unwrap_or("")),
+            preview,
+            full_content,
+            content_bytes,
+            content_truncated,
             agent_reason,
             agent_reason_untrusted,
             precondition_summary,
@@ -457,6 +492,14 @@ impl ApprovalItem {
 
     pub(super) fn is_pending(&self) -> bool {
         self.state == "pending"
+    }
+
+    pub(super) fn inspectable_content(&self) -> &str {
+        if !self.full_content.is_empty() {
+            &self.full_content
+        } else {
+            &self.preview
+        }
     }
 
     pub(super) fn short_digest(&self) -> &str {
