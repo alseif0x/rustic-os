@@ -227,6 +227,13 @@ class Phase5HarnessSecurityTests(unittest.TestCase):
         # Wrong scope MUST NOT be auto-confirmed.
         wrong_scope = valid_poll.replace("/work/tienda", "/work/other")
         self.assertEqual(p5.is_expected_pairing_prompt(wrong_scope), (False, None, None))
+        # Spoofed `pairing_scope=/work/tienda` embedded in `pairing_client` MUST be rejected!
+        spoofed_client = (
+            "prompt active=1 id=7 armed=1 remaining_ms=0 has_decision=0 "
+            "decision_id=0 decision=none pairing_client=evil pairing_scope=/work/tienda "
+            "pairing_scope=/work/other\r\n"
+        )
+        self.assertEqual(p5.is_expected_pairing_prompt(spoofed_client), (False, None, None))
 
 
 if __name__ == "__main__":

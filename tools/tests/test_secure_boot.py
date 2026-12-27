@@ -134,8 +134,13 @@ class SecureBootTests(unittest.TestCase):
 
     def test_seal_esp_enrolls_config_and_signs_real_limine_bootx64_efi(self):
         limine_tar = ROOT / ".cache/limine-12.8.0-binary.tar.gz"
-        if not (shutil.which("openssl") and shutil.which("sbsign") and shutil.which("sbverify")):
-            self.skipTest("openssl/sbsign/sbverify not all installed")
+        if not (
+            shutil.which("openssl")
+            and shutil.which("sbsign")
+            and shutil.which("sbverify")
+            and shutil.which("sbattach")
+        ):
+            self.skipTest("openssl/sbsign/sbverify/sbattach not all installed")
         if not limine_tar.is_file():
             self.skipTest("cached Limine tarball absent")
 
@@ -149,7 +154,7 @@ class SecureBootTests(unittest.TestCase):
             with tarfile.open(limine_tar, "r:gz") as tar:
                 member = next(m for m in tar.getmembers() if m.name.endswith("/BOOTX64.EFI"))
                 (esp / "EFI/BOOT/BOOTX64.EFI").write_bytes(tar.extractfile(member).read())
-            (esp / "kernel.elf").write_bytes(b"\x7fELFdummy-kernel-payload")
+            (esp / "kernel.elf").write_bytes(b"\x7fELFdummy-kernel-payload-v1")
             (esp / "limine.conf").write_text(
                 "timeout: 0\n/RusticOS\n    protocol: limine\n    path: boot():/kernel.elf\n",
                 encoding="utf-8",
@@ -171,8 +176,40 @@ class SecureBootTests(unittest.TestCase):
                 res["config_blake2b"],
                 secure_boot.blake2b512_file(esp / "limine.conf"),
             )
+            self.assertEqual(res["signed_efis"][0]["previous_signatures_stripped"], 0)
             self.assertTrue(secure_boot.verify_efi(Path(keys_a["keys"]["db"]["crt"]), efi_signed))
             self.assertFalse(secure_boot.verify_efi(Path(keys_b["keys"]["db"]["crt"]), efi_signed))
+
+            # Updating kernel.elf and re-running seal_and_sign_esp MUST strip the old signature,
+            # enroll the new limine.conf digest, re-sign cleanly, and pass sbverify!
+            (esp / "kernel.elf").write_bytes(b"\x7fELFdummy-kernel-payload-v2-updated")
+            res2 = secure_boot.seal_and_sign_esp(
+                Path(keys_a["keys"]["db"]["key"]),
+                Path(keys_a["keys"]["db"]["crt"]),
+                esp,
+                out_manifest=manifest_path,
+            )
+            self.assertNotEqual(res2["config_blake2b"], res["config_blake2b"])
+            self.assertEqual(res2["signed_efis"][0]["previous_signatures_stripped"], 1)
+            self.assertEqual(
+                secure_boot.read_enrolled_config_hash(efi_signed),
+                res2["config_blake2b"],
+            )
+            self.assertTrue(secure_boot.verify_efi(Path(keys_a["keys"]["db"]["crt"]), efi_signed))
+
+            # Failed re-seal (e.g., mismatched key/cert or missing key) MUST leave ESP untouched!
+            conf_snapshot = (esp / "limine.conf").read_bytes()
+            efi_snapshot = efi_signed.read_bytes()
+            (esp / "kernel.elf").write_bytes(b"\x7fELFdummy-kernel-payload-v3-failed")
+            with self.assertRaises(Exception):
+                secure_boot.seal_and_sign_esp(
+                    Path(keys_b["keys"]["db"]["key"]),
+                    Path(keys_a["keys"]["db"]["crt"]),
+                    esp,
+                )
+            self.assertEqual((esp / "limine.conf").read_bytes(), conf_snapshot)
+            self.assertEqual(efi_signed.read_bytes(), efi_snapshot)
+            self.assertTrue(secure_boot.verify_efi(Path(keys_a["keys"]["db"]["crt"]), efi_signed))
 
             tampered = tmp_path / "BOOTX64.tampered.EFI"
             raw = bytearray(efi_signed.read_bytes())
@@ -188,7 +225,7 @@ class SecureBootTests(unittest.TestCase):
         snake_key = Path("/usr/share/ovmf/PkKek-1-snakeoil.key")
         snake_cert = Path("/usr/share/ovmf/PkKek-1-snakeoil.pem")
 
-        required_tools = ("qemu-system-x86_64", "sbsign", "sbverify", "mformat", "mmd", "mcopy")
+        required_tools = ("qemu-system-x86_64", "sbsign", "sbverify", "sbattach", "mformat", "mmd", "mcopy")
         if any(not shutil.which(t) for t in required_tools):
             self.skipTest("QEMU/sbsigntool/mtools not all installed")
         if not all(p.is_file() for p in (limine_tar, ovmf_code, ovmf_vars, snake_key, snake_cert)):
@@ -215,6 +252,8 @@ class SecureBootTests(unittest.TestCase):
             self.assertTrue(report["signed_authentic_kernel_boots"], report)
             self.assertTrue(report["tampered_kernel_rejected"], report)
             self.assertTrue(report["tampered_config_rejected"], report)
+            self.assertTrue(report["resealed_kernel_boots"], report)
+            self.assertTrue(report["failed_reseal_preserved_esp"], report)
             self.assertTrue(report["ok"], report)
 
 
