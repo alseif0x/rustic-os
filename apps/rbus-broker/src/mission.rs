@@ -231,6 +231,15 @@ impl MissionManager {
         self.missions.iter().find(|m| m.branch_name == branch_name)
     }
 
+    /// Closes the open mission on `branch_name` after that branch was discarded.
+    pub fn roll_back_open(&mut self, branch_name: &str) {
+        for mission in &mut self.missions {
+            if mission.branch_name == branch_name && matches!(mission.state, MissionState::Open) {
+                mission.state = MissionState::RolledBack;
+            }
+        }
+    }
+
     pub fn all(&self) -> &[MissionRecord] {
         &self.missions
     }

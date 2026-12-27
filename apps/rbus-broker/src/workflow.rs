@@ -58,6 +58,8 @@ pub struct TriggerRule {
     pub action: TriggerAction,
     pub target_branch: Option<String>,
     pub owner: SubjectId,
+    /// Rules of an administrator observe without a workspace grant of their own.
+    pub owner_is_admin: bool,
     pub trigger_count: u64,
 }
 
@@ -65,6 +67,7 @@ pub struct TriggerRule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowEvent {
     pub seq: u64,
+    pub owner: SubjectId,
     pub kind: &'static str,
     pub rule_name: String,
     pub path: String,
@@ -88,6 +91,7 @@ pub struct WorkflowDef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowRunRecord {
     pub run_id: u64,
+    pub owner: SubjectId,
     pub name: String,
     pub mission_id: u64,
     pub branch: String,
@@ -228,6 +232,7 @@ impl WorkflowManager {
         action: TriggerAction,
         target_branch: Option<&str>,
         owner: SubjectId,
+        owner_is_admin: bool,
     ) -> Result<&TriggerRule, RBusError> {
         validate_branch_name(name)?;
         let prefix = normalize_workspace_path(path_prefix).map_err(|_| RBusError::Invalid)?;
@@ -256,6 +261,7 @@ impl WorkflowManager {
             action,
             target_branch: branch,
             owner,
+            owner_is_admin,
             trigger_count: 0,
         });
         Ok(self.rules.last().expect("just pushed"))
@@ -277,6 +283,12 @@ impl WorkflowManager {
         }
         self.rules.remove(idx);
         Ok(())
+    }
+
+    /// Drops the rules and definitions of a subject that is gone.
+    pub fn forget_owner(&mut self, owner: SubjectId) {
+        self.rules.retain(|rule| rule.owner != owner);
+        self.defs.retain(|def| def.owner != owner);
     }
 
     /// Registers or replaces a reusable deterministic offline workflow definition.
@@ -341,6 +353,7 @@ impl WorkflowManager {
     #[allow(clippy::too_many_arguments)]
     pub fn record_run(
         &mut self,
+        owner: SubjectId,
         name: &str,
         mission_id: u64,
         branch: &str,
@@ -357,6 +370,7 @@ impl WorkflowManager {
         self.next_run_id = self.next_run_id.saturating_add(1);
         self.runs.push(WorkflowRunRecord {
             run_id,
+            owner,
             name: String::from(name),
             mission_id,
             branch: String::from(branch),
@@ -377,34 +391,39 @@ impl WorkflowManager {
         &self.events
     }
 
-    /// Evaluates all rules matching `written_path`, records trigger events, and
-    /// returns matched rules `(rule_name, action, target_branch, owner)` for follow-up staging.
+    /// Evaluates all rules matching `written_path`, records trigger events, and returns the
+    /// matched rules for follow-up staging. `may_observe` decides whether a rule's owner is
+    /// still entitled to learn about writes under the rule's prefix.
     pub fn on_file_written(
         &mut self,
         written_path: &str,
         bytes: usize,
         tick: u64,
-    ) -> Vec<(String, TriggerAction, Option<String>, SubjectId)> {
+        may_observe: impl Fn(&TriggerRule) -> bool,
+    ) -> Vec<TriggerRule> {
         let mut matched = Vec::new();
         for rule in &mut self.rules {
-            if path_within_scope(written_path, &rule.path_prefix) {
+            if path_within_scope(written_path, &rule.path_prefix) && may_observe(rule) {
                 rule.trigger_count = rule.trigger_count.saturating_add(1);
-                matched.push((
-                    rule.name.clone(),
-                    rule.action,
-                    rule.target_branch.clone(),
-                    rule.owner,
-                ));
+                matched.push(rule.clone());
             }
         }
-        for (rule_name, action, target_branch, _) in &matched {
-            let detail = match target_branch {
+        for rule in &matched {
+            let action = rule.action;
+            let detail = match &rule.target_branch {
                 Some(br) => {
                     alloc::format!("action={} branch={} bytes={bytes}", action.as_str(), br)
                 }
                 None => alloc::format!("action={} bytes={bytes}", action.as_str()),
             };
-            self.push_event("trigger", rule_name, written_path, &detail, tick);
+            self.push_event(
+                rule.owner,
+                "trigger",
+                &rule.name,
+                written_path,
+                &detail,
+                tick,
+            );
         }
         matched
     }
@@ -412,6 +431,7 @@ impl WorkflowManager {
     /// Appends a bounded workflow/plan event.
     pub fn push_event(
         &mut self,
+        owner: SubjectId,
         kind: &'static str,
         rule_name: &str,
         path: &str,
@@ -425,6 +445,7 @@ impl WorkflowManager {
         self.next_event_seq = self.next_event_seq.saturating_add(1);
         self.events.push(WorkflowEvent {
             seq,
+            owner,
             kind,
             rule_name: String::from(rule_name),
             path: String::from(path),
@@ -445,7 +466,7 @@ mod tests {
     fn trigger_rules_match_prefix_reject_vault_and_parse_bounded_plans() {
         let mut mgr = WorkflowManager::new();
         assert_eq!(
-            mgr.add_rule("bad", "/vault", TriggerAction::Log, None, ADMIN)
+            mgr.add_rule("bad", "/vault", TriggerAction::Log, None, ADMIN, true)
                 .unwrap_err(),
             RBusError::Denied
         );
@@ -455,13 +476,17 @@ mod tests {
             TriggerAction::StageSummary,
             Some("review-1"),
             ADMIN,
+            true,
         )
         .unwrap();
 
-        assert!(mgr.on_file_written("/work/other.txt", 10, 5).is_empty());
-        let matched = mgr.on_file_written("/work/inbox/note.txt", 42, 6);
+        assert!(
+            mgr.on_file_written("/work/other.txt", 10, 5, |_| true)
+                .is_empty()
+        );
+        let matched = mgr.on_file_written("/work/inbox/note.txt", 42, 6, |_| true);
         assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].0, "inbox-watch");
+        assert_eq!(matched[0].name, "inbox-watch");
         assert_eq!(mgr.rules()[0].trigger_count, 1);
         assert_eq!(mgr.events().len(), 1);
 

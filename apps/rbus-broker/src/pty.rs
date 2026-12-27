@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` Ring-3 pseudo-terminal (PTY) master/slave stream manager and `RBus`
-//! `pty.*` service handlers (`pty.{open,spawn,write,read,resize,close,info}`).
+//! `pty.*` service handlers (`pty.{open,spawn,bind_slave,write,read,resize,close,info}`).
 //!
 //! All master<->slave byte streams travel over `RBus`'s shared-VMO IPC transport with
 //! bounded ring buffers, live `(cols, rows, resize_seq)` window-size propagation,
@@ -17,6 +17,7 @@ use rustic_rbus::{
 };
 
 use crate::engine::{BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess};
+use crate::launch_args::launch_path;
 
 /// Maximum concurrent live PTY sessions retained by the broker.
 pub const MAX_PTYS: usize = 8;
@@ -27,11 +28,16 @@ pub const MAX_SLAVE_TO_MASTER_BYTES: usize = 65_536;
 /// Maximum bytes accepted/returned in a single `pty.write` or `pty.read` RPC.
 pub const MAX_PTY_CHUNK_BYTES: usize = 12_288;
 
+/// File `/bin/edit.elf` opens when `pty.spawn` names none.
+const DEFAULT_PTY_EDIT_PATH: &str = "/work/untitled.txt";
+
 /// Queued Ring-3 PTY slave spawn request drained by `supervisor` via `sys.poll_control`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPtySpawn {
     pub pty_id: u64,
+    pub owner_pid: u64,
     pub elf_path: String,
+    /// File the child edits; the only workspace path it is given rights on.
     pub args: String,
     pub cols: u16,
     pub rows: u16,
@@ -40,6 +46,8 @@ pub struct PendingPtySpawn {
 struct PtySession {
     id: u64,
     owner_pid: u64,
+    /// Process the supervisor spawned on the slave side; `None` until bound.
+    slave_pid: Option<u64>,
     cols: u16,
     rows: u16,
     resize_seq: u64,
@@ -50,6 +58,34 @@ struct PtySession {
     exit_code: u64,
     bytes_in: u64,
     bytes_out: u64,
+}
+
+impl PtySession {
+    /// The master side belongs to the opener, the slave side to the bound child.
+    fn check_role(&self, caller: CallerContext, is_master: bool) -> Result<(), ExecFailure> {
+        let holder = if is_master {
+            Some(self.owner_pid)
+        } else {
+            self.slave_pid
+        };
+        if caller.is_admin || holder == Some(caller.subject.pid) {
+            return Ok(());
+        }
+        Err(ExecFailure::with_detail(
+            RBusError::Denied,
+            if is_master {
+                "pty_not_owner"
+            } else {
+                "pty_not_slave"
+            },
+        ))
+    }
+
+    /// Either end, for calls that concern the whole session.
+    fn check_either_role(&self, caller: CallerContext) -> Result<(), ExecFailure> {
+        self.check_role(caller, true)
+            .or_else(|_| self.check_role(caller, false))
+    }
 }
 
 /// Manages Ring-3 PTY master/slave sessions inside [`BrokerEngine`].
@@ -96,6 +132,7 @@ impl PtyManager {
         self.sessions.push(PtySession {
             id,
             owner_pid,
+            slave_pid: None,
             cols,
             rows,
             resize_seq: 1,
@@ -108,6 +145,23 @@ impl PtyManager {
             bytes_out: 0,
         });
         Ok((id, cols, rows))
+    }
+
+    /// Ends the sessions a departed client took part in. The owner's go away entirely; when
+    /// only the slave is gone the owner can still drain its last output.
+    pub fn client_gone(&mut self, pid: u64) {
+        self.sessions.retain(|s| s.owner_pid != pid);
+        if self.pending_spawn.as_ref().is_some_and(|sp| {
+            sp.owner_pid == pid || !self.sessions.iter().any(|s| s.id == sp.pty_id)
+        }) {
+            self.pending_spawn = None;
+        }
+        for sess in &mut self.sessions {
+            if sess.slave_pid == Some(pid) {
+                sess.slave_pid = None;
+                sess.closed = true;
+            }
+        }
     }
 
     pub fn take_pending_spawn(&mut self) -> Option<PendingPtySpawn> {
@@ -180,8 +234,19 @@ pub fn register_pty_schema(registry: &mut SchemaRegistry) {
                         "args",
                         ParamType::Str,
                         false,
-                        "Optional UTF-8 argument payload",
+                        "File to edit; the caller needs READ, WRITE and CREATE on it",
                     ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("bind_slave"),
+                description: String::from(
+                    "Admin: hand the slave side of a PTY to the child process spawned for it",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    pty_param("pty_id", ParamType::U64, true, "Target PTY identifier"),
+                    pty_param("pid", ParamType::U64, true, "Child process identifier"),
                 ],
             },
             ActionDesc {
@@ -282,6 +347,21 @@ fn is_allowed_pty_program(path: &str) -> bool {
     matches!(path, "/bin/edit.elf")
 }
 
+/// Program and file named by a `pty.spawn` call. The child works on that file with rights
+/// the caller must hold itself, so an omitted path is resolved here instead of in the child.
+pub(crate) fn pty_spawn_target(req: &CallRequest) -> Result<(&str, String), ExecFailure> {
+    let program = req
+        .arg("program")
+        .and_then(Value::as_str)
+        .filter(|path| is_allowed_pty_program(path))
+        .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "unsupported_pty_program"))?;
+    let path = match req.arg("args").and_then(Value::as_str) {
+        None | Some("") => DEFAULT_PTY_EDIT_PATH,
+        Some(path) => path,
+    };
+    Ok((program, launch_path(path, "invalid_pty_args")?))
+}
+
 impl<F: BrokerFs> BrokerEngine<F> {
     pub(crate) fn exec_pty_open(
         &mut self,
@@ -316,42 +396,41 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let pty_id = require_pty_id(req)?;
-        let program = match req.arg("program").and_then(Value::as_str) {
-            Some(p) if is_allowed_pty_program(p) => p,
-            _ => {
-                return Err(ExecFailure::with_detail(
-                    RBusError::Invalid,
-                    "unsupported_pty_program",
-                ));
-            }
-        };
-        let args = req.arg("args").and_then(Value::as_str).unwrap_or("").trim();
-        if args.len() > 240 || args.bytes().any(|b| b < 0x20 || b == 0x7f) || args.contains("..") {
-            return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "invalid_pty_args",
-            ));
-        }
+        let (program, path) = pty_spawn_target(req)?;
 
-        let Some(sess) = self.pty.find_mut(pty_id) else {
+        let Some(sess) = self.pty.find(pty_id) else {
             return Err(ExecFailure::with_detail(
                 RBusError::NotFound,
                 "pty_not_found",
             ));
         };
-        if !caller.is_admin && sess.owner_pid != caller.subject.pid {
-            return Err(ExecFailure::with_detail(RBusError::Denied, "pty_not_owner"));
-        }
+        sess.check_role(caller, true)?;
         if sess.closed {
             return Err(ExecFailure::with_detail(RBusError::Invalid, "pty_closed"));
         }
+        if sess.slave_pid.is_some() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "pty_already_bound",
+            ));
+        }
+        if let Some(pending) = &self.pty.pending_spawn
+            && (pending.owner_pid != caller.subject.pid || pending.pty_id != pty_id)
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "pty_spawn_already_pending",
+            ));
+        }
+        let sess = self.pty.find_mut(pty_id).expect("checked above");
         sess.program = String::from(program);
         let cols = sess.cols;
         let rows = sess.rows;
         self.pty.pending_spawn = Some(PendingPtySpawn {
             pty_id,
+            owner_pid: caller.subject.pid,
             elf_path: String::from(program),
-            args: String::from(args),
+            args: path,
             cols,
             rows,
         });
@@ -386,9 +465,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "pty_not_found",
             ));
         };
-        if is_master && !caller.is_admin && sess.owner_pid != caller.subject.pid {
-            return Err(ExecFailure::with_detail(RBusError::Denied, "pty_not_owner"));
-        }
+        sess.check_role(caller, is_master)?;
         if sess.closed {
             return Err(ExecFailure::with_detail(RBusError::Invalid, "pty_closed"));
         }
@@ -437,9 +514,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "pty_not_found",
             ));
         };
-        if is_master && !caller.is_admin && sess.owner_pid != caller.subject.pid {
-            return Err(ExecFailure::with_detail(RBusError::Denied, "pty_not_owner"));
-        }
+        sess.check_role(caller, is_master)?;
         let buf = if is_master {
             &mut sess.slave_to_master
         } else {
@@ -494,9 +569,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "pty_not_found",
             ));
         };
-        if !caller.is_admin && sess.owner_pid != caller.subject.pid {
-            return Err(ExecFailure::with_detail(RBusError::Denied, "pty_not_owner"));
-        }
+        sess.check_role(caller, true)?;
         if sess.cols != cols || sess.rows != rows {
             sess.cols = cols;
             sess.rows = rows;
@@ -524,8 +597,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "pty_not_found",
             ));
         };
-        // Both owner and slave (or admin) may close the PTY stream on clean exit.
-        let _ = caller;
+        sess.check_either_role(caller)?;
         sess.closed = true;
         sess.exit_code = exit_code;
         let payload = Value::Map(vec![
@@ -536,7 +608,47 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:pty")))
     }
 
-    pub(crate) fn exec_pty_info(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    /// Hands the slave side to the process `supervisor` spawned for it, once per session.
+    pub(crate) fn exec_pty_bind_slave(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let pty_id = require_pty_id(req)?;
+        let pid = req
+            .arg("pid")
+            .and_then(Value::as_u64)
+            .filter(|&pid| pid > 0)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
+        let sess = self
+            .pty
+            .find_mut(pty_id)
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "pty_not_found"))?;
+        if sess.closed || sess.slave_pid.is_some() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "pty_slave_already_bound",
+            ));
+        }
+        sess.slave_pid = Some(pid);
+        let payload = Value::Map(vec![
+            (String::from("pty_id"), Value::U64(pty_id)),
+            (String::from("bound"), Value::Bool(true)),
+        ]);
+        Ok((None, payload, String::from("service:pty")))
+    }
+
+    pub(crate) fn exec_pty_info(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let pty_id = require_pty_id(req)?;
         let Some(sess) = self.pty.find(pty_id) else {
             return Err(ExecFailure::with_detail(
@@ -544,6 +656,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "pty_not_found",
             ));
         };
+        sess.check_either_role(caller)?;
         let payload = Value::Map(vec![
             (String::from("pty_id"), Value::U64(sess.id)),
             (String::from("owner_pid"), Value::U64(sess.owner_pid)),
@@ -628,6 +741,21 @@ mod tests {
             SLAVE,
             ActionMask::READ | ActionMask::WRITE | ActionMask::DELETE,
         );
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: TERM.subject,
+                    scope: ResourceScope::workspace("/work").unwrap(),
+                    actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: None,
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
         grant_pty(&mut engine, OTHER, ActionMask::READ | ActionMask::WRITE);
 
         // Open PTY from TERM (pid 20)
@@ -681,6 +809,9 @@ mod tests {
             4,
         );
         assert_eq!(bad_master.status, Err(RBusError::Denied));
+
+        // Supervisor hands the slave side to the child it spawned.
+        assert_eq!(engine.handle_call(ADMIN, &bind(id, 21), 4).status, Ok(()));
 
         // Master writes keystrokes -> slave reads them
         let w = engine.handle_call(
@@ -785,6 +916,139 @@ mod tests {
         assert_eq!(
             mr.payload.get("data"),
             Some(&Value::Bytes(b"\x1b[2JHello".to_vec()))
+        );
+    }
+
+    fn role_call(action: &str, id: u64, role: &str) -> CallRequest {
+        pty_call(
+            action,
+            vec![
+                (String::from("pty_id"), Value::U64(id)),
+                (String::from("role"), Value::Str(String::from(role))),
+                (String::from("data"), Value::Bytes(b"x".to_vec())),
+            ],
+        )
+    }
+
+    fn bind(id: u64, pid: u64) -> CallRequest {
+        pty_call(
+            "bind_slave",
+            vec![
+                (String::from("pty_id"), Value::U64(id)),
+                (String::from("pid"), Value::U64(pid)),
+            ],
+        )
+    }
+
+    #[test]
+    fn slave_side_belongs_to_the_process_bound_by_the_supervisor() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+        for who in [TERM, SLAVE, OTHER] {
+            grant_pty(
+                &mut engine,
+                who,
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            );
+        }
+        assert_eq!(
+            engine
+                .handle_call(TERM, &pty_call("open", vec![]), 2)
+                .status,
+            Ok(())
+        );
+        // Unbound: the slave side is closed to every non-administrator, owner included.
+        for who in [TERM, SLAVE, OTHER] {
+            for action in ["read", "write"] {
+                assert_eq!(
+                    engine
+                        .handle_call(who, &role_call(action, 1, "slave"), 3)
+                        .status,
+                    Err(RBusError::Denied),
+                    "{action} by {who:?}"
+                );
+            }
+        }
+        assert_eq!(
+            engine.handle_call(OTHER, &bind(1, 22), 4).status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(engine.handle_call(ADMIN, &bind(1, 21), 5).status, Ok(()));
+        for action in ["read", "write"] {
+            assert_eq!(
+                engine
+                    .handle_call(SLAVE, &role_call(action, 1, "slave"), 6)
+                    .status,
+                Ok(())
+            );
+        }
+        // A bystander can neither watch, type into, inspect nor close the session.
+        for req in [
+            role_call("read", 1, "slave"),
+            role_call("write", 1, "slave"),
+            role_call("info", 1, ""),
+            role_call("close", 1, ""),
+        ] {
+            assert_eq!(
+                engine.handle_call(OTHER, &req, 7).status,
+                Err(RBusError::Denied),
+                "{}",
+                req.action
+            );
+        }
+        for who in [TERM, SLAVE] {
+            assert_eq!(
+                engine.handle_call(who, &role_call("info", 1, ""), 8).status,
+                Ok(())
+            );
+        }
+        assert_eq!(
+            engine
+                .handle_call(SLAVE, &role_call("close", 1, ""), 9)
+                .status,
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_departed_slave_closes_the_session_and_cannot_be_replaced() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+        for who in [TERM, SLAVE] {
+            grant_pty(
+                &mut engine,
+                who,
+                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            );
+        }
+        engine.handle_call(TERM, &pty_call("open", vec![]), 2);
+        engine.handle_call(ADMIN, &bind(1, 21), 3);
+        assert_eq!(
+            engine
+                .handle_call(SLAVE, &role_call("write", 1, "slave"), 4)
+                .status,
+            Ok(())
+        );
+        engine.client_disconnected(SLAVE.subject);
+        assert_eq!(
+            engine
+                .handle_call(SLAVE, &role_call("read", 1, "slave"), 5)
+                .status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(
+            engine.handle_call(ADMIN, &bind(1, 21), 6).status,
+            Err(RBusError::Conflict)
+        );
+        // The terminal still drains the last output and sees the end of the session.
+        let last = engine.handle_call(TERM, &role_call("read", 1, "master"), 7);
+        assert_eq!(last.payload.get("data"), Some(&Value::Bytes(b"x".to_vec())));
+        assert_eq!(last.payload.get("closed"), Some(&Value::Bool(true)));
+
+        engine.client_disconnected(TERM.subject);
+        assert_eq!(
+            engine
+                .handle_call(TERM, &role_call("info", 1, ""), 8)
+                .status,
+            Err(RBusError::NotFound)
         );
     }
 }

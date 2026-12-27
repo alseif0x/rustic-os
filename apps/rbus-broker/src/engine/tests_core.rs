@@ -451,13 +451,28 @@ fn instant_revocation_expiry_and_confirmation_enforcement() {
         )
         .unwrap();
 
-    // Confirmation required blocks unconfirmed calls, permits confirmed calls.
+    // The caller's own `confirmed` flag changes nothing; an approved ticket permits one call.
     let mut req = vfs_write_req("/work/alpha/doc.txt", "confirmed\n", Some(1), Some(7));
     assert_eq!(
         engine.handle_call(AGENT, &req, 20).status,
         Err(RBusError::ConfirmationRequired)
     );
     req.confirmed = true;
+    let refused = engine.handle_call(AGENT, &req, 21);
+    assert_eq!(refused.status, Err(RBusError::ConfirmationRequired));
+    let approve = CallRequest {
+        service: String::from("approval"),
+        action: String::from("approve"),
+        resource: String::from("service:approval"),
+        args: vec![(
+            String::from("id"),
+            refused.payload.get("approval_id").cloned().unwrap(),
+        )],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    assert_eq!(engine.handle_call(ADMIN, &approve, 21).status, Ok(()));
     assert_eq!(engine.handle_call(AGENT, &req, 21).status, Ok(()));
 
     // Expiry at tick >= 100 blocks call.

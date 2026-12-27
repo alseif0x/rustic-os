@@ -15,6 +15,7 @@ use rustic_rbus::{
 use crate::engine::{
     BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, require_str_arg,
 };
+use crate::open_file_ops::PendingOpen;
 
 fn p(name: &str, kind: ParamType, required: bool, description: &str) -> ParamDesc {
     ParamDesc {
@@ -48,7 +49,7 @@ pub(crate) struct SysState {
     pub install_message: String,
     pub pending_power: Option<String>,
     pub pending_session_event: Option<String>,
-    pub pending_open_path: Option<String>,
+    pub(crate) pending_open: Option<PendingOpen>,
     pub pending_launch_app: Option<String>,
     pub usb_mounted: bool,
     pub pending_usb_eject: bool,
@@ -84,7 +85,7 @@ impl SysState {
             install_message: String::from("Ready"),
             pending_power: None,
             pending_session_event: None,
-            pending_open_path: None,
+            pending_open: None,
             pending_launch_app: None,
             usb_mounted: false,
             pending_usb_eject: false,
@@ -122,7 +123,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
             description: String::from(
                 "Queue an in-RAM installation plan for supervisor to execute via /bin/installer.elf",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::ADMIN,
             params: vec![p(
                 "plan",
                 ParamType::Str,
@@ -139,7 +140,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
         ActionDesc {
             name: String::from("power"),
             description: String::from("Request clean ACPI reboot or poweroff"),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::ADMIN,
             params: vec![p(
                 "action",
                 ParamType::Str,
@@ -204,7 +205,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
             description: String::from(
                 "Request supervisor to launch a named desktop application from Spotlight or launcher",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::EXEC,
             params: vec![p(
                 "app",
                 ParamType::Str,
@@ -217,7 +218,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
             description: String::from(
                 "Update persisted system timezone and UTC offset in /etc/settings.cfg and /etc/timezone",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::ADMIN,
             params: vec![
                 p("timezone", ParamType::Str, true, "IANA timezone name"),
                 p(
@@ -231,7 +232,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
         ActionDesc {
             name: String::from("eject_usb"),
             description: String::from("Request supervisor to flush and safely unmount /mnt/usb"),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::ADMIN,
             params: Vec::new(),
         },
         ActionDesc {
@@ -502,7 +503,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let plan = self.sys.pending_install_plan.take();
         let power = self.sys.pending_power.take();
         let session_event = self.sys.pending_session_event.take();
-        let open_path = self.sys.pending_open_path.take();
+        let open_path = self.sys.pending_open.take().map(|open| open.path);
         let launch_app = self.sys.pending_launch_app.take();
         let eject_usb = core::mem::replace(&mut self.sys.pending_usb_eject, false);
         let kill_pid = self.sys.pending_kill_pid.take().unwrap_or(0);
@@ -553,30 +554,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("pty_spawn_args"), Value::Str(pty_args)),
             (String::from("pty_spawn_cols"), Value::U64(pty_cols)),
             (String::from("pty_spawn_rows"), Value::U64(pty_rows)),
-        ]);
-        Ok((None, payload, String::from("service:sys")))
-    }
-
-    pub(crate) fn exec_sys_open_file(
-        &mut self,
-        req: &CallRequest,
-    ) -> Result<ExecSuccess, ExecFailure> {
-        let path = require_str_arg(req, "path")?.trim();
-        if !path.starts_with('/')
-            || path.len() < 2
-            || path.len() > 256
-            || path.contains("..")
-            || path.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "invalid_open_path",
-            ));
-        }
-        self.sys.pending_open_path = Some(String::from(path));
-        let payload = Value::Map(vec![
-            (String::from("queued"), Value::Bool(true)),
-            (String::from("path"), Value::Str(String::from(path))),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }
@@ -1129,7 +1106,7 @@ mod tests {
                 GrantIssuePayload {
                     subject: WIZARD.subject,
                     scope: ResourceScope::Service(String::from("sys")),
-                    actions: ActionMask::READ | ActionMask::WRITE,
+                    actions: ActionMask::READ | ActionMask::ADMIN,
                     autonomy: AutonomyMode::Delegated,
                     confirmation: ConfirmationPolicy::None,
                     expires_tick: None,
@@ -1146,7 +1123,7 @@ mod tests {
                 .status,
             Err(RBusError::Denied)
         );
-        // Non-admin wizard with READ|WRITE cannot invoke ADMIN-only endpoints.
+        // Non-admin wizard with ADMIN grant still cannot invoke broker-admin-only endpoints.
         assert_eq!(
             engine
                 .handle_call(

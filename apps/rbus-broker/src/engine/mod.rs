@@ -6,6 +6,8 @@
 mod audio_approval_ops;
 mod audio_capture_ops;
 mod bt_ops;
+mod call_requirements;
+mod clients;
 pub(crate) mod diag_ops;
 mod local_ai_ops;
 mod net_ops;
@@ -15,22 +17,28 @@ mod schema;
 mod ssh_ops;
 mod ui_a11y_ops;
 mod ui_ops;
+mod ui_shell_ops;
 mod vfs_ops;
 mod wifi_ops;
 
 #[cfg(test)]
 pub(crate) mod mock_fs;
 #[cfg(test)]
+mod tests_authority;
+#[cfg(test)]
 mod tests_core;
+#[cfg(test)]
+mod tests_delegation;
 #[cfg(test)]
 mod tests_net;
 #[cfg(test)]
 mod tests_ui;
 
+pub(crate) use call_requirements::sandbox_scope_arg;
 pub use schema::default_schema_registry;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -45,6 +53,7 @@ use rustic_rbus::{
 };
 use rustic_sdk::vfs::{DiffEntry, DiffKind, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
 
+use self::call_requirements::CallAuthorization;
 use crate::app_firewall::AppFirewall;
 use crate::audio_client::{AudioBackend, AudioCallError};
 use crate::branch::BranchManager;
@@ -70,6 +79,11 @@ pub const AUDIT_LOG_PATH: &str = "/var/audit.log";
 pub const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
 /// Maximum pending/recent human-in-the-loop approval tickets retained in memory.
 pub const MAX_APPROVAL_ENTRIES: usize = 64;
+/// Maximum live pending approval tickets a single subject may hold.
+pub const MAX_PENDING_APPROVALS_PER_SUBJECT: usize = 8;
+/// Largest encoded call a ticket keeps. Clients using the SDK cannot send more; the wire
+/// itself allows larger ones, which are refused instead of queued.
+pub const MAX_TICKET_CALL_BYTES: usize = 32_768;
 /// Default monotonic tick lifetime of a queued pending approval ticket.
 pub const DEFAULT_APPROVAL_TTL_TICKS: u64 = 30_000;
 /// Default entry count returned by `audit.tail` when `limit` is omitted.
@@ -151,6 +165,7 @@ pub const fn map_vfs_error(err: VfsError) -> RBusError {
 struct IdempotencyEntry {
     pub(super) subject: SubjectId,
     pub(super) key: u64,
+    pub(super) call_hash: [u8; 32],
     pub(super) response: CallResponse,
 }
 
@@ -160,6 +175,8 @@ pub(super) enum ApprovalState {
     Approved,
     Denied,
     Consumed,
+    /// The subject disconnected or was revoked before the ticket was used.
+    Closed,
 }
 
 impl ApprovalState {
@@ -169,6 +186,7 @@ impl ApprovalState {
             Self::Approved => "approved",
             Self::Denied => "denied",
             Self::Consumed => "consumed",
+            Self::Closed => "closed",
         }
     }
 }
@@ -179,9 +197,28 @@ pub(super) struct ApprovalRecord {
     pub(super) service: String,
     pub(super) action: String,
     pub(super) resource: String,
+    /// The approved call itself, see [`BrokerEngine::find_approved_ticket`]. May hold secrets:
+    /// it is never listed or audited, and is dropped as soon as the ticket is finished.
+    pub(super) call: Vec<u8>,
+    /// The grants that asked for this confirmation. It is worth nothing under any other.
+    pub(super) grants: Vec<GrantId>,
     pub(super) state: ApprovalState,
     pub(super) created_tick: u64,
     pub(super) expires_tick: u64,
+}
+
+impl ApprovalRecord {
+    /// `true` while the ticket can still be decided or used.
+    pub(super) fn is_live(&self, tick: u64) -> bool {
+        matches!(self.state, ApprovalState::Pending | ApprovalState::Approved)
+            && tick < self.expires_tick
+    }
+
+    /// Ends the ticket and forgets the call it was created for.
+    pub(super) fn finish(&mut self, state: ApprovalState) {
+        self.state = state;
+        self.call = Vec::new();
+    }
 }
 
 /// Core `RBus` broker state machine owning schemas, authority grants, optimistic
@@ -195,6 +232,8 @@ pub struct BrokerEngine<F: BrokerFs> {
     idempotency: Vec<IdempotencyEntry>,
     pub(super) approvals: Vec<ApprovalRecord>,
     pub(super) next_approval_id: u64,
+    /// PIDs of connected administrator clients; their windows are off limits to other clients.
+    pub(super) admin_pids: BTreeSet<u64>,
     pub(super) audit_dir_ready: bool,
     pub(super) pkg_manager: PkgManager,
     pub(super) net: Option<Box<dyn NetBackend>>,
@@ -248,6 +287,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             idempotency: Vec::new(),
             approvals: Vec::new(),
             next_approval_id: 1,
+            admin_pids: BTreeSet::new(),
             audit_dir_ready,
             pkg_manager: PkgManager::new(),
             net: None,
@@ -518,7 +558,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             );
             return Err((RBusError::Denied, seq));
         }
-        match self.authority.revoke_grant(id, tick) {
+        match self.revoke_grant(id, tick) {
             Ok(()) => {
                 let seq = self.record_audit(
                     tick,
@@ -570,6 +610,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Err((RBusError::Denied, seq));
         }
         let revoked_count = self.authority.revoke_subject(subject, tick) as u64;
+        self.end_unfinished_work_of(subject);
         let detail = format!("revoked={revoked_count}");
         let seq = self.record_audit(
             tick,
@@ -609,40 +650,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((encoded, tail.len() as u64))
     }
 
-    /// Records a `RegisterClient` attempt in the structured audit log.
-    pub fn record_client_registration(
-        &mut self,
-        caller: CallerContext,
-        target_pid: u64,
-        target_is_admin: bool,
-        allowed: bool,
-        tick: u64,
-    ) -> u64 {
-        let resource = format!("pid:{target_pid}");
-        let (outcome, detail) = if allowed {
-            (
-                AuditOutcome::Allowed,
-                if target_is_admin {
-                    "registered_admin"
-                } else {
-                    "registered_client"
-                },
-            )
-        } else {
-            (AuditOutcome::Denied, "admin_required")
-        };
-        self.record_audit(
-            tick,
-            caller.subject,
-            None,
-            "broker",
-            "register_client",
-            &resource,
-            outcome,
-            detail,
-        )
-    }
-
     /// Evaluates a typed `RBus` service call with full `ADR-0002` authority checks,
     /// idempotency replay, optimistic concurrency validation, and audit recording.
     pub fn handle_call(
@@ -671,111 +678,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
         let required_action = action_desc.required_action;
 
-        let (scope, resource_label, raw_path) = match resolve_scope(caller, req) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                let audit_seq = self.record_audit(
-                    tick,
-                    caller.subject,
-                    None,
-                    &req.service,
-                    &req.action,
-                    &req.resource,
-                    AuditOutcome::from_error(err),
-                    err.as_str(),
-                );
-                return CallResponse {
-                    status: Err(err),
-                    new_version: None,
-                    payload: Value::Null,
-                    audit_seq,
-                };
-            }
+        // Enforce ADR-0002 authority BEFORE idempotency replay or filesystem access, and
+        // check idempotency replay BEFORE consuming an approved single-use ticket.
+        let call_hash = req
+            .idempotency_key
+            .and_then(|_| audio_approval_ops::canonical_call_hash(req));
+        let CallAuthorization {
+            grant_id,
+            consumed_approval_id,
+            idempotent_replay,
+            resource_label,
+            raw_path,
+        } = match self.authorize_call(caller, req, required_action, call_hash, tick) {
+            Ok(authorized) => authorized,
+            Err(refused) => return refused,
         };
 
-        // Enforce ADR-0002 authority BEFORE idempotency replay or filesystem access.
-        // If a human operator previously approved a single-use ticket for this exact
-        // `(subject, service, action, resource)` tuple, authorize with `confirmed = true`
-        // (still enforcing live non-revoked, non-expired grant validity) and consume it.
-        let mut consumed_approval_id: Option<u64> = None;
-        let grant_id = if caller.is_admin {
-            None
-        } else {
-            let preapproved_idx = self.find_approved_ticket(
-                caller.subject,
-                &req.service,
-                &req.action,
-                &resource_label,
-                tick,
-            );
-            let effective_confirmed = req.confirmed || preapproved_idx.is_some();
-            match self.authority.authorize(
-                caller.subject,
-                &scope,
-                required_action,
-                tick,
-                effective_confirmed,
-            ) {
-                Ok(gid) => {
-                    if let Some(idx) = preapproved_idx {
-                        self.approvals[idx].state = ApprovalState::Consumed;
-                        consumed_approval_id = Some(self.approvals[idx].id);
-                    }
-                    Some(gid)
-                }
-                Err(RBusError::ConfirmationRequired) => {
-                    let approval_id = self.enqueue_pending_approval(
-                        caller.subject,
-                        &req.service,
-                        &req.action,
-                        &resource_label,
-                        tick,
-                    );
-                    let detail = format!("approval_id={approval_id}");
-                    let audit_seq = self.record_audit(
-                        tick,
-                        caller.subject,
-                        None,
-                        &req.service,
-                        &req.action,
-                        &resource_label,
-                        AuditOutcome::from_error(RBusError::ConfirmationRequired),
-                        &detail,
-                    );
-                    return CallResponse {
-                        status: Err(RBusError::ConfirmationRequired),
-                        new_version: None,
-                        payload: Value::Map(vec![
-                            (String::from("approval_id"), Value::U64(approval_id)),
-                            (String::from("state"), Value::Str(String::from("pending"))),
-                        ]),
-                        audit_seq,
-                    };
-                }
-                Err(err) => {
-                    let audit_seq = self.record_audit(
-                        tick,
-                        caller.subject,
-                        None,
-                        &req.service,
-                        &req.action,
-                        &resource_label,
-                        AuditOutcome::from_error(err),
-                        err.as_str(),
-                    );
-                    return CallResponse {
-                        status: Err(err),
-                        new_version: None,
-                        payload: Value::Null,
-                        audit_seq,
-                    };
-                }
-            }
-        };
-
-        if let Some(key) = req.idempotency_key
-            && let Some(cached) = self.lookup_idempotency(caller.subject, key)
-        {
+        if let Some(cached) = idempotent_replay {
             let _ = self.record_audit(
                 tick,
                 caller.subject,
@@ -797,12 +716,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("vfs", "mkdir") => self.exec_vfs_mkdir(&raw_path),
             ("vfs", "unlink") => self.exec_vfs_unlink(&raw_path),
             ("vfs", "rmdir") => self.exec_vfs_rmdir(&raw_path),
-            ("vfs", "rename") => self.exec_vfs_rename(caller, &raw_path, req, tick),
+            ("vfs", "rename") => self.exec_vfs_rename(&raw_path, req),
             ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
             ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
             ("vfs", "vault_status") => self.exec_vfs_vault_status(),
-            ("vfs", "tar_create") => self.exec_vfs_tar_create(caller, &raw_path, req, tick),
-            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(caller, &raw_path, req, tick),
+            ("vfs", "tar_create") => self.exec_vfs_tar_create(&raw_path, req),
+            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(&raw_path, req),
             ("vfs", "tar_list") => self.exec_vfs_tar_list(&raw_path),
             ("snap", "create") => self.exec_snap_create(&raw_path, req),
             ("snap", "list") => self.exec_snap_list(&raw_path),
@@ -815,14 +734,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("pkg", "install") => self.exec_pkg_install(req, tick),
             ("pkg", "rollback") => self.exec_pkg_rollback(req),
             ("pkg", "list") => self.exec_pkg_list(),
-            ("pkg", "repo_list") => self.exec_pkg_repo_list(req),
-            ("pkg", "fetch") => self.exec_pkg_fetch(req),
+            ("pkg", "repo_list") => self.exec_pkg_repo_list(caller, req),
+            ("pkg", "fetch") => self.exec_pkg_fetch(caller, req),
             ("pkg", "slots") => self.exec_pkg_slots(),
             ("pkg", "upgrade") => self.exec_pkg_upgrade(req, tick),
             ("pkg", "health_confirm") => self.exec_pkg_health_confirm(),
             ("pkg", "slot_rollback") => self.exec_pkg_slot_rollback(),
-            ("pkg", "check_update") => self.exec_pkg_check_update(req),
-            ("pkg", "sys_upgrade") => self.exec_pkg_sys_upgrade(req, tick),
+            ("pkg", "check_update") => self.exec_pkg_check_update(caller, req),
+            ("pkg", "sys_upgrade") => self.exec_pkg_sys_upgrade(caller, req, tick),
             ("net", "info") => self.exec_net_info(),
             ("net", "load_trust") => self.exec_net_load_trust(req),
             ("net", "allow_egress") => self.exec_net_allow_egress(req),
@@ -868,7 +787,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "tree") => self.exec_ui_tree(req),
             ("ui", "action") => self.exec_ui_action(req),
             ("ui", "poll_event") => self.exec_ui_poll_event(caller, req),
-            ("ui", "capture") => self.exec_ui_capture(req),
+            ("ui", "capture") => self.exec_ui_capture(caller, req),
             ("ui", "cursor") => self.exec_ui_cursor(),
             ("ui", "resize") => self.exec_ui_resize(req),
             ("ui", "poll_launch") => self.exec_ui_poll_launch(caller),
@@ -877,9 +796,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "present_surface") => self.exec_ui_present_surface(caller, req),
             ("ui", "keymap") => self.exec_ui_keymap(req),
             ("ui", "theme") => self.exec_ui_theme(req),
-            ("ui", "notify") => self.exec_ui_notify(req),
+            ("ui", "notify") => self.exec_ui_notify(caller, req),
             ("ui", "status_bar") => self.exec_ui_status_bar(req),
-            ("ui", "screenshot") => self.exec_ui_screenshot(caller, req, tick),
+            ("ui", "screenshot") => self.exec_ui_screenshot(req),
             ("ui", "set_display_mode") => self.exec_ui_set_display_mode(req),
             ("ui", "a11y_status") => self.exec_ui_a11y_status(),
             ("ui", "a11y_config") => self.exec_ui_a11y_config(req),
@@ -915,7 +834,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_hw") => self.exec_sys_set_hw(caller, req),
             ("sys", "poll_control") => self.exec_sys_poll_control(caller),
             ("sys", "set_progress") => self.exec_sys_set_progress(caller, req),
-            ("sys", "open_file") => self.exec_sys_open_file(req),
+            ("sys", "open_file") => self.exec_sys_open_file(caller, req),
             ("sys", "launch_app") => self.exec_sys_launch_app(req),
             ("sys", "set_timezone") => self.exec_sys_set_timezone(req),
             ("sys", "eject_usb") => self.exec_sys_eject_usb(),
@@ -950,23 +869,25 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("audio", "capture_read") => self.exec_audio_capture_read(req),
             ("audio", "capture_stop") => self.exec_audio_capture_stop(),
             ("pty", "open") => self.exec_pty_open(caller, req),
+            ("pty", "bind_slave") => self.exec_pty_bind_slave(caller, req),
             ("pty", "spawn") => self.exec_pty_spawn(caller, req),
             ("pty", "write") => self.exec_pty_write(caller, req),
             ("pty", "read") => self.exec_pty_read(caller, req),
             ("pty", "resize") => self.exec_pty_resize(caller, req),
             ("pty", "close") => self.exec_pty_close(caller, req),
-            ("pty", "info") => self.exec_pty_info(req),
+            ("pty", "info") => self.exec_pty_info(caller, req),
             ("js", "set_worker_available") => self.exec_js_set_worker_available(caller, req),
             ("js", "poll_spawn") => self.exec_js_poll_spawn(caller),
             ("js", "submit_job") => self.exec_js_submit_job(caller, req),
             ("js", "poll_result") => self.exec_js_poll_result(caller, req),
-            ("js", "claim_job") => self.exec_js_claim_job(req),
-            ("js", "complete_job") => self.exec_js_complete_job(req),
+            ("js", "bind_worker") => self.exec_js_bind_worker(caller, req),
+            ("js", "claim_job") => self.exec_js_claim_job(caller, req),
+            ("js", "complete_job") => self.exec_js_complete_job(caller, req),
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
             ("branch", "create") => self.exec_branch_create(caller, &raw_path, req, tick),
-            ("branch", "list") => self.exec_branch_list(),
+            ("branch", "list") => self.exec_branch_list(caller),
             ("branch", "read") => self.exec_branch_read(caller, &raw_path, req),
             ("branch", "write") => self.exec_branch_write(caller, &raw_path, req),
             ("branch", "delete") => self.exec_branch_delete(caller, &raw_path, req),
@@ -983,15 +904,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ai", "plan_mission") => self.exec_ai_plan_mission(req),
             ("workflow", "add_rule") => self.exec_workflow_add_rule(caller, &raw_path, req),
             ("workflow", "del_rule") => self.exec_workflow_del_rule(caller, req),
-            ("workflow", "list") => self.exec_workflow_list(),
-            ("workflow", "events") => self.exec_workflow_events(),
+            ("workflow", "list") => self.exec_workflow_list(caller),
+            ("workflow", "events") => self.exec_workflow_events(caller),
             ("workflow", "run_plan") => self.exec_workflow_run_plan(caller, &raw_path, req, tick),
             ("workflow", "define") => self.exec_workflow_define(caller, req, tick),
-            ("workflow", "defs") => self.exec_workflow_defs(),
+            ("workflow", "defs") => self.exec_workflow_defs(caller),
             ("workflow", "run") => self.exec_workflow_run(caller, req, tick),
-            ("workflow", "runs") => self.exec_workflow_runs(),
+            ("workflow", "runs") => self.exec_workflow_runs(caller),
             ("mission", "create") => self.exec_mission_create(caller, req, tick),
-            ("mission", "list") => self.exec_mission_list(),
+            ("mission", "list") => self.exec_mission_list(caller),
             ("mission", "step") => self.exec_mission_step(caller, req, tick),
             ("mission", "diff") => self.exec_mission_diff(req),
             ("mission", "merge") => self.exec_mission_merge(caller, req, tick),
@@ -1116,8 +1037,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     payload,
                     audit_seq,
                 };
-                if let Some(key) = req.idempotency_key {
-                    self.store_idempotency(caller.subject, key, resp.clone());
+                if let (Some(key), Some(hash)) = (req.idempotency_key, call_hash) {
+                    self.store_idempotency(caller.subject, key, hash, resp.clone());
                 }
                 resp
             }
@@ -1142,11 +1063,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
     }
 
-    pub(super) fn lookup_idempotency(&self, subject: SubjectId, key: u64) -> Option<CallResponse> {
+    pub(super) fn lookup_idempotency(
+        &self,
+        subject: SubjectId,
+        key: u64,
+        call_hash: [u8; 32],
+    ) -> Option<CallResponse> {
         self.idempotency
             .iter()
             .rev()
-            .find(|entry| entry.subject == subject && entry.key == key)
+            .find(|entry| {
+                entry.subject == subject && entry.key == key && entry.call_hash == call_hash
+            })
             .map(|entry| entry.response.clone())
     }
 
@@ -1154,13 +1082,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &mut self,
         subject: SubjectId,
         key: u64,
+        call_hash: [u8; 32],
         response: CallResponse,
     ) {
-        if let Some(existing) = self
-            .idempotency
-            .iter_mut()
-            .find(|entry| entry.subject == subject && entry.key == key)
-        {
+        if let Some(existing) = self.idempotency.iter_mut().find(|entry| {
+            entry.subject == subject && entry.key == key && entry.call_hash == call_hash
+        }) {
             existing.response = response;
             return;
         }
@@ -1170,6 +1097,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.idempotency.push(IdempotencyEntry {
             subject,
             key,
+            call_hash,
             response,
         });
     }
@@ -1265,172 +1193,6 @@ impl ExecFailure {
 
     pub(crate) fn from_err(error: RBusError) -> Self {
         Self::simple(error, error.as_str())
-    }
-}
-
-pub(super) fn resolve_scope(
-    caller: CallerContext,
-    req: &CallRequest,
-) -> Result<(ResourceScope, String, String), RBusError> {
-    match req.service.as_str() {
-        "vfs" => {
-            if matches!(
-                req.action.as_str(),
-                "vault_unlock" | "vault_lock" | "vault_status"
-            ) {
-                return Ok((
-                    ResourceScope::Workspace(String::from("/vault")),
-                    String::from("/vault"),
-                    String::from("/vault"),
-                ));
-            }
-            let raw = extract_path(req, false, caller.is_admin)?;
-            Ok((ResourceScope::Workspace(raw.clone()), raw.clone(), raw))
-        }
-        "snap" => {
-            let raw = extract_path(req, true, caller.is_admin)?;
-            Ok((ResourceScope::Workspace(raw.clone()), raw.clone(), raw))
-        }
-        "audit" => Ok((
-            ResourceScope::Service(String::from("audit")),
-            String::from("audit"),
-            String::new(),
-        )),
-        "net" => match req.action.as_str() {
-            "tcp_listen" | "tcp_unlisten" | "tcp_accept" | "tcp_io" | "tcp_close" => Ok((
-                ResourceScope::Service(String::from("net_listen")),
-                String::from("service:net_listen"),
-                String::new(),
-            )),
-            _ => Ok((
-                ResourceScope::Service(String::from("net")),
-                String::from("service:net"),
-                String::new(),
-            )),
-        },
-        "audio" => match req.action.as_str() {
-            "capture_info" | "capture_start" | "capture_read" | "capture_stop" => Ok((
-                ResourceScope::Service(String::from("audio_capture")),
-                String::from("service:audio_capture"),
-                String::new(),
-            )),
-            _ => Ok((
-                ResourceScope::Service(String::from("audio")),
-                String::from("service:audio"),
-                String::new(),
-            )),
-        },
-        "branch" => match req.action.as_str() {
-            "merge" => Ok((
-                ResourceScope::Service(String::from("branch")),
-                String::from("service:branch"),
-                String::new(),
-            )),
-            "read" | "write" | "delete" => {
-                let raw = extract_path(req, false, caller.is_admin)?;
-                Ok((ResourceScope::Workspace(raw.clone()), raw.clone(), raw))
-            }
-            "create" => {
-                let scope = match req.arg("scope") {
-                    Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
-                    _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
-                        req.resource.clone()
-                    }
-                    _ => String::from("/work"),
-                };
-                Ok((
-                    ResourceScope::Workspace(scope.clone()),
-                    scope.clone(),
-                    scope,
-                ))
-            }
-            _ => {
-                let scope = if !req.resource.is_empty() && req.resource.starts_with('/') {
-                    req.resource.clone()
-                } else {
-                    String::from("/work")
-                };
-                Ok((
-                    ResourceScope::Workspace(scope.clone()),
-                    scope.clone(),
-                    scope,
-                ))
-            }
-        },
-        "index" => {
-            let scope = match req.arg("path") {
-                Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
-                _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
-                    req.resource.clone()
-                }
-                _ => String::from("/work"),
-            };
-            Ok((
-                ResourceScope::Workspace(scope.clone()),
-                scope.clone(),
-                scope,
-            ))
-        }
-        "workflow" => match req.action.as_str() {
-            "add_rule" => {
-                let raw = extract_path(req, false, caller.is_admin)?;
-                Ok((ResourceScope::Workspace(raw.clone()), raw.clone(), raw))
-            }
-            _ => {
-                let scope = match req.arg("path") {
-                    Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
-                    _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
-                        req.resource.clone()
-                    }
-                    _ => String::from("/work"),
-                };
-                Ok((
-                    ResourceScope::Workspace(scope.clone()),
-                    scope.clone(),
-                    scope,
-                ))
-            }
-        },
-        svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "llm" | "ai" | "keyring"
-        | "session" | "sys" | "ssh") => Ok((
-            ResourceScope::Service(String::from(svc)),
-            format!("service:{svc}"),
-            String::new(),
-        )),
-        _ => Err(RBusError::NotFound),
-    }
-}
-
-pub(super) fn extract_path(
-    req: &CallRequest,
-    default_root: bool,
-    is_admin: bool,
-) -> Result<String, RBusError> {
-    let path_arg = match req.arg("path") {
-        None | Some(Value::Null) => None,
-        Some(Value::Str(s)) => Some(s.as_str()),
-        _ => return Err(RBusError::Invalid),
-    };
-    if let Some(p) = path_arg {
-        if !req.resource.is_empty() && req.resource != p {
-            return Err(if is_admin {
-                RBusError::Invalid
-            } else {
-                RBusError::Denied
-            });
-        }
-        if p.is_empty() {
-            return Err(RBusError::Invalid);
-        }
-        return Ok(String::from(p));
-    }
-    if !req.resource.is_empty() {
-        return Ok(req.resource.clone());
-    }
-    if default_root {
-        Ok(String::from("/"))
-    } else {
-        Err(RBusError::Invalid)
     }
 }
 

@@ -537,6 +537,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(super) fn exec_pkg_check_update(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
@@ -552,7 +553,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
 
         let trusted = self.load_pkg_trusted_pubkeys(req)?;
-        let index = self.fetch_signed_repo_index(host, port, index_path, ip, &trusted)?;
+        let index = self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted)?;
         let entry = index
             .find(pkg_name)
             .cloned()
@@ -577,6 +578,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(super) fn exec_pkg_sys_upgrade(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
@@ -603,11 +605,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     None => None,
                 };
 
-                let index = self.fetch_signed_repo_index(host, port, index_path, ip, &trusted)?;
+                let index =
+                    self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted)?;
                 let entry = index.find(pkg_name).cloned().ok_or_else(|| {
                     ExecFailure::with_detail(RBusError::NotFound, "pkg_not_in_repo")
                 })?;
 
+                self.check_app_egress(caller, "https", host, port)?;
                 let net = self.net.as_deref_mut().ok_or_else(|| {
                     ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable")
                 })?;
@@ -952,7 +956,7 @@ mod tests {
         let mut engine = BrokerEngine::new(fs);
         engine.attach_net(Box::new(net));
 
-        // Grant AGENT READ on service:pkg -> check_update succeeds.
+        // Grant AGENT READ on service:pkg alone -> check_update is denied without net:READ or pkg:ADMIN.
         engine
             .handle_grant_issue(
                 ADMIN,
@@ -976,6 +980,26 @@ mod tests {
                 kv("port", Value::U64(8443)),
             ],
         );
+        assert_eq!(
+            engine.handle_call(AGENT, &check_req, 9).status,
+            Err(RBusError::Denied)
+        );
+        // Grant AGENT READ on service:net as well -> check_update succeeds.
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope: ResourceScope::service("net").unwrap(),
+                    actions: ActionMask::READ,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: Some(5000),
+                    snapshot_name: None,
+                },
+                9,
+            )
+            .unwrap();
         let resp = engine.handle_call(AGENT, &check_req, 10);
         assert_eq!(resp.status, Ok(()));
         assert_eq!(

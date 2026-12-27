@@ -205,6 +205,24 @@ impl AppFirewall {
         Ok(())
     }
 
+    /// Returns the explicit per-PID egress mode override currently bound to `pid`, if any.
+    pub fn pid_policy(&self, pid: u64) -> Option<AppEgressMode> {
+        self.pid_profiles.get(&pid).map(|p| p.mode.clone())
+    }
+
+    /// Restores (or removes, when `prev` is `None`) a per-PID egress mode override without
+    /// disturbing any role binding on `pid`.
+    pub fn restore_pid_policy(&mut self, pid: u64, prev: Option<AppEgressMode>) {
+        match prev {
+            Some(mode) => {
+                let _ = self.set_pid_policy(pid, mode);
+            }
+            None => {
+                self.pid_profiles.remove(&pid);
+            }
+        }
+    }
+
     /// Removes a per-PID override and role binding, or removes a non-builtin role.
     pub fn clear_target(&mut self, target: &str) -> Result<(), &'static str> {
         if let Ok(pid) = target.parse::<u64>() {

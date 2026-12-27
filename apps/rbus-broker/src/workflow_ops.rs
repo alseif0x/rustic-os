@@ -12,13 +12,13 @@ use alloc::vec::Vec;
 
 use rustic_rbus::{
     ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, SchemaRegistry,
-    ServiceDesc, Value, normalize_workspace_path,
+    ServiceDesc, Value,
 };
 
 use crate::branch::path_within_scope;
 use crate::engine::{
     BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
-    optional_str_arg, require_str_arg,
+    optional_str_arg, require_str_arg, sandbox_scope_arg,
 };
 use crate::index::is_indexable_path;
 use crate::mission::{CreateMissionParams, MissionEgressPolicy, sanitize_mission_title};
@@ -128,6 +128,33 @@ pub(crate) fn register_workflow_schema(registry: &mut SchemaRegistry) {
             },
         ],
     });
+}
+
+/// Snapshot prefixes reserved for broker-internal CoW bookkeeping.
+pub(crate) fn is_reserved_snapshot_name(name: &str) -> bool {
+    name.starts_with('~') || name.starts_with("mission-base-") || name.starts_with("br-base-")
+}
+
+/// Decodes and parses `steps` from a `workflow.define` or `workflow.run_plan` call.
+pub(crate) fn parse_request_plan_steps(
+    req: &CallRequest,
+    max_steps: usize,
+) -> Result<Vec<PlanStep>, ExecFailure> {
+    let owned_steps: Vec<Value>;
+    let raw_steps: &[Value] = match req.arg("steps") {
+        Some(Value::List(list)) => list.as_slice(),
+        Some(Value::Str(json_str)) => {
+            owned_steps = decode_json_steps(json_str).map_err(ExecFailure::from_err)?;
+            owned_steps.as_slice()
+        }
+        _ => {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "missing_steps",
+            ));
+        }
+    };
+    parse_plan_steps(raw_steps, max_steps).map_err(ExecFailure::from_err)
 }
 
 fn decode_json_steps(raw: &str) -> Result<Vec<Value>, RBusError> {
@@ -280,6 +307,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ]))
             }
             PlanStep::SnapCreate { name } => {
+                if !caller.is_admin && is_reserved_snapshot_name(name) {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Denied,
+                        "reserved_snapshot_name",
+                    ));
+                }
                 self.fs
                     .snap_create("/", name)
                     .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
@@ -312,30 +345,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let name = require_str_arg(req, "name")?;
         let desc =
             optional_str_arg(req, "description")?.unwrap_or("Deterministic offline workflow");
-        let raw_scope = optional_str_arg(req, "scope")?
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/work");
-        let scope = normalize_workspace_path(raw_scope).map_err(ExecFailure::from_err)?;
-        let owned_steps: Vec<Value>;
-        let raw_steps: &[Value] = match req.arg("steps") {
-            Some(Value::List(list)) => list.as_slice(),
-            Some(Value::Str(json_str)) => {
-                owned_steps = decode_json_steps(json_str).map_err(ExecFailure::from_err)?;
-                owned_steps.as_slice()
-            }
-            _ => {
-                return Err(ExecFailure::with_detail(
-                    RBusError::Invalid,
-                    "missing_steps",
-                ));
-            }
-        };
-        let steps = parse_plan_steps(raw_steps, MAX_PLAN_STEPS).map_err(ExecFailure::from_err)?;
+        let scope = sandbox_scope_arg(req)?;
+        let steps = parse_request_plan_steps(req, MAX_PLAN_STEPS)?;
         let step_count = steps.len() as u64;
         self.workflows
             .define_workflow(name, desc, &scope, steps, caller.subject, tick)
             .map_err(ExecFailure::from_err)?;
         self.workflows.push_event(
+            caller.subject,
             "define",
             name,
             &scope,
@@ -350,11 +367,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, scope))
     }
 
-    pub(crate) fn exec_workflow_defs(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_workflow_defs(
+        &self,
+        caller: CallerContext,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let items: Vec<Value> = self
             .workflows
             .defs()
             .iter()
+            .filter(|d| caller.is_admin || d.owner == caller.subject)
             .map(|d| {
                 Value::Map(vec![
                     (String::from("name"), Value::Str(d.name.clone())),
@@ -400,6 +421,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Err(err) = self.branches.create(
             &branch_name,
             caller.subject,
+            self.max_open_branches(caller.subject),
             &scope,
             base_snapshot.clone(),
             tick,
@@ -425,6 +447,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             expires_tick: None,
         }) {
             let _ = self.branches.discard(&branch_name, caller.subject, true);
+            let _ = self.fs.snap_delete("/", &base_snapshot);
             return Err(ExecFailure::from_err(err));
         }
 
@@ -451,6 +474,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         m.state = crate::mission::MissionState::RolledBack;
                     }
                     let _ = self.workflows.record_run(
+                        caller.subject,
                         name,
                         mission_id,
                         &display_branch,
@@ -461,6 +485,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         tick,
                     );
                     self.workflows.push_event(
+                        caller.subject,
                         "workflow_fail",
                         name,
                         &scope,
@@ -478,6 +503,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_or(0, |b| b.staged.len() as u64);
         self.workflows.bump_def_runs(name);
         let run_id = self.workflows.record_run(
+            caller.subject,
             name,
             mission_id,
             &display_branch,
@@ -488,6 +514,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             tick,
         );
         self.workflows.push_event(
+            caller.subject,
             "workflow_run",
             name,
             &scope,
@@ -510,11 +537,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, scope))
     }
 
-    pub(crate) fn exec_workflow_runs(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_workflow_runs(
+        &self,
+        caller: CallerContext,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let items: Vec<Value> = self
             .workflows
             .runs()
             .iter()
+            .filter(|r| caller.is_admin || r.owner == caller.subject)
             .map(|r| {
                 Value::Map(vec![
                     (String::from("run_id"), Value::U64(r.run_id)),

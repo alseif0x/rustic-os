@@ -89,6 +89,9 @@ pub struct RBusRequest {
 }
 
 /// Operation-specific control words carried in an [`RBusRequest`] frame.
+///
+/// Every `tick` is advisory and kept for wire compatibility: the broker times grants, tickets
+/// and audit records with its own clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RBusRequestPayload {
     AttachVmo {
@@ -614,6 +617,8 @@ pub struct CallRequest {
     pub args: Vec<(String, Value)>,
     pub expected_version: Option<u64>,
     pub idempotency_key: Option<u64>,
+    /// Advisory only, kept for wire compatibility. The broker ignores it when authorizing:
+    /// a caller cannot confirm its own call, only an approved single-use ticket can.
     pub confirmed: bool,
 }
 

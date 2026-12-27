@@ -44,10 +44,14 @@ fn write_vmo_out(
 
 /// Dispatches all per-client `RBus` wire operations (excluding session-control
 /// `AttachVmo` and `RegisterClient`) against `engine` and the caller's attached VMO.
+///
+/// `now_tick` is the broker's own clock. The `tick` carried by the wire payloads is chosen by
+/// the client, so it never decides grant or ticket expiry nor an audit timestamp.
 pub fn dispatch_request<F: BrokerFs>(
     engine: &mut BrokerEngine<F>,
     caller: CallerContext,
     request: RBusRequest,
+    now_tick: u64,
     vmo_buf: Option<&mut [u8]>,
 ) -> RBusReply {
     let req_id = request.request_id;
@@ -95,7 +99,7 @@ pub fn dispatch_request<F: BrokerFs>(
             req_len,
             out_offset,
             out_capacity,
-            tick,
+            tick: _,
         } => {
             let call_req = match read_vmo_bytes(vmo_buf.as_deref(), req_offset, req_len)
                 .and_then(CallRequest::decode)
@@ -103,7 +107,7 @@ pub fn dispatch_request<F: BrokerFs>(
                 Ok(req) => req,
                 Err(err) => return RBusReply::err(req_id, err, 0),
             };
-            let call_resp = engine.handle_call(caller, &call_req, tick);
+            let call_resp = engine.handle_call(caller, &call_req, now_tick);
             let audit_seq = call_resp.audit_seq;
             let encoded = match call_resp.encode() {
                 Ok(bytes) => bytes,
@@ -117,7 +121,7 @@ pub fn dispatch_request<F: BrokerFs>(
         RBusRequestPayload::GrantIssue {
             req_offset,
             req_len,
-            tick,
+            tick: _,
         } => {
             let payload = match read_vmo_bytes(vmo_buf.as_deref(), req_offset, req_len)
                 .and_then(GrantIssuePayload::decode)
@@ -125,13 +129,13 @@ pub fn dispatch_request<F: BrokerFs>(
                 Ok(p) => p,
                 Err(err) => return RBusReply::err(req_id, err, 0),
             };
-            match engine.handle_grant_issue(caller, payload, tick) {
+            match engine.handle_grant_issue(caller, payload, now_tick) {
                 Ok((id, audit_seq)) => RBusReply::ok(req_id, 0, id.raw(), 0, audit_seq),
                 Err((err, audit_seq)) => RBusReply::err(req_id, err, audit_seq),
             }
         }
-        RBusRequestPayload::GrantRevoke { grant_id, tick } => {
-            match engine.handle_grant_revoke(caller, GrantId(grant_id), tick) {
+        RBusRequestPayload::GrantRevoke { grant_id, tick: _ } => {
+            match engine.handle_grant_revoke(caller, GrantId(grant_id), now_tick) {
                 Ok(audit_seq) => RBusReply::ok(req_id, 0, 0, 0, audit_seq),
                 Err((err, audit_seq)) => RBusReply::err(req_id, err, audit_seq),
             }
@@ -139,8 +143,8 @@ pub fn dispatch_request<F: BrokerFs>(
         RBusRequestPayload::RevokeSubject {
             boot_gen,
             pid,
-            tick,
-        } => match engine.handle_revoke_subject(caller, SubjectId::new(boot_gen, pid), tick) {
+            tick: _,
+        } => match engine.handle_revoke_subject(caller, SubjectId::new(boot_gen, pid), now_tick) {
             Ok((revoked_count, audit_seq)) => RBusReply::ok(req_id, 0, revoked_count, 0, audit_seq),
             Err((err, audit_seq)) => RBusReply::err(req_id, err, audit_seq),
         },
@@ -431,8 +435,7 @@ mod guest {
                             primary_closed = true;
                             break;
                         }
-                        let removed = clients.swap_remove(idx);
-                        removed.close();
+                        drop_client(&mut engine, &mut clients, idx);
                         continue;
                     }
                 };
@@ -446,6 +449,7 @@ mod guest {
                     sender_pid != 0 && sender_pid == clients[idx].expected_pid
                 };
 
+                let now_tick = sdk_runtime::clock();
                 let reply = if !sender_ok {
                     RBusReply::err(0, RBusError::Denied, 0)
                 } else {
@@ -453,6 +457,10 @@ mod guest {
                         subject: SubjectId::new(clients[idx].boot_gen, sender_pid),
                         is_admin: clients[idx].is_admin,
                     };
+                    if clients[idx].is_primary {
+                        // The primary slot is inherited at start-up, never registered.
+                        engine.note_admin_client(sender_pid);
+                    }
                     match RBusRequest::decode(msg.payload()) {
                         Ok(request) => match request.payload {
                             RBusRequestPayload::AttachVmo {
@@ -465,10 +473,9 @@ mod guest {
                                 pid,
                                 is_admin,
                             } => {
-                                let tick = sdk_runtime::clock();
                                 if !caller.is_admin {
                                     let seq = engine.record_client_registration(
-                                        caller, pid, is_admin, false, tick,
+                                        caller, pid, is_admin, false, now_tick,
                                     );
                                     RBusReply::err(request.request_id, RBusError::Denied, seq)
                                 } else if endpoint_token == 0
@@ -491,7 +498,7 @@ mod guest {
                                         endpoint_token,
                                     ));
                                     let seq = engine.record_client_registration(
-                                        caller, pid, is_admin, true, tick,
+                                        caller, pid, is_admin, true, now_tick,
                                     );
                                     RBusReply::ok(request.request_id, 0, pid, 0, seq)
                                 }
@@ -501,7 +508,7 @@ mod guest {
                                 req_len,
                                 out_offset,
                                 out_capacity,
-                                tick,
+                                tick: _,
                             } => {
                                 let vmo_slice =
                                     clients[idx].vmo.as_mut().and_then(AttachedVmo::slice_mut);
@@ -513,14 +520,14 @@ mod guest {
                                     req_len,
                                     out_offset,
                                     out_capacity,
-                                    tick,
+                                    now_tick,
                                     vmo_slice,
                                 )
                             }
                             _ => {
                                 let vmo_slice =
                                     clients[idx].vmo.as_mut().and_then(AttachedVmo::slice_mut);
-                                dispatch_request(&mut engine, caller, request, vmo_slice)
+                                dispatch_request(&mut engine, caller, request, now_tick, vmo_slice)
                             }
                         },
                         Err(err) => RBusReply::err(0, err, 0),
@@ -532,8 +539,7 @@ mod guest {
                         primary_closed = true;
                         break;
                     }
-                    let removed = clients.swap_remove(idx);
-                    removed.close();
+                    drop_client(&mut engine, &mut clients, idx);
                     continue;
                 }
                 idx += 1;
@@ -571,6 +577,21 @@ mod guest {
             drop(engine);
         }
         0
+    }
+
+    /// Closes one client slot and, with its last connection gone, ends what was bound to it.
+    fn drop_client<F: BrokerFs>(
+        engine: &mut BrokerEngine<F>,
+        clients: &mut Vec<ClientSlot>,
+        idx: usize,
+    ) {
+        let removed = clients.swap_remove(idx);
+        let subject = SubjectId::new(removed.boot_gen, removed.expected_pid);
+        removed.close();
+        let remaining = clients
+            .iter()
+            .map(|slot| SubjectId::new(slot.boot_gen, slot.expected_pid));
+        engine.connection_closed(subject, remaining);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -929,6 +950,7 @@ mod tests {
                     out_capacity: vmo.len() as u64,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(list_reply.status, Ok(()));
@@ -958,6 +980,7 @@ mod tests {
                     out_capacity: (vmo.len() - 256) as u64,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(desc_reply.status, Ok(()));
@@ -989,6 +1012,7 @@ mod tests {
                     tick: 100,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(grant_reply.status, Ok(()));
@@ -1005,6 +1029,7 @@ mod tests {
                     out_capacity: vmo.len() as u64,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(denied_list.status, Err(RBusError::Denied));
@@ -1019,6 +1044,7 @@ mod tests {
                     out_capacity: vmo.len() as u64,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(admin_list.status, Ok(()));
@@ -1055,6 +1081,7 @@ mod tests {
                     tick: 101,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(call_reply.status, Ok(()));
@@ -1075,6 +1102,7 @@ mod tests {
                     tick: 102,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(revoke_reply.status, Ok(()));
@@ -1091,6 +1119,7 @@ mod tests {
                     out_capacity: vmo.len() as u64,
                 },
             },
+            100,
             Some(&mut vmo),
         );
         assert_eq!(audit_reply.status, Ok(()));
@@ -1111,6 +1140,7 @@ mod tests {
                     tick: 103,
                 },
             },
+            100,
             None,
         );
         assert_eq!(state_reply.status, Err(RBusError::Unsupported));
@@ -1125,8 +1155,68 @@ mod tests {
                     out_capacity: 64,
                 },
             },
+            100,
             None,
         );
         assert_eq!(no_vmo_list.status, Err(RBusError::Invalid));
+    }
+
+    #[test]
+    fn client_supplied_ticks_do_not_move_broker_time() {
+        let mut engine = test_engine();
+        let mut vmo = vec![0u8; 65_536];
+        let grant = GrantIssuePayload {
+            subject: AGENT.subject,
+            scope: ResourceScope::workspace("/work/alpha").unwrap(),
+            actions: ActionMask::READ,
+            autonomy: AutonomyMode::Delegated,
+            confirmation: ConfirmationPolicy::None,
+            expires_tick: Some(5000),
+            snapshot_name: None,
+        };
+        engine.handle_grant_issue(ADMIN, grant, 100).unwrap();
+        let read = CallRequest {
+            service: String::from("vfs"),
+            action: String::from("read"),
+            resource: String::from("/work/alpha/doc.txt"),
+            args: vec![(
+                String::from("path"),
+                Value::Str(String::from("/work/alpha/doc.txt")),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        }
+        .encode()
+        .unwrap();
+        // (broker clock, tick claimed by the client, expected outcome)
+        for (now, claimed, expected) in [
+            (6000, 0, Err(RBusError::Expired)),
+            (6000, 4000, Err(RBusError::Expired)),
+            (4000, u64::MAX, Ok(())),
+        ] {
+            vmo[..read.len()].copy_from_slice(&read);
+            let reply = dispatch_request(
+                &mut engine,
+                AGENT,
+                RBusRequest {
+                    request_id: 1,
+                    payload: RBusRequestPayload::Call {
+                        req_offset: 0,
+                        req_len: read.len() as u64,
+                        out_offset: 32_768,
+                        out_capacity: 32_768,
+                        tick: claimed,
+                    },
+                },
+                now,
+                Some(&mut vmo),
+            );
+            assert_eq!(reply.status, Ok(()));
+            let resp =
+                CallResponse::decode(&vmo[32_768..32_768 + reply.bytes_written as usize]).unwrap();
+            assert_eq!(resp.status, expected, "now={now} claimed={claimed}");
+            assert_eq!(engine.audit_log().entries().last().unwrap().tick, now);
+        }
     }
 }

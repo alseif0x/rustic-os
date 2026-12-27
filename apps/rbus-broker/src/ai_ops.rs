@@ -11,8 +11,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_rbus::{
-    ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, SchemaRegistry,
-    ServiceDesc, Value, normalize_workspace_path,
+    ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, ResourceScope,
+    SchemaRegistry, ServiceDesc, SubjectId, Value, normalize_workspace_path,
 };
 use rustic_sdk::vfs::{FileKind, VfsError};
 
@@ -22,7 +22,9 @@ use crate::engine::{
     optional_str_arg, require_str_arg,
 };
 use crate::index::{MAX_DOC_BYTES, MAX_INDEXED_DOCS, is_indexable_path};
-use crate::workflow::{MAX_PLAN_STEPS, TriggerAction, parse_plan_steps};
+use crate::mission_ops::refuse_mission_name;
+use crate::workflow::{MAX_PLAN_STEPS, TriggerAction};
+use crate::workflow_ops::parse_request_plan_steps;
 
 const MAX_WALK_DEPTH: usize = 6;
 const MAX_WALK_DIRS: usize = 64;
@@ -235,12 +237,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         }
 
+        // A rule outlives the call that created it, so its owner must still hold live rights
+        // (`READ` for logging, `READ | SNAPSHOT` when staging into a CoW sandbox branch).
+        let authority = &self.authority;
         let fired = self
             .workflows
-            .on_file_written(norm_path, written_bytes.len(), tick);
-        for (rule_name, action, target_branch, owner) in fired {
-            if matches!(action, TriggerAction::StageSummary)
-                && let Some(branch_name) = target_branch
+            .on_file_written(norm_path, written_bytes.len(), tick, |rule| {
+                let prefix = ResourceScope::Workspace(rule.path_prefix.clone());
+                let needed = match rule.action {
+                    TriggerAction::Log => ActionMask::READ,
+                    TriggerAction::StageSummary => ActionMask::READ | ActionMask::SNAPSHOT,
+                };
+                rule.owner_is_admin
+                    || authority
+                        .authorize(rule.owner, &prefix, needed, tick, false)
+                        .is_ok()
+            });
+        for rule in fired {
+            let rule_name = rule.name;
+            let owner = rule.owner;
+            if matches!(rule.action, TriggerAction::StageSummary)
+                && let Some(branch_name) = rule.target_branch
             {
                 if self.branches.get(&branch_name).is_none()
                     || !matches!(
@@ -248,14 +265,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         Some(crate::branch::BranchState::Open)
                     )
                 {
-                    let seq = self.branches.next_seq();
-                    let snap_name = format!("br-base-{seq}-{tick}");
-                    let _ = self.fs.snap_create("/", &snap_name);
-                    let _ = self
-                        .branches
-                        .create(&branch_name, owner, "/work", snap_name, tick);
+                    let _ = self.open_branch(&branch_name, owner, &rule.path_prefix, tick);
                 }
-                let summary_path = format!("/work/.wf-{rule_name}.txt");
+                let dir = rule.path_prefix.trim_end_matches('/');
+                let summary_path = format!("{dir}/.wf-{rule_name}.txt");
                 let summary_body = format!(
                     "rule={rule_name} path={norm_path} bytes={} tick={tick}\n",
                     written_bytes.len()
@@ -264,7 +277,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 let _ = self.branches.stage_write(
                     &branch_name,
                     owner,
-                    true,
+                    rule.owner_is_admin,
                     &summary_path,
                     summary_body.into_bytes(),
                     live_ver,
@@ -342,6 +355,33 @@ impl<F: BrokerFs> BrokerEngine<F> {
         (files_indexed, files_skipped)
     }
 
+    /// Opens a branch on a fresh snapshot, which is dropped again when the branch is refused.
+    fn open_branch(
+        &mut self,
+        name: &str,
+        owner: SubjectId,
+        scope: &str,
+        tick: u64,
+    ) -> Result<String, ExecFailure> {
+        let seq = self.branches.next_seq();
+        let snap_name = format!("br-base-{seq}-{tick}");
+        self.fs
+            .snap_create("/", &snap_name)
+            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
+        if let Err(err) = self.branches.create(
+            name,
+            owner,
+            self.max_open_branches(owner),
+            scope,
+            snap_name.clone(),
+            tick,
+        ) {
+            let _ = self.fs.snap_delete("/", &snap_name);
+            return Err(ExecFailure::from_err(err));
+        }
+        Ok(snap_name)
+    }
+
     pub(crate) fn exec_branch_create(
         &mut self,
         caller: CallerContext,
@@ -350,29 +390,28 @@ impl<F: BrokerFs> BrokerEngine<F> {
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let name = require_str_arg(req, "name")?;
+        refuse_mission_name(name)?;
         let scope = normalize_workspace_path(raw_scope).map_err(ExecFailure::from_err)?;
-        let seq = self.branches.next_seq();
-        let snap_name = format!("br-base-{seq}-{tick}");
-        self.fs
-            .snap_create("/", &snap_name)
-            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-        let created = self
-            .branches
-            .create(name, caller.subject, &scope, snap_name.clone(), tick)
-            .map_err(ExecFailure::from_err)?;
+        if scope == "/vault" || scope.starts_with("/vault/") {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "vault_scope_forbidden",
+            ));
+        }
+        let snap_name = self.open_branch(name, caller.subject, &scope, tick)?;
         let payload = Value::Map(vec![
-            (String::from("name"), Value::Str(created.name.clone())),
-            (
-                String::from("scope"),
-                Value::Str(created.scope_prefix.clone()),
-            ),
+            (String::from("name"), Value::Str(String::from(name))),
+            (String::from("scope"), Value::Str(scope.clone())),
             (String::from("base_snapshot"), Value::Str(snap_name)),
             (String::from("state"), Value::Str(String::from("open"))),
         ]);
         Ok((None, payload, scope))
     }
 
-    pub(crate) fn exec_branch_list(&mut self) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_branch_list(
+        &mut self,
+        caller: CallerContext,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let names_and_paths: Vec<String> = self
             .branches
             .list(|_| 0)
@@ -398,6 +437,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .list(|p| versions.get(p).copied().unwrap_or(0));
         let items: Vec<Value> = summaries
             .into_iter()
+            .filter(|s| caller.is_admin || s.owner_pid == caller.subject.pid)
             .map(|s| {
                 Value::Map(vec![
                     (String::from("name"), Value::Str(s.name)),
@@ -628,6 +668,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "branch_not_open",
             ));
         }
+        let owner = branch.owner;
         let scope = branch.scope_prefix.clone();
         let ops: Vec<(String, StagedOp, u64)> = branch
             .staged
@@ -710,6 +751,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .mark_merged(branch_name, premerge_snap.clone())
             .map_err(ExecFailure::from_err)?;
         self.workflows.push_event(
+            owner,
             "merge",
             branch_name,
             &scope,
@@ -735,6 +777,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let branch_name = require_str_arg(req, "branch")?;
+        refuse_mission_name(branch_name)?;
         let dropped = self
             .branches
             .discard(branch_name, caller.subject, caller.is_admin)
@@ -884,9 +927,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let action_str = require_str_arg(req, "action")?;
         let action = TriggerAction::parse(action_str).map_err(ExecFailure::from_err)?;
         let target_branch = optional_str_arg(req, "branch")?;
+        refuse_mission_name(target_branch.unwrap_or_default())?;
         let rule = self
             .workflows
-            .add_rule(name, raw_path, action, target_branch, caller.subject)
+            .add_rule(
+                name,
+                raw_path,
+                action,
+                target_branch,
+                caller.subject,
+                caller.is_admin,
+            )
             .map_err(ExecFailure::from_err)?;
         let payload = Value::Map(vec![
             (String::from("name"), Value::Str(rule.name.clone())),
@@ -919,11 +970,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("/work")))
     }
 
-    pub(crate) fn exec_workflow_list(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_workflow_list(
+        &self,
+        caller: CallerContext,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let items: Vec<Value> = self
             .workflows
             .rules()
             .iter()
+            .filter(|r| caller.is_admin || r.owner == caller.subject)
             .map(|r| {
                 Value::Map(vec![
                     (String::from("name"), Value::Str(r.name.clone())),
@@ -944,11 +999,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("/work")))
     }
 
-    pub(crate) fn exec_workflow_events(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_workflow_events(
+        &self,
+        caller: CallerContext,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let items: Vec<Value> = self
             .workflows
             .events()
             .iter()
+            .filter(|e| caller.is_admin || e.owner == caller.subject)
             .map(|e| {
                 Value::Map(vec![
                     (String::from("seq"), Value::U64(e.seq)),
@@ -973,22 +1032,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
     ) -> Result<ExecSuccess, ExecFailure> {
         let plan_name = require_str_arg(req, "name")?;
         let branch_name = require_str_arg(req, "branch")?;
+        refuse_mission_name(branch_name)?;
         let scope = normalize_workspace_path(raw_scope).map_err(ExecFailure::from_err)?;
+        if scope == "/vault" || scope.starts_with("/vault/") {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "vault_scope_forbidden",
+            ));
+        }
         let max_steps = match req.arg("max_steps") {
             None | Some(Value::Null) => MAX_PLAN_STEPS,
             Some(Value::U64(n)) => usize::try_from(*n).unwrap_or(MAX_PLAN_STEPS),
             _ => return Err(ExecFailure::simple(RBusError::Invalid, "invalid_max_steps")),
         };
-        let owned_steps: Vec<Value>;
-        let raw_steps: &[Value] = match req.arg("steps") {
-            Some(Value::List(list)) => list.as_slice(),
-            Some(Value::Str(json_str)) => {
-                owned_steps = decode_json_steps(json_str).map_err(ExecFailure::from_err)?;
-                owned_steps.as_slice()
-            }
-            _ => return Err(ExecFailure::simple(RBusError::Invalid, "missing_steps")),
-        };
-        let steps = parse_plan_steps(raw_steps, max_steps).map_err(ExecFailure::from_err)?;
+        let steps = parse_request_plan_steps(req, max_steps)?;
 
         // Ensure target sandbox branch exists and is open.
         if self.branches.get(branch_name).is_none()
@@ -997,14 +1054,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Some(crate::branch::BranchState::Open)
             )
         {
-            let seq = self.branches.next_seq();
-            let snap_name = format!("br-base-{seq}-{tick}");
-            self.fs
-                .snap_create("/", &snap_name)
-                .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-            self.branches
-                .create(branch_name, caller.subject, &scope, snap_name, tick)
-                .map_err(ExecFailure::from_err)?;
+            self.open_branch(branch_name, caller.subject, &scope, tick)?;
         }
 
         let mut trace = Vec::with_capacity(steps.len());
@@ -1019,6 +1069,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .get(branch_name)
             .map_or(0, |b| b.staged.len() as u64);
         self.workflows.push_event(
+            caller.subject,
             "plan",
             plan_name,
             &scope,
@@ -1044,30 +1095,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ]);
         Ok((None, payload, scope))
     }
-}
-
-fn decode_json_steps(raw: &str) -> Result<Vec<Value>, RBusError> {
-    let json = rustic_rbus::parse_json(raw).map_err(|_| RBusError::ParseError)?;
-    let arr = json.as_array().ok_or(RBusError::Invalid)?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let rustic_rbus::JsonValue::Object(fields) = item else {
-            return Err(RBusError::Invalid);
-        };
-        let mut pairs = Vec::with_capacity(fields.len());
-        for (k, v) in fields {
-            let val = match v {
-                rustic_rbus::JsonValue::Str(s) => Value::Str(s.clone()),
-                rustic_rbus::JsonValue::Bool(b) => Value::Bool(*b),
-                rustic_rbus::JsonValue::Int(n) if *n >= 0 => Value::U64(*n as u64),
-                rustic_rbus::JsonValue::Null => Value::Null,
-                _ => return Err(RBusError::Invalid),
-            };
-            pairs.push((k.clone(), val));
-        }
-        out.push(Value::Map(pairs));
-    }
-    Ok(out)
 }
 
 fn ensure_parent_dirs<F: BrokerFs>(fs: &mut F, norm_path: &str) {

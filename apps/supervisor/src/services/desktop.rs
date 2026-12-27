@@ -12,6 +12,7 @@ use rustic_sdk::{
 
 use super::*;
 
+use super::child_binding::ChildBinding;
 use super::launchers::*;
 use super::ssh_ctl::{SshDaemonState, poll_ssh_control};
 use super::telemetry::{
@@ -143,7 +144,7 @@ pub(super) fn poll_and_spawn_js_workers(
             break;
         }
         let child_args = format!("qjs --dom-bridge {job_id}");
-        let _ = spawn_launcher_elf(
+        if spawn_bound_launcher_elf(
             me,
             vfs,
             rbus,
@@ -155,8 +156,46 @@ pub(super) fn poll_and_spawn_js_workers(
                 grants: &js_grants,
                 admin_rbus: false,
             },
-        );
+            Some(ChildBinding::JsWorker { job_id }),
+        )
+        .is_none()
+        {
+            fail_js_job(rbus, job_id, "worker_spawn_failed");
+        }
     }
+}
+
+fn fail_js_job(rbus: &mut RBusStack, job_id: u64, reason: &str) {
+    let _ = rbus.client.call(&CallRequest {
+        service: String::from("js"),
+        action: String::from("complete_job"),
+        resource: String::from("service:js"),
+        args: vec![
+            (String::from("job_id"), Value::U64(job_id)),
+            (
+                String::from("result"),
+                Value::Str(format!(r#"{{"ok":false,"error":"{reason}"}}"#)),
+            ),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
+}
+
+fn close_pty_session(rbus: &mut RBusStack, pty_id: u64, exit_code: u64) {
+    let _ = rbus.client.call(&CallRequest {
+        service: String::from("pty"),
+        action: String::from("close"),
+        resource: String::from("service:pty"),
+        args: vec![
+            (String::from("pty_id"), Value::U64(pty_id)),
+            (String::from("exit_code"), Value::U64(exit_code)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
 }
 
 pub(super) fn notify_desktop_toast(rbus: &mut RBusStack, title: &str, body: &str) {
@@ -535,59 +574,65 @@ pub(super) fn poll_sys_control(
     }
     if let Some(pty_id) = resp.payload.get("pty_spawn_id").and_then(Value::as_u64)
         && pty_id > 0
-        && let Some(pty_elf) = resp.payload.get("pty_spawn_elf").and_then(Value::as_str)
-        && pty_elf == "/bin/edit.elf"
-        && !desktop_session.login_gate_active
-        && !query_session_locked(rbus)
     {
-        let pty_args = resp
+        let pty_elf = resp
             .payload
-            .get("pty_spawn_args")
+            .get("pty_spawn_elf")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let cols = resp
-            .payload
-            .get("pty_spawn_cols")
-            .and_then(Value::as_u64)
-            .unwrap_or(80);
-        let rows = resp
-            .payload
-            .get("pty_spawn_rows")
-            .and_then(Value::as_u64)
-            .unwrap_or(24);
-        let (_, home, is_admin) = query_active_session(rbus);
-        let ws_scope = if is_admin { String::from("/") } else { home };
-        let child_args = if pty_args.is_empty() {
-            format!("pty={pty_id} cols={cols} rows={rows} path=/work/untitled.txt")
+        let locked = desktop_session.login_gate_active || query_session_locked(rbus);
+        if pty_elf != "/bin/edit.elf" || locked {
+            close_pty_session(rbus, pty_id, 1);
         } else {
-            format!("pty={pty_id} cols={cols} rows={rows} path={pty_args}")
-        };
-        let grants = [
-            (
-                ResourceScope::Service(String::from("pty")),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::DELETE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Workspace(ws_scope),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
-                ConfirmationPolicy::None,
-            ),
-        ];
-        spawn_launcher_elf(
-            me,
-            vfs,
-            rbus,
-            jobs,
-            pending_rbus,
-            LauncherSpec {
-                elf_path: "/bin/edit.elf",
-                args: &child_args,
-                grants: &grants,
-                admin_rbus: false,
-            },
-        );
-        publish_live_telemetry(rbus, jobs, desktop_session, true);
+            let pty_args = resp
+                .payload
+                .get("pty_spawn_args")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cols = resp
+                .payload
+                .get("pty_spawn_cols")
+                .and_then(Value::as_u64)
+                .unwrap_or(80);
+            let rows = resp
+                .payload
+                .get("pty_spawn_rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(24);
+            let child_args = format!("pty={pty_id} cols={cols} rows={rows} path={pty_args}");
+            let grants = [
+                (
+                    ResourceScope::Service(String::from("pty")),
+                    ActionMask::READ | ActionMask::WRITE | ActionMask::DELETE,
+                    ConfirmationPolicy::None,
+                ),
+                (
+                    // The broker checked that the terminal holds these rights on this very file.
+                    ResourceScope::Workspace(String::from(pty_args)),
+                    ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+                    ConfirmationPolicy::None,
+                ),
+            ];
+            if spawn_bound_launcher_elf(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                LauncherSpec {
+                    elf_path: "/bin/edit.elf",
+                    args: &child_args,
+                    grants: &grants,
+                    admin_rbus: false,
+                },
+                Some(ChildBinding::PtySlave { pty_id }),
+            )
+            .is_none()
+            {
+                close_pty_session(rbus, pty_id, 1);
+            }
+            publish_live_telemetry(rbus, jobs, desktop_session, true);
+        }
     }
     if resp.payload.get("has_install").and_then(Value::as_bool) == Some(true)
         && let Some(plan) = resp.payload.get("plan").and_then(Value::as_str)

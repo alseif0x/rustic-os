@@ -1568,7 +1568,11 @@ pub fn cmd_settings(
         &[
             (
                 ResourceScope::service("ui").expect("valid ui scope"),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+                ActionMask::READ
+                    | ActionMask::WRITE
+                    | ActionMask::CREATE
+                    | ActionMask::DELETE
+                    | ActionMask::ADMIN,
             ),
             (
                 ResourceScope::service("audio").expect("valid audio scope"),
@@ -1584,7 +1588,7 @@ pub fn cmd_settings(
             ),
             (
                 ResourceScope::service("sys").expect("valid sys scope"),
-                ActionMask::READ | ActionMask::WRITE,
+                ActionMask::READ | ActionMask::ADMIN,
             ),
             (
                 ResourceScope::service("net").expect("valid net scope"),

@@ -7,6 +7,8 @@
 //! - `supervisor` (Admin) advertises `/apps/qjs.elf` availability via `js.set_worker_available`
 //!   and drains pending spawns via `js.poll_spawn`, spawning `/apps/qjs.elf --dom-bridge <id>`
 //!   with ONLY `service:js` (`READ | WRITE`) and ZERO VFS, network, UI, or device authority.
+//! - `supervisor` binds each job to the worker PID it spawned (`js.bind_worker`) before starting
+//!   it; only that process may claim or complete the job.
 //! - The QuickJS worker claims its single job via `js.claim_job` and returns DOM mutations via
 //!   `js.complete_job`.
 
@@ -37,6 +39,8 @@ enum JsJobState {
 struct JsJobEntry {
     id: u64,
     owner_pid: u64,
+    /// Process the supervisor spawned for this job; `None` until bound.
+    worker_pid: Option<u64>,
     payload: String,
     result: String,
     state: JsJobState,
@@ -94,6 +98,7 @@ impl JsJobQueue {
         self.jobs.push(JsJobEntry {
             id,
             owner_pid,
+            worker_pid: None,
             payload,
             result: String::new(),
             state: JsJobState::Pending,
@@ -115,10 +120,42 @@ impl JsJobQueue {
         None
     }
 
-    pub fn claim(&mut self, job_id: u64) -> Result<String, RBusError> {
-        let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) else {
-            return Err(RBusError::NotFound);
-        };
+    /// Assigns pending job `job_id` to the worker process spawned for it, once.
+    pub fn bind_worker(&mut self, job_id: u64, pid: u64) -> Result<(), RBusError> {
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == job_id)
+            .ok_or(RBusError::NotFound)?;
+        if job.worker_pid.is_some() || job.state != JsJobState::Pending {
+            return Err(RBusError::Conflict);
+        }
+        job.worker_pid = Some(pid);
+        Ok(())
+    }
+
+    /// Finds `job_id` for the worker bound to it; anybody else is denied.
+    fn bound_job(&mut self, job_id: u64, caller_pid: u64) -> Result<&mut JsJobEntry, RBusError> {
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == job_id)
+            .ok_or(RBusError::NotFound)?;
+        if job.worker_pid != Some(caller_pid) {
+            return Err(RBusError::Denied);
+        }
+        Ok(job)
+    }
+
+    /// Drops the jobs a departed client owned and the unfinished ones it was working on.
+    pub fn client_gone(&mut self, pid: u64) {
+        self.jobs.retain(|j| {
+            j.owner_pid != pid && (j.worker_pid != Some(pid) || j.state == JsJobState::Done)
+        });
+    }
+
+    pub fn claim(&mut self, job_id: u64, caller_pid: u64) -> Result<String, RBusError> {
+        let job = self.bound_job(job_id, caller_pid)?;
         if job.state != JsJobState::Pending {
             return Err(RBusError::Conflict);
         }
@@ -126,16 +163,33 @@ impl JsJobQueue {
         Ok(core::mem::take(&mut job.payload))
     }
 
-    pub fn complete(&mut self, job_id: u64, result: String) -> Result<(), RBusError> {
+    pub fn complete(
+        &mut self,
+        job_id: u64,
+        caller_pid: u64,
+        is_admin: bool,
+        result: String,
+    ) -> Result<(), RBusError> {
         if result.is_empty() || result.len() > MAX_JS_PAYLOAD_BYTES {
             return Err(RBusError::Invalid);
         }
-        let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) else {
-            return Err(RBusError::NotFound);
+        let job = if is_admin {
+            let job = self
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == job_id)
+                .ok_or(RBusError::NotFound)?;
+            if job.state == JsJobState::Done {
+                return Err(RBusError::Conflict);
+            }
+            job
+        } else {
+            let job = self.bound_job(job_id, caller_pid)?;
+            if job.state != JsJobState::Claimed {
+                return Err(RBusError::Conflict);
+            }
+            job
         };
-        if job.state != JsJobState::Claimed {
-            return Err(RBusError::Conflict);
-        }
         job.result = result;
         job.state = JsJobState::Done;
         Ok(())
@@ -200,6 +254,17 @@ pub fn register_js_schema(registry: &mut SchemaRegistry) {
                 ),
                 required_action: ActionMask::ADMIN,
                 params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("bind_worker"),
+                description: String::from(
+                    "Admin: assign a pending job to the worker process spawned for it",
+                ),
+                required_action: ActionMask::ADMIN,
+                params: vec![
+                    js_param("job_id", ParamType::U64, true, "Pending job identifier"),
+                    js_param("pid", ParamType::U64, true, "Worker process identifier"),
+                ],
             },
             ActionDesc {
                 name: String::from("submit_job"),
@@ -371,8 +436,37 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ))
     }
 
+    pub(crate) fn exec_js_bind_worker(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let arg = |key: &str| req.arg(key).and_then(Value::as_u64).filter(|&v| v > 0);
+        let (Some(job_id), Some(pid)) = (arg("job_id"), arg("pid")) else {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_worker_binding",
+            ));
+        };
+        self.js
+            .bind_worker(job_id, pid)
+            .map_err(ExecFailure::from_err)?;
+        Ok((
+            None,
+            Value::Map(vec![(String::from("bound"), Value::Bool(true))]),
+            String::from("service:js"),
+        ))
+    }
+
     pub(crate) fn exec_js_claim_job(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let Some(job_id) = req.arg("job_id").and_then(Value::as_u64).filter(|&i| i > 0) else {
@@ -381,7 +475,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_job_id",
             ));
         };
-        let payload = self.js.claim(job_id).map_err(ExecFailure::from_err)?;
+        let payload = self
+            .js
+            .claim(job_id, caller.subject.pid)
+            .map_err(ExecFailure::from_err)?;
         Ok((
             None,
             Value::Map(vec![(String::from("payload"), Value::Str(payload))]),
@@ -391,6 +488,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_js_complete_job(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let Some(job_id) = req.arg("job_id").and_then(Value::as_u64).filter(|&i| i > 0) else {
@@ -409,7 +507,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         };
         self.js
-            .complete(job_id, result)
+            .complete(job_id, caller.subject.pid, caller.is_admin, result)
             .map_err(ExecFailure::from_err)?;
         Ok((
             None,
@@ -553,6 +651,20 @@ mod tests {
         );
         assert_eq!(cross_poll.status, Err(RBusError::Denied));
 
+        // The supervisor binds the worker it spawned before starting it.
+        let bound = engine.handle_call(
+            admin,
+            &call_req(
+                "bind_worker",
+                vec![
+                    (String::from("job_id"), Value::U64(1)),
+                    (String::from("pid"), Value::U64(worker.subject.pid)),
+                ],
+            ),
+            10,
+        );
+        assert_eq!(bound.status, Ok(()));
+
         // Worker claims job once; second claim fails with Conflict.
         let claimed = engine.handle_call(
             worker,
@@ -625,5 +737,133 @@ mod tests {
                 .unwrap()
                 .contains("quickjs-2026-06-04")
         );
+    }
+
+    #[test]
+    fn only_the_worker_bound_by_the_supervisor_claims_and_completes_a_job() {
+        let ctx = |pid: u64, is_admin: bool| CallerContext {
+            subject: SubjectId::new(BOOT_GEN, pid),
+            is_admin,
+        };
+        let (admin, tab, spy, worker) =
+            (ctx(2, true), ctx(31, false), ctx(32, false), ctx(40, false));
+        let mut engine = BrokerEngine::new(MockFs::new());
+        for who in [tab, spy, worker] {
+            engine
+                .handle_grant_issue(
+                    admin,
+                    GrantIssuePayload {
+                        subject: who.subject,
+                        scope: ResourceScope::Service(String::from("js")),
+                        actions: ActionMask::READ | ActionMask::WRITE,
+                        autonomy: AutonomyMode::Delegated,
+                        confirmation: ConfirmationPolicy::None,
+                        expires_tick: None,
+                        snapshot_name: None,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        engine.js.set_worker_available(true);
+        let job = |action: &str, id: u64| {
+            call_req(
+                action,
+                vec![
+                    (String::from("job_id"), Value::U64(id)),
+                    (String::from("result"), Value::Str(String::from("{}"))),
+                ],
+            )
+        };
+        let bind = |id: u64, pid: u64| {
+            call_req(
+                "bind_worker",
+                vec![
+                    (String::from("job_id"), Value::U64(id)),
+                    (String::from("pid"), Value::U64(pid)),
+                ],
+            )
+        };
+        let submit = call_req(
+            "submit_job",
+            vec![(String::from("payload"), Value::Str(String::from("secret")))],
+        );
+        assert_eq!(engine.handle_call(tab, &submit, 2).status, Ok(()));
+
+        // Nobody is bound yet: neither a peer tab nor the later worker may claim.
+        for who in [spy, worker] {
+            assert_eq!(
+                engine.handle_call(who, &job("claim_job", 1), 3).status,
+                Err(RBusError::Denied)
+            );
+        }
+        assert_eq!(
+            engine.handle_call(spy, &bind(1, 32), 4).status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(engine.handle_call(admin, &bind(1, 40), 5).status, Ok(()));
+        // The binding is fixed for the life of the job.
+        assert_eq!(
+            engine.handle_call(admin, &bind(1, 32), 6).status,
+            Err(RBusError::Conflict)
+        );
+        assert_eq!(
+            engine.handle_call(admin, &bind(9, 40), 6).status,
+            Err(RBusError::NotFound)
+        );
+        assert_eq!(
+            engine.handle_call(spy, &job("claim_job", 1), 7).status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(
+            engine.handle_call(worker, &job("claim_job", 1), 8).status,
+            Ok(())
+        );
+        assert_eq!(
+            engine.handle_call(spy, &job("complete_job", 1), 9).status,
+            Err(RBusError::Denied)
+        );
+        assert_eq!(
+            engine
+                .handle_call(worker, &job("complete_job", 1), 10)
+                .status,
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_departed_worker_or_tab_takes_its_unfinished_jobs_along() {
+        let mut queue = JsJobQueue::new();
+        queue.set_worker_available(true);
+        let id = queue.submit(31, String::from("secret")).unwrap();
+        queue.bind_worker(id, 40).unwrap();
+        queue.client_gone(40);
+        assert_eq!(queue.claim(id, 40), Err(RBusError::NotFound));
+
+        // A finished result survives its worker until the tab collects it.
+        let id = queue.submit(31, String::from("secret")).unwrap();
+        queue.bind_worker(id, 41).unwrap();
+        queue.claim(id, 41).unwrap();
+        queue.complete(id, 41, false, String::from("done")).unwrap();
+        queue.client_gone(41);
+        assert_eq!(
+            queue.poll_result(id, 31, false),
+            Ok(Some(String::from("done")))
+        );
+
+        // An admin supervisor may fail a pending job whose worker spawn failed.
+        let id = queue.submit(31, String::from("unspawned")).unwrap();
+        queue
+            .complete(id, 1, true, String::from("error:spawn_failed"))
+            .unwrap();
+        assert_eq!(
+            queue.poll_result(id, 31, false),
+            Ok(Some(String::from("error:spawn_failed")))
+        );
+
+        let id = queue.submit(31, String::from("secret")).unwrap();
+        queue.client_gone(31);
+        assert_eq!(queue.poll_result(id, 31, false), Err(RBusError::NotFound));
+        assert_eq!(queue.take_pending_spawn(), None);
     }
 }

@@ -15,12 +15,12 @@ use super::diff::render_side_by_side_panel;
 use super::state::{GuardState, GuardTab};
 use super::{
     MAX_VISIBLE_AUDIT, MAX_VISIBLE_BRANCHES, MAX_VISIBLE_FW, MAX_VISIBLE_MISSIONS,
-    MAX_VISIBLE_ROWS, MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS, NODE_APPROVE_BASE,
-    NODE_BR_DIFF_BASE, NODE_BR_DISCARD_BASE, NODE_BR_MERGE_BASE, NODE_DENY_BASE, NODE_DIFF_BASE,
-    NODE_DIFF_LABEL, NODE_FW_ALLOW_BASE, NODE_FW_DENY_BASE, NODE_MISSION_DIFF_BASE,
-    NODE_MISSION_MERGE_BASE, NODE_MISSION_ROLLBACK_BASE, NODE_REFRESH, NODE_REVOKE_BASE,
-    NODE_ROLLBACK_BASE, NODE_STATUS_LABEL, NODE_TAB_APPROVALS, NODE_TAB_AUDIT, NODE_TAB_FIREWALL,
-    NODE_TAB_MISSIONS,
+    MAX_VISIBLE_ROWS, MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS, NODE_APPROVAL_NEXT,
+    NODE_APPROVAL_PREV, NODE_APPROVE_BASE, NODE_BR_DIFF_BASE, NODE_BR_DISCARD_BASE,
+    NODE_BR_MERGE_BASE, NODE_DENY_BASE, NODE_DIFF_BASE, NODE_DIFF_LABEL, NODE_FW_ALLOW_BASE,
+    NODE_FW_DENY_BASE, NODE_MISSION_DIFF_BASE, NODE_MISSION_MERGE_BASE, NODE_MISSION_ROLLBACK_BASE,
+    NODE_REFRESH, NODE_REVOKE_BASE, NODE_ROLLBACK_BASE, NODE_STATUS_LABEL, NODE_TAB_APPROVALS,
+    NODE_TAB_AUDIT, NODE_TAB_FIREWALL, NODE_TAB_MISSIONS, NODE_TICKET_LABEL_BASE,
 };
 
 const SIDEBAR_W: u64 = 152;
@@ -38,6 +38,47 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
+}
+
+/// Wraps `text` into up to `max_lines` lines of at most `max_chars` characters, preferring
+/// whitespace breaks so file paths, rename destinations, and SHA-256 hashes stay readable.
+fn wrap_chars(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let width = max_chars.max(12);
+    let limit = max_lines.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return alloc::vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() && lines.len() < limit {
+        let remaining = chars.len() - start;
+        if remaining <= width {
+            lines.push(chars[start..].iter().collect());
+            return lines;
+        }
+        if lines.len() + 1 == limit {
+            let mut last: String = chars[start..start + width.saturating_sub(3)]
+                .iter()
+                .collect();
+            last.push_str("...");
+            lines.push(last);
+            return lines;
+        }
+        let end = start + width;
+        let split = (start..end)
+            .rev()
+            .find(|&i| chars[i] == ' ')
+            .filter(|&i| i > start + width / 3);
+        if let Some(sp) = split {
+            lines.push(chars[start..sp].iter().collect());
+            start = sp + 1;
+        } else {
+            lines.push(chars[start..end].iter().collect());
+            start = end;
+        }
+    }
+    lines
 }
 
 impl GuardState {
@@ -339,14 +380,24 @@ impl GuardState {
         status_y: u64,
     ) -> u64 {
         let total_h = status_y.saturating_sub(y0 + 8);
-        let req_h = ((total_h * 33) / 100).clamp(84, 140);
+        let req_h = ((total_h * 46) / 100).clamp(132, 236);
         let br_y = y0 + req_h + 8;
-        let br_h = ((total_h * 30) / 100).clamp(76, 128);
+        let br_h = ((total_h * 26) / 100).clamp(70, 116);
         let snap_y = br_y + br_h + 8;
-        let snap_h = status_y.saturating_sub(snap_y + 6).max(80);
+        let snap_h = status_y.saturating_sub(snap_y + 6).max(74);
 
-        // Card 1: Pending Approval Requests.
+        // Card 1: Pending Approval Requests (pending prioritized first + wrapped resource lines).
         sb.card(pal, x, y0, card_w, req_h, 10);
+        let pending_cnt = self.items.iter().filter(|i| i.state == "pending").count();
+        let header = if self.items.len() > 1 {
+            format!(
+                "Approval Queue ({pending_cnt} pending, {}/{})",
+                self.approval_offset + 1,
+                self.items.len()
+            )
+        } else {
+            format!("Approval Queue ({pending_cnt} pending)")
+        };
         sb.text_px(
             x + 12,
             y0 + 8,
@@ -354,12 +405,38 @@ impl GuardState {
             WEIGHT_BOLD,
             FAMILY_SANS,
             pal.text_secondary,
-            "Pending Requests",
+            &clip_chars(&header, (card_w.saturating_sub(110) / 7).max(16) as usize),
         );
+        if self.items.len() > 1 {
+            let prev_x = x + card_w.saturating_sub(82);
+            let next_x = x + card_w.saturating_sub(44);
+            sb.button(
+                NODE_APPROVAL_PREV,
+                "approval_prev",
+                "<",
+                ButtonStyle::Secondary,
+                prev_x,
+                y0 + 5,
+                34,
+                20,
+                pal,
+            );
+            sb.button(
+                NODE_APPROVAL_NEXT,
+                "approval_next",
+                ">",
+                ButtonStyle::Secondary,
+                next_x,
+                y0 + 5,
+                34,
+                20,
+                pal,
+            );
+        }
         if self.items.is_empty() {
             sb.text_px(
                 x + 12,
-                y0 + 34,
+                y0 + 36,
                 12,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
@@ -367,52 +444,108 @@ impl GuardState {
                 "No pending or recorded agent approval tickets.",
             );
         } else {
-            for (idx, item) in self.items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
-                let ry = y0 + 28 + (idx as u64) * 30;
-                if ry + 26 > y0 + req_h.saturating_sub(4) {
+            let mut ry = y0 + 29;
+            let bottom_limit = y0 + req_h.saturating_sub(4);
+            let res_max_ch = (card_w.saturating_sub(28) / 7).max(20) as usize;
+            let hdr_max_ch = (card_w.saturating_sub(156) / 7).max(14) as usize;
+            for (slot, item) in self
+                .items
+                .iter()
+                .skip(self.approval_offset)
+                .take(MAX_VISIBLE_ROWS)
+                .enumerate()
+            {
+                let avail_h = bottom_limit.saturating_sub(ry);
+                if avail_h < 40 {
                     break;
                 }
-                sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 26, 6, pal.bg_elevated);
-                let summary = format!(
-                    "#{} [{}] pid={} {}.{} {}",
-                    item.id, item.state, item.pid, item.service, item.action, item.resource
+                let max_detail_lines = ((avail_h.saturating_sub(28)) / 14).clamp(1, 4) as usize;
+                let wrapped = wrap_chars(&item.resource, res_max_ch, max_detail_lines);
+                let row_h = 26 + (wrapped.len() as u64) * 14 + 4;
+                if ry + row_h > bottom_limit {
+                    break;
+                }
+                sb.rounded_rect(
+                    x + 8,
+                    ry,
+                    card_w.saturating_sub(16),
+                    row_h,
+                    6,
+                    pal.bg_elevated,
                 );
-                let max_ch = (card_w.saturating_sub(160) / 7).max(12) as usize;
+                let state_col = match item.state.as_str() {
+                    "pending" => pal.warning,
+                    "approved" => pal.success,
+                    "denied" | "expired" => pal.danger,
+                    _ => pal.text_muted,
+                };
+                let head = format!(
+                    "#{} [{}] pid={} {}.{}",
+                    item.id, item.state, item.pid, item.service, item.action
+                );
                 sb.text_px(
                     x + 14,
-                    center_text_y(ry, 26, 12),
+                    ry + 5,
                     12,
-                    WEIGHT_REGULAR,
+                    WEIGHT_MEDIUM,
                     FAMILY_MONO,
-                    pal.text_primary,
-                    &clip_chars(&summary, max_ch),
+                    state_col,
+                    &clip_chars(&head, hdr_max_ch),
+                );
+                for (li, line) in wrapped.iter().enumerate() {
+                    sb.text_px(
+                        x + 14,
+                        ry + 25 + (li as u64) * 14,
+                        11,
+                        WEIGHT_REGULAR,
+                        FAMILY_MONO,
+                        pal.text_primary,
+                        line,
+                    );
+                }
+                let full_summary = format!("{head} {}", item.resource);
+                sb.push_node(
+                    NODE_TICKET_LABEL_BASE + slot as u64,
+                    "label",
+                    &format!("ticket_{}", item.id),
+                    &full_summary,
+                    "",
+                    false,
+                    (
+                        x + 14,
+                        ry + 4,
+                        card_w.saturating_sub(156),
+                        row_h.saturating_sub(8),
+                    ),
+                    &[],
                 );
                 if item.state == "pending" {
                     let app_x = x + card_w.saturating_sub(136);
                     let den_x = x + card_w.saturating_sub(68);
                     sb.button(
-                        NODE_APPROVE_BASE + idx as u64,
+                        NODE_APPROVE_BASE + slot as u64,
                         &format!("approve_{}", item.id),
                         "Allow",
                         ButtonStyle::Success,
                         app_x,
-                        ry + 2,
+                        ry + 3,
                         62,
-                        22,
+                        20,
                         pal,
                     );
                     sb.button(
-                        NODE_DENY_BASE + idx as u64,
+                        NODE_DENY_BASE + slot as u64,
                         &format!("deny_{}", item.id),
                         "Deny",
                         ButtonStyle::Danger,
                         den_x,
-                        ry + 2,
+                        ry + 3,
                         56,
-                        22,
+                        20,
                         pal,
                     );
                 }
+                ry += row_h + 4;
             }
         }
 

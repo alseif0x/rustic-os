@@ -452,7 +452,35 @@ mod tests {
             Err(RBusError::Invalid)
         );
 
-        // `sys.launch_app` allowlist includes `install-gui` and `demo3d`.
+        // `sys.launch_app` requires EXEC (READ|WRITE alone is denied), and allowlist includes `install-gui` and `demo3d`.
+        assert_eq!(
+            engine
+                .handle_call(
+                    READER,
+                    &sys_req(
+                        "launch_app",
+                        vec![(String::from("app"), Value::Str(String::from("demo3d")))],
+                    ),
+                    14,
+                )
+                .status,
+            Err(RBusError::Denied)
+        );
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: READER.subject,
+                    scope: ResourceScope::Service(String::from("sys")),
+                    actions: ActionMask::EXEC,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: None,
+                    snapshot_name: None,
+                },
+                14,
+            )
+            .unwrap();
         for app in ["install-gui", "demo3d"] {
             let launch = engine.handle_call(
                 READER,
@@ -460,7 +488,7 @@ mod tests {
                     "launch_app",
                     vec![(String::from("app"), Value::Str(String::from(app)))],
                 ),
-                14,
+                15,
             );
             assert_eq!(launch.status, Ok(()));
             assert_eq!(launch.payload.get("app").and_then(Value::as_str), Some(app));

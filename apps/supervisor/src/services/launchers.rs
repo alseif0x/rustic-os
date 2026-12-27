@@ -15,8 +15,14 @@ use rustic_sdk::{
 
 use super::*;
 
+use super::child_binding::ChildBinding;
 use super::desktop::{notify_desktop_toast, query_active_session};
 use super::telemetry::publish_live_telemetry;
+
+/// `service:sys` rights of the surfaces where a person starts programs (Files, Store and the
+/// launcher). `EXEC` lets `sys.open_file` run executable content, so it is never issued to
+/// the assistant or to MCP clients.
+const LAUNCH_SURFACE_SYS: ActionMask = ActionMask::WRITE.union(ActionMask::EXEC);
 
 pub(super) fn reap_launcher_jobs(jobs: &mut Vec<TrackedJob>, rbus: &mut Option<RBusStack>) {
     let mut idx = 0usize;
@@ -62,6 +68,20 @@ pub(super) fn spawn_launcher_elf(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
     spec: LauncherSpec<'_>,
+) -> Option<u64> {
+    spawn_bound_launcher_elf(me, vfs, rbus, jobs, pending_rbus, spec, None)
+}
+
+/// Spawns like [`spawn_launcher_elf`] and gives the child `binding` before its first
+/// instruction runs, so no other client can take its place.
+pub(super) fn spawn_bound_launcher_elf(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    spec: LauncherSpec<'_>,
+    binding: Option<ChildBinding>,
 ) -> Option<u64> {
     if jobs.len() + pending_rbus.len() >= MAX_JOBS {
         return None;
@@ -125,6 +145,14 @@ pub(super) fn spawn_launcher_elf(
             kill_and_reap(child_pid);
             return None;
         }
+    }
+
+    if let Some(binding) = binding
+        && !binding.bind(rbus, child_pid)
+    {
+        let _ = rbus.client.revoke_subject(subject);
+        kill_and_reap(child_pid);
+        return None;
     }
 
     if runtime::control([
@@ -289,6 +317,12 @@ pub(super) fn launch_assistant_app(
             ConfirmationPolicy::None,
         ),
         (
+            // Acting in another application's window always needs a human-approved ticket.
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::EXEC,
+            ConfirmationPolicy::Required,
+        ),
+        (
             ResourceScope::Service(String::from("net")),
             ActionMask::READ | ActionMask::WRITE,
             ConfirmationPolicy::None,
@@ -310,7 +344,7 @@ pub(super) fn launch_assistant_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::READ | ActionMask::WRITE,
+            ActionMask::READ,
             ConfirmationPolicy::None,
         ),
         (
@@ -495,6 +529,10 @@ pub(super) fn launch_terminal_app(
     pending_rbus: &[PendingRBusChild],
     args: &str,
 ) {
+    // `edit` works on a file with the terminal's own rights, so it needs them where the
+    // signed-in user may write.
+    let (_, home, is_admin) = query_active_session(rbus);
+    let edit_scope = if is_admin { String::from("/") } else { home };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -509,6 +547,11 @@ pub(super) fn launch_terminal_app(
         (
             ResourceScope::Workspace(String::from("/")),
             ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(edit_scope),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
             ConfirmationPolicy::None,
         ),
     ];
@@ -553,7 +596,7 @@ pub(super) fn launch_files_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::WRITE,
+            LAUNCH_SURFACE_SYS,
             ConfirmationPolicy::None,
         ),
         (
@@ -631,7 +674,7 @@ pub(super) fn launch_install_gui_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::READ | ActionMask::WRITE,
+            ActionMask::READ | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (
@@ -673,7 +716,11 @@ pub(super) fn launch_login_gui_app(
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ActionMask::READ
+                | ActionMask::WRITE
+                | ActionMask::CREATE
+                | ActionMask::DELETE
+                | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (
@@ -683,7 +730,7 @@ pub(super) fn launch_login_gui_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::READ | ActionMask::WRITE,
+            ActionMask::READ | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
     ];
@@ -725,10 +772,21 @@ pub(super) fn launch_settings_app(
     } else {
         ActionMask::READ
     };
+    let sys_mask = if is_admin {
+        ActionMask::READ | ActionMask::ADMIN
+    } else {
+        ActionMask::READ
+    };
+    let ui_base = ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE;
+    let ui_mask = if is_admin {
+        ui_base | ActionMask::ADMIN
+    } else {
+        ui_base
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ui_mask,
             ConfirmationPolicy::None,
         ),
         (
@@ -748,7 +806,7 @@ pub(super) fn launch_settings_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::READ | ActionMask::WRITE,
+            sys_mask,
             ConfirmationPolicy::None,
         ),
         (
@@ -1019,13 +1077,18 @@ pub(super) fn launch_store_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("net")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Service(String::from("session")),
             ActionMask::READ,
             ConfirmationPolicy::None,
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::WRITE,
+            LAUNCH_SURFACE_SYS,
             ConfirmationPolicy::None,
         ),
         (
@@ -1245,7 +1308,7 @@ pub(super) fn launch_spotlight_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::WRITE,
+            LAUNCH_SURFACE_SYS,
             ConfirmationPolicy::None,
         ),
     ];

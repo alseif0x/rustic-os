@@ -12,59 +12,127 @@ use rustic_rbus::{
 
 use super::*;
 
+/// Longest label a ticket carries for the approver.
+const MAX_TICKET_LABEL_BYTES: usize = 1024;
+
+/// Canonical encoded call bytes for approval tickets and idempotency binding.
+fn canonical_call_bytes(req: &CallRequest) -> Option<Vec<u8>> {
+    let mut call = req.clone();
+    call.confirmed = false;
+    call.idempotency_key = None;
+    call.args
+        .retain(|(key, _)| !matches!(key.as_str(), "tick" | "confirmed" | "idempotency_key"));
+    call.encode().ok()
+}
+
+/// SHA-256 fingerprint of a call without transient replay/confirmation fields.
+pub(super) fn canonical_call_hash(req: &CallRequest) -> Option<[u8; 32]> {
+    canonical_call_bytes(req).map(|bytes| rustic_crypto::sha256(&bytes))
+}
+
+/// What a ticket approves: the whole encoded call, service and action included, without the
+/// fields that do not change its effect. The encoded form keeps the queue's memory bounded.
+fn ticket_call(req: &CallRequest) -> Result<Vec<u8>, ExecFailure> {
+    canonical_call_bytes(req)
+        .filter(|encoded| encoded.len() <= MAX_TICKET_CALL_BYTES)
+        .ok_or_else(|| ExecFailure::with_detail(RBusError::TooLarge, "call_too_large_to_approve"))
+}
+
 impl<F: BrokerFs> BrokerEngine<F> {
+    /// Finds the live approval for exactly this call, given under the `grants` that ask for it:
+    /// same subject, label and arguments.
     pub(super) fn find_approved_ticket(
         &self,
         subject: SubjectId,
-        service: &str,
-        action: &str,
-        resource: &str,
+        req: &CallRequest,
+        label: &str,
+        grants: &[GrantId],
         tick: u64,
     ) -> Option<usize> {
-        self.approvals.iter().position(|rec| {
-            rec.state == ApprovalState::Approved
-                && rec.subject == subject
-                && rec.service == service
-                && rec.action == action
-                && rec.resource == resource
-                && tick < rec.expires_tick
-        })
+        let mut approved = self
+            .approvals
+            .iter()
+            .enumerate()
+            .filter(|(_, rec)| rec.state == ApprovalState::Approved && rec.is_live(tick))
+            .filter(|(_, rec)| rec.subject == subject && rec.resource == label)
+            .filter(|(_, rec)| rec.grants == grants)
+            .peekable();
+        approved.peek()?;
+        let call = ticket_call(req).ok()?;
+        approved
+            .find(|(_, rec)| rec.call == call)
+            .map(|(idx, _)| idx)
     }
 
+    /// Returns the id of the live pending ticket for this call, queueing one if needed.
+    ///
+    /// The queue is shared, so one subject may hold only a bounded number of live pending
+    /// tickets and room is made only by dropping finished or expired ones, oldest first.
     pub(super) fn enqueue_pending_approval(
         &mut self,
         subject: SubjectId,
-        service: &str,
-        action: &str,
-        resource: &str,
+        req: &CallRequest,
+        label: &str,
+        grants: Vec<GrantId>,
         tick: u64,
-    ) -> u64 {
-        if let Some(existing) = self.approvals.iter().find(|rec| {
-            rec.state == ApprovalState::Pending
-                && rec.subject == subject
-                && rec.service == service
-                && rec.action == action
-                && rec.resource == resource
-                && tick < rec.expires_tick
+    ) -> Result<u64, ExecFailure> {
+        let call = ticket_call(req)?;
+        if label.len() > MAX_TICKET_LABEL_BYTES {
+            return Err(ExecFailure::with_detail(
+                RBusError::TooLarge,
+                "label_too_long_to_approve",
+            ));
+        }
+        let mut live_subject: Vec<&mut ApprovalRecord> = self
+            .approvals
+            .iter_mut()
+            .filter(|rec| rec.subject == subject && rec.is_live(tick))
+            .collect();
+        if let Some(existing) = live_subject.iter_mut().find(|rec| {
+            rec.state == ApprovalState::Pending && rec.resource == label && rec.call == call
         }) {
-            return existing.id;
+            // Nobody has decided yet, so the decision will be about the present grants.
+            existing.grants = grants;
+            return Ok(existing.id);
+        }
+        if live_subject.len() >= MAX_PENDING_APPROVALS_PER_SUBJECT {
+            return Err(ExecFailure::with_detail(
+                RBusError::Full,
+                "too_many_pending_approvals",
+            ));
         }
         if self.approvals.len() >= MAX_APPROVAL_ENTRIES {
-            self.approvals.remove(0);
+            let oldest_done = self
+                .approvals
+                .iter()
+                .position(|rec| !rec.is_live(tick))
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Full, "approval_queue_full"))?;
+            self.approvals.remove(oldest_done);
         }
         let id = self.next_approval_id;
         self.next_approval_id = self.next_approval_id.saturating_add(1);
         self.approvals.push(ApprovalRecord {
             id,
             subject,
-            service: String::from(service),
-            action: String::from(action),
-            resource: String::from(resource),
+            service: req.service.clone(),
+            action: req.action.clone(),
+            resource: String::from(label),
+            call,
+            grants,
             state: ApprovalState::Pending,
             created_tick: tick,
             expires_tick: tick.saturating_add(DEFAULT_APPROVAL_TTL_TICKS),
         });
-        id
+        Ok(id)
+    }
+
+    /// Closes the unfinished tickets that `ended` selects.
+    pub(super) fn close_approvals(&mut self, ended: impl Fn(&ApprovalRecord) -> bool) {
+        for rec in &mut self.approvals {
+            if matches!(rec.state, ApprovalState::Pending | ApprovalState::Approved) && ended(rec) {
+                rec.finish(ApprovalState::Closed);
+            }
+        }
     }
 
     pub(super) fn exec_approval_list(
@@ -79,11 +147,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .approvals
             .iter()
             .map(|rec| {
-                let state_str = if rec.state == ApprovalState::Pending && tick >= rec.expires_tick {
-                    "expired"
-                } else {
-                    rec.state.as_str()
-                };
+                let state_str =
+                    if matches!(rec.state, ApprovalState::Pending | ApprovalState::Approved)
+                        && tick >= rec.expires_tick
+                    {
+                        "expired"
+                    } else {
+                        rec.state.as_str()
+                    };
                 Value::Map(vec![
                     (String::from("id"), Value::U64(rec.id)),
                     (String::from("pid"), Value::U64(rec.subject.pid)),
@@ -132,13 +203,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             rec.state = ApprovalState::Approved;
         } else {
-            if matches!(rec.state, ApprovalState::Consumed | ApprovalState::Denied) {
+            if !matches!(rec.state, ApprovalState::Pending | ApprovalState::Approved) {
                 return Err(ExecFailure::simple(
                     RBusError::Invalid,
                     "approval_already_final",
                 ));
             }
-            rec.state = ApprovalState::Denied;
+            rec.finish(ApprovalState::Denied);
         }
         let payload = Value::Map(vec![
             (String::from("id"), Value::U64(rec.id)),

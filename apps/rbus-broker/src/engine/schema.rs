@@ -1201,7 +1201,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
             description: String::from(
                 "Query or switch active desktop keyboard layout ('us' or 'es')",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::READ,
             params: vec![param(
                 "layout",
                 ParamType::Str,
@@ -1214,7 +1214,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
             description: String::from(
                 "Switch or query desktop visual theme ('dark' or 'light'), persisted to /etc/settings.cfg",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::READ,
             params: vec![param(
                 "mode",
                 ParamType::Str,
@@ -1227,7 +1227,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
             description: String::from(
                 "Dynamically switch VirtIO-GPU desktop display resolution (e.g. 1280x800 or 1920x1080)",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::ADMIN,
             params: vec![
                 param(
                     "width",
@@ -1312,7 +1312,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
             description: String::from(
                 "Capture the live desktop framebuffer to a standard PNG file in VFS",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::ADMIN,
             params: vec![param(
                 "path",
                 ParamType::Str,
@@ -1333,7 +1333,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
             description: String::from(
                 "Update Aurora Forge v5 shell accent, wallpaper, layout, topbar, controls, or theme",
             ),
-            required_action: ActionMask::WRITE,
+            required_action: ActionMask::ADMIN,
             params: vec![
                 param(
                     "accent",
@@ -1365,7 +1365,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         },
     ];
     ui_actions.extend(super::ui_a11y_ops::ui_a11y_action_descs());
-    ui_actions.extend(super::ui_ops::ui_m92_action_descs());
+    ui_actions.extend(super::ui_shell_ops::ui_m92_action_descs());
     registry.register(ServiceDesc {
         name: String::from("ui"),
         version: String::from("0.1.0"),

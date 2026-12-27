@@ -508,3 +508,171 @@ fn guard_syncs_light_theme_adapts_diff_colors_resizes_and_stays_under_cmd_budget
             .any(|c| { c.get("color").and_then(Value::as_u64) == Some(u64::from(light_add_bg)) })
     );
 }
+
+#[test]
+fn guard_prioritizes_pending_tickets_wraps_long_resources_and_pages_cleanly() {
+    struct MultiTicketBus {
+        events: VecDeque<(u64, &'static str, &'static str)>,
+        tickets: Vec<(u64, &'static str, String)>,
+        decided: Vec<(u64, &'static str)>,
+        last_nodes: Vec<Value>,
+        last_cmds: Vec<Value>,
+    }
+
+    impl GuardBus for MultiTicketBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("window_id"), Value::U64(9))]),
+                    audit_seq: 1,
+                }),
+                ("ui", "set_scene") => {
+                    if let Some(nodes) = req.arg("nodes").and_then(Value::as_list) {
+                        self.last_nodes = nodes.to_vec();
+                    }
+                    if let Some(cmds) = req.arg("cmds").and_then(Value::as_list) {
+                        self.last_cmds = cmds.to_vec();
+                    }
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 2,
+                    })
+                }
+                ("ui", "close") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Null,
+                    audit_seq: 2,
+                }),
+                ("ui", "poll_event") => {
+                    if let Some((node_id, action, arg)) = self.events.pop_front() {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(node_id)),
+                                (String::from("action"), Value::Str(String::from(action))),
+                                (String::from("arg"), Value::Str(String::from(arg))),
+                            ]),
+                            audit_seq: 3,
+                        })
+                    } else {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![(
+                                String::from("has_event"),
+                                Value::Bool(false),
+                            )]),
+                            audit_seq: 3,
+                        })
+                    }
+                }
+                ("approval", "list") => {
+                    let entries = self
+                        .tickets
+                        .iter()
+                        .map(|(id, st, res)| {
+                            Value::Map(vec![
+                                (String::from("id"), Value::U64(*id)),
+                                (String::from("pid"), Value::U64(42)),
+                                (String::from("state"), Value::Str(String::from(*st))),
+                                (String::from("service"), Value::Str(String::from("vfs"))),
+                                (String::from("action"), Value::Str(String::from("write"))),
+                                (String::from("resource"), Value::Str(res.clone())),
+                            ])
+                        })
+                        .collect();
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("entries"), Value::List(entries))]),
+                        audit_seq: 4,
+                    })
+                }
+                ("approval", "approve") => {
+                    let id = req.arg("id").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(t) = self.tickets.iter_mut().find(|t| t.0 == id) {
+                        t.1 = "approved";
+                    }
+                    self.decided.push((id, "approve"));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("state"),
+                            Value::Str(String::from("approved")),
+                        )]),
+                        audit_seq: 5,
+                    })
+                }
+                _ => Err(RBusError::NotFound),
+            }
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let long_resource = String::from(
+        r#""/work/releases/v5.0/artifacts/security-manifest.json" (4096 bytes, sha256 7692c3ad3540bb80deadbeef12345678)"#,
+    );
+    // 6 finished tickets first, followed by 2 new pending tickets (#7 and #8).
+    let mut tickets = Vec::new();
+    for id in 1..=6u64 {
+        tickets.push((id, "consumed", format!("/work/old-{id}.txt")));
+    }
+    tickets.push((7, "pending", long_resource.clone()));
+    tickets.push((
+        8,
+        "pending",
+        String::from(r#""/work/src.txt" -> "/work/dst.txt""#),
+    ));
+
+    // Inspect initial scene (via refresh click), page forward to #8, approve #8, then close.
+    let mut bus = MultiTicketBus {
+        events: VecDeque::from([
+            (NODE_REFRESH, "click", ""),
+            (NODE_APPROVAL_NEXT, "click", ""),
+            (NODE_APPROVE_BASE, "click", ""),
+            (0, "close", ""),
+        ]),
+        tickets,
+        decided: Vec::new(),
+        last_nodes: Vec::new(),
+        last_cmds: Vec::new(),
+    };
+    let cfg = GuardConfig::parse("").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.decisions, 1);
+    // Paging forward by 1 moved pending ticket #8 into slot 0, so NODE_APPROVE_BASE approved #8!
+    assert_eq!(bus.decided, vec![(8, "approve")]);
+
+    // After #8 was approved, #7 is still pending at slot 0 with its full SHA-256 wrapped across lines.
+    assert!(
+        bus.last_nodes
+            .iter()
+            .any(|n| n.get("name").and_then(Value::as_str) == Some("approve_7")),
+        "pending ticket #7 must remain visible ahead of closed tickets"
+    );
+    let rendered_text: String = bus
+        .last_cmds
+        .iter()
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect::<Vec<&str>>()
+        .join(" ");
+    assert!(
+        rendered_text.contains("7692c3ad3540bb80deadbeef12345678"),
+        "expected full SHA-256 hash rendered across wrapped lines, got: {rendered_text}"
+    );
+    assert!(
+        rendered_text.contains("security-manifest.json"),
+        "expected full filename rendered, got: {rendered_text}"
+    );
+}

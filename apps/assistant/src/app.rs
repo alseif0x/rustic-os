@@ -21,7 +21,7 @@ use rustic_ui::{Rect, WindowChrome};
 use crate::client::{AssistantReply, EndpointSpec, ToolCall, parse_chat_response};
 use crate::providers::{AgentMessage, LlmProvider, StreamTurnAccumulator, encode_provider_request};
 use crate::render::{SceneSnapshot, render_copilot_scene, sync_copilot_theme, ui_req};
-use crate::tools::{MissionContext, execute_os_tool};
+use crate::tools::{MissionContext, PendingApproval, execute_os_tool};
 
 const DEFAULT_WIN_X: u64 = 64;
 const DEFAULT_WIN_Y: u64 = 52;
@@ -152,14 +152,6 @@ impl AssistantFailure {
     }
 }
 
-#[derive(Clone, Debug)]
-struct PendingMutation {
-    req: CallRequest,
-    path: String,
-    approval_id: u64,
-    snapshot: String,
-}
-
 struct AssistantState {
     client_w: u32,
     client_h: u32,
@@ -172,7 +164,7 @@ struct AssistantState {
     mission: MissionContext,
     status_line: String,
     snap_seq: u64,
-    pending: Option<PendingMutation>,
+    pending: Option<PendingApproval>,
     prompts_sent: usize,
     approved_mutations: usize,
     streamed_chunks: usize,
@@ -356,6 +348,10 @@ impl AssistantState {
             self.push_line(outcome.trace_line);
             self.status_line = outcome.status;
             let _ = push_scene(window_id, self, bus);
+            if outcome.approval.is_some() {
+                self.pending = outcome.approval;
+                return;
+            }
 
             if !was_sse {
                 // Preserve deterministic single-turn behavior for non-streaming fixtures.
@@ -766,11 +762,10 @@ impl AssistantState {
                     "Approval #{approval_id} required for vfs.write {path} (snap={snap_name})"
                 ));
                 self.status_line = format!("Waiting approval #{approval_id} (snap={snap_name})");
-                self.pending = Some(PendingMutation {
+                self.pending = Some(PendingApproval {
+                    id: approval_id,
                     req: write_req,
-                    path: String::from(path),
-                    approval_id,
-                    snapshot: snap_name,
+                    effect: format!("vfs.write {path} (snap={snap_name})"),
                 });
             }
             Ok(resp) => {
@@ -793,25 +788,16 @@ impl AssistantState {
             Ok(resp) if resp.status.is_ok() => {
                 self.pending = None;
                 self.approved_mutations += 1;
-                self.push_line(format!(
-                    "Approved #{}: wrote {} (snap={})",
-                    pending.approval_id, pending.path, pending.snapshot
-                ));
-                self.status_line = format!(
-                    "Applied vfs.write {} (snap={})",
-                    pending.path, pending.snapshot
-                );
+                self.push_line(format!("Approved #{}: {}", pending.id, pending.effect));
+                self.status_line = format!("Applied {}", pending.effect);
             }
             Ok(resp) if resp.status == Err(RBusError::ConfirmationRequired) => {
-                self.status_line = format!(
-                    "Still waiting approval #{} in Agent Guard",
-                    pending.approval_id
-                );
+                self.status_line = format!("Still waiting approval #{} in Agent Guard", pending.id);
             }
             Ok(resp) => {
                 let err = resp.status.err().map_or("denied", RBusError::as_str);
                 self.pending = None;
-                self.push_line(format!("Action #{} rejected: {err}", pending.approval_id));
+                self.push_line(format!("Action #{} rejected: {err}", pending.id));
                 self.status_line = format!("Action rejected: {err}");
             }
             Err(err) => {
@@ -1074,6 +1060,7 @@ mod tests {
         network_offline: bool,
         ai_infer_prompts: Vec<String>,
         last_scene_texts: Vec<String>,
+        ui_actions: usize,
     }
 
     impl MockAssistantBus {
@@ -1090,6 +1077,7 @@ mod tests {
                 network_offline: false,
                 ai_infer_prompts: Vec::new(),
                 last_scene_texts: Vec::new(),
+                ui_actions: 0,
             }
         }
     }
@@ -1237,6 +1225,20 @@ mod tests {
                         audit_seq: 4,
                     })
                 }
+                ("ui", "action") => {
+                    assert!(!req.confirmed, "Copilot must never self-confirm UI actions");
+                    self.ui_actions += usize::from(self.approved);
+                    Ok(CallResponse {
+                        status: if self.approved {
+                            Ok(())
+                        } else {
+                            Err(RBusError::ConfirmationRequired)
+                        },
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("approval_id"), Value::U64(3))]),
+                        audit_seq: 6,
+                    })
+                }
                 ("sys", "power_info") => Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
@@ -1377,6 +1379,34 @@ mod tests {
         assert!(
             bus.scene_updates >= 6,
             "expected progressive streaming scene updates"
+        );
+    }
+
+    #[test]
+    fn action_in_another_window_waits_for_approval_and_is_applied_once() {
+        let mut bus = MockAssistantBus::new([
+            (NODE_PROV_OPENAI, "click", ""),
+            (NODE_ASK, "click", ""),
+            (NODE_APPLY_APPROVED, "click", ""),
+            (0, "close", ""),
+        ]);
+        bus.stream_turns.push_back(vec![
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"ui.action\",\"arguments\":\"{\\\"window_id\\\":5,\\\"node_id\\\":12,\\\"action\\\":\\\"click\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        let cfg = AssistantConfig::parse(
+            "url=https://fixture.rustic.test:8443/v1/chat/completions ip=10.0.2.2",
+        )
+        .unwrap();
+        let report = execute(&cfg, &mut bus).unwrap();
+        assert_eq!(bus.ui_actions, 1);
+        assert_eq!(report.approved_mutations, 1);
+        assert!(
+            bus.last_scene_texts
+                .iter()
+                .any(|t| t.contains("Applied ui.action click on win=5#12")),
+            "{:?}",
+            bus.last_scene_texts
         );
     }
 

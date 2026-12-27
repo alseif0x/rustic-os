@@ -8,14 +8,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_net::{TarEntry, TarError, decode_tar_gz, encode_tar_gz};
-use rustic_rbus::{
-    ActionMask, CallRequest, RBusError, ResourceScope, Value, normalize_workspace_path,
-};
+use rustic_rbus::{CallRequest, RBusError, Value, normalize_workspace_path};
 use rustic_sdk::vfs::{FileKind, VfsError};
 
 use crate::engine::{
-    BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
-    optional_str_arg, require_str_arg,
+    BrokerEngine, BrokerFs, ExecFailure, ExecSuccess, map_vfs_error, optional_str_arg,
+    require_str_arg,
 };
 
 const MAX_TAR_DEPTH: usize = 16;
@@ -25,28 +23,9 @@ const MAX_TAR_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 impl<F: BrokerFs> BrokerEngine<F> {
     pub(crate) fn exec_ui_screenshot(
         &mut self,
-        caller: CallerContext,
         req: &CallRequest,
-        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
-        let dest_path = match optional_str_arg(req, "path")? {
-            Some(raw) if !raw.is_empty() => {
-                normalize_workspace_path(raw).map_err(ExecFailure::from_err)?
-            }
-            _ => self.allocate_screenshot_path(),
-        };
-
-        if !caller.is_admin {
-            self.authority
-                .authorize(
-                    caller.subject,
-                    &ResourceScope::Workspace(dest_path.clone()),
-                    ActionMask::WRITE,
-                    tick,
-                    false,
-                )
-                .map_err(ExecFailure::from_err)?;
-        }
+        let dest_path = self.screenshot_path(req)?;
 
         let (width, height, png) = {
             let ui = self.ui.as_deref_mut().ok_or_else(|| {
@@ -85,10 +64,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_vfs_tar_create(
         &mut self,
-        caller: CallerContext,
         raw_archive_path: &str,
         req: &CallRequest,
-        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let archive_path =
             normalize_workspace_path(raw_archive_path).map_err(ExecFailure::from_err)?;
@@ -99,18 +76,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 RBusError::Invalid,
                 "cannot_archive_root",
             ));
-        }
-
-        if !caller.is_admin {
-            self.authority
-                .authorize(
-                    caller.subject,
-                    &ResourceScope::Workspace(source_path.clone()),
-                    ActionMask::READ,
-                    tick,
-                    false,
-                )
-                .map_err(ExecFailure::from_err)?;
         }
 
         let base_name = source_path
@@ -161,26 +126,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_vfs_tar_extract(
         &mut self,
-        caller: CallerContext,
         raw_dest_path: &str,
         req: &CallRequest,
-        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let dest_dir = normalize_workspace_path(raw_dest_path).map_err(ExecFailure::from_err)?;
         let archive_raw = require_str_arg(req, "archive")?;
         let archive_path = normalize_workspace_path(archive_raw).map_err(ExecFailure::from_err)?;
-
-        if !caller.is_admin {
-            self.authority
-                .authorize(
-                    caller.subject,
-                    &ResourceScope::Workspace(archive_path.clone()),
-                    ActionMask::READ,
-                    tick,
-                    false,
-                )
-                .map_err(ExecFailure::from_err)?;
-        }
 
         let raw = self
             .fs
@@ -273,6 +224,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("entries"), Value::List(items)),
         ]);
         Ok((None, payload, archive_path))
+    }
+
+    /// Destination of `ui.screenshot`: the `path` argument or the next free default name.
+    pub(crate) fn screenshot_path(&mut self, req: &CallRequest) -> Result<String, ExecFailure> {
+        match optional_str_arg(req, "path")? {
+            Some(raw) => normalize_workspace_path(raw).map_err(ExecFailure::from_err),
+            None => Ok(self.allocate_screenshot_path()),
+        }
     }
 
     fn allocate_screenshot_path(&mut self) -> String {

@@ -15,8 +15,8 @@ use rustic_rbus::{
 };
 
 use crate::engine::{
-    BrokerEngine, BrokerFs, ExecFailure, ExecSuccess, map_vfs_error, optional_str_arg,
-    require_str_arg,
+    BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
+    optional_str_arg, require_str_arg,
 };
 
 /// Encrypted keyring database file residing strictly inside ChaCha20-Poly1305 `/vault`.
@@ -893,9 +893,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:ui")))
     }
 
-    pub(crate) fn exec_ui_notify(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_ui_notify(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let title = req.arg("title").and_then(Value::as_str).unwrap_or("");
         let body = req.arg("body").and_then(Value::as_str).unwrap_or("");
+        if !caller.is_admin && title.trim().is_empty() && body.trim().is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
         let ui = self
             .ui
             .as_deref_mut()
