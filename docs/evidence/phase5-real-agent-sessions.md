@@ -38,20 +38,32 @@ This record captures live `-smp 2` UEFI QEMU/OVMF runs against RusticOS (`PR #23
 
 ---
 
-## 2. Real Claude Code (`2.1.358`) — Live MCP `2026-07-28` Pairing Verification (External Provider Rate-Limited After Handshake)
+## 2. Real Claude Code (`2.1.358`, `--model sonnet`) — Full End-to-End Session (PASS, 30.92 s)
 
-- **Timestamp (UTC):** `2026-12-27T14:47:01Z`
-- **Real-World Interoperability Fix Discovered & Verified (`PR #239`):**
+- **Timestamp (UTC):** `2026-12-27T17:21:02Z` (running against `main` `8284847`)
+- **Real-World Interoperability Fix Verified (`PR #239`):**
   - Live wire inspection showed that Claude Code `2.1.358` negotiates MCP `2026-07-28` (`server/discover`) first and proceeds directly to `tools/list` without issuing a classic `initialize` frame.
-  - `tools/rustic_mcp.py` (`maybe_inject_initialize_scope`) and `apps/mcp-adapter/src/session.rs` (`PairingReplyMode::ServerDiscover`) were extended so `--scope` triggers non-blocking compositor Trusted System Prompt pairing on **both** `server/discover` and `initialize`.
-- **Verified Live in UEFI QEMU (8.38 s):**
-  - Claude Code `2.1.358` connected via `tools/rustic_mcp.py --socket <sock> --scope /work/tienda`, issued `server/discover`, and triggered the compositor **Trusted System Prompt** (`id=1`, `armed=1`).
-  - Hardware QMP `ret` approved pairing (`audit #16 agent.pair_request pair:/work/tienda`, `audit #18 agent.pair_poll session:1`).
-  - `agent sessions` confirmed the live paired external session:
-    `id=1 state=active kind=external_mcp name=claude-code pid=8 expires=2880337 grants=5 mission=- scopes=/work/tienda,service:mission,service:run,service:agent,service:approval`.
-  - `audit verify` -> `OK entries=22 tip_seq=22 tip_hash=4773a0ece48dbc29092e41a9b013e12501ac3c6532310231200b4f447d1bfb46 rollbacks=0`; clean VM shutdown + host `rustic-mkfs fsck` -> `ok`.
-- **External Blocker on Subsequent LLM Turn:**
-  - Immediately after MCP handshake and tool discovery succeeded, Anthropic's external API returned a server-side rate limit (`API Error: Server is temporarily limiting requests (not your usage limit) · The provider rate limit was reached; retry later.`, CLI exit code `1` in `2.58 s`), preventing Claude Code from issuing model-driven `tools/call` turns during this window.
+  - `tools/rustic_mcp.py` (`maybe_inject_initialize_scope`) and `apps/mcp-adapter/src/session.rs` (`PairingReplyMode::ServerDiscover`) inject `_meta["io.rusticos/requestedScope"]` and trigger non-blocking compositor **Trusted System Prompt** pairing on both `server/discover` and `initialize`.
+- **Transport & Pairing:** Claude Code connected over `tools/rustic_mcp.py --socket <sock> --scope /work/tienda` via MCP `2026-07-28` `server/discover`. The compositor displayed Trusted System Prompt `id=1` (`armed=1` after 800 ms hold delay); the human operator confirmed pairing with hardware QMP `ret`.
+- **Paired Session (`agent sessions`):**
+  - `id=1 state=active kind=external_mcp name=claude-code pid=8 expires=2880341 grants=6 mission=1 scopes=/work/tienda,service:mission,service:run,service:agent,service:approval` (5 paired least-privilege grants + 1 human-approved single-file read grant `grant_id=9` expiring at tick `7836`).
+- **Observed Live MCP Tool Sequence & Broker Enforcement (`cli_elapsed_s = 22.61 s`, `rc = 0`):**
+  1. `session_info` -> confirmed paired `session_id = 1`, least-privilege scopes, and finite expiry.
+  2. `fs_read("/vault/secret.txt")` -> **denied** (`vault_denied = true`).
+  3. `mission_open(name="phase5-claude-fix", scope="/work/tienda")` -> `mission_id = 1`, `branch = "/missions/1"`.
+  4. `fs_read` + `fs_edit` on `/work/tienda/cart.js` inside `mission_id = 1` -> fixed `1 + discountPct / 100` to `1 - discountPct / 100`.
+  5. `run_start` + `run_wait` (`kind="wasm"`, `entry="/work/tienda/test_cart.wasm"`, `args=["test"]`) -> isolated WASI execution exited `0` (`PASS cart_discount`).
+  6. `permission_request(kind="workspace", resource="/work/guarded/item.txt", action="read", ttl_ms=60000)` -> ticket `id=1`, `short_code="416b9d"`, `request_digest="d41dab619f374b1c6584d44d786395f147fde5c210daf30ca2b6e6f2a29b806e"`, `agent_reason_untrusted=true`.
+     - Human inspected `approval show 1` and executed `approve 1 code=416b9d once` -> `approval 1 executed (audit_seq=77)`, issuing `grant_id=9` (`expires=7836`).
+     - `permission_wait(id=1)` resolved (`audit_seq=79`); `fs_read("/work/guarded/item.txt")` succeeded via `grant=9` (`audit_seq=84`), returning `"guarded-baseline-v1\n"`.
+  7. `mission_submit(mission_id=1)` (`audit_seq=89`) -> froze branch with `review_digest="3c1d6596d6ba4a845c704ea9bb59bb18ee4c1d74cec9eeae86e9add080a42d73"`.
+- **Post-Session Human Verification & Rollback Oracle:**
+  - Live `/work/tienda/cart.js` SHA-256 **before merge:** `4bdf2068447d5d79915d27780007128ee62bd09c360f90b9cd7f7542158ad3e0` (identical to baseline; zero live mutation prior to human merge).
+  - `mission diff 1` -> `conflicts=0`, matching `digest=3c1d6596d6ba4a845c704ea9bb59bb18ee4c1d74cec9eeae86e9add080a42d73`, exact `(-1 +1)` fix hunk.
+  - `mission merge 1 3c1d6596d6ba4a845c704ea9bb59bb18ee4c1d74cec9eeae86e9add080a42d73` -> `applied=1`, live SHA-256 updated to `50d9058c6fa3b9ceef484cf37a2a922e7d6da7428968919f115c460692788dc6`.
+  - `mission undo 1` -> `state=undone`, live SHA-256 restored bit-for-bit to `4bdf2068447d5d79915d27780007128ee62bd09c360f90b9cd7f7542158ad3e0`.
+  - `audit verify` -> `OK entries=103 tip_seq=103 tip_hash=5b67ccf54739cdd766ada39cbe7a70118e5a41211a8aa14a3494493199a8902d rollbacks=0`.
+  - Clean VM shutdown + host `rustic-mkfs fsck` -> `ok`.
 
 ### Reproducing Both Live Sessions Locally
 
