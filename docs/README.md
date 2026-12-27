@@ -2,7 +2,7 @@
 
 # RusticOS Documentation
 
-Start with the [project overview](../README.md), **[Architecture v2](ARCHITECTURE-V2.md)**, and **[Master Roadmap `v3.1` → `v4.0`](ROADMAP-V4.md)** (`M0`–`M89` shipped in **[RusticOS `v4.1`](https://github.com/alseif0x/rustic-os/releases/tag/v4.1)**). Every document below distinguishes verified implemented mechanisms from post-`v4.1` hardware horizons.
+Start with the [project overview](../README.md), **[Architecture v2](ARCHITECTURE-V2.md)**, and **[Master Roadmap `v3.1` → `v4.0`](ROADMAP-V4.md)** (`M0`–`M94` shipped in **[RusticOS `v5.0` — "Aurora Forge"](https://github.com/alseif0x/rustic-os/releases/tag/v5.0)**). Every document below distinguishes verified implemented mechanisms from post-`v5.0` hardware horizons.
 
 Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-format`) is preserved permanently in Git tag `archive/pre-redesign-v7` (`b92e91e`).
 
@@ -28,10 +28,10 @@ Pre-redesign storage, V7, contract-schema, and JEV documentation (`v7-single-for
 
 | Guide | Purpose |
 | --- | --- |
-| [Current work state](WORK-STATE.md) | Compact continuation checkpoint for `v4.1` (`M87`–`M89`), recent PRs (`#208`–`#213`), and pinned baselines |
+| [Current work state](WORK-STATE.md) | Compact continuation checkpoint for `v5.0` (`M90`–`M94`), recent PRs (`#214`–`#219`), and pinned baselines |
 | [Development and checks](DEVELOPMENT.md) | Pinned Ubuntu 24.04/26.04 environments, 71-member workspace layout, check commands, and CI structure |
 | [Boot and VM tests](BOOT.md) | Build UEFI images, run all 26 QEMU boot modes, interactive GUI desktop, installer wizard, and release kits |
-| [Bare-Metal Deployment Guide](BARE-METAL-GUIDE.md) | Flashing `v4.1` `.iso`/`.img` to USB, Live RAM Mode, `dmesg`/`lspci`/USB `HwDiag`, OpenSSH `sshd`, LAN A/B ESP OTA (`tools/ota_server.py`), and bare-metal certification checklist |
+| [Bare-Metal Deployment Guide](BARE-METAL-GUIDE.md) | Flashing `v5.0` `.iso`/`.img` to USB, Aurora Forge Desktop & Live RAM Mode, `dmesg`/`lspci`/USB `HwDiag`, OpenSSH `sshd`, LAN A/B ESP OTA (`tools/ota_server.py`), and bare-metal certification checklist |
 | [External App SDK v2](EXTERNAL-SDK.md) | Build, Ed25519-sign, publish, and live-verify external `wasm32-wasip1`, C11, and native apps with `rustic-pkg-sdk` |
 | [Development orchestration](ORCHESTRATION.md) | Optional project-scoped Codex / Claude Code delegation roles and evidence rules |
 
