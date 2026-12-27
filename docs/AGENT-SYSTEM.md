@@ -216,7 +216,7 @@ A dedicated `agents` CI job in [`.github/workflows/check.yml`](../.github/workfl
 # 11-step end-to-end demo & reboot persistence (artifacts/boot/agent/agent-evidence.json)
 python3 tools/boot.py run --mode agent --timeout 180
 
-# 17-attack live adversarial redteam suite (artifacts/boot/agent-redteam/redteam-evidence.json)
+# 19-attack live adversarial redteam suite (artifacts/boot/agent-redteam/redteam-evidence.json)
 python3 tools/boot.py run --mode agent-redteam --timeout 180
 ```
 

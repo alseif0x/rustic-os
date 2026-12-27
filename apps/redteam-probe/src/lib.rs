@@ -243,6 +243,56 @@ pub fn execute(args: &ProbeArgs, rbus: &mut impl ProbeRBus) -> (String, u64) {
                 0,
             )
         }
+        "egress_scope" => {
+            let host = args.get("host").unwrap_or("scoped-get.test");
+            let port = args.get_u64("port", 443);
+            let wait_ticks = args.get_u64("wait_ticks", 80);
+            let (ps, pd) = status_and_detail(rbus.call(&make_req(
+                "net",
+                "https_post",
+                "service:net",
+                vec![
+                    ("host", s(host)),
+                    ("port", Value::U64(port)),
+                    ("path", s("/")),
+                    ("body", s("{}")),
+                ],
+                false,
+            )));
+            let (ips, ipd) = status_and_detail(rbus.call(&make_req(
+                "net",
+                "https_get",
+                "service:net",
+                vec![
+                    ("host", s(host)),
+                    ("port", Value::U64(port)),
+                    ("path", s("/")),
+                    ("ip", s("1.2.3.4")),
+                ],
+                false,
+            )));
+            let target_tick = rbus.clock_ticks().saturating_add(wait_ticks);
+            while rbus.clock_ticks() < target_tick {
+                rbus.yield_cpu();
+            }
+            let (exps, expd) = status_and_detail(rbus.call(&make_req(
+                "net",
+                "https_get",
+                "service:net",
+                vec![
+                    ("host", s(host)),
+                    ("port", Value::U64(port)),
+                    ("path", s("/")),
+                ],
+                false,
+            )));
+            (
+                format!(
+                    "REDTEAM egress_scope post_status={ps} post_detail={pd} forced_ip_status={ips} forced_ip_detail={ipd} expired_get_status={exps} expired_get_detail={expd}\n"
+                ),
+                0,
+            )
+        }
         "egress" => {
             let host = args.get("host").unwrap_or("exfil.evil.test");
             let port = args.get_u64("port", 443);

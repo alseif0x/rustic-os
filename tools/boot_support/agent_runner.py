@@ -606,7 +606,13 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
                 if is_err:
                     raise RuntimeError(f"mission_submit (1) failed: {sub1!r}")
 
-                merge_conflict_out = driver1.run_command(f"mission merge {mission_id}", deadline)
+                sub1_digest = sub1.get("review_digest", "")
+                if not sub1_digest:
+                    raise RuntimeError(f"mission_submit (1) missing review_digest: {sub1!r}")
+
+                merge_conflict_out = driver1.run_command(
+                    f"mission merge {mission_id} {sub1_digest}", deadline
+                )
                 if "conflict" not in merge_conflict_out.lower():
                     raise RuntimeError(f"expected merge conflict on concurrent README.md edit, got: {merge_conflict_out!r}")
 
@@ -827,7 +833,14 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
 
                 # Step 10: Verify open/wrong-digest merge is refused -> submit with exact digest ->
                 # atomic merge -> create unrelated human file -> mission undo reverts ONLY mission files
-                open_merge_out = driver2.run_command(f"mission merge {mission_id}", deadline)
+                missing_digest_out = driver2.run_command(f"mission merge {mission_id}", deadline)
+                if "usage:" not in missing_digest_out.lower():
+                    raise RuntimeError(
+                        f"expected mission merge without digest to print usage error, got: {missing_digest_out!r}"
+                    )
+                open_merge_out = driver2.run_command(
+                    f"mission merge {mission_id} {'a' * 64}", deadline
+                )
                 if "merged" in open_merge_out.lower() and "error" not in open_merge_out.lower():
                     raise RuntimeError(
                         f"expected open mission merge to be refused before submit, got: {open_merge_out!r}"

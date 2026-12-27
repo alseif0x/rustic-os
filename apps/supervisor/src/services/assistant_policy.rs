@@ -18,11 +18,13 @@ pub(crate) const ASSISTANT_TTL_MS: u64 = 28_800_000;
 /// Mandatory bounded grant TTL at 100 Hz (`8 * 3600 * 100 = 2_880_000` ticks).
 pub(crate) const ASSISTANT_MAX_TTL_TICKS: u64 = 2_880_000;
 
-/// Exact `(host, port)` HTTPS egress destination parsed from `/etc/assistant/endpoint.txt`.
+/// Exact `(host, port)` HTTPS egress destination parsed from `/etc/assistant/endpoint.txt`,
+/// with optional pinned IP for local QEMU `*.rustic.test` / `10.0.2.2` fixture endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssistantEgressTarget {
     pub(crate) host: String,
     pub(crate) port: u16,
+    pub(crate) pinned_ip: Option<String>,
 }
 
 /// Parses an explicit `https://<host>[:<port>][<path>]` endpoint into a strict non-wildcard
@@ -80,9 +82,17 @@ pub(crate) fn parse_assistant_endpoint_egress(raw_url: &str) -> Option<Assistant
         return None;
     }
 
+    let lower_host = host.to_ascii_lowercase();
+    let pinned_ip = if lower_host.ends_with(".rustic.test") || lower_host == "10.0.2.2" {
+        Some(String::from("10.0.2.2"))
+    } else {
+        None
+    };
+
     Some(AssistantEgressTarget {
-        host: host.to_ascii_lowercase(),
+        host: lower_host,
         port,
+        pinned_ip,
     })
 }
 
@@ -248,6 +258,9 @@ pub(crate) fn build_session_egress_policy_request(
         ));
         args.push((String::from("host"), Value::Str(ep.host.clone())));
         args.push((String::from("port"), Value::U64(u64::from(ep.port))));
+        if let Some(ref ip) = ep.pinned_ip {
+            args.push((String::from("ip"), Value::Str(ip.clone())));
+        }
     } else {
         args.push((String::from("policy"), Value::Str(String::from("deny"))));
     }
@@ -313,6 +326,7 @@ mod tests {
             Some(AssistantEgressTarget {
                 host: String::from("api.openai.com"),
                 port: 443,
+                pinned_ip: None,
             })
         );
         assert_eq!(
@@ -320,6 +334,7 @@ mod tests {
             Some(AssistantEgressTarget {
                 host: String::from("fixture.rustic.test"),
                 port: 8443,
+                pinned_ip: Some(String::from("10.0.2.2")),
             })
         );
         assert_eq!(
@@ -327,6 +342,7 @@ mod tests {
             Some(AssistantEgressTarget {
                 host: String::from("::1"),
                 port: 8443,
+                pinned_ip: None,
             })
         );
 
@@ -378,6 +394,7 @@ mod tests {
         let ep = AssistantEgressTarget {
             host: String::from("api.openai.com"),
             port: 443,
+            pinned_ip: None,
         };
         let allow_req = build_session_egress_policy_request(7, Some(&ep));
         assert_eq!(
@@ -393,6 +410,18 @@ mod tests {
             Some("api.openai.com")
         );
         assert_eq!(allow_req.arg("port").and_then(Value::as_u64), Some(443));
+        assert!(allow_req.arg("ip").is_none());
+
+        let pinned_ep = AssistantEgressTarget {
+            host: String::from("fixture.rustic.test"),
+            port: 8443,
+            pinned_ip: Some(String::from("10.0.2.2")),
+        };
+        let pinned_req = build_session_egress_policy_request(7, Some(&pinned_ep));
+        assert_eq!(
+            pinned_req.arg("ip").and_then(Value::as_str),
+            Some("10.0.2.2")
+        );
 
         // Missing configured endpoint MUST fail closed with explicit `deny`.
         let deny_req = build_session_egress_policy_request(7, None);

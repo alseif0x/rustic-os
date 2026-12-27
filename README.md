@@ -50,7 +50,7 @@ python3 -m unittest discover -s tools/tests -v
 python3 tools/boot.py test --timeout 60
 python3 tools/boot.py vm-install --wizard --timeout 90
 
-# Run the live Agent System 11-step demo + reboot test and 17-attack redteam suite:
+# Run the live Agent System 11-step demo + reboot test and 19-attack redteam suite:
 python3 tools/boot.py run --mode agent --timeout 180
 python3 tools/boot.py run --mode agent-redteam --timeout 180
 
