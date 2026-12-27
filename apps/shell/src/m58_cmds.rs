@@ -1024,15 +1024,33 @@ fn cmd_ui_prompt(rest: &[String], rbus: &mut impl ShellRBus) -> Result<String, S
             let b = |k: &str| u8::from(p.get(k).and_then(Value::as_bool).unwrap_or(false));
             let u = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
             let dec = p.get("decision").and_then(Value::as_str).unwrap_or("none");
-            Ok(format!(
-                "prompt active={} id={} armed={} remaining_ms={} has_decision={} decision_id={} decision={dec}\n",
+            let mut line = format!(
+                "prompt active={} id={} armed={} remaining_ms={} has_decision={} decision_id={} decision={dec}",
                 b("active"),
                 u("active_prompt_id"),
                 b("armed"),
                 u("remaining_arming_ms"),
                 b("has_decision"),
                 u("decision_prompt_id"),
-            ))
+            );
+            if let Some(c) = p
+                .get("pairing_client")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                line.push_str(" pairing_client=");
+                line.push_str(c);
+            }
+            if let Some(s) = p
+                .get("pairing_scope")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                line.push_str(" pairing_scope=");
+                line.push_str(s);
+            }
+            line.push('\n');
+            Ok(line)
         }
         "dismiss" if tail.len() <= 1 => {
             let args = match tail.first() {
@@ -1139,6 +1157,7 @@ mod tests {
         shell_topbar: String,
         shell_controls: String,
         shell_theme: String,
+        pairing_meta: Option<(String, String)>,
     }
 
     impl MockPowerBus {
@@ -1152,7 +1171,19 @@ mod tests {
                 shell_topbar: String::from("adaptive"),
                 shell_controls: String::from("right"),
                 shell_theme: String::from("dark"),
+                pairing_meta: None,
             }
+        }
+
+        fn shell_cfg_payload(&self) -> Value {
+            let s = |k: &str, v: &str| (String::from(k), Value::Str(String::from(v)));
+            Value::Map(vec![
+                s("accent", &self.shell_accent),
+                s("wallpaper", &self.shell_wallpaper),
+                s("layout", &self.shell_layout),
+                s("topbar", &self.shell_topbar),
+                s("controls", &self.shell_controls),
+            ])
         }
     }
 
@@ -1173,160 +1204,101 @@ mod tests {
             Err(RBusError::NotFound)
         }
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let s = |k: &str, v: &str| (String::from(k), Value::Str(String::from(v)));
+            let b = |k: &str, v: bool| (String::from(k), Value::Bool(v));
+            let u = |k: &str, v: u64| (String::from(k), Value::U64(v));
             let payload = match (req.service.as_str(), req.action.as_str()) {
                 ("sys", "power_info") => Value::Map(vec![
-                    (String::from("ac_online"), Value::Bool(true)),
-                    (String::from("battery_present"), Value::Bool(false)),
-                    (String::from("battery_pct"), Value::U64(100)),
-                    (String::from("temp_deci_c"), Value::U64(415)),
-                    (
-                        String::from("temp_source"),
-                        Value::Str(String::from("cpu-dts")),
-                    ),
-                    (
-                        String::from("pm_profile"),
-                        Value::Str(String::from("Desktop")),
-                    ),
-                    (String::from("has_s5"), Value::Bool(true)),
-                    (String::from("has_reset"), Value::Bool(true)),
-                    (String::from("has_ec"), Value::Bool(false)),
-                    (String::from("thermal_zones"), Value::U64(1)),
-                    (String::from("pm1a_port"), Value::U64(0x604)),
-                    (
-                        String::from("nic_driver"),
-                        Value::Str(String::from("virtio-net")),
-                    ),
-                    (String::from("has_s3"), Value::Bool(true)),
-                    (String::from("hwp_supported"), Value::Bool(true)),
-                    (String::from("aml_objects"), Value::U64(29)),
-                    (String::from("power_mode"), Value::Str(self.mode.clone())),
+                    b("ac_online", true),
+                    b("battery_present", false),
+                    u("battery_pct", 100),
+                    u("temp_deci_c", 415),
+                    s("temp_source", "cpu-dts"),
+                    s("pm_profile", "Desktop"),
+                    b("has_s5", true),
+                    b("has_reset", true),
+                    b("has_ec", false),
+                    u("thermal_zones", 1),
+                    u("pm1a_port", 0x604),
+                    s("nic_driver", "virtio-net"),
+                    b("has_s3", true),
+                    b("hwp_supported", true),
+                    u("aml_objects", 29),
+                    s("power_mode", &self.mode),
                 ]),
                 ("sys", "power_mode") => {
                     if let Some(m) = req.arg("mode").and_then(Value::as_str) {
                         self.mode = String::from(m);
                     }
-                    Value::Map(vec![
-                        (String::from("mode"), Value::Str(self.mode.clone())),
-                        (String::from("hwp_supported"), Value::Bool(true)),
-                    ])
+                    Value::Map(vec![s("mode", &self.mode), b("hwp_supported", true)])
                 }
                 ("sys", "power_sleep") => Value::Map(vec![
-                    (String::from("has_s3"), Value::Bool(true)),
-                    (String::from("pm1a_port"), Value::U64(0x604)),
-                    (String::from("s3_slp_typa"), Value::U64(1)),
-                    (
-                        String::from("status"),
-                        Value::Str(String::from("ready_dry_run")),
-                    ),
+                    b("has_s3", true),
+                    u("pm1a_port", 0x604),
+                    u("s3_slp_typa", 1),
+                    s("status", "ready_dry_run"),
                 ]),
                 ("net", "wifi_status") => {
                     let mut fields = vec![
-                        (String::from("vtx_supported"), Value::Bool(true)),
-                        (String::from("ept_supported"), Value::Bool(true)),
-                        (String::from("vtd_enabled"), Value::Bool(true)),
-                        (String::from("vm_running"), Value::Bool(true)),
-                        (String::from("driver_domain_pkg"), Value::Bool(true)),
-                        (String::from("bt_enabled"), Value::Bool(false)),
-                        (String::from("guest_exits"), Value::U64(19)),
-                        (
-                            String::from("backend"),
-                            Value::Str(String::from("vtx-driver-vm")),
-                        ),
-                        (
-                            String::from("pci_device"),
-                            Value::Str(String::from("virtio-mmio-net")),
-                        ),
-                        (
-                            String::from("guest_log"),
-                            Value::Str(String::from("DRVVM:OK")),
-                        ),
-                        (String::from("connected"), Value::Bool(false)),
-                        (String::from("ssid"), Value::Str(String::new())),
-                        (String::from("security"), Value::Str(String::from("none"))),
-                        (String::from("rssi_dbm"), Value::Str(String::from("0"))),
-                        (String::from("networks_count"), Value::U64(2)),
+                        b("vtx_supported", true),
+                        b("ept_supported", true),
+                        b("vtd_enabled", true),
+                        b("vm_running", true),
+                        b("driver_domain_pkg", true),
+                        b("bt_enabled", false),
+                        u("guest_exits", 19),
+                        s("backend", "vtx-driver-vm"),
+                        s("pci_device", "virtio-mmio-net"),
+                        s("guest_log", "DRVVM:OK"),
+                        b("connected", false),
+                        s("ssid", ""),
+                        s("security", "none"),
+                        s("rssi_dbm", "0"),
+                        u("networks_count", 2),
                     ];
                     if self.wifi_m79 {
                         fields.extend([
-                            (
-                                String::from("guest_kind"),
-                                Value::Str(String::from("linux-bzimage")),
-                            ),
-                            (String::from("virtio_mmio_exits"), Value::U64(42)),
-                            (String::from("tx_frames"), Value::U64(3)),
-                            (String::from("rx_frames"), Value::U64(5)),
-                            (String::from("vmresume_count"), Value::U64(18)),
-                            (
-                                String::from("virtio_mac"),
-                                Value::Str(String::from("52:54:00:79:01:02")),
-                            ),
+                            s("guest_kind", "linux-bzimage"),
+                            u("virtio_mmio_exits", 42),
+                            u("tx_frames", 3),
+                            u("rx_frames", 5),
+                            u("vmresume_count", 18),
+                            s("virtio_mac", "52:54:00:79:01:02"),
                         ]);
                     }
                     Value::Map(fields)
                 }
-                ("ui", "shell_config") => Value::Map(vec![
-                    (
-                        String::from("accent"),
-                        Value::Str(self.shell_accent.clone()),
-                    ),
-                    (
-                        String::from("wallpaper"),
-                        Value::Str(self.shell_wallpaper.clone()),
-                    ),
-                    (
-                        String::from("layout"),
-                        Value::Str(self.shell_layout.clone()),
-                    ),
-                    (
-                        String::from("topbar"),
-                        Value::Str(self.shell_topbar.clone()),
-                    ),
-                    (
-                        String::from("controls"),
-                        Value::Str(self.shell_controls.clone()),
-                    ),
-                ]),
+                ("ui", "shell_config") => self.shell_cfg_payload(),
                 ("ui", "set_shell_config") => {
-                    if let Some(v) = req.arg("accent").and_then(Value::as_str) {
-                        self.shell_accent = String::from(v);
+                    for (key, dst) in [
+                        ("accent", &mut self.shell_accent),
+                        ("wallpaper", &mut self.shell_wallpaper),
+                        ("layout", &mut self.shell_layout),
+                        ("topbar", &mut self.shell_topbar),
+                        ("controls", &mut self.shell_controls),
+                        ("theme", &mut self.shell_theme),
+                    ] {
+                        if let Some(v) = req.arg(key).and_then(Value::as_str) {
+                            *dst = String::from(v);
+                        }
                     }
-                    if let Some(v) = req.arg("wallpaper").and_then(Value::as_str) {
-                        self.shell_wallpaper = String::from(v);
+                    self.shell_cfg_payload()
+                }
+                ("ui", "trusted_prompt_poll") => {
+                    let mut fields = vec![
+                        b("active", true),
+                        u("active_prompt_id", 9),
+                        b("armed", true),
+                        u("remaining_arming_ms", 0),
+                        b("has_decision", false),
+                        u("decision_prompt_id", 0),
+                        s("decision", "none"),
+                    ];
+                    if let Some((ref c, ref sc)) = self.pairing_meta {
+                        fields.push(s("pairing_client", c));
+                        fields.push(s("pairing_scope", sc));
                     }
-                    if let Some(v) = req.arg("layout").and_then(Value::as_str) {
-                        self.shell_layout = String::from(v);
-                    }
-                    if let Some(v) = req.arg("topbar").and_then(Value::as_str) {
-                        self.shell_topbar = String::from(v);
-                    }
-                    if let Some(v) = req.arg("controls").and_then(Value::as_str) {
-                        self.shell_controls = String::from(v);
-                    }
-                    if let Some(v) = req.arg("theme").and_then(Value::as_str) {
-                        self.shell_theme = String::from(v);
-                    }
-                    Value::Map(vec![
-                        (
-                            String::from("accent"),
-                            Value::Str(self.shell_accent.clone()),
-                        ),
-                        (
-                            String::from("wallpaper"),
-                            Value::Str(self.shell_wallpaper.clone()),
-                        ),
-                        (
-                            String::from("layout"),
-                            Value::Str(self.shell_layout.clone()),
-                        ),
-                        (
-                            String::from("topbar"),
-                            Value::Str(self.shell_topbar.clone()),
-                        ),
-                        (
-                            String::from("controls"),
-                            Value::Str(self.shell_controls.clone()),
-                        ),
-                    ])
+                    Value::Map(fields)
                 }
                 _ => return Err(RBusError::NotFound),
             };
@@ -1492,6 +1464,20 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+
+        out.clear();
+        crate::m5_cmds::cmd_ui(&av(&["prompt", "poll"]), &mut bus, &mut out).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "prompt active=1 id=9 armed=1 remaining_ms=0 has_decision=0 decision_id=0 decision=none\n"
+        );
+        bus.pairing_meta = Some((String::from("Claude Code"), String::from("/work/tienda")));
+        out.clear();
+        crate::m5_cmds::cmd_ui(&av(&["prompt", "poll"]), &mut bus, &mut out).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "prompt active=1 id=9 armed=1 remaining_ms=0 has_decision=0 decision_id=0 decision=none pairing_client=Claude Code pairing_scope=/work/tienda\n"
+        );
     }
 }
 

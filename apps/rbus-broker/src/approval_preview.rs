@@ -31,13 +31,23 @@ pub(crate) fn format_binary_preview(bytes: &[u8], max_hex_bytes: usize) -> Strin
 }
 
 fn format_quoted_string_full(raw: &str) -> String {
-    let clean = sanitize_approval_text(raw, raw.len());
-    let mut out = String::with_capacity(clean.len() + 4);
+    let mut out = String::with_capacity(raw.len() + 4);
     out.push('"');
-    for ch in clean.chars() {
+    for ch in raw.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if other.is_control() => {
+                let code = other as u32;
+                if code <= 0xFF {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{{{code:x}}}");
+                }
+            }
             other => out.push(other),
         }
     }
@@ -225,4 +235,25 @@ pub(crate) fn format_net_approval_full_content(action: &str, req: &CallRequest) 
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn format_run_args_preview_preserves_spaces_and_escapes_control_chars() {
+        let args = Value::List(vec![
+            Value::Str(String::from("a  b")),
+            Value::Str(String::from(" lead ")),
+            Value::Str(String::from("   ")),
+            Value::Str(String::from("line1\nline2\r\t\x1b[31m\x00\"\\")),
+        ]);
+        let rendered = format_run_args_preview(Some(&args));
+        assert_eq!(
+            rendered,
+            "[\"a  b\", \" lead \", \"   \", \"line1\\nline2\\r\\t\\x1b[31m\\x00\\\"\\\\\"]"
+        );
+    }
 }

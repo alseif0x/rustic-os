@@ -560,11 +560,26 @@ mod session {
         }
     }
 
+    fn sleep_ms(delay_ms: u64) {
+        let mut remaining = delay_ms.saturating_mul(rustic_sdk::time::NANOS_PER_MILLI);
+        if remaining == 0 {
+            return;
+        }
+        let dummy = core::sync::atomic::AtomicU32::new(0);
+        let max_slice = rustic_sdk::time::abi::MAX_WAIT_TIMEOUT_NS;
+        while remaining > 0 {
+            let chunk = remaining.min(max_slice);
+            let _ = rustic_sdk::thread::futex_wait(&dummy, 0, chunk);
+            remaining -= chunk;
+        }
+    }
+
     fn authenticate_serial_console(
         console: &mut SerialConsole,
         rbus: &mut GuestRBus,
         prev_cr: &mut bool,
     ) -> bool {
+        let mut consecutive_failures: u32 = 0;
         loop {
             console.write_bytes(b"RusticOS login: ");
             let Some(raw_user) = read_serial_prompt(console, prev_cr, true) else {
@@ -579,11 +594,20 @@ mod session {
                 return false;
             };
             match m22_cmds::verify_serial_credentials(rbus, user, &pass) {
-                Ok((authed_user, role)) => {
+                Ok((authed_user, role)) if role == "admin" => {
                     let _ = writeln!(console, "Authenticated as {authed_user} ({role}).");
                     return true;
                 }
+                Ok(_) | Err("admin_required") => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    sleep_ms(m22_cmds::serial_login_backoff_ms(consecutive_failures));
+                    console.write_bytes(
+                        b"Access denied: serial console requires administrator privileges\r\n",
+                    );
+                }
                 Err(_) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    sleep_ms(m22_cmds::serial_login_backoff_ms(consecutive_failures));
                     console.write_bytes(b"Login incorrect\r\n");
                 }
             }

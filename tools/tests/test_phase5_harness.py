@@ -143,16 +143,90 @@ class Phase5HarnessSecurityTests(unittest.TestCase):
         )
         self.assertTrue(
             p5.verify_wasi_run_passed(
-                "#1 mission=1 kind=wasm entry=/work/tienda/test_cart.wasm state=completed exit=0 bytes=178\n",
-                "",
+                "id=1 mission=1 kind=wasm state=completed pid=21 exit=0 bytes=178 entry=/work/tienda/test_cart.wasm\n"
+            )
+        )
+        self.assertTrue(
+            p5.verify_wasi_run_passed(
+                "#1 mission=1 kind=wasm entry=/work/tienda/test_cart.wasm state=completed exit=0 bytes=178\n"
             )
         )
         self.assertFalse(
             p5.verify_wasi_run_passed(
-                "#1 mission=1 kind=wasm entry=/work/tienda/test_cart.wasm state=completed exit=1 bytes=178\n",
-                "",
+                "id=1 mission=1 kind=wasm state=completed pid=21 exit=1 bytes=178 entry=/work/tienda/test_cart.wasm\n"
             )
         )
+        self.assertFalse(
+            p5.verify_wasi_run_passed(
+                "id=1 mission=1 kind=wasm state=completed pid=21 exit=0 bytes=178 entry=/work/tienda/other.wasm\n"
+            )
+        )
+
+    def test_verify_claude_transcript_strict_blocks_host_tools(self):
+        good_stream = "\n".join(
+            [
+                json.dumps({"type": "system", "subtype": "init"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "name": "mcp__rusticos__session_info",
+                                    "input": {},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "name": "mcp__rusticos__mission_submit",
+                                    "input": {"mission_id": 1},
+                                },
+                            ]
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "subtype": "success"}),
+            ]
+        )
+        audit = p5.verify_claude_transcript_strict(good_stream)
+        self.assertEqual(audit["host_tool_calls"], 0)
+        self.assertEqual(audit["completed_mcp_tools"], ["session_info", "mission_submit"])
+
+        host_bash_stream = good_stream + "\n" + json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "id"}}]
+                },
+            }
+        )
+        with self.assertRaises(RuntimeError):
+            p5.verify_claude_transcript_strict(host_bash_stream)
+
+        with self.assertRaises(RuntimeError):
+            p5.verify_claude_transcript_strict("plain text without jsonl")
+
+    def test_expected_pairing_prompt_requires_armed_matching_scope(self):
+        valid_poll = (
+            "prompt active=1 id=7 armed=1 remaining_ms=0 has_decision=0 "
+            "decision_id=0 decision=none pairing_client=codex pairing_scope=/work/tienda\r\n"
+        )
+        self.assertEqual(p5.is_expected_pairing_prompt(valid_poll), (True, 7, "codex"))
+
+        # Unarmed prompt MUST wait.
+        self.assertEqual(
+            p5.is_expected_pairing_prompt(valid_poll.replace("armed=1", "armed=0")),
+            (False, None, None),
+        )
+        # Missing pairing metadata (e.g. arbitrary unrelated prompt) MUST NOT be auto-confirmed.
+        generic_poll = (
+            "prompt active=1 id=7 armed=1 remaining_ms=0 has_decision=0 "
+            "decision_id=0 decision=none\r\n"
+        )
+        self.assertEqual(p5.is_expected_pairing_prompt(generic_poll), (False, None, None))
+        # Wrong scope MUST NOT be auto-confirmed.
+        wrong_scope = valid_poll.replace("/work/tienda", "/work/other")
+        self.assertEqual(p5.is_expected_pairing_prompt(wrong_scope), (False, None, None))
 
 
 if __name__ == "__main__":

@@ -15,7 +15,10 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use rustic_kernel::{
-    acpi::{IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, IvmdEntry, Ivrs},
+    acpi::{
+        IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, IvmdRegion, Ivrs, MAX_IVMD_ENTRIES, MappedRunLog,
+        plan_ivmd_regions,
+    },
     memory::PAGE_SIZE,
 };
 
@@ -25,8 +28,6 @@ use super::memory::{DmaRegion, Memory};
 const MAX_IVHD_UNITS: usize = 4;
 const MAX_DRIVER_DOMAINS: usize = 16;
 const MAX_VM_DOMAINS: usize = 8;
-const MAX_IVMD_ENTRIES: usize = 16;
-const MAX_IVMD_PAGES: u64 = 4096; // 16 MiB cap per IVMD region
 const MAX_IOVA_4LEVEL: u64 = 1u64 << 48;
 const HOST_DOMAIN_ID: u16 = 1;
 const DRIVER_DOMAIN_BASE: u16 = 2;
@@ -162,57 +163,6 @@ impl IvhdState {
                 _ => true,
             };
         ok && self.ring_and_wait(hhdm)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct IvmdRegion {
-    entry: IvmdEntry,
-    base_page: u64,
-    pages: u64,
-    read: bool,
-    write: bool,
-}
-
-impl IvmdRegion {
-    const EMPTY: Self = Self {
-        entry: IvmdEntry {
-            block_type: 0,
-            flags: 0,
-            device_id: 0,
-            auxiliary_data: 0,
-            start_address: 0,
-            memory_length: 0,
-        },
-        base_page: 0,
-        pages: 0,
-        read: false,
-        write: false,
-    };
-
-    fn from_entry(entry: IvmdEntry) -> Option<Self> {
-        let (base_page, pages) = entry.page_range()?;
-        if pages == 0 || pages > MAX_IVMD_PAGES {
-            return None;
-        }
-        let end = pages
-            .checked_mul(PAGE_SIZE)
-            .and_then(|bytes| base_page.checked_add(bytes))?;
-        if end > MAX_IOVA_4LEVEL {
-            return None;
-        }
-        let (read, write) = if entry.allow_read() || entry.allow_write() {
-            (entry.allow_read(), entry.allow_write())
-        } else {
-            (true, true)
-        };
-        Some(Self {
-            entry,
-            base_page,
-            pages,
-            read,
-            write,
-        })
     }
 }
 
@@ -733,27 +683,22 @@ pub(crate) fn initialize(memory: &mut Memory, ivrs: &Ivrs) -> IommuStatus {
         return status();
     }
 
-    let mut ivmd_regions = [IvmdRegion::EMPTY; MAX_IVMD_ENTRIES];
-    let mut ivmd_count = 0usize;
-    for &entry in &ivrs.ivmd_entries {
-        if ivmd_count >= MAX_IVMD_ENTRIES {
-            break;
-        }
-        if let Some(region) = IvmdRegion::from_entry(entry) {
-            ivmd_regions[ivmd_count] = region;
-            ivmd_count += 1;
-        }
-    }
+    let Ok((ivmd_regions, ivmd_count)) = plan_ivmd_regions(&ivrs.ivmd_entries, MAX_IOVA_4LEVEL)
+    else {
+        return status();
+    };
 
     let Ok(host_pt_root) = memory.alloc_zeroed_frame() else {
         return status();
     };
     let hhdm = memory.hhdm();
 
-    // Identity-map all valid Unity/RW IVMD reserved ranges into the host domain
-    // BEFORE enabling CTRL_IOMMU_EN on any IVHD unit so firmware DMA never faults.
+    // Identity-map ALL planned Unity/RW IVMD reserved ranges into the host domain
+    // BEFORE enabling CTRL_IOMMU_EN on any IVHD unit; fail closed with zero leaked
+    // frames if any region fails to map so firmware DMA never faults under translation.
+    let mut mapped_any = false;
     for region in &ivmd_regions[..ivmd_count] {
-        let _ = map_range_in_root_perms(
+        match map_range_in_root_perms(
             memory,
             hhdm,
             host_pt_root,
@@ -761,7 +706,17 @@ pub(crate) fn initialize(memory: &mut Memory, ivrs: &Ivrs) -> IommuStatus {
             region.pages,
             region.read,
             region.write,
-        );
+        ) {
+            Ok(added) => {
+                if added > 0 {
+                    mapped_any = true;
+                }
+            }
+            Err(()) => {
+                free_driver_pt_root(memory, hhdm, host_pt_root, mapped_any);
+                return status();
+            }
+        }
     }
     fence(Ordering::SeqCst);
 
@@ -775,7 +730,7 @@ pub(crate) fn initialize(memory: &mut Memory, ivrs: &Ivrs) -> IommuStatus {
         }
     }
     if active_count == 0 {
-        free_driver_pt_root(memory, hhdm, host_pt_root, ivmd_count > 0);
+        free_driver_pt_root(memory, hhdm, host_pt_root, mapped_any);
         return status();
     }
 
@@ -837,32 +792,36 @@ pub(crate) fn bind_owner_device(
         );
         // Identity-map all matching IVMD regions into this driver's isolated I/O page
         // table BEFORE rebinding the device's DTE.
+        let mut log = MappedRunLog::<MAX_IVMD_ENTRIES>::EMPTY;
         for i in 0..s.ivmd_count {
             let region = s.ivmd_regions[i];
             if !region.entry.applies_to(devid) {
                 continue;
             }
-            match map_range_in_root_perms(
-                memory,
-                hhdm,
-                root,
-                region.base_page,
-                region.pages,
-                region.read,
-                region.write,
-            ) {
-                Ok(added) => {
-                    s.driver_domains[idx].reserved_pages =
-                        s.driver_domains[idx].reserved_pages.saturating_add(added);
-                }
-                Err(()) => {
-                    if created && let Some((r, has_res)) = s.maybe_reclaim_driver_domain(idx) {
-                        free_driver_pt_root(memory, hhdm, r, has_res);
+            if map_ivmd_in_root(memory, hhdm, root, region, &mut log).is_err() {
+                let total_added = log.total_pages();
+                if created {
+                    if let Some((r, _)) = s.maybe_reclaim_driver_domain(idx) {
+                        free_driver_pt_root(memory, hhdm, r, total_added > 0);
                     }
-                    return Err(());
+                } else if total_added > 0 {
+                    let mut removed = 0u64;
+                    for &(base, pages) in log.runs().iter().rev() {
+                        removed = removed
+                            .saturating_add(unmap_range_in_root(memory, hhdm, root, base, pages));
+                    }
+                    let leftover = total_added.saturating_sub(removed);
+                    s.driver_domains[idx].reserved_pages = s.driver_domains[idx]
+                        .reserved_pages
+                        .saturating_add(leftover);
+                    s.flush_domain_pages(hhdm, dom);
                 }
+                return Err(());
             }
         }
+        s.driver_domains[idx].reserved_pages = s.driver_domains[idx]
+            .reserved_pages
+            .saturating_add(log.total_pages());
         fence(Ordering::SeqCst);
         s.rebind_devid(
             memory,
@@ -1048,6 +1007,22 @@ fn free_driver_pt_root(mem: &mut Memory, hhdm: u64, root: u64, free_children: bo
         }
     }
     mem.free_frame(root);
+}
+
+fn map_ivmd_in_root(
+    mem: &mut Memory,
+    hhdm: u64,
+    root: u64,
+    region: IvmdRegion,
+    log: &mut MappedRunLog<MAX_IVMD_ENTRIES>,
+) -> Result<(), ()> {
+    for idx in 0..region.pages {
+        let addr = region.base_page + idx * PAGE_SIZE;
+        if map_single_page_perms(mem, hhdm, root, addr, region.read, region.write)? {
+            log.record_page(addr);
+        }
+    }
+    Ok(())
 }
 
 fn map_range_in_root(

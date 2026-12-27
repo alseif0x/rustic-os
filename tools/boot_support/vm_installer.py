@@ -19,8 +19,8 @@ SERIAL_LOGIN_PROMPT = "RusticOS login: "
 SERIAL_PASSWORD_PROMPT = "Password: "
 
 
-def _authenticate_serial_console(shell, username, password, deadline):
-    """Verify installed-system serial login rejects bad passwords, suppresses echo, and unlocks shell."""
+def _authenticate_serial_console(shell, username, password, deadline, *, denied_account=None):
+    """Verify installed-system serial login rejects bad/non-admin credentials, suppresses echo, and unlocks shell."""
     pre_login = shell.wait_for(SERIAL_LOGIN_PROMPT, deadline)
     if SHELL_PROMPT in pre_login:
         raise RuntimeError(f"shell prompt appeared before serial login gate:\n{pre_login}")
@@ -37,12 +37,29 @@ def _authenticate_serial_console(shell, username, password, deadline):
     if bad_password in reject_segment:
         raise RuntimeError(f"wrong serial password leaked in serial echo:\n{reject_segment}")
 
+    if denied_account is not None:
+        std_user, std_pass = denied_account
+        shell.send_paced((std_user + "\n").encode("utf-8"), deadline)
+        shell.wait_for(SERIAL_PASSWORD_PROMPT, deadline)
+        shell.send_paced((std_pass + "\n").encode("utf-8"), deadline)
+        denied_segment = shell.wait_for(SERIAL_LOGIN_PROMPT, deadline)
+        if "Access denied: serial console requires administrator privileges" not in denied_segment:
+            raise RuntimeError(
+                f"expected admin-only serial denial for standard user {std_user!r}:\n{denied_segment}"
+            )
+        if SHELL_PROMPT in denied_segment:
+            raise RuntimeError(
+                f"shell prompt appeared for non-admin user {std_user!r}:\n{denied_segment}"
+            )
+        if std_pass in denied_segment:
+            raise RuntimeError(f"standard user password leaked in serial echo:\n{denied_segment}")
+
     shell.send_paced((username + "\n").encode("utf-8"), deadline)
     shell.wait_for(SERIAL_PASSWORD_PROMPT, deadline)
     shell.send_paced((password + "\n").encode("utf-8"), deadline)
     authed_segment = shell.wait_for(SHELL_PROMPT, deadline)
-    if f"Authenticated as {username} (" not in authed_segment:
-        raise RuntimeError(f"expected serial login confirmation banner:\n{authed_segment}")
+    if f"Authenticated as {username} (admin)." not in authed_segment:
+        raise RuntimeError(f"expected admin serial login confirmation banner:\n{authed_segment}")
     if password in authed_segment:
         raise RuntimeError(f"serial password leaked in serial echo:\n{authed_segment}")
 
@@ -310,6 +327,10 @@ def verify_installed_disk_boot(
             readback = shell.run_command("cat /work/pc-boot.txt", deadline)
             if "installed-pc-boot-ok" not in readback:
                 raise RuntimeError(f"persistence check failed:\n{readback}")
+            # Create a temporary standard user to verify admin-only serial console enforcement on reboot.
+            useradd_out = shell.run_command("useradd alice AlicePass2026! standard", deadline)
+            if "useradd ok user=alice role=standard" not in useradd_out:
+                raise RuntimeError(f"failed to create standard test user:\n{useradd_out}")
             shell.run_command("sync", deadline)
 
             shell.send_paced(b"poweroff\n", deadline)
@@ -330,6 +351,55 @@ def verify_installed_disk_boot(
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+        # Verify valid standard user credentials are rejected on the serial console, then clean up `alice`.
+        ovmf_vars_std = Path(tmp) / "OVMF_VARS_STD.fd"
+        shutil.copyfile("/usr/share/OVMF/OVMF_VARS_4M.fd", ovmf_vars_std)
+        cmd_std = (
+            _base_uefi_vm_args(ovmf_vars_std, memory_mib, ["-display", "none"])
+            + target_disk_qemu_args(disk_path, bus=bus, bootindex=1)
+            + net_runner.virtio_net_and_rng_args()
+            + desktop_runner.virtio_input_args()
+            + desktop_runner.virtio_sound_args()
+        )
+        proc_std = subprocess.Popen(
+            cmd_std,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        shell_std = rbus_runner.SerialShellDriver(proc_std.stdin, proc_std.stdout.fileno())
+        deadline_std = time.monotonic() + timeout
+        try:
+            _authenticate_serial_console(
+                shell_std,
+                "user",
+                "RusticInstallPass2026!",
+                deadline_std,
+                denied_account=("alice", "AlicePass2026!"),
+            )
+            userdel_out = shell_std.run_command("userdel alice", deadline_std)
+            if "userdel ok user=alice" not in userdel_out:
+                raise RuntimeError(f"failed to clean up standard test user:\n{userdel_out}")
+            shell_std.run_command("sync", deadline_std)
+            shell_std.send_paced(b"poweroff\n", deadline_std)
+            proc_std.wait(timeout=max(10.0, deadline_std - time.monotonic()))
+            shell_std.drain_nonblocking()
+            std_serial = shell_std.transcript()
+            if "RUSTIC SHELL stopped=1 reclaimed=1" not in std_serial:
+                raise RuntimeError(
+                    f"Second installed VM boot did not reclaim cleanly:\n{std_serial[-2000:]}"
+                )
+        finally:
+            for s in (proc_std.stdin, proc_std.stdout, proc_std.stderr):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            if proc_std.poll() is None:
+                proc_std.kill()
+                proc_std.wait()
 
     # Cross-check persisted file externally on the GPT RusticFS partition!
     gpt = iso_builder.verify_gpt_disk_dynamic(disk_path)

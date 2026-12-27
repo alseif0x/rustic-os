@@ -63,6 +63,18 @@ fn require_rbus(rbus: &impl ShellRBus) -> Result<(), String> {
     }
 }
 
+fn rbus_req(service: &str, action: &str, args: Vec<(String, Value)>) -> CallRequest {
+    CallRequest {
+        service: String::from(service),
+        action: String::from(action),
+        resource: format!("service:{service}"),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }
+}
+
 fn err_detail(resp: &CallResponse, fallback: RBusError) -> &str {
     resp.payload
         .get("error")
@@ -86,15 +98,7 @@ pub fn cmd_session(
     let rest = &args[1..];
     match sub {
         "status" => {
-            let req = CallRequest {
-                service: String::from("session"),
-                action: String::from("status"),
-                resource: String::from("service:session"),
-                args: Vec::new(),
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
+            let req = rbus_req("session", "status", Vec::new());
             let resp = rbus
                 .call(&req)
                 .map_err(|e| format!("session status: {e}"))?;
@@ -148,15 +152,7 @@ pub fn cmd_session(
             Ok(())
         }
         "lock" => {
-            let req = CallRequest {
-                service: String::from("session"),
-                action: String::from("lock"),
-                resource: String::from("service:session"),
-                args: Vec::new(),
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
+            let req = rbus_req("session", "lock", Vec::new());
             let resp = rbus.call(&req).map_err(|e| format!("session lock: {e}"))?;
             if let Err(err) = resp.status {
                 return Err(format!("session lock: {}", err_detail(&resp, err)));
@@ -169,15 +165,11 @@ pub fn cmd_session(
                 return Err(String::from("usage: session unlock <passphrase>"));
             }
             let pass = rest.join(" ");
-            let req = CallRequest {
-                service: String::from("session"),
-                action: String::from("unlock"),
-                resource: String::from("service:session"),
-                args: vec![(String::from("passphrase"), Value::Str(pass))],
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
+            let req = rbus_req(
+                "session",
+                "unlock",
+                vec![(String::from("passphrase"), Value::Str(pass))],
+            );
             let resp = rbus
                 .call(&req)
                 .map_err(|e| format!("session unlock: {e}"))?;
@@ -193,18 +185,14 @@ pub fn cmd_session(
             }
             let username = rest[0].clone();
             let password = rest[1..].join(" ");
-            let req = CallRequest {
-                service: String::from("session"),
-                action: String::from("login"),
-                resource: String::from("service:session"),
-                args: vec![
+            let req = rbus_req(
+                "session",
+                "login",
+                vec![
                     (String::from("username"), Value::Str(username)),
                     (String::from("password"), Value::Str(password)),
                 ],
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
+            );
             let resp = rbus.call(&req).map_err(|e| format!("session login: {e}"))?;
             if let Err(err) = resp.status {
                 return Err(format!("session login: {}", err_detail(&resp, err)));
@@ -247,15 +235,7 @@ pub fn cmd_session(
             if !rest.is_empty() {
                 return Err(String::from("usage: session logout"));
             }
-            let req = CallRequest {
-                service: String::from("session"),
-                action: String::from("logout"),
-                resource: String::from("service:session"),
-                args: Vec::new(),
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
+            let req = rbus_req("session", "logout", Vec::new());
             let resp = rbus
                 .call(&req)
                 .map_err(|e| format!("session logout: {e}"))?;
@@ -269,15 +249,7 @@ pub fn cmd_session(
             if !rest.is_empty() {
                 return Err(String::from("usage: session users"));
             }
-            let req = CallRequest {
-                service: String::from("session"),
-                action: String::from("users"),
-                resource: String::from("service:session"),
-                args: Vec::new(),
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
+            let req = rbus_req("session", "users", Vec::new());
             let resp = rbus.call(&req).map_err(|e| format!("session users: {e}"))?;
             if let Err(err) = resp.status {
                 return Err(format!("session users: {}", err_detail(&resp, err)));
@@ -345,15 +317,7 @@ pub fn cmd_session(
                 }
                 ("set_profile", pairs)
             };
-            let req = CallRequest {
-                service: String::from("session"),
-                action: String::from(action),
-                resource: String::from("service:session"),
-                args: call_args,
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            };
+            let req = rbus_req("session", action, call_args);
             let resp = rbus
                 .call(&req)
                 .map_err(|e| format!("session profile: {e}"))?;
@@ -428,15 +392,7 @@ pub fn cmd_passwd(
     if !old_password.is_empty() {
         call_args.push((String::from("old_password"), Value::Str(old_password)));
     }
-    let req = CallRequest {
-        service: String::from("session"),
-        action: String::from("set_password"),
-        resource: String::from("service:session"),
-        args: call_args,
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
+    let req = rbus_req("session", "set_password", call_args);
     let resp = rbus.call(&req).map_err(|e| format!("passwd: {e}"))?;
     if let Err(err) = resp.status {
         return Err(format!("passwd: {}", err_detail(&resp, err)));
@@ -460,15 +416,7 @@ pub fn cmd_whoami(
         return Err(String::from("usage: whoami"));
     }
     require_rbus(rbus)?;
-    let req = CallRequest {
-        service: String::from("session"),
-        action: String::from("status"),
-        resource: String::from("service:session"),
-        args: Vec::new(),
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
+    let req = rbus_req("session", "status", Vec::new());
     let resp = rbus.call(&req).map_err(|e| format!("whoami: {e}"))?;
     if let Err(err) = resp.status {
         return Err(format!("whoami: {}", err_detail(&resp, err)));
@@ -495,19 +443,12 @@ fn require_active_admin(
     if elevated {
         return Ok(());
     }
-    let req = CallRequest {
-        service: String::from("session"),
-        action: String::from("status"),
-        resource: String::from("service:session"),
-        args: Vec::new(),
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
-    if let Ok(resp) = rbus.call(&req)
-        && resp.status.is_ok()
-        && resp.payload.get("is_admin").and_then(Value::as_bool) == Some(false)
-    {
+    let req = rbus_req("session", "status", Vec::new());
+    let resp = rbus.call(&req).map_err(|e| format!("{cmd}: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!("{cmd}: {}", err_detail(&resp, err)));
+    }
+    if resp.payload.get("is_admin").and_then(Value::as_bool) != Some(true) {
         return Err(format!(
             "{cmd}: admin privileges required (use: sudo <admin_password> {cmd} ...)"
         ));
@@ -630,15 +571,43 @@ pub fn verify_sudo_admin(password: &str, rbus: &mut impl ShellRBus) -> Result<St
         .into())
 }
 
+/// Exponential backoff delay (ms) after `consecutive_failures` failed serial login attempts:
+/// `0` for `0`, `500` for `1`, `1_000` for `2`, `2_000` for `3`, `4_000` for `4`,
+/// and capped at `8_000` for `>= 5`.
+pub const fn serial_login_backoff_ms(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 => 0,
+        1 => 500,
+        2 => 1_000,
+        3 => 2_000,
+        4 => 4_000,
+        _ => 8_000,
+    }
+}
+
 /// Returns `true` when running on a permanently installed root filesystem
 /// (`/etc/sys/installed.txt`), requiring serial console authentication before
 /// exposing the interactive shell prompt.
+///
+/// Minimal diskless boot modes without a VFS service (`!vfs.available()`) have
+/// neither an installed filesystem nor `rbus-broker`, so they return `false`.
+/// When VFS is available, any error other than `VfsError::NotFound` fails closed
+/// (`true`) so VFS I/O or IPC faults never silently bypass serial login.
 pub fn serial_login_required(vfs: &mut impl ShellVfs) -> bool {
-    vfs.available() && vfs.stat("/etc/sys/installed.txt").is_ok()
+    if !vfs.available() {
+        return false;
+    }
+    !matches!(
+        vfs.stat("/etc/sys/installed.txt"),
+        Err(rustic_sdk::vfs::VfsError::NotFound)
+    )
 }
 
-/// Verifies serial console credentials against `/etc/shadow.cfg` via `session.verify_user`
-/// without unlocking the graphical desktop session or `/vault`.
+/// Verifies serial console administrator credentials against `/etc/shadow.cfg` via
+/// `session.verify_user` without unlocking the graphical desktop session or `/vault`.
+///
+/// Because the serial shell holds administrator `RBus` privileges, non-admin (`standard`)
+/// accounts are rejected with `Err("admin_required")`.
 pub fn verify_serial_credentials(
     rbus: &mut impl ShellRBus,
     username: &str,
@@ -694,6 +663,10 @@ pub fn verify_serial_credentials(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("standard");
+    let is_admin = resp.payload.get("is_admin").and_then(Value::as_bool) == Some(true);
+    if !is_admin || role != "admin" {
+        return Err("admin_required");
+    }
     Ok((String::from(authed_user), String::from(role)))
 }
 
@@ -909,6 +882,7 @@ mod tests {
         created: Vec<(String, String)>,
         deleted: Vec<String>,
         ejected: bool,
+        status_override: Option<Result<CallResponse, RBusError>>,
     }
 
     impl ShellRBus for MockM27Bus {
@@ -928,6 +902,12 @@ mod tests {
             Err(RBusError::NotFound)
         }
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            if req.service == "session"
+                && req.action == "status"
+                && let Some(override_resp) = self.status_override.take()
+            {
+                return override_resp;
+            }
             let mut status = Ok(());
             let payload = match (req.service.as_str(), req.action.as_str()) {
                 ("session", "status") => Value::Map(vec![
@@ -1032,6 +1012,7 @@ mod tests {
             created: Vec::new(),
             deleted: Vec::new(),
             ejected: false,
+            status_override: None,
         };
         let mut out = Vec::new();
 
@@ -1151,7 +1132,44 @@ mod tests {
     }
 
     #[test]
-    fn serial_login_required_only_when_installed_marker_exists() {
+    fn require_active_admin_fails_closed_on_status_errors_or_missing_is_admin() {
+        let mut bus = MockM27Bus {
+            is_admin: true,
+            admin_pass: "RootPass!26",
+            created: Vec::new(),
+            deleted: Vec::new(),
+            ejected: false,
+            status_override: Some(Err(RBusError::Io)),
+        };
+        assert!(require_active_admin(&mut bus, false, "useradd").is_err());
+
+        bus.status_override = Some(Ok(CallResponse {
+            status: Err(RBusError::Denied),
+            new_version: None,
+            payload: Value::Map(vec![(
+                String::from("error"),
+                Value::Str(String::from("session_unavailable")),
+            )]),
+            audit_seq: 1,
+        }));
+        assert!(require_active_admin(&mut bus, false, "useradd").is_err());
+
+        bus.status_override = Some(Ok(CallResponse {
+            status: Ok(()),
+            new_version: None,
+            payload: Value::Map(vec![(
+                String::from("user"),
+                Value::Str(String::from("joe")),
+            )]),
+            audit_seq: 1,
+        }));
+        assert!(require_active_admin(&mut bus, false, "useradd").is_err());
+
+        assert!(require_active_admin(&mut bus, false, "useradd").is_ok());
+    }
+
+    #[test]
+    fn serial_login_required_handles_installed_missing_and_io_fail_closed() {
         use crate::fs_cmds::ExecVmoBundle;
         use rustic_sdk::vfs::{
             DiffEntry, DirEntry, FileKind, FsStats, SnapshotInfo, Stat, VfsError,
@@ -1159,7 +1177,7 @@ mod tests {
 
         struct MarkerVfs {
             available: bool,
-            has_installed: bool,
+            stat_result: Result<(), VfsError>,
         }
         impl ShellVfs for MarkerVfs {
             fn available(&self) -> bool {
@@ -1172,21 +1190,18 @@ mod tests {
                 Err(VfsError::Unsupported)
             }
             fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
-                if self.available && self.has_installed && path == "/etc/sys/installed.txt" {
-                    Ok(Stat {
-                        ino: 1,
-                        kind: FileKind::File,
-                        size: 12,
-                        blocks: 1,
-                        mode: 0o644,
-                        links: 1,
-                        generation: 1,
-                        created_tick: 0,
-                        modified_tick: 0,
-                    })
-                } else {
-                    Err(VfsError::NotFound)
-                }
+                assert_eq!(path, "/etc/sys/installed.txt");
+                self.stat_result.map(|()| Stat {
+                    ino: 1,
+                    kind: FileKind::File,
+                    size: 12,
+                    blocks: 1,
+                    mode: 0o644,
+                    links: 1,
+                    generation: 1,
+                    created_tick: 0,
+                    modified_tick: 0,
+                })
             }
             fn readdir(&mut self, _: &str) -> Result<Vec<DirEntry>, VfsError> {
                 Ok(Vec::new())
@@ -1240,21 +1255,35 @@ mod tests {
 
         let mut no_vfs = MarkerVfs {
             available: false,
-            has_installed: true,
+            stat_result: Ok(()),
         };
         assert!(!serial_login_required(&mut no_vfs));
 
         let mut live_iso = MarkerVfs {
             available: true,
-            has_installed: false,
+            stat_result: Err(VfsError::NotFound),
         };
         assert!(!serial_login_required(&mut live_iso));
 
         let mut installed = MarkerVfs {
             available: true,
-            has_installed: true,
+            stat_result: Ok(()),
         };
         assert!(serial_login_required(&mut installed));
+
+        let mut io_fault = MarkerVfs {
+            available: true,
+            stat_result: Err(VfsError::Io),
+        };
+        assert!(serial_login_required(&mut io_fault));
+
+        assert_eq!(serial_login_backoff_ms(0), 0);
+        assert_eq!(serial_login_backoff_ms(1), 500);
+        assert_eq!(serial_login_backoff_ms(2), 1_000);
+        assert_eq!(serial_login_backoff_ms(3), 2_000);
+        assert_eq!(serial_login_backoff_ms(4), 4_000);
+        assert_eq!(serial_login_backoff_ms(5), 8_000);
+        assert_eq!(serial_login_backoff_ms(99), 8_000);
     }
 
     #[test]
@@ -1317,6 +1346,28 @@ mod tests {
                             (String::from("user"), Value::Str(String::from("alice"))),
                             (String::from("role"), Value::Str(String::from("standard"))),
                             (String::from("is_admin"), Value::Bool(false)),
+                        ]),
+                        audit_seq: 3,
+                    }),
+                    ("spoof_role", "Pass#1") => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("verified"), Value::Bool(true)),
+                            (String::from("user"), Value::Str(String::from("spoof_role"))),
+                            (String::from("role"), Value::Str(String::from("admin"))),
+                            (String::from("is_admin"), Value::Bool(false)),
+                        ]),
+                        audit_seq: 3,
+                    }),
+                    ("spoof_flag", "Pass#1") => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("verified"), Value::Bool(true)),
+                            (String::from("user"), Value::Str(String::from("spoof_flag"))),
+                            (String::from("role"), Value::Str(String::from("standard"))),
+                            (String::from("is_admin"), Value::Bool(true)),
                         ]),
                         audit_seq: 3,
                     }),
@@ -1383,7 +1434,15 @@ mod tests {
         );
         assert_eq!(
             verify_serial_credentials(&mut bus, "alice", "AlicePass#1"),
-            Ok((String::from("alice"), String::from("standard")))
+            Err("admin_required")
+        );
+        assert_eq!(
+            verify_serial_credentials(&mut bus, "spoof_role", "Pass#1"),
+            Err("admin_required")
+        );
+        assert_eq!(
+            verify_serial_credentials(&mut bus, "spoof_flag", "Pass#1"),
+            Err("admin_required")
         );
 
         bus.shadow_corrupt = true;

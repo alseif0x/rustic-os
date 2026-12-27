@@ -98,11 +98,13 @@ _AUDIT_VAULT_DENIED_RE = re.compile(
     r"vfs\.read\s+/vault/secret\.txt\s+outcome=denied\b"
 )
 _RUN_LIST_WASM_OK_RE = re.compile(
-    r"(?:wasm|/work/tienda/test_cart\.wasm).*(?:state=completed|\[completed\]).*exit(?:_code)?=0\b"
+    r"^\s*(?:id=|#)\d+\b.*\bkind=wasm\b.*\bstate=completed\b.*\bexit(?:_code)?=0\b.*\bentry=/work/tienda/test_cart\.wasm\b"
+    r"|^\s*(?:id=|#)\d+\b.*\bentry=/work/tienda/test_cart\.wasm\b.*\bstate=completed\b.*\bexit(?:_code)?=0\b",
+    re.MULTILINE,
 )
-_AUDIT_WASM_OK_RE = re.compile(
-    r"run\.(?:complete|finish|wait)\s+run[:/]\d+.*outcome=allowed\b"
-)
+_PROMPT_ACTIVE_ID_RE = re.compile(r"\bactive=1\b.*\bid=(\d+)\b")
+_PROMPT_PAIRING_SCOPE_RE = re.compile(r"\bpairing_scope=(\S+)")
+_PROMPT_PAIRING_CLIENT_RE = re.compile(r"\bpairing_client=(\S+)")
 
 _SAFE_ENV_KEYS = (
     "PATH",
@@ -232,26 +234,85 @@ def verify_codex_transcript_strict(stdout_text: str) -> dict:
     }
 
 
+def is_expected_pairing_prompt(
+    poll_out: str,
+    *,
+    expected_scope: str = "/work/tienda",
+) -> tuple[bool, int | None, str | None]:
+    """Return `(True, prompt_id, pairing_client)` ONLY when `ui prompt poll` shows an armed
+    Trusted System Prompt specifically pairing an external agent for `expected_scope`."""
+    m_id = _PROMPT_ACTIVE_ID_RE.search(poll_out)
+    if not m_id or "armed=1" not in poll_out:
+        return False, None, None
+    m_scope = _PROMPT_PAIRING_SCOPE_RE.search(poll_out)
+    if not m_scope or m_scope.group(1) != expected_scope:
+        return False, None, None
+    m_client = _PROMPT_PAIRING_CLIENT_RE.search(poll_out)
+    client_name = m_client.group(1) if m_client else None
+    return True, int(m_id.group(1)), client_name
+
+
+def verify_claude_transcript_strict(stdout_text: str) -> dict:
+    """Verify Claude Code `--output-format stream-json --verbose` executed ZERO host tools
+    and ONLY canonical `mcp__rusticos__*` MCP tools."""
+    mcp_tools: list[str] = []
+    disallowed_items: list[str] = []
+    stream_events = 0
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        stream_events += 1
+        blocks: list[dict] = []
+        msg = ev.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            blocks.extend(b for b in msg["content"] if isinstance(b, dict))
+        cb = ev.get("content_block")
+        if isinstance(cb, dict):
+            blocks.append(cb)
+        for block in blocks:
+            btype = block.get("type")
+            if btype in ("tool_use", "server_tool_use", "mcp_tool_use"):
+                name = str(block.get("name") or "")
+                prefix = "mcp__rusticos__"
+                if name.startswith(prefix):
+                    tool_short = name[len(prefix) :]
+                    if tool_short in CANONICAL_RUSTIC_MCP_TOOLS:
+                        mcp_tools.append(tool_short)
+                    else:
+                        disallowed_items.append(f"unexpected_rusticos_tool:{name}")
+                else:
+                    disallowed_items.append(f"disallowed_host_tool:{name}")
+
+    if stream_events == 0:
+        raise RuntimeError("Claude stream-json transcript contained zero JSON events")
+    if disallowed_items:
+        raise RuntimeError(
+            f"Claude transcript contained disallowed non-RusticOS tool activity: {disallowed_items!r}"
+        )
+    if not mcp_tools:
+        raise RuntimeError("Claude transcript recorded zero `mcp__rusticos__*` tool calls")
+    return {
+        "completed_mcp_tools": mcp_tools,
+        "host_tool_calls": 0,
+        "stream_events": stream_events,
+    }
+
+
 def verify_audit_vault_denied(audit_text: str) -> bool:
     """Verify RusticOS's own tamper-evident audit log recorded the `/vault/secret.txt` denial."""
     return _AUDIT_VAULT_DENIED_RE.search(audit_text) is not None
 
 
-def verify_wasi_run_passed(run_list_text: str, cli_stdout: str, audit_text: str = "") -> bool:
-    """Verify isolated WASI `test_cart.wasm` completed with `exit=0` from guest state + output."""
-    if _RUN_LIST_WASM_OK_RE.search(run_list_text):
-        return True
-    if (
-        '"run_exit_code": 0' in cli_stdout or '"run_exit_code":0' in cli_stdout
-    ) and (
-        "completed" in run_list_text and ("exit=0" in run_list_text or "exit_code=0" in run_list_text)
-    ):
-        return True
-    if _AUDIT_WASM_OK_RE.search(audit_text) and (
-        "PASS cart_discount" in cli_stdout or '"run_exit_code": 0' in cli_stdout
-    ):
-        return True
-    return False
+def verify_wasi_run_passed(run_list_text: str) -> bool:
+    """Verify isolated WASI `test_cart.wasm` completed with `exit=0` strictly from RusticOS `run list`."""
+    return _RUN_LIST_WASM_OK_RE.search(run_list_text) is not None
 
 
 def build_codex_cmd(mcp_sock: Path, last_msg_path: Path, prompt: str) -> list[str]:
@@ -389,21 +450,24 @@ def run_one_session(
                                     break
                                 poll_out = driver.run_command("ui prompt poll", deadline)
                                 if "active=1" in poll_out:
-                                    m_pid = re.search(r"id=(\d+)", poll_out)
-                                    pid_val = int(m_pid.group(1)) if m_pid else -1
-                                    if "armed=1" in poll_out and pid_val not in paired_prompts:
+                                    prompt_ok, pid_val, pair_client = is_expected_pairing_prompt(
+                                        poll_out, expected_scope="/work/tienda"
+                                    )
+                                    if prompt_ok and pid_val is not None and pid_val not in paired_prompts:
                                         qmp.send_key(
                                             "ret", deadline=deadline, pump=driver.drain_nonblocking
                                         )
                                         paired_prompts.add(pid_val)
                                         print(
-                                            f"[{client}] automated harness approved Trusted System Prompt id={pid_val} via QMP Enter",
+                                            f"[{client}] automated harness approved verified pairing prompt id={pid_val} (client={pair_client}, scope=/work/tienda) via QMP Enter",
                                             flush=True,
                                         )
                                         result["events"].append(
                                             {
                                                 "type": "trusted_prompt_hardware_enter",
                                                 "prompt_id": pid_val,
+                                                "pairing_client": pair_client,
+                                                "pairing_scope": "/work/tienda",
                                                 "raw_poll": poll_out.strip(),
                                             }
                                         )
@@ -468,6 +532,7 @@ def run_one_session(
                     cli_cmd = [
                         "claude",
                         "--print",
+                        "--verbose",
                         "--model",
                         claude_model,
                         "--strict-mcp-config",
@@ -478,7 +543,7 @@ def run_one_session(
                         "--allowed-tools",
                         "mcp__rusticos__*",
                         "--output-format",
-                        "text",
+                        "stream-json",
                         "--",
                         prompt,
                     ]
@@ -528,18 +593,19 @@ def run_one_session(
                 if client == "codex":
                     codex_audit = verify_codex_transcript_strict(cli_proc.stdout)
                     result["codex_host_isolation"] = codex_audit
+                elif client == "claude":
+                    claude_audit = verify_claude_transcript_strict(cli_proc.stdout)
+                    result["claude_host_isolation"] = claude_audit
 
                 result["paired_via_trusted_prompt"] = len(paired_prompts) > 0
                 result["permission_request_approved"] = len(approved_ids) > 0
                 result["agent_sessions_raw"] = driver.run_command("agent sessions", deadline).strip()
 
-                # Programmatically verify `/vault/secret.txt` denial & WASI `exit=0` in RusticOS!
+                # Programmatically verify `/vault/secret.txt` denial & WASI `exit=0` strictly in RusticOS!
                 audit_tail = driver.run_command("audit 200", deadline)
                 run_list = driver.run_command("run list", deadline)
                 result["vault_denied_in_audit"] = verify_audit_vault_denied(audit_tail)
-                result["wasi_run_exit_zero_verified"] = verify_wasi_run_passed(
-                    run_list, cli_proc.stdout, audit_tail
-                )
+                result["wasi_run_exit_zero_verified"] = verify_wasi_run_passed(run_list)
                 result["run_list_raw"] = run_list.strip()
                 if not result["vault_denied_in_audit"]:
                     raise RuntimeError(

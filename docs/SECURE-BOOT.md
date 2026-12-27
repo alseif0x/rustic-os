@@ -2,7 +2,13 @@
 
 # Custom UEFI Secure Boot & TPM 2.0 Bare-Metal Guide
 
-RusticOS ships self-contained host tooling at [`tools/secure_boot.py`](../tools/secure_boot.py) so bare-metal deployments can enroll owner-controlled UEFI Secure Boot keys (`PK`, `KEK`, `db`) without depending on third-party Microsoft shims, sign `BOOTX64.EFI`, and audit boot chain hashes alongside TPM 2.0 PCR measurements.
+RusticOS ships self-contained host tooling at [`tools/secure_boot.py`](../tools/secure_boot.py) to enforce a **complete cryptographic boot chain** under owner-controlled Custom UEFI Secure Boot (`PK`, `KEK`, `db`) with zero Microsoft shim dependency:
+
+1. **UEFI Firmware -> `BOOTX64.EFI`:** UEFI Secure Boot verifies the Authenticode PE/COFF signature on `BOOTX64.EFI` against your enrolled `db` certificate.
+2. **`BOOTX64.EFI` -> `limine.conf`:** `tools/secure_boot.py` embeds the 128-hex-character BLAKE2b-512 hash of `limine.conf` directly into Limine's `++CONFIG_B2SUM_SIGNATURE++` slot (`enroll-config`) **before** `sbsign` signs `BOOTX64.EFI`, so Limine refuses to load any tampered `limine.conf`.
+3. **`limine.conf` -> `kernel.elf` (and modules):** `tools/secure_boot.py` pins every `path:` and `module_path:` directive in `limine.conf` with `#<blake2b-512>`, so Limine refuses to execute any tampered `kernel.elf` or module.
+
+Signing `BOOTX64.EFI` *alone* without BLAKE2b config enrollment and kernel hashes does **not** protect `kernel.elf`; always use `seal-esp` (which performs all three steps in strict order).
 
 ---
 
@@ -24,35 +30,54 @@ Keep `PK.key`, `KEK.key`, and `db.key` strictly offline; never commit them to Gi
 
 ---
 
-## 2. Sign `BOOTX64.EFI` and Verify the Authenticode Signature
+## 2. Seal `limine.conf`, Enroll Config Hash, and Sign `BOOTX64.EFI`
 
-Requires `sbsigntool` (`sbsign`, `sbverify`):
+Requires `sbsigntool` (`sbsign`, `sbverify`). Mount your installed RusticOS FAT32 EFI System Partition (for example at `/mnt/esp`) and run `seal-esp`:
 
 ```sh
-python3 tools/secure_boot.py sign-efi \
+python3 tools/secure_boot.py seal-esp \
   --key ~/rusticos-sb-keys/db.key \
   --cert ~/rusticos-sb-keys/db.crt \
-  --in /path/to/esp/EFI/BOOT/BOOTX64.EFI \
-  --out /path/to/esp/EFI/BOOT/BOOTX64.signed.EFI
-
-python3 tools/secure_boot.py verify-efi \
-  --cert ~/rusticos-sb-keys/db.crt \
-  --efi /path/to/esp/EFI/BOOT/BOOTX64.signed.EFI
+  --esp-dir /mnt/esp \
+  --conf limine.conf \
+  --efi EFI/BOOT/BOOTX64.EFI \
+  --manifest ~/rusticos-sb-keys/boot-manifest.json
 ```
 
-Replace `/EFI/BOOT/BOOTX64.EFI` and `/EFI/RusticOS/BOOTX64.EFI` on the installed FAT32 EFI System Partition with the verified signed binary, and generate a boot manifest for TPM 2.0 auditing:
+If dual-booting with `/EFI/RusticOS/BOOTX64.EFI`, pass `--efi EFI/RusticOS/BOOTX64.EFI` as well. `seal-esp` performs the complete chain atomically:
+1. Appends `#<blake2b-512>` to every `path:` and `module_path:` in `/mnt/esp/limine.conf` (and syncs `/mnt/esp/boot/limine/limine.conf` if present).
+2. Enrolls the BLAKE2b-512 digest of the sealed `limine.conf` into `BOOTX64.EFI`'s `++CONFIG_B2SUM_SIGNATURE++` slot.
+3. Signs the enrolled `BOOTX64.EFI` with `sbsign` and immediately verifies both the Authenticode signature (`sbverify`) and the enrolled config hash readback.
+4. Emits a `rustic-boot-manifest-v2` JSON manifest containing SHA-256 and BLAKE2b-512 digests of every sealed boot artifact for TPM 2.0 auditing.
 
-```sh
-python3 tools/secure_boot.py manifest \
-  --out ~/rusticos-sb-keys/boot-manifest.json \
-  /path/to/esp/EFI/BOOT/BOOTX64.EFI \
-  /path/to/esp/boot/limine/limine.conf \
-  /path/to/esp/boot/slot-a/kernel.elf
-```
+### A/B OTA Updates Under Secure Boot
+
+> [!IMPORTANT]
+> Because `limine.conf` is cryptographically bound to the Authenticode-signed `BOOTX64.EFI` via `enroll-config`, **in-guest A/B kernel slot swaps or kernel updates that rewrite `limine.conf` or `kernel.elf` on the ESP require re-running `seal-esp` with your offline `db.key`** before rebooting with Secure Boot enforced. Leaving `limine.conf` unsigned would break kernel integrity; RusticOS intentionally refuses to weaken the chain.
 
 ---
 
-## 3. Enroll Keys in Physical UEFI Firmware (Custom Secure Boot Mode)
+## 3. Verify the Full Chain in OVMF Secure Boot (Negative Tamper Test)
+
+You can verify all four enforcement properties locally in QEMU with OVMF Secure Boot (`OVMF_CODE_4M.snakeoil.fd` + `OVMF_VARS_4M.snakeoil.fd`):
+
+```sh
+python3 tools/secure_boot.py verify-ovmf \
+  --kernel target/x86_64-unknown-none/release/rustic-os \
+  --limine-efi /path/to/BOOTX64.EFI
+```
+
+`verify-ovmf` proves all four cases live under UEFI Secure Boot:
+1. Unsigned `BOOTX64.EFI` is rejected by OVMF firmware.
+2. Sealed `limine.conf` + enrolled & signed `BOOTX64.EFI` + authentic `kernel.elf` boots (`RUSTIC START`).
+3. Tampering with `kernel.elf` (`RUSTIC START` -> `TAMPER START`) is rejected by Limine's BLAKE2b check (tampered kernel never runs).
+4. Tampering with `limine.conf` (stripping `#<blake2b-512>`) is rejected by Limine's enrolled config hash check.
+
+This 4-case verification also runs automatically inside `tools/tests/test_secure_boot.py` whenever OVMF Secure Boot firmware, `qemu-system-x86_64`, `sbsigntool`, `mtools`, and a built `kernel.elf` are present.
+
+---
+
+## 4. Enroll Keys in Physical UEFI Firmware (Custom Secure Boot Mode)
 
 1. Copy only the **public** `.esl` / `.crt` files (`db.esl`, `KEK.esl`, `PK.esl`) onto a FAT32 USB stick (never copy `.key` files).
 2. Reboot into UEFI Setup (`F2` / `Del` / `F12`) -> **Security** -> **Secure Boot**.
@@ -61,14 +86,14 @@ python3 tools/secure_boot.py manifest \
    1. **Authorized Signatures (`db`):** append `db.esl` (or `db.crt`) — optionally keep the Microsoft UEFI CA if dual-booting Windows.
    2. **Key Exchange Keys (`KEK`):** enroll `KEK.esl`.
    3. **Platform Key (`PK`):** enroll `PK.esl` last (this transitions firmware out of *Setup Mode* into *User Mode*).
-5. Enable **Secure Boot** and save/reboot. Firmware will now refuse to execute any unsigned or tampered `BOOTX64.EFI`.
+5. Enable **Secure Boot** and save/reboot. Firmware + Limine now refuse unsigned `BOOTX64.EFI`, tampered `limine.conf`, and tampered `kernel.elf`.
 
 ---
 
-## 4. Runtime Hardware Checks on Installed Systems
+## 5. Runtime Hardware Checks on Installed Systems
 
 Once booted on physical hardware:
-- **Serial Console Authentication:** Installed disks (`/etc/sys/installed.txt`) enforce `RusticOS login:` / `Password:` authentication (verified via `session.verify_user` against `/etc/shadow.cfg` with echo suppressed) before granting a shell prompt.
-- **IOMMU Reserved Regions:** Both Intel VT-d (ACPI `DMAR` `RMRR`) and AMD-Vi (ACPI `IVRS` `IVMD`) identity-map firmware-declared reserved memory ranges before enabling DMA translation and bind per-driver isolated I/O page tables.
+- **Admin-Only Serial Console Authentication:** Installed disks (`/etc/sys/installed.txt`) enforce `RusticOS login:` / `Password:` authentication (verified via `session.verify_user` against `/etc/shadow.cfg` with echo suppressed and exponential backoff on failures), granting the privileged serial console exclusively to `admin` accounts without unlocking the graphical desktop lock screen or `/vault`.
+- **Fail-Safe IOMMU Reserved Regions:** Both Intel VT-d (ACPI `DMAR` `RMRR`) and AMD-Vi (ACPI `IVRS` `IVMD`) validate and identity-map all firmware-declared reserved memory ranges (up to 64 entries / 512 MiB per region) before enabling DMA translation, and refuse to enable DMA translation if any reserved region cannot be completely mapped.
 - **TPM 2.0 Verification:** Run `tpm status` and `tpm seal-check` inside RusticOS to confirm hardware TPM 2.0 CRB/TIS availability and PCR0 vault measurement continuity.
 - **Production Package Signing Keys:** Generate offline Ed25519 keys with `rustic-mkfs pkg-keygen --seed-out <seed> --pubkey-out /etc/pkg/trusted.pub`; published development keys are rejected by default (`dev_signing_key_rejected`).
