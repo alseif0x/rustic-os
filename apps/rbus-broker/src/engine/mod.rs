@@ -36,6 +36,8 @@ mod tests_egress_audit;
 #[cfg(test)]
 mod tests_exact_approvals;
 #[cfg(test)]
+mod tests_mcp_pairing;
+#[cfg(test)]
 mod tests_missions;
 #[cfg(test)]
 mod tests_net;
@@ -313,6 +315,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) runs: rustic_agent::RunTable,
     pub(crate) agent_sessions: rustic_agent::SessionTable,
     pub(crate) agent_policy: crate::agent_session_ops::AgentPolicyState,
+    pub(crate) pending_pairing: Option<crate::agent_pairing_ops::PendingPairing>,
     pub(crate) last_tick: u64,
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
@@ -377,6 +380,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             runs: rustic_agent::RunTable::new(),
             agent_sessions: rustic_agent::SessionTable::new(),
             agent_policy: crate::agent_session_ops::AgentPolicyState::Missing,
+            pending_pairing: None,
             last_tick: 0,
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
@@ -812,9 +816,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 // operations are always persisted to both `/var/audit.log` and the SHA-256 chain.
                 let skip_idle_audit = consumed_approval_id.is_none()
                     && match (req.service.as_str(), req.action.as_str()) {
-                        ("approval", "wait") | ("mission", "wait") => {
+                        ("approval", "wait") | ("mission", "wait") | ("agent", "pair_poll") => {
                             payload.get("resolved").and_then(Value::as_bool) != Some(true)
                         }
+                        ("agent", "grants") => true,
                         ("ui", "poll_launch") => {
                             payload.get("has_launch").and_then(Value::as_bool) == Some(false)
                         }
@@ -1173,6 +1178,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("approval", "decide") => self.exec_approval_decide_exact(caller, req, tick),
             ("approval", "execute") => self.exec_approval_execute(caller, req, tick),
             ("approval", "wait") => self.exec_approval_wait(caller, req, tick),
+            ("approval", "request") => self.exec_approval_request(caller, req, tick),
             ("index", "rebuild") => self.exec_index_rebuild(raw_path),
             ("index", "search") => self.exec_index_search(raw_path, req),
             ("index", "stats") => self.exec_index_stats(),
@@ -1215,6 +1221,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             ("agent", "policy_show") => self.exec_agent_policy_show(caller),
             ("agent", "policy_reload") => self.exec_agent_policy_reload(caller),
+            ("agent", "grants") => self.exec_agent_grants(caller, tick),
+            ("agent", "pair_request") => self.exec_agent_pair_request(caller, req, tick),
+            ("agent", "pair_poll") => self.exec_agent_pair_poll(caller, req, tick),
+            ("agent", "pair_cancel") => self.exec_agent_pair_cancel(caller, req),
             ("run", _) => self.exec_run_action(caller, req, tick),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         }

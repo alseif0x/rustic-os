@@ -173,6 +173,46 @@ pub(crate) fn register_approval_schema(registry: &mut SchemaRegistry) {
                 required_action: ActionMask::READ,
                 params: vec![p("id", ParamType::U64, true, "Approval ticket ID")],
             },
+            ActionDesc {
+                name: String::from("request"),
+                description: String::from(
+                    "Submit an explicit confirmation-required permission request (workspace, egress, or action) and return its ticket ID",
+                ),
+                required_action: ActionMask::CREATE,
+                params: vec![
+                    p(
+                        "kind",
+                        ParamType::Str,
+                        true,
+                        "Permission kind: workspace, egress, or action",
+                    ),
+                    p(
+                        "resource",
+                        ParamType::Str,
+                        true,
+                        "Target workspace path, destination host[:port], or service resource",
+                    ),
+                    p("action", ParamType::Str, true, "Requested concrete action"),
+                    p(
+                        "reason",
+                        ParamType::Str,
+                        true,
+                        "Caller-stated reason shown to human reviewer (marked untrusted)",
+                    ),
+                    p(
+                        "mission_id",
+                        ParamType::U64,
+                        false,
+                        "Optional associated open mission ID",
+                    ),
+                    p(
+                        "args",
+                        ParamType::Str,
+                        false,
+                        "Optional structured request parameters",
+                    ),
+                ],
+            },
         ],
     });
 }

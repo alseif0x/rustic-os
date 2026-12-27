@@ -3,8 +3,11 @@
 //!
 //! Holds only `ipc` and `diagnostic` capabilities: ZERO `device` capability and
 //! ZERO direct VFS handle. Reads external MCP JSON-RPC lines from
-//! `virtio-vsock-drv` and forwards every discovery and tool call through
-//! `rbus-broker`, where `ADR-0002` enforces kernel-authenticated grants.
+//! `virtio-vsock-drv`, exposes ONLY the grant-filtered 20-tool canonical catalog from
+//! `rustic-agent-tools`, enforces a single external agent session with clean disconnect
+//! reset, performs non-blocking compositor pairing and 45s-capped wait polling while
+//! servicing `ping` and `notifications/cancelled`, and forwards every action through
+//! `rbus-broker`.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -12,6 +15,10 @@
 extern crate alloc;
 
 pub mod bridge;
+pub mod session;
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
@@ -26,7 +33,8 @@ mod guest {
         vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
     };
 
-    use crate::bridge::{self, LineFramer, RBusBridge};
+    use crate::bridge::{LineFramer, RBusBridge};
+    use crate::session::McpSession;
 
     /// Shared VMO budget attached to `virtio-vsock-drv`: 4 pages (16 KiB).
     const VSOCK_VMO_PAGES: u64 = 4;
@@ -200,6 +208,14 @@ mod guest {
             Ok(())
         }
 
+        fn send_lines(&mut self, lines: Vec<String>) -> Result<(), VsockError> {
+            for mut line in lines {
+                line.push('\n');
+                self.send_all(line.as_bytes())?;
+            }
+            Ok(())
+        }
+
         fn shutdown(mut self) {
             let _ = self.rpc([OP_EXIT, 0, 0, 0, 0, 0, 0, 0]);
         }
@@ -325,6 +341,7 @@ mod guest {
         };
 
         let mut framer = LineFramer::new();
+        let mut session = McpSession::new();
 
         'serve: loop {
             if rbus.client.is_closed() {
@@ -333,31 +350,52 @@ mod guest {
 
             match vsock.recv(RECV_POLL_TICKS) {
                 Ok(chunk) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    for frame in framer.feed(&chunk) {
-                        if rbus.client.is_closed() {
-                            break 'serve;
-                        }
-                        let response = match frame {
-                            Ok(line) => bridge::handle_mcp_line(&line, &mut rbus),
-                            Err(err) => Some(err.to_jsonrpc_error()),
-                        };
-                        if rbus.client.is_closed() {
-                            break 'serve;
-                        }
-                        if let Some(mut json_line) = response {
-                            json_line.push('\n');
-                            match vsock.send_all(json_line.as_bytes()) {
+                    if !chunk.is_empty() {
+                        for frame in framer.feed(&chunk) {
+                            if rbus.client.is_closed() {
+                                break 'serve;
+                            }
+                            let now = runtime::clock();
+                            let replies = match frame {
+                                Ok(line) => session.handle_line(&line, &mut rbus, now),
+                                Err(err) => alloc::vec![err.to_jsonrpc_error()],
+                            };
+                            if rbus.client.is_closed() {
+                                break 'serve;
+                            }
+                            match vsock.send_lines(replies) {
                                 Ok(()) => {}
                                 Err(VsockError::Closed) => break 'serve,
-                                Err(VsockError::NotConnected | VsockError::Io) => {}
+                                Err(VsockError::NotConnected) => {
+                                    session.on_disconnect(&mut rbus);
+                                    framer.reset();
+                                    break;
+                                }
+                                Err(VsockError::Io) => {}
+                            }
+                        }
+                    }
+
+                    if session.has_pending_work() {
+                        let pending_replies = session.poll_pending(&mut rbus, runtime::clock());
+                        if !pending_replies.is_empty() {
+                            match vsock.send_lines(pending_replies) {
+                                Ok(()) => {}
+                                Err(VsockError::Closed) => break 'serve,
+                                Err(VsockError::NotConnected) => {
+                                    session.on_disconnect(&mut rbus);
+                                    framer.reset();
+                                }
+                                Err(VsockError::Io) => {}
                             }
                         }
                     }
                 }
                 Err(VsockError::NotConnected) => {
+                    if session.has_active_session() || session.has_pending_work() {
+                        session.on_disconnect(&mut rbus);
+                    }
+                    framer.reset();
                     let tokens = [vsock.endpoint_token(), rbus.client.endpoint_token()];
                     if matches!(
                         runtime::wait_set(&tokens, RECV_POLL_TICKS),
@@ -373,6 +411,7 @@ mod guest {
             }
         }
 
+        session.on_disconnect(&mut rbus);
         vsock.shutdown();
         drop(rbus);
         0

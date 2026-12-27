@@ -588,8 +588,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 })?,
         };
         let active_grants = self.count_live_grants_for(session.subject, tick);
+        let grants = crate::agent_pairing_ops::encode_live_grants_for(
+            &self.authority,
+            session.subject,
+            tick,
+        );
+        let Value::Map(mut fields) = encode_session(session, active_grants) else {
+            unreachable!();
+        };
+        fields.push((String::from("grants"), Value::List(grants)));
+        fields.push((String::from("now_tick"), Value::U64(tick)));
+        fields.push((
+            String::from("compositor_available"),
+            Value::Bool(self.ui.is_some()),
+        ));
         let res = format!("session:{}", session.id);
-        Ok((None, encode_session(session, active_grants), res))
+        Ok((None, Value::Map(fields), res))
     }
 
     pub(crate) fn exec_agent_session_list(

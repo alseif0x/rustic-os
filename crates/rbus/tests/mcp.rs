@@ -4,10 +4,15 @@
 
 use rustic_rbus::{
     ActionDesc, ActionMask, CallResponse, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_JSON_DEPTH, MCP_PROTOCOL_VERSION,
-    McpId, McpRequest, ParamDesc, ParamType, RBusError, ServiceDesc, Value,
-    encode_initialize_result, encode_jsonrpc_error, encode_ping_result, encode_tool_call_result,
-    encode_tools_list_result, mcp_tool_call_to_rbus, parse_json, parse_mcp_line, serialize_json,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_JSON_DEPTH,
+    MCP_DEFAULT_DISCOVER_CACHE_SCOPE, MCP_DEFAULT_DISCOVER_TTL_MS, MCP_DEFAULT_INSTRUCTIONS,
+    MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2024_11_05, MCP_PROTOCOL_VERSION_2025_11_25,
+    MCP_PROTOCOL_VERSION_2026_07_28, McpId, McpRequest, ParamDesc, ParamType, RBusError,
+    ServiceDesc, Value, encode_discover_result, encode_initialize_result,
+    encode_initialize_result_for_version, encode_jsonrpc_error, encode_ping_result,
+    encode_tool_call_cancelled_result, encode_tool_call_result, encode_tools_list_result,
+    mcp_tool_call_to_rbus, negotiate_initialize_version, parse_json, parse_mcp_line,
+    serialize_json,
 };
 
 fn sample_services() -> Vec<ServiceDesc> {
@@ -198,16 +203,19 @@ fn json_escapes_surrogates_numbers_and_depth_bounds() {
 
 #[test]
 fn mcp_full_session_flow_and_error_outcomes() {
-    // 1. initialize
+    // 1. initialize (2024-11-05 and 2025-11-25 negotiation)
     let init_line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"rustic-test-client","version":"1.0"}}}"#;
     assert_eq!(
         parse_mcp_line(init_line),
         Ok(McpRequest::Initialize {
             id: McpId::Int(1),
+            protocol_version: Some(String::from("2024-11-05")),
             client_name: Some(String::from("rustic-test-client")),
+            client_version: Some(String::from("1.0")),
+            requested_scope: None,
         })
     );
-    let init_resp = encode_initialize_result(&McpId::Int(1), "rustic-rbus", "0.1.0");
+    let init_resp = encode_initialize_result(&McpId::Int(1), "rustic-rbus", "0.2.0");
     let init_json = parse_json(&init_resp).expect("valid initialize JSON");
     assert_eq!(
         init_json
@@ -216,6 +224,33 @@ fn mcp_full_session_flow_and_error_outcomes() {
             .and_then(JsonValue::as_str),
         Some(MCP_PROTOCOL_VERSION)
     );
+    assert_eq!(MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2025_11_25);
+    assert_eq!(
+        negotiate_initialize_version(Some("2024-11-05")),
+        MCP_PROTOCOL_VERSION_2024_11_05
+    );
+    assert_eq!(
+        negotiate_initialize_version(Some("2025-11-25")),
+        MCP_PROTOCOL_VERSION_2025_11_25
+    );
+    assert_eq!(
+        negotiate_initialize_version(Some("2099-01-01")),
+        MCP_PROTOCOL_VERSION_2025_11_25
+    );
+    let init_2024 = parse_json(&encode_initialize_result_for_version(
+        &McpId::Int(1),
+        Some("2024-11-05"),
+        "rusticos-mcp",
+        "0.2.0",
+    ))
+    .unwrap();
+    assert_eq!(
+        init_2024
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(JsonValue::as_str),
+        Some("2024-11-05")
+    );
     assert_eq!(
         init_json
             .get("result")
@@ -223,6 +258,67 @@ fn mcp_full_session_flow_and_error_outcomes() {
             .and_then(|s| s.get("name"))
             .and_then(JsonValue::as_str),
         Some("rustic-rbus")
+    );
+
+    // 1b. modern 2026-07-28 server/discover & notifications/cancelled
+    let discover_line = r#"{"jsonrpc":"2.0","id":"d-1","method":"server/discover","params":{"protocolVersion":"2026-07-28","_meta":{"io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"2.0"}}}}"#;
+    assert_eq!(
+        parse_mcp_line(discover_line),
+        Ok(McpRequest::ServerDiscover {
+            id: McpId::Str(String::from("d-1")),
+            protocol_version: Some(String::from(MCP_PROTOCOL_VERSION_2026_07_28)),
+            client_name: Some(String::from("claude-code")),
+            client_version: Some(String::from("2.0")),
+            requested_scope: None,
+        })
+    );
+    let discover_json = parse_json(&encode_discover_result(
+        &McpId::Str(String::from("d-1")),
+        "rusticos-mcp",
+        "0.2.0",
+        MCP_DEFAULT_INSTRUCTIONS,
+        MCP_DEFAULT_DISCOVER_TTL_MS,
+        MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+    ))
+    .expect("valid discover JSON");
+    let dres = discover_json.get("result").unwrap();
+    assert_eq!(
+        dres.get("resultType").and_then(JsonValue::as_str),
+        Some("complete")
+    );
+    assert_eq!(dres.get("ttlMs").and_then(JsonValue::as_u64), Some(60_000));
+    assert_eq!(
+        dres.get("cacheScope").and_then(JsonValue::as_str),
+        Some("private")
+    );
+    assert_eq!(
+        dres.get("_meta")
+            .and_then(|m| m.get("io.modelcontextprotocol/serverInfo"))
+            .and_then(|s| s.get("name"))
+            .and_then(JsonValue::as_str),
+        Some("rusticos-mcp")
+    );
+
+    let cancel_line = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77,"reason":"user aborted"}}"#;
+    assert_eq!(
+        parse_mcp_line(cancel_line),
+        Ok(McpRequest::NotificationsCancelled {
+            request_id: McpId::Int(77),
+            reason: Some(String::from("user aborted")),
+        })
+    );
+    let cancelled_resp = parse_json(&encode_tool_call_cancelled_result(
+        &McpId::Int(77),
+        "permission_wait",
+        Some("user aborted"),
+    ))
+    .unwrap();
+    assert_eq!(
+        cancelled_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
     );
 
     // 2. notifications/initialized & ping

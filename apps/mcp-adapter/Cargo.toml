@@ -15,6 +15,7 @@ workspace = true
 native = []
 
 [dependencies]
+rustic-agent-tools = { path = "../../crates/agent-tools" }
 rustic-rbus = { path = "../../crates/rbus" }
 rustic-sdk = { path = "../../crates/sdk" }
 

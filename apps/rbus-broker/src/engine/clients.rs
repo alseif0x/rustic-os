@@ -101,6 +101,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     /// Closes the tickets, rules and workflow definitions of a departed or revoked subject and
     /// discards its empty open missions, preserving any mission with staged changes for review.
     pub(super) fn end_unfinished_work_of(&mut self, subject: SubjectId) {
+        self.clear_pending_pairing_for(subject);
         self.close_approvals(|ticket| ticket.subject() == subject);
         self.workflows.forget_owner(subject);
         let candidates: Vec<(u64, u64)> = self

@@ -32,10 +32,15 @@ pub use json::{
 };
 pub use mcp::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION, McpId, McpParseError,
-    McpRequest, encode_initialize_result, encode_jsonrpc_error, encode_ping_result,
-    encode_tool_call_result, encode_tools_list_result, json_to_value, mcp_tool_call_to_rbus,
-    parse_mcp_line, value_to_json,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+    MCP_DEFAULT_DISCOVER_TTL_MS, MCP_DEFAULT_INSTRUCTIONS, MCP_PROTOCOL_VERSION,
+    MCP_PROTOCOL_VERSION_2024_11_05, MCP_PROTOCOL_VERSION_2025_11_25,
+    MCP_PROTOCOL_VERSION_2026_07_28, MCP_SUPPORTED_VERSIONS, McpId, McpParseError, McpRequest,
+    encode_discover_result, encode_initialize_result, encode_initialize_result_for_version,
+    encode_jsonrpc_error, encode_jsonrpc_result, encode_ping_result,
+    encode_tool_call_cancelled_result, encode_tool_call_result, encode_tools_list_result,
+    json_to_value, mcp_tool_call_to_rbus, negotiate_initialize_version, parse_mcp_line,
+    value_to_json,
 };
 pub use schema::{
     ActionDesc, ParamDesc, ParamType, SchemaRegistry, ServiceDesc, decode_service_list,

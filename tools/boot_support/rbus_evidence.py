@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Strict verification of M3.2 `mode=rbus` dual Human + External MCP Agent evidence."""
+"""Strict verification of M3.2/F5a `mode=rbus` dual Human + External MCP Agent evidence."""
 import re
 
 FATAL_MARKERS = ("RUSTIC PANIC", "RUSTIC FATAL", "RUSTIC EXCEPTION")
@@ -14,12 +14,28 @@ REQUIRED_SERVICES = (
 )
 REQUIRED_RBUS_SERVICES = ("vfs", "snap", "audit", "approval")
 REQUIRED_MCP_TOOLS = (
+    "session_info",
+    "fs_list",
+    "fs_read",
+    "fs_search",
+    "fs_write",
+    "fs_edit",
+    "permission_request",
+    "permission_wait",
+)
+FORBIDDEN_MCP_TOOLS = (
     "vfs.read",
     "vfs.write",
     "snap.create",
     "snap.rollback",
     "audit.tail",
+    "sys.power",
+    "pkg.install",
+    "mission_open",
+    "run_start",
 )
+SUPPORTED_DISCOVER_VERSIONS = ("2026-07-28", "2025-11-25", "2024-11-05")
+SUPPORTED_INITIALIZE_VERSIONS = ("2025-11-25", "2024-11-05")
 REQUIRED_AUDIT_OUTCOMES = (
     "outcome=allowed",
     "outcome=denied",
@@ -35,8 +51,19 @@ def verify_mcp_evidence(mcp_checks):
     """Validate structured external MCP JSON-RPC 2.0 client assertions."""
     if not isinstance(mcp_checks, dict):
         return False
+    supported_versions = mcp_checks.get("supported_versions")
+    if not isinstance(supported_versions, list) or any(
+        ver not in supported_versions for ver in SUPPORTED_DISCOVER_VERSIONS
+    ):
+        return False
     tools = mcp_checks.get("tools_listed")
-    if not isinstance(tools, list) or any(tool not in tools for tool in REQUIRED_MCP_TOOLS):
+    if not isinstance(tools, list):
+        return False
+    if any(tool not in tools for tool in REQUIRED_MCP_TOOLS):
+        return False
+    if any(tool in tools for tool in FORBIDDEN_MCP_TOOLS):
+        return False
+    if any(not isinstance(tool, str) or "." in tool for tool in tools):
         return False
     read_ver = mcp_checks.get("read_alpha_version")
     write_ver = mcp_checks.get("write_alpha_new_version")
@@ -52,9 +79,11 @@ def verify_mcp_evidence(mcp_checks):
     ):
         return False
     return (
-        mcp_checks.get("initialize_ok") is True
-        and mcp_checks.get("protocol_version") == "2024-11-05"
+        mcp_checks.get("discover_ok") is True
+        and mcp_checks.get("initialize_ok") is True
+        and mcp_checks.get("protocol_version") in SUPPORTED_INITIALIZE_VERSIONS
         and mcp_checks.get("server_name") == "rusticos-mcp"
+        and mcp_checks.get("session_info_ok") is True
         and mcp_checks.get("read_alpha_ok") is True
         and mcp_checks.get("write_alpha_ok") is True
         and mcp_checks.get("idempotent_retry_ok") is True

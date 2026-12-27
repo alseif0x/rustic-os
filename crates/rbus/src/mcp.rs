@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` + `alloc` MCP JSON-RPC 2.0 edge translator.
 //!
-//! MCP lives strictly at the external edge (`ADR-0006`): this module translates JSON-RPC 2.0
-//! lines into typed `RBus` [`CallRequest`]s and encodes [`ServiceDesc`] / [`CallResponse`]
-//! values back into MCP JSON-RPC responses without ever granting ambient authority.
+//! MCP lives strictly at the external edge (`ADR-0006`): this module parses classic
+//! (`2024-11-05`, `2025-11-25`) and modern (`2026-07-28` `server/discover`) MCP JSON-RPC 2.0
+//! frames, handles `notifications/cancelled`, translates typed requests/responses, and never
+//! grants ambient authority.
 
 use alloc::format;
 use alloc::string::String;
@@ -17,8 +18,26 @@ use crate::json::{JsonValue, parse_json, serialize_json};
 use crate::schema::ServiceDesc;
 use crate::wire::{CallRequest, CallResponse, Value};
 
-/// MCP protocol version advertised during `initialize`.
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Classic MCP `2024-11-05` protocol version.
+pub const MCP_PROTOCOL_VERSION_2024_11_05: &str = "2024-11-05";
+/// Classic MCP `2025-11-25` protocol version (default negotiated by `initialize`).
+pub const MCP_PROTOCOL_VERSION_2025_11_25: &str = "2025-11-25";
+/// Modern MCP `2026-07-28` protocol version (`server/discover`).
+pub const MCP_PROTOCOL_VERSION_2026_07_28: &str = "2026-07-28";
+/// Default MCP protocol version advertised during classic `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION_2025_11_25;
+/// Ordered list of all MCP protocol versions supported by RusticOS (`server/discover`).
+pub const MCP_SUPPORTED_VERSIONS: [&str; 3] = [
+    MCP_PROTOCOL_VERSION_2026_07_28,
+    MCP_PROTOCOL_VERSION_2025_11_25,
+    MCP_PROTOCOL_VERSION_2024_11_05,
+];
+/// Default `ttlMs` advertised in `server/discover` `DiscoverResult`.
+pub const MCP_DEFAULT_DISCOVER_TTL_MS: u64 = 60_000;
+/// Default `cacheScope` advertised in `server/discover` `DiscoverResult`.
+pub const MCP_DEFAULT_DISCOVER_CACHE_SCOPE: &str = "private";
+/// Default server instructions advertised in `server/discover` `DiscoverResult`.
+pub const MCP_DEFAULT_INSTRUCTIONS: &str = "RusticOS isolated mission agent server. All file edits occur inside RusticFS mission branches until human-approved.";
 
 /// Standard JSON-RPC 2.0 parse error code.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
@@ -55,9 +74,30 @@ impl McpId {
 pub enum McpRequest {
     Initialize {
         id: McpId,
+        protocol_version: Option<String>,
         client_name: Option<String>,
+        client_version: Option<String>,
+        requested_scope: Option<String>,
+    },
+    ServerDiscover {
+        id: McpId,
+        protocol_version: Option<String>,
+        client_name: Option<String>,
+        client_version: Option<String>,
+        requested_scope: Option<String>,
     },
     NotificationsInitialized,
+    NotificationsCancelled {
+        request_id: McpId,
+        reason: Option<String>,
+    },
+    NotificationsExit,
+    Pair {
+        id: McpId,
+        client_name: Option<String>,
+        scope: String,
+        ttl_ms: Option<u64>,
+    },
     Ping {
         id: McpId,
     },
@@ -100,6 +140,72 @@ impl fmt::Display for McpParseError {
 }
 
 impl core::error::Error for McpParseError {}
+
+/// Negotiates a classic `initialize` protocol version (`"2025-11-25"` or `"2024-11-05"`),
+/// echoing a supported requested version back and defaulting to `"2025-11-25"`.
+pub fn negotiate_initialize_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(MCP_PROTOCOL_VERSION_2024_11_05) => MCP_PROTOCOL_VERSION_2024_11_05,
+        Some(MCP_PROTOCOL_VERSION_2025_11_25) => MCP_PROTOCOL_VERSION_2025_11_25,
+        _ => MCP_PROTOCOL_VERSION_2025_11_25,
+    }
+}
+
+fn parse_request_id_field(val: &JsonValue) -> Option<McpId> {
+    match val {
+        JsonValue::Int(n) => Some(McpId::Int(*n)),
+        JsonValue::Str(s) if !s.is_empty() => Some(McpId::Str(s.clone())),
+        _ => None,
+    }
+}
+
+fn extract_optional_str(
+    parent: Option<&JsonValue>,
+    key: &str,
+    id: &McpId,
+    err_msg: &str,
+) -> Result<Option<String>, McpParseError> {
+    match parent.and_then(|p| p.get(key)) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(McpParseError {
+            id: id.clone(),
+            code: JSONRPC_INVALID_PARAMS,
+            message: String::from(err_msg),
+        }),
+    }
+}
+
+fn extract_client_info(info: Option<&JsonValue>) -> (Option<String>, Option<String>) {
+    let Some(obj) = info.filter(|v| v.as_object().is_some()) else {
+        return (None, None);
+    };
+    let name = obj
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let version = obj
+        .get("version")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    (name, version)
+}
+
+fn extract_requested_scope(params: Option<&JsonValue>) -> Option<String> {
+    params
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.rusticos/requestedScope"))
+        .and_then(JsonValue::as_str)
+        .or_else(|| {
+            params
+                .and_then(|p| p.get("requestedScope"))
+                .and_then(JsonValue::as_str)
+        })
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
 
 /// Parses one JSON-RPC 2.0 line into a strongly typed [`McpRequest`].
 pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
@@ -147,8 +253,36 @@ pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
         });
     };
 
-    if method == "notifications/initialized" {
-        return Ok(McpRequest::NotificationsInitialized);
+    let params = root.get("params");
+
+    match method {
+        "notifications/initialized" => return Ok(McpRequest::NotificationsInitialized),
+        "notifications/exit" => return Ok(McpRequest::NotificationsExit),
+        "notifications/cancelled" => {
+            let Some(p) = params.filter(|v| v.as_object().is_some()) else {
+                return Err(McpParseError {
+                    id: McpId::Null,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("notifications/cancelled requires params object"),
+                });
+            };
+            let Some(request_id) = p.get("requestId").and_then(parse_request_id_field) else {
+                return Err(McpParseError {
+                    id: McpId::Null,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from(
+                        "notifications/cancelled requires integer or string requestId",
+                    ),
+                });
+            };
+            let reason = p
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            return Ok(McpRequest::NotificationsCancelled { request_id, reason });
+        }
+        _ => {}
     }
 
     if !has_id {
@@ -159,8 +293,6 @@ pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
         });
     }
 
-    let params = root.get("params");
-
     match method {
         "initialize" => {
             if params.is_some_and(|p| p.as_object().is_none()) {
@@ -170,12 +302,91 @@ pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
                     message: String::from("initialize params must be an object"),
                 });
             }
-            let client_name = params
-                .and_then(|p| p.get("clientInfo"))
-                .and_then(|info| info.get("name"))
+            let protocol_version = extract_optional_str(
+                params,
+                "protocolVersion",
+                &id,
+                "initialize protocolVersion must be a string",
+            )?;
+            let (client_name, client_version) =
+                extract_client_info(params.and_then(|p| p.get("clientInfo")));
+            let requested_scope = extract_requested_scope(params);
+            Ok(McpRequest::Initialize {
+                id,
+                protocol_version,
+                client_name,
+                client_version,
+                requested_scope,
+            })
+        }
+        "server/discover" => {
+            if params.is_some_and(|p| p.as_object().is_none()) {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("server/discover params must be an object"),
+                });
+            }
+            let protocol_version = extract_optional_str(
+                params,
+                "protocolVersion",
+                &id,
+                "server/discover protocolVersion must be a string",
+            )?;
+            let meta_client = params
+                .and_then(|p| p.get("_meta"))
+                .and_then(|m| m.get("io.modelcontextprotocol/clientInfo"));
+            let fallback_client = params.and_then(|p| p.get("clientInfo"));
+            let (client_name, client_version) =
+                extract_client_info(meta_client.or(fallback_client));
+            let requested_scope = extract_requested_scope(params);
+            Ok(McpRequest::ServerDiscover {
+                id,
+                protocol_version,
+                client_name,
+                client_version,
+                requested_scope,
+            })
+        }
+        "rustic/pair" => {
+            let Some(p) = params.filter(|v| v.as_object().is_some()) else {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("rustic/pair requires params object"),
+                });
+            };
+            let Some(scope) = p
+                .get("scope")
                 .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(McpParseError {
+                    id,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("rustic/pair requires non-empty string scope"),
+                });
+            };
+            let client_name = p
+                .get("clientName")
+                .or_else(|| p.get("client_name"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
                 .map(String::from);
-            Ok(McpRequest::Initialize { id, client_name })
+            let ttl_ms = match p.get("ttlMs").or_else(|| p.get("ttl_ms")) {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| McpParseError {
+                    id: id.clone(),
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("rustic/pair ttlMs must be a non-negative integer"),
+                })?),
+            };
+            Ok(McpRequest::Pair {
+                id,
+                client_name,
+                scope: String::from(scope),
+                ttl_ms,
+            })
         }
         "ping" => Ok(McpRequest::Ping { id }),
         "tools/list" => Ok(McpRequest::ToolsList { id }),
@@ -254,17 +465,33 @@ pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
     }
 }
 
-/// Encodes an MCP `initialize` JSON-RPC 2.0 success response.
+/// Encodes an MCP `initialize` JSON-RPC 2.0 success response using the default negotiated
+/// classic protocol version (`"2025-11-25"`).
 pub fn encode_initialize_result(id: &McpId, server_name: &str, server_version: &str) -> String {
+    encode_initialize_result_for_version(id, None, server_name, server_version)
+}
+
+/// Encodes an MCP `initialize` JSON-RPC 2.0 success response, negotiating `requested_version`
+/// against supported classic versions (`"2025-11-25"` and `"2024-11-05"`, default `"2025-11-25"`).
+pub fn encode_initialize_result_for_version(
+    id: &McpId,
+    requested_version: Option<&str>,
+    server_name: &str,
+    server_version: &str,
+) -> String {
+    let negotiated = negotiate_initialize_version(requested_version);
     let result = JsonValue::Object(vec![
         (
             String::from("protocolVersion"),
-            JsonValue::Str(String::from(MCP_PROTOCOL_VERSION)),
+            JsonValue::Str(String::from(negotiated)),
         ),
         (
             String::from("capabilities"),
             JsonValue::Object(vec![
-                (String::from("tools"), JsonValue::Object(Vec::new())),
+                (
+                    String::from("tools"),
+                    JsonValue::Object(vec![(String::from("listChanged"), JsonValue::Bool(false))]),
+                ),
                 (String::from("resources"), JsonValue::Object(Vec::new())),
             ]),
         ),
@@ -280,6 +507,64 @@ pub fn encode_initialize_result(id: &McpId, server_name: &str, server_version: &
                     JsonValue::Str(String::from(server_version)),
                 ),
             ]),
+        ),
+    ]);
+    encode_jsonrpc_result(id, result)
+}
+
+/// Encodes a modern MCP `2026-07-28` `server/discover` JSON-RPC 2.0 `DiscoverResult`.
+pub fn encode_discover_result(
+    id: &McpId,
+    server_name: &str,
+    server_version: &str,
+    instructions: &str,
+    ttl_ms: u64,
+    cache_scope: &str,
+) -> String {
+    let versions = MCP_SUPPORTED_VERSIONS
+        .iter()
+        .map(|v| JsonValue::Str(String::from(*v)))
+        .collect();
+    let result = JsonValue::Object(vec![
+        (
+            String::from("resultType"),
+            JsonValue::Str(String::from("complete")),
+        ),
+        (
+            String::from("supportedVersions"),
+            JsonValue::Array(versions),
+        ),
+        (
+            String::from("capabilities"),
+            JsonValue::Object(vec![(
+                String::from("tools"),
+                JsonValue::Object(vec![(String::from("listChanged"), JsonValue::Bool(false))]),
+            )]),
+        ),
+        (
+            String::from("_meta"),
+            JsonValue::Object(vec![(
+                String::from("io.modelcontextprotocol/serverInfo"),
+                JsonValue::Object(vec![
+                    (
+                        String::from("name"),
+                        JsonValue::Str(String::from(server_name)),
+                    ),
+                    (
+                        String::from("version"),
+                        JsonValue::Str(String::from(server_version)),
+                    ),
+                ]),
+            )]),
+        ),
+        (
+            String::from("instructions"),
+            JsonValue::Str(String::from(instructions)),
+        ),
+        (String::from("ttlMs"), u64_to_json(ttl_ms)),
+        (
+            String::from("cacheScope"),
+            JsonValue::Str(String::from(cache_scope)),
         ),
     ]);
     encode_jsonrpc_result(id, result)
@@ -383,6 +668,53 @@ pub fn encode_tool_call_result(id: &McpId, response: &CallResponse) -> String {
         (String::from("isError"), JsonValue::Bool(is_error)),
     ]);
     encode_jsonrpc_result(id, result)
+}
+
+/// Encodes a structured cancelled MCP `tools/call` response when aborted by
+/// `notifications/cancelled`.
+pub fn encode_tool_call_cancelled_result(
+    id: &McpId,
+    tool_name: &str,
+    reason: Option<&str>,
+) -> String {
+    let body = JsonValue::Object(vec![
+        (String::from("ok"), JsonValue::Bool(false)),
+        (String::from("cancelled"), JsonValue::Bool(true)),
+        (
+            String::from("error"),
+            JsonValue::Str(String::from("cancelled")),
+        ),
+        (
+            String::from("tool"),
+            JsonValue::Str(String::from(tool_name)),
+        ),
+        (
+            String::from("reason"),
+            reason.map_or(JsonValue::Null, |r| JsonValue::Str(String::from(r))),
+        ),
+    ]);
+    let content_item = JsonValue::Object(vec![
+        (String::from("type"), JsonValue::Str(String::from("text"))),
+        (String::from("text"), JsonValue::Str(serialize_json(&body))),
+    ]);
+    let result = JsonValue::Object(vec![
+        (
+            String::from("content"),
+            JsonValue::Array(vec![content_item]),
+        ),
+        (String::from("isError"), JsonValue::Bool(true)),
+    ]);
+    encode_jsonrpc_result(id, result)
+}
+
+/// Encodes a JSON-RPC 2.0 success response frame wrapping `result`.
+pub fn encode_jsonrpc_result(id: &McpId, result: JsonValue) -> String {
+    let envelope = JsonValue::Object(vec![
+        (String::from("jsonrpc"), JsonValue::Str(String::from("2.0"))),
+        (String::from("id"), id.to_json()),
+        (String::from("result"), result),
+    ]);
+    serialize_json(&envelope)
 }
 
 /// Encodes a JSON-RPC 2.0 error response frame.
@@ -526,15 +858,6 @@ fn json_to_value_inner(value: &JsonValue, depth: usize) -> Result<Value, RBusErr
             Ok(Value::Map(out))
         }
     }
-}
-
-fn encode_jsonrpc_result(id: &McpId, result: JsonValue) -> String {
-    let envelope = JsonValue::Object(vec![
-        (String::from("jsonrpc"), JsonValue::Str(String::from("2.0"))),
-        (String::from("id"), id.to_json()),
-        (String::from("result"), result),
-    ]);
-    serialize_json(&envelope)
 }
 
 fn u64_to_json(n: u64) -> JsonValue {
