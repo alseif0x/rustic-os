@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use rustic_agent::{
     AgentKind, DEFAULT_AGENT_SESSION_TTL_MS, ExactApprovalRecord, MAX_AGENT_TTL,
-    NewExactApprovalParams, NewSessionParams, PairingInfo, validate_agent_name,
+    NewExactApprovalParams, NewSessionParams, PairingInfo, ms_to_ticks, validate_agent_name,
 };
 use rustic_rbus::{
     ActionMask, AuditOutcome, AuthorityTable, AutonomyMode, CallRequest, ConfirmationPolicy,
@@ -24,6 +24,7 @@ use crate::engine::{
     ExecSuccess, MAX_APPROVAL_ENTRIES, MAX_PENDING_APPROVALS_PER_SUBJECT, optional_str_arg,
     require_str_arg,
 };
+use crate::permission_ops::parse_permission_request;
 use crate::ui_client::{TRUSTED_PROMPT_ARMING_DELAY_MS, UiTrustedPromptRequest};
 
 /// Mandatory external-egress privacy warning shown on every external agent pairing prompt.
@@ -67,7 +68,7 @@ fn format_scope_display(scope: &ResourceScope) -> String {
     }
 }
 
-fn is_forbidden_agent_workspace(norm: &str) -> bool {
+pub(crate) fn is_forbidden_agent_workspace(norm: &str) -> bool {
     norm == "/"
         || norm == "/vault"
         || norm.starts_with("/vault/")
@@ -103,19 +104,6 @@ fn derive_pairing_code(subject: SubjectId, client_name: &str, scope: &str, tick:
         out.push(ALPHABET[(byte & 0x0F) as usize] as char);
     }
     out
-}
-
-fn is_valid_egress_target(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 255 {
-        return false;
-    }
-    if trimmed.contains('/') || trimmed.contains("..") {
-        return false;
-    }
-    trimmed
-        .chars()
-        .all(|ch| (ch as u32) > 0x20 && ch != '\x7F' && !ch.is_whitespace())
 }
 
 fn is_clean_token(raw: &str, max_len: usize) -> bool {
@@ -466,8 +454,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         };
 
+        let ttl_ticks = ms_to_ticks(pending.ttl_ms.min(MAX_AGENT_TTL));
         let expires_tick = tick
-            .checked_add(pending.ttl_ms.min(MAX_AGENT_TTL))
+            .checked_add(ttl_ticks)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "ttl_overflow"))?;
 
         let session = self
@@ -487,32 +476,34 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     pending.scope.clone(),
                     String::from("service:mission"),
                     String::from("service:run"),
+                    String::from("service:agent"),
+                    String::from("service:approval"),
                 ],
             })
             .map_err(|_| ExecFailure::with_detail(RBusError::Conflict, "session_open_failed"))?
             .clone();
 
-        // Issue concrete finite grants for the human-approved scope plus isolated mission/run services.
+        // Issue concrete finite grants for the human-approved scope plus isolated mission/run
+        // services. Rule 1 vs Rule 3: live workspace receives ONLY `READ | SNAPSHOT` (never
+        // direct live `WRITE`, `CREATE`, or `DELETE`); edits happen freely inside `Open`
+        // CoW mission branches (`/missions/<branch_id>`) by passing `mission_id`.
         // If `/etc/agents/policy` defines a tighter TTL for this agent, honor that ceiling.
-        let policy_max_ttl = policy
+        let policy_max_ttl_ms = policy
             .matching_rules(&pending.client_name, AgentKind::ExternalMcp)
             .iter()
             .map(|r| r.max_ttl_ms)
             .max()
             .unwrap_or(pending.ttl_ms);
+        let grant_ttl_ticks = ms_to_ticks(pending.ttl_ms.min(policy_max_ttl_ms));
         let grant_expires = tick
-            .saturating_add(pending.ttl_ms.min(policy_max_ttl))
+            .saturating_add(grant_ttl_ticks)
             .min(session.expires_tick);
 
-        let mut grant_ids = Vec::with_capacity(3);
+        let mut grant_ids = Vec::with_capacity(5);
         let ws_grant = self.authority.issue_grant(
             pending.subject,
             ResourceScope::Workspace(pending.scope.clone()),
-            ActionMask::READ
-                | ActionMask::WRITE
-                | ActionMask::CREATE
-                | ActionMask::DELETE
-                | ActionMask::SNAPSHOT,
+            ActionMask::READ | ActionMask::SNAPSHOT,
             AutonomyMode::Delegated,
             ConfirmationPolicy::None,
             tick,
@@ -524,7 +515,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let mission_grant = self.authority.issue_grant(
             pending.subject,
             ResourceScope::Service(String::from("mission")),
-            ActionMask::READ | ActionMask::SNAPSHOT,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
             AutonomyMode::Delegated,
             ConfirmationPolicy::None,
             tick,
@@ -544,6 +535,30 @@ impl<F: BrokerFs> BrokerEngine<F> {
             None,
         );
         grant_ids.push(run_grant.raw());
+
+        let agent_grant = self.authority.issue_grant(
+            pending.subject,
+            ResourceScope::Service(String::from("agent")),
+            ActionMask::READ | ActionMask::WRITE,
+            AutonomyMode::Delegated,
+            ConfirmationPolicy::None,
+            tick,
+            Some(grant_expires),
+            None,
+        );
+        grant_ids.push(agent_grant.raw());
+
+        let approval_grant = self.authority.issue_grant(
+            pending.subject,
+            ResourceScope::Service(String::from("approval")),
+            ActionMask::READ | ActionMask::CREATE,
+            AutonomyMode::Delegated,
+            ConfirmationPolicy::None,
+            tick,
+            Some(grant_expires),
+            None,
+        );
+        grant_ids.push(approval_grant.raw());
 
         let payload = Value::Map(vec![
             (String::from("resolved"), Value::Bool(true)),
@@ -629,8 +644,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     /// Submits an explicit confirmation-required permission request ticket (`approval.request`)
-    /// so connected agents can request workspace, egress, or action access and poll it via
-    /// `approval.wait` (`permission_wait`).
+    /// so connected agents can request workspace, service, or egress access and poll it via
+    /// `approval.wait` (`permission_wait`). Upon human approval, the broker applies the concrete
+    /// finite-TTL authority grant or exact `(host, port)` firewall egress rule.
     pub(crate) fn exec_approval_request(
         &mut self,
         caller: CallerContext,
@@ -638,7 +654,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let kind = require_str_arg(req, "kind")?;
-        if !matches!(kind, "workspace" | "egress" | "action") {
+        if !matches!(kind, "workspace" | "service" | "egress" | "action") {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_permission_kind",
@@ -655,37 +671,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ));
         }
 
-        let canonical_resource = match kind {
-            "workspace" => {
-                let norm = normalize_workspace_path(raw_resource).map_err(ExecFailure::from_err)?;
-                if is_forbidden_agent_workspace(&norm) {
-                    return Err(ExecFailure::with_detail(
-                        RBusError::Denied,
-                        "resource_not_requestable",
-                    ));
-                }
-                norm
-            }
-            "egress" => {
-                if !is_valid_egress_target(raw_resource) {
-                    return Err(ExecFailure::with_detail(
-                        RBusError::Invalid,
-                        "invalid_egress_target",
-                    ));
-                }
-                raw_resource.trim().to_ascii_lowercase()
-            }
-            "action" => {
-                if !is_clean_token(raw_resource, 256) {
-                    return Err(ExecFailure::with_detail(
-                        RBusError::Invalid,
-                        "invalid_permission_resource",
-                    ));
-                }
-                String::from(raw_resource.trim())
-            }
-            _ => unreachable!(),
-        };
+        let session_id = self.active_agent_session_id(caller.subject);
+        let session_expires = session_id
+            .and_then(|sid| self.agent_sessions.get(sid))
+            .map(|s| s.expires_tick);
+
+        let validated =
+            parse_permission_request(req, kind, raw_resource, action, tick, session_expires)?;
 
         if let Some(mid) = req
             .arg("mission_id")
@@ -724,37 +716,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let id = self.next_approval_id;
         self.next_approval_id = self.next_approval_id.saturating_add(1);
 
-        let session_id = self.active_agent_session_id(caller.subject);
         let default_exp = tick.saturating_add(DEFAULT_APPROVAL_TTL_TICKS);
-        let expires_tick = session_id
-            .and_then(|sid| self.agent_sessions.get(sid))
-            .map_or(default_exp, |s| default_exp.min(s.expires_tick));
+        let expires_tick = session_expires.map_or(default_exp, |cap| default_exp.min(cap));
 
-        let preview = match kind {
-            "workspace" => {
-                format!("permission.workspace path={canonical_resource} action={action}")
-            }
-            "egress" => format!("permission.egress dest={canonical_resource} action={action}"),
-            "action" => format!("permission.action resource={canonical_resource} action={action}"),
-            _ => unreachable!(),
-        };
-        let net_host = (kind == "egress").then(|| {
-            canonical_resource
-                .split(':')
-                .next()
-                .unwrap_or(canonical_resource.as_str())
-                .to_ascii_lowercase()
-        });
+        let canonical_resource = validated.canonical_resource;
+        let canonical_kind = validated.canonical_kind;
+        let pinned_resource = format!("permission:{canonical_kind}:{canonical_resource}");
 
         let exact = ExactApprovalRecord::new(NewExactApprovalParams {
             id,
             session_id,
             subject: caller.subject,
             service: String::from("permission"),
-            action: String::from(kind),
+            action: String::from(canonical_kind),
             resource: canonical_resource.clone(),
             request_digest: digest,
-            preview,
+            preview: validated.preview,
             agent_reason: Some(String::from(reason.trim())),
             precondition: None,
             created_tick: tick,
@@ -767,7 +744,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             stored_request: Some(canonical_req),
             grants: Vec::new(),
             orig_idempotency_key: req.idempotency_key,
-            net_host,
+            net_host: validated.net_host,
+            pinned_resource,
+            permission_spec: Some(validated.spec),
         });
 
         let _ = self.record_audit(
@@ -775,7 +754,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             caller.subject,
             None,
             "permission",
-            kind,
+            canonical_kind,
             &canonical_resource,
             AuditOutcome::ConfirmationRequired,
             &format!("approval_id={id}"),
@@ -785,7 +764,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             unreachable!();
         };
         fields.push((String::from("approval_id"), Value::U64(id)));
-        fields.push((String::from("kind"), Value::Str(String::from(kind))));
+        fields.push((
+            String::from("kind"),
+            Value::Str(String::from(canonical_kind)),
+        ));
         fields.push((
             String::from("requested_action"),
             Value::Str(String::from(action)),

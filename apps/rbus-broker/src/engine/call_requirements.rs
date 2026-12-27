@@ -9,7 +9,7 @@
 
 use super::ui_ops::{require_u32_arg, require_window_id_arg, ui_action_label};
 use super::*;
-use crate::mission::{MissionState, parse_branch_id_from_vfs_path};
+use crate::mission::{MissionState, parse_branch_id_from_vfs_path, path_within_scope};
 use crate::open_file_ops::{is_launchable, open_path_arg};
 use crate::pty::pty_spawn_target;
 use crate::workflow::{MAX_PLAN_STEPS, PlanStep};
@@ -421,12 +421,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         tick: u64,
     ) -> Result<CallRequirements, ExecFailure> {
         match (req.service.as_str(), req.action.as_str()) {
-            ("vfs", "read" | "list" | "stat") if is_vfs_mission_call(req, raw_path) => {
-                self.vfs_mission_requirements(caller, req, raw_path, false, base)
-            }
-            ("vfs", "write" | "mkdir" | "unlink" | "rmdir" | "rename")
+            ("vfs", "read" | "list" | "stat" | "tar_list")
                 if is_vfs_mission_call(req, raw_path) =>
             {
+                self.vfs_mission_requirements(caller, req, raw_path, false, base)
+            }
+            (
+                "vfs",
+                "write" | "mkdir" | "unlink" | "rmdir" | "rename" | "tar_create" | "tar_extract",
+            ) if is_vfs_mission_call(req, raw_path) => {
                 self.vfs_mission_requirements(caller, req, raw_path, true, base)
             }
             ("vfs", "write") => {
@@ -621,6 +624,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 | "trusted_prompt_poll"
                 | "trusted_prompt_dismiss",
             ) => Err(denied("admin_required")),
+            ("keyring", _) => {
+                let scope = req.arg("scope").and_then(Value::as_str).unwrap_or("user");
+                let label = match (
+                    req.arg("app").and_then(Value::as_str),
+                    req.arg("key").and_then(Value::as_str),
+                ) {
+                    (Some(app), Some(key)) => format!("keyring:{scope}:{app}:{key}"),
+                    (Some(app), None) => format!("keyring:{scope}:{app}"),
+                    _ => base.label.clone(),
+                };
+                Ok(base.labelled(label))
+            }
             ("mission", "open" | "create") => {
                 let scope = sandbox_scope_arg(req)?;
                 Ok(base
@@ -697,14 +712,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         mutating: bool,
         base: CallRequirements,
     ) -> Result<CallRequirements, ExecFailure> {
-        let mission = if let Some(mid) = req
+        let explicit_mid = req
             .arg("mission_id")
             .and_then(Value::as_u64)
-            .filter(|&id| id > 0)
-        {
+            .filter(|&id| id > 0);
+        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        let mission = if let Some(mid) = explicit_mid {
             self.missions.get(mid)
         } else {
-            let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
             let bid =
                 parse_branch_id_from_vfs_path(&norm).ok_or_else(|| denied("admin_required"))?;
             self.missions.find_by_branch_id(bid)
@@ -713,6 +728,30 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Err(denied("mission_not_found"));
         };
         self.check_mission_ownership(caller, mission)?;
+
+        let path_confined = |p: &str| -> bool {
+            if explicit_mid.is_some() {
+                path_within_scope(p, &mission.scope)
+            } else {
+                parse_branch_id_from_vfs_path(p) == Some(mission.branch_id)
+            }
+        };
+        if !path_confined(&norm) {
+            return Err(denied("path_outside_mission_scope"));
+        }
+        let secondary_arg = match req.action.as_str() {
+            "rename" => Some("dest"),
+            "tar_create" => Some("source"),
+            "tar_extract" => Some("archive"),
+            _ => None,
+        };
+        if let Some(key) = secondary_arg {
+            let sec_norm = path_arg(req, key)?;
+            if !path_confined(&sec_norm) {
+                return Err(denied("path_outside_mission_scope"));
+            }
+        }
+
         let svc_act = if mutating {
             ActionMask::SNAPSHOT
         } else {
@@ -804,6 +843,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Ok(base);
         };
         self.check_mission_ownership(caller, mission)?;
+        if req.action == "merge" && !matches!(mission.state, MissionState::Submitted { .. }) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "mission_not_submitted",
+            ));
+        }
         let mut label = format!("mission/{}@{}", mission.id, mission.scope);
         if req.action == "step" {
             let op = require_str_arg(req, "op")?;
@@ -936,7 +981,27 @@ fn content_label(req: &CallRequest) -> Option<String> {
     Some(label)
 }
 
+fn is_vfs_mission_action(action: &str) -> bool {
+    matches!(
+        action,
+        "read"
+            | "list"
+            | "stat"
+            | "write"
+            | "mkdir"
+            | "unlink"
+            | "rmdir"
+            | "rename"
+            | "tar_list"
+            | "tar_extract"
+            | "tar_create"
+    )
+}
+
 fn is_vfs_mission_call(req: &CallRequest, raw_path: &str) -> bool {
+    if !is_vfs_mission_action(&req.action) {
+        return false;
+    }
     if req
         .arg("mission_id")
         .and_then(Value::as_u64)

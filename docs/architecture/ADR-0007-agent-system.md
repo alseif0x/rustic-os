@@ -34,7 +34,7 @@ While `ADR-0002` established kernel-authenticated subjects, scoped revocable gra
 
 - Any caller with an active `AgentSession` is **default-denied** on `net.dns`, `net.https_get`, `net.https_post`, and streaming requests—even if the global desktop firewall allows the host—unless an explicit `session:<id>` `allow_host` rule matches the exact `(host, port)`.
 - Provider API keys stored via `keyring.set` with `allowed_hosts` and `header_format` are **host-bound**: non-admin callers cannot read (`credential_raw_read_denied`), rebind, or delete them (`admin_required`). `rbus-broker` injects the secret header only when the outbound target host matches `allowed_hosts`, strips spoofed headers, and never logs secrets.
-- Audit records are chained with SHA-256 across `/var/audit/chain.log` and `/var/audit/anchor.txt`; `audit verify` validates continuity, tip hashes, and rollback counters.
+- Audit records are chained with SHA-256 across `/var/log/rbus-audit.log` (rotated to `/var/log/rbus-audit.1.log`) and `/var/log/rbus-audit.anchor`; `audit verify` validates continuity, tip hashes, and rollback counters.
 
 ### 4. Exact-Content SHA-256 Approvals & Compositor Trusted System Prompt (`apps/rbus-broker`, `crates/ui`, `apps/compositor`)
 

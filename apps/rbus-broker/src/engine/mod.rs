@@ -44,6 +44,10 @@ mod tests_net;
 #[cfg(test)]
 mod tests_runs;
 #[cfg(test)]
+mod tests_security_approvals;
+#[cfg(test)]
+mod tests_security_review;
+#[cfg(test)]
 mod tests_ui;
 
 pub(crate) use call_requirements::sandbox_scope_arg;
@@ -231,6 +235,10 @@ pub(crate) struct ApprovalRecord {
     pub(crate) grants: Vec<GrantId>,
     pub(crate) orig_idempotency_key: Option<u64>,
     pub(crate) net_host: Option<String>,
+    /// Exact canonical resource target pinned for `for_mission` matching.
+    pub(crate) pinned_resource: String,
+    /// Concrete validated grant/egress mutation for `approval.request` tickets.
+    pub(crate) permission_spec: Option<crate::permission_ops::PermissionGrantSpec>,
 }
 
 impl ApprovalRecord {
@@ -247,10 +255,11 @@ impl ApprovalRecord {
         self.exact.session_id
     }
 
-    /// Wipes sensitive call bytes and stored request payload.
+    /// Wipes sensitive call bytes, stored request payload, and pending permission spec.
     pub(crate) fn drop_secret_payload(&mut self) {
         self.call = Vec::new();
         self.stored_request = None;
+        self.permission_spec = None;
     }
 
     /// Marks the ticket `PreconditionFailed` and drops its stored request payload.
@@ -1004,9 +1013,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
             ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
             ("vfs", "vault_status") => self.exec_vfs_vault_status(),
-            ("vfs", "tar_create") => self.exec_vfs_tar_create(raw_path, req),
-            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(raw_path, req),
-            ("vfs", "tar_list") => self.exec_vfs_tar_list(raw_path),
+            ("vfs", "tar_create") => self.exec_vfs_tar_create(caller, raw_path, req, tick),
+            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(caller, raw_path, req, tick),
+            ("vfs", "tar_list") => self.exec_vfs_tar_list(caller, raw_path, req),
             ("snap", "create") => self.exec_snap_create(raw_path, req),
             ("snap", "list") => self.exec_snap_list(raw_path),
             ("snap", "diff") => self.exec_snap_diff(raw_path, req),

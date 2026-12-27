@@ -194,17 +194,23 @@ pub(crate) fn register_mission_schema(registry: &mut SchemaRegistry) {
             ActionDesc {
                 name: String::from("merge"),
                 description: String::from(
-                    "Admin: atomically 3-way merge a mission branch into live RusticFS (refusing conflicts)",
+                    "Admin: atomically 3-way merge a submitted mission branch matching its mandatory review digest (refusing open missions and conflicts)",
                 ),
                 required_action: ActionMask::ADMIN,
                 params: vec![
                     p("mission_id", ParamType::U64, false, "Mission ID to merge"),
                     p("name", ParamType::Str, false, "Mission name"),
                     p(
+                        "expected_review_digest",
+                        ParamType::Str,
+                        true,
+                        "Mandatory SHA-256 review digest matching the submitted mission (alias: expected_digest)",
+                    ),
+                    p(
                         "expected_digest",
                         ParamType::Str,
                         false,
-                        "Optional SHA-256 review digest check",
+                        "Alias for mandatory SHA-256 review digest matching the submitted mission",
                     ),
                 ],
             },

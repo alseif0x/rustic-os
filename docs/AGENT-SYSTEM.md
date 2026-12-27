@@ -102,7 +102,7 @@ format = rustic-agent-policy-v1
 agent = *
 kind = external_mcp
 scope = /work/tienda
-actions = read, write, create, delete, snapshot
+actions = read, snapshot
 confirmation = none
 max_ttl_ms = 3600000
 
@@ -110,7 +110,7 @@ max_ttl_ms = 3600000
 agent = *
 kind = external_mcp
 scope = service:mission
-actions = read, snapshot
+actions = read, write, create, snapshot
 confirmation = none
 max_ttl_ms = 3600000
 
@@ -131,9 +131,11 @@ confirmation = required
 max_ttl_ms = 1800000
 ```
 
-Fail-closed guarantees:
+Fail-closed guarantees & Rule 1 vs Rule 3 boundaries:
+- **Rule 1 (Isolated Mission Branch Edits):** Paired external agents receive only `read, snapshot` on their live workspace folder (never direct live `write`, `create`, or `delete`) together with `service:mission` (`read, write, create, snapshot`), `service:run` (`read, write, exec`), `service:agent` (`read, write`), and `service:approval` (`read, create`). Agents freely open CoW mission branches (`mission_open`), edit/move/delete files inside `/missions/<branch_id>` by passing `mission_id`, and run isolated tests without touching live human files.
+- **Rule 3 (No Unapproved Live Mutations & Mandatory Submitted Merge Digest):** Direct live `fs_write` / `fs_edit` / `fs_move` / `fs_delete` calls omitting `mission_id` are denied on paired folders unless explicitly authorized by a confirmation-gated policy rule or an approved `permission_request`. Merging a mission into the live workspace (`mission.merge`) strictly requires the mission to be in `submitted` state (frozen via `mission submit`) and passing the matching mandatory `expected_review_digest` (or `expected_digest`); unsubmitted `open` missions and missing or mismatched digests are refused.
 - `/vault`, `/missions`, `/`, and path traversal (`..`) are rejected in `scope`.
-- `max_ttl_ms = 0` or values above 8 hours (`28_800_000`) are rejected.
+- `max_ttl_ms = 0` or values above 8 hours (`28_800_000` ms = `2_880_000` ticks at 100 Hz) are rejected.
 - If `/etc/agents/policy` is corrupt, `agent policy reload` reports the exact parse error and the broker blocks opening **any** new agent session until the file is repaired.
 - If `/etc/agents/policy` is absent, policy defaults to deny-all auto-grants (explicit human pairing or manual admin grants are required).
 
@@ -161,7 +163,7 @@ mission diff <id|name>          # Show branch diff, live conflict paths, and SHA
 mission submit <id|name>        # Seal branch and compute exact SHA-256 review digest
 mission request-changes <id> "comment"   # Reopen submitted mission with reviewer feedback
 mission refresh <id|name>       # Rebase mission branch onto latest live workspace changes
-mission merge <id|name>         # Atomically 3-way merge branch into live workspace
+mission merge <id|name> [expected_digest] # Atomically 3-way merge a submitted mission matching its frozen review digest
 mission undo <id|name>          # Revert ONLY this mission's merged files (preserves later human files)
 mission resume <id|name>        # Resume a suspended mission after VM reboot
 mission abandon <id|name>       # Discard branch without modifying live files
@@ -179,7 +181,7 @@ run list [mission_id]
 ### Exact-Content Approvals, Host-Bound Credentials & Audit Chain
 ```sh
 approvals                       # List pending-first approval tickets with short_code and digest prefix
-approval show <id>              # Inspect full preview, SHA-256 digest, precondition, and untrusted agent reason
+approval show <id> [offset=<n>] [max_bytes=<n>]  # Inspect full payload content, preview, SHA-256 digest, precondition, and short code
 approve <id> code=<hex6> [once|mission=<mid>] [exec=1] [comment="..."]
 deny <id> code=<hex6> [request_changes] [mission=<mid>] [comment...]
 

@@ -638,8 +638,28 @@ fn a_departed_or_revoked_subject_leaves_only_its_staged_work() {
         assert!(engine.workflows.rules().is_empty());
         assert!(engine.workflows.defs().is_empty());
 
-        // The administrator can still review and merge what was staged.
-        let merge = call("mission", "merge", "", &[("mission_id", Value::U64(4))]);
+        // The administrator can still submit, review, and merge what was staged.
+        let sub = engine.handle_call(
+            ADMIN,
+            &call("mission", "submit", "", &[("mission_id", Value::U64(4))]),
+            12,
+        );
+        assert_eq!(sub.status, Ok(()));
+        let dig = String::from(
+            sub.payload
+                .get("review_digest")
+                .and_then(Value::as_str)
+                .unwrap(),
+        );
+        let merge = call(
+            "mission",
+            "merge",
+            "",
+            &[
+                ("mission_id", Value::U64(4)),
+                ("expected_review_digest", s(&dig)),
+            ],
+        );
         assert_eq!(engine.handle_call(ADMIN, &merge, 12).status, Ok(()));
         assert_eq!(engine.fs().files.get("/work/a.txt").unwrap(), b"new\n");
     }

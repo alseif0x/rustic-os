@@ -13,8 +13,14 @@ use crate::session::AgentSessionId;
 
 /// Length of the deterministic hexadecimal confirmation code shown to human reviewers.
 pub const SHORT_CODE_LEN: usize = 6;
-/// Maximum byte length of a stored approval preview summary.
-pub const MAX_APPROVAL_PREVIEW_LEN: usize = 512;
+/// Maximum byte length of a stored approval preview summary (`approval.show`).
+pub const MAX_APPROVAL_PREVIEW_LEN: usize = 8_192;
+/// Maximum byte length of a concise preview summary in `approval.list`.
+pub const MAX_APPROVAL_LIST_PREVIEW_LEN: usize = 256;
+/// Default byte slice length returned by `approval.show` for `full_content` / `content_preview`.
+pub const DEFAULT_APPROVAL_SHOW_MAX_BYTES: usize = 8_192;
+/// Hard ceiling on `max_bytes` returned by a single `approval.show` call (matches wire ticket cap).
+pub const MAX_APPROVAL_SHOW_MAX_BYTES: usize = 32_768;
 /// Maximum byte length of a caller-supplied untrusted `agent_reason`.
 pub const MAX_AGENT_REASON_LEN: usize = 256;
 /// Maximum byte length of a human reviewer's `decision_comment`.

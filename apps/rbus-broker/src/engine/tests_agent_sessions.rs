@@ -125,7 +125,7 @@ fn concrete_adr0002_policy_matrix_enforces_scopes_actions_confirmation_and_rule_
     assert_eq!(sid, 1);
     assert_eq!(
         opened.payload.get("expires_tick").and_then(Value::as_u64),
-        Some(50_100)
+        Some(5_100)
     );
     assert_eq!(
         opened.payload.get("state").and_then(Value::as_str),
@@ -221,17 +221,17 @@ fn concrete_adr0002_policy_matrix_enforces_scopes_actions_confirmation_and_rule_
         Ok(())
     );
 
-    // Per-rule TTL cap: /work/guarded had max_ttl_ms=30_000 (expires at 30_100), while /work/alpha
-    // stays live until session expires at 50_100.
+    // Per-rule TTL cap: /work/guarded had max_ttl_ms=30_000 (3_000 ticks -> expires at 3_100),
+    // while /work/alpha stays live until session expires at 5_100.
     assert_eq!(
         engine
-            .handle_call(AGENT, &vfs_read_req("/work/guarded/g.txt"), 30_100)
+            .handle_call(AGENT, &vfs_read_req("/work/guarded/g.txt"), 3_100)
             .status,
         Err(RBusError::Expired)
     );
     assert_eq!(
         engine
-            .handle_call(AGENT, &vfs_read_req("/work/alpha/a.txt"), 30_100)
+            .handle_call(AGENT, &vfs_read_req("/work/alpha/a.txt"), 3_100)
             .status,
         Ok(())
     );
@@ -391,14 +391,14 @@ fn mandatory_ttl_rejects_indefinite_grants_and_expiry_revokes_permanently() {
         Err(RBusError::Invalid)
     );
 
-    // Open session expiring at tick 1100.
+    // Open session with 10_000 ms (1_000 ticks at 100 Hz) expiring at tick 1100.
     let opened = open_session(
         &mut engine,
         ADMIN,
         "coder",
         "external_mcp",
         AGENT.subject.pid,
-        Some(1_000),
+        Some(10_000),
         100,
     );
     assert_eq!(opened.status, Ok(()));
@@ -916,6 +916,8 @@ fn same_pid_second_session_cannot_access_first_sessions_missions_or_approvals() 
         grants: vec![grant_for_guarded],
         orig_idempotency_key: None,
         net_host: None,
+        pinned_resource: String::from("vfs:/work/guarded/g.txt"),
+        permission_spec: None,
     });
     assert_eq!(
         engine.handle_call(AGENT, &guarded_req, 137).status,

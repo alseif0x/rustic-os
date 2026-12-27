@@ -397,7 +397,7 @@ pub const CANONICAL_TOOLS: [ToolSpec; CANONICAL_TOOL_COUNT] = [
     ToolSpec {
         name: "permission_request",
         group: ToolGroup::Permissions,
-        description: "Submit an explicit human-approval permission request (workspace, egress, or action) and return its pollable ticket ID.",
+        description: "Submit an explicit human-approval permission request (workspace, service, egress, or action) and return its pollable ticket ID.",
         requirement: ToolRequirement {
             primary_service: "approval",
             primary_action: "request",

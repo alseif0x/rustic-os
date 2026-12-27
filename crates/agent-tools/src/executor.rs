@@ -1098,9 +1098,9 @@ fn exec_permission_request(
     arguments: &JsonValue,
 ) -> Result<CallResponse, ToolExecError> {
     let kind = require_str(arguments, "kind")?;
-    if !matches!(kind, "workspace" | "egress" | "action") {
+    if !matches!(kind, "workspace" | "service" | "egress" | "action") {
         return Err(ToolExecError::InvalidParams(String::from(
-            "permission_request kind must be workspace, egress, or action",
+            "permission_request kind must be workspace, service, egress, or action",
         )));
     }
     let resource = require_str(arguments, "resource")?;
@@ -1114,6 +1114,17 @@ fn exec_permission_request(
         (String::from("reason"), Value::Str(String::from(reason))),
     ];
     push_optional_mission_id(arguments, &mut args)?;
+    if let Some(ttl_ms) = optional_u64(arguments, "ttl_ms")? {
+        args.push((String::from("ttl_ms"), Value::U64(ttl_ms)));
+    }
+    if let Some(host) = optional_str(arguments, "host")?
+        && !host.is_empty()
+    {
+        args.push((String::from("host"), Value::Str(String::from(host))));
+    }
+    if let Some(port) = optional_u64(arguments, "port")? {
+        args.push((String::from("port"), Value::U64(port)));
+    }
     if let Some(extra) = arguments.get("args")
         && !matches!(extra, JsonValue::Null)
     {

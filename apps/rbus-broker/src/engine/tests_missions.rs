@@ -598,20 +598,23 @@ fn stat_generation_detects_external_edits_and_refuses_conflicting_mission_merge(
             .status,
         Ok(())
     );
-    assert_eq!(
-        engine
-            .handle_call(
-                ADMIN,
-                &call(
-                    "mission",
-                    "submit",
-                    "service:mission",
-                    &[("mission_id", Value::U64(mid))],
-                ),
-                14,
-            )
-            .status,
-        Ok(())
+    let sub_conf = engine.handle_call(
+        ADMIN,
+        &call(
+            "mission",
+            "submit",
+            "service:mission",
+            &[("mission_id", Value::U64(mid))],
+        ),
+        14,
+    );
+    assert_eq!(sub_conf.status, Ok(()));
+    let conf_digest = String::from(
+        sub_conf
+            .payload
+            .get("review_digest")
+            .and_then(Value::as_str)
+            .unwrap(),
     );
 
     // Concurrent external edit on live /work/doc.txt!
@@ -641,7 +644,10 @@ fn stat_generation_detects_external_edits_and_refuses_conflicting_mission_merge(
             "mission",
             "merge",
             "service:mission",
-            &[("mission_id", Value::U64(mid))],
+            &[
+                ("mission_id", Value::U64(mid)),
+                ("expected_review_digest", s(&conf_digest)),
+            ],
         ),
         16,
     );
@@ -703,13 +709,33 @@ fn stat_generation_detects_external_edits_and_refuses_conflicting_mission_merge(
         19,
     );
     assert_eq!(refreshed.status, Ok(()));
+    let sub2 = engine.handle_call(
+        ADMIN,
+        &call(
+            "mission",
+            "submit",
+            "service:mission",
+            &[("mission_id", Value::U64(mid2))],
+        ),
+        19,
+    );
+    assert_eq!(sub2.status, Ok(()));
+    let digest2 = String::from(
+        sub2.payload
+            .get("review_digest")
+            .and_then(Value::as_str)
+            .unwrap(),
+    );
     let merged2 = engine.handle_call(
         ADMIN,
         &call(
             "mission",
             "merge",
             "service:mission",
-            &[("mission_id", Value::U64(mid2))],
+            &[
+                ("mission_id", Value::U64(mid2)),
+                ("expected_review_digest", s(&digest2)),
+            ],
         ),
         20,
     );
@@ -871,13 +897,34 @@ fn reboot_suspends_active_missions_never_revives_grants_and_surfaces_orphans() {
         22,
     );
     assert_eq!(resumed.status, Ok(()));
+    let submitted = engine2.handle_call(
+        ADMIN,
+        &call(
+            "mission",
+            "submit",
+            "service:mission",
+            &[("mission_id", Value::U64(mid1))],
+        ),
+        22,
+    );
+    assert_eq!(submitted.status, Ok(()));
+    let dig = String::from(
+        submitted
+            .payload
+            .get("review_digest")
+            .and_then(Value::as_str)
+            .unwrap(),
+    );
     let merged = engine2.handle_call(
         ADMIN,
         &call(
             "mission",
             "merge",
             "service:mission",
-            &[("mission_id", Value::U64(mid1))],
+            &[
+                ("mission_id", Value::U64(mid1)),
+                ("expected_review_digest", s(&dig)),
+            ],
         ),
         23,
     );

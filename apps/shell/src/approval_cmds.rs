@@ -16,7 +16,7 @@ use rustic_sdk::rbus::{CallRequest, Value};
 use crate::m4_cmds::call_error_detail;
 use crate::rbus_cmds::ShellRBus;
 
-const USAGE_APPROVALS: &str = "usage: approvals | approval show <id>";
+const USAGE_APPROVALS: &str = "usage: approvals | approval show <id> [offset=<n>] [max_bytes=<n>]";
 const USAGE_APPROVE: &str =
     "usage: approve <id> [code=<hex6>] [once|mission=<mid>] [exec=1] [comment=\"...\"]";
 const USAGE_DENY: &str =
@@ -79,7 +79,7 @@ fn verify_ticket_short_code(
     Ok(())
 }
 
-/// Dispatches `approvals`, `approvals show <id>`, and `approval show <id>`.
+/// Dispatches `approvals`, `approvals show <id>`, and `approval show <id> [offset=<n>] [max_bytes=<n>]`.
 pub fn cmd_approvals_or_show(
     cmd: &str,
     args: &[String],
@@ -88,8 +88,8 @@ pub fn cmd_approvals_or_show(
 ) -> Result<(), String> {
     match (cmd, args) {
         ("approvals", []) => cmd_approvals(&[], rbus, out),
-        ("approvals" | "approval", [sub, raw_id]) if sub == "show" => {
-            cmd_approval_show(raw_id, rbus, out)
+        ("approvals" | "approval", [sub, raw_id, rest @ ..]) if sub == "show" => {
+            cmd_approval_show_window(raw_id, rest, rbus, out)
         }
         _ => Err(String::from(USAGE_APPROVALS)),
     }
@@ -202,13 +202,35 @@ pub fn cmd_approval_show(
     rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    cmd_approval_show_window(raw_id, &[], rbus, out)
+}
+
+fn cmd_approval_show_window(
+    raw_id: &str,
+    extra: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     require_rbus(rbus)?;
     let id = parse_positive_id(raw_id, "approval show", "approval id")?;
+    let mut call_args = vec![(String::from("id"), Value::U64(id))];
+    for tok in extra {
+        if let Some(raw_off) = tok.strip_prefix("offset=") {
+            let off = raw_off
+                .parse::<u64>()
+                .map_err(|_| format!("approval show: invalid offset '{raw_off}'"))?;
+            call_args.push((String::from("offset"), Value::U64(off)));
+        } else if let Some(raw_max) = tok.strip_prefix("max_bytes=") {
+            let max_b = raw_max
+                .parse::<u64>()
+                .map_err(|_| format!("approval show: invalid max_bytes '{raw_max}'"))?;
+            call_args.push((String::from("max_bytes"), Value::U64(max_b)));
+        } else {
+            return Err(String::from(USAGE_APPROVALS));
+        }
+    }
     let resp = rbus
-        .call(&approval_call(
-            "show",
-            vec![(String::from("id"), Value::U64(id))],
-        ))
+        .call(&approval_call("show", call_args))
         .map_err(|e| format!("approval show: {e}"))?;
     if let Err(err) = resp.status {
         return Err(format!("approval show: {}", call_error_detail(&resp, err)));
@@ -245,6 +267,26 @@ pub fn cmd_approval_show(
     let _ = writeln!(text, "  short_code: {code}");
     let _ = writeln!(text, "  request_digest: {digest}");
     let _ = writeln!(text, "  preview: {preview}");
+    if let Some(full_content) = p
+        .get("full_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != preview)
+    {
+        let total = p
+            .get("content_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(full_content.len() as u64);
+        let truncated = p.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        let next_off = p.get("next_offset").and_then(Value::as_u64).unwrap_or(0);
+        if truncated {
+            let _ = writeln!(
+                text,
+                "  content ({total}B, truncated, next_offset={next_off}):\n{full_content}"
+            );
+        } else {
+            let _ = writeln!(text, "  content ({total}B):\n{full_content}");
+        }
+    }
     if let Some(reason) = p
         .get("agent_reason")
         .and_then(Value::as_str)
@@ -710,13 +752,25 @@ mod tests {
     fn approval_show_displays_preview_digest_precondition_and_short_code() {
         let mut rbus = ApprovalMockRBus::new("a1b2c3");
         let mut out = Vec::new();
-        cmd_approvals_or_show("approval", &[s("show"), s("2")], &mut rbus, &mut out).unwrap();
+        cmd_approvals_or_show(
+            "approval",
+            &[s("show"), s("2"), s("offset=0"), s("max_bytes=4096")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("short_code: a1b2c3"));
         assert!(text.contains("request_digest: deadbeef00112233445566778899aabb"));
         assert!(text.contains("preview: write /work/alpha/doc.txt [overwrite=true gen=1]"));
         assert!(text.contains("precondition: file /work/alpha/doc.txt gen=1"));
         assert!(text.contains("[agent reason: update readme]"));
+        let show_req = rbus.calls.last().unwrap();
+        assert_eq!(show_req.arg("offset").and_then(Value::as_u64), Some(0));
+        assert_eq!(
+            show_req.arg("max_bytes").and_then(Value::as_u64),
+            Some(4096)
+        );
     }
 
     #[test]

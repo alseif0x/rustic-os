@@ -12,8 +12,8 @@ use rustic_rbus::{CallRequest, RBusError, Value, normalize_workspace_path};
 use rustic_sdk::vfs::{FileKind, VfsError};
 
 use crate::engine::{
-    BrokerEngine, BrokerFs, ExecFailure, ExecSuccess, map_vfs_error, optional_str_arg,
-    require_str_arg,
+    BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
+    optional_str_arg, require_str_arg,
 };
 
 const MAX_TAR_DEPTH: usize = 16;
@@ -62,21 +62,30 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_vfs_tar_create(
         &mut self,
+        caller: CallerContext,
         raw_archive_path: &str,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
-        let archive_path =
-            normalize_workspace_path(raw_archive_path).map_err(ExecFailure::from_err)?;
+        let (archive_target, archive_display, archive_in_mission) =
+            self.resolve_vfs_mission_target(caller, raw_archive_path, req, true, tick)?;
         let source_raw = require_str_arg(req, "source")?;
-        let source_path = normalize_workspace_path(source_raw).map_err(ExecFailure::from_err)?;
-        if source_path == "/" {
+        let (source_target, source_display, source_in_mission) =
+            self.resolve_vfs_mission_target(caller, source_raw, req, false, tick)?;
+        if archive_in_mission != source_in_mission {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "cross_mission_archive",
+            ));
+        }
+        if source_display == "/" || source_target == "/" {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "cannot_archive_root",
             ));
         }
 
-        let base_name = source_path
+        let base_name = source_display
             .rsplit('/')
             .next()
             .filter(|s| !s.is_empty())
@@ -86,9 +95,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let mut total_bytes = 0usize;
         collect_tar_entries(
             &mut self.fs,
-            &source_path,
+            &source_target,
             base_name,
-            &archive_path,
+            &archive_target,
             0,
             &mut total_bytes,
             &mut entries,
@@ -101,37 +110,47 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
 
         let tgz = encode_tar_gz(&entries).map_err(map_tar_err)?;
-        ensure_parent_dirs(&mut self.fs, &archive_path)?;
+        ensure_parent_dirs(&mut self.fs, &archive_target)?;
         self.fs
-            .write_file(&archive_path, &tgz, false)
+            .write_file(&archive_target, &tgz, false)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let next_ver = self
             .fs
-            .stat(&archive_path)
+            .stat(&archive_target)
             .map(|st| st.generation)
             .unwrap_or(1);
 
         let payload = Value::Map(vec![
-            (String::from("archive"), Value::Str(archive_path.clone())),
-            (String::from("source"), Value::Str(source_path)),
+            (String::from("archive"), Value::Str(archive_display.clone())),
+            (String::from("source"), Value::Str(source_display)),
             (String::from("entries"), Value::U64(entries.len() as u64)),
             (String::from("bytes"), Value::U64(tgz.len() as u64)),
         ]);
-        Ok((Some(next_ver), payload, archive_path))
+        Ok((Some(next_ver), payload, archive_display))
     }
 
     pub(crate) fn exec_vfs_tar_extract(
         &mut self,
+        caller: CallerContext,
         raw_dest_path: &str,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
-        let dest_dir = normalize_workspace_path(raw_dest_path).map_err(ExecFailure::from_err)?;
+        let (dest_dir, dest_display, dest_in_mission) =
+            self.resolve_vfs_mission_target(caller, raw_dest_path, req, true, tick)?;
         let archive_raw = require_str_arg(req, "archive")?;
-        let archive_path = normalize_workspace_path(archive_raw).map_err(ExecFailure::from_err)?;
+        let (archive_target, archive_display, archive_in_mission) =
+            self.resolve_vfs_mission_target(caller, archive_raw, req, false, tick)?;
+        if dest_in_mission != archive_in_mission {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "cross_mission_archive",
+            ));
+        }
 
         let raw = self
             .fs
-            .read_file(&archive_path)
+            .read_file(&archive_target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let entries = decode_tar_gz(&raw, MAX_TAR_TOTAL_BYTES).map_err(map_tar_err)?;
 
@@ -172,24 +191,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
 
         let payload = Value::Map(vec![
-            (String::from("archive"), Value::Str(archive_path)),
-            (String::from("dest"), Value::Str(dest_dir.clone())),
+            (String::from("archive"), Value::Str(archive_display)),
+            (String::from("dest"), Value::Str(dest_display.clone())),
             (String::from("files"), Value::U64(files)),
             (String::from("dirs"), Value::U64(dirs)),
             (String::from("bytes"), Value::U64(total_bytes)),
         ]);
-        Ok((None, payload, dest_dir))
+        Ok((None, payload, dest_display))
     }
 
     pub(crate) fn exec_vfs_tar_list(
         &mut self,
+        caller: CallerContext,
         raw_archive_path: &str,
+        req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
-        let archive_path =
-            normalize_workspace_path(raw_archive_path).map_err(ExecFailure::from_err)?;
+        let (archive_target, archive_display, _) =
+            self.resolve_vfs_mission_target(caller, raw_archive_path, req, false, 0)?;
         let raw = self
             .fs
-            .read_file(&archive_path)
+            .read_file(&archive_target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let entries = decode_tar_gz(&raw, MAX_TAR_TOTAL_BYTES).map_err(map_tar_err)?;
 
@@ -208,11 +229,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .collect();
         let count = items.len() as u64;
         let payload = Value::Map(vec![
-            (String::from("archive"), Value::Str(archive_path.clone())),
+            (String::from("archive"), Value::Str(archive_display.clone())),
             (String::from("count"), Value::U64(count)),
             (String::from("entries"), Value::List(items)),
         ]);
-        Ok((None, payload, archive_path))
+        Ok((None, payload, archive_display))
     }
 
     /// Destination of `ui.screenshot`: the `path` argument or the next free default name.
