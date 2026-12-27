@@ -678,7 +678,7 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
             let report = ops::fsck_image(&image, encrypt_key_hex.as_deref())?;
             writeln!(
                 out,
-                "fsck ok: gen={} sb={} used={}/{} inodes={} extents={} snapshots={} verified_meta={} verified_data={}",
+                "fsck ok: gen={} sb={} used={}/{} inodes={} extents={} snapshots={} branches={} verified_meta={} verified_data={}",
                 report.generation,
                 report.active_superblock,
                 report.used_blocks,
@@ -686,6 +686,7 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
                 report.live_inodes,
                 report.live_extents,
                 report.snapshots_checked,
+                report.branches_checked,
                 report.metadata_blocks_verified,
                 report.data_blocks_verified
             )?;

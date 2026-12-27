@@ -140,6 +140,10 @@ impl From<rustic_rusticfs::Error> for VfsError {
             rustic_rusticfs::Error::SnapshotNotFound => Self::SnapshotNotFound,
             rustic_rusticfs::Error::Unsupported => Self::Unsupported,
             rustic_rusticfs::Error::Loop => Self::Loop,
+            rustic_rusticfs::Error::OutsideBranch => Self::Denied,
+            rustic_rusticfs::Error::QuotaExceeded | rustic_rusticfs::Error::TooManyChanges => {
+                Self::QuotaExceeded
+            }
         }
     }
 }

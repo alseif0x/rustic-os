@@ -15,6 +15,7 @@ use crate::checksum::crc32c;
 use crate::error::Error;
 use crate::format::{ROOT_INO, is_valid_block_ptr, read_u16_le, read_u32_le, read_u64_le};
 use crate::refcount::RefcountTx;
+use crate::tree_diff::diff_trees;
 
 const SNAP_MAGIC: [u8; 4] = *b"RFSN";
 const SNAP_VERSION: u32 = 1;
@@ -145,6 +146,18 @@ pub fn write_snapshot_table<D: BlockDevice>(
     snapshots: &[SnapshotInfo],
     old_head: Option<u64>,
 ) -> Result<u64, Error> {
+    let mut seen_names = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    for snap in snapshots {
+        validate_snapshot_name(&snap.name)?;
+        if !seen_names.insert(snap.name.as_str()) {
+            return Err(Error::SnapshotExists);
+        }
+        if !seen_ids.insert(snap.id) {
+            return Err(Error::Corrupt);
+        }
+    }
+
     // Partition snapshots into 4 KiB pages (always writing at least one page even if empty).
     let mut pages: Vec<&[SnapshotInfo]> = Vec::new();
     let mut start = 0usize;
@@ -219,7 +232,8 @@ fn encode_snapshot_page(
     Ok(buf)
 }
 
-struct PathResolver {
+/// Turns inode numbers of one tree into paths, remembering what it has already read.
+pub(crate) struct PathResolver {
     root_blk: u64,
     total_blocks: u64,
     inode_cache: BTreeMap<u64, InodeRecord>,
@@ -229,7 +243,7 @@ struct PathResolver {
 }
 
 impl PathResolver {
-    fn new(root_blk: u64, total_blocks: u64) -> Self {
+    pub(crate) fn new(root_blk: u64, total_blocks: u64) -> Self {
         Self {
             root_blk,
             total_blocks,
@@ -279,7 +293,11 @@ impl PathResolver {
             .and_then(|m| m.get(&child_ino).cloned()))
     }
 
-    fn resolve_path<D: BlockDevice>(&mut self, dev: &D, ino: u64) -> Result<String, Error> {
+    pub(crate) fn resolve_path<D: BlockDevice>(
+        &mut self,
+        dev: &D,
+        ino: u64,
+    ) -> Result<String, Error> {
         if ino == ROOT_INO {
             return Ok(String::from("/"));
         }
@@ -325,7 +343,7 @@ impl PathResolver {
     }
 }
 
-fn join_child_path(parent: &str, name: &str) -> String {
+pub(crate) fn join_child_path(parent: &str, name: &str) -> String {
     if parent == "/" {
         format!("/{name}")
     } else {
@@ -345,7 +363,7 @@ pub fn compute_snapshot_diff<D: BlockDevice>(
         return Ok(Vec::new());
     }
 
-    let raw_diffs = btree::diff_trees(dev, root_a, root_b, total_blocks)?;
+    let raw_diffs = diff_trees(dev, root_a, root_b, total_blocks)?;
     let mut resolver_a = PathResolver::new(root_a, total_blocks);
     let mut resolver_b = PathResolver::new(root_b, total_blocks);
 
@@ -479,4 +497,41 @@ pub fn compute_snapshot_diff<D: BlockDevice>(
     });
     out.dedup();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::MemoryBlockDevice;
+    use crate::refcount::RefcountAllocator;
+
+    fn snap(id: u64, name: &str) -> SnapshotInfo {
+        SnapshotInfo {
+            id,
+            name: name.to_string(),
+            root_tree_block: 10,
+            generation: 1,
+            created_tick: 1,
+        }
+    }
+
+    #[test]
+    fn write_snapshot_table_rejects_duplicate_names_and_ids() {
+        let mut dev = MemoryBlockDevice::new(64);
+        let alloc = RefcountAllocator::new_empty(64);
+
+        let mut tx = alloc.begin_tx();
+        let dup_name = [snap(1, "~1.base.2"), snap(2, "~1.base.2")];
+        assert_eq!(
+            write_snapshot_table(&mut dev, &mut tx, &dup_name, None),
+            Err(Error::SnapshotExists)
+        );
+
+        let mut tx = alloc.begin_tx();
+        let dup_id = [snap(1, "a"), snap(1, "b")];
+        assert_eq!(
+            write_snapshot_table(&mut dev, &mut tx, &dup_id, None),
+            Err(Error::Corrupt)
+        );
+    }
 }

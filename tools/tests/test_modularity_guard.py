@@ -26,9 +26,7 @@ LEGACY_FILE_CEILINGS = {
     "apps/shell/src/m4_cmds.rs": 2134,
     "apps/shell/src/commands.rs": 2080,
     "crates/web/src/layout.rs": 1950,
-    "crates/rusticfs/src/fs.rs": 1914,
     "crates/net/src/stack.rs": 1792,
-    "crates/rusticfs/src/btree.rs": 1779,
     "crates/ui/tests/ui_compositor.rs": 1724,
     "apps/vfs-srv/src/server.rs": 1521,
 }
