@@ -593,23 +593,25 @@ impl GuardState {
                     pal,
                 );
                 bx += 110;
-                let has_mission = self.resolve_mission_for_approval(sel).is_some();
-                sb.button(
-                    NODE_APPROVAL_APPROVE_MISSION,
-                    &format!("approve_mission_{}", sel.id),
-                    "For Mission",
-                    if has_mission {
-                        ButtonStyle::Primary
-                    } else {
-                        ButtonStyle::Secondary
-                    },
-                    bx,
-                    by,
-                    92,
-                    22,
-                    pal,
-                );
-                bx += 98;
+                if !sel.disallows_for_mission() {
+                    let has_mission = self.resolve_mission_for_approval(sel).is_some();
+                    sb.button(
+                        NODE_APPROVAL_APPROVE_MISSION,
+                        &format!("approve_mission_{}", sel.id),
+                        "For Mission",
+                        if has_mission {
+                            ButtonStyle::Primary
+                        } else {
+                            ButtonStyle::Secondary
+                        },
+                        bx,
+                        by,
+                        92,
+                        22,
+                        pal,
+                    );
+                    bx += 98;
+                }
                 sb.button(
                     NODE_APPROVAL_DENY,
                     &format!("deny_selected_{}", sel.id),

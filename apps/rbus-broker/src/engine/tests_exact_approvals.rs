@@ -18,7 +18,7 @@ use rustic_rbus::{ActionMask, AutonomyMode, ConfirmationPolicy, RBusError, Resou
 
 use super::mock_fs::MockFs;
 use super::tests_authority::{approval_id, call, detail, grant_with, s};
-use super::tests_core::{ADMIN, AGENT, seeded_engine, vfs_write_req};
+use super::tests_core::{ADMIN, AGENT, seeded_engine, vfs_read_req, vfs_write_req};
 use super::*;
 
 const OTHER_AGENT: CallerContext = CallerContext {
@@ -572,23 +572,15 @@ fn for_mission_approval_works_while_open_and_dies_on_discard_and_session_stop() 
     let policy = "\
 format = rustic-agent-policy-v1
 
-[rule coder-alpha-read]
+[rule coder-alpha]
 agent = coder
 kind = external_mcp
 scope = /work/alpha
-actions = read
-confirmation = none
-max_ttl_ms = 60000
-
-[rule coder-alpha-write]
-agent = coder
-kind = external_mcp
-scope = /work/alpha
-actions = write, create
+actions = read, write, create
 confirmation = required
 max_ttl_ms = 60000
 
-[rule coder-beta-write]
+[rule coder-beta]
 agent = coder
 kind = external_mcp
 scope = /work/beta
@@ -607,6 +599,9 @@ max_ttl_ms = 60000
     engine
         .fs
         .seed_file(rustic_agent::AGENT_POLICY_PATH, policy.as_bytes());
+    engine.fs.seed_file("/work/alpha/a.txt", b"base-a\n");
+    engine.fs.seed_file("/work/alpha/b.txt", b"base-b\n");
+    engine.fs.seed_file("/work/beta/out.txt", b"base-beta\n");
 
     // Open agent session for AGENT.
     let sess = engine.handle_call(
@@ -631,27 +626,83 @@ max_ttl_ms = 60000
         .and_then(Value::as_u64)
         .unwrap();
 
-    // Open mission M1 scoped to /work/alpha.
-    let m1 = engine.handle_call(
-        AGENT,
-        &call(
+    let open_mission = |engine: &mut BrokerEngine<MockFs>, name: &str, tick: u64| -> u64 {
+        let req = call(
             "mission",
             "open",
             "service:mission",
-            &[("name", s("alpha-work")), ("scope", s("/work/alpha"))],
-        ),
-        105,
-    );
-    assert_eq!(m1.status, Ok(()));
-    let mid1 = m1
-        .payload
-        .get("mission_id")
-        .and_then(Value::as_u64)
-        .unwrap();
+            &[("name", s(name)), ("scope", s("/work/alpha"))],
+        );
+        let resp = engine.handle_call(AGENT, &req, tick);
+        if resp.status == Ok(()) {
+            return resp
+                .payload
+                .get("mission_id")
+                .and_then(Value::as_u64)
+                .unwrap();
+        }
+        assert_eq!(resp.status, Err(RBusError::ConfirmationRequired));
+        let aid = approval_id(&resp);
+        let exec = engine.handle_call(
+            ADMIN,
+            &call(
+                "approval",
+                "approve",
+                "service:approval",
+                &[
+                    ("id", Value::U64(aid)),
+                    ("mode", s("once")),
+                    ("execute", Value::Bool(true)),
+                ],
+            ),
+            tick + 1,
+        );
+        assert_eq!(exec.status, Ok(()));
+        exec.payload
+            .get("result")
+            .and_then(|r| r.get("mission_id"))
+            .and_then(Value::as_u64)
+            .unwrap()
+    };
 
-    // First write under /work/alpha requires confirmation -> approve for_mission(M1) + execute=true.
-    let w1 = vfs_write_req("/work/alpha/a.txt", "one\n", None, None);
-    let p1 = engine.handle_call(AGENT, &w1, 110);
+    // Open mission M1 scoped to /work/alpha.
+    let mid1 = open_mission(&mut engine, "alpha-work", 105);
+
+    // Rule 3: Live workspace `vfs.write` MUST reject `for_mission` so unseen content can never
+    // overwrite real files without re-asking!
+    let w_live = vfs_write_req("/work/alpha/a.txt", "one\n", None, None);
+    let p_live = engine.handle_call(AGENT, &w_live, 108);
+    assert_eq!(p_live.status, Err(RBusError::ConfirmationRequired));
+    let aid_live = approval_id(&p_live);
+    let rej_live = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "approve",
+            "service:approval",
+            &[
+                ("id", Value::U64(aid_live)),
+                ("mode", s("for_mission")),
+                ("mission_id", Value::U64(mid1)),
+                ("execute", Value::Bool(true)),
+            ],
+        ),
+        109,
+    );
+    assert_eq!(rej_live.status, Err(RBusError::Invalid));
+    assert_eq!(
+        rej_live.payload.get("error").and_then(Value::as_str),
+        Some("for_mission_not_allowed_for_live_write")
+    );
+    assert_eq!(
+        engine.fs().files.get("/work/alpha/a.txt").unwrap(),
+        b"base-a\n"
+    );
+
+    // Non-mutating `vfs.read` under /work/alpha supports `for_mission(M1)`, stays pinned to the
+    // exact file, and dies immediately on mission discard or session_stop.
+    let r_a = vfs_read_req("/work/alpha/a.txt");
+    let p1 = engine.handle_call(AGENT, &r_a, 110);
     assert_eq!(p1.status, Err(RBusError::ConfirmationRequired));
     let aid1 = approval_id(&p1);
     let app1 = engine.handle_call(
@@ -674,30 +725,23 @@ max_ttl_ms = 60000
         app1.payload.get("status").and_then(Value::as_str),
         Some("approved_for_mission")
     );
-    assert_eq!(
-        engine.fs().files.get("/work/alpha/a.txt").unwrap(),
-        b"one\n"
-    );
 
-    // While M1 is open, subsequent writes to the SAME pinned file /work/alpha/a.txt succeed!
-    let w2_same = vfs_write_req("/work/alpha/a.txt", "two\n", None, None);
-    assert_eq!(engine.handle_call(AGENT, &w2_same, 112).status, Ok(()));
-    assert_eq!(
-        engine.fs().files.get("/work/alpha/a.txt").unwrap(),
-        b"two\n"
-    );
+    // While M1 is open, subsequent reads of the SAME pinned file `/work/alpha/a.txt` succeed!
+    assert_eq!(engine.handle_call(AGENT, &r_a, 112).status, Ok(()));
 
-    // Writes to a DIFFERENT file (/work/alpha/b.txt) are NOT covered by a.txt's for_mission approval!
-    let w2_other = vfs_write_req("/work/alpha/b.txt", "other\n", None, None);
+    // Reads of a DIFFERENT file (/work/alpha/b.txt) are NOT covered by a.txt's approval!
     assert_eq!(
-        engine.handle_call(AGENT, &w2_other, 112).status,
+        engine
+            .handle_call(AGENT, &vfs_read_req("/work/alpha/b.txt"), 112)
+            .status,
         Err(RBusError::ConfirmationRequired)
     );
 
-    // Writes OUTSIDE M1's scope (/work/beta) are NOT covered by M1's for_mission approval!
-    let w_beta = vfs_write_req("/work/beta/out.txt", "escape\n", None, None);
+    // Reads OUTSIDE M1's scope (/work/beta) are NOT covered by M1's for_mission approval!
     assert_eq!(
-        engine.handle_call(AGENT, &w_beta, 113).status,
+        engine
+            .handle_call(AGENT, &vfs_read_req("/work/beta/out.txt"), 113)
+            .status,
         Err(RBusError::ConfirmationRequired)
     );
 
@@ -705,7 +749,7 @@ max_ttl_ms = 60000
     assert_eq!(
         engine
             .handle_call(
-                AGENT,
+                ADMIN,
                 &call(
                     "mission",
                     "discard",
@@ -724,29 +768,14 @@ max_ttl_ms = 60000
             .and_then(Value::as_str),
         Some("closed")
     );
-    let w3 = vfs_write_req("/work/alpha/a.txt", "after-discard\n", None, None);
     assert_eq!(
-        engine.handle_call(AGENT, &w3, 116).status,
+        engine.handle_call(AGENT, &r_a, 116).status,
         Err(RBusError::ConfirmationRequired)
     );
 
     // Open mission M2, approve for_mission(M2), then stop session -> dies immediately!
-    let m2 = engine.handle_call(
-        AGENT,
-        &call(
-            "mission",
-            "open",
-            "service:mission",
-            &[("name", s("alpha-two")), ("scope", s("/work/alpha"))],
-        ),
-        120,
-    );
-    let mid2 = m2
-        .payload
-        .get("mission_id")
-        .and_then(Value::as_u64)
-        .unwrap();
-    let aid2 = approval_id(&engine.handle_call(AGENT, &w3, 121));
+    let mid2 = open_mission(&mut engine, "alpha-two", 120);
+    let aid2 = approval_id(&engine.handle_call(AGENT, &r_a, 122));
     assert_eq!(
         engine
             .handle_call(
@@ -761,7 +790,7 @@ max_ttl_ms = 60000
                         ("mission_id", Value::U64(mid2)),
                     ],
                 ),
-                122,
+                123,
             )
             .status,
         Ok(())
@@ -776,20 +805,20 @@ max_ttl_ms = 60000
                     "service:agent",
                     &[("session_id", Value::U64(sid))],
                 ),
-                123,
+                124,
             )
             .status,
         Ok(())
     );
     assert_eq!(
-        show_approval(&mut engine, aid2, 124)
+        show_approval(&mut engine, aid2, 125)
             .payload
             .get("status")
             .and_then(Value::as_str),
         Some("closed")
     );
     assert_eq!(
-        engine.handle_call(AGENT, &w3, 125).status,
+        engine.handle_call(AGENT, &r_a, 126).status,
         Err(RBusError::Revoked)
     );
 }

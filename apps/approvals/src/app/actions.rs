@@ -711,6 +711,11 @@ impl GuardState {
         let Some(ticket) = self.ensure_approval_ready_to_approve(id, bus) else {
             return;
         };
+        if ticket.disallows_for_mission() {
+            self.status_line =
+                String::from("Live file writes require single-use Approve Once (exact content)");
+            return;
+        }
         let Some(mid) = self.resolve_mission_for_approval(&ticket) else {
             self.status_line = format!("No active mission available for ticket #{id}");
             return;
