@@ -25,14 +25,17 @@ pub fn default_schema_registry() -> SchemaRegistry {
         actions: vec![
             ActionDesc {
                 name: String::from("read"),
-                description: String::from("Read UTF-8 file contents and optimistic version"),
+                description: String::from("Read UTF-8 file contents and optimistic Stat.generation"),
                 required_action: ActionMask::READ,
-                params: vec![param("path", ParamType::Str, true, "Absolute file path")],
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute file path"),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
+                ],
             },
             ActionDesc {
                 name: String::from("write"),
                 description: String::from(
-                    "Write file contents with optional expected_version and idempotency_key",
+                    "Write file contents with optional expected_version, idempotency_key, and mission_id",
                 ),
                 required_action: ActionMask::WRITE,
                 params: vec![
@@ -42,7 +45,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
                         "expected_version",
                         ParamType::U64,
                         false,
-                        "Optimistic concurrency version precondition",
+                        "Optimistic concurrency version precondition (Stat.generation)",
                     ),
                     param(
                         "idempotency_key",
@@ -56,52 +59,53 @@ pub fn default_schema_registry() -> SchemaRegistry {
                         false,
                         "Append to existing file instead of truncating",
                     ),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
                 ],
             },
             ActionDesc {
                 name: String::from("list"),
                 description: String::from("List entries in a directory"),
                 required_action: ActionMask::READ,
-                params: vec![param(
-                    "path",
-                    ParamType::Str,
-                    true,
-                    "Absolute directory path",
-                )],
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute directory path"),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
+                ],
             },
             ActionDesc {
                 name: String::from("stat"),
                 description: String::from("Query file or directory metadata"),
                 required_action: ActionMask::READ,
-                params: vec![param("path", ParamType::Str, true, "Absolute path")],
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute path"),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
+                ],
             },
             ActionDesc {
                 name: String::from("mkdir"),
                 description: String::from("Create a directory"),
                 required_action: ActionMask::CREATE,
-                params: vec![param(
-                    "path",
-                    ParamType::Str,
-                    true,
-                    "Absolute directory path",
-                )],
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute directory path"),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
+                ],
             },
             ActionDesc {
                 name: String::from("unlink"),
                 description: String::from("Delete a regular file"),
                 required_action: ActionMask::DELETE,
-                params: vec![param("path", ParamType::Str, true, "Absolute file path")],
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute file path"),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
+                ],
             },
             ActionDesc {
                 name: String::from("rmdir"),
                 description: String::from("Remove an empty directory"),
                 required_action: ActionMask::DELETE,
-                params: vec![param(
-                    "path",
-                    ParamType::Str,
-                    true,
-                    "Absolute directory path",
-                )],
+                params: vec![
+                    param("path", ParamType::Str, true, "Absolute directory path"),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
+                ],
             },
             ActionDesc {
                 name: String::from("rename"),
@@ -112,6 +116,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 params: vec![
                     param("path", ParamType::Str, true, "Absolute source path"),
                     param("dest", ParamType::Str, true, "Absolute destination path"),
+                    param("mission_id", ParamType::U64, false, "Optional mission context ID"),
                 ],
             },
             ActionDesc {

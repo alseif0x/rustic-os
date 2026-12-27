@@ -9,7 +9,7 @@ use super::tests_authority::{
 };
 use super::tests_core::{ADMIN, AGENT, seeded_engine, vfs_write_req};
 use super::*;
-use crate::branch::MAX_BRANCHES;
+use crate::mission::MAX_OPEN_MISSIONS;
 use rustic_rbus::{ActionMask, ConfirmationPolicy};
 
 const SANDBOX: ActionMask = ActionMask::READ.union(ActionMask::SNAPSHOT);
@@ -28,16 +28,26 @@ fn required(engine: &mut BrokerEngine<MockFs>, scope: &str, actions: ActionMask)
     );
 }
 
-fn branch_create(name: &str, scope: &str) -> CallRequest {
-    call("branch", "create", scope, &[("name", s(name))])
+fn mission_open(name: &str, scope: &str) -> CallRequest {
+    call(
+        "mission",
+        "open",
+        scope,
+        &[("name", s(name)), ("scope", s(scope))],
+    )
 }
 
-fn branch_write(name: &str, path: &str) -> CallRequest {
+fn mission_write_named(name: &str, path: &str) -> CallRequest {
     call(
-        "branch",
-        "write",
+        "mission",
+        "step",
         path,
-        &[("branch", s(name)), ("path", s(path)), ("content", s("x"))],
+        &[
+            ("name", s(name)),
+            ("op", s("write")),
+            ("path", s(path)),
+            ("content", s("x")),
+        ],
     )
 }
 
@@ -459,12 +469,7 @@ fn mission_branch_names_are_reserved() {
             ("steps", s(r#"[{"op":"diff"}]"#)),
         ],
     );
-    for req in [
-        branch_create("mission-7", "/work"),
-        call("branch", "discard", "/work", &[("branch", s("mission-1"))]),
-        stage_rule("r", "/work", "mission-9"),
-        plan,
-    ] {
+    for req in [stage_rule("r", "/work", "mission-9"), plan] {
         for who in [AGENT, ADMIN] {
             let refused = engine.handle_call(who, &req, 11);
             assert_eq!(
@@ -480,71 +485,32 @@ fn mission_branch_names_are_reserved() {
 }
 
 #[test]
-fn a_mission_ignores_a_branch_that_is_not_its_own() {
-    for (owner, scope) in [(OTHER, "/work"), (AGENT, "/")] {
-        let mut engine = sandbox_engine();
-        grant(&mut engine, AGENT, "/", SANDBOX);
-        assert_eq!(
-            engine
-                .handle_call(AGENT, &mission_create("/work"), 10)
-                .status,
-            Ok(())
-        );
-        // Somebody else's branch cannot directly overwrite AGENT's closed branch name;
-        // simulate prior table eviction so mission_branch() defense-in-depth is still verified.
-        engine
-            .branches
-            .discard("mission-1", AGENT.subject, true)
-            .unwrap();
-        if owner.subject != AGENT.subject {
-            assert_eq!(
-                engine.branches.create(
-                    "mission-1",
-                    owner.subject,
-                    MAX_BRANCHES,
-                    scope,
-                    String::from("b"),
-                    11,
-                ),
-                Err(RBusError::Conflict)
-            );
-            engine.branches.drop_closed("mission-1");
-        }
-        engine
-            .branches
-            .create(
-                "mission-1",
-                owner.subject,
-                MAX_BRANCHES,
-                scope,
-                String::from("b"),
-                11,
-            )
-            .unwrap();
-        engine
-            .branches
-            .stage_write(
-                "mission-1",
-                owner.subject,
-                false,
-                "/work/a.txt",
-                b"planted\n".to_vec(),
-                1,
-            )
-            .unwrap();
-        let id = ("mission_id", Value::U64(1));
-        for req in [
-            call("mission", "diff", "", core::slice::from_ref(&id)),
-            mission_step(1, "read", "/work/a.txt"),
-            mission_step(1, "write", "/work/a.txt"),
-            call("mission", "merge", "", &[id]),
-        ] {
-            let refused = engine.handle_call(ADMIN, &req, 12);
-            assert_eq!(refused.status, Err(RBusError::Conflict), "{}", req.action);
-            assert_eq!(detail(&refused), Some("mission_branch_mismatch"));
-        }
-        assert_eq!(engine.fs().files.get("/work/a.txt").unwrap(), b"alpha\n");
+fn missing_backing_branch_is_surfaced_without_corrupting_live_tree() {
+    let mut engine = sandbox_engine();
+    grant(&mut engine, AGENT, "/work", SANDBOX);
+    let opened = engine.handle_call(AGENT, &mission_create("/work"), 10);
+    assert_eq!(opened.status, Ok(()));
+    let bid = opened
+        .payload
+        .get("branch_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+    // Simulate out-of-band branch loss (e.g. external corruption/rollback).
+    engine.fs.branch_drop(bid).unwrap();
+    let rec = engine.handle_call(ADMIN, &call("mission", "reconcile", "", &[]), 11);
+    assert_eq!(rec.status, Ok(()));
+    assert_eq!(
+        engine.missions.get(1).unwrap().reconcile_status,
+        crate::mission::ReconcileStatus::MissingBranch
+    );
+    for req in [
+        mission_step(1, "write", "/work/a.txt"),
+        call("mission", "merge", "", &[("mission_id", Value::U64(1))]),
+    ] {
+        let refused = engine.handle_call(ADMIN, &req, 12);
+        assert!(refused.status.is_err(), "{}", req.action);
     }
+    assert_eq!(engine.fs().files.get("/work/a.txt").unwrap(), b"alpha\n");
 }
 
 #[test]
@@ -556,20 +522,21 @@ fn a_trigger_rule_stages_only_inside_its_own_prefix() {
     assert_eq!(engine.handle_call(AGENT, &rule, 10).status, Ok(()));
     let write = vfs_write_req("/work/inbox/n.txt", "one\n", None, None);
     assert_eq!(engine.handle_call(ADMIN, &write, 11).status, Ok(()));
-    let branch = engine.branches.get("auto").unwrap();
-    assert_eq!(branch.scope_prefix, "/work/inbox");
-    let staged: Vec<&String> = branch.staged.keys().collect();
-    assert_eq!(staged, ["/work/inbox/.wf-watch.txt"]);
+    let m = engine.missions.find_by_name("auto", None).unwrap();
+    assert_eq!(m.scope, "/work/inbox");
+    let changes = engine.fs.branch_changes(m.branch_id).unwrap();
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["/work/inbox/.wf-watch.txt"]);
 }
 
 #[test]
-fn a_subject_holds_at_most_four_open_branches_missions_included() {
+fn a_subject_holds_at_most_four_open_missions() {
     let mut engine = sandbox_engine();
     for who in [AGENT, OTHER] {
         grant(&mut engine, who, "/work", SANDBOX);
     }
     for name in ["a", "b", "c"] {
-        let req = branch_create(name, "/work");
+        let req = mission_open(name, "/work");
         assert_eq!(engine.handle_call(AGENT, &req, 10).status, Ok(()));
     }
     assert_eq!(
@@ -578,8 +545,8 @@ fn a_subject_holds_at_most_four_open_branches_missions_included() {
             .status,
         Ok(())
     );
-    let snapshots = engine.fs().snapshots.len();
-    for req in [branch_create("d", "/work"), mission_create("/work")] {
+    let branches_before = engine.fs.branch_list().unwrap().len();
+    for req in [mission_open("d", "/work"), mission_create("/work")] {
         assert_eq!(
             engine.handle_call(AGENT, &req, 12).status,
             Err(RBusError::Full),
@@ -587,25 +554,25 @@ fn a_subject_holds_at_most_four_open_branches_missions_included() {
             req.service
         );
     }
-    // A refused branch leaves no snapshot behind, and nobody else is affected.
-    assert_eq!(engine.fs().snapshots.len(), snapshots);
-    let other = branch_create("d", "/work");
+    // A refused mission leaves no orphan RusticFS branch behind, and nobody else is affected.
+    assert_eq!(engine.fs.branch_list().unwrap().len(), branches_before);
+    let other = mission_open("d", "/work");
     assert_eq!(engine.handle_call(OTHER, &other, 13).status, Ok(()));
-    let discard = call("branch", "discard", "/work", &[("branch", s("a"))]);
+    let discard = call("mission", "discard", "/work", &[("name", s("a"))]);
     assert_eq!(engine.handle_call(AGENT, &discard, 14).status, Ok(()));
-    let again = branch_create("e", "/work");
+    let again = mission_open("e", "/work");
     assert_eq!(engine.handle_call(AGENT, &again, 15).status, Ok(()));
 }
 
 #[test]
-fn administrators_are_bound_only_by_the_size_of_the_branch_table() {
+fn administrators_are_bound_by_global_max_open_missions() {
     let mut engine = sandbox_engine();
     engine.note_admin_client(ADMIN.subject.pid);
-    for n in 0..MAX_BRANCHES {
-        let req = branch_create(&format!("b{n}"), "/work");
+    for n in 0..MAX_OPEN_MISSIONS {
+        let req = mission_open(&format!("b{n}"), "/work");
         assert_eq!(engine.handle_call(ADMIN, &req, 10).status, Ok(()), "{n}");
     }
-    let req = branch_create("one-more", "/work");
+    let req = mission_open("one-more", "/work");
     assert_eq!(
         engine.handle_call(ADMIN, &req, 11).status,
         Err(RBusError::Full)
@@ -624,12 +591,12 @@ fn a_departed_or_revoked_subject_leaves_only_its_staged_work() {
             &[("name", s("wf")), ("steps", s(r#"[{"op":"diff"}]"#))],
         );
         for req in [
-            branch_create("empty", "/work"),
-            branch_create("staged", "/work"),
-            branch_write("staged", "/work/b.txt"),
+            mission_open("empty", "/work"),
+            mission_open("staged", "/work"),
+            mission_write_named("staged", "/work/b.txt"),
             mission_create("/work"),
             mission_create("/work"),
-            mission_step(2, "write", "/work/a.txt"),
+            mission_step(4, "write", "/work/a.txt"),
             stage_rule("watch", "/work", "auto"),
             define,
         ] {
@@ -648,25 +615,31 @@ fn a_departed_or_revoked_subject_leaves_only_its_staged_work() {
         } else {
             engine.client_disconnected(AGENT.subject);
         }
-        for (name, state) in [
-            ("empty", "discarded"),
-            ("mission-1", "discarded"),
-            ("staged", "open"),
-            ("mission-2", "open"),
-        ] {
-            let branch = engine.branches.get(name).unwrap();
-            assert_eq!(branch.state.as_str(), state, "{name}");
-        }
         assert_eq!(
-            engine.missions.get(1).unwrap().state.as_str(),
-            "rolled_back"
+            engine
+                .missions
+                .find_by_name("empty", None)
+                .unwrap()
+                .state
+                .as_str(),
+            "discarded"
         );
-        assert_eq!(engine.missions.get(2).unwrap().state.as_str(), "open");
+        assert_eq!(
+            engine
+                .missions
+                .find_by_name("staged", None)
+                .unwrap()
+                .state
+                .as_str(),
+            "open"
+        );
+        assert_eq!(engine.missions.get(3).unwrap().state.as_str(), "discarded");
+        assert_eq!(engine.missions.get(4).unwrap().state.as_str(), "open");
         assert!(engine.workflows.rules().is_empty());
         assert!(engine.workflows.defs().is_empty());
 
         // The administrator can still review and merge what was staged.
-        let merge = call("mission", "merge", "", &[("mission_id", Value::U64(2))]);
+        let merge = call("mission", "merge", "", &[("mission_id", Value::U64(4))]);
         assert_eq!(engine.handle_call(ADMIN, &merge, 12).status, Ok(()));
         assert_eq!(engine.fs().files.get("/work/a.txt").unwrap(), b"new\n");
     }
@@ -676,10 +649,16 @@ fn a_departed_or_revoked_subject_leaves_only_its_staged_work() {
 fn only_the_last_connection_of_a_subject_ends_its_state() {
     let mut engine = sandbox_engine();
     grant(&mut engine, AGENT, "/work", SANDBOX);
-    let create = branch_create("empty", "/work");
+    let create = mission_open("empty", "/work");
     assert_eq!(engine.handle_call(AGENT, &create, 10).status, Ok(()));
-    let state =
-        |engine: &BrokerEngine<MockFs>| engine.branches.get("empty").unwrap().state.as_str();
+    let state = |engine: &BrokerEngine<MockFs>| {
+        engine
+            .missions
+            .find_by_name("empty", None)
+            .unwrap()
+            .state
+            .as_str()
+    };
 
     // One of two connections closes; so does a connection of somebody else.
     engine.connection_closed(AGENT.subject, [OTHER.subject, AGENT.subject].into_iter());
@@ -1291,10 +1270,14 @@ fn branch_workflow_and_mission_p2_vault_overwrite_snapshot_and_rollback_invarian
     grant(&mut engine, AGENT, "/work", SANDBOX);
     grant(&mut engine, OTHER, "/work", SANDBOX);
 
-    // 1. /vault is rejected in branch.create and workflow.run_plan (even for admin).
-    let vault_br = engine.handle_call(ADMIN, &branch_create("vbr", "/vault"), 10);
-    assert_eq!(vault_br.status, Err(RBusError::Denied));
-    assert_eq!(detail(&vault_br), Some("vault_scope_forbidden"));
+    // 1. /vault and /missions are rejected in mission.open and workflow.run_plan (even for admin).
+    let vault_m = engine.handle_call(ADMIN, &mission_open("vbr", "/vault"), 10);
+    assert_eq!(vault_m.status, Err(RBusError::Denied));
+    assert_eq!(detail(&vault_m), Some("vault_scope_forbidden"));
+
+    let nested_m = engine.handle_call(ADMIN, &mission_open("nbr", "/missions"), 10);
+    assert_eq!(nested_m.status, Err(RBusError::Denied));
+    assert_eq!(detail(&nested_m), Some("missions_scope_forbidden"));
 
     let vault_plan = call(
         "workflow",
@@ -1313,37 +1296,7 @@ fn branch_workflow_and_mission_p2_vault_overwrite_snapshot_and_rollback_invarian
     assert_eq!(vault_wf.status, Err(RBusError::Denied));
     assert_eq!(detail(&vault_wf), Some("vault_scope_forbidden"));
 
-    // 2. Closed branch name cannot be overwritten by a different caller, only by its owner.
-    assert_eq!(
-        engine
-            .handle_call(AGENT, &branch_create("shared-br", "/work"), 12)
-            .status,
-        Ok(())
-    );
-    assert_eq!(
-        engine
-            .handle_call(
-                AGENT,
-                &call("branch", "discard", "/work", &[("branch", s("shared-br"))]),
-                13,
-            )
-            .status,
-        Ok(())
-    );
-    assert_eq!(
-        engine
-            .handle_call(OTHER, &branch_create("shared-br", "/work"), 14)
-            .status,
-        Err(RBusError::Conflict)
-    );
-    assert_eq!(
-        engine
-            .handle_call(AGENT, &branch_create("shared-br", "/work"), 15)
-            .status,
-        Ok(())
-    );
-
-    // 3. StageSummary trigger rule requires live SNAPSHOT; revoking SNAPSHOT stops staging.
+    // 2. StageSummary trigger rule requires live SNAPSHOT; revoking SNAPSHOT stops staging.
     let mut snap_engine = sandbox_engine();
     snap_engine.note_admin_client(ADMIN.subject.pid);
     grant(
@@ -1381,31 +1334,23 @@ fn branch_workflow_and_mission_p2_vault_overwrite_snapshot_and_rollback_invarian
             .status,
         Ok(())
     );
-    assert!(snap_engine.branches.get("auto-stage").is_none());
+    assert!(
+        snap_engine
+            .missions
+            .find_by_name("auto-stage", None)
+            .is_none()
+    );
 
-    // 4. mission.create rolls back base_snapshot and AppFirewall policy when missions.insert fails.
+    // 3. mission.open leaves no RusticFS branch and preserves AppFirewall policy when quota is full.
     let mut m_engine = sandbox_engine();
     m_engine.note_admin_client(ADMIN.subject.pid);
-    for i in 0..crate::mission::MAX_MISSIONS {
-        let mid = m_engine.missions.alloc_id();
-        m_engine
-            .missions
-            .insert(crate::mission::CreateMissionParams {
-                id: mid,
-                title: format!("m{i}"),
-                branch_name: format!("mission-{mid}"),
-                display_branch: format!("mission/{mid}"),
-                subject: AGENT.subject,
-                scope: String::from("/work"),
-                base_snapshot: format!("mission-base-{mid}"),
-                grant_ids: Vec::new(),
-                egress_policy: crate::mission::MissionEgressPolicy::Deny,
-                egress_applied: false,
-                max_steps: 4,
-                created_tick: 1,
-                expires_tick: None,
-            })
-            .unwrap();
+    for i in 0..MAX_OPEN_MISSIONS {
+        assert_eq!(
+            m_engine
+                .handle_call(ADMIN, &mission_open(&format!("m{i}"), "/work"), 10)
+                .status,
+            Ok(())
+        );
     }
     let prev_mode = crate::app_firewall::AppEgressMode::AllowHost {
         host: String::from("keep.rustic.test"),
@@ -1415,7 +1360,7 @@ fn branch_workflow_and_mission_p2_vault_overwrite_snapshot_and_rollback_invarian
         .app_firewall
         .set_pid_policy(AGENT.subject.pid, prev_mode.clone())
         .unwrap();
-    let snaps_before = m_engine.fs().snapshots.len();
+    let branches_before = m_engine.fs.branch_list().unwrap().len();
     let failed = m_engine.handle_call(
         ADMIN,
         &call(
@@ -1432,13 +1377,13 @@ fn branch_workflow_and_mission_p2_vault_overwrite_snapshot_and_rollback_invarian
     );
     assert_eq!(failed.status, Err(RBusError::Full));
     assert_eq!(
-        m_engine.fs().snapshots.len(),
-        snaps_before,
-        "base_snapshot must be cleaned up when missions.insert fails"
+        m_engine.fs.branch_list().unwrap().len(),
+        branches_before,
+        "no RusticFS branch may leak when mission quota is exhausted"
     );
     assert_eq!(
         m_engine.app_firewall.pid_policy(AGENT.subject.pid),
         Some(prev_mode),
-        "previous AppFirewall policy must be restored when missions.insert fails"
+        "previous AppFirewall policy must be preserved when mission.open fails"
     );
 }

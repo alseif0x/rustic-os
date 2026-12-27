@@ -341,7 +341,7 @@ fn mission_scope_needs_the_callers_own_live_read() {
 }
 
 #[test]
-fn missions_and_branches_are_visible_only_to_their_owner() {
+fn missions_are_visible_only_to_their_owner_and_branch_service_is_retired() {
     let mut engine = sandbox_engine();
     for who in [AGENT, OTHER] {
         grant(
@@ -351,14 +351,32 @@ fn missions_and_branches_are_visible_only_to_their_owner() {
             ActionMask::READ | ActionMask::SNAPSHOT,
         );
     }
+    let m1 = engine.handle_call(AGENT, &mission_create("/work"), 10);
+    assert_eq!(m1.status, Ok(()));
+    let m2 = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "open",
+            "/work",
+            &[("name", s("mine")), ("scope", s("/work"))],
+        ),
+        11,
+    );
+    assert_eq!(m2.status, Ok(()));
+    let bid2 = m2.payload.get("branch_id").and_then(Value::as_u64).unwrap();
+
+    // Legacy `branch.*` service is cleanly retired and returns NotFound.
     assert_eq!(
         engine
-            .handle_call(AGENT, &mission_create("/work"), 10)
+            .handle_call(
+                ADMIN,
+                &call("branch", "create", "/work", &[("name", s("old"))]),
+                11,
+            )
             .status,
-        Ok(())
+        Err(RBusError::NotFound)
     );
-    let branch_create = call("branch", "create", "/work", &[("name", s("mine"))]);
-    assert_eq!(engine.handle_call(AGENT, &branch_create, 11).status, Ok(()));
 
     let foreign = [
         call(
@@ -367,14 +385,25 @@ fn missions_and_branches_are_visible_only_to_their_owner() {
             "service:mission",
             &[("mission_id", Value::U64(1))],
         ),
+        call("mission", "diff", "service:mission", &[("name", s("mine"))]),
         call(
             "mission",
-            "diff",
+            "discard",
             "service:mission",
-            &[("branch", s("mine"))],
+            &[("name", s("mine"))],
         ),
-        call("branch", "diff", "/work", &[("branch", s("mine"))]),
-        call("branch", "discard", "/work", &[("branch", s("mine"))]),
+        call(
+            "vfs",
+            "read",
+            &format!("/missions/{bid2}/a.txt"),
+            &[("path", s(&format!("/missions/{bid2}/a.txt")))],
+        ),
+        call(
+            "vfs",
+            "read",
+            "/work/a.txt",
+            &[("path", s("/work/a.txt")), ("mission_id", Value::U64(2))],
+        ),
     ];
     for req in &foreign {
         assert_eq!(
@@ -386,34 +415,42 @@ fn missions_and_branches_are_visible_only_to_their_owner() {
         );
     }
     let missions = call("mission", "list", "service:mission", &[]);
-    let branches = call("branch", "list", "/work", &[]);
-    for (who, n_missions, n_branches) in [(OTHER, 0, 0), (AGENT, 1, 2), (ADMIN, 1, 2)] {
+    for (who, n_missions) in [(OTHER, 0), (AGENT, 2), (ADMIN, 2)] {
         let m = engine.handle_call(who, &missions, 13);
-        let b = engine.handle_call(who, &branches, 13);
         assert_eq!(list_len(&m, "missions"), n_missions, "{who:?}");
-        assert_eq!(list_len(&b, "branches"), n_branches, "{who:?}");
     }
 }
 
 #[test]
-fn branch_calls_need_live_read_over_the_whole_branch_scope() {
+fn mission_calls_need_live_read_over_the_whole_mission_scope() {
     let mut engine = sandbox_engine();
     grant(&mut engine, AGENT, "/work", ActionMask::SNAPSHOT);
-    let create = call("branch", "create", "/work", &[("name", s("br"))]);
+    let create = call(
+        "mission",
+        "open",
+        "/work",
+        &[("name", s("br")), ("scope", s("/work"))],
+    );
     assert_eq!(
         engine.handle_call(AGENT, &create, 10).status,
         Err(RBusError::Denied)
     );
     let read = grant(&mut engine, AGENT, "/work", ActionMask::READ);
-    assert_eq!(engine.handle_call(AGENT, &create, 11).status, Ok(()));
+    let opened = engine.handle_call(AGENT, &create, 11);
+    assert_eq!(opened.status, Ok(()));
+    let mid = opened
+        .payload
+        .get("mission_id")
+        .and_then(Value::as_u64)
+        .unwrap();
     let write = call(
-        "branch",
+        "vfs",
         "write",
         "/work/a.txt",
         &[
-            ("branch", s("br")),
             ("path", s("/work/a.txt")),
             ("content", s("x")),
+            ("mission_id", Value::U64(mid)),
         ],
     );
     assert_eq!(engine.handle_call(AGENT, &write, 12).status, Ok(()));
@@ -521,7 +558,7 @@ fn an_administrators_workflow_runs_with_the_rights_of_whoever_runs_it() {
     assert_eq!(ran.status, Ok(()));
     let id = ran.payload.get("mission_id").and_then(Value::as_u64);
     assert_eq!(
-        engine.missions.get(id.unwrap()).unwrap().subject,
+        engine.missions.get(id.unwrap()).unwrap().owner(),
         AGENT.subject
     );
     assert!(!engine.fs().files.contains_key("/work/log.txt"));

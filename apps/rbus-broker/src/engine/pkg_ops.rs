@@ -39,8 +39,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .install_and_activate(&mut pkg_fs, &pkg_bytes, &trusted_pubkeys, tick)
             .map_err(map_pkg_error)?;
 
-        self.versions.clear();
-
         let payload = Value::Map(vec![
             (String::from("name"), Value::Str(receipt.name)),
             (String::from("version"), Value::Str(receipt.version)),
@@ -70,9 +68,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.pkg_manager
             .rollback_package(&mut pkg_fs, snapshot)
             .map_err(map_pkg_error)?;
-        self.versions.clear();
         self.idempotency.clear();
         self.index.clear();
+        let _ = self.missions.load_and_reconcile(
+            &mut self.fs,
+            crate::mission::ReconcileTrigger::SnapRollback,
+            0,
+        );
 
         let payload = Value::Map(vec![
             (String::from("snapshot"), Value::Str(String::from(snapshot))),
@@ -250,7 +252,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
         pkg_fs
             .write_file(&dest_path, &body, false)
             .map_err(map_pkg_error)?;
-        self.versions.clear();
 
         let payload = Value::Map(vec![
             (String::from("name"), Value::Str(verified.name)),
@@ -306,7 +307,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
             slots.confirm_health(&mut pkg_fs).map_err(map_pkg_error)?;
         }
         self.confirm_esp_health()?;
-        self.versions.clear();
         let payload = self.format_slots_payload(&slots);
         Ok((None, payload, String::from("service:pkg")))
     }
@@ -322,9 +322,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
         let restored = self.load_system_slots()?;
         self.rollback_esp_slot(pre_boot_meta, restored.active_slot)?;
-        self.versions.clear();
         self.idempotency.clear();
         self.index.clear();
+        let _ = self.missions.load_and_reconcile(
+            &mut self.fs,
+            crate::mission::ReconcileTrigger::SnapRollback,
+            0,
+        );
         let mut fields = vec![(String::from("rolled_snapshot"), Value::Str(rolled.clone()))];
         fields.extend(self.format_slots_entries(&restored));
         Ok((None, Value::Map(fields), rolled))

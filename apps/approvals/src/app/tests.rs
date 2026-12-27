@@ -255,16 +255,30 @@ impl GuardBus for MockGuardBus {
             }
             ("mission", "rollback") => {
                 let mid = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
-                self.mission_state = "rolled_back";
+                self.mission_state = "undone";
                 self.decided.push((mid, "mission_rollback"));
                 Ok(CallResponse {
                     status: Ok(()),
                     new_version: None,
                     payload: Value::Map(vec![(
                         String::from("mode"),
-                        Value::Str(String::from("cow_rollback")),
+                        Value::Str(String::from("branch_undo")),
                     )]),
                     audit_seq: 17,
+                })
+            }
+            ("mission", "discard") => {
+                let mid = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
+                self.mission_state = "discarded";
+                self.decided.push((mid, "mission_discard"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("mission_id"), Value::U64(mid)),
+                        (String::from("discarded"), Value::Bool(true)),
+                    ]),
+                    audit_seq: 18,
                 })
             }
             ("snap", "list") => Ok(CallResponse {
@@ -674,5 +688,29 @@ fn guard_prioritizes_pending_tickets_wraps_long_resources_and_pages_cleanly() {
     assert!(
         rendered_text.contains("security-manifest.json"),
         "expected full filename rendered, got: {rendered_text}"
+    );
+}
+
+#[test]
+fn guard_approvals_tab_active_missions_card_uses_persistent_mission_service() {
+    let mut bus = MockGuardBus::new([
+        (NODE_BR_DIFF_BASE, "click", ""),
+        (NODE_BR_DISCARD_BASE, "click", ""),
+        (0, "close", ""),
+    ]);
+    bus.mission_state = "submitted";
+    let cfg = GuardConfig::parse("").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.decisions, 1);
+    assert_eq!(bus.decided, vec![(1, "mission_discard")]);
+    let status = bus
+        .last_scene_nodes
+        .iter()
+        .find(|n| n.get("name").and_then(Value::as_str) == Some("status"))
+        .and_then(|n| n.get("text").and_then(Value::as_str))
+        .unwrap_or("");
+    assert!(
+        status.contains("Discarded mission Fix parser"),
+        "expected mission discard status, got: {status}"
     );
 }

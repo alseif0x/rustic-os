@@ -28,6 +28,7 @@ REQUIRED_AUDIT_OUTCOMES = (
     "outcome=confirmation_required",
 )
 _GRANT_ISSUED_RE = re.compile(r"grant [1-9][0-9]* issued")
+_NEW_VERSION_RE = re.compile(r"new_version=([1-9][0-9]*)")
 
 
 def verify_mcp_evidence(mcp_checks):
@@ -37,16 +38,26 @@ def verify_mcp_evidence(mcp_checks):
     tools = mcp_checks.get("tools_listed")
     if not isinstance(tools, list) or any(tool not in tools for tool in REQUIRED_MCP_TOOLS):
         return False
+    read_ver = mcp_checks.get("read_alpha_version")
+    write_ver = mcp_checks.get("write_alpha_new_version")
+    retry_ver = mcp_checks.get("idempotent_retry_new_version")
+    if not (
+        isinstance(read_ver, int)
+        and not isinstance(read_ver, bool)
+        and read_ver >= 1
+        and isinstance(write_ver, int)
+        and not isinstance(write_ver, bool)
+        and write_ver > read_ver
+        and retry_ver == write_ver
+    ):
+        return False
     return (
         mcp_checks.get("initialize_ok") is True
         and mcp_checks.get("protocol_version") == "2024-11-05"
         and mcp_checks.get("server_name") == "rusticos-mcp"
         and mcp_checks.get("read_alpha_ok") is True
-        and mcp_checks.get("read_alpha_version") == 1
         and mcp_checks.get("write_alpha_ok") is True
-        and mcp_checks.get("write_alpha_new_version") == 2
         and mcp_checks.get("idempotent_retry_ok") is True
-        and mcp_checks.get("idempotent_retry_new_version") == 2
         and mcp_checks.get("beta_denied") is True
         and mcp_checks.get("traversal_denied") is True
         and mcp_checks.get("stale_conflict") is True
@@ -79,9 +90,10 @@ def verified(serial, records):
     if any(svc not in list_section_lines for svc in REQUIRED_RBUS_SERVICES):
         return False
 
-    write_idx = serial.find("new_version=3", grant_match.end())
-    if write_idx == -1:
+    write_match = _NEW_VERSION_RE.search(serial, grant_match.end())
+    if write_match is None or int(write_match.group(1)) < 3:
         return False
+    write_idx = write_match.start()
 
     revoke_idx = serial.find("revoke mcp", write_idx)
     if revoke_idx == -1:

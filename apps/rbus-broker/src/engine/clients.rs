@@ -4,7 +4,7 @@
 //! a departed PID is closed rather than inherited by a later process.
 
 use super::*;
-use crate::branch::{MAX_BRANCHES, MAX_OPEN_BRANCHES_PER_SUBJECT};
+use crate::mission::{MAX_OPEN_MISSIONS, MAX_OPEN_MISSIONS_PER_SUBJECT, MissionState};
 
 impl<F: BrokerFs> BrokerEngine<F> {
     /// Records a `RegisterClient` attempt in the structured audit log.
@@ -86,23 +86,39 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok(())
     }
 
-    /// Open branches `owner` may have at once. The limit protects the others from a client;
-    /// administrators are what it protects.
-    pub(crate) fn max_open_branches(&self, owner: SubjectId) -> usize {
+    /// Open persistent missions `owner` may hold at once.
+    pub(crate) fn max_open_missions(&self, owner: SubjectId) -> usize {
         if self.admin_pids.contains(&owner.pid) {
-            MAX_BRANCHES
+            MAX_OPEN_MISSIONS
         } else {
-            MAX_OPEN_BRANCHES_PER_SUBJECT
+            MAX_OPEN_MISSIONS_PER_SUBJECT
         }
     }
 
     /// Closes the tickets, rules and workflow definitions of a departed or revoked subject and
-    /// discards its branches and missions, except those with staged work left to review.
+    /// discards its empty open missions, preserving any mission with staged changes for review.
     pub(super) fn end_unfinished_work_of(&mut self, subject: SubjectId) {
         self.close_approvals(|ticket| ticket.subject == subject);
         self.workflows.forget_owner(subject);
-        for name in self.branches.discard_empty_of(subject) {
-            self.missions.roll_back_open(&name);
+        let candidates: Vec<(u64, u64)> = self
+            .missions
+            .all()
+            .iter()
+            .filter(|m| m.owner() == subject && matches!(m.state, MissionState::Open))
+            .map(|m| (m.id, m.branch_id))
+            .collect();
+        for (mid, bid) in candidates {
+            let is_empty = self
+                .fs
+                .branch_changes(bid)
+                .is_ok_and(|changes| changes.is_empty());
+            if is_empty {
+                let _ = self.fs.branch_drop(bid);
+                if let Some(m) = self.missions.get_mut(mid) {
+                    let _ = m.discard(m.updated_tick);
+                }
+                let _ = self.persist_mission_record(mid);
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ members = [
     "crates/fat32",
     "crates/vfs",
     "crates/rbus",
+    "crates/agent",
     "crates/crypto",
     "crates/pkg",
     "crates/net",

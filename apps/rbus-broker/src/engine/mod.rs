@@ -30,6 +30,8 @@ mod tests_core;
 #[cfg(test)]
 mod tests_delegation;
 #[cfg(test)]
+mod tests_missions;
+#[cfg(test)]
 mod tests_net;
 #[cfg(test)]
 mod tests_ui;
@@ -51,16 +53,18 @@ use rustic_rbus::{
     RBusError, ResourceScope, SchemaRegistry, SubjectId, Value, encode_grant_records,
     encode_service_list, normalize_workspace_path,
 };
-use rustic_sdk::vfs::{DiffEntry, DiffKind, DirEntry, FileKind, SnapshotInfo, Stat, VfsError};
+use rustic_sdk::vfs::{
+    BranchId, BranchInfo, BranchStatus, Change, DiffEntry, DiffKind, DirEntry, FileKind,
+    MergeOutcome, SnapshotInfo, Stat, VfsError,
+};
 
 use self::call_requirements::CallAuthorization;
 use crate::app_firewall::AppFirewall;
 use crate::audio_client::{AudioBackend, AudioCallError};
-use crate::branch::BranchManager;
 use crate::index::WorkspaceIndex;
 use crate::js_ops::JsJobQueue;
 use crate::llm_client::LlmBackend;
-use crate::mission::MissionManager;
+use crate::mission::{MissionRegistry, ReconcileTrigger};
 use crate::mixer::AudioMixer;
 use crate::net_client::{NetBackend, NetCallError};
 use crate::power_ops::PowerTelemetry;
@@ -137,6 +141,41 @@ pub trait BrokerFs {
     fn vault_unlock(&mut self, passphrase: &str) -> Result<(bool, u64), VfsError>;
     fn vault_lock(&mut self) -> Result<u64, VfsError>;
     fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError>;
+
+    fn branch_create(&mut self, _scope: &str) -> Result<BranchInfo, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_list(&mut self) -> Result<Vec<BranchInfo>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_info(&mut self, _branch_id: BranchId) -> Result<BranchStatus, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_changes(&mut self, _branch_id: BranchId) -> Result<Vec<Change>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_seal(&mut self, _branch_id: BranchId) -> Result<u64, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_unseal(&mut self, _branch_id: BranchId) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_merge(
+        &mut self,
+        _branch_id: BranchId,
+        _expected_generation: u64,
+    ) -> Result<MergeOutcome, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_refresh(&mut self, _branch_id: BranchId) -> Result<MergeOutcome, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_undo(&mut self, _branch_id: BranchId) -> Result<MergeOutcome, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+    fn branch_drop(&mut self, _branch_id: BranchId) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
 }
 
 /// Maps a [`VfsError`] returned by `vfs-srv` into a stable [`RBusError`].
@@ -228,7 +267,6 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(super) schema: SchemaRegistry,
     pub(crate) authority: AuthorityTable,
     pub(super) audit: AuditLog,
-    pub(crate) versions: BTreeMap<String, u64>,
     idempotency: Vec<IdempotencyEntry>,
     pub(super) approvals: Vec<ApprovalRecord>,
     pub(super) next_approval_id: u64,
@@ -241,7 +279,6 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(super) audio: Option<Box<dyn AudioBackend>>,
     pub(super) mixer: AudioMixer,
     pub(crate) llm: Option<Box<dyn LlmBackend>>,
-    pub(crate) branches: BranchManager,
     pub(crate) index: WorkspaceIndex,
     pub(crate) workflows: WorkflowManager,
     pub(crate) session_locked: bool,
@@ -261,7 +298,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) tpm: crate::tpm_ops::TpmTelemetry,
     pub(crate) pty: PtyManager,
     pub(crate) js: JsJobQueue,
-    pub(crate) missions: MissionManager,
+    pub(crate) missions: MissionRegistry,
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
     pub(crate) bt: bt_ops::BtDomainState,
@@ -278,12 +315,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             fs.mkdir(AUDIT_LOG_DIR),
             Ok(_) | Err(VfsError::AlreadyExists)
         );
+        let mut missions = MissionRegistry::new();
+        let _ = missions.load_and_reconcile(&mut fs, ReconcileTrigger::Boot, 0);
         Self {
             fs,
             schema: default_schema_registry(),
             authority: AuthorityTable::new(),
             audit: AuditLog::new(),
-            versions: BTreeMap::new(),
             idempotency: Vec::new(),
             approvals: Vec::new(),
             next_approval_id: 1,
@@ -295,7 +333,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
             audio: None,
             mixer: AudioMixer::new(),
             llm: None,
-            branches: BranchManager::new(),
             index: WorkspaceIndex::new(),
             workflows: WorkflowManager::new(),
             session_locked: false,
@@ -315,7 +352,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             tpm: crate::tpm_ops::TpmTelemetry::new(),
             pty: PtyManager::new(),
             js: JsJobQueue::new(),
-            missions: MissionManager::new(),
+            missions,
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
             bt: bt_ops::BtDomainState::new(),
@@ -709,14 +746,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
 
         let outcome = match (req.service.as_str(), req.action.as_str()) {
-            ("vfs", "read") => self.exec_vfs_read(&raw_path),
-            ("vfs", "write") => self.exec_vfs_write(&raw_path, req, tick),
-            ("vfs", "list") => self.exec_vfs_list(&raw_path),
-            ("vfs", "stat") => self.exec_vfs_stat(&raw_path),
-            ("vfs", "mkdir") => self.exec_vfs_mkdir(&raw_path),
-            ("vfs", "unlink") => self.exec_vfs_unlink(&raw_path),
-            ("vfs", "rmdir") => self.exec_vfs_rmdir(&raw_path),
-            ("vfs", "rename") => self.exec_vfs_rename(&raw_path, req),
+            ("vfs", "read") => self.exec_vfs_read(caller, &raw_path, req),
+            ("vfs", "write") => self.exec_vfs_write(caller, &raw_path, req, tick),
+            ("vfs", "list") => self.exec_vfs_list(caller, &raw_path, req),
+            ("vfs", "stat") => self.exec_vfs_stat(caller, &raw_path, req),
+            ("vfs", "mkdir") => self.exec_vfs_mkdir(caller, &raw_path, req, tick),
+            ("vfs", "unlink") => self.exec_vfs_unlink(caller, &raw_path, req, tick),
+            ("vfs", "rmdir") => self.exec_vfs_rmdir(caller, &raw_path, req, tick),
+            ("vfs", "rename") => self.exec_vfs_rename(caller, &raw_path, req, tick),
             ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
             ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
             ("vfs", "vault_status") => self.exec_vfs_vault_status(),
@@ -726,7 +763,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("snap", "create") => self.exec_snap_create(&raw_path, req),
             ("snap", "list") => self.exec_snap_list(&raw_path),
             ("snap", "diff") => self.exec_snap_diff(&raw_path, req),
-            ("snap", "rollback") => self.exec_snap_rollback(&raw_path, req),
+            ("snap", "rollback") => self.exec_snap_rollback(&raw_path, req, tick),
             ("snap", "delete") => self.exec_snap_delete(&raw_path, req),
             ("audit", "tail") => self.exec_audit_tail(req),
             ("audit", "grants") => self.exec_audit_grants(caller),
@@ -886,14 +923,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("approval", "list") => self.exec_approval_list(caller, tick),
             ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
             ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
-            ("branch", "create") => self.exec_branch_create(caller, &raw_path, req, tick),
-            ("branch", "list") => self.exec_branch_list(caller),
-            ("branch", "read") => self.exec_branch_read(caller, &raw_path, req),
-            ("branch", "write") => self.exec_branch_write(caller, &raw_path, req),
-            ("branch", "delete") => self.exec_branch_delete(caller, &raw_path, req),
-            ("branch", "diff") => self.exec_branch_diff(req),
-            ("branch", "merge") => self.exec_branch_merge(caller, req, tick),
-            ("branch", "discard") => self.exec_branch_discard(caller, req),
             ("index", "rebuild") => self.exec_index_rebuild(&raw_path),
             ("index", "search") => self.exec_index_search(&raw_path, req),
             ("index", "stats") => self.exec_index_stats(),
@@ -911,12 +940,21 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("workflow", "defs") => self.exec_workflow_defs(caller),
             ("workflow", "run") => self.exec_workflow_run(caller, req, tick),
             ("workflow", "runs") => self.exec_workflow_runs(caller),
-            ("mission", "create") => self.exec_mission_create(caller, req, tick),
+            ("mission", "open" | "create") => self.exec_mission_open(caller, req, tick),
+            ("mission", "status") => self.exec_mission_status(caller, req),
             ("mission", "list") => self.exec_mission_list(caller),
             ("mission", "step") => self.exec_mission_step(caller, req, tick),
-            ("mission", "diff") => self.exec_mission_diff(req),
+            ("mission", "diff") => self.exec_mission_diff(caller, req),
+            ("mission", "submit") => self.exec_mission_submit(caller, req, tick),
+            ("mission", "request_changes") => self.exec_mission_request_changes(caller, req, tick),
             ("mission", "merge") => self.exec_mission_merge(caller, req, tick),
-            ("mission", "rollback") => self.exec_mission_rollback(caller, req, tick),
+            ("mission", "refresh") => self.exec_mission_refresh(caller, req, tick),
+            ("mission", "undo") => self.exec_mission_undo(caller, req, tick, false),
+            ("mission", "rollback") => self.exec_mission_undo(caller, req, tick, true),
+            ("mission", "discard" | "abandon") => self.exec_mission_discard(caller, req, tick),
+            ("mission", "suspend") => self.exec_mission_suspend(caller, req, tick),
+            ("mission", "resume") => self.exec_mission_resume(caller, req, tick),
+            ("mission", "reconcile") => self.exec_mission_reconcile(caller, tick),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 

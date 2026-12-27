@@ -195,7 +195,10 @@ mod guest {
         abi::{ipc as ipc_abi, runtime as rt_abi},
         ipc::{Endpoint, Message},
         runtime as sdk_runtime,
-        vfs::{DiffEntry, DirEntry, SnapshotInfo, Stat, VfsClient, VfsError},
+        vfs::{
+            BranchId, BranchInfo, BranchStatus, Change, DiffEntry, DirEntry, MergeOutcome,
+            SnapshotInfo, Stat, VfsClient, VfsError,
+        },
         vmo::{Vmo, VmoMapping},
     };
 
@@ -277,6 +280,50 @@ mod guest {
 
         fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError> {
             self.0.vault_status()
+        }
+
+        fn branch_create(&mut self, scope: &str) -> Result<BranchInfo, VfsError> {
+            self.0.branch_create(scope)
+        }
+
+        fn branch_list(&mut self) -> Result<Vec<BranchInfo>, VfsError> {
+            self.0.branch_list()
+        }
+
+        fn branch_info(&mut self, branch_id: BranchId) -> Result<BranchStatus, VfsError> {
+            self.0.branch_info(branch_id)
+        }
+
+        fn branch_changes(&mut self, branch_id: BranchId) -> Result<Vec<Change>, VfsError> {
+            self.0.branch_changes(branch_id)
+        }
+
+        fn branch_seal(&mut self, branch_id: BranchId) -> Result<u64, VfsError> {
+            self.0.branch_seal(branch_id)
+        }
+
+        fn branch_unseal(&mut self, branch_id: BranchId) -> Result<(), VfsError> {
+            self.0.branch_unseal(branch_id)
+        }
+
+        fn branch_merge(
+            &mut self,
+            branch_id: BranchId,
+            expected_generation: u64,
+        ) -> Result<MergeOutcome, VfsError> {
+            self.0.branch_merge(branch_id, expected_generation)
+        }
+
+        fn branch_refresh(&mut self, branch_id: BranchId) -> Result<MergeOutcome, VfsError> {
+            self.0.branch_refresh(branch_id)
+        }
+
+        fn branch_undo(&mut self, branch_id: BranchId) -> Result<MergeOutcome, VfsError> {
+            self.0.branch_undo(branch_id)
+        }
+
+        fn branch_drop(&mut self, branch_id: BranchId) -> Result<(), VfsError> {
+            self.0.branch_drop(branch_id)
         }
     }
 
@@ -954,15 +1001,14 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(list_reply.status, Ok(()));
-        assert_eq!(list_reply.value0, 20);
+        assert_eq!(list_reply.value0, 19);
         let services =
             decode_service_list(&vmo[..list_reply.bytes_written as usize]).expect("decode list");
         assert_eq!(
             services,
             vec![
-                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
-                "llm", "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai",
-                "ssh"
+                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "index", "llm",
+                "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh"
             ]
         );
 

@@ -60,8 +60,8 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     assert_eq!(
         reg.list_services(),
         vec![
-            "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "branch", "index",
-            "llm", "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh",
+            "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "index", "llm",
+            "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh",
         ]
     );
 

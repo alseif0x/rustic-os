@@ -32,6 +32,8 @@ pub(super) struct MissionItem {
     pub(super) conflicts: u64,
     pub(super) egress_policy: String,
     pub(super) active_grants: u64,
+    pub(super) reconcile_status: String,
+    pub(super) undo_available: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,13 +216,20 @@ pub(super) fn render_side_by_side_panel(
 
     // Right-aligned controls in the diff card header.
     let mut right_cursor = x + card_w.saturating_sub(10);
-    if diff.mission_id > 0 && (diff.state == "open" || diff.state == "merged") {
+    let can_merge = diff.state == "open" || diff.state == "submitted";
+    let can_rollback = can_merge || diff.state == "merged" || diff.state == "suspended";
+    if diff.mission_id > 0 && can_rollback {
         let rb_w = 72u64;
         right_cursor = right_cursor.saturating_sub(rb_w);
+        let rb_label = if diff.state == "merged" {
+            "Undo"
+        } else {
+            "Rollback"
+        };
         sb.button(
             NODE_DIFF_ROLLBACK_ACTIVE,
             "diff_rollback_active",
-            "Rollback",
+            rb_label,
             ButtonStyle::Secondary,
             right_cursor,
             panel_y + 5,
@@ -230,7 +239,7 @@ pub(super) fn render_side_by_side_panel(
         );
         right_cursor = right_cursor.saturating_sub(6);
 
-        if diff.state == "open" {
+        if can_merge {
             let mg_w = 60u64;
             right_cursor = right_cursor.saturating_sub(mg_w);
             sb.button(

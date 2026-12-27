@@ -742,7 +742,6 @@ fn execute_stage(
             m21_cmds::dispatch_runner_cmd(name, &state.cwd, args, sup, vfs, rbus, out)?;
             Ok(false)
         }
-        "branch" => m19_cmds::cmd_branch(&state.cwd, args, rbus, out).map(|()| false),
         "index" => m19_cmds::cmd_index(&state.cwd, args, rbus, out).map(|()| false),
         "llm" => m19_cmds::cmd_llm(args, rbus, out).map(|()| false),
         "ai" => m19_cmds::cmd_ai(args, rbus, out).map(|()| false),

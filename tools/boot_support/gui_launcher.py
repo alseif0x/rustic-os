@@ -16,7 +16,27 @@ ROOT = environment.ROOT
 SMP_CPUS = 2
 SHELL_PROMPT = shell_runner.SHELL_PROMPT
 DISK_SIZE_MIB = vfs_runner.DISK_SIZE_MIB
+AGENTS_DISK_SIZE_MIB = 512
+DEFAULT_AGENTS_MCP_SOCKET = "/tmp/rusticos-mcp.sock"
 BOOTSTRAP_TIMEOUT_SECS = 45.0
+
+
+def resolve_agents_config(*, agents=False, mcp_socket=None):
+    """Resolve persistent agent-mode disk size and QEMU MCP socket settings."""
+    if not agents and mcp_socket is None:
+        return {
+            "enabled": False,
+            "disk_size_mib": DISK_SIZE_MIB,
+            "mcp_socket": None,
+            "mcp_qemu_args": [],
+        }
+    sock_path = Path(mcp_socket or DEFAULT_AGENTS_MCP_SOCKET).expanduser().resolve()
+    return {
+        "enabled": True,
+        "disk_size_mib": AGENTS_DISK_SIZE_MIB if agents else DISK_SIZE_MIB,
+        "mcp_socket": sock_path,
+        "mcp_qemu_args": rbus_runner.virtio_mcp_socket_args(sock_path),
+    }
 
 WELCOME_REL_PATH = "work/welcome.txt"
 WELCOME_TEXT = (
@@ -127,12 +147,13 @@ def prepare_gui_disk(
     ca_bundle_pem_text=None,
     valid_port=None,
     update_existing=False,
+    disk_size_mib=DISK_SIZE_MIB,
 ):
-    """Format a 64 MiB RusticFS image (or refresh system files in place when `update_existing=True`).
+    """Format a RusticFS image (64 MiB default, 512 MiB with `--agents`) or refresh in place.
 
     When `update_existing=True`, validates the existing image with `rustic-mkfs fsck`
     and updates only system binaries/TLS trust (`/bin/*`, `/etc/ssl/*`, `/etc/browser/home.txt`),
-    leaving user data in `/work/*` and all CoW snapshots completely intact.
+    leaving user data in `/work/*`, `/var/agents/missions/*`, and CoW snapshots/branches intact.
     """
     disk_path = Path(disk_path)
     staging = Path(staging_dir)
@@ -217,7 +238,7 @@ def prepare_gui_disk(
     else:
         disk_path.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
+            [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(disk_size_mib)],
             check=True,
         )
     subprocess.run(
@@ -351,8 +372,11 @@ def run(
     fat_disk=None,
     public_web=False,
     llm_url=None,
+    agents=False,
+    mcp_socket=None,
 ):
     """Build `mode=desktop`, seed RusticFS + TLS fixture, and launch an interactive GUI VM."""
+    agents_cfg = resolve_agents_config(agents=agents, mcp_socket=mcp_socket)
     uefi_image = Path(image.build("desktop", memory)).resolve()
     mkfs_path = vfs_runner.ensure_mkfs(ROOT)
     desktop_term_elf = shell_runner.locate_standalone_elf("desktop-term", ROOT)
@@ -419,11 +443,19 @@ def run(
                 ca_bundle_pem_text=ca_bundle_text,
                 valid_port=valid_srv.port,
                 update_existing=update_existing,
+                disk_size_mib=agents_cfg["disk_size_mib"],
             )
 
             extra_storage = (
                 nvme_runner.nvme_storage_args(fat_disk_path) if fat_disk_path is not None else []
             )
+            mcp_sock_path = agents_cfg["mcp_socket"]
+            if mcp_sock_path is not None:
+                mcp_sock_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    mcp_sock_path.unlink()
+                except FileNotFoundError:
+                    pass
             llm_sock = temp_root / "llm.sock"
             llm_bridge = desktop_runner.LocalVsockLlmBridge(llm_sock, upstream_url=llm_url)
             command = (
@@ -463,6 +495,7 @@ def run(
                 + net_runner.virtio_net_and_rng_args()
                 + desktop_runner.virtio_input_args()
                 + desktop_runner.virtio_sound_args()
+                + agents_cfg["mcp_qemu_args"]
                 + desktop_runner.virtio_llm_socket_args(llm_sock)
             )
 
@@ -476,6 +509,17 @@ def run(
             else:
                 print(
                     f"RusticOS Graphical Desktop starting with QEMU `{backend}` display...",
+                    flush=True,
+                )
+            if mcp_sock_path is not None:
+                print(
+                    f"RusticOS Agent Mode enabled ({agents_cfg['disk_size_mib']} MiB RusticFS disk, "
+                    "persistent /var/agents/missions):",
+                    flush=True,
+                )
+                print(f"  MCP Unix socket: {mcp_sock_path}", flush=True)
+                print(
+                    f"  Host MCP bridge: python3 tools/rustic_mcp.py --socket {mcp_sock_path}",
                     flush=True,
                 )
             print(
@@ -541,6 +585,11 @@ def run(
         finally:
             if "llm_bridge" in locals():
                 llm_bridge.close()
+            if agents_cfg["mcp_socket"] is not None:
+                try:
+                    agents_cfg["mcp_socket"].unlink()
+                except OSError:
+                    pass
             valid_srv.close()
 
     return 0

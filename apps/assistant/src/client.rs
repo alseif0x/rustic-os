@@ -105,8 +105,8 @@ pub enum ToolCall {
     IndexSearch {
         query: String,
     },
-    BranchStage {
-        branch: String,
+    NamedMissionStage {
+        name: String,
         path: String,
         content: String,
     },
@@ -363,11 +363,12 @@ pub(crate) fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall,
             })
         }
         "branch_write" | "branch.write" => {
-            let branch = args
-                .get("branch")
+            let name = args
+                .get("name")
+                .or_else(|| args.get("branch"))
                 .and_then(JsonValue::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or("missing_branch")?;
+                .ok_or("missing_mission_name")?;
             let raw = args
                 .get("path")
                 .and_then(JsonValue::as_str)
@@ -377,8 +378,8 @@ pub(crate) fn parse_named_tool(name: &str, args: &JsonValue) -> Result<ToolCall,
                 .get("content")
                 .and_then(JsonValue::as_str)
                 .ok_or("missing_content")?;
-            Ok(ToolCall::BranchStage {
-                branch: String::from(branch),
+            Ok(ToolCall::NamedMissionStage {
+                name: String::from(name),
                 path,
                 content: String::from(content),
             })

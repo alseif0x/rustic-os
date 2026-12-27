@@ -247,7 +247,11 @@ impl GuardState {
                 20,
                 pal,
             );
-            let br_lbl = format!("{} branches", self.branches.len() + self.missions.len());
+            let br_lbl = if self.orphans > 0 {
+                format!("{} missions ({} orph)", self.missions.len(), self.orphans)
+            } else {
+                format!("{} missions", self.missions.len())
+            };
             sb.text_px(
                 14,
                 foot_y + 38,
@@ -549,7 +553,7 @@ impl GuardState {
             }
         }
 
-        // Card 2: CoW Sandbox Branches.
+        // Card 2: Active Persistent CoW Missions.
         sb.card(pal, x, br_y, card_w, br_h, 10);
         sb.text_px(
             x + 12,
@@ -558,9 +562,10 @@ impl GuardState {
             WEIGHT_BOLD,
             FAMILY_SANS,
             pal.text_secondary,
-            "CoW Sandbox Branches",
+            "Active CoW Missions",
         );
-        if self.branches.is_empty() {
+        let active_missions = self.active_missions();
+        if active_missions.is_empty() {
             sb.text_px(
                 x + 12,
                 br_y + 32,
@@ -568,16 +573,23 @@ impl GuardState {
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
-                "No open agent sandbox branches.",
+                "No open or submitted persistent missions.",
             );
         } else {
-            for (idx, br) in self.branches.iter().take(MAX_VISIBLE_BRANCHES).enumerate() {
+            for (idx, m) in active_missions
+                .iter()
+                .take(MAX_VISIBLE_BRANCHES)
+                .enumerate()
+            {
                 let ry = br_y + 28 + (idx as u64) * 28;
                 if ry + 24 > br_y + br_h.saturating_sub(4) {
                     break;
                 }
                 sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 24, 6, pal.bg_elevated);
-                let label = format!("{} ({} chg, {} conf)", br.name, br.changes, br.conflicts);
+                let label = format!(
+                    "{} [{}] ({} chg, {} conf)",
+                    m.title, m.state, m.changes, m.conflicts
+                );
                 let max_ch = (card_w.saturating_sub(204) / 7).max(10) as usize;
                 sb.text_px(
                     x + 14,
@@ -585,8 +597,10 @@ impl GuardState {
                     12,
                     WEIGHT_MEDIUM,
                     FAMILY_MONO,
-                    if br.conflicts > 0 {
+                    if m.conflicts > 0 {
                         pal.warning
+                    } else if m.state == "submitted" {
+                        pal.accent
                     } else {
                         pal.text_primary
                     },
@@ -598,7 +612,7 @@ impl GuardState {
                 let disc_x = x + card_w.saturating_sub(74);
                 sb.button(
                     NODE_BR_DIFF_BASE + idx as u64,
-                    &format!("br_diff_{}", br.name),
+                    &format!("mission_card_diff_{}", m.title),
                     "Diff",
                     ButtonStyle::Secondary,
                     diff_x,
@@ -609,7 +623,7 @@ impl GuardState {
                 );
                 sb.button(
                     NODE_BR_MERGE_BASE + idx as u64,
-                    &format!("br_merge_{}", br.name),
+                    &format!("mission_card_merge_{}", m.title),
                     "Merge",
                     ButtonStyle::Primary,
                     merge_x,
@@ -620,7 +634,7 @@ impl GuardState {
                 );
                 sb.button(
                     NODE_BR_DISCARD_BASE + idx as u64,
-                    &format!("br_discard_{}", br.name),
+                    &format!("mission_card_discard_{}", m.title),
                     "Deny",
                     ButtonStyle::Danger,
                     disc_x,
@@ -751,15 +765,24 @@ impl GuardState {
                 }
                 sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 24, 6, pal.bg_elevated);
                 let col = match m.state.as_str() {
-                    "open" if m.conflicts > 0 => pal.warning,
+                    "open" | "submitted" if m.conflicts > 0 => pal.warning,
+                    "submitted" => pal.accent,
                     "open" => pal.info,
+                    "suspended" => pal.warning,
                     "merged" => pal.success,
                     _ => pal.text_muted,
                 };
-                let label = format!(
-                    "#{} [{}] {} | {}/{} stp | {} chg",
-                    m.id, m.state, m.title, m.steps_used, m.max_steps, m.changes
-                );
+                let label = if m.reconcile_status != "ok" {
+                    format!(
+                        "#{} [{}|{}] {} | {} chg",
+                        m.id, m.state, m.reconcile_status, m.title, m.changes
+                    )
+                } else {
+                    format!(
+                        "#{} [{}] {} | {}/{} stp | {} chg",
+                        m.id, m.state, m.title, m.steps_used, m.max_steps, m.changes
+                    )
+                };
                 let max_ch = (card_w.saturating_sub(206) / 7).max(12) as usize;
                 sb.text_px(
                     x + 14,
@@ -783,7 +806,7 @@ impl GuardState {
                     20,
                     pal,
                 );
-                if m.state == "open" {
+                if m.state == "open" || m.state == "submitted" {
                     let mg_x = x + card_w.saturating_sub(142);
                     let rb_x = x + card_w.saturating_sub(80);
                     sb.button(
@@ -808,12 +831,12 @@ impl GuardState {
                         20,
                         pal,
                     );
-                } else if m.state == "merged" {
+                } else if m.state == "merged" && m.undo_available {
                     let rb_x = x + card_w.saturating_sub(86);
                     sb.button(
                         NODE_MISSION_ROLLBACK_BASE + idx as u64,
                         &format!("mission_rollback_{}", m.id),
-                        "Rollback",
+                        "Undo",
                         ButtonStyle::Secondary,
                         rb_x,
                         ry + 2,
@@ -821,9 +844,27 @@ impl GuardState {
                         20,
                         pal,
                     );
+                } else if m.state == "suspended" {
+                    let rb_x = x + card_w.saturating_sub(86);
+                    sb.button(
+                        NODE_MISSION_ROLLBACK_BASE + idx as u64,
+                        &format!("mission_rollback_{}", m.id),
+                        "Discard",
+                        ButtonStyle::Danger,
+                        rb_x,
+                        ry + 2,
+                        74,
+                        20,
+                        pal,
+                    );
                 } else {
+                    let badge_txt = match m.state.as_str() {
+                        "undone" => "Undone",
+                        "discarded" => "Discarded",
+                        _ => "Restored",
+                    };
                     sb.badge(
-                        "Restored",
+                        badge_txt,
                         BadgeTone::Neutral,
                         x + card_w.saturating_sub(82),
                         ry + 2,

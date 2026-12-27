@@ -597,42 +597,71 @@ pub fn execute_os_tool(
                 _ => err_out("index.search", query),
             }
         }
-        ToolCall::BranchStage {
-            branch,
+        ToolCall::NamedMissionStage {
+            name,
             path,
             content,
         } => {
-            let create_req = call_simple(
-                "branch",
-                "create",
+            let open_req = call_simple(
+                "mission",
+                "open",
                 "/work",
                 vec![
-                    (String::from("name"), Value::Str(branch.clone())),
+                    (String::from("name"), Value::Str(name.clone())),
                     (String::from("scope"), Value::Str(String::from("/work"))),
                 ],
             );
-            let _ = bus.call(&create_req);
-            let write_req = call_simple(
-                "branch",
-                "write",
-                path,
-                vec![
-                    (String::from("branch"), Value::Str(branch.clone())),
-                    (String::from("path"), Value::Str(path.clone())),
-                    (String::from("content"), Value::Str(content.clone())),
-                ],
-            );
+            let opened_id = bus
+                .call(&open_req)
+                .ok()
+                .filter(|r| r.status.is_ok())
+                .and_then(|r| r.payload.get("mission_id").and_then(Value::as_u64))
+                .filter(|&id| id > 0);
+            let mut step_args = vec![
+                (String::from("op"), Value::Str(String::from("write"))),
+                (String::from("path"), Value::Str(path.clone())),
+                (String::from("content"), Value::Str(content.clone())),
+            ];
+            if let Some(mid) = opened_id {
+                step_args.insert(0, (String::from("mission_id"), Value::U64(mid)));
+            } else {
+                step_args.insert(0, (String::from("name"), Value::Str(name.clone())));
+            }
+            let write_req = call_simple("mission", "step", "service:mission", step_args);
             match bus.call(&write_req) {
-                Ok(resp) if resp.status.is_ok() => ToolExecutionOutcome {
-                    trace_line: format!(
-                        "Staged {path} in branch '{branch}' (review in Agent Guard)"
-                    ),
-                    observation: format!("branch.write ok: {branch} -> {path}"),
-                    status: format!("Staged in branch {branch}"),
-                    ok: true,
-                    approval: None,
-                },
-                _ => err_out("branch.write", branch),
+                Ok(resp) if resp.status.is_ok() => {
+                    let mid = resp
+                        .payload
+                        .get("mission_id")
+                        .and_then(Value::as_u64)
+                        .or(opened_id)
+                        .unwrap_or(mission.mission_id);
+                    let used = resp
+                        .payload
+                        .get("steps_used")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(mission.steps_used + 1);
+                    let max = resp
+                        .payload
+                        .get("max_steps")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(mission.max_steps);
+                    if mid > 0 {
+                        mission.mission_id = mid;
+                        mission.steps_used = used;
+                        mission.max_steps = max;
+                    }
+                    ToolExecutionOutcome {
+                        trace_line: format!(
+                            "Staged {path} in persistent mission '{name}' (#{mid}, review in Agent Guard)"
+                        ),
+                        observation: format!("mission.step ok: {name} (#{mid}) -> {path}"),
+                        status: format!("Staged in mission {name}"),
+                        ok: true,
+                        approval: None,
+                    }
+                }
+                _ => err_out("mission.step", name),
             }
         }
         ToolCall::WorkflowRun { name } => {

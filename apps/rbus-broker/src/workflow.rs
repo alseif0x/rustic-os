@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use rustic_rbus::{RBusError, SubjectId, Value, normalize_workspace_path};
 
-use crate::branch::{path_within_scope, validate_branch_name};
+use crate::mission::{path_within_scope, validate_identifier_name};
 
 /// Maximum declarative trigger rules active concurrently.
 pub const MAX_WORKFLOW_RULES: usize = 16;
@@ -190,7 +190,7 @@ pub fn parse_plan_steps(raw_steps: &[Value], max_steps: usize) -> Result<Vec<Pla
                     .get("name")
                     .and_then(Value::as_str)
                     .ok_or(RBusError::Invalid)?;
-                validate_branch_name(name)?;
+                validate_identifier_name(name)?;
                 parsed.push(PlanStep::SnapCreate {
                     name: String::from(name),
                 });
@@ -234,14 +234,18 @@ impl WorkflowManager {
         owner: SubjectId,
         owner_is_admin: bool,
     ) -> Result<&TriggerRule, RBusError> {
-        validate_branch_name(name)?;
+        validate_identifier_name(name)?;
         let prefix = normalize_workspace_path(path_prefix).map_err(|_| RBusError::Invalid)?;
-        if prefix == "/vault" || prefix.starts_with("/vault/") {
+        if prefix == "/vault"
+            || prefix.starts_with("/vault/")
+            || prefix == "/missions"
+            || prefix.starts_with("/missions/")
+        {
             return Err(RBusError::Denied);
         }
         let branch = match target_branch {
             Some(b) if !b.is_empty() => {
-                validate_branch_name(b)?;
+                validate_identifier_name(b)?;
                 Some(String::from(b))
             }
             _ => None,
@@ -301,9 +305,13 @@ impl WorkflowManager {
         owner: SubjectId,
         tick: u64,
     ) -> Result<&WorkflowDef, RBusError> {
-        validate_branch_name(name)?;
+        validate_identifier_name(name)?;
         let scope = normalize_workspace_path(scope_prefix).map_err(|_| RBusError::Invalid)?;
-        if scope == "/vault" || scope.starts_with("/vault/") {
+        if scope == "/vault"
+            || scope.starts_with("/vault/")
+            || scope == "/missions"
+            || scope.starts_with("/missions/")
+        {
             return Err(RBusError::Denied);
         }
         if steps.is_empty() || steps.len() > MAX_PLAN_STEPS {
