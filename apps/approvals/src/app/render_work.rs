@@ -246,28 +246,28 @@ impl GuardState {
                 "mission_merge_active",
                 "Approve & Merge",
                 ButtonStyle::Primary,
-                122,
+                146,
             );
             place_btn(
                 NODE_MISSION_REQUEST_CHANGES,
                 "mission_request_changes",
                 "Request Changes",
                 ButtonStyle::Warning,
-                120,
+                146,
             );
             place_btn(
                 NODE_MISSION_REFRESH_ACTIVE,
                 "mission_refresh_active",
                 "Refresh",
                 ButtonStyle::Secondary,
-                66,
+                76,
             );
             place_btn(
                 NODE_MISSION_ABANDON_ACTIVE,
                 "mission_abandon_active",
                 "Abandon",
                 ButtonStyle::Danger,
-                72,
+                86,
             );
         } else if m.state == "merged" && m.undo_available {
             place_btn(
@@ -275,7 +275,7 @@ impl GuardState {
                 "mission_undo_active",
                 "Undo Merge",
                 ButtonStyle::Warning,
-                96,
+                110,
             );
         } else if m.state == "suspended" {
             place_btn(
@@ -283,14 +283,14 @@ impl GuardState {
                 "mission_resume_active",
                 "Resume",
                 ButtonStyle::Success,
-                76,
+                84,
             );
             place_btn(
                 NODE_MISSION_ABANDON_ACTIVE,
                 "mission_abandon_active",
                 "Abandon",
                 ButtonStyle::Danger,
-                76,
+                86,
             );
         } else {
             let note = format!("Mission is {} (read-only)", m.state_label());

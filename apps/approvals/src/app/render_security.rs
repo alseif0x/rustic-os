@@ -529,16 +529,16 @@ impl GuardState {
                             ry,
                             22,
                             pal.text_primary,
-                            &clip_chars(&line, (card_w.saturating_sub(96) / 7).max(12) as usize),
+                            &clip_chars(&line, (card_w.saturating_sub(108) / 7).max(12) as usize),
                         );
                         sb.button(
                             NODE_REVOKE_BASE + idx as u64,
                             &format!("revoke_pid_{}", sub.pid),
                             "Revoke",
                             ButtonStyle::Danger,
-                            x + card_w.saturating_sub(74),
+                            x + card_w.saturating_sub(86),
                             ry + 1,
-                            62,
+                            74,
                             20,
                             pal,
                         );
