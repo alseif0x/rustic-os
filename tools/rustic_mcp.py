@@ -11,6 +11,7 @@ Uses Python 3 standard library modules only.
 """
 import argparse
 import errno
+import json
 import os
 import selectors
 import signal
@@ -20,6 +21,7 @@ import time
 
 DEFAULT_MCP_SOCKET = "/tmp/rusticos-mcp.sock"
 ENV_MCP_SOCKET = "RUSTIC_MCP_SOCKET"
+ENV_MCP_SCOPE = "RUSTIC_MCP_SCOPE"
 DEFAULT_CONNECT_TIMEOUT = 5.0
 MAX_FRAME_BYTES = 1024 * 1024
 
@@ -74,6 +76,15 @@ def build_parser():
         help="TCP host:port endpoint instead of a Unix domain socket",
     )
     parser.add_argument(
+        "--scope",
+        default=None,
+        help=(
+            f"Optional folder scope to inject into MCP initialize / server/discover "
+            f"`_meta[\"io.rusticos/requestedScope\"]` for automatic compositor Trusted System "
+            f"Prompt pairing (default: ${ENV_MCP_SCOPE})"
+        ),
+    )
+    parser.add_argument(
         "--connect-timeout",
         type=float,
         default=DEFAULT_CONNECT_TIMEOUT,
@@ -89,6 +100,44 @@ def resolve_target(args, environ=None):
         return ("tcp", parse_tcp_endpoint(args.tcp))
     sock_path = args.socket or env.get(ENV_MCP_SOCKET) or DEFAULT_MCP_SOCKET
     return ("unix", sock_path)
+
+
+def resolve_scope(args, environ=None):
+    """Resolve optional workspace pairing scope from CLI `--scope` or `$RUSTIC_MCP_SCOPE`."""
+    env = os.environ if environ is None else environ
+    raw = args.scope if getattr(args, "scope", None) is not None else env.get(ENV_MCP_SCOPE)
+    if raw is None:
+        return None
+    scope = raw.strip()
+    return scope or None
+
+
+def maybe_inject_initialize_scope(frame, scope):
+    """Inject `_meta["io.rusticos/requestedScope"]` into MCP `initialize` / `server/discover` frames."""
+    if not scope:
+        return frame
+    try:
+        obj = json.loads(frame.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return frame
+    if not isinstance(obj, dict) or obj.get("method") not in ("initialize", "server/discover"):
+        return frame
+    params = obj.get("params")
+    if params is None:
+        params = {}
+        obj["params"] = params
+    if not isinstance(params, dict):
+        return frame
+    if params.get("requestedScope"):
+        return frame
+    meta = params.get("_meta")
+    if meta is None:
+        meta = {}
+        params["_meta"] = meta
+    if not isinstance(meta, dict) or meta.get("io.rusticos/requestedScope"):
+        return frame
+    meta["io.rusticos/requestedScope"] = scope
+    return (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def connect_endpoint(kind, target, timeout=DEFAULT_CONNECT_TIMEOUT):
@@ -169,7 +218,7 @@ def _extract_framed_lines(buffer):
     return frames
 
 
-def bridge_streams(in_fd, out_fd, sock, *, stop_flag=None):
+def bridge_streams(in_fd, out_fd, sock, *, stop_flag=None, scope=None):
     """Full-duplex newline-delimited JSON-RPC bridge between `(in_fd, out_fd)` and `sock`.
 
     Cleanly half-closes the socket write side when `in_fd` reaches EOF so any in-flight
@@ -226,7 +275,9 @@ def bridge_streams(in_fd, out_fd, sock, *, stop_flag=None):
                         trailing = bytes(stdin_buf).rstrip(b"\r")
                         stdin_buf.clear()
                         if trailing.strip():
-                            pending_to_sock.extend(trailing + b"\n")
+                            pending_to_sock.extend(
+                                maybe_inject_initialize_scope(trailing + b"\n", scope)
+                            )
                         if not pending_to_sock:
                             try:
                                 sock.shutdown(socket.SHUT_WR)
@@ -237,7 +288,7 @@ def bridge_streams(in_fd, out_fd, sock, *, stop_flag=None):
                     if len(stdin_buf) > MAX_FRAME_BYTES:
                         raise ValueError("stdin JSON-RPC frame exceeded 1 MiB limit")
                     for frame in _extract_framed_lines(stdin_buf):
-                        pending_to_sock.extend(frame)
+                        pending_to_sock.extend(maybe_inject_initialize_scope(frame, scope))
                     if pending_to_sock and flush_to_sock() and not stdin_open:
                         try:
                             sock.shutdown(socket.SHUT_WR)
@@ -309,12 +360,14 @@ def main(argv=None):
         sys.stderr.write(f"{err}\n")
         return 2
 
+    scope = resolve_scope(args)
     try:
         return bridge_streams(
             sys.stdin.fileno(),
             sys.stdout.fileno(),
             sock,
             stop_flag=lambda: stopped,
+            scope=scope,
         )
     except (BrokenPipeError, ConnectionResetError):
         return 0

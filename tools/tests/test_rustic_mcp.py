@@ -183,6 +183,80 @@ class RusticMcpBridgeTests(unittest.TestCase):
             self.assertIn("unable to connect", stderr)
             self.assertIn("boot.py gui --agents", stderr)
 
+    def test_scope_flag_injects_requested_scope_into_initialize_only(self):
+        parser = rustic_mcp.build_parser()
+        self.assertIsNone(rustic_mcp.resolve_scope(parser.parse_args([]), environ={}))
+        self.assertEqual(
+            rustic_mcp.resolve_scope(
+                parser.parse_args([]), environ={"RUSTIC_MCP_SCOPE": "/work/tienda"}
+            ),
+            "/work/tienda",
+        )
+        self.assertEqual(
+            rustic_mcp.resolve_scope(
+                parser.parse_args(["--scope", "/work/app"]),
+                environ={"RUSTIC_MCP_SCOPE": "/work/tienda"},
+            ),
+            "/work/app",
+        )
+
+        init_frame = (
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "clientInfo": {"name": "claude-code", "version": "2.1"},
+                        "capabilities": {},
+                    },
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+        injected = rustic_mcp.maybe_inject_initialize_scope(init_frame, "/work/tienda")
+        parsed = json.loads(injected.decode("utf-8"))
+        self.assertEqual(
+            parsed["params"]["_meta"]["io.rusticos/requestedScope"], "/work/tienda"
+        )
+        # MCP 2026-07-28 `server/discover` (used by Claude Code 2.1+) preserves existing `_meta`
+        # keys while injecting `io.rusticos/requestedScope`.
+        discover_frame = (
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "server-discover-probe-1",
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientInfo": {
+                                "name": "claude-code",
+                                "version": "2.1.358",
+                            },
+                        }
+                    },
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+        injected_disc = rustic_mcp.maybe_inject_initialize_scope(discover_frame, "/work/tienda")
+        parsed_disc = json.loads(injected_disc.decode("utf-8"))
+        self.assertEqual(
+            parsed_disc["params"]["_meta"]["io.rusticos/requestedScope"], "/work/tienda"
+        )
+        self.assertEqual(
+            parsed_disc["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+            "claude-code",
+        )
+        # Non-handshake frames are passed through untouched.
+        ping_frame = b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+        self.assertEqual(
+            rustic_mcp.maybe_inject_initialize_scope(ping_frame, "/work/tienda"),
+            ping_frame,
+        )
+
 
 class BootGuiAgentsCliTests(unittest.TestCase):
     def test_boot_parser_supports_gui_agents_and_mcp_socket(self):

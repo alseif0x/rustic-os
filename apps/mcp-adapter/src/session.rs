@@ -58,6 +58,19 @@ struct PendingWait {
     last_response: CallResponse,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PairingReplyMode {
+    ExplicitPair,
+    Initialize(String),
+    ServerDiscover,
+}
+
+impl PairingReplyMode {
+    const fn is_handshake(&self) -> bool {
+        matches!(self, Self::Initialize(_) | Self::ServerDiscover)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingPairing {
     request_id: McpId,
@@ -68,7 +81,7 @@ struct PendingPairing {
     deadline_tick: u64,
     next_poll_tick: u64,
     poll_interval_ticks: u64,
-    initialize_version: Option<String>,
+    reply_mode: PairingReplyMode,
 }
 
 /// Event-driven MCP adapter session enforcing a single external agent, grant-filtered
@@ -188,8 +201,16 @@ impl McpSession {
                 id,
                 protocol_version,
                 client_name,
+                requested_scope,
                 ..
-            } => self.handle_server_discover(id, protocol_version, client_name),
+            } => self.handle_server_discover(
+                id,
+                protocol_version,
+                client_name,
+                requested_scope,
+                rbus,
+                now_tick,
+            ),
             McpRequest::Initialize {
                 id,
                 protocol_version,
@@ -275,7 +296,7 @@ impl McpSession {
                 idempotency_key: None,
                 confirmed: false,
             });
-            if pair.initialize_version.is_some() {
+            if pair.reply_mode.is_handshake() {
                 return vec![encode_jsonrpc_error(
                     &pair.request_id,
                     JSONRPC_INTERNAL_ERROR,
@@ -310,7 +331,17 @@ impl McpSession {
         id: McpId,
         protocol_version: Option<String>,
         client_name: Option<String>,
+        requested_scope: Option<String>,
+        rbus: &mut impl RBusBridge,
+        now_tick: u64,
     ) -> Vec<String> {
+        if self.pending_pairing.is_some() {
+            return vec![encode_jsonrpc_error(
+                &id,
+                JSONRPC_INVALID_REQUEST,
+                "a pairing request is already in progress",
+            )];
+        }
         if let Some(active) = self.active_client.as_ref()
             && let Some(ref incoming) = client_name
             && incoming != &active.name
@@ -321,9 +352,29 @@ impl McpSession {
                 "only one active external agent session is permitted at a time; disconnect the existing session first",
             )];
         }
+        let resolved_name = client_name.unwrap_or_else(|| String::from("external-mcp"));
+        if self.active_client.is_none()
+            && let Some(scope) = requested_scope
+        {
+            let mut exec = BridgeToolExecutor(rbus);
+            if let Ok(snap) = query_self_grants(&mut exec)
+                && snap.grants.is_empty()
+                && snap.compositor_available
+            {
+                return self.start_pairing(
+                    id,
+                    resolved_name,
+                    scope,
+                    None,
+                    PairingReplyMode::ServerDiscover,
+                    rbus,
+                    now_tick,
+                );
+            }
+        }
         if self.active_client.is_none() {
             self.discovered_client = Some(DiscoveredClient {
-                name: client_name.unwrap_or_else(|| String::from("external-mcp")),
+                name: resolved_name,
                 protocol_version: protocol_version.unwrap_or_else(|| String::from("2026-07-28")),
             });
         }
@@ -374,7 +425,7 @@ impl McpSession {
                     resolved_name,
                     scope,
                     None,
-                    Some(String::from(negotiated)),
+                    PairingReplyMode::Initialize(String::from(negotiated)),
                     rbus,
                     now_tick,
                 );
@@ -422,7 +473,15 @@ impl McpSession {
             .or_else(|| self.active_client.as_ref().map(|c| c.name.clone()))
             .or_else(|| self.discovered_client.as_ref().map(|d| d.name.clone()))
             .unwrap_or_else(|| String::from("external-mcp"));
-        self.start_pairing(id, resolved_name, scope, ttl_ms, None, rbus, now_tick)
+        self.start_pairing(
+            id,
+            resolved_name,
+            scope,
+            ttl_ms,
+            PairingReplyMode::ExplicitPair,
+            rbus,
+            now_tick,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,7 +491,7 @@ impl McpSession {
         client_name: String,
         scope: String,
         ttl_ms: Option<u64>,
-        initialize_version: Option<String>,
+        reply_mode: PairingReplyMode,
         rbus: &mut impl RBusBridge,
         now_tick: u64,
     ) -> Vec<String> {
@@ -508,7 +567,7 @@ impl McpSession {
             deadline_tick,
             next_poll_tick: now_tick.saturating_add(poll_interval_ticks),
             poll_interval_ticks,
-            initialize_version,
+            reply_mode,
         });
 
         // Do not block the event loop: future `poll_pending` ticks check `agent.pair_poll`
@@ -577,54 +636,70 @@ impl McpSession {
                 .unwrap_or("denied");
             if status == "approved" {
                 let session_id = resp.payload.get("session_id").and_then(Value::as_u64);
-                let version = pair
-                    .initialize_version
-                    .clone()
-                    .unwrap_or_else(|| String::from("2025-11-25"));
+                let version = match &pair.reply_mode {
+                    PairingReplyMode::Initialize(ver) => ver.clone(),
+                    PairingReplyMode::ServerDiscover => String::from("2026-07-28"),
+                    PairingReplyMode::ExplicitPair => String::from("2025-11-25"),
+                };
                 self.active_client = Some(ActiveClient {
                     name: pair.client_name.clone(),
-                    protocol_version: version.clone(),
+                    protocol_version: version,
                     session_id,
                     paired: true,
                 });
-                if let Some(init_ver) = pair.initialize_version {
-                    return Some(encode_initialize_result_for_version(
-                        &pair.request_id,
-                        Some(&init_ver),
-                        SERVER_NAME,
-                        SERVER_VERSION,
-                    ));
+                match pair.reply_mode {
+                    PairingReplyMode::Initialize(init_ver) => {
+                        return Some(encode_initialize_result_for_version(
+                            &pair.request_id,
+                            Some(&init_ver),
+                            SERVER_NAME,
+                            SERVER_VERSION,
+                        ));
+                    }
+                    PairingReplyMode::ServerDiscover => {
+                        return Some(encode_discover_result(
+                            &pair.request_id,
+                            SERVER_NAME,
+                            SERVER_VERSION,
+                            MCP_DEFAULT_INSTRUCTIONS,
+                            MCP_DEFAULT_DISCOVER_TTL_MS,
+                            MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+                        ));
+                    }
+                    PairingReplyMode::ExplicitPair => {
+                        return Some(encode_jsonrpc_result(
+                            &pair.request_id,
+                            JsonValue::Object(vec![
+                                (String::from("paired"), JsonValue::Bool(true)),
+                                (
+                                    String::from("status"),
+                                    JsonValue::Str(String::from("approved")),
+                                ),
+                                (
+                                    String::from("client_name"),
+                                    JsonValue::Str(pair.client_name),
+                                ),
+                                (
+                                    String::from("pairing_code"),
+                                    JsonValue::Str(pair.pairing_code),
+                                ),
+                                (String::from("scope"), JsonValue::Str(pair.scope)),
+                                (
+                                    String::from("session_id"),
+                                    session_id
+                                        .map_or(JsonValue::Null, |s| JsonValue::Int(s as i64)),
+                                ),
+                                (
+                                    String::from("warning"),
+                                    JsonValue::Str(String::from(MANDATORY_EXTERNAL_EGRESS_WARNING)),
+                                ),
+                                (String::from("details"), value_to_json(&resp.payload)),
+                            ]),
+                        ));
+                    }
                 }
-                return Some(encode_jsonrpc_result(
-                    &pair.request_id,
-                    JsonValue::Object(vec![
-                        (String::from("paired"), JsonValue::Bool(true)),
-                        (
-                            String::from("status"),
-                            JsonValue::Str(String::from("approved")),
-                        ),
-                        (
-                            String::from("client_name"),
-                            JsonValue::Str(pair.client_name),
-                        ),
-                        (
-                            String::from("pairing_code"),
-                            JsonValue::Str(pair.pairing_code),
-                        ),
-                        (String::from("scope"), JsonValue::Str(pair.scope)),
-                        (
-                            String::from("session_id"),
-                            session_id.map_or(JsonValue::Null, |s| JsonValue::Int(s as i64)),
-                        ),
-                        (
-                            String::from("warning"),
-                            JsonValue::Str(String::from(MANDATORY_EXTERNAL_EGRESS_WARNING)),
-                        ),
-                        (String::from("details"), value_to_json(&resp.payload)),
-                    ]),
-                ));
             }
-            if pair.initialize_version.is_some() {
+            if pair.reply_mode.is_handshake() {
                 return Some(encode_jsonrpc_error(
                     &pair.request_id,
                     JSONRPC_INVALID_REQUEST,
@@ -660,7 +735,7 @@ impl McpSession {
                 idempotency_key: None,
                 confirmed: false,
             });
-            if pair.initialize_version.is_some() {
+            if pair.reply_mode.is_handshake() {
                 return Some(encode_jsonrpc_error(
                     &pair.request_id,
                     JSONRPC_INTERNAL_ERROR,

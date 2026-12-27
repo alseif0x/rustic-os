@@ -12,7 +12,7 @@ See [ADR-0007](architecture/ADR-0007-agent-system.md) for the architectural desi
 
 ### Interactive Agent Demo (`demo agents`)
 
-Launches a persistent **512 MiB** `RusticFS` desktop pre-seeded with `/work/tienda` (`cart.js`, `test.js`, `test_cart.wasm`, `README.md`), `/vault/secret.txt`, and `/etc/agents/policy`, and exposes the host MCP Unix socket (`/tmp/rusticos-mcp.sock` by default):
+Launches a persistent **512 MiB** `RusticFS` desktop pre-seeded with `/work/tienda` (`cart.js`, `test.js`, `test_cart.wasm`, `README.md`), `/apps/qjs.elf` (QuickJS isolated JS engine), `/vault/secret.txt`, and `/etc/agents/policy`, and exposes the host MCP Unix socket (`/tmp/rusticos-mcp.sock` by default):
 
 ```sh
 python3 tools/boot.py demo agents
@@ -24,9 +24,9 @@ Custom disk or socket paths:
 python3 tools/boot.py demo agents --disk ./my-agents.img --mcp-socket /tmp/my-rustic.sock
 ```
 
-### Offline Scripted 11-Step Demo (`demo agents --scripted`)
+### Offline Scripted 12-Step Demo (`demo agents --scripted`)
 
-Runs the entire 11-step demo—including hardware-confirmed pairing, isolated WASI test execution, concurrent edit conflict rebase, an actual VM reboot on the persistent disk, atomic merge, targeted `mission undo`, and `audit verify`—100% offline in QEMU:
+Runs the entire 12-step demo—including hardware-confirmed pairing, isolated WASI and QuickJS (`js`) test execution, concurrent edit conflict rebase, an actual VM reboot on the persistent disk, atomic merge, targeted `mission undo`, abrupt VM power-cut (`SIGKILL`) crash recovery with `rustic-mkfs fsck` and atomic SHA oracle, and `audit verify`—100% offline in QEMU:
 
 ```sh
 python3 tools/boot.py demo agents --scripted
@@ -47,24 +47,24 @@ python3 tools/boot.py gui --agents --disk ./rustic-agents.img --mcp-socket /tmp/
 > [!WARNING]
 > **External Provider Privacy Warning:** Files read by an external agent are sent to its external provider (Anthropic/OpenAI). RusticOS only controls actions inside RusticOS—keep secrets inside `/vault` (always denied to agents) and grant only the narrowest workspace folder needed (for example `/work/tienda`, never `/`).
 
-RusticOS ships a stdlib-only stdio-to-Unix-socket MCP bridge at [`tools/rustic_mcp.py`](../tools/rustic_mcp.py). It supports both standard MCP `initialize` (`2025-11-25` / `2024-11-05`) and `2026-07-28` `server/discover`.
+RusticOS ships a stdlib-only stdio-to-Unix-socket MCP bridge at [`tools/rustic_mcp.py`](../tools/rustic_mcp.py). It supports standard MCP `initialize` (`2025-11-25` / `2024-11-05`), `2026-07-28` `server/discover`, and `--scope <dir>` (or `$RUSTIC_MCP_SCOPE`), which injects `_meta["io.rusticos/requestedScope"]` into both `initialize` and `server/discover` frames so standard MCP clients (Codex CLI and Claude Code) automatically trigger the compositor **Trusted System Prompt** pairing dialog on connect.
 
 ### Claude Code
 
-Register RusticOS as a stdio MCP server pointing at the running VM's socket:
+Register RusticOS as a stdio MCP server pointing at the running VM's socket and desired workspace scope:
 
 ```sh
-claude mcp add --transport stdio rusticos -- python3 /path/to/rustic-os/tools/rustic_mcp.py --socket /tmp/rusticos-mcp.sock
+claude mcp add --transport stdio rusticos -- python3 /path/to/rustic-os/tools/rustic_mcp.py --socket /tmp/rusticos-mcp.sock --scope /work/tienda
 ```
 
-Restrict Claude Code to the specific folder you intend to delegate when pairing (for example `/work/tienda`) and verify the 6-character pairing code shown in the compositor **Trusted System Prompt** before pressing **Pair & Allow** (after the 800 ms arming delay).
+Restrict Claude Code to the specific folder you intend to delegate (for example `/work/tienda`) and verify the 6-character pairing code shown in the compositor **Trusted System Prompt** before pressing **Pair & Allow** (after the 800 ms arming delay).
 
 ### Codex CLI
 
 Register RusticOS with Codex CLI:
 
 ```sh
-codex mcp add rusticos -- python3 /path/to/rustic-os/tools/rustic_mcp.py --socket /tmp/rusticos-mcp.sock
+codex mcp add rusticos -- python3 /path/to/rustic-os/tools/rustic_mcp.py --socket /tmp/rusticos-mcp.sock --scope /work/tienda
 ```
 
 Or add an explicit entry to `~/.codex/config.toml`:
@@ -72,8 +72,10 @@ Or add an explicit entry to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.rusticos]
 command = "python3"
-args = ["/path/to/rustic-os/tools/rustic_mcp.py", "--socket", "/tmp/rusticos-mcp.sock"]
+args = ["/path/to/rustic-os/tools/rustic_mcp.py", "--socket", "/tmp/rusticos-mcp.sock", "--scope", "/work/tienda"]
 ```
+
+See [Phase 5 Real External Agent Session Evidence](evidence/phase5-real-agent-sessions.md) for live UEFI QEMU verification traces with external MCP CLIs.
 
 ### Canonical 20-Tool Catalog & Dynamic Filtering
 
@@ -213,21 +215,23 @@ Whenever an external client initiates pairing, the compositor displays a modal *
 A dedicated `agents` CI job in [`.github/workflows/check.yml`](../.github/workflows/check.yml) runs two full live `-smp 2` UEFI QEMU verification suites on every PR and push to `main`:
 
 ```sh
-# 11-step end-to-end demo & reboot persistence (artifacts/boot/agent/agent-evidence.json)
+# 12-step end-to-end demo, QuickJS run, reboot persistence & abrupt SIGKILL power-cut crash recovery
 python3 tools/boot.py run --mode agent --timeout 180
 
-# 19-attack live adversarial redteam suite (artifacts/boot/agent-redteam/redteam-evidence.json)
+# 20-attack live adversarial redteam suite (artifacts/boot/agent-redteam/redteam-evidence.json)
 python3 tools/boot.py run --mode agent-redteam --timeout 180
 ```
 
-The `agent-redteam` suite verifies live blocking of all 16 attack classes: forged `confirmed: true` (MCP & direct RBus), unprivileged `ui.action` on admin windows, Trusted System Prompt spoofing/visibility/capture, symlink escape to `/vault` & `/etc`, cross-scope rename/hardlink escape, path traversal, direct `/vault` reads, unapproved agent egress (despite global allowlist), wrong-host credential exfiltration & raw keyring reads, revoked/stopped session replay, stale `Stat.generation` overwrites, double-approve & single-use replay, modified payloads against approved tickets, cross-session mission/run hijack, raw internal admin MCP tool calls, and hostile isolated runs (timeout kill, 256 KiB output cap + flood kill, sandbox escape, and staged stop waiting for run termination).
+The `agent-redteam` suite verifies live blocking of all 20 adversarial checks across every threat boundary: forged `confirmed: true` (MCP & direct RBus), unprivileged `ui.action` on admin windows, Trusted System Prompt spoofing/visibility/capture plus Attack 20 unprivileged Ring-3 window impersonation while a real Trusted System Prompt is active, symlink escape to `/vault` & `/etc`, cross-scope rename/hardlink escape, path traversal, direct `/vault` reads, Rule 3 live workspace write rejection (`for_mission` rejected on live writes), scoped agent egress (method/IP pinning and expiry), wrong-host credential exfiltration & raw keyring reads, revoked/stopped session replay, stale `Stat.generation` overwrites, double-approve & single-use replay, modified payloads against approved tickets, Attack 19c post-approval ELF swap rejection, cross-session mission/run hijack, raw internal admin MCP tool calls, and hostile isolated runs (timeout kill, 256 KiB output cap + flood kill, sandbox escape, and staged stop waiting for run termination).
 
 ---
 
-## 7. Honest Bare-Metal Prerequisites (Outside QEMU Scope)
+## 7. Bare-Metal Hardware Security Hardening
 
-The Agent System guarantees above are verified end-to-end in live `-smp 2` UEFI QEMU/OVMF. Before deploying RusticOS with agents on physical bare-metal hardware or untrusted LANs, note three prerequisites that remain outside QEMU CI scope:
+In addition to Agent System enforcement, RusticOS implements and tests all three bare-metal security prerequisites (`PR #238`):
 
-1. **Lock default empty-password admin login:** Run `passwd user <strong-passphrase>` (and enable session lock) before connecting physical hardware to shared networks; default interactive images ship without a pre-set user password for convenient local QEMU bring-up.
-2. **Rotate development Ed25519 package signing keys:** Built-in CI fixtures use deterministic test Ed25519 seeds; production deployments must generate offline signing keys and provision `/etc/pkg/trusted.pub` explicitly.
-3. **AMD-Vi IOMMU enforcement:** Intel VT-d multi-DRHD per-driver DMA isolation is active, whereas AMD-Vi currently implements ACPI `IVRS` discovery/parsing without full hardware page-table enforcement on physical AMD platforms.
+1. **Hardened shadow authentication & hardware CSPRNG salts:** Empty or whitespace passwords are rejected (`empty_password_denied`), unconfigured `/etc/shadow.cfg` fails closed (`shadow_not_configured` and `resolve_user_role` defaults to `Standard`), per-user 32-byte salts are generated from `rustic_sdk::runtime::getrandom` (CPUID-gated `RDSEED`/`RDRAND` mixed with `RDTSC` and monotonic clock through SHA-256), `login-gui` enters mandatory Initial Admin Setup when no shadow file is configured, and `install-gui` / `installer` require a non-empty user password.
+2. **No hardcoded development Ed25519 signing keys in production:** `rbus-broker`'s `pkg.*` service rejects published test/development Ed25519 public keys (`dev_signing_key_rejected`) unless an explicit test image opts in via `/etc/pkg/allow-dev-keys`. Use `rustic-mkfs pkg-keygen --seed-out <seed> --pubkey-out <pub>` to generate `0o600` offline production keys from OS CSPRNG; host packaging and OTA tools generate ephemeral CSPRNG keys by default instead of deterministic seeds.
+3. **Real hardware Intel VT-d & AMD-Vi (IOMMUv2) DMA isolation:** Both Intel VT-d (`kernel/src/arch/x86_64/vtd.rs`) and AMD-Vi (`kernel/src/acpi/ivrs.rs`, `kernel/src/arch/x86_64/amd_vi.rs`) enforce strict default-deny DMA translation with per-driver isolated I/O page tables (`mode=hardware` in CI verifies both `-device intel-iommu` and `-device amd-iommu` live in UEFI QEMU Q35).
+
+**Remaining physical-hardware verification outside QEMU CI:** UEFI/ACPI bring-up on physical OEM motherboards, physical UEFI Secure Boot key enrollment, and discrete motherboard TPM 2.0 attestation require physical target hardware beyond QEMU/OVMF emulation.
