@@ -203,7 +203,7 @@ pub(super) fn dock_launcher_id_to_index(id: &str) -> Option<usize> {
         "notes" | "editor" => Some(3),
         "store" => Some(4),
         "ai" | "copilot" => Some(5),
-        "guard" | "shield" | "approvals" => Some(6),
+        "guard" | "shield" | "approvals" | "agents" => Some(6),
         "settings" => Some(7),
         _ => None,
     }

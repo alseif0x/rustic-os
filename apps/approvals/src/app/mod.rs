@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure `#![no_std]` state machine and semantic scene renderer for the graphical
-//! Agent Guard control panel (`/bin/approvals.elf`).
+//! Pure `#![no_std]` state machine and Aurora Forge v5 scene renderer for the
+//! graphical **Agents** app (`/bin/approvals.elf`).
 //!
-//! Modular layout (M61):
-//! - `mod.rs`: public config/report types, IPC event loop, and UI scene helpers
-//! - `state.rs`: live RBus polling & administrative actions (approvals, missions, audit, firewall)
-//! - `diff.rs`: side-by-side visual diff model, `mission.diff` parser, and split-pane renderer
-//! - `render.rs`: 4-tab UI layout (`Approvals`, `Missions`, `Audit/Grants`, `Firewall`)
-//! - `tests.rs`: unit tests covering approvals, missions, side-by-side diff, audit, and firewall
+//! Modular layout (PR 13 / Phase F6a):
+//! - `mod.rs`: public config/report types, node IDs, IPC event loop, and `InputOrigin` gate
+//! - `model.rs`: pure data structs and payload parsers (sessions, missions, runs, approvals, audit)
+//! - `state.rs`: live RBus polling, selection tracking, and scroll navigation
+//! - `actions.rs`: privileged administrative RBus actions (sessions, missions, runs, approvals, audit)
+//! - `diff.rs`: full scrollable side-by-side diff model and renderer
+//! - `render.rs`: root layout, Agents & Missions sidebar rail, 4-tab top header, and text helpers
+//! - `render_work.rs`: `Changes` and `Runs` tab renderers
+//! - `render_security.rs`: `Permissions` and `History` tab renderers
+//! - `tests.rs`: unit tests covering all 4 tabs, Dark/Light themes, scrolling, and `InputOrigin`
 
+mod actions;
 mod diff;
+mod model;
 mod render;
+mod render_security;
+mod render_work;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -24,49 +32,100 @@ use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::parse_event_origin;
 use rustic_ui::{Rect, WindowChrome};
 
-use self::state::{GuardState, GuardTab};
+use self::model::{AgentsTab, PermSubview};
+use self::state::{FEEDBACK_PRESETS, GuardState};
 
-pub(super) const DEFAULT_WIN_X: u64 = 140;
-pub(super) const DEFAULT_WIN_Y: u64 = 56;
-pub(super) const DEFAULT_WIN_W: u64 = 740;
-pub(super) const DEFAULT_WIN_H: u64 = 470;
+pub(super) const DEFAULT_WIN_X: u64 = 96;
+pub(super) const DEFAULT_WIN_Y: u64 = 48;
+pub(super) const DEFAULT_WIN_W: u64 = 860;
+pub(super) const DEFAULT_WIN_H: u64 = 540;
 
+// Top navigation & global controls
 pub(super) const NODE_REFRESH: u64 = 1;
-pub(super) const NODE_TAB_APPROVALS: u64 = 2;
-pub(super) const NODE_TAB_AUDIT: u64 = 3;
-pub(super) const NODE_TAB_FIREWALL: u64 = 4;
-pub(super) const NODE_TAB_MISSIONS: u64 = 5;
-pub(super) const NODE_DIFF_PREV_FILE: u64 = 6;
-pub(super) const NODE_DIFF_NEXT_FILE: u64 = 7;
-pub(super) const NODE_APPROVAL_PREV: u64 = 8;
-pub(super) const NODE_APPROVAL_NEXT: u64 = 9;
+pub(super) const NODE_TAB_CHANGES: u64 = 2;
+pub(super) const NODE_TAB_RUNS: u64 = 3;
+pub(super) const NODE_TAB_PERMISSIONS: u64 = 4;
+pub(super) const NODE_TAB_HISTORY: u64 = 5;
+
+// Semantic summary labels
 pub(super) const NODE_DIFF_LABEL: u64 = 50;
 pub(super) const NODE_STATUS_LABEL: u64 = 51;
 pub(super) const NODE_DIFF_VIEW_LABEL: u64 = 52;
-pub(super) const NODE_APPROVE_BASE: u64 = 100;
-pub(super) const NODE_DENY_BASE: u64 = 200;
-pub(super) const NODE_DIFF_BASE: u64 = 300;
-pub(super) const NODE_ROLLBACK_BASE: u64 = 400;
-pub(super) const NODE_BR_DIFF_BASE: u64 = 500;
-pub(super) const NODE_BR_MERGE_BASE: u64 = 600;
-pub(super) const NODE_BR_DISCARD_BASE: u64 = 700;
-pub(super) const NODE_REVOKE_BASE: u64 = 800;
-pub(super) const NODE_FW_ALLOW_BASE: u64 = 900;
-pub(super) const NODE_FW_DENY_BASE: u64 = 950;
-pub(super) const NODE_MISSION_DIFF_BASE: u64 = 1000;
-pub(super) const NODE_MISSION_MERGE_BASE: u64 = 1050;
-pub(super) const NODE_MISSION_ROLLBACK_BASE: u64 = 1100;
-pub(super) const NODE_DIFF_MERGE_ACTIVE: u64 = 1150;
-pub(super) const NODE_DIFF_ROLLBACK_ACTIVE: u64 = 1151;
-pub(super) const NODE_TICKET_LABEL_BASE: u64 = 1200;
+pub(super) const NODE_AUDIT_VERIFY_LABEL: u64 = 53;
+pub(super) const NODE_SESSION_STAGE_LABEL: u64 = 54;
 
-pub(super) const MAX_VISIBLE_ROWS: usize = 3;
-pub(super) const MAX_VISIBLE_BRANCHES: usize = 3;
+// Left rail: Agent Sessions & Missions
+pub(super) const NODE_SESSION_PREV: u64 = 60;
+pub(super) const NODE_SESSION_NEXT: u64 = 61;
+pub(super) const NODE_SESSION_PAUSE: u64 = 62;
+pub(super) const NODE_SESSION_STOP: u64 = 63;
+pub(super) const NODE_MISSION_PREV: u64 = 64;
+pub(super) const NODE_MISSION_NEXT: u64 = 65;
+pub(super) const NODE_SESSION_SELECT_BASE: u64 = 100;
+pub(super) const NODE_MISSION_SELECT_BASE: u64 = 120;
+
+// Changes tab controls
+pub(super) const NODE_MISSION_MERGE_ACTIVE: u64 = 200;
+pub(super) const NODE_MISSION_REQUEST_CHANGES: u64 = 201;
+pub(super) const NODE_MISSION_REFRESH_ACTIVE: u64 = 202;
+pub(super) const NODE_MISSION_UNDO_ACTIVE: u64 = 203;
+pub(super) const NODE_MISSION_ABANDON_ACTIVE: u64 = 204;
+pub(super) const NODE_MISSION_RESUME_ACTIVE: u64 = 205;
+pub(super) const NODE_MISSION_SEND_CHANGES: u64 = 206;
+pub(super) const NODE_FEEDBACK_CANCEL: u64 = 207;
+pub(super) const NODE_FEEDBACK_INPUT: u64 = 208;
+pub(super) const NODE_FEEDBACK_PRESET_BASE: u64 = 210;
+pub(super) const NODE_DIFF_PREV_FILE: u64 = 220;
+pub(super) const NODE_DIFF_NEXT_FILE: u64 = 221;
+pub(super) const NODE_DIFF_SCROLL_UP: u64 = 222;
+pub(super) const NODE_DIFF_SCROLL_DOWN: u64 = 223;
+pub(super) const NODE_DIFF_PAGE_UP: u64 = 224;
+pub(super) const NODE_DIFF_PAGE_DOWN: u64 = 225;
+
+// Runs tab controls
+pub(super) const NODE_RUN_FILTER_TOGGLE: u64 = 300;
+pub(super) const NODE_RUN_PREV: u64 = 301;
+pub(super) const NODE_RUN_NEXT: u64 = 302;
+pub(super) const NODE_RUN_CANCEL_ACTIVE: u64 = 303;
+pub(super) const NODE_RUN_OUT_UP: u64 = 304;
+pub(super) const NODE_RUN_OUT_DOWN: u64 = 305;
+pub(super) const NODE_RUN_OUT_PGUP: u64 = 306;
+pub(super) const NODE_RUN_OUT_PGDN: u64 = 307;
+pub(super) const NODE_RUN_SELECT_BASE: u64 = 320;
+pub(super) const NODE_RUN_CANCEL_BASE: u64 = 340;
+
+// Permissions tab controls
+pub(super) const NODE_APPROVAL_PREV: u64 = 400;
+pub(super) const NODE_APPROVAL_NEXT: u64 = 401;
+pub(super) const NODE_APPROVAL_APPROVE_ONCE: u64 = 402;
+pub(super) const NODE_APPROVAL_APPROVE_MISSION: u64 = 403;
+pub(super) const NODE_APPROVAL_DENY: u64 = 404;
+pub(super) const NODE_PERM_SUB_GRANTS: u64 = 410;
+pub(super) const NODE_PERM_SUB_POLICY: u64 = 411;
+pub(super) const NODE_PERM_SUB_FIREWALL: u64 = 412;
+pub(super) const NODE_POLICY_RELOAD: u64 = 413;
+pub(super) const NODE_APPROVAL_SELECT_BASE: u64 = 420;
+pub(super) const NODE_APPROVE_BASE: u64 = 440;
+pub(super) const NODE_DENY_BASE: u64 = 460;
+pub(super) const NODE_REVOKE_BASE: u64 = 500;
+pub(super) const NODE_FW_ALLOW_BASE: u64 = 520;
+pub(super) const NODE_FW_DENY_BASE: u64 = 540;
+
+// History tab controls
+pub(super) const NODE_AUDIT_VERIFY: u64 = 600;
+pub(super) const NODE_HISTORY_UNDO_BASE: u64 = 620;
+pub(super) const NODE_DIFF_BASE: u64 = 640;
+pub(super) const NODE_ROLLBACK_BASE: u64 = 660;
+
+pub(super) const MAX_SIDEBAR_SESSIONS: usize = 4;
+pub(super) const MAX_SIDEBAR_MISSIONS: usize = 5;
+pub(super) const MAX_VISIBLE_RUNS: usize = 5;
+pub(super) const MAX_VISIBLE_APPROVALS: usize = 3;
+pub(super) const MAX_VISIBLE_SUBJECTS: usize = 5;
+pub(super) const MAX_VISIBLE_FW: usize = 5;
+pub(super) const MAX_HISTORY_MISSIONS: usize = 4;
 pub(super) const MAX_VISIBLE_SNAPS: usize = 3;
-pub(super) const MAX_VISIBLE_MISSIONS: usize = 3;
-pub(super) const MAX_VISIBLE_SUBJECTS: usize = 4;
-pub(super) const MAX_VISIBLE_AUDIT: usize = 7;
-pub(super) const MAX_VISIBLE_FW: usize = 8;
+pub(super) const MAX_VISIBLE_AUDIT: usize = 8;
 
 /// Abstract `RBus` backend consumed by [`execute`].
 pub trait GuardBus {
@@ -145,7 +204,7 @@ impl GuardFailure {
     }
 }
 
-/// Runs the Agent Guard GUI event loop over `bus`.
+/// Runs the Aurora Forge **Agents** GUI event loop over `bus`.
 pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardReport, GuardFailure> {
     let win_rect = Rect::new(
         i32::try_from(config.win_x).unwrap_or(0),
@@ -158,10 +217,7 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
     let open_req = ui_req(
         "open",
         vec![
-            (
-                String::from("title"),
-                Value::Str(String::from("Agent Guard")),
-            ),
+            (String::from("title"), Value::Str(String::from("Agents"))),
             (String::from("x"), Value::U64(config.win_x)),
             (String::from("y"), Value::U64(config.win_y)),
             (String::from("w"), Value::U64(config.win_w)),
@@ -221,28 +277,11 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             .unwrap_or(false);
         if !has_event {
             idle_polls += 1;
-            if idle_polls.is_multiple_of(15) {
-                let prev_items = state.items.clone();
-                let prev_missions = state.missions.clone();
-                let prev_orphans = state.orphans;
-                let prev_snaps = state.snapshots.clone();
-                let prev_subjects = state.subjects.clone();
-                let prev_audit = state.audit_rows.clone();
-                let prev_fw = state.fw_rows.clone();
-                let theme_changed = state.sync_theme(bus);
-                state.refresh(bus);
-                if (theme_changed
-                    || state.items != prev_items
-                    || state.missions != prev_missions
-                    || state.orphans != prev_orphans
-                    || state.snapshots != prev_snaps
-                    || state.subjects != prev_subjects
-                    || state.audit_rows != prev_audit
-                    || state.fw_rows != prev_fw)
-                    && push_scene(window_id, &state, bus).is_err()
-                {
-                    break;
-                }
+            if idle_polls.is_multiple_of(15)
+                && refresh_on_idle(&mut state, bus)
+                && push_scene(window_id, &state, bus).is_err()
+            {
+                break;
             }
             bus.sleep_briefly();
             continue;
@@ -278,11 +317,46 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 {
                     state.client_w = nw.max(320);
                     state.client_h = nh.max(240);
+                    let vis = state.estimated_diff_visible_rows();
+                    if let Some(ref mut d) = state.active_diff {
+                        d.clamp_scroll(vis);
+                    }
                     let _ = push_scene(window_id, &state, bus);
                 }
             }
             "click" => {
                 handle_click(&mut state, node_id, allow_decision_click, bus);
+                let _ = push_scene(window_id, &state, bus);
+            }
+            "focus" => {
+                state.feedback_focused = node_id == NODE_FEEDBACK_INPUT;
+                let _ = push_scene(window_id, &state, bus);
+            }
+            "set_value" if node_id == NODE_FEEDBACK_INPUT => {
+                state.feedback_note = String::from(arg);
+                state.feedback_focused = true;
+                let _ = push_scene(window_id, &state, bus);
+            }
+            "submit" if node_id == NODE_FEEDBACK_INPUT => {
+                if !allow_decision_click {
+                    state.status_line =
+                        String::from("Rejected non-hardware synthetic click on decision control");
+                } else if let Some(mid) = state.selected_mission_id {
+                    let note = if !arg.trim().is_empty() {
+                        String::from(arg.trim())
+                    } else {
+                        state.feedback_note.clone()
+                    };
+                    state.request_changes_mission(mid, &note, bus);
+                }
+                let _ = push_scene(window_id, &state, bus);
+            }
+            "scroll" => {
+                handle_scroll(&mut state, arg);
+                let _ = push_scene(window_id, &state, bus);
+            }
+            "key" => {
+                handle_key(&mut state, arg, allow_decision_click, bus);
                 let _ = push_scene(window_id, &state, bus);
             }
             _ => {}
@@ -296,22 +370,140 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
     })
 }
 
-fn is_privileged_decision_node(node_id: u64) -> bool {
-    node_id == NODE_DIFF_MERGE_ACTIVE
-        || node_id == NODE_DIFF_ROLLBACK_ACTIVE
-        || (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id)
-        || (NODE_DENY_BASE..NODE_DENY_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id)
-        || (NODE_ROLLBACK_BASE..NODE_ROLLBACK_BASE + MAX_VISIBLE_SNAPS as u64).contains(&node_id)
-        || (NODE_BR_MERGE_BASE..NODE_BR_MERGE_BASE + MAX_VISIBLE_BRANCHES as u64).contains(&node_id)
-        || (NODE_BR_DISCARD_BASE..NODE_BR_DISCARD_BASE + MAX_VISIBLE_BRANCHES as u64)
-            .contains(&node_id)
+fn refresh_on_idle(state: &mut GuardState, bus: &mut impl GuardBus) -> bool {
+    let prev_sessions = state.sessions.clone();
+    let prev_items = state.items.clone();
+    let prev_missions = state.missions.clone();
+    let prev_orphans = state.orphans.clone();
+    let prev_runs = state.runs.clone();
+    let prev_policy = state.policy_status.clone();
+    let prev_snaps = state.snapshots.clone();
+    let prev_subjects = state.subjects.clone();
+    let prev_audit = state.audit_rows.clone();
+    let prev_fw = state.fw_rows.clone();
+    let theme_changed = state.sync_theme(bus);
+    state.refresh(bus);
+    theme_changed
+        || state.sessions != prev_sessions
+        || state.items != prev_items
+        || state.missions != prev_missions
+        || state.orphans != prev_orphans
+        || state.runs != prev_runs
+        || state.policy_status != prev_policy
+        || state.snapshots != prev_snaps
+        || state.subjects != prev_subjects
+        || state.audit_rows != prev_audit
+        || state.fw_rows != prev_fw
+}
+
+/// Returns `true` for every security-sensitive decision control that MUST verify
+/// hardware input origin (rejecting non-admin `InputOrigin::Synthetic` clicks).
+pub(super) fn is_privileged_decision_node(node_id: u64) -> bool {
+    matches!(
+        node_id,
+        NODE_SESSION_PAUSE
+            | NODE_SESSION_STOP
+            | NODE_MISSION_MERGE_ACTIVE
+            | NODE_MISSION_REQUEST_CHANGES
+            | NODE_MISSION_REFRESH_ACTIVE
+            | NODE_MISSION_UNDO_ACTIVE
+            | NODE_MISSION_ABANDON_ACTIVE
+            | NODE_MISSION_RESUME_ACTIVE
+            | NODE_MISSION_SEND_CHANGES
+            | NODE_RUN_CANCEL_ACTIVE
+            | NODE_APPROVAL_APPROVE_ONCE
+            | NODE_APPROVAL_APPROVE_MISSION
+            | NODE_APPROVAL_DENY
+            | NODE_POLICY_RELOAD
+    ) || (NODE_RUN_CANCEL_BASE..NODE_RUN_CANCEL_BASE + MAX_VISIBLE_RUNS as u64).contains(&node_id)
+        || (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_APPROVALS as u64).contains(&node_id)
+        || (NODE_DENY_BASE..NODE_DENY_BASE + MAX_VISIBLE_APPROVALS as u64).contains(&node_id)
         || (NODE_REVOKE_BASE..NODE_REVOKE_BASE + MAX_VISIBLE_SUBJECTS as u64).contains(&node_id)
         || (NODE_FW_ALLOW_BASE..NODE_FW_ALLOW_BASE + MAX_VISIBLE_FW as u64).contains(&node_id)
         || (NODE_FW_DENY_BASE..NODE_FW_DENY_BASE + MAX_VISIBLE_FW as u64).contains(&node_id)
-        || (NODE_MISSION_MERGE_BASE..NODE_MISSION_MERGE_BASE + MAX_VISIBLE_MISSIONS as u64)
+        || (NODE_HISTORY_UNDO_BASE..NODE_HISTORY_UNDO_BASE + MAX_HISTORY_MISSIONS as u64)
             .contains(&node_id)
-        || (NODE_MISSION_ROLLBACK_BASE..NODE_MISSION_ROLLBACK_BASE + MAX_VISIBLE_MISSIONS as u64)
-            .contains(&node_id)
+        || (NODE_ROLLBACK_BASE..NODE_ROLLBACK_BASE + MAX_VISIBLE_SNAPS as u64).contains(&node_id)
+}
+
+fn handle_scroll(state: &mut GuardState, arg: &str) {
+    let Ok(delta) = arg.trim().parse::<i32>() else {
+        return;
+    };
+    if delta == 0 {
+        return;
+    }
+    // Positive wheel delta scrolls up (smaller offset); negative scrolls down (larger offset).
+    let step: isize = if delta > 0 { -3 } else { 3 };
+    match state.tab {
+        AgentsTab::Changes => state.scroll_diff(step),
+        AgentsTab::Runs => state.scroll_run_output(step),
+        AgentsTab::Permissions | AgentsTab::History => {}
+    }
+}
+
+fn handle_key(
+    state: &mut GuardState,
+    arg: &str,
+    allow_decision_click: bool,
+    bus: &mut impl GuardBus,
+) {
+    if state.request_changes_open && state.feedback_focused {
+        match arg {
+            "Escape" => {
+                state.request_changes_open = false;
+                state.feedback_focused = false;
+            }
+            "Backspace" => {
+                state.feedback_note.pop();
+            }
+            "Enter" => {
+                if !allow_decision_click {
+                    state.status_line =
+                        String::from("Rejected non-hardware synthetic click on decision control");
+                } else if let Some(mid) = state.selected_mission_id {
+                    let note = state.feedback_note.clone();
+                    state.request_changes_mission(mid, &note, bus);
+                }
+            }
+            ch if ch.chars().count() == 1 => {
+                if let Some(c) = ch.chars().next()
+                    && !c.is_control()
+                    && state.feedback_note.len() < 160
+                {
+                    state.feedback_note.push(c);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match state.tab {
+        AgentsTab::Changes => {
+            let page = (state.estimated_diff_visible_rows() as isize).max(4);
+            match arg {
+                "Up" => state.scroll_diff(-1),
+                "Down" => state.scroll_diff(1),
+                "PageUp" => state.scroll_diff(-page),
+                "PageDown" => state.scroll_diff(page),
+                "Home" => state.scroll_diff_home(),
+                "End" => state.scroll_diff_end(),
+                _ => {}
+            }
+        }
+        AgentsTab::Runs => {
+            let page = (state.estimated_run_output_visible_lines() as isize).max(4);
+            match arg {
+                "Up" => state.scroll_run_output(-1),
+                "Down" => state.scroll_run_output(1),
+                "PageUp" => state.scroll_run_output(-page),
+                "PageDown" => state.scroll_run_output(page),
+                _ => {}
+            }
+        }
+        AgentsTab::Permissions | AgentsTab::History => {}
+    }
 }
 
 fn handle_click(
@@ -325,67 +517,242 @@ fn handle_click(
             String::from("Rejected non-hardware synthetic click on decision control");
         return;
     }
-    if node_id == NODE_TAB_APPROVALS {
-        state.tab = GuardTab::Approvals;
-        state.refresh(bus);
-    } else if node_id == NODE_TAB_MISSIONS {
-        state.tab = GuardTab::Missions;
-        state.refresh(bus);
-    } else if node_id == NODE_TAB_AUDIT {
-        state.tab = GuardTab::Audit;
-        state.refresh(bus);
-    } else if node_id == NODE_TAB_FIREWALL {
-        state.tab = GuardTab::Firewall;
-        state.refresh(bus);
-    } else if node_id == NODE_REFRESH {
-        state.sync_theme(bus);
-        state.refresh(bus);
-    } else if node_id == NODE_DIFF_PREV_FILE {
-        state.step_diff_file(-1);
-    } else if node_id == NODE_DIFF_NEXT_FILE {
-        state.step_diff_file(1);
-    } else if node_id == NODE_APPROVAL_PREV {
-        state.step_approval_offset(-1);
-    } else if node_id == NODE_APPROVAL_NEXT {
-        state.step_approval_offset(1);
-    } else if node_id == NODE_DIFF_MERGE_ACTIVE {
-        if let Some(mid) = state
-            .active_diff
-            .as_ref()
-            .map(|d| d.mission_id)
-            .filter(|&id| id > 0)
-        {
-            state.merge_mission(mid, bus);
+
+    // Clear feedback focus unless clicking the input or preset chips.
+    if node_id != NODE_FEEDBACK_INPUT
+        && !(NODE_FEEDBACK_PRESET_BASE..NODE_FEEDBACK_PRESET_BASE + FEEDBACK_PRESETS.len() as u64)
+            .contains(&node_id)
+    {
+        state.feedback_focused = false;
+    }
+
+    match node_id {
+        NODE_TAB_CHANGES => {
+            state.tab = AgentsTab::Changes;
+            state.refresh(bus);
         }
-    } else if node_id == NODE_DIFF_ROLLBACK_ACTIVE {
-        if let Some(mid) = state
-            .active_diff
-            .as_ref()
-            .map(|d| d.mission_id)
-            .filter(|&id| id > 0)
-        {
-            state.rollback_mission(mid, bus);
+        NODE_TAB_RUNS => {
+            state.tab = AgentsTab::Runs;
+            state.refresh(bus);
         }
-    } else if (NODE_MISSION_DIFF_BASE..NODE_MISSION_DIFF_BASE + MAX_VISIBLE_MISSIONS as u64)
+        NODE_TAB_PERMISSIONS => {
+            state.tab = AgentsTab::Permissions;
+            state.refresh(bus);
+        }
+        NODE_TAB_HISTORY => {
+            state.tab = AgentsTab::History;
+            state.refresh(bus);
+        }
+        NODE_REFRESH => {
+            state.sync_theme(bus);
+            state.refresh(bus);
+            if let Some(mid) = state.selected_mission_id {
+                let _ = state.load_mission_diff(mid, bus);
+            }
+            if let Some(rid) = state.selected_run_id {
+                let _ = state.load_run_output(rid, bus);
+            }
+        }
+
+        // Sidebar controls
+        NODE_SESSION_PREV => state.step_session_offset(-1),
+        NODE_SESSION_NEXT => state.step_session_offset(1),
+        NODE_SESSION_PAUSE => {
+            if let Some(sid) = state.selected_session_id {
+                state.pause_or_resume_session(sid, bus);
+            }
+        }
+        NODE_SESSION_STOP => {
+            if let Some(sid) = state.selected_session_id {
+                state.stop_session(sid, bus);
+            }
+        }
+        NODE_MISSION_PREV => state.step_mission_offset(-1),
+        NODE_MISSION_NEXT => state.step_mission_offset(1),
+
+        // Changes tab controls
+        NODE_MISSION_MERGE_ACTIVE => {
+            if let Some(mid) = state.selected_mission_id {
+                state.merge_mission(mid, bus);
+            }
+        }
+        NODE_MISSION_REQUEST_CHANGES => {
+            if state.request_changes_open {
+                if let Some(mid) = state.selected_mission_id {
+                    let note = state.feedback_note.clone();
+                    state.request_changes_mission(mid, &note, bus);
+                }
+            } else {
+                state.request_changes_open = true;
+                state.feedback_focused = true;
+                if state.feedback_note.is_empty() {
+                    state.feedback_note = String::from(FEEDBACK_PRESETS[0]);
+                }
+            }
+        }
+        NODE_MISSION_SEND_CHANGES => {
+            if let Some(mid) = state.selected_mission_id {
+                let note = state.feedback_note.clone();
+                state.request_changes_mission(mid, &note, bus);
+            }
+        }
+        NODE_FEEDBACK_CANCEL => {
+            state.request_changes_open = false;
+            state.feedback_focused = false;
+        }
+        NODE_FEEDBACK_INPUT => {
+            state.feedback_focused = true;
+        }
+        NODE_MISSION_REFRESH_ACTIVE => {
+            if let Some(mid) = state.selected_mission_id {
+                state.refresh_mission_branch(mid, bus);
+            }
+        }
+        NODE_MISSION_UNDO_ACTIVE => {
+            if let Some(mid) = state.selected_mission_id {
+                state.undo_mission(mid, bus);
+            }
+        }
+        NODE_MISSION_ABANDON_ACTIVE => {
+            if let Some(mid) = state.selected_mission_id {
+                state.abandon_mission(mid, bus);
+            }
+        }
+        NODE_MISSION_RESUME_ACTIVE => {
+            if let Some(mid) = state.selected_mission_id {
+                state.resume_mission(mid, bus);
+            }
+        }
+        NODE_DIFF_PREV_FILE => state.step_diff_file(-1),
+        NODE_DIFF_NEXT_FILE => state.step_diff_file(1),
+        NODE_DIFF_SCROLL_UP => state.scroll_diff(-1),
+        NODE_DIFF_SCROLL_DOWN => state.scroll_diff(1),
+        NODE_DIFF_PAGE_UP => {
+            let page = (state.estimated_diff_visible_rows() as isize).max(4);
+            state.scroll_diff(-page);
+        }
+        NODE_DIFF_PAGE_DOWN => {
+            let page = (state.estimated_diff_visible_rows() as isize).max(4);
+            state.scroll_diff(page);
+        }
+
+        // Runs tab controls
+        NODE_RUN_FILTER_TOGGLE => state.toggle_run_filter(bus),
+        NODE_RUN_PREV => state.step_run_offset(-1),
+        NODE_RUN_NEXT => state.step_run_offset(1),
+        NODE_RUN_CANCEL_ACTIVE => {
+            if let Some(rid) = state.selected_run_id {
+                state.cancel_run(rid, bus);
+            }
+        }
+        NODE_RUN_OUT_UP => state.scroll_run_output(-1),
+        NODE_RUN_OUT_DOWN => state.scroll_run_output(1),
+        NODE_RUN_OUT_PGUP => {
+            let page = (state.estimated_run_output_visible_lines() as isize).max(4);
+            state.scroll_run_output(-page);
+        }
+        NODE_RUN_OUT_PGDN => {
+            let page = (state.estimated_run_output_visible_lines() as isize).max(4);
+            state.scroll_run_output(page);
+        }
+
+        // Permissions tab controls
+        NODE_APPROVAL_PREV => state.step_approval_offset(-1, bus),
+        NODE_APPROVAL_NEXT => state.step_approval_offset(1, bus),
+        NODE_APPROVAL_APPROVE_ONCE => {
+            if let Some(id) = state.selected_approval().map(|a| a.id) {
+                state.approve_once(id, bus);
+            }
+        }
+        NODE_APPROVAL_APPROVE_MISSION => {
+            if let Some(id) = state.selected_approval().map(|a| a.id) {
+                state.approve_for_mission(id, bus);
+            }
+        }
+        NODE_APPROVAL_DENY => {
+            if let Some(id) = state.selected_approval().map(|a| a.id) {
+                state.deny_approval(id, bus);
+            }
+        }
+        NODE_PERM_SUB_GRANTS => state.perm_subview = PermSubview::Grants,
+        NODE_PERM_SUB_POLICY => {
+            state.perm_subview = PermSubview::Policy;
+            state.refresh_policy(bus);
+        }
+        NODE_PERM_SUB_FIREWALL => {
+            state.perm_subview = PermSubview::Firewall;
+            state.refresh_app_firewall(bus);
+        }
+        NODE_POLICY_RELOAD => state.reload_agent_policy(bus),
+
+        // History tab controls
+        NODE_AUDIT_VERIFY => state.verify_audit_chain(bus),
+
+        _ => handle_indexed_click(state, node_id, bus),
+    }
+}
+
+fn handle_indexed_click(state: &mut GuardState, node_id: u64, bus: &mut impl GuardBus) {
+    if (NODE_SESSION_SELECT_BASE..NODE_SESSION_SELECT_BASE + MAX_SIDEBAR_SESSIONS as u64)
         .contains(&node_id)
     {
-        let idx = (node_id - NODE_MISSION_DIFF_BASE) as usize;
-        if let Some(mid) = state.missions.get(idx).map(|m| m.id) {
-            state.inspect_mission_diff(mid, bus);
+        let idx = state.session_offset + (node_id - NODE_SESSION_SELECT_BASE) as usize;
+        if let Some(sid) = state.sessions.get(idx).map(|s| s.id) {
+            state.select_session(sid, bus);
         }
-    } else if (NODE_MISSION_MERGE_BASE..NODE_MISSION_MERGE_BASE + MAX_VISIBLE_MISSIONS as u64)
+    } else if (NODE_MISSION_SELECT_BASE..NODE_MISSION_SELECT_BASE + MAX_SIDEBAR_MISSIONS as u64)
         .contains(&node_id)
     {
-        let idx = (node_id - NODE_MISSION_MERGE_BASE) as usize;
+        let idx = state.mission_offset + (node_id - NODE_MISSION_SELECT_BASE) as usize;
         if let Some(mid) = state.missions.get(idx).map(|m| m.id) {
-            state.merge_mission(mid, bus);
+            state.select_mission(mid, bus);
         }
-    } else if (NODE_MISSION_ROLLBACK_BASE..NODE_MISSION_ROLLBACK_BASE + MAX_VISIBLE_MISSIONS as u64)
+    } else if (NODE_FEEDBACK_PRESET_BASE..NODE_FEEDBACK_PRESET_BASE + FEEDBACK_PRESETS.len() as u64)
         .contains(&node_id)
     {
-        let idx = (node_id - NODE_MISSION_ROLLBACK_BASE) as usize;
-        if let Some(mid) = state.missions.get(idx).map(|m| m.id) {
-            state.rollback_mission(mid, bus);
+        let idx = (node_id - NODE_FEEDBACK_PRESET_BASE) as usize;
+        if let Some(&preset) = FEEDBACK_PRESETS.get(idx) {
+            state.feedback_note = String::from(preset);
+            state.feedback_focused = true;
+        }
+    } else if (NODE_RUN_SELECT_BASE..NODE_RUN_SELECT_BASE + MAX_VISIBLE_RUNS as u64)
+        .contains(&node_id)
+    {
+        let idx = state.run_offset + (node_id - NODE_RUN_SELECT_BASE) as usize;
+        if let Some(rid) = state.runs.get(idx).map(|r| r.id) {
+            state.select_run(rid, bus);
+        }
+    } else if (NODE_RUN_CANCEL_BASE..NODE_RUN_CANCEL_BASE + MAX_VISIBLE_RUNS as u64)
+        .contains(&node_id)
+    {
+        let idx = state.run_offset + (node_id - NODE_RUN_CANCEL_BASE) as usize;
+        if let Some(rid) = state.runs.get(idx).map(|r| r.id) {
+            state.cancel_run(rid, bus);
+        }
+    } else if (NODE_APPROVAL_SELECT_BASE..NODE_APPROVAL_SELECT_BASE + MAX_VISIBLE_APPROVALS as u64)
+        .contains(&node_id)
+    {
+        let idx = state.approval_offset + (node_id - NODE_APPROVAL_SELECT_BASE) as usize;
+        if let Some(id) = state.items.get(idx).map(|i| i.id) {
+            state.select_approval(id, bus);
+        }
+    } else if (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_APPROVALS as u64)
+        .contains(&node_id)
+    {
+        let idx = state.approval_offset + (node_id - NODE_APPROVE_BASE) as usize;
+        if let Some(id) = state.items.get(idx).map(|i| i.id) {
+            state.approve_once(id, bus);
+        }
+    } else if (NODE_DENY_BASE..NODE_DENY_BASE + MAX_VISIBLE_APPROVALS as u64).contains(&node_id) {
+        let idx = state.approval_offset + (node_id - NODE_DENY_BASE) as usize;
+        if let Some(id) = state.items.get(idx).map(|i| i.id) {
+            state.deny_approval(id, bus);
+        }
+    } else if (NODE_REVOKE_BASE..NODE_REVOKE_BASE + MAX_VISIBLE_SUBJECTS as u64).contains(&node_id)
+    {
+        let idx = (node_id - NODE_REVOKE_BASE) as usize;
+        if let Some(pid) = state.subjects.get(idx).map(|s| s.pid) {
+            state.revoke_pid(pid, bus);
         }
     } else if (NODE_FW_ALLOW_BASE..NODE_FW_ALLOW_BASE + MAX_VISIBLE_FW as u64).contains(&node_id) {
         let idx = (node_id - NODE_FW_ALLOW_BASE) as usize;
@@ -397,53 +764,24 @@ fn handle_click(
         if let Some(target) = state.fw_rows.get(idx).map(|r| r.target.clone()) {
             state.set_app_firewall_policy(&target, "deny", bus);
         }
-    } else if (NODE_REVOKE_BASE..NODE_REVOKE_BASE + MAX_VISIBLE_SUBJECTS as u64).contains(&node_id)
+    } else if (NODE_HISTORY_UNDO_BASE..NODE_HISTORY_UNDO_BASE + MAX_HISTORY_MISSIONS as u64)
+        .contains(&node_id)
     {
-        let idx = (node_id - NODE_REVOKE_BASE) as usize;
-        if let Some(pid) = state.subjects.get(idx).map(|s| s.pid) {
-            state.revoke_pid(pid, bus);
-        }
-    } else if (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id) {
-        let idx = state.approval_offset + (node_id - NODE_APPROVE_BASE) as usize;
-        if let Some(id) = state.items.get(idx).map(|i| i.id) {
-            state.decide(id, true, bus);
-        }
-    } else if (NODE_DENY_BASE..NODE_DENY_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id) {
-        let idx = state.approval_offset + (node_id - NODE_DENY_BASE) as usize;
-        if let Some(id) = state.items.get(idx).map(|i| i.id) {
-            state.decide(id, false, bus);
+        let idx = (node_id - NODE_HISTORY_UNDO_BASE) as usize;
+        let mid = state.historical_missions().get(idx).map(|m| m.id);
+        if let Some(mid) = mid {
+            state.undo_mission(mid, bus);
         }
     } else if (NODE_DIFF_BASE..NODE_DIFF_BASE + MAX_VISIBLE_SNAPS as u64).contains(&node_id) {
         let idx = (node_id - NODE_DIFF_BASE) as usize;
         if let Some(snap) = state.snapshots.get(idx).cloned() {
-            state.inspect_diff(&snap, bus);
+            state.inspect_snap_diff(&snap, bus);
         }
     } else if (NODE_ROLLBACK_BASE..NODE_ROLLBACK_BASE + MAX_VISIBLE_SNAPS as u64).contains(&node_id)
     {
         let idx = (node_id - NODE_ROLLBACK_BASE) as usize;
         if let Some(snap) = state.snapshots.get(idx).cloned() {
             state.rollback_snapshot(&snap, bus);
-        }
-    } else if (NODE_BR_DIFF_BASE..NODE_BR_DIFF_BASE + MAX_VISIBLE_BRANCHES as u64)
-        .contains(&node_id)
-    {
-        let idx = (node_id - NODE_BR_DIFF_BASE) as usize;
-        if let Some(mid) = state.active_missions().get(idx).map(|m| m.id) {
-            state.inspect_mission_diff_inline(mid, bus);
-        }
-    } else if (NODE_BR_MERGE_BASE..NODE_BR_MERGE_BASE + MAX_VISIBLE_BRANCHES as u64)
-        .contains(&node_id)
-    {
-        let idx = (node_id - NODE_BR_MERGE_BASE) as usize;
-        if let Some(mid) = state.active_missions().get(idx).map(|m| m.id) {
-            state.merge_mission(mid, bus);
-        }
-    } else if (NODE_BR_DISCARD_BASE..NODE_BR_DISCARD_BASE + MAX_VISIBLE_BRANCHES as u64)
-        .contains(&node_id)
-    {
-        let idx = (node_id - NODE_BR_DISCARD_BASE) as usize;
-        if let Some(mid) = state.active_missions().get(idx).map(|m| m.id) {
-            state.discard_mission(mid, bus);
         }
     }
 }

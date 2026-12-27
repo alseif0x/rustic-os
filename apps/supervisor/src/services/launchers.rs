@@ -1446,10 +1446,10 @@ pub(super) fn dispatch_desktop_app_launch(
             pending_rbus,
             "win_x=120 win_y=64 win_w=620 win_h=440",
         ),
-        "guard" => {
+        "guard" | "approvals" | "agents" => {
             let (_, _, is_admin) = query_active_session(rbus);
             if !is_admin {
-                notify_desktop_toast(rbus, "Admin Required", "Agent Guard requires admin role");
+                notify_desktop_toast(rbus, "Admin Required", "Agents requires admin role");
             } else {
                 let _ = spawn_launcher_elf(
                     me,
@@ -1459,7 +1459,7 @@ pub(super) fn dispatch_desktop_app_launch(
                     pending_rbus,
                     LauncherSpec {
                         elf_path: "/bin/approvals.elf",
-                        args: "win_x=140 win_y=56 win_w=740 win_h=470",
+                        args: "win_x=96 win_y=48 win_w=860 win_h=540",
                         grants: &[],
                         admin_rbus: true,
                     },

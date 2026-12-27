@@ -401,7 +401,7 @@ impl Desktop {
     /// (`"approvals"`/`"guard"`, `"net"`/`"wifi"`, `"volume"`, `"battery"`, `"settings"`/`"sliders"`, `"power"`/`"more"`).
     pub fn tray_button_rect(&self, id: &str) -> Option<Rect> {
         let idx = match id {
-            "approvals" | "guard" => 0,
+            "approvals" | "guard" | "agents" => 0,
             "net" | "wifi" => 1,
             "volume" => 2,
             "battery" => 3,

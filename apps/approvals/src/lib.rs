@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Standalone disk-resident Ring-3 graphical Agent Guard (`/bin/approvals.elf`).
+//! Standalone disk-resident Ring-3 graphical Aurora Forge **Agents** app (`/bin/approvals.elf`).
 //!
-//! Displays live pending `ConfirmationPolicy::Required` agent approval tickets and
-//! active authority grants over `RBus` (`approval.{list, approve, deny}` + `ui.*`),
-//! letting human operators approve or deny agent actions with a single click.
+//! Displays live agent sessions, persistent CoW missions with full scrollable diffs,
+//! isolated mission runs and captured console output, exact-content approval queues,
+//! `/etc/agents/policy` rules, per-app egress firewall policies, CoW snapshots, and
+//! cryptographically verifiable chained audit logs over `RBus`.
 #![no_std]
 #![forbid(unsafe_code)]
 

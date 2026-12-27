@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Aurora Forge v5 renderers for the `Changes` (mission review + scrollable diff)
+//! and `Runs` (isolated execution list + scrollable console output) tabs.
+
+use alloc::format;
+use alloc::string::String;
+
+use rustic_sdk::ui_kit::{
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
+};
+
+use super::diff::render_scrollable_diff_panel;
+use super::model::RunItem;
+use super::render::{clip_chars, mission_state_tone};
+use super::state::GuardState;
+use super::{
+    MAX_VISIBLE_RUNS, NODE_FEEDBACK_CANCEL, NODE_FEEDBACK_INPUT, NODE_FEEDBACK_PRESET_BASE,
+    NODE_MISSION_ABANDON_ACTIVE, NODE_MISSION_MERGE_ACTIVE, NODE_MISSION_REFRESH_ACTIVE,
+    NODE_MISSION_REQUEST_CHANGES, NODE_MISSION_RESUME_ACTIVE, NODE_MISSION_SEND_CHANGES,
+    NODE_MISSION_UNDO_ACTIVE, NODE_RUN_CANCEL_ACTIVE, NODE_RUN_CANCEL_BASE, NODE_RUN_FILTER_TOGGLE,
+    NODE_RUN_NEXT, NODE_RUN_OUT_DOWN, NODE_RUN_OUT_PGDN, NODE_RUN_OUT_PGUP, NODE_RUN_OUT_UP,
+    NODE_RUN_PREV, NODE_RUN_SELECT_BASE,
+};
+
+fn run_state_tone(state: &str) -> BadgeTone {
+    match state {
+        "completed" => BadgeTone::Success,
+        "running" => BadgeTone::Info,
+        "timed_out" | "cancelled" => BadgeTone::Warning,
+        "failed" | "killed" => BadgeTone::Danger,
+        _ => BadgeTone::Neutral,
+    }
+}
+
+impl GuardState {
+    pub(super) fn render_changes_tab(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y0: u64,
+        card_w: u64,
+        status_y: u64,
+    ) {
+        let Some(m) = self.selected_mission() else {
+            let empty_h = if self.orphans.is_empty() {
+                94u64
+            } else {
+                118u64
+            };
+            sb.card(pal, x, y0, card_w, empty_h, 10);
+            sb.text_px(
+                x + 14,
+                y0 + 12,
+                13,
+                WEIGHT_BOLD,
+                FAMILY_SANS,
+                pal.text_primary,
+                "No Mission Selected",
+            );
+            sb.text_px(
+                x + 14,
+                y0 + 36,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                "Open a CoW mission via an MCP agent, Copilot, or `mission open` to review diffs.",
+            );
+            if let Some(orph) = self.orphans.first() {
+                let alert = format!(
+                    "Orphan RusticFS branch detected: #{} ({}, state={})",
+                    orph.branch_id, orph.scope, orph.state
+                );
+                sb.rounded_rect(
+                    x + 12,
+                    y0 + 64,
+                    card_w.saturating_sub(24),
+                    24,
+                    6,
+                    pal.warning_soft,
+                );
+                sb.rounded_border(
+                    x + 12,
+                    y0 + 64,
+                    card_w.saturating_sub(24),
+                    24,
+                    6,
+                    1,
+                    pal.warning,
+                );
+                sb.text_px(
+                    x + 20,
+                    y0 + 70,
+                    11,
+                    WEIGHT_BOLD,
+                    FAMILY_MONO,
+                    pal.warning,
+                    &clip_chars(&alert, (card_w.saturating_sub(40) / 7).max(12) as usize),
+                );
+            }
+            render_scrollable_diff_panel(
+                sb,
+                pal,
+                None,
+                x,
+                y0 + empty_h + 8,
+                card_w,
+                status_y.saturating_sub(6),
+            );
+            return;
+        };
+
+        let has_alert = m.reconcile_status != "ok" || !self.orphans.is_empty() || m.conflicts > 0;
+        let base_h = if has_alert { 114u64 } else { 90u64 };
+        let header_h = if self.request_changes_open {
+            base_h + 62
+        } else {
+            base_h
+        };
+        sb.card(pal, x, y0, card_w, header_h, 10);
+
+        // Line 1: Mission title + State badge + short review_digest.
+        let mut right_x = x + card_w.saturating_sub(12);
+        let digest = m.short_digest();
+        if !digest.is_empty() && card_w >= 340 {
+            let dig_lbl = format!("sha:{digest}");
+            let dig_w = (dig_lbl.len() as u64) * 7 + 12;
+            right_x = right_x.saturating_sub(dig_w);
+            sb.rounded_rect(right_x, y0 + 8, dig_w, 20, 6, pal.bg_elevated);
+            sb.text_px(
+                right_x + 6,
+                y0 + 12,
+                10,
+                WEIGHT_MEDIUM,
+                FAMILY_MONO,
+                pal.text_secondary,
+                &dig_lbl,
+            );
+            right_x = right_x.saturating_sub(8);
+        }
+        let st_w = 72u64;
+        right_x = right_x.saturating_sub(st_w);
+        sb.badge(
+            m.state_label(),
+            mission_state_tone(&m.state, m.conflicts),
+            right_x,
+            y0 + 8,
+            st_w,
+            20,
+            pal,
+        );
+        let title_line = format!("#{} {}", m.id, m.title);
+        let title_w = right_x.saturating_sub(x + 20).max(60);
+        sb.text_px(
+            x + 12,
+            y0 + 10,
+            13,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_primary,
+            &clip_chars(&title_line, (title_w / 8).max(8) as usize),
+        );
+
+        // Line 2: Scope, branch, file count, egress.
+        let meta = format!(
+            "Scope: {}  |  {}  |  {} files  |  egress: {}",
+            m.scope, m.display_branch, m.changes, m.egress_policy
+        );
+        sb.text_px(
+            x + 12,
+            y0 + 32,
+            11,
+            WEIGHT_REGULAR,
+            FAMILY_MONO,
+            pal.text_secondary,
+            &clip_chars(&meta, (card_w.saturating_sub(24) / 7).max(16) as usize),
+        );
+
+        // Optional reconcile / orphan / conflict alert banner.
+        if has_alert {
+            let alert_txt = if m.reconcile_status != "ok" {
+                format!(
+                    "Reconcile warning [{}]: {}",
+                    m.reconcile_status,
+                    if m.reconcile_note.is_empty() {
+                        "branch/metadata mismatch"
+                    } else {
+                        &m.reconcile_note
+                    }
+                )
+            } else if m.conflicts > 0 {
+                format!(
+                    "Live conflict on {} file(s) — run Refresh to rebase onto live tree",
+                    m.conflicts
+                )
+            } else {
+                format!(
+                    "Reconcile alert: {} orphan RusticFS branch(es) detected",
+                    self.orphans.len()
+                )
+            };
+            sb.rounded_rect(
+                x + 10,
+                y0 + 50,
+                card_w.saturating_sub(20),
+                20,
+                6,
+                pal.warning_soft,
+            );
+            sb.rounded_border(
+                x + 10,
+                y0 + 50,
+                card_w.saturating_sub(20),
+                20,
+                6,
+                1,
+                pal.warning,
+            );
+            sb.text_px(
+                x + 16,
+                y0 + 54,
+                10,
+                WEIGHT_BOLD,
+                FAMILY_MONO,
+                pal.warning,
+                &clip_chars(&alert_txt, (card_w.saturating_sub(32) / 6).max(16) as usize),
+            );
+        }
+
+        // Action bar for selected mission.
+        let act_y = y0 + if has_alert { 76 } else { 54 };
+        let mut bx = x + 12;
+        let max_x = x + card_w.saturating_sub(10);
+        let mut place_btn = |nid: u64, name: &str, label: &str, style: ButtonStyle, bw: u64| {
+            if bx + bw <= max_x {
+                sb.button(nid, name, label, style, bx, act_y, bw, 26, pal);
+                bx += bw + 6;
+            }
+        };
+
+        if m.state == "open" || m.state == "submitted" {
+            place_btn(
+                NODE_MISSION_MERGE_ACTIVE,
+                "mission_merge_active",
+                "Approve & Merge",
+                ButtonStyle::Primary,
+                122,
+            );
+            place_btn(
+                NODE_MISSION_REQUEST_CHANGES,
+                "mission_request_changes",
+                "Request Changes",
+                ButtonStyle::Warning,
+                120,
+            );
+            place_btn(
+                NODE_MISSION_REFRESH_ACTIVE,
+                "mission_refresh_active",
+                "Refresh",
+                ButtonStyle::Secondary,
+                66,
+            );
+            place_btn(
+                NODE_MISSION_ABANDON_ACTIVE,
+                "mission_abandon_active",
+                "Abandon",
+                ButtonStyle::Danger,
+                72,
+            );
+        } else if m.state == "merged" && m.undo_available {
+            place_btn(
+                NODE_MISSION_UNDO_ACTIVE,
+                "mission_undo_active",
+                "Undo Merge",
+                ButtonStyle::Warning,
+                96,
+            );
+        } else if m.state == "suspended" {
+            place_btn(
+                NODE_MISSION_RESUME_ACTIVE,
+                "mission_resume_active",
+                "Resume",
+                ButtonStyle::Success,
+                76,
+            );
+            place_btn(
+                NODE_MISSION_ABANDON_ACTIVE,
+                "mission_abandon_active",
+                "Abandon",
+                ButtonStyle::Danger,
+                76,
+            );
+        } else {
+            let note = format!("Mission is {} (read-only)", m.state_label());
+            sb.text_px(
+                bx,
+                act_y + 6,
+                11,
+                WEIGHT_MEDIUM,
+                FAMILY_SANS,
+                pal.text_muted,
+                &note,
+            );
+        }
+
+        // Expandable Request Changes composer with quick presets + editable note.
+        if self.request_changes_open {
+            let comp_y = act_y + 32;
+            let preset_labels = ["Fix tests", "Narrow scope", "Edge cases"];
+            let mut px = x + 12;
+            for (idx, lbl) in preset_labels.iter().enumerate() {
+                let pw = 92u64;
+                if px + pw <= max_x {
+                    sb.button(
+                        NODE_FEEDBACK_PRESET_BASE + idx as u64,
+                        &format!("feedback_preset_{idx}"),
+                        lbl,
+                        ButtonStyle::Secondary,
+                        px,
+                        comp_y,
+                        pw,
+                        20,
+                        pal,
+                    );
+                    px += pw + 6;
+                }
+            }
+            let input_y = comp_y + 24;
+            let send_w = 64u64;
+            let cancel_w = 60u64;
+            let input_w = card_w.saturating_sub(24 + send_w + cancel_w + 12).max(90);
+            sb.input_field(
+                NODE_FEEDBACK_INPUT,
+                "feedback_note",
+                &self.feedback_note,
+                "Enter feedback note for agent...",
+                self.feedback_focused,
+                false,
+                x + 12,
+                input_y,
+                input_w,
+                26,
+                pal,
+            );
+            let send_x = x + 12 + input_w + 6;
+            sb.button(
+                NODE_MISSION_SEND_CHANGES,
+                "mission_send_changes",
+                "Send",
+                ButtonStyle::Warning,
+                send_x,
+                input_y,
+                send_w,
+                26,
+                pal,
+            );
+            sb.button(
+                NODE_FEEDBACK_CANCEL,
+                "feedback_cancel",
+                "Cancel",
+                ButtonStyle::Ghost,
+                send_x + send_w + 6,
+                input_y,
+                cancel_w,
+                26,
+                pal,
+            );
+        }
+
+        // Full scrollable side-by-side diff panel filling the rest of the pane.
+        render_scrollable_diff_panel(
+            sb,
+            pal,
+            self.active_diff.as_ref(),
+            x,
+            y0 + header_h + 8,
+            card_w,
+            status_y.saturating_sub(6),
+        );
+    }
+
+    pub(super) fn render_runs_tab(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        y0: u64,
+        card_w: u64,
+        status_y: u64,
+    ) {
+        let total_h = status_y.saturating_sub(y0 + 6);
+        let list_h = ((total_h * 44) / 100).clamp(112, 210);
+        let out_y = y0 + list_h + 8;
+        let out_h = status_y.saturating_sub(out_y + 6).max(96);
+
+        // Card 1: Runs list with mission scope filter toggle.
+        sb.card(pal, x, y0, card_w, list_h, 10);
+        let filter_lbl = if self.run_filter_mission {
+            "Filter: Mission"
+        } else {
+            "Filter: All"
+        };
+        let filter_w = 104u64;
+        let mut right_x = x + card_w.saturating_sub(10 + filter_w);
+        sb.button(
+            NODE_RUN_FILTER_TOGGLE,
+            "run_filter_toggle",
+            filter_lbl,
+            if self.run_filter_mission {
+                ButtonStyle::ActivePill
+            } else {
+                ButtonStyle::Secondary
+            },
+            right_x,
+            y0 + 6,
+            filter_w,
+            22,
+            pal,
+        );
+        let run_fit = (list_h.saturating_sub(42) / 30).clamp(1, MAX_VISIBLE_RUNS as u64) as usize;
+        if self.runs.len() > run_fit {
+            right_x = right_x.saturating_sub(26);
+            sb.button(
+                NODE_RUN_NEXT,
+                "run_next",
+                ">",
+                ButtonStyle::Secondary,
+                right_x,
+                y0 + 6,
+                22,
+                22,
+                pal,
+            );
+            right_x = right_x.saturating_sub(26);
+            sb.button(
+                NODE_RUN_PREV,
+                "run_prev",
+                "<",
+                ButtonStyle::Secondary,
+                right_x,
+                y0 + 6,
+                22,
+                22,
+                pal,
+            );
+        }
+        let hdr = format!("Isolated Runs ({})", self.runs.len());
+        sb.text_px(
+            x + 12,
+            y0 + 10,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &clip_chars(&hdr, (right_x.saturating_sub(x + 18) / 7).max(10) as usize),
+        );
+        sb.divider(pal, x + 1, y0 + 32, card_w.saturating_sub(2));
+
+        if self.runs.is_empty() {
+            sb.text_px(
+                x + 12,
+                y0 + 44,
+                12,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                "No isolated runs recorded for this scope.",
+            );
+        } else {
+            for (slot, run) in self
+                .runs
+                .iter()
+                .skip(self.run_offset)
+                .take(MAX_VISIBLE_RUNS)
+                .enumerate()
+            {
+                let ry = y0 + 38 + (slot as u64) * 30;
+                if ry + 26 > y0 + list_h.saturating_sub(4) {
+                    break;
+                }
+                let is_sel = self.selected_run_id == Some(run.id);
+                self.render_run_row(
+                    sb,
+                    pal,
+                    run,
+                    slot,
+                    x + 8,
+                    ry,
+                    card_w.saturating_sub(16),
+                    is_sel,
+                );
+            }
+        }
+
+        // Card 2: Scrollable Captured Console Output Viewer.
+        sb.card(pal, x, out_y, card_w, out_h, 10);
+        let mut out_right = x + card_w.saturating_sub(10);
+        if let Some(sel_run) = self.selected_run()
+            && sel_run.is_active()
+        {
+            out_right = out_right.saturating_sub(68);
+            sb.button(
+                NODE_RUN_CANCEL_ACTIVE,
+                "run_cancel_active",
+                "Cancel",
+                ButtonStyle::Danger,
+                out_right,
+                out_y + 6,
+                68,
+                22,
+                pal,
+            );
+            out_right = out_right.saturating_sub(6);
+        }
+        let scroll_btns = [
+            (NODE_RUN_OUT_PGDN, "run_out_pgdn", "PgDn", 42u64),
+            (NODE_RUN_OUT_DOWN, "run_out_down", "Dn", 30u64),
+            (NODE_RUN_OUT_UP, "run_out_up", "Up", 30u64),
+            (NODE_RUN_OUT_PGUP, "run_out_pgup", "PgUp", 42u64),
+        ];
+        for (nid, name, lbl, bw) in scroll_btns {
+            if out_right < x + bw + 110 {
+                break;
+            }
+            out_right = out_right.saturating_sub(bw);
+            sb.button(
+                nid,
+                name,
+                lbl,
+                ButtonStyle::Secondary,
+                out_right,
+                out_y + 6,
+                bw,
+                22,
+                pal,
+            );
+            out_right = out_right.saturating_sub(4);
+        }
+
+        let (out_hdr, truncated) = match &self.run_output {
+            Some(o) => (
+                format!(
+                    "Run #{} Console Output ({} B, {} lines)",
+                    o.run_id,
+                    o.output_bytes,
+                    o.lines.len()
+                ),
+                o.truncated,
+            ),
+            None => (String::from("Console Output (select a run above)"), false),
+        };
+        if truncated && out_right > x + 220 {
+            out_right = out_right.saturating_sub(86);
+            sb.badge(
+                "TRUNCATED",
+                BadgeTone::Warning,
+                out_right,
+                out_y + 7,
+                82,
+                20,
+                pal,
+            );
+            out_right = out_right.saturating_sub(6);
+        }
+        sb.text_px(
+            x + 12,
+            out_y + 10,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &clip_chars(
+                &out_hdr,
+                (out_right.saturating_sub(x + 18) / 7).max(12) as usize,
+            ),
+        );
+        sb.divider(pal, x + 1, out_y + 33, card_w.saturating_sub(2));
+
+        // Terminal output viewport box.
+        let box_x = x + 10;
+        let box_y = out_y + 38;
+        let box_w = card_w.saturating_sub(20);
+        let box_h = out_h.saturating_sub(46);
+        if box_h >= 24 && box_w >= 80 {
+            sb.rounded_rect(box_x, box_y, box_w, box_h, 6, pal.bg_input);
+            sb.rounded_border(box_x, box_y, box_w, box_h, 6, 1, pal.border_subtle);
+
+            if let Some(ref out) = self.run_output {
+                if out.lines.is_empty() {
+                    sb.text_px(
+                        box_x + 10,
+                        box_y + 8,
+                        11,
+                        WEIGHT_REGULAR,
+                        FAMILY_MONO,
+                        pal.text_muted,
+                        "(no stdout/stderr output captured)",
+                    );
+                } else {
+                    let line_h = 16u64;
+                    let vis_lines = (box_h.saturating_sub(8) / line_h).clamp(1, 16) as usize;
+                    let max_off = out.lines.len().saturating_sub(vis_lines);
+                    let start = out.scroll_offset.min(max_off);
+                    let end = (start + vis_lines).min(out.lines.len());
+                    let max_ch = (box_w.saturating_sub(18) / 7).max(12) as usize;
+                    for (idx, line) in out.lines[start..end].iter().enumerate() {
+                        let ly = box_y + 5 + (idx as u64) * line_h;
+                        sb.text_px(
+                            box_x + 8,
+                            ly,
+                            11,
+                            WEIGHT_REGULAR,
+                            FAMILY_MONO,
+                            pal.text_primary,
+                            &clip_chars(line, max_ch),
+                        );
+                    }
+                }
+            } else {
+                sb.text_px(
+                    box_x + 10,
+                    box_y + 8,
+                    11,
+                    WEIGHT_REGULAR,
+                    FAMILY_SANS,
+                    pal.text_muted,
+                    "Click any isolated run row to fetch captured stdout/stderr via run.output.",
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_run_row(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        run: &RunItem,
+        slot: usize,
+        x: u64,
+        y: u64,
+        w: u64,
+        selected: bool,
+    ) {
+        let h = 26u64;
+        let bg = if selected {
+            pal.accent_soft
+        } else {
+            pal.bg_elevated
+        };
+        sb.rounded_rect(x, y, w, h, 6, bg);
+        if selected {
+            sb.rounded_border(x, y, w, h, 6, 1, pal.accent);
+        }
+
+        let mut right_x = x + w.saturating_sub(4);
+        if run.is_active() {
+            let cw = 58u64;
+            right_x = right_x.saturating_sub(cw);
+            sb.button(
+                NODE_RUN_CANCEL_BASE + slot as u64,
+                &format!("run_cancel_{}", run.id),
+                "Cancel",
+                ButtonStyle::Danger,
+                right_x,
+                y + 3,
+                cw,
+                20,
+                pal,
+            );
+            right_x = right_x.saturating_sub(6);
+        }
+        let st_w = 72u64;
+        right_x = right_x.saturating_sub(st_w);
+        sb.badge(
+            run.state_label(),
+            run_state_tone(&run.state),
+            right_x,
+            y + 4,
+            st_w,
+            18,
+            pal,
+        );
+        right_x = right_x.saturating_sub(6);
+
+        if run.truncated && right_x > x + 180 {
+            let tw = 74u64;
+            right_x = right_x.saturating_sub(tw);
+            sb.badge("TRUNCATED", BadgeTone::Warning, right_x, y + 4, tw, 18, pal);
+            right_x = right_x.saturating_sub(6);
+        }
+
+        sb.badge(run.kind_label(), BadgeTone::Info, x + 4, y + 4, 42, 18, pal);
+        let exit_str = match run.exit_code {
+            Some(c) => format!("exit={c}"),
+            None => String::from("exit=-"),
+        };
+        let label = format!(
+            "#{} m{} {} | {exit_str} | {} B",
+            run.id, run.mission_id, run.entry, run.output_bytes
+        );
+        let text_x = x + 52;
+        let text_w = right_x.saturating_sub(text_x + 4).max(40);
+        sb.text_px(
+            text_x,
+            center_text_y(y, h, 11),
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_MONO,
+            pal.text_primary,
+            &clip_chars(&label, (text_w / 7).max(8) as usize),
+        );
+
+        let sel_w = right_x.saturating_sub(x).max(40);
+        let node_text = format!(
+            "#{} {} {} [{}] {exit_str} {} B{}",
+            run.id,
+            run.kind_label(),
+            run.entry,
+            run.state_label(),
+            run.output_bytes,
+            if run.truncated { " [TRUNCATED]" } else { "" }
+        );
+        sb.push_node(
+            NODE_RUN_SELECT_BASE + slot as u64,
+            "button",
+            &format!("run_select_{}", run.id),
+            &node_text,
+            "",
+            selected,
+            (x, y, sel_w, h),
+            &["click"],
+        );
+    }
+}

@@ -1,79 +1,78 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Live `RBus` state queries and administrative actions for Agent Guard (`/bin/approvals.elf`).
+//! Live `RBus` state polling, selection tracking, and scroll navigation for the
+//! Aurora Forge **Agents** app (`/bin/approvals.elf`).
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_sdk::rbus::{CallRequest, RBusError, Value};
+use rustic_sdk::rbus::{CallRequest, Value};
 use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 
-use super::diff::{ActiveDiffView, MissionItem};
+use super::diff::{ActiveDiffView, visible_diff_rows_for_height};
+use super::model::{
+    AgentSessionItem, AgentsTab, AppFirewallRow, ApprovalItem, AuditRow, AuditVerifyStatus,
+    MissionItem, OrphanBranchItem, PermSubview, PolicyRuleItem, PolicyStatus, RunItem,
+    RunOutputView, SubjectGrants,
+};
 use super::{GuardBus, MAX_VISIBLE_AUDIT, MAX_VISIBLE_FW, MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ApprovalItem {
-    pub(super) id: u64,
-    pub(super) pid: u64,
-    pub(super) state: String,
-    pub(super) service: String,
-    pub(super) action: String,
-    pub(super) resource: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GuardTab {
-    Approvals,
-    Missions,
-    Audit,
-    Firewall,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AppFirewallRow {
-    pub(super) target: String,
-    pub(super) kind: String,
-    pub(super) policy: String,
-    pub(super) host: String,
-    pub(super) port: u64,
-    pub(super) allowed: u64,
-    pub(super) blocked: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SubjectGrants {
-    pub(super) pid: u64,
-    pub(super) grant_count: usize,
-    pub(super) scopes: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AuditRow {
-    pub(super) seq: u64,
-    pub(super) pid: u64,
-    pub(super) outcome: String,
-    pub(super) service: String,
-    pub(super) action: String,
-    pub(super) resource: String,
-}
+pub(super) const FEEDBACK_PRESETS: [&str; 3] = [
+    "Fix failing tests before merge",
+    "Keep changes strictly within requested scope",
+    "Add unit tests for edge cases",
+];
 
 pub(super) struct GuardState {
     pub(super) client_w: u32,
     pub(super) client_h: u32,
-    pub(super) tab: GuardTab,
+    pub(super) last_tick: u64,
+    pub(super) tab: AgentsTab,
+    pub(super) perm_subview: PermSubview,
+
+    // Left rail: Agent Sessions & Missions
+    pub(super) sessions: Vec<AgentSessionItem>,
+    pub(super) session_offset: usize,
+    pub(super) selected_session_id: Option<u64>,
+    pub(super) paused_sessions: Vec<u64>,
+
+    pub(super) missions: Vec<MissionItem>,
+    pub(super) mission_offset: usize,
+    pub(super) selected_mission_id: Option<u64>,
+    pub(super) orphans: Vec<OrphanBranchItem>,
+
+    // Changes tab
+    pub(super) active_diff: Option<ActiveDiffView>,
+    pub(super) request_changes_open: bool,
+    pub(super) feedback_note: String,
+    pub(super) feedback_focused: bool,
+
+    // Runs tab
+    pub(super) runs: Vec<RunItem>,
+    pub(super) run_offset: usize,
+    pub(super) run_filter_mission: bool,
+    pub(super) selected_run_id: Option<u64>,
+    pub(super) run_output: Option<RunOutputView>,
+
+    // Permissions tab (Approvals + Grants + Policy + Firewall)
     pub(super) items: Vec<ApprovalItem>,
     pub(super) approval_offset: usize,
-    pub(super) missions: Vec<MissionItem>,
-    pub(super) orphans: usize,
-    pub(super) active_diff: Option<ActiveDiffView>,
-    pub(super) snapshots: Vec<String>,
+    pub(super) selected_approval_id: Option<u64>,
+    pub(super) selected_approval_detail: Option<ApprovalItem>,
+    pub(super) policy_status: PolicyStatus,
     pub(super) subjects: Vec<SubjectGrants>,
-    pub(super) audit_rows: Vec<AuditRow>,
     pub(super) fw_rows: Vec<AppFirewallRow>,
     pub(super) fw_total_allowed: u64,
     pub(super) fw_total_blocked: u64,
+
+    // History tab (Mission history + Snapshots + Chained Audit)
+    pub(super) snapshots: Vec<String>,
+    pub(super) audit_rows: Vec<AuditRow>,
+    pub(super) audit_verify: AuditVerifyStatus,
     pub(super) diff_summary: String,
+
+    // Footer & appearance
     pub(super) status_line: String,
     pub(super) decisions: usize,
     pub(super) theme: ShellThemeSnapshot,
@@ -84,22 +83,40 @@ impl GuardState {
         Self {
             client_w,
             client_h,
-            tab: GuardTab::Approvals,
+            last_tick: 0,
+            tab: AgentsTab::Changes,
+            perm_subview: PermSubview::Grants,
+            sessions: Vec::new(),
+            session_offset: 0,
+            selected_session_id: None,
+            paused_sessions: Vec::new(),
+            missions: Vec::new(),
+            mission_offset: 0,
+            selected_mission_id: None,
+            orphans: Vec::new(),
+            active_diff: None,
+            request_changes_open: false,
+            feedback_note: String::new(),
+            feedback_focused: false,
+            runs: Vec::new(),
+            run_offset: 0,
+            run_filter_mission: true,
+            selected_run_id: None,
+            run_output: None,
             items: Vec::new(),
             approval_offset: 0,
-            missions: Vec::new(),
-            orphans: 0,
-            active_diff: None,
-            snapshots: Vec::new(),
+            selected_approval_id: None,
+            selected_approval_detail: None,
+            policy_status: PolicyStatus::default(),
             subjects: Vec::new(),
-            audit_rows: Vec::new(),
             fw_rows: Vec::new(),
             fw_total_allowed: 0,
             fw_total_blocked: 0,
-            diff_summary: String::from(
-                "Select [Diff] on any mission or snapshot to inspect changes",
-            ),
-            status_line: String::from("Monitoring ADR-0002 approvals & CoW missions"),
+            snapshots: Vec::new(),
+            audit_rows: Vec::new(),
+            audit_verify: AuditVerifyStatus::Unchecked,
+            diff_summary: String::from("Select a mission or snapshot to inspect diffs and history"),
+            status_line: String::from("Monitoring agent sessions, missions, runs & approvals"),
             decisions: 0,
             theme: ShellThemeSnapshot::default(),
         }
@@ -154,102 +171,95 @@ impl GuardState {
     }
 
     pub(super) fn refresh(&mut self, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("approval"),
-            action: String::from("list"),
-            resource: String::from("service:approval"),
-            args: Vec::new(),
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let Ok(resp) = bus.call(&req) else {
-            self.status_line = String::from("error: approval service unavailable");
-            return;
-        };
-        if resp.status.is_err() {
-            self.status_line = String::from("error: approval list denied");
-            return;
-        }
-        let mut parsed = Vec::new();
-        if let Some(entries) = resp.payload.get("entries").and_then(Value::as_list) {
-            for entry in entries {
-                let id = entry.get("id").and_then(Value::as_u64).unwrap_or(0);
-                let pid = entry.get("pid").and_then(Value::as_u64).unwrap_or(0);
-                let state = entry
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let service = entry.get("service").and_then(Value::as_str).unwrap_or("?");
-                let action = entry.get("action").and_then(Value::as_str).unwrap_or("?");
-                let resource = entry.get("resource").and_then(Value::as_str).unwrap_or("?");
-                if id > 0 {
-                    parsed.push(ApprovalItem {
-                        id,
-                        pid,
-                        state: String::from(state),
-                        service: String::from(service),
-                        action: String::from(action),
-                        resource: String::from(resource),
-                    });
-                }
-            }
-        }
-        // Always prioritize pending tickets (oldest first) ahead of closed/decided history
-        // (newest first) so completed tickets can never hide new approval requests.
-        parsed.sort_by(|a, b| {
-            let a_pending = a.state == "pending";
-            let b_pending = b.state == "pending";
-            match (a_pending, b_pending) {
-                (true, false) => core::cmp::Ordering::Less,
-                (false, true) => core::cmp::Ordering::Greater,
-                (true, true) => a.id.cmp(&b.id),
-                (false, false) => b.id.cmp(&a.id),
-            }
-        });
-        let pending_count = parsed.iter().filter(|i| i.state == "pending").count();
-        self.items = parsed;
-        if self.items.is_empty() {
-            self.approval_offset = 0;
-        } else if self.approval_offset >= self.items.len() {
-            self.approval_offset = self.items.len() - 1;
-        }
+        self.last_tick = bus.clock_ticks();
+        self.refresh_sessions(bus);
         self.refresh_missions(bus);
+        self.refresh_approvals(bus);
+        self.refresh_runs(bus);
+        self.refresh_policy(bus);
         self.refresh_snapshots(bus);
         self.refresh_audit_and_grants(bus);
         self.refresh_app_firewall(bus);
+
+        if let Some(mid) = self.selected_mission_id {
+            let need_diff = self
+                .active_diff
+                .as_ref()
+                .is_none_or(|d| d.mission_id != mid);
+            if need_diff {
+                let _ = self.load_mission_diff(mid, bus);
+            }
+        }
+        if let Some(rid) = self.selected_run_id {
+            let need_out = self.run_output.as_ref().is_none_or(|o| o.run_id != rid)
+                || self
+                    .runs
+                    .iter()
+                    .find(|r| r.id == rid)
+                    .is_some_and(RunItem::is_active);
+            if need_out {
+                let _ = self.load_run_output(rid, bus);
+            }
+        }
+        if let Some(aid) = self.selected_approval_id {
+            let _ = self.load_approval_detail(aid, bus);
+        }
+        self.update_idle_status_line();
+    }
+
+    pub(super) fn update_idle_status_line(&mut self) {
+        let pending_cnt = self.pending_approval_count();
+        let active_sessions = self
+            .sessions
+            .iter()
+            .filter(|s| s.state == "active" || s.state == "stopping")
+            .count();
         let active_m = self.active_missions().len();
         self.status_line = match self.tab {
-            GuardTab::Approvals => format!(
-                "{pending_count} pending, {active_m} active missions, {} snapshots",
-                self.snapshots.len()
-            ),
-            GuardTab::Missions => {
-                if self.orphans > 0 {
+            AgentsTab::Changes => {
+                if !self.orphans.is_empty() {
                     format!(
-                        "CoW Missions: {} total ({active_m} active, {} orphan branches)",
+                        "{active_sessions} active sessions | {} missions ({active_m} active, {} orphan branches)",
                         self.missions.len(),
-                        self.orphans
+                        self.orphans.len()
                     )
                 } else {
                     format!(
-                        "CoW Missions: {} total ({active_m} active) | Side-by-Side Diff ready",
+                        "{active_sessions} active sessions | {} missions ({active_m} active) | {pending_cnt} pending",
                         self.missions.len()
                     )
                 }
             }
-            GuardTab::Audit => format!(
-                "{} active PIDs, {} audit entries",
-                self.subjects.len(),
-                self.audit_rows.len()
-            ),
-            GuardTab::Firewall => format!(
-                "App Firewall: {} profiles, {} allowed, {} blocked",
-                self.fw_rows.len(),
+            AgentsTab::Runs => {
+                let active_r = self.runs.iter().filter(|r| r.is_active()).count();
+                format!(
+                    "Isolated Runs: {} shown ({active_r} active) | filter={}",
+                    self.runs.len(),
+                    if self.run_filter_mission {
+                        "selected_mission"
+                    } else {
+                        "all_missions"
+                    }
+                )
+            }
+            AgentsTab::Permissions => format!(
+                "{pending_cnt} pending approvals | policy={} ({} rules) | fw ok={} blk={}",
+                self.policy_status.status,
+                self.policy_status.rule_count,
                 self.fw_total_allowed,
                 self.fw_total_blocked
             ),
+            AgentsTab::History => format!(
+                "{} completed missions | {} snapshots | {} audit entries",
+                self.historical_missions().len(),
+                self.snapshots.len(),
+                self.audit_rows.len()
+            ),
         };
+    }
+
+    pub(super) fn pending_approval_count(&self) -> usize {
+        self.items.iter().filter(|i| i.is_pending()).count()
     }
 
     pub(super) fn active_missions(&self) -> Vec<&MissionItem> {
@@ -257,6 +267,125 @@ impl GuardState {
             .iter()
             .filter(|m| m.state == "open" || m.state == "submitted")
             .collect()
+    }
+
+    pub(super) fn historical_missions(&self) -> Vec<&MissionItem> {
+        self.missions
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.state.as_str(),
+                    "merged" | "undone" | "discarded" | "abandoned"
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn selected_session(&self) -> Option<&AgentSessionItem> {
+        self.selected_session_id
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+    }
+
+    pub(super) fn selected_mission(&self) -> Option<&MissionItem> {
+        self.selected_mission_id
+            .and_then(|id| self.missions.iter().find(|m| m.id == id))
+    }
+
+    pub(super) fn selected_run(&self) -> Option<&RunItem> {
+        self.selected_run_id
+            .and_then(|id| self.runs.iter().find(|r| r.id == id))
+    }
+
+    pub(super) fn selected_approval(&self) -> Option<&ApprovalItem> {
+        if let Some(ref detail) = self.selected_approval_detail
+            && Some(detail.id) == self.selected_approval_id
+        {
+            return Some(detail);
+        }
+        self.selected_approval_id
+            .and_then(|id| self.items.iter().find(|a| a.id == id))
+            .or_else(|| self.items.get(self.approval_offset))
+    }
+
+    pub(super) fn is_session_paused(&self, session_id: u64) -> bool {
+        self.paused_sessions.contains(&session_id)
+    }
+
+    /// Resolves the best active mission ID for `For Mission` approval binding.
+    pub(super) fn resolve_mission_for_approval(&self, ticket: &ApprovalItem) -> Option<u64> {
+        if let Some(mid) = ticket.mission_id {
+            return Some(mid);
+        }
+        if let Some(sid) = ticket.session_id
+            && let Some(sess) = self.sessions.iter().find(|s| s.id == sid)
+            && let Some(mid) = sess.active_mission_id
+        {
+            return Some(mid);
+        }
+        if let Some(sel) = self.selected_mission()
+            && (sel.state == "open" || sel.state == "submitted")
+        {
+            return Some(sel.id);
+        }
+        self.active_missions().first().map(|m| m.id)
+    }
+
+    pub(super) fn refresh_sessions(&mut self, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("agent"),
+            action: String::from("session_list"),
+            resource: String::from("service:agent"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            return;
+        };
+        if resp.status.is_err() {
+            return;
+        }
+        let mut parsed = Vec::new();
+        if let Some(list) = resp.payload.get("sessions").and_then(Value::as_list) {
+            for item in list {
+                if let Some(s) = AgentSessionItem::from_value(item) {
+                    parsed.push(s);
+                }
+            }
+        }
+        // Active & stopping sessions first, then historical (newest first in each group).
+        parsed.sort_by(|a, b| {
+            let rank = |st: &str| match st {
+                "active" => 0u8,
+                "paused" => 1u8,
+                "stopping" => 2u8,
+                "stopped" => 3u8,
+                _ => 4u8,
+            };
+            rank(&a.state).cmp(&rank(&b.state)).then(b.id.cmp(&a.id))
+        });
+        // Prune paused markers for sessions that transitioned out of active.
+        self.paused_sessions.retain(|sid| {
+            parsed
+                .iter()
+                .any(|s| s.id == *sid && matches!(s.state.as_str(), "active" | "paused"))
+        });
+        self.sessions = parsed;
+        if self.sessions.is_empty() {
+            self.session_offset = 0;
+            self.selected_session_id = None;
+        } else {
+            if self.session_offset >= self.sessions.len() {
+                self.session_offset = self.sessions.len() - 1;
+            }
+            let still_valid = self
+                .selected_session_id
+                .is_some_and(|id| self.sessions.iter().any(|s| s.id == id));
+            if !still_valid {
+                self.selected_session_id = self.sessions.first().map(|s| s.id);
+            }
+        }
     }
 
     pub(super) fn refresh_missions(&mut self, bus: &mut impl GuardBus) {
@@ -296,13 +425,28 @@ impl GuardState {
                             .and_then(Value::as_str)
                             .unwrap_or("?"),
                     ),
+                    scope: String::from(
+                        item.get("scope").and_then(Value::as_str).unwrap_or("/work"),
+                    ),
                     display_branch: String::from(
                         item.get("display_branch")
                             .and_then(Value::as_str)
                             .unwrap_or("mission/?"),
                     ),
                     subject_pid: item.get("subject_pid").and_then(Value::as_u64).unwrap_or(0),
+                    session_id: item
+                        .get("session_id")
+                        .and_then(Value::as_u64)
+                        .filter(|&s| s > 0),
                     state,
+                    review_digest: String::from(
+                        item.get("review_digest")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ),
+                    comment: String::from(
+                        item.get("comment").and_then(Value::as_str).unwrap_or(""),
+                    ),
                     steps_used: item.get("steps_used").and_then(Value::as_u64).unwrap_or(0),
                     max_steps: item.get("max_steps").and_then(Value::as_u64).unwrap_or(0),
                     changes: item.get("changes").and_then(Value::as_u64).unwrap_or(0),
@@ -321,34 +465,222 @@ impl GuardState {
                             .and_then(Value::as_str)
                             .unwrap_or("ok"),
                     ),
+                    reconcile_note: String::from(
+                        item.get("reconcile_note")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ),
                     undo_available,
                 });
             }
         }
-        // Prioritize active/suspended missions ahead of terminal records, newest first in each bucket.
+        // Prioritize submitted/open/suspended missions ahead of terminal history, newest first.
         parsed.sort_by(|a, b| {
             let rank = |st: &str| match st {
-                "open" | "submitted" => 0u8,
-                "suspended" => 1u8,
-                "merged" => 2u8,
-                _ => 3u8,
+                "submitted" => 0u8,
+                "open" => 1u8,
+                "suspended" => 2u8,
+                "merged" => 3u8,
+                _ => 4u8,
             };
             rank(&a.state).cmp(&rank(&b.state)).then(b.id.cmp(&a.id))
         });
-        parsed.truncate(16);
-        self.orphans = resp
-            .payload
-            .get("orphans")
-            .and_then(Value::as_list)
-            .map_or(0, <[Value]>::len);
+        parsed.truncate(32);
+
+        let mut orphans = Vec::new();
+        if let Some(list) = resp.payload.get("orphans").and_then(Value::as_list) {
+            for item in list {
+                orphans.push(OrphanBranchItem {
+                    branch_id: item.get("branch_id").and_then(Value::as_u64).unwrap_or(0),
+                    scope: String::from(
+                        item.get("scope").and_then(Value::as_str).unwrap_or("/work"),
+                    ),
+                    state: String::from(
+                        item.get("state").and_then(Value::as_str).unwrap_or("open"),
+                    ),
+                });
+            }
+        }
+        self.orphans = orphans;
         self.missions = parsed;
+
+        if self.missions.is_empty() {
+            self.mission_offset = 0;
+            self.selected_mission_id = None;
+            self.active_diff = None;
+        } else {
+            if self.mission_offset >= self.missions.len() {
+                self.mission_offset = self.missions.len() - 1;
+            }
+            let still_valid = self
+                .selected_mission_id
+                .is_some_and(|id| self.missions.iter().any(|m| m.id == id));
+            if !still_valid {
+                self.selected_mission_id = self.missions.first().map(|m| m.id);
+            }
+        }
     }
 
-    pub(super) fn inspect_mission_diff_inline(
-        &mut self,
-        mission_id: u64,
-        bus: &mut impl GuardBus,
-    ) -> bool {
+    pub(super) fn refresh_approvals(&mut self, bus: &mut impl GuardBus) {
+        let req = CallRequest {
+            service: String::from("approval"),
+            action: String::from("list"),
+            resource: String::from("service:approval"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            return;
+        };
+        if resp.status.is_err() {
+            return;
+        }
+        let mut parsed = Vec::new();
+        if let Some(entries) = resp.payload.get("entries").and_then(Value::as_list) {
+            for entry in entries {
+                if let Some(item) = ApprovalItem::from_value(entry) {
+                    parsed.push(item);
+                }
+            }
+        }
+        // Strictly pending-first (oldest pending first), then closed history (newest first).
+        parsed.sort_by(|a, b| match (a.is_pending(), b.is_pending()) {
+            (true, false) => core::cmp::Ordering::Less,
+            (false, true) => core::cmp::Ordering::Greater,
+            (true, true) => a.id.cmp(&b.id),
+            (false, false) => b.id.cmp(&a.id),
+        });
+        self.items = parsed;
+        if self.items.is_empty() {
+            self.approval_offset = 0;
+            self.selected_approval_id = None;
+            self.selected_approval_detail = None;
+        } else {
+            if self.approval_offset >= self.items.len() {
+                self.approval_offset = self.items.len() - 1;
+            }
+            let still_valid = self
+                .selected_approval_id
+                .is_some_and(|id| self.items.iter().any(|a| a.id == id));
+            if !still_valid {
+                self.selected_approval_id = self.items.get(self.approval_offset).map(|a| a.id);
+            }
+        }
+    }
+
+    pub(super) fn load_approval_detail(&mut self, id: u64, bus: &mut impl GuardBus) -> bool {
+        let req = CallRequest {
+            service: String::from("approval"),
+            action: String::from("show"),
+            resource: String::from("service:approval"),
+            args: vec![(String::from("id"), Value::U64(id))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                if let Some(detail) = ApprovalItem::from_value(&resp.payload) {
+                    self.selected_approval_detail = Some(detail);
+                    return true;
+                }
+                false
+            }
+            _ => {
+                self.selected_approval_detail = self.items.iter().find(|a| a.id == id).cloned();
+                false
+            }
+        }
+    }
+
+    pub(super) fn refresh_runs(&mut self, bus: &mut impl GuardBus) {
+        let mut args = Vec::new();
+        if self.run_filter_mission
+            && let Some(mid) = self.selected_mission_id
+        {
+            args.push((String::from("mission_id"), Value::U64(mid)));
+        }
+        let req = CallRequest {
+            service: String::from("run"),
+            action: String::from("list"),
+            resource: String::from("service:run"),
+            args,
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            return;
+        };
+        if resp.status.is_err() {
+            return;
+        }
+        let mut parsed = Vec::new();
+        if let Some(list) = resp.payload.get("runs").and_then(Value::as_list) {
+            for item in list {
+                if let Some(r) = RunItem::from_value(item) {
+                    parsed.push(r);
+                }
+            }
+        }
+        // Active runs first, then most recent runs first.
+        parsed.sort_by(|a, b| match (a.is_active(), b.is_active()) {
+            (true, false) => core::cmp::Ordering::Less,
+            (false, true) => core::cmp::Ordering::Greater,
+            _ => b.id.cmp(&a.id),
+        });
+        self.runs = parsed;
+        if self.runs.is_empty() {
+            self.run_offset = 0;
+            self.selected_run_id = None;
+            self.run_output = None;
+        } else {
+            if self.run_offset >= self.runs.len() {
+                self.run_offset = self.runs.len() - 1;
+            }
+            let still_valid = self
+                .selected_run_id
+                .is_some_and(|id| self.runs.iter().any(|r| r.id == id));
+            if !still_valid {
+                self.selected_run_id = self.runs.first().map(|r| r.id);
+            }
+        }
+    }
+
+    pub(super) fn load_run_output(&mut self, run_id: u64, bus: &mut impl GuardBus) -> bool {
+        let req = CallRequest {
+            service: String::from("run"),
+            action: String::from("output"),
+            resource: String::from("service:run"),
+            args: vec![
+                (String::from("run_id"), Value::U64(run_id)),
+                (String::from("offset"), Value::U64(0)),
+                (String::from("max_bytes"), Value::U64(16_384)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let prev_scroll = self
+                    .run_output
+                    .as_ref()
+                    .filter(|o| o.run_id == run_id)
+                    .map_or(0, |o| o.scroll_offset);
+                let mut view = RunOutputView::from_payload(run_id, &resp.payload);
+                let max_off = view.lines.len().saturating_sub(1);
+                view.scroll_offset = prev_scroll.min(max_off);
+                self.run_output = Some(view);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn load_mission_diff(&mut self, mission_id: u64, bus: &mut impl GuardBus) -> bool {
         let req = CallRequest {
             service: String::from("mission"),
             action: String::from("diff"),
@@ -360,171 +692,100 @@ impl GuardState {
         };
         match bus.call(&req) {
             Ok(resp) if resp.status.is_ok() => {
-                let view = ActiveDiffView::parse_payload(&resp.payload);
+                let prev_file = self
+                    .active_diff
+                    .as_ref()
+                    .filter(|d| d.mission_id == mission_id)
+                    .map_or(0, |d| d.selected_file);
+                let prev_scroll = self
+                    .active_diff
+                    .as_ref()
+                    .filter(|d| d.mission_id == mission_id)
+                    .map_or(0, |d| d.scroll_offset);
+                let mut view = ActiveDiffView::parse_payload(&resp.payload);
+                if prev_file < view.files.len() {
+                    view.selected_file = prev_file;
+                    view.scroll_offset = prev_scroll;
+                    view.clamp_scroll(self.estimated_diff_visible_rows());
+                }
                 self.diff_summary = view.summary_text();
-                self.status_line = format!(
-                    "Side-by-side diff for {} ({} files, {} conflicts)",
-                    view.display_branch,
-                    view.files.len(),
-                    view.conflicts
-                );
                 self.active_diff = Some(view);
                 true
             }
             _ => {
-                self.status_line = format!("Failed to inspect diff for mission #{mission_id}");
+                self.status_line = format!("Failed to load diff for mission #{mission_id}");
                 false
             }
         }
     }
 
-    pub(super) fn inspect_mission_diff(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
-        if self.inspect_mission_diff_inline(mission_id, bus) {
-            self.tab = GuardTab::Missions;
-        }
-    }
-
-    pub(super) fn merge_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
-        let title = self
-            .missions
-            .iter()
-            .find(|m| m.id == mission_id)
-            .map(|m| m.title.clone())
-            .unwrap_or_else(|| format!("#{mission_id}"));
+    pub(super) fn refresh_policy(&mut self, bus: &mut impl GuardBus) {
         let req = CallRequest {
-            service: String::from("mission"),
-            action: String::from("merge"),
-            resource: String::from("service:mission"),
-            args: vec![(String::from("mission_id"), Value::U64(mission_id))],
+            service: String::from("agent"),
+            action: String::from("policy_show"),
+            resource: String::from("service:agent"),
+            args: Vec::new(),
             expected_version: None,
             idempotency_key: None,
             confirmed: false,
         };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let applied = resp
-                    .payload
-                    .get("applied")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let revoked = resp
-                    .payload
-                    .get("revoked_grants")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                self.decisions += 1;
-                if let Some(ref mut d) = self.active_diff
-                    && d.mission_id == mission_id
-                {
-                    d.state = String::from("merged");
-                }
-                self.refresh(bus);
-                self.diff_summary = format!(
-                    "Merged mission {title} (mission/{mission_id}, {applied} files, {revoked} grants revoked)"
-                );
-                self.status_line = format!("Merged mission {title} ({applied} files)");
-            }
-            Ok(resp) if resp.status == Err(RBusError::Conflict) => {
-                self.diff_summary = format!("Merge blocked: mission {title} has live conflict");
-                self.status_line = format!("Conflict on mission {title}");
-            }
-            _ => {
-                self.status_line = format!("Failed to merge mission {title}");
-            }
-        }
-    }
-
-    pub(super) fn discard_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
-        let title = self
-            .missions
-            .iter()
-            .find(|m| m.id == mission_id)
-            .map(|m| m.title.clone())
-            .unwrap_or_else(|| format!("#{mission_id}"));
-        let req = CallRequest {
-            service: String::from("mission"),
-            action: String::from("discard"),
-            resource: String::from("service:mission"),
-            args: vec![(String::from("mission_id"), Value::U64(mission_id))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                self.decisions += 1;
-                if let Some(ref mut d) = self.active_diff
-                    && d.mission_id == mission_id
-                {
-                    d.state = String::from("discarded");
-                }
-                self.refresh(bus);
-                self.diff_summary = format!("Discarded mission {title} (live /work untouched)");
-                self.status_line = format!("Discarded mission {title}");
-            }
-            _ => {
-                self.status_line = format!("Failed to discard mission {title}");
-            }
-        }
-    }
-
-    pub(super) fn rollback_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("mission"),
-            action: String::from("rollback"),
-            resource: String::from("service:mission"),
-            args: vec![(String::from("mission_id"), Value::U64(mission_id))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let mode = resp
-                    .payload
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rolled_back");
-                self.decisions += 1;
-                if let Some(ref mut d) = self.active_diff
-                    && d.mission_id == mission_id
-                {
-                    d.state = String::from("rolled_back");
-                }
-                self.refresh(bus);
-                self.diff_summary = format!("Rolled back mission/{mission_id} ({mode})");
-                self.status_line = format!("Rolled back mission #{mission_id} ({mode})");
-            }
-            _ => {
-                self.status_line = format!("Failed to rollback mission #{mission_id}");
-            }
-        }
-    }
-
-    pub(super) fn step_approval_offset(&mut self, delta: isize) {
-        if self.items.is_empty() {
-            self.approval_offset = 0;
-            return;
-        }
-        let max_off = self.items.len().saturating_sub(1) as isize;
-        let next = (self.approval_offset as isize + delta).clamp(0, max_off);
-        self.approval_offset = next as usize;
-    }
-
-    pub(super) fn step_diff_file(&mut self, delta: isize) {
-        let Some(ref mut diff) = self.active_diff else {
+        let Ok(resp) = bus.call(&req) else {
             return;
         };
-        if diff.files.is_empty() {
+        if resp.status.is_err() {
             return;
         }
-        let len = diff.files.len() as isize;
-        let next = (diff.selected_file as isize + delta).rem_euclid(len) as usize;
-        diff.selected_file = next;
-        self.diff_summary = diff.summary_text();
+        let status = String::from(
+            resp.payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+        );
+        let rule_count = resp
+            .payload
+            .get("rule_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let error_code = String::from(
+            resp.payload
+                .get("error_code")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let error = String::from(
+            resp.payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let mut rules = Vec::new();
+        if let Some(list) = resp.payload.get("rules").and_then(Value::as_list) {
+            for r in list.iter().take(8) {
+                rules.push(PolicyRuleItem {
+                    label: String::from(r.get("label").and_then(Value::as_str).unwrap_or("")),
+                    agent: String::from(r.get("agent").and_then(Value::as_str).unwrap_or("*")),
+                    kind: String::from(r.get("kind").and_then(Value::as_str).unwrap_or("*")),
+                    scope: String::from(r.get("scope").and_then(Value::as_str).unwrap_or("?")),
+                    actions: String::from(r.get("actions").and_then(Value::as_str).unwrap_or("")),
+                    confirmation: String::from(
+                        r.get("confirmation")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none"),
+                    ),
+                    max_ttl_ms: r.get("max_ttl_ms").and_then(Value::as_u64).unwrap_or(0),
+                });
+            }
+        }
+        self.policy_status = PolicyStatus {
+            status,
+            rule_count,
+            error_code,
+            error,
+            rules,
+        };
     }
 
-    fn refresh_app_firewall(&mut self, bus: &mut impl GuardBus) {
+    pub(super) fn refresh_app_firewall(&mut self, bus: &mut impl GuardBus) {
         let req = CallRequest {
             service: String::from("net"),
             action: String::from("list_app_policies"),
@@ -569,37 +830,7 @@ impl GuardState {
         self.fw_rows = rows;
     }
 
-    pub(super) fn set_app_firewall_policy(
-        &mut self,
-        target: &str,
-        policy: &str,
-        bus: &mut impl GuardBus,
-    ) {
-        let req = CallRequest {
-            service: String::from("net"),
-            action: String::from("set_app_policy"),
-            resource: String::from("service:net"),
-            args: vec![
-                (String::from("target"), Value::Str(String::from(target))),
-                (String::from("policy"), Value::Str(String::from(policy))),
-            ],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                self.decisions += 1;
-                self.refresh(bus);
-                self.status_line = format!("Firewall: {target} -> {policy}");
-            }
-            _ => {
-                self.status_line = format!("Failed to update firewall for {target}");
-            }
-        }
-    }
-
-    fn refresh_audit_and_grants(&mut self, bus: &mut impl GuardBus) {
+    pub(super) fn refresh_audit_and_grants(&mut self, bus: &mut impl GuardBus) {
         let grants_req = CallRequest {
             service: String::from("audit"),
             action: String::from("grants"),
@@ -648,7 +879,7 @@ impl GuardState {
             service: String::from("audit"),
             action: String::from("tail"),
             resource: String::from("audit"),
-            args: vec![(String::from("limit"), Value::U64(12))],
+            args: vec![(String::from("limit"), Value::U64(16))],
             expected_version: None,
             idempotency_key: None,
             confirmed: false,
@@ -680,34 +911,7 @@ impl GuardState {
         }
     }
 
-    pub(super) fn revoke_pid(&mut self, pid: u64, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("audit"),
-            action: String::from("revoke_pid"),
-            resource: String::from("audit"),
-            args: vec![(String::from("pid"), Value::U64(pid))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let revoked = resp
-                    .payload
-                    .get("revoked_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                self.decisions += 1;
-                self.refresh(bus);
-                self.status_line = format!("Revoked {revoked} grants for PID {pid}");
-            }
-            _ => {
-                self.status_line = format!("Failed to revoke PID {pid}");
-            }
-        }
-    }
-
-    fn refresh_snapshots(&mut self, bus: &mut impl GuardBus) {
+    pub(super) fn refresh_snapshots(&mut self, bus: &mut impl GuardBus) {
         let req = CallRequest {
             service: String::from("snap"),
             action: String::from("list"),
@@ -734,86 +938,163 @@ impl GuardState {
         self.snapshots = snaps;
     }
 
-    pub(super) fn inspect_diff(&mut self, snap: &str, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("snap"),
-            action: String::from("diff"),
-            resource: String::from("/work"),
-            args: vec![(String::from("from"), Value::Str(String::from(snap)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let mut parts = Vec::new();
-                if let Some(entries) = resp.payload.get("entries").and_then(Value::as_list) {
-                    for entry in entries.iter().take(4) {
-                        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("chg");
-                        let path = entry.get("path").and_then(Value::as_str).unwrap_or("?");
-                        parts.push(format!("{kind} {path}"));
-                    }
-                }
-                if parts.is_empty() {
-                    self.diff_summary = format!("diff {snap}: clean (no changes)");
-                } else {
-                    self.diff_summary = format!("diff {snap}: {}", parts.join(", "));
-                }
-                self.status_line = format!("Inspected diff against {snap}");
+    // Selection & scroll helpers
+
+    pub(super) fn select_session(&mut self, session_id: u64, bus: &mut impl GuardBus) {
+        self.selected_session_id = Some(session_id);
+        if let Some(sess) = self.sessions.iter().find(|s| s.id == session_id).cloned() {
+            if let Some(mid) = sess.active_mission_id
+                && self.missions.iter().any(|m| m.id == mid)
+            {
+                self.select_mission(mid, bus);
             }
-            _ => {
-                self.diff_summary = format!("diff {snap}: failed");
-            }
+            let st = sess.effective_state(self.is_session_paused(session_id));
+            self.status_line = format!("Selected session #{} {} [{}]", sess.id, sess.name, st);
         }
     }
 
-    pub(super) fn rollback_snapshot(&mut self, snap: &str, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("snap"),
-            action: String::from("rollback"),
-            resource: String::from("/work"),
-            args: vec![(String::from("name"), Value::Str(String::from(snap)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                self.decisions += 1;
-                self.refresh_snapshots(bus);
-                self.diff_summary = format!("Rolled back workspace to {snap}");
-                self.status_line = format!("Rolled back to {snap}");
+    pub(super) fn select_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
+        self.selected_mission_id = Some(mission_id);
+        self.request_changes_open = false;
+        self.feedback_focused = false;
+        let _ = self.load_mission_diff(mission_id, bus);
+        if self.run_filter_mission {
+            self.refresh_runs(bus);
+            if let Some(rid) = self.selected_run_id {
+                let _ = self.load_run_output(rid, bus);
             }
-            _ => {
-                self.status_line = format!("Failed to rollback {snap}");
-            }
+        }
+        if let Some(m) = self.missions.iter().find(|m| m.id == mission_id) {
+            self.status_line = format!(
+                "Selected mission #{} {} [{}] ({} files)",
+                m.id,
+                m.title,
+                m.state_label(),
+                m.changes
+            );
         }
     }
 
-    pub(super) fn decide(&mut self, id: u64, approve: bool, bus: &mut impl GuardBus) {
-        let verb = if approve { "approve" } else { "deny" };
-        let req = CallRequest {
-            service: String::from("approval"),
-            action: String::from(verb),
-            resource: String::from("service:approval"),
-            args: vec![(String::from("id"), Value::U64(id))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                self.decisions += 1;
-                self.approval_offset = 0;
-                self.refresh(bus);
-                self.status_line = format!(
-                    "Ticket #{id} {}",
-                    if approve { "approved" } else { "denied" }
-                );
-            }
-            _ => {
-                self.status_line = format!("Failed to {verb} ticket #{id}");
-            }
+    pub(super) fn select_run(&mut self, run_id: u64, bus: &mut impl GuardBus) {
+        self.selected_run_id = Some(run_id);
+        let ok = self.load_run_output(run_id, bus);
+        if ok {
+            let bytes = self.run_output.as_ref().map_or(0, |o| o.output_bytes);
+            self.status_line = format!("Loaded console output for run #{run_id} ({bytes} B)");
+        } else {
+            self.status_line = format!("Failed to load console output for run #{run_id}");
         }
+    }
+
+    pub(super) fn select_approval(&mut self, id: u64, bus: &mut impl GuardBus) {
+        self.selected_approval_id = Some(id);
+        let _ = self.load_approval_detail(id, bus);
+        self.status_line = format!("Inspecting approval ticket #{id}");
+    }
+
+    pub(super) fn step_session_offset(&mut self, delta: isize) {
+        if self.sessions.is_empty() {
+            self.session_offset = 0;
+            return;
+        }
+        let max_off = self.sessions.len().saturating_sub(1) as isize;
+        self.session_offset = (self.session_offset as isize + delta).clamp(0, max_off) as usize;
+    }
+
+    pub(super) fn step_mission_offset(&mut self, delta: isize) {
+        if self.missions.is_empty() {
+            self.mission_offset = 0;
+            return;
+        }
+        let max_off = self.missions.len().saturating_sub(1) as isize;
+        self.mission_offset = (self.mission_offset as isize + delta).clamp(0, max_off) as usize;
+    }
+
+    pub(super) fn step_run_offset(&mut self, delta: isize) {
+        if self.runs.is_empty() {
+            self.run_offset = 0;
+            return;
+        }
+        let max_off = self.runs.len().saturating_sub(1) as isize;
+        self.run_offset = (self.run_offset as isize + delta).clamp(0, max_off) as usize;
+    }
+
+    pub(super) fn step_approval_offset(&mut self, delta: isize, bus: &mut impl GuardBus) {
+        if self.items.is_empty() {
+            self.approval_offset = 0;
+            self.selected_approval_id = None;
+            self.selected_approval_detail = None;
+            return;
+        }
+        let max_off = self.items.len().saturating_sub(1) as isize;
+        let next = (self.approval_offset as isize + delta).clamp(0, max_off) as usize;
+        self.approval_offset = next;
+        if let Some(id) = self.items.get(next).map(|i| i.id) {
+            self.selected_approval_id = Some(id);
+            let _ = self.load_approval_detail(id, bus);
+        }
+    }
+
+    pub(super) fn step_diff_file(&mut self, delta: isize) {
+        let Some(ref mut diff) = self.active_diff else {
+            return;
+        };
+        diff.step_file(delta);
+        self.diff_summary = diff.summary_text();
+    }
+
+    pub(super) fn estimated_diff_visible_rows(&self) -> usize {
+        let h = u64::from(self.client_h).max(240);
+        let header_h = if self.request_changes_open { 164 } else { 104 };
+        let panel_h = h.saturating_sub(52 + header_h + 32);
+        visible_diff_rows_for_height(panel_h)
+    }
+
+    pub(super) fn estimated_run_output_visible_lines(&self) -> usize {
+        let h = u64::from(self.client_h).max(240);
+        let total = h.saturating_sub(84);
+        let list_h = ((total * 44) / 100).clamp(112, 210);
+        let out_h = total.saturating_sub(list_h + 8);
+        (out_h.saturating_sub(42) / 16).clamp(2, 16) as usize
+    }
+
+    pub(super) fn scroll_diff(&mut self, delta: isize) {
+        let vis = self.estimated_diff_visible_rows();
+        if let Some(ref mut diff) = self.active_diff {
+            diff.scroll_by(delta, vis);
+            self.diff_summary = diff.summary_text();
+        }
+    }
+
+    pub(super) fn scroll_diff_home(&mut self) {
+        if let Some(ref mut diff) = self.active_diff {
+            diff.scroll_to_top();
+            self.diff_summary = diff.summary_text();
+        }
+    }
+
+    pub(super) fn scroll_diff_end(&mut self) {
+        let vis = self.estimated_diff_visible_rows();
+        if let Some(ref mut diff) = self.active_diff {
+            diff.scroll_to_bottom(vis);
+            self.diff_summary = diff.summary_text();
+        }
+    }
+
+    pub(super) fn scroll_run_output(&mut self, delta: isize) {
+        let vis = self.estimated_run_output_visible_lines();
+        if let Some(ref mut out) = self.run_output {
+            out.scroll_by(delta, vis);
+        }
+    }
+
+    pub(super) fn toggle_run_filter(&mut self, bus: &mut impl GuardBus) {
+        self.run_filter_mission = !self.run_filter_mission;
+        self.run_offset = 0;
+        self.refresh_runs(bus);
+        if let Some(rid) = self.selected_run_id {
+            let _ = self.load_run_output(rid, bus);
+        }
+        self.update_idle_status_line();
     }
 }

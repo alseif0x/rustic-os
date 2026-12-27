@@ -217,10 +217,11 @@ def verified(serial, records):
         "Rolled back to gui-snap-1",
         "Welcome to RusticOS",
         "clip=hello-m10",
-        "title=Agent Guard",
     ):
         if marker not in d1_section:
             return False
+    if "title=Agents" not in d1_section and "title=Agent Guard" not in d1_section:
+        return False
 
     # Browser section after trust load: W1 (+ M6 toolbar) -> W2 -> W3 -> W4 -> W5.
     post_trust = serial[trust_match.end() :]
