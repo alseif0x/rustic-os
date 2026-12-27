@@ -49,6 +49,8 @@ struct EngineMockBus {
     files: Vec<(String, String)>,
     host_bound_creds: Vec<(String, Vec<String>)>,
     plain_keys: Vec<(String, String)>,
+    deny_keyring_list: bool,
+    keyring_get_calls: usize,
     stream_queue: VecDeque<MockStreamSpec>,
     active_stream: Option<MockStreamSpec>,
     stream_start_error: Option<Result<CallResponse, RBusError>>,
@@ -77,6 +79,8 @@ impl EngineMockBus {
             files: Vec::new(),
             host_bound_creds: Vec::new(),
             plain_keys: Vec::new(),
+            deny_keyring_list: false,
+            keyring_get_calls: 0,
             stream_queue: VecDeque::new(),
             active_stream: None,
             stream_start_error: None,
@@ -223,6 +227,14 @@ impl AssistantBus for EngineMockBus {
                 None => Err(RBusError::Unsupported),
             },
             ("keyring", "list") => {
+                if self.deny_keyring_list {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 4,
+                    });
+                }
                 let creds: Vec<Value> = self
                     .host_bound_creds
                     .iter()
@@ -244,6 +256,7 @@ impl AssistantBus for EngineMockBus {
                 })
             }
             ("keyring", "get") => {
+                self.keyring_get_calls += 1;
                 let key = req.arg("key").and_then(Value::as_str).unwrap_or("");
                 if let Some((_, val)) = self.plain_keys.iter().find(|(k, _)| k == key) {
                     Ok(CallResponse {
@@ -831,6 +844,135 @@ fn provider_switch_and_host_bound_credentials_never_leak_wrong_key() {
     assert_eq!(bus.net_requests[2].credential, None);
     assert!(!bus.net_requests[2].headers.contains("sk-openai-secret"));
     assert!(!bus.net_requests[2].headers.contains("sk-ant-secret"));
+    assert_eq!(
+        bus.keyring_get_calls, 0,
+        "assistant must NEVER call keyring.get"
+    );
+}
+
+#[test]
+fn assistant_never_calls_keyring_get_and_relies_strictly_on_broker_credential_injection() {
+    // 1. Even when ONLY legacy plain keys exist in the keyring and the target is a canonical
+    //    provider host (`api.openai.com`), the assistant MUST NEVER call `keyring.get` and
+    //    MUST NEVER embed raw secret headers in the outbound request.
+    let mut legacy_bus = EngineMockBus::new();
+    legacy_bus.plain_keys.push((
+        String::from("openai_api_key"),
+        String::from("sk-legacy-plaintext-must-never-be-read"),
+    ));
+    legacy_bus.plain_keys.push((
+        String::from("anthropic_api_key"),
+        String::from("sk-ant-legacy-must-never-be-read"),
+    ));
+    legacy_bus.push_sse_turn(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"No raw key read\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    ]);
+    let openai_cfg =
+        AssistantConfig::parse("url=https://api.openai.com/v1/chat/completions").unwrap();
+    let mut engine = AssistantEngine::new(&openai_cfg, None);
+    engine.start_prompt("check legacy isolation", 100);
+    legacy_bus.step_until_idle(&mut engine, 15);
+    assert_eq!(
+        legacy_bus.keyring_get_calls, 0,
+        "assistant must NEVER fall back to legacy keyring.get"
+    );
+    assert_eq!(legacy_bus.net_requests.len(), 1);
+    assert_eq!(legacy_bus.net_requests[0].credential, None);
+    assert!(
+        !legacy_bus.net_requests[0]
+            .headers
+            .contains("sk-legacy-plaintext-must-never-be-read"),
+        "raw legacy key must never appear in HTTP headers"
+    );
+    assert!(
+        !legacy_bus.net_requests[0]
+            .headers
+            .contains("Authorization:"),
+        "assistant must never self-inject Authorization header"
+    );
+
+    // 2. With zero `service:keyring` grant (`keyring.list` Denied, matching hardened supervisor),
+    //    the assistant delegates strictly to broker host-bound `credential_inject` per provider
+    //    and refuses leaking credentials across providers or to non-canonical hosts.
+    let mut hardened_bus = EngineMockBus::new();
+    hardened_bus.deny_keyring_list = true;
+    hardened_bus.plain_keys.push((
+        String::from("openai_api_key"),
+        String::from("sk-openai-secret"),
+    ));
+    hardened_bus.plain_keys.push((
+        String::from("anthropic_api_key"),
+        String::from("sk-ant-secret"),
+    ));
+    hardened_bus.push_sse_turn(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"OpenAI injected\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    ]);
+    hardened_bus.push_sse_turn(&[
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic injected\"}}\n\n",
+    ]);
+    hardened_bus.push_sse_turn(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Custom host clean\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    ]);
+
+    let mut hardened = AssistantEngine::new(&openai_cfg, None);
+    hardened.start_prompt("openai request", 100);
+    hardened_bus.step_until_idle(&mut hardened, 15);
+    assert_eq!(hardened_bus.net_requests[0].host, "api.openai.com");
+    assert_eq!(
+        hardened_bus.net_requests[0].credential.as_deref(),
+        Some("openai_api_key")
+    );
+    assert!(
+        !hardened_bus.net_requests[0]
+            .headers
+            .contains("sk-openai-secret")
+    );
+
+    // Switch provider -> uses ONLY anthropic_api_key on api.anthropic.com (never openai_api_key!).
+    hardened.switch_provider(LlmProvider::Anthropic, 200);
+    hardened.start_prompt("anthropic request", 200);
+    hardened_bus.step_until_idle(&mut hardened, 15);
+    assert_eq!(hardened_bus.net_requests[1].host, "api.anthropic.com");
+    assert_eq!(
+        hardened_bus.net_requests[1].credential.as_deref(),
+        Some("anthropic_api_key")
+    );
+    assert!(
+        !hardened_bus.net_requests[1]
+            .headers
+            .contains("sk-openai-secret")
+    );
+    assert!(
+        !hardened_bus.net_requests[1]
+            .headers
+            .contains("sk-ant-secret")
+    );
+
+    // Non-canonical / local fixture host receives ZERO credential name and ZERO secret headers.
+    let fixture_cfg =
+        AssistantConfig::parse("url=https://evil.example.test/v1/chat/completions").unwrap();
+    let mut evil = AssistantEngine::new(&fixture_cfg, None);
+    evil.start_prompt("untrusted host", 300);
+    hardened_bus.step_until_idle(&mut evil, 15);
+    assert_eq!(hardened_bus.net_requests[2].host, "evil.example.test");
+    assert_eq!(hardened_bus.net_requests[2].credential, None);
+    assert!(
+        !hardened_bus.net_requests[2]
+            .headers
+            .contains("sk-openai-secret")
+    );
+    assert!(
+        !hardened_bus.net_requests[2]
+            .headers
+            .contains("sk-ant-secret")
+    );
+    assert_eq!(
+        hardened_bus.keyring_get_calls, 0,
+        "hardened assistant must NEVER call keyring.get"
+    );
 }
 
 #[test]

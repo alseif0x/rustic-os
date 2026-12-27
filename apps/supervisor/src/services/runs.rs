@@ -342,6 +342,7 @@ fn drain_pending_spawns(
                 args: &cmd_args,
                 grants: &grants,
                 admin_rbus: false,
+                expires_tick: None,
             },
             Some(ChildBinding::RunWorker { run_id }),
         ) {

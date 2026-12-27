@@ -8,6 +8,9 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+#[path = "services/assistant_policy.rs"]
+mod assistant_policy;
 pub mod control;
 #[cfg(test)]
 #[path = "services/dyn_elf.rs"]

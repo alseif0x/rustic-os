@@ -984,6 +984,36 @@ def _wait_for_tree(shell, win_id, predicate, desc, deadline):
     )
 
 
+def _confirm_trusted_prompt(shell, qmp, win_id, desc, deadline, pump):
+    """Wait for the compositor Trusted System Prompt to arm (800 ms) and confirm via hardware Enter."""
+    _wait_for_tree(
+        shell,
+        win_id,
+        lambda nodes: any(
+            n["name"] == "status"
+            and "Awaiting Trusted System Prompt confirmation" in n["text"]
+            for n in nodes
+        ),
+        f"{desc} (awaiting Trusted System Prompt)",
+        deadline,
+    )
+    last_poll = ""
+    while time.monotonic() < deadline:
+        last_poll = shell.run_command("ui prompt poll", deadline)
+        if "active=1" in last_poll and "armed=1" in last_poll:
+            break
+        if "active=0" in last_poll:
+            raise RuntimeError(
+                f"Trusted System Prompt closed before hardware confirmation ({desc}):\n{last_poll}"
+            )
+        qmp._pause(0.1, deadline=deadline, pump=pump)
+    else:
+        raise RuntimeError(
+            f"timed out waiting for Trusted System Prompt to arm ({desc}):\n{last_poll}"
+        )
+    qmp.send_key("ret", deadline=deadline, pump=pump)
+
+
 def _start_bg_tab(shell, extra_args, deadline):
     cmd = f"browse {BROWSER_TAB_GUEST_PATH} bg=1 {extra_args}"
     out = shell.run_command(cmd, deadline)
@@ -1701,6 +1731,14 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     )
     approve1_btn = next(n for n in guard2_nodes if n["name"] == "approve_1")
     shell.run_command(f"ui action {guard2_win['id']} {approve1_btn['id']} click", deadline)
+    _confirm_trusted_prompt(
+        shell,
+        qmp,
+        guard2_win["id"],
+        "M14 Agents ticket #1",
+        deadline,
+        pump,
+    )
     _wait_for_tree(
         shell,
         guard2_win["id"],
@@ -2122,6 +2160,14 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     )
     br_merge_btn = next(n for n in m19_draft_nodes if n["name"] == "mission_merge_active")
     shell.run_command(f"ui action {m19_guard_win['id']} {br_merge_btn['id']} click", deadline)
+    _confirm_trusted_prompt(
+        shell,
+        qmp,
+        m19_guard_win["id"],
+        "M19 Agents Merge ai-draft",
+        deadline,
+        pump,
+    )
     m19_after_merge, _ = _wait_for_tree(
         shell,
         m19_guard_win["id"],

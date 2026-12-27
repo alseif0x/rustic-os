@@ -15,6 +15,7 @@ use rustic_sdk::{
 
 use super::*;
 
+use super::assistant_launch::AssistantSessionSetup;
 use super::child_binding::ChildBinding;
 use super::desktop::{notify_desktop_toast, query_active_session};
 use super::telemetry::publish_live_telemetry;
@@ -83,6 +84,22 @@ pub(super) fn spawn_bound_launcher_elf(
     spec: LauncherSpec<'_>,
     binding: Option<ChildBinding>,
 ) -> Option<u64> {
+    spawn_bound_launcher_elf_with_session(me, vfs, rbus, jobs, pending_rbus, spec, binding, None)
+}
+
+/// Spawns a child ELF with optional pre-start `AgentSession` + egress setup, explicit grant TTL,
+/// and optional broker role binding before its first instruction executes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_bound_launcher_elf_with_session(
+    me: u64,
+    vfs: &mut VfsStack,
+    rbus: &mut RBusStack,
+    jobs: &mut Vec<TrackedJob>,
+    pending_rbus: &[PendingRBusChild],
+    spec: LauncherSpec<'_>,
+    binding: Option<ChildBinding>,
+    agent_session: Option<&AssistantSessionSetup<'_>>,
+) -> Option<u64> {
     if jobs.len() + pending_rbus.len() >= MAX_JOBS {
         return None;
     }
@@ -130,6 +147,21 @@ pub(super) fn spawn_bound_launcher_elf(
     };
 
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
+    let mut opened_session_id: Option<u64> = None;
+    let mut effective_expires_tick = spec.expires_tick;
+    if let Some(setup) = agent_session {
+        let Some((sid, session_grant_exp)) = setup.establish(rbus, child_pid) else {
+            let _ = rbus.client.revoke_subject(subject);
+            kill_and_reap(child_pid);
+            return None;
+        };
+        opened_session_id = Some(sid);
+        effective_expires_tick = Some(match effective_expires_tick {
+            Some(req_exp) => req_exp.min(session_grant_exp),
+            None => session_grant_exp,
+        });
+    }
+
     for (scope, actions, confirmation) in spec.grants {
         let payload = GrantIssuePayload {
             subject,
@@ -137,10 +169,13 @@ pub(super) fn spawn_bound_launcher_elf(
             actions: *actions,
             autonomy: AutonomyMode::Delegated,
             confirmation: *confirmation,
-            expires_tick: None,
+            expires_tick: effective_expires_tick,
             snapshot_name: None,
         };
         if rbus.client.grant_issue(&payload).is_err() {
+            if let Some(sid) = opened_session_id {
+                AssistantSessionSetup::rollback(rbus, sid);
+            }
             let _ = rbus.client.revoke_subject(subject);
             kill_and_reap(child_pid);
             return None;
@@ -150,6 +185,9 @@ pub(super) fn spawn_bound_launcher_elf(
     if let Some(binding) = binding
         && !binding.bind(rbus, child_pid)
     {
+        if let Some(sid) = opened_session_id {
+            AssistantSessionSetup::rollback(rbus, sid);
+        }
         let _ = rbus.client.revoke_subject(subject);
         kill_and_reap(child_pid);
         return None;
@@ -167,6 +205,9 @@ pub(super) fn spawn_bound_launcher_elf(
     ])
     .is_err()
     {
+        if let Some(sid) = opened_session_id {
+            AssistantSessionSetup::rollback(rbus, sid);
+        }
         let _ = rbus.client.revoke_subject(subject);
         kill_and_reap(child_pid);
         return None;
@@ -279,6 +320,7 @@ pub(super) fn launch_browser_app(
             args: &args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     ) {
         bind_app_firewall_role(rbus, pid, "browser");
@@ -468,6 +510,7 @@ pub(super) fn launch_terminal_app(
             args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -547,6 +590,7 @@ pub(super) fn launch_files_app(
             args: &effective_args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -596,6 +640,7 @@ pub(super) fn launch_install_gui_app(
             args: "win_x=210 win_y=110 win_w=860 win_h=560",
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -647,6 +692,7 @@ pub(super) fn launch_login_gui_app(
             args: &args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -733,6 +779,7 @@ pub(super) fn launch_settings_app(
             args: "win_x=220 win_y=44 win_w=600 win_h=548",
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -795,6 +842,7 @@ pub(super) fn launch_sysmon_app(
             args: "win_x=150 win_y=54 win_w=580 win_h=462",
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -851,6 +899,7 @@ pub(super) fn launch_wasm_ui_app(
             args: &args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -912,6 +961,7 @@ pub(super) fn launch_user_elf_ui_app(
             args: "",
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -1025,6 +1075,7 @@ pub(super) fn launch_store_app(
             args: &args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     ) {
         bind_app_firewall_role(rbus, pid, "store");
@@ -1094,6 +1145,7 @@ pub(super) fn launch_editor_gui_app(
             args: &args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -1170,6 +1222,7 @@ pub(super) fn launch_viewer_app(
             args: &args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -1248,6 +1301,7 @@ pub(super) fn launch_spotlight_app(
             args: &args,
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -1310,6 +1364,7 @@ pub(super) fn launch_hwdiag_app(
             args: "win_x=110 win_y=56 win_w=600 win_h=460",
             grants: &grants,
             admin_rbus: false,
+            expires_tick: None,
         },
     );
 }
@@ -1359,6 +1414,7 @@ pub(super) fn dispatch_desktop_app_launch(
                         args: "win_x=96 win_y=48 win_w=860 win_h=540",
                         grants: &[],
                         admin_rbus: true,
+                        expires_tick: None,
                     },
                 );
             }
@@ -1384,6 +1440,7 @@ pub(super) fn dispatch_desktop_app_launch(
                         args: "win_x=100 win_y=48 win_w=760 win_h=480",
                         grants: &[],
                         admin_rbus: true,
+                        expires_tick: None,
                     },
                 );
             }

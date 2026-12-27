@@ -16,6 +16,8 @@ use super::model::{
     MissionItem, OrphanBranchItem, PermSubview, PolicyRuleItem, PolicyStatus, RunItem,
     RunOutputView, SubjectGrants,
 };
+use super::render_security::wrap_full_content_lines;
+use super::trusted::{PendingTrustedPrompt, STATUS_AWAITING_TRUSTED_PROMPT};
 use super::{GuardBus, MAX_VISIBLE_AUDIT, MAX_VISIBLE_FW, MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS};
 
 pub(super) const FEEDBACK_PRESETS: [&str; 3] = [
@@ -60,11 +62,15 @@ pub(super) struct GuardState {
     pub(super) approval_offset: usize,
     pub(super) selected_approval_id: Option<u64>,
     pub(super) selected_approval_detail: Option<ApprovalItem>,
+    pub(super) approval_content_scroll: usize,
     pub(super) policy_status: PolicyStatus,
     pub(super) subjects: Vec<SubjectGrants>,
     pub(super) fw_rows: Vec<AppFirewallRow>,
     pub(super) fw_total_allowed: u64,
     pub(super) fw_total_blocked: u64,
+
+    // Compositor Trusted System Prompt (P1 #8)
+    pub(super) pending_trusted: Option<PendingTrustedPrompt>,
 
     // History tab (Mission history + Snapshots + Chained Audit)
     pub(super) snapshots: Vec<String>,
@@ -107,11 +113,13 @@ impl GuardState {
             approval_offset: 0,
             selected_approval_id: None,
             selected_approval_detail: None,
+            approval_content_scroll: 0,
             policy_status: PolicyStatus::default(),
             subjects: Vec::new(),
             fw_rows: Vec::new(),
             fw_total_allowed: 0,
             fw_total_blocked: 0,
+            pending_trusted: None,
             snapshots: Vec::new(),
             audit_rows: Vec::new(),
             audit_verify: AuditVerifyStatus::Unchecked,
@@ -182,11 +190,28 @@ impl GuardState {
         self.refresh_app_firewall(bus);
 
         if let Some(mid) = self.selected_mission_id {
-            let need_diff = self
-                .active_diff
-                .as_ref()
-                .is_none_or(|d| d.mission_id != mid);
-            if need_diff {
+            let mission_meta = self.missions.iter().find(|m| m.id == mid);
+            let diff_stale = match (&self.active_diff, mission_meta) {
+                (None, _) => true,
+                (Some(d), _) if d.mission_id != mid => true,
+                (Some(d), Some(m)) => {
+                    d.state != m.state
+                        || d.review_digest != m.review_digest
+                        || d.conflicts != m.conflicts
+                }
+                (Some(_), None) => true,
+            };
+            if diff_stale {
+                // Immediately invalidate any stale displayed diff so a failed re-fetch can NEVER
+                // leave a stale digest mergeable on screen (P1 #4).
+                if let Some(ref d) = self.active_diff
+                    && (d.mission_id != mid
+                        || mission_meta.is_none_or(|m| {
+                            d.state != m.state || d.review_digest != m.review_digest
+                        }))
+                {
+                    self.active_diff = None;
+                }
                 let _ = self.load_mission_diff(mid, bus);
             }
         }
@@ -208,6 +233,10 @@ impl GuardState {
     }
 
     pub(super) fn update_idle_status_line(&mut self) {
+        if self.pending_trusted.is_some() {
+            self.status_line = String::from(STATUS_AWAITING_TRUSTED_PROMPT);
+            return;
+        }
         let pending_cnt = self.pending_approval_count();
         let active_sessions = self
             .sessions
@@ -289,6 +318,21 @@ impl GuardState {
     pub(super) fn selected_mission(&self) -> Option<&MissionItem> {
         self.selected_mission_id
             .and_then(|id| self.missions.iter().find(|m| m.id == id))
+    }
+
+    /// Returns `true` strictly when `m` is `Submitted` and `self.active_diff` is loaded for
+    /// that exact mission with a non-empty `review_digest` matching the mission list (`P1 #4`).
+    pub(super) fn can_merge_selected_mission(&self, m: &MissionItem) -> bool {
+        if m.state != "submitted" {
+            return false;
+        }
+        let Some(ref diff) = self.active_diff else {
+            return false;
+        };
+        diff.mission_id == m.id
+            && diff.state == "submitted"
+            && !diff.review_digest.is_empty()
+            && (m.review_digest.is_empty() || diff.review_digest == m.review_digest)
     }
 
     pub(super) fn selected_run(&self) -> Option<&RunItem> {
@@ -557,6 +601,7 @@ impl GuardState {
             self.approval_offset = 0;
             self.selected_approval_id = None;
             self.selected_approval_detail = None;
+            self.approval_content_scroll = 0;
         } else {
             if self.approval_offset >= self.items.len() {
                 self.approval_offset = self.items.len() - 1;
@@ -566,6 +611,7 @@ impl GuardState {
                 .is_some_and(|id| self.items.iter().any(|a| a.id == id));
             if !still_valid {
                 self.selected_approval_id = self.items.get(self.approval_offset).map(|a| a.id);
+                self.approval_content_scroll = 0;
             }
         }
     }
@@ -575,7 +621,11 @@ impl GuardState {
             service: String::from("approval"),
             action: String::from("show"),
             resource: String::from("service:approval"),
-            args: vec![(String::from("id"), Value::U64(id))],
+            args: vec![
+                (String::from("id"), Value::U64(id)),
+                (String::from("offset"), Value::U64(0)),
+                (String::from("max_bytes"), Value::U64(8_192)),
+            ],
             expected_version: None,
             idempotency_key: None,
             confirmed: false,
@@ -692,18 +742,20 @@ impl GuardState {
         };
         match bus.call(&req) {
             Ok(resp) if resp.status.is_ok() => {
-                let prev_file = self
+                let prev_same = self
                     .active_diff
                     .as_ref()
-                    .filter(|d| d.mission_id == mission_id)
-                    .map_or(0, |d| d.selected_file);
-                let prev_scroll = self
-                    .active_diff
-                    .as_ref()
-                    .filter(|d| d.mission_id == mission_id)
-                    .map_or(0, |d| d.scroll_offset);
+                    .filter(|d| d.mission_id == mission_id);
+                let prev_digest = prev_same
+                    .map(|d| d.review_digest.clone())
+                    .unwrap_or_default();
+                let prev_file = prev_same.map_or(0, |d| d.selected_file);
+                let prev_scroll = prev_same.map_or(0, |d| d.scroll_offset);
                 let mut view = ActiveDiffView::parse_payload(&resp.payload);
-                if prev_file < view.files.len() {
+                if !prev_digest.is_empty()
+                    && view.review_digest == prev_digest
+                    && prev_file < view.files.len()
+                {
                     view.selected_file = prev_file;
                     view.scroll_offset = prev_scroll;
                     view.clamp_scroll(self.estimated_diff_visible_rows());
@@ -713,6 +765,13 @@ impl GuardState {
                 true
             }
             _ => {
+                if self
+                    .active_diff
+                    .as_ref()
+                    .is_some_and(|d| d.mission_id == mission_id)
+                {
+                    self.active_diff = None;
+                }
                 self.status_line = format!("Failed to load diff for mission #{mission_id}");
                 false
             }
@@ -987,6 +1046,9 @@ impl GuardState {
     }
 
     pub(super) fn select_approval(&mut self, id: u64, bus: &mut impl GuardBus) {
+        if self.selected_approval_id != Some(id) {
+            self.approval_content_scroll = 0;
+        }
         self.selected_approval_id = Some(id);
         let _ = self.load_approval_detail(id, bus);
         self.status_line = format!("Inspecting approval ticket #{id}");
@@ -1024,6 +1086,7 @@ impl GuardState {
             self.approval_offset = 0;
             self.selected_approval_id = None;
             self.selected_approval_detail = None;
+            self.approval_content_scroll = 0;
             return;
         }
         let max_off = self.items.len().saturating_sub(1) as isize;
@@ -1031,6 +1094,7 @@ impl GuardState {
         self.approval_offset = next;
         if let Some(id) = self.items.get(next).map(|i| i.id) {
             self.selected_approval_id = Some(id);
+            self.approval_content_scroll = 0;
             let _ = self.load_approval_detail(id, bus);
         }
     }
@@ -1086,6 +1150,52 @@ impl GuardState {
         if let Some(ref mut out) = self.run_output {
             out.scroll_by(delta, vis);
         }
+    }
+
+    pub(super) fn estimated_approval_content_metrics(&self) -> (usize, usize) {
+        let w = u64::from(self.client_w).max(320);
+        let h = u64::from(self.client_h).max(240);
+        let sidebar_w = if w < 540 {
+            0
+        } else if w >= 880 {
+            226
+        } else if w >= 720 {
+            206
+        } else {
+            184
+        };
+        let detail_w = w.saturating_sub(sidebar_w + 40);
+        let max_ch = (detail_w.saturating_sub(24) / 7).max(18) as usize;
+        let content_y = if w >= 540 { 50u64 } else { 44u64 };
+        let status_y = h.saturating_sub(24);
+        let total_h = status_y.saturating_sub(content_y + 6);
+        let appr_h = ((total_h * 58) / 100).clamp(198, 316);
+        let rows_used = self.items.len().min(if appr_h >= 278 { 3 } else { 2 }) as u64;
+        let det_h = appr_h.saturating_sub(36 + rows_used * 28 + 6);
+        let has_reason = self
+            .selected_approval()
+            .is_some_and(|a| a.agent_reason.is_some());
+        let is_pending = self
+            .selected_approval()
+            .is_some_and(ApprovalItem::is_pending);
+        let overhead = 40 + if is_pending { 30 } else { 6 } + if has_reason { 38 } else { 0 } + 14;
+        let vis = (det_h.saturating_sub(overhead) / 13).clamp(1, 10) as usize;
+        (max_ch, vis)
+    }
+
+    pub(super) fn scroll_approval_content(&mut self, delta: isize) {
+        let Some(content) = self
+            .selected_approval()
+            .map(|a| String::from(a.inspectable_content()))
+        else {
+            self.approval_content_scroll = 0;
+            return;
+        };
+        let (max_ch, vis) = self.estimated_approval_content_metrics();
+        let total = wrap_full_content_lines(&content, max_ch).len();
+        let max_off = total.saturating_sub(vis.max(1));
+        let next = (self.approval_content_scroll as isize + delta).clamp(0, max_off as isize);
+        self.approval_content_scroll = next as usize;
     }
 
     pub(super) fn toggle_run_filter(&mut self, bus: &mut impl GuardBus) {
