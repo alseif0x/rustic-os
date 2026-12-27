@@ -433,11 +433,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
         home
     }
 
-    fn resolve_user_role(&self, entries: &[ShadowEntry], username: &str) -> UserRole {
-        entries
-            .iter()
-            .find(|e| e.username == username)
-            .map_or(UserRole::Standard, |e| e.role)
+    fn resolve_user_role(
+        &self,
+        entries: &[ShadowEntry],
+        shadow_missing: bool,
+        username: &str,
+    ) -> UserRole {
+        if let Some(entry) = entries.iter().find(|e| e.username == username) {
+            entry.role
+        } else if shadow_missing && !self.session_locked {
+            UserRole::Admin
+        } else {
+            UserRole::Standard
+        }
     }
 
     pub(crate) fn persist_settings_kv(&mut self, key: &str, value: &str) {
@@ -481,7 +489,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ShadowLoad::Corrupt => (Vec::new(), true, true),
         };
         let has_password = shadow.iter().any(|e| e.username == user);
-        let role = self.resolve_user_role(&shadow, &user);
+        let role = self.resolve_user_role(&shadow, !shadow_configured, &user);
         let (hostname, lang, timezone, tz_offset_min) = self.read_system_meta();
         let payload = Value::Map(vec![
             (String::from("locked"), Value::Bool(self.session_locked)),
@@ -632,7 +640,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         self.session_locked = false;
         self.active_user = String::from(username);
-        let role = self.resolve_user_role(&shadow, username);
+        let role = self.resolve_user_role(&shadow, false, username);
         let home = self.ensure_home_dir(username);
         self.init_user_profile_defaults(username);
 
@@ -963,17 +971,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_session_users(&mut self) -> Result<ExecSuccess, ExecFailure> {
         let default_user = self.configured_default_user();
-        let (shadow, shadow_corrupt) = match self.load_shadow_state() {
-            ShadowLoad::Loaded(entries) => (entries, false),
-            ShadowLoad::Missing => (Vec::new(), false),
-            ShadowLoad::Corrupt => (Vec::new(), true),
+        let (shadow, shadow_missing, shadow_corrupt) = match self.load_shadow_state() {
+            ShadowLoad::Loaded(entries) => (entries, false, false),
+            ShadowLoad::Missing => (Vec::new(), true, false),
+            ShadowLoad::Corrupt => (Vec::new(), false, true),
         };
         let active_user = if self.active_user.is_empty() {
             default_user.clone()
         } else {
             self.active_user.clone()
         };
-        let active_role = self.resolve_user_role(&shadow, &active_user);
+        let active_role = self.resolve_user_role(&shadow, shadow_missing, &active_user);
         let mut names: Vec<String> = shadow.iter().map(|e| e.username.clone()).collect();
         if !names.iter().any(|n| n == &default_user) {
             names.push(default_user);
@@ -983,7 +991,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map(|u| {
                 let entry = shadow.iter().find(|e| &e.username == u);
                 let has_pw = entry.is_some();
-                let role = self.resolve_user_role(&shadow, u);
+                let role = self.resolve_user_role(&shadow, shadow_missing, u);
                 Value::Map(vec![
                     (String::from("username"), Value::Str(u.clone())),
                     (
