@@ -10,15 +10,16 @@ use alloc::vec::Vec;
 
 use rustic_agent::{
     DEFAULT_RUN_OUTPUT_SLICE_BYTES, MAX_RUN_OUTPUT_SLICE_BYTES, NewRunParams, RUN_TICKS_PER_SEC,
-    RUN_WAIT_MAX_WAIT_S, RunError, RunKind, RunState,
+    RUN_WAIT_MAX_WAIT_S, RunError, RunKind, RunRecord, RunState, path_within_scope,
+    resolve_run_entry,
 };
-use rustic_rbus::{CallRequest, RBusError, Value};
+use rustic_rbus::{AuditOutcome, CallRequest, RBusError, Value};
 
 use crate::engine::{
     BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, optional_str_arg,
     require_str_arg,
 };
-use crate::mission::MissionState;
+use crate::mission::{MissionState, mission_vfs_path};
 use crate::run_schema::{encode_pending_kill, encode_run_summary, encode_run_wait_snapshot};
 
 pub(crate) const fn map_run_error(err: RunError) -> RBusError {
@@ -122,7 +123,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             "output" => self.exec_run_output(caller, req),
             "list" => self.exec_run_list(caller, req),
             "append_output" => self.exec_run_append_output(caller, req),
-            "poll_spawn" => self.exec_run_poll_spawn(caller),
+            "poll_spawn" => self.exec_run_poll_spawn(caller, tick),
             "bind_worker" => self.exec_run_bind_worker(caller, req, tick),
             "poll_kills" => self.exec_run_poll_kills(caller, tick),
             "complete" => self.exec_run_complete(caller, req, tick),
@@ -198,6 +199,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let args = parse_run_args(req)?;
         let timeout_s = parse_optional_timeout_s(req)?;
 
+        // For native ELF runs, capture the exact VFS path and verified `Stat.generation`
+        // at enqueue time so `run.poll_spawn` and `run.bind_worker` close the post-approval
+        // TOCTOU window if the ELF is modified or removed before spawn/bind!
+        let (expected_elf_path, expected_elf_generation) = if kind == RunKind::Elf {
+            let resolved = resolve_run_entry(RunKind::Elf, &mission.scope, raw_entry)
+                .map_err(|e| ExecFailure::with_detail(map_run_error(e), e.as_str()))?;
+            let vfs_path = if path_within_scope(&resolved, &mission.scope) {
+                mission_vfs_path(mission.branch_id, &mission.scope, &resolved)
+                    .unwrap_or_else(|_| resolved.clone())
+            } else {
+                resolved
+            };
+            let generation = match self.fs.stat(&vfs_path) {
+                Ok(st) => st.generation,
+                Err(_) => 0,
+            };
+            (Some(vfs_path), Some(generation))
+        } else {
+            (None, None)
+        };
+
         let rec = self
             .runs
             .enqueue(NewRunParams {
@@ -211,6 +233,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 args,
                 timeout_s,
                 created_tick: tick,
+                expected_elf_path,
+                expected_elf_generation,
             })
             .map_err(|e| ExecFailure::with_detail(map_run_error(e), e.as_str()))?
             .clone();
@@ -401,14 +425,70 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("run:{}", outcome.run_id)))
     }
 
-    fn exec_run_poll_spawn(&mut self, caller: CallerContext) -> Result<ExecSuccess, ExecFailure> {
+    /// Re-verifies that a native ELF run's target binary still exists with the exact
+    /// `Stat.generation` recorded when the run was approved/enqueued.
+    fn verify_elf_run_unchanged(&mut self, rec: &RunRecord) -> bool {
+        if rec.kind != RunKind::Elf {
+            return true;
+        }
+        let (Some(elf_path), Some(expected_gen)) = (
+            rec.expected_elf_path.as_deref(),
+            rec.expected_elf_generation,
+        ) else {
+            return true;
+        };
+        matches!(self.fs.stat(elf_path), Ok(st) if st.generation == expected_gen)
+    }
+
+    /// Marks an ELF run `Failed("elf_changed_after_approval")`, cleans up owning session tracking,
+    /// and appends an explicit audit record for the post-approval TOCTOU rejection.
+    fn fail_elf_toctou_run(&mut self, rec: &RunRecord, tick: u64) {
+        let _ = self.runs.complete(
+            rec.id,
+            RunState::Failed,
+            None,
+            None,
+            "elf_changed_after_approval",
+            tick,
+        );
+        if let Some(sid) = rec.session_id {
+            let _ = self.agent_sessions.confirm_run_stopped(sid, rec.id, tick);
+            self.agent_sessions.finish_run(sid, rec.id);
+        }
+        let elf_path = rec.expected_elf_path.as_deref().unwrap_or(&rec.entry);
+        let _ = self.record_audit(
+            tick,
+            rec.owner,
+            None,
+            "run",
+            "elf_toctou_rejected",
+            &format!("run/{}:{elf_path}", rec.id),
+            AuditOutcome::from_error(RBusError::Conflict),
+            "elf_changed_after_approval",
+        );
+    }
+
+    fn exec_run_poll_spawn(
+        &mut self,
+        caller: CallerContext,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
         if !caller.is_admin {
             return Err(ExecFailure::with_detail(
                 RBusError::Denied,
                 "admin_required",
             ));
         }
-        let payload = match self.runs.take_pending_spawn() {
+        let mut next_valid = None;
+        while let Some(rec) = self.runs.take_pending_spawn() {
+            if !self.verify_elf_run_unchanged(&rec) {
+                self.fail_elf_toctou_run(&rec, tick);
+                continue;
+            }
+            next_valid = Some(rec);
+            break;
+        }
+        let payload = match next_valid {
             Some(rec) => {
                 let args: Vec<Value> = rec.args.into_iter().map(Value::Str).collect();
                 Value::Map(vec![
@@ -444,11 +524,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let run_id = require_u64_id(req, "run_id", "invalid_run_id")?;
         let pid = require_u64_id(req, "pid", "invalid_worker_pid")?;
-        let timeout_s = self
+        let snapshot = self
             .runs
             .get(run_id)
-            .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "run_not_found"))?
-            .timeout_s;
+            .cloned()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "run_not_found"))?;
+        if !self.verify_elf_run_unchanged(&snapshot) {
+            self.fail_elf_toctou_run(&snapshot, tick);
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "elf_changed_after_approval",
+            ));
+        }
+        let timeout_s = snapshot.timeout_s;
         let deadline_tick = tick.saturating_add(timeout_s.saturating_mul(RUN_TICKS_PER_SEC));
         let rec = self
             .runs

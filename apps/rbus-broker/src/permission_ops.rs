@@ -8,8 +8,9 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use rustic_agent::{
-    ApprovalDecisionKind, ApprovalError, DEFAULT_APPROVAL_SHOW_MAX_BYTES, MAX_AGENT_TTL,
-    MAX_AGENT_TTL_TICKS, MAX_APPROVAL_SHOW_MAX_BYTES, SessionError, ms_to_ticks,
+    AGENT_TICK_MS, ApprovalDecisionKind, ApprovalError, DEFAULT_APPROVAL_SHOW_MAX_BYTES,
+    MAX_AGENT_TTL, MAX_AGENT_TTL_TICKS, MAX_APPROVAL_SHOW_MAX_BYTES, SessionError,
+    format_duration_ms, ms_to_ticks,
 };
 use rustic_rbus::{
     ActionMask, AuditOutcome, AutonomyMode, CallRequest, ConfirmationPolicy, RBusError,
@@ -17,12 +18,21 @@ use rustic_rbus::{
 };
 
 use crate::agent_pairing_ops::is_forbidden_agent_workspace;
-use crate::app_firewall::{AppEgressMode, is_valid_exact_egress_host, strip_host_brackets};
+use crate::app_firewall::{
+    AppEgressMode, canonicalize_ip_literal, is_valid_exact_egress_host, strip_host_brackets,
+};
+use crate::approval_preview::{format_binary_preview, format_value_preview};
 use crate::approval_schema::{encode_exact_summary, map_approval_error};
 use crate::engine::{
     ApprovalRecord, BrokerEngine, BrokerFs, DEFAULT_APPROVAL_TTL_TICKS, ExecFailure, ExecSuccess,
     optional_str_arg,
 };
+
+/// Live workspace mutating actions that MUST ALWAYS require per-operation exact-content
+/// confirmation (Rule 3), even when granted via an approved `permission_request`.
+const LIVE_WORKSPACE_MUTATING_ACTIONS: ActionMask = ActionMask::WRITE
+    .union(ActionMask::CREATE)
+    .union(ActionMask::DELETE);
 
 /// Concrete, validated permission mutation executed when a human approves an `approval.request`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,12 +43,13 @@ pub(crate) enum PermissionGrantSpec {
         actions: ActionMask,
         ttl_ticks: u64,
     },
-    /// Add an exact `(host, port)` allow rule in `self.app_firewall` plus a matching finite-TTL
-    /// `service:net` grant so the agent can reach ONLY that exact destination.
+    /// Add an exact `(host, port, actions, expires_tick, pinned_ip)` allow rule in
+    /// `self.app_firewall` plus a matching finite-TTL `service:net` grant.
     EgressAllow {
         host: String,
         port: u16,
         net_actions: ActionMask,
+        pinned_ip: Option<String>,
         ttl_ticks: u64,
     },
 }
@@ -49,6 +60,7 @@ pub(crate) struct ValidatedPermissionRequest {
     pub(crate) canonical_resource: String,
     pub(crate) preview: String,
     pub(crate) net_host: Option<String>,
+    pub(crate) ttl_ms: u64,
     pub(crate) spec: PermissionGrantSpec,
 }
 
@@ -100,16 +112,14 @@ fn parse_requestable_actions(raw: &str, allow_exec: bool) -> Result<ActionMask, 
     Ok(mask)
 }
 
-fn parse_egress_actions(raw: &str) -> Result<ActionMask, ExecFailure> {
+pub(crate) fn parse_egress_actions(raw: &str) -> Result<ActionMask, ExecFailure> {
     let mut mask = ActionMask::NONE;
     let mut count = 0usize;
     for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         count += 1;
         let bits = match tok.to_ascii_lowercase().as_str() {
-            "dns" | "https_get" | "read" => ActionMask::READ,
-            "https_post" | "https_stream_start" | "ws_send" | "write" => {
-                ActionMask::READ | ActionMask::WRITE
-            }
+            "dns" | "http_get" | "https_get" | "read" => ActionMask::READ,
+            "https_post" | "https_stream_start" | "ws_send" | "write" => ActionMask::WRITE,
             "admin" | "rollback" | "audit_read" => {
                 return Err(ExecFailure::with_detail(
                     RBusError::Denied,
@@ -132,6 +142,25 @@ fn parse_egress_actions(raw: &str) -> Result<ActionMask, ExecFailure> {
         ));
     }
     Ok(mask)
+}
+
+fn parse_optional_egress_ip(req: &CallRequest) -> Result<Option<String>, ExecFailure> {
+    match nested_arg(req, "ip") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let canonical = canonicalize_ip_literal(trimmed)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_egress_ip"))?;
+            Ok(Some(canonical))
+        }
+        Some(_) => Err(ExecFailure::with_detail(
+            RBusError::Invalid,
+            "invalid_egress_ip",
+        )),
+    }
 }
 
 fn nested_arg<'a>(req: &'a CallRequest, key: &str) -> Option<&'a Value> {
@@ -361,6 +390,9 @@ pub(crate) fn parse_permission_request(
         }
     };
 
+    let ttl_ms = ttl_ticks.saturating_mul(AGENT_TICK_MS);
+    let ttl_text = format_duration_ms(ttl_ms);
+
     match effective_kind {
         "workspace" => {
             let norm = normalize_workspace_path(raw_resource).map_err(ExecFailure::from_err)?;
@@ -372,9 +404,16 @@ pub(crate) fn parse_permission_request(
             }
             let actions = parse_requestable_actions(action, false)?;
             let action_text = rustic_agent::format_action_mask(actions);
-            let preview = format!(
-                "permission.workspace path={norm} actions={action_text} ttl_ticks={ttl_ticks}"
-            );
+            let mutating = !actions
+                .intersection(LIVE_WORKSPACE_MUTATING_ACTIONS)
+                .is_empty();
+            let preview = if mutating {
+                format!(
+                    "permission.workspace path={norm} actions={action_text} ttl={ttl_text} confirm=required"
+                )
+            } else {
+                format!("permission.workspace path={norm} actions={action_text} ttl={ttl_text}")
+            };
             Ok(ValidatedPermissionRequest {
                 canonical_kind: if kind == "action" {
                     "action"
@@ -384,6 +423,7 @@ pub(crate) fn parse_permission_request(
                 canonical_resource: norm.clone(),
                 preview,
                 net_host: None,
+                ttl_ms,
                 spec: PermissionGrantSpec::AuthorityGrant {
                     scope: ResourceScope::Workspace(norm),
                     actions,
@@ -412,7 +452,7 @@ pub(crate) fn parse_permission_request(
             let action_text = rustic_agent::format_action_mask(actions);
             let canonical_resource = format!("service:{svc}");
             let preview = format!(
-                "permission.service resource={canonical_resource} actions={action_text} ttl_ticks={ttl_ticks}"
+                "permission.service resource={canonical_resource} actions={action_text} ttl={ttl_text}"
             );
             Ok(ValidatedPermissionRequest {
                 canonical_kind: if kind == "action" {
@@ -423,6 +463,7 @@ pub(crate) fn parse_permission_request(
                 canonical_resource,
                 preview,
                 net_host: None,
+                ttl_ms,
                 spec: PermissionGrantSpec::AuthorityGrant {
                     scope: ResourceScope::Service(String::from(svc)),
                     actions,
@@ -433,19 +474,28 @@ pub(crate) fn parse_permission_request(
         "egress" => {
             let net_actions = parse_egress_actions(action)?;
             let (host, port) = parse_egress_host_port(req, raw_resource, action)?;
+            let pinned_ip = parse_optional_egress_ip(req)?;
+            let action_text = rustic_agent::format_action_mask(net_actions);
             let canonical_resource = format!("{host}:{port}");
-            let preview = format!(
-                "permission.egress dest={canonical_resource} action={action} ttl_ticks={ttl_ticks}"
-            );
+            let preview = match &pinned_ip {
+                Some(ip) => format!(
+                    "permission.egress dest={canonical_resource} ip={ip} actions={action_text} ttl={ttl_text}"
+                ),
+                None => format!(
+                    "permission.egress dest={canonical_resource} actions={action_text} ttl={ttl_text}"
+                ),
+            };
             Ok(ValidatedPermissionRequest {
                 canonical_kind: "egress",
                 canonical_resource,
                 preview,
                 net_host: Some(host.clone()),
+                ttl_ms,
                 spec: PermissionGrantSpec::EgressAllow {
                     host,
                     port,
                     net_actions,
+                    pinned_ip,
                     ttl_ticks,
                 },
             })
@@ -596,7 +646,7 @@ pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
             Some(Value::Str(s)) => s.clone(),
             Some(Value::Bytes(b)) => match core::str::from_utf8(b) {
                 Ok(text) => String::from(text),
-                Err(_) => format!("[binary {} bytes]", b.len()),
+                Err(_) => format_binary_preview(b, 256),
             },
             _ => rec.exact.preview.clone(),
         },
@@ -604,7 +654,7 @@ pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
             Some(Value::Str(s)) => s.clone(),
             Some(Value::Bytes(b)) => match core::str::from_utf8(b) {
                 Ok(text) => String::from(text),
-                Err(_) => format!("[binary {} bytes]", b.len()),
+                Err(_) => format_binary_preview(b, 256),
             },
             _ => rec.exact.preview.clone(),
         },
@@ -629,10 +679,11 @@ pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
                         let _ = write!(extra, "{k}={b}");
                     }
                     Value::Bytes(b) => {
-                        let _ = write!(extra, "{k}=[{}B]", b.len());
+                        let _ = write!(extra, "{k}={}", format_binary_preview(b, 64));
                     }
-                    _ => {
-                        let _ = write!(extra, "{k}=<structured>");
+                    other => {
+                        let formatted = format_value_preview(other, 0, 2_048);
+                        let _ = write!(extra, "{k}={formatted}");
                     }
                 }
             }
@@ -726,21 +777,66 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 actions,
                 ttl_ticks: _,
             } => {
-                let gid = self.authority.issue_grant(
-                    subject,
-                    scope.clone(),
-                    actions,
-                    AutonomyMode::Delegated,
-                    ConfirmationPolicy::None,
-                    tick,
-                    Some(effective_expires),
-                    None,
-                );
-                grant_ids.push(gid.raw());
-                if let Some(mid) = mission_id
-                    && let Some(m) = self.missions.get_mut(mid)
-                {
-                    m.grant_ids.push(gid);
+                // Rule 3: Live workspace mutating grants (`WRITE | CREATE | DELETE`) issued via
+                // `permission_request` MUST ALWAYS use `ConfirmationPolicy::Required` so every
+                // live mutation still requires exact-content human confirmation before execution.
+                // Non-mutating bits (`READ | SNAPSHOT`) are split onto a frictionless grant.
+                if matches!(scope, ResourceScope::Workspace(_)) {
+                    let mutating = actions.intersection(LIVE_WORKSPACE_MUTATING_ACTIONS);
+                    let non_mutating = actions.without(LIVE_WORKSPACE_MUTATING_ACTIONS);
+                    if !non_mutating.is_empty() {
+                        let gid = self.authority.issue_grant(
+                            subject,
+                            scope.clone(),
+                            non_mutating,
+                            AutonomyMode::Delegated,
+                            ConfirmationPolicy::None,
+                            tick,
+                            Some(effective_expires),
+                            None,
+                        );
+                        grant_ids.push(gid.raw());
+                        if let Some(mid) = mission_id
+                            && let Some(m) = self.missions.get_mut(mid)
+                        {
+                            m.grant_ids.push(gid);
+                        }
+                    }
+                    if !mutating.is_empty() {
+                        let gid = self.authority.issue_grant(
+                            subject,
+                            scope.clone(),
+                            mutating,
+                            AutonomyMode::Delegated,
+                            ConfirmationPolicy::Required,
+                            tick,
+                            Some(effective_expires),
+                            None,
+                        );
+                        grant_ids.push(gid.raw());
+                        if let Some(mid) = mission_id
+                            && let Some(m) = self.missions.get_mut(mid)
+                        {
+                            m.grant_ids.push(gid);
+                        }
+                    }
+                } else {
+                    let gid = self.authority.issue_grant(
+                        subject,
+                        scope.clone(),
+                        actions,
+                        AutonomyMode::Delegated,
+                        ConfirmationPolicy::None,
+                        tick,
+                        Some(effective_expires),
+                        None,
+                    );
+                    grant_ids.push(gid.raw());
+                    if let Some(mid) = mission_id
+                        && let Some(m) = self.missions.get_mut(mid)
+                    {
+                        m.grant_ids.push(gid);
+                    }
                 }
                 let res = match &scope {
                     ResourceScope::Workspace(p) => p.clone(),
@@ -748,12 +844,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     ResourceScope::Process(p) => format!("pid:{p}"),
                     ResourceScope::Global => String::from("*"),
                 };
+                let first_gid = grant_ids.first().copied().unwrap_or(0);
                 (
                     "grant",
                     res,
                     format!(
-                        "approval_id={id} grant_id={} expires={effective_expires}",
-                        gid.raw()
+                        "approval_id={id} grant_id={first_gid} grants={} expires={effective_expires}",
+                        grant_ids.len()
                     ),
                 )
             }
@@ -761,12 +858,29 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 host,
                 port,
                 net_actions,
+                pinned_ip,
                 ttl_ticks: _,
             } => {
                 let fw_res = if let (Some(_sid), Some(mid)) = (session_id, mission_id) {
-                    self.app_firewall.allow_mission_egress(mid, &host, port)
+                    self.app_firewall.allow_mission_egress(
+                        mid,
+                        &host,
+                        port,
+                        net_actions,
+                        Some(effective_expires),
+                        pinned_ip.as_deref(),
+                        tick,
+                    )
                 } else if let Some(sid) = session_id {
-                    self.app_firewall.allow_session_egress(sid, &host, port)
+                    self.app_firewall.allow_session_egress(
+                        sid,
+                        &host,
+                        port,
+                        net_actions,
+                        Some(effective_expires),
+                        pinned_ip.as_deref(),
+                        tick,
+                    )
                 } else {
                     self.app_firewall.set_pid_policy(
                         subject.pid,
@@ -795,7 +909,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 {
                     m.grant_ids.push(gid);
                 }
-                let dest = format!("{host}:{port}");
+                let dest = match &pinned_ip {
+                    Some(ip) => format!("{host}:{port}:ip={ip}"),
+                    None => format!("{host}:{port}"),
+                };
                 (
                     "egress_allow",
                     dest,

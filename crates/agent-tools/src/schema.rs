@@ -520,6 +520,13 @@ pub(crate) fn permission_request_schema() -> JsonValue {
                 ),
             ),
             (
+                "ip",
+                prop(
+                    "string",
+                    "Optional exact destination IPv4/IPv6 address to pin for kind=egress",
+                ),
+            ),
+            (
                 "args",
                 prop(
                     "object",

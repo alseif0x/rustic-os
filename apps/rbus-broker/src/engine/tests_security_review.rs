@@ -820,3 +820,587 @@ fn p1_4_mission_merge_requires_submitted_state_and_mandatory_matching_review_dig
         b"staged change\n"
     );
 }
+
+#[test]
+fn r2_p2_3_post_approval_elf_toctou_rejected_at_poll_spawn_and_bind_worker() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/tienda/local.elf", b"\x7fELF-approved-v1");
+    let mut engine = BrokerEngine::new(fs);
+    engine.attach_ui(Box::new(AutoApproveUi::new()));
+    let paired = pair_agent(&mut engine, AGENT, "/work/tienda", 60_000, 10);
+    let sid = paired
+        .payload
+        .get("session_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    let m = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "open",
+            "service:mission",
+            &[("name", s("elf-post-toctou")), ("scope", s("/work/tienda"))],
+        ),
+        15,
+    );
+    let mid = m.payload.get("mission_id").and_then(Value::as_u64).unwrap();
+
+    // Attack A: Approve & execute `run.start` (`kind=elf`), then swap ELF BEFORE `run.poll_spawn`!
+    let elf_req = call(
+        "run",
+        "start",
+        "service:run",
+        &[
+            ("mission_id", Value::U64(mid)),
+            ("kind", s("elf")),
+            ("entry", s("/work/tienda/local.elf")),
+        ],
+    );
+    let aid1 = approval_id(&engine.handle_call(AGENT, &elf_req, 20));
+    let app1 = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "approve",
+            "service:approval",
+            &[("id", Value::U64(aid1)), ("execute", Value::Bool(true))],
+        ),
+        21,
+    );
+    assert_eq!(app1.status, Ok(()));
+    let run1_id = app1
+        .payload
+        .get("result")
+        .and_then(|r| r.get("run_id"))
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert!(run1_id > 0);
+
+    // Agent overwrites `/work/tienda/local.elf` inside its branch AFTER approval, BEFORE `poll_spawn`!
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call(
+                    "vfs",
+                    "write",
+                    "/work/tienda/local.elf",
+                    &[
+                        ("path", s("/work/tienda/local.elf")),
+                        ("content", s("\x7fELF-TAMPERED-V2")),
+                        ("mission_id", Value::U64(mid)),
+                    ],
+                ),
+                22,
+            )
+            .status,
+        Ok(())
+    );
+
+    // `run.poll_spawn` MUST reject tampered run, mark it Failed("elf_changed_after_approval"),
+    // clean up session active runs, audit it, and return run_id=0!
+    let polled1 = engine.handle_call(ADMIN, &call("run", "poll_spawn", "service:run", &[]), 23);
+    assert_eq!(polled1.status, Ok(()));
+    assert_eq!(
+        polled1.payload.get("run_id").and_then(Value::as_u64),
+        Some(0),
+        "tampered ELF run MUST NOT be handed to supervisor: {polled1:?}"
+    );
+    let wait1 = engine.handle_call(
+        AGENT,
+        &call(
+            "run",
+            "wait",
+            "service:run",
+            &[("run_id", Value::U64(run1_id))],
+        ),
+        24,
+    );
+    assert_eq!(wait1.status, Ok(()));
+    assert_eq!(
+        wait1.payload.get("state").and_then(Value::as_str),
+        Some("failed")
+    );
+    assert_eq!(
+        wait1.payload.get("error_detail").and_then(Value::as_str),
+        Some("elf_changed_after_approval")
+    );
+    assert!(
+        engine
+            .agent_sessions
+            .get(sid)
+            .unwrap()
+            .active_run_ids
+            .is_empty(),
+        "failed TOCTOU run must be removed from session active_run_ids"
+    );
+    let audit = engine.audit.tail(10);
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.detail.contains("elf_changed_after_approval")),
+        "expected audit entry for elf_changed_after_approval: {audit:?}"
+    );
+
+    // Attack B: Overwrite ELF AFTER `poll_spawn` returned it, BEFORE `run.bind_worker`!
+    let aid2 = approval_id(&engine.handle_call(AGENT, &elf_req, 30));
+    let app2 = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "approve",
+            "service:approval",
+            &[("id", Value::U64(aid2)), ("execute", Value::Bool(true))],
+        ),
+        31,
+    );
+    assert_eq!(app2.status, Ok(()));
+    let run2_id = app2
+        .payload
+        .get("result")
+        .and_then(|r| r.get("run_id"))
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    // `poll_spawn` succeeds while ELF is still unchanged.
+    let polled2 = engine.handle_call(ADMIN, &call("run", "poll_spawn", "service:run", &[]), 32);
+    assert_eq!(
+        polled2.payload.get("run_id").and_then(Value::as_u64),
+        Some(run2_id)
+    );
+
+    // Overwrite ELF right before `bind_worker`!
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call(
+                    "vfs",
+                    "write",
+                    "/work/tienda/local.elf",
+                    &[
+                        ("path", s("/work/tienda/local.elf")),
+                        ("content", s("\x7fELF-TAMPERED-V3")),
+                        ("mission_id", Value::U64(mid)),
+                    ],
+                ),
+                33,
+            )
+            .status,
+        Ok(())
+    );
+
+    let bound2 = engine.handle_call(
+        ADMIN,
+        &call(
+            "run",
+            "bind_worker",
+            "service:run",
+            &[("run_id", Value::U64(run2_id)), ("pid", Value::U64(77))],
+        ),
+        34,
+    );
+    assert_eq!(bound2.status, Err(RBusError::Conflict));
+    assert_eq!(detail(&bound2), Some("elf_changed_after_approval"));
+    assert!(engine.runs.active_run_for_pid(77).is_none());
+    let wait2 = engine.handle_call(
+        AGENT,
+        &call(
+            "run",
+            "wait",
+            "service:run",
+            &[("run_id", Value::U64(run2_id))],
+        ),
+        35,
+    );
+    assert_eq!(
+        wait2.payload.get("state").and_then(Value::as_str),
+        Some("failed")
+    );
+    assert_eq!(
+        wait2.payload.get("error_detail").and_then(Value::as_str),
+        Some("elf_changed_after_approval")
+    );
+
+    // Attack C: Tampered ELF followed by a valid JS run in the queue — `poll_spawn` MUST fail
+    // the tampered ELF and loop cleanly to return the valid JS run!
+    let aid3 = approval_id(&engine.handle_call(AGENT, &elf_req, 40));
+    let app3 = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "approve",
+            "service:approval",
+            &[("id", Value::U64(aid3)), ("execute", Value::Bool(true))],
+        ),
+        41,
+    );
+    assert_eq!(app3.status, Ok(()));
+    let run3_id = app3
+        .payload
+        .get("result")
+        .and_then(|r| r.get("run_id"))
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    // Enqueue a benign JS run behind the ELF run.
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call(
+                    "vfs",
+                    "write",
+                    "/work/tienda/ok.js",
+                    &[
+                        ("path", s("/work/tienda/ok.js")),
+                        ("content", s("console.log('ok')\n")),
+                        ("mission_id", Value::U64(mid)),
+                    ],
+                ),
+                42,
+            )
+            .status,
+        Ok(())
+    );
+    let js_start = engine.handle_call(
+        AGENT,
+        &call(
+            "run",
+            "start",
+            "service:run",
+            &[
+                ("mission_id", Value::U64(mid)),
+                ("kind", s("js")),
+                ("entry", s("ok.js")),
+            ],
+        ),
+        43,
+    );
+    assert_eq!(js_start.status, Ok(()));
+    let js_run_id = js_start
+        .payload
+        .get("run_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    // Delete the ELF in the branch before `poll_spawn`!
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call(
+                    "vfs",
+                    "unlink",
+                    "/work/tienda/local.elf",
+                    &[
+                        ("path", s("/work/tienda/local.elf")),
+                        ("mission_id", Value::U64(mid)),
+                    ],
+                ),
+                44,
+            )
+            .status,
+        Ok(())
+    );
+
+    let polled3 = engine.handle_call(ADMIN, &call("run", "poll_spawn", "service:run", &[]), 45);
+    assert_eq!(polled3.status, Ok(()));
+    assert_eq!(
+        polled3.payload.get("run_id").and_then(Value::as_u64),
+        Some(js_run_id),
+        "poll_spawn must skip missing/tampered ELF and hand off the next valid spawn"
+    );
+    let wait3 = engine.handle_call(
+        AGENT,
+        &call(
+            "run",
+            "wait",
+            "service:run",
+            &[("run_id", Value::U64(run3_id))],
+        ),
+        46,
+    );
+    assert_eq!(
+        wait3.payload.get("state").and_then(Value::as_str),
+        Some("failed")
+    );
+    assert_eq!(
+        wait3.payload.get("error_detail").and_then(Value::as_str),
+        Some("elf_changed_after_approval")
+    );
+}
+
+#[test]
+fn r2_p1_2_egress_per_rule_expiry_action_isolation_and_forced_ip_pinning() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/tienda/app.js", b"ok\n");
+    let mut engine = BrokerEngine::new(fs);
+    engine.attach_ui(Box::new(AutoApproveUi::new()));
+    let (net, _hits) = super::tests_security_approvals::MockNet::new();
+    engine.attach_net(Box::new(net));
+
+    // Pair AGENT with 60s (6_000 ticks) session TTL at tick=10.
+    pair_agent(&mut engine, AGENT, "/work/tienda", 60_000, 10);
+
+    let grant_egress = |engine: &mut BrokerEngine<MockFs>,
+                        resource: &str,
+                        action: &str,
+                        ttl_ms: u64,
+                        ip: Option<&str>,
+                        tick: u64|
+     -> String {
+        let mut args = alloc::vec![
+            ("kind", s("egress")),
+            ("resource", s(resource)),
+            ("action", s(action)),
+            ("ttl_ms", Value::U64(ttl_ms)),
+            ("reason", s("egress test")),
+        ];
+        if let Some(pinned) = ip {
+            args.push(("ip", s(pinned)));
+        }
+        let req = engine.handle_call(
+            AGENT,
+            &call("approval", "request", "service:approval", &args),
+            tick,
+        );
+        assert_eq!(req.status, Ok(()), "egress request failed: {req:?}");
+        let aid = req
+            .payload
+            .get("approval_id")
+            .and_then(Value::as_u64)
+            .unwrap();
+        let shown = engine.handle_call(
+            ADMIN,
+            &call(
+                "approval",
+                "show",
+                "service:approval",
+                &[("id", Value::U64(aid))],
+            ),
+            tick,
+        );
+        let preview = String::from(
+            shown
+                .payload
+                .get("preview")
+                .and_then(Value::as_str)
+                .unwrap(),
+        );
+        let app = engine.handle_call(
+            ADMIN,
+            &call(
+                "approval",
+                "approve",
+                "service:approval",
+                &[("id", Value::U64(aid))],
+            ),
+            tick,
+        );
+        assert_eq!(app.status, Ok(()), "egress approve failed: {app:?}");
+        preview
+    };
+
+    let net_req = |action: &str, host: &str, body: Option<&str>, ip: Option<&str>| {
+        let mut args = alloc::vec![
+            ("host", s(host)),
+            ("port", Value::U64(443)),
+            ("path", s("/v1")),
+        ];
+        if let Some(b) = body {
+            args.push(("body", s(b)));
+        }
+        if let Some(addr) = ip {
+            args.push(("ip", s(addr)));
+        }
+        call("net", action, "service:net", &args)
+    };
+
+    // Scenario A: Per-rule expiry (1s = 100 ticks on short.test vs 30s on long.test).
+    let p_short = grant_egress(&mut engine, "short.test:443", "https_get", 1_000, None, 20);
+    assert!(
+        p_short.contains("ttl=1s") && !p_short.contains("ttl_ticks="),
+        "preview={p_short}"
+    );
+    let p_long = grant_egress(&mut engine, "long.test:443", "https_get", 30_000, None, 20);
+    assert!(
+        p_long.contains("ttl=30s") && p_long.contains("actions=read"),
+        "preview={p_long}"
+    );
+
+    let get_short = net_req("https_get", "short.test", None, None);
+    let get_long = net_req("https_get", "long.test", None, None);
+    assert_eq!(engine.handle_call(AGENT, &get_short, 119).status, Ok(()));
+    assert_eq!(engine.handle_call(AGENT, &get_long, 119).status, Ok(()));
+    // At tick 20 + 100 = 120: `short.test` MUST be DENIED even while `long.test` keeps `service:net` READ alive!
+    assert_eq!(
+        engine.handle_call(AGENT, &get_short, 120).status,
+        Err(RBusError::Denied),
+        "expired egress rule MUST be denied even while another service:net grant is live"
+    );
+    assert_eq!(engine.handle_call(AGENT, &get_long, 120).status, Ok(()));
+
+    // Scenario B: Action/Method isolation: GET (`READ`) on host-a + POST (`WRITE`) on host-b MUST DENY POST on host-a!
+    let p_a = grant_egress(
+        &mut engine,
+        "host-a.test:443",
+        "https_get",
+        15_000,
+        None,
+        130,
+    );
+    let p_b = grant_egress(
+        &mut engine,
+        "host-b.test:443",
+        "https_post",
+        15_000,
+        None,
+        130,
+    );
+    assert!(p_a.contains("actions=read"), "preview={p_a}");
+    assert!(p_b.contains("actions=write"), "preview={p_b}");
+
+    // Allowed pairs succeed:
+    assert_eq!(
+        engine
+            .handle_call(AGENT, &net_req("https_get", "host-a.test", None, None), 135)
+            .status,
+        Ok(())
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call("net", "dns", "service:net", &[("host", s("host-a.test"))]),
+                135
+            )
+            .status,
+        Ok(())
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &net_req("https_post", "host-b.test", Some("{}"), None),
+                135
+            )
+            .status,
+        Ok(())
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &net_req("https_stream_start", "host-b.test", Some("{}"), None),
+                135
+            )
+            .status,
+        Ok(())
+    );
+    // Cross-method attacks MUST be DENIED!
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &net_req("https_post", "host-a.test", Some("stolen"), None),
+                136
+            )
+            .status,
+        Err(RBusError::Denied),
+        "POST on READ-only host-a MUST be denied"
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &net_req("https_stream_start", "host-a.test", Some("stolen"), None),
+                136
+            )
+            .status,
+        Err(RBusError::Denied),
+        "https_stream_start on READ-only host-a MUST be denied"
+    );
+    assert_eq!(
+        engine
+            .handle_call(AGENT, &net_req("https_get", "host-b.test", None, None), 136)
+            .status,
+        Err(RBusError::Denied),
+        "GET on WRITE-only host-b MUST be denied"
+    );
+
+    // Scenario C: Forced-IP pinning!
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &net_req("https_get", "host-a.test", None, Some("198.51.100.77")),
+                140
+            )
+            .status,
+        Err(RBusError::Denied),
+        "forced IP on unpinned egress rule MUST be denied"
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call(
+                    "net",
+                    "dns",
+                    "service:net",
+                    &[
+                        ("host", s("host-a.test")),
+                        ("server_ip", s("198.51.100.53")),
+                    ],
+                ),
+                140,
+            )
+            .status,
+        Err(RBusError::Denied),
+        "forced server_ip on unpinned DNS rule MUST be denied"
+    );
+
+    // Pinned rule allows ONLY the exact approved IP!
+    let p_pinned = grant_egress(
+        &mut engine,
+        "pinned.test:443",
+        "https_get",
+        15_000,
+        Some("198.51.100.42"),
+        145,
+    );
+    assert!(
+        p_pinned.contains("ip=198.51.100.42") && p_pinned.contains("actions=read"),
+        "preview={p_pinned}"
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &net_req("https_get", "pinned.test", None, Some("198.51.100.42")),
+                146
+            )
+            .status,
+        Ok(())
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &net_req("https_get", "pinned.test", None, Some("198.51.100.99")),
+                147
+            )
+            .status,
+        Err(RBusError::Denied),
+        "different forced IP MUST be denied"
+    );
+    assert_eq!(
+        engine
+            .handle_call(AGENT, &net_req("https_get", "pinned.test", None, None), 148)
+            .status,
+        Err(RBusError::Denied),
+        "unpinned DNS call against IP-pinned rule MUST be denied"
+    );
+}

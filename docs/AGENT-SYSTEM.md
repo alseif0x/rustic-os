@@ -133,7 +133,7 @@ max_ttl_ms = 1800000
 
 Fail-closed guarantees & Rule 1 vs Rule 3 boundaries:
 - **Rule 1 (Isolated Mission Branch Edits):** Paired external agents receive only `read, snapshot` on their live workspace folder (never direct live `write`, `create`, or `delete`) together with `service:mission` (`read, write, create, snapshot`), `service:run` (`read, write, exec`), `service:agent` (`read, write`), and `service:approval` (`read, create`). Agents freely open CoW mission branches (`mission_open`), edit/move/delete files inside `/missions/<branch_id>` by passing `mission_id`, and run isolated tests without touching live human files.
-- **Rule 3 (No Unapproved Live Mutations & Mandatory Submitted Merge Digest):** Direct live `fs_write` / `fs_edit` / `fs_move` / `fs_delete` calls omitting `mission_id` are denied on paired folders unless explicitly authorized by a confirmation-gated policy rule or an approved `permission_request`. Merging a mission into the live workspace (`mission.merge`) strictly requires the mission to be in `submitted` state (frozen via `mission submit`) and passing the matching mandatory `expected_review_digest` (or `expected_digest`); unsubmitted `open` missions and missing or mismatched digests are refused.
+- **Rule 3 (No Unapproved Live Mutations & Mandatory Submitted Merge Digest):** Direct live `fs_write` / `fs_edit` / `fs_move` / `fs_delete` calls omitting `mission_id` are denied on paired folders unless explicitly authorized by a confirmation-gated policy rule or an approved `permission_request` (and any approved live workspace `permission_request` containing `write`, `create`, or `delete` ALWAYS issues the mutating bits with `ConfirmationPolicy::Required` so every live mutation still requires exact-content confirmation). Merging a mission into the live workspace (`mission.merge`) strictly requires the mission to be in `submitted` state (frozen via `mission submit`) and passing the matching mandatory `expected_review_digest` (or `expected_digest`); unsubmitted `open` missions and missing or mismatched digests are refused.
 - `/vault`, `/missions`, `/`, and path traversal (`..`) are rejected in `scope`.
 - `max_ttl_ms = 0` or values above 8 hours (`28_800_000` ms = `2_880_000` ticks at 100 Hz) are rejected.
 - If `/etc/agents/policy` is corrupt, `agent policy reload` reports the exact parse error and the broker blocks opening **any** new agent session until the file is repaired.
@@ -163,7 +163,7 @@ mission diff <id|name>          # Show branch diff, live conflict paths, and SHA
 mission submit <id|name>        # Seal branch and compute exact SHA-256 review digest
 mission request-changes <id> "comment"   # Reopen submitted mission with reviewer feedback
 mission refresh <id|name>       # Rebase mission branch onto latest live workspace changes
-mission merge <id|name> [expected_digest] # Atomically 3-way merge a submitted mission matching its frozen review digest
+mission merge <id|name> <expected_review_digest> # Atomically 3-way merge a submitted mission matching its frozen review digest
 mission undo <id|name>          # Revert ONLY this mission's merged files (preserves later human files)
 mission resume <id|name>        # Resume a suspended mission after VM reboot
 mission abandon <id|name>       # Discard branch without modifying live files

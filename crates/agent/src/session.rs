@@ -6,6 +6,7 @@
 //! expiration deadline capped at [`MAX_AGENT_TTL`] (8 hours). Indefinite agent sessions
 //! and indefinite agent-session grants are structurally forbidden.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -31,6 +32,27 @@ pub const fn ms_to_ticks(ms: u64) -> u64 {
         0
     } else {
         ms.div_ceil(AGENT_TICK_MS)
+    }
+}
+
+/// Formats a millisecond duration as a concise human-readable duration string
+/// (e.g. `"500ms"`, `"30s"`, `"15m"`, `"1h 30m"`, `"8h"`).
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let total_secs = ms.saturating_add(500) / 1_000;
+    let hours = total_secs / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+    match (hours, mins, secs) {
+        (h, 0, 0) if h > 0 => format!("{h}h"),
+        (h, m, 0) if h > 0 => format!("{h}h {m}m"),
+        (h, 0, s) if h > 0 => format!("{h}h {s}s"),
+        (h, m, s) if h > 0 => format!("{h}h {m}m {s}s"),
+        (0, m, 0) if m > 0 => format!("{m}m"),
+        (0, m, s) if m > 0 => format!("{m}m {s}s"),
+        _ => format!("{secs}s"),
     }
 }
 
@@ -743,5 +765,17 @@ mod tests {
         let stopped = table.confirm_run_stopped(sid, 9, 70).unwrap();
         assert_eq!(stopped.state, AgentSessionState::Stopped);
         assert_eq!(stopped.stop.as_ref().unwrap().confirmed_tick, Some(70));
+    }
+
+    #[test]
+    fn format_duration_ms_renders_human_readable_durations() {
+        assert_eq!(format_duration_ms(0), "0ms");
+        assert_eq!(format_duration_ms(500), "500ms");
+        assert_eq!(format_duration_ms(1_000), "1s");
+        assert_eq!(format_duration_ms(30_000), "30s");
+        assert_eq!(format_duration_ms(900_000), "15m");
+        assert_eq!(format_duration_ms(5_400_000), "1h 30m");
+        assert_eq!(format_duration_ms(28_800_000), "8h");
+        assert_eq!(format_duration_ms(28_799_910), "8h");
     }
 }

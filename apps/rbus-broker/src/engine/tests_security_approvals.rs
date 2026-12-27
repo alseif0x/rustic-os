@@ -26,16 +26,16 @@ use super::tests_authority::{approval_id, call, grant, grant_with, s};
 use super::tests_core::{ADMIN, AGENT, seeded_engine, vfs_read_req, vfs_write_req};
 use super::tests_security_review::{AutoApproveUi, OTHER_AGENT, pair_agent};
 use super::*;
-use crate::net_client::{HttpsResult, NetBackend, NetCallError};
+use crate::net_client::{HttpsResult, HttpsStreamStartResult, NetBackend, NetCallError};
 
-type NetHits = Rc<RefCell<Vec<(String, u16)>>>;
+pub(super) type NetHits = Rc<RefCell<Vec<(String, u16)>>>;
 
-struct MockNet {
+pub(super) struct MockNet {
     hits: NetHits,
 }
 
 impl MockNet {
-    fn new() -> (Self, NetHits) {
+    pub(super) fn new() -> (Self, NetHits) {
         let hits = Rc::new(RefCell::new(Vec::new()));
         (
             Self {
@@ -99,6 +99,24 @@ impl NetBackend for MockNet {
             body: b"ok".to_vec(),
             is_h2: false,
             reused: false,
+        })
+    }
+    fn https_stream_start(
+        &mut self,
+        _: HttpMethod,
+        host: &str,
+        _: Option<[u8; 4]>,
+        port: u16,
+        _: &str,
+        _: &str,
+        _: &[u8],
+    ) -> Result<HttpsStreamStartResult, NetCallError> {
+        self.hits.borrow_mut().push((String::from(host), port));
+        Ok(HttpsStreamStartResult {
+            stream_id: 1,
+            status: 200,
+            headers_ready: true,
+            is_h2: false,
         })
     }
 }
@@ -878,5 +896,365 @@ fn p2c_network_approval_preview_includes_explicit_forced_ip() {
     assert!(
         preview.contains("dest=api.example.com:443/v1/push"),
         "preview={preview}"
+    );
+}
+
+#[test]
+fn r2_p1_1_workspace_permission_request_mutating_actions_require_confirmation_and_readable_ttl() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/tienda/app.js", b"ok\n");
+    fs.seed_file("/work/extra/file.txt", b"original-live\n");
+    let mut engine = BrokerEngine::new(fs);
+    engine.attach_ui(Box::new(AutoApproveUi::new()));
+
+    // Pair AGENT on `/work/tienda` with full 8h TTL at tick=10.
+    pair_agent(
+        &mut engine,
+        AGENT,
+        "/work/tienda",
+        rustic_agent::MAX_AGENT_TTL,
+        10,
+    );
+
+    // 1. Default-TTL workspace permission request (omits ttl_ms -> remaining ~8h session TTL).
+    let req_default = engine.handle_call(
+        AGENT,
+        &call(
+            "approval",
+            "request",
+            "service:approval",
+            &[
+                ("kind", s("workspace")),
+                ("resource", s("/work/extra")),
+                ("action", s("read,write,create,delete")),
+                ("reason", s("edit live extra files")),
+            ],
+        ),
+        20,
+    );
+    assert_eq!(req_default.status, Ok(()));
+    let aid_default = req_default
+        .payload
+        .get("approval_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+    let shown_default = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "show",
+            "service:approval",
+            &[("id", Value::U64(aid_default))],
+        ),
+        21,
+    );
+    let preview_default = shown_default
+        .payload
+        .get("preview")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        !preview_default.contains("ttl_ticks="),
+        "preview must use human-readable duration, not raw ttl_ticks: {preview_default}"
+    );
+    assert!(
+        preview_default.contains("ttl=8h"),
+        "expected readable 8h TTL in preview: {preview_default}"
+    );
+
+    // Also verify explicit 1h 30m TTL preview formatting.
+    let req_90m = engine.handle_call(
+        AGENT,
+        &call(
+            "approval",
+            "request",
+            "service:approval",
+            &[
+                ("kind", s("workspace")),
+                ("resource", s("/work/extra/sub")),
+                ("action", s("read")),
+                ("ttl_ms", Value::U64(5_400_000)),
+                ("reason", s("read sub for 90m")),
+            ],
+        ),
+        22,
+    );
+    assert_eq!(req_90m.status, Ok(()));
+    let aid_90m = req_90m
+        .payload
+        .get("approval_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+    let shown_90m = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "show",
+            "service:approval",
+            &[("id", Value::U64(aid_90m))],
+        ),
+        23,
+    );
+    let preview_90m = shown_90m
+        .payload
+        .get("preview")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        preview_90m.contains("ttl=1h 30m") && !preview_90m.contains("ttl_ticks="),
+        "expected readable 1h 30m TTL: {preview_90m}"
+    );
+
+    // 2. Approve `read,write,create,delete` with `mode=once`: reads succeed frictionlessly,
+    //    while EVERY live write / mkdir / unlink MUST require exact-content confirmation!
+    let approved = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "approve",
+            "service:approval",
+            &[("id", Value::U64(aid_default)), ("mode", s("once"))],
+        ),
+        24,
+    );
+    assert_eq!(approved.status, Ok(()));
+
+    // Read is frictionless!
+    assert_eq!(
+        engine
+            .handle_call(AGENT, &vfs_read_req("/work/extra/file.txt"), 25)
+            .status,
+        Ok(())
+    );
+
+    // Direct live write, create (mkdir), and delete (unlink) MUST NOT silently execute!
+    let live_write = engine.handle_call(
+        AGENT,
+        &vfs_write_req("/work/extra/file.txt", "silent-overwrite\n", None, None),
+        26,
+    );
+    assert_eq!(
+        live_write.status,
+        Err(RBusError::ConfirmationRequired),
+        "Rule 3 violated: live write after permission_request MUST require exact-content confirmation"
+    );
+    let write_aid = approval_id(&live_write);
+    assert_eq!(
+        engine.fs().files.get("/work/extra/file.txt").unwrap(),
+        b"original-live\n"
+    );
+
+    let live_mkdir = engine.handle_call(
+        AGENT,
+        &call(
+            "vfs",
+            "mkdir",
+            "/work/extra/newdir",
+            &[("path", s("/work/extra/newdir"))],
+        ),
+        27,
+    );
+    assert_eq!(
+        live_mkdir.status,
+        Err(RBusError::ConfirmationRequired),
+        "Rule 3 violated: live mkdir MUST require confirmation"
+    );
+
+    let live_unlink = engine.handle_call(
+        AGENT,
+        &call(
+            "vfs",
+            "unlink",
+            "/work/extra/file.txt",
+            &[("path", s("/work/extra/file.txt"))],
+        ),
+        28,
+    );
+    assert_eq!(
+        live_unlink.status,
+        Err(RBusError::ConfirmationRequired),
+        "Rule 3 violated: live unlink MUST require confirmation"
+    );
+
+    // Inspect live grants: any `/work/extra` grant with WRITE/CREATE/DELETE MUST have confirmation=required!
+    let grants_resp = engine.handle_call(AGENT, &call("agent", "grants", "service:agent", &[]), 29);
+    let Value::List(ref grants) = *grants_resp.payload.get("grants").unwrap() else {
+        panic!("expected grants list");
+    };
+    let mut saw_mutating = false;
+    for g in grants {
+        if g.get("scope").and_then(Value::as_str) == Some("/work/extra") {
+            let mask =
+                ActionMask::from_bits(g.get("actions").and_then(Value::as_u64).unwrap() as u32)
+                    .unwrap();
+            let mut_bits =
+                mask.intersection(ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE);
+            if !mut_bits.is_empty() {
+                saw_mutating = true;
+                assert_eq!(
+                    g.get("confirmation").and_then(Value::as_str),
+                    Some("required"),
+                    "mutating live workspace grant MUST require confirmation: {g:?}"
+                );
+            }
+        }
+    }
+    assert!(saw_mutating, "expected mutating grant on /work/extra");
+
+    // Once the human explicitly approves the exact `vfs.write` ticket, it executes once.
+    assert_eq!(
+        engine
+            .handle_call(
+                ADMIN,
+                &call(
+                    "approval",
+                    "approve",
+                    "service:approval",
+                    &[
+                        ("id", Value::U64(write_aid)),
+                        ("execute", Value::Bool(true))
+                    ],
+                ),
+                30,
+            )
+            .status,
+        Ok(())
+    );
+    assert_eq!(
+        engine.fs().files.get("/work/extra/file.txt").unwrap(),
+        b"silent-overwrite\n"
+    );
+}
+
+#[test]
+fn r2_p2_4_approval_previews_format_run_args_and_binary_sha256_hex() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/tool.elf", b"\x7fELF-tool");
+    fs.seed_file("/work/tienda/app.js", b"ok\n");
+    let mut engine = BrokerEngine::new(fs);
+    engine.attach_ui(Box::new(AutoApproveUi::new()));
+    pair_agent(&mut engine, AGENT, "/work/tienda", 60_000, 10);
+
+    // 1. `run.start` `args` list must render cleanly without `<structured>`.
+    let m = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "open",
+            "service:mission",
+            &[("name", s("args-preview")), ("scope", s("/work/tienda"))],
+        ),
+        15,
+    );
+    let mid = m.payload.get("mission_id").and_then(Value::as_u64).unwrap();
+    let run_pend = engine.handle_call(
+        AGENT,
+        &call(
+            "run",
+            "start",
+            "service:run",
+            &[
+                ("mission_id", Value::U64(mid)),
+                ("kind", s("elf")),
+                ("entry", s("/work/tool.elf")),
+                ("args", Value::List(alloc::vec![s("--flag"), s("arg2")])),
+            ],
+        ),
+        20,
+    );
+    assert_eq!(run_pend.status, Err(RBusError::ConfirmationRequired));
+    let run_aid = approval_id(&run_pend);
+    let run_shown = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "show",
+            "service:approval",
+            &[("id", Value::U64(run_aid))],
+        ),
+        21,
+    );
+    let run_preview = run_shown
+        .payload
+        .get("preview")
+        .and_then(Value::as_str)
+        .unwrap();
+    let run_full = run_shown
+        .payload
+        .get("full_content")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        run_preview.contains("args=[\"--flag\", \"arg2\"]"),
+        "run preview must display actual args list: {run_preview}"
+    );
+    assert!(
+        !run_preview.contains("<structured>") && !run_full.contains("<structured>"),
+        "must not emit <structured>: preview={run_preview} full={run_full}"
+    );
+    assert!(
+        run_full.contains("\"--flag\"") && run_full.contains("\"arg2\""),
+        "run full_content must display actual args: {run_full}"
+    );
+
+    // 2. Binary `vfs.write` must include exact SHA-256 + bounded hex preview!
+    grant_with(
+        &mut engine,
+        OTHER_AGENT,
+        "/work/bin",
+        ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+        ConfirmationPolicy::Required,
+        None,
+    );
+    let bin_bytes: Vec<u8> =
+        alloc::vec![0x7f, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00, 0xff, 0xfe];
+    let expected_sha = rustic_agent::hex_encode_digest(&rustic_crypto::sha256(&bin_bytes));
+    let bin_pend = engine.handle_call(
+        OTHER_AGENT,
+        &call(
+            "vfs",
+            "write",
+            "/work/bin/payload.elf",
+            &[
+                ("path", s("/work/bin/payload.elf")),
+                ("content", Value::Bytes(bin_bytes)),
+            ],
+        ),
+        25,
+    );
+    assert_eq!(bin_pend.status, Err(RBusError::ConfirmationRequired));
+    let bin_aid = approval_id(&bin_pend);
+    let bin_shown = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "show",
+            "service:approval",
+            &[("id", Value::U64(bin_aid))],
+        ),
+        26,
+    );
+    let bin_preview = bin_shown
+        .payload
+        .get("preview")
+        .and_then(Value::as_str)
+        .unwrap();
+    let bin_full = bin_shown
+        .payload
+        .get("full_content")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        bin_preview.contains(&alloc::format!("sha256={expected_sha}")),
+        "binary preview must include sha256: {bin_preview}"
+    );
+    assert!(
+        bin_preview.contains("hex=7f454c4602010100fffe"),
+        "binary preview must include hex bytes: {bin_preview}"
+    );
+    assert!(
+        bin_full.contains(&alloc::format!("sha256={expected_sha}"))
+            && bin_full.contains("hex=7f454c4602010100fffe"),
+        "binary full_content must include sha256 + hex: {bin_full}"
     );
 }

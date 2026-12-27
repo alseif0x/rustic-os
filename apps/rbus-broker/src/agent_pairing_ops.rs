@@ -661,7 +661,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ));
         }
         let raw_resource = require_str_arg(req, "resource")?;
-        let action = require_str_arg(req, "action")?;
+        let action = match optional_str_arg(req, "action")? {
+            Some(a) if !a.trim().is_empty() => a,
+            _ if kind == "egress" => "read",
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "missing_action",
+                ));
+            }
+        };
         let reason = require_str_arg(req, "reason")?;
 
         if !is_clean_token(action, 64) {
@@ -772,6 +781,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             String::from("requested_action"),
             Value::Str(String::from(action)),
         ));
+        fields.push((String::from("ttl_ms"), Value::U64(validated.ttl_ms)));
         Ok((None, Value::Map(fields), format!("approval:{id}")))
     }
 }

@@ -769,6 +769,24 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     false,
                     "Optional allowed destination port for 'allow_host' (0 = any)",
                 ),
+                param(
+                    "actions",
+                    ParamType::Str,
+                    false,
+                    "Optional comma-separated egress actions for session/mission rules (read|write|read,write)",
+                ),
+                param(
+                    "ip",
+                    ParamType::Str,
+                    false,
+                    "Optional pinned destination IPv4/IPv6 address for session/mission rules",
+                ),
+                param(
+                    "ttl_ms",
+                    ParamType::U64,
+                    false,
+                    "Optional finite rule lifetime in milliseconds (bounded by session/mission TTL)",
+                ),
             ],
         },
         ActionDesc {

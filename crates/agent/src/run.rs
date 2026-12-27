@@ -222,6 +222,8 @@ pub struct NewRunParams {
     pub args: Vec<String>,
     pub timeout_s: Option<u64>,
     pub created_tick: u64,
+    pub expected_elf_path: Option<String>,
+    pub expected_elf_generation: Option<u64>,
 }
 
 /// Outcome of an `append_output_for_pid` write that succeeded (within cap).
@@ -281,6 +283,8 @@ pub struct RunRecord {
     pub kill_requested: bool,
     pub kill_reason: Option<RunKillReason>,
     pub kill_dispatched: bool,
+    pub expected_elf_path: Option<String>,
+    pub expected_elf_generation: Option<u64>,
 }
 
 impl RunRecord {
@@ -492,6 +496,8 @@ impl RunTable {
             kill_requested: false,
             kill_reason: None,
             kill_dispatched: false,
+            expected_elf_path: params.expected_elf_path,
+            expected_elf_generation: params.expected_elf_generation,
         });
         self.pending_spawns.push_back(id);
         Ok(self.runs.last().expect("just pushed"))
@@ -874,6 +880,8 @@ mod tests {
             args: Vec::new(),
             timeout_s: None,
             created_tick: 100,
+            expected_elf_path: None,
+            expected_elf_generation: None,
         }
     }
 

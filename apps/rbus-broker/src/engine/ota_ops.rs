@@ -556,6 +556,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &mut self,
         caller: CallerContext,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let port = optional_port_arg(req, "port", DEFAULT_OTA_PORT)?;
@@ -570,7 +571,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
 
         let trusted = self.load_pkg_trusted_pubkeys(req)?;
-        let index = self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted)?;
+        let index =
+            self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted, tick)?;
         let entry = index
             .find(pkg_name)
             .cloned()
@@ -622,13 +624,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     None => None,
                 };
 
-                let index =
-                    self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted)?;
+                let index = self
+                    .fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted, tick)?;
                 let entry = index.find(pkg_name).cloned().ok_or_else(|| {
                     ExecFailure::with_detail(RBusError::NotFound, "pkg_not_in_repo")
                 })?;
 
-                self.check_app_egress(caller, "https", host, port)?;
+                let forced_ip = ip.map(TargetIp::to_canonical_string);
+                self.check_app_egress(
+                    caller,
+                    "https",
+                    host,
+                    port,
+                    ActionMask::READ,
+                    forced_ip.as_deref(),
+                    tick,
+                )?;
                 let net = self.net.as_deref_mut().ok_or_else(|| {
                     ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable")
                 })?;

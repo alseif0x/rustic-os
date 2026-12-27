@@ -65,8 +65,8 @@ pub use session::{
     AGENT_TICK_MS, AgentKind, AgentSession, AgentSessionId, AgentSessionState,
     DEFAULT_AGENT_SESSION_TTL_MS, MAX_ACTIVE_AGENT_SESSIONS, MAX_AGENT_NAME_LEN, MAX_AGENT_TTL,
     MAX_AGENT_TTL_TICKS, MAX_PAIRING_CODE_LEN, MAX_RETAINED_AGENT_SESSIONS, NewSessionParams,
-    PairingInfo, SessionError, SessionTable, ms_to_ticks, validate_agent_grant_ttl,
-    validate_agent_name, validate_agent_ttl,
+    PairingInfo, SessionError, SessionTable, format_duration_ms, ms_to_ticks,
+    validate_agent_grant_ttl, validate_agent_name, validate_agent_ttl,
 };
 pub use stop::{StagedStop, StopStage};
 pub use store::{
