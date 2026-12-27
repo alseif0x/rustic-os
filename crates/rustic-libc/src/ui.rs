@@ -39,6 +39,8 @@ pub struct UiButton {
 
 /// Maximum raw RGBA8888 payload accepted per `ui.present_surface` request (fits 32 KiB VMO).
 pub const MAX_SURFACE_RGBA_BYTES: usize = 31_744;
+/// Maximum raw bytes sent per `run.append_output` fallback chunk (`16 KiB`).
+pub const MAX_RUN_OUTPUT_CHUNK: usize = 16_384;
 
 /// Abstract `RBus` transport used by the C11 UI/VFS helpers (real `RBusClient` in Ring 3,
 /// deterministic mock in host unit tests).
@@ -481,6 +483,58 @@ pub fn js_complete_job(bus: &mut impl UiRBus, job_id: u64, result_json: &str) ->
     Ok(())
 }
 
+/// Forwards stdout/stderr bytes to the broker's `run.append_output` capture sink in chunks
+/// `<= 16 KiB` when the process lacks a kernel console capability.
+///
+/// Latches `closed` on `Full`, `Denied`, `NotFound`, `Revoked`, or `Expired` so an infinite
+/// output loop stops issuing `RBus` calls immediately after the 256 KiB cap.
+pub fn run_append_output(
+    bus: &mut impl UiRBus,
+    data: &[u8],
+    closed: &core::sync::atomic::AtomicBool,
+) -> Result<(), c_int> {
+    use core::sync::atomic::Ordering;
+    if data.is_empty() {
+        return Ok(());
+    }
+    if closed.load(Ordering::Acquire) {
+        return Err(EACCES);
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + MAX_RUN_OUTPUT_CHUNK).min(data.len());
+        let chunk = &data[offset..end];
+        let req = CallRequest {
+            service: String::from("run"),
+            action: String::from("append_output"),
+            resource: String::from("service:run"),
+            args: vec![(String::from("data"), Value::Bytes(chunk.to_vec()))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let status = match bus.call(&req) {
+            Ok(resp) => resp.status,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = status {
+            if matches!(
+                err,
+                RBusError::Full
+                    | RBusError::Denied
+                    | RBusError::NotFound
+                    | RBusError::Revoked
+                    | RBusError::Expired
+            ) {
+                closed.store(true, Ordering::Release);
+            }
+            return Err(map_rbus_errno(err));
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest_rt {
     use core::cell::UnsafeCell;
@@ -494,6 +548,7 @@ mod guest_rt {
 
     static BOOTSTRAP_RBUS_EP: AtomicU64 = AtomicU64::new(0);
     static BUS_LOCK: AtomicBool = AtomicBool::new(false);
+    static RUN_OUTPUT_CLOSED: AtomicBool = AtomicBool::new(false);
 
     struct SyncBusCell(UnsafeCell<Option<RBusClient>>);
     // SAFETY: Access to the inner `Option<RBusClient>` is serialized exclusively by `BUS_LOCK`.
@@ -625,6 +680,27 @@ mod guest_rt {
         }
     }
 
+    /// Writes `bytes` to the kernel console capability, falling back to `RBus` `run.append_output`
+    /// (chunked `<= 16 KiB` with `RUN_OUTPUT_CLOSED` latch) when running headless inside an
+    /// isolated mission run without console authority.
+    pub fn guest_console_write(bytes: &[u8]) -> Result<(), c_int> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if rustic_sdk::runtime::console_write(bytes).is_ok() {
+            return Ok(());
+        }
+        if RUN_OUTPUT_CLOSED.load(Ordering::Acquire) {
+            set_errno(crate::EACCES);
+            return Err(crate::EACCES);
+        }
+        if BOOTSTRAP_RBUS_EP.load(Ordering::Acquire) == 0 {
+            set_errno(crate::EACCES);
+            return Err(crate::EACCES);
+        }
+        with_guest_bus(|bus| super::run_append_output(bus, bytes, &RUN_OUTPUT_CLOSED))
+    }
+
     /// Runs `f` with the lazily initialized process-global `RBusClient`.
     pub fn with_guest_bus<T, F>(f: F) -> Result<T, c_int>
     where
@@ -671,8 +747,8 @@ mod guest_rt {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use guest_rt::{
-    flush_all_guest_posix, guest_sleep_ticks, init_bootstrap_rbus_ep, sleep_ticks_now,
-    store_dirent_slot, with_guest_bus, with_guest_posix,
+    flush_all_guest_posix, guest_console_write, guest_sleep_ticks, init_bootstrap_rbus_ep,
+    sleep_ticks_now, store_dirent_slot, with_guest_bus, with_guest_posix,
 };
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -894,5 +970,66 @@ mod tests {
         js_complete_job(&mut bus, 42, "{\"ok\":true}").unwrap();
         assert_eq!(js_claim_job(&mut bus, 0), Err(EINVAL));
         assert_eq!(js_complete_job(&mut bus, 0, "{}"), Err(EINVAL));
+    }
+
+    #[test]
+    fn run_append_output_chunks_writes_and_latches_on_cap_or_denial() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct OutputBus {
+            chunks: Vec<usize>,
+            fail_on_call: Option<(usize, RBusError)>,
+        }
+        impl UiRBus for OutputBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                assert_eq!(req.service, "run");
+                assert_eq!(req.action, "append_output");
+                let len = match req.arg("data") {
+                    Some(Value::Bytes(b)) => b.len(),
+                    _ => 0,
+                };
+                self.chunks.push(len);
+                if let Some((n, err)) = self.fail_on_call
+                    && self.chunks.len() >= n
+                {
+                    return Ok(resp_err(err, err.as_str()));
+                }
+                Ok(resp_ok(Value::Null))
+            }
+            fn sleep_ticks(&mut self, _ticks: u64) {}
+        }
+
+        let closed = AtomicBool::new(false);
+        let mut bus = OutputBus {
+            chunks: Vec::new(),
+            fail_on_call: None,
+        };
+        let payload = vec![b'x'; 40_000];
+        run_append_output(&mut bus, &payload, &closed).unwrap();
+        assert_eq!(bus.chunks, vec![16_384, 16_384, 7_232]);
+        assert!(!closed.load(Ordering::Acquire));
+
+        // Hitting Full latches closed so subsequent writes make ZERO RBus calls.
+        bus.chunks.clear();
+        bus.fail_on_call = Some((2, RBusError::Full));
+        assert!(run_append_output(&mut bus, &payload, &closed).is_err());
+        assert_eq!(bus.chunks, vec![16_384, 16_384]);
+        assert!(closed.load(Ordering::Acquire));
+
+        assert!(run_append_output(&mut bus, b"flood-ignored", &closed).is_err());
+        assert_eq!(bus.chunks.len(), 2, "must not make RBus calls after latch");
+
+        // Denied and NotFound also latch closed.
+        for err in [RBusError::Denied, RBusError::NotFound] {
+            let latch = AtomicBool::new(false);
+            let mut b = OutputBus {
+                chunks: Vec::new(),
+                fail_on_call: Some((1, err)),
+            };
+            assert!(run_append_output(&mut b, b"hi", &latch).is_err());
+            assert!(latch.load(Ordering::Acquire));
+            assert!(run_append_output(&mut b, b"again", &latch).is_err());
+            assert_eq!(b.chunks.len(), 1);
+        }
     }
 }

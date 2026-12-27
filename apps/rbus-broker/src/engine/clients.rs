@@ -66,6 +66,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let tick = self.last_tick;
         self.admin_pids.remove(&subject.pid);
         self.end_agent_session_on_disconnect(subject, tick);
+        let _ = self.runs.request_kill_for_owner(subject, tick);
         self.end_unfinished_work_of(subject);
         self.js.client_gone(subject.pid);
         self.pty.client_gone(subject.pid);

@@ -1004,7 +1004,7 @@ mod tests {
             Some(&mut vmo),
         );
         assert_eq!(list_reply.status, Ok(()));
-        assert_eq!(list_reply.value0, 20);
+        assert_eq!(list_reply.value0, 21);
         let services =
             decode_service_list(&vmo[..list_reply.bytes_written as usize]).expect("decode list");
         assert_eq!(
@@ -1012,7 +1012,7 @@ mod tests {
             vec![
                 "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "index", "llm",
                 "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh",
-                "agent"
+                "agent", "run"
             ]
         );
 

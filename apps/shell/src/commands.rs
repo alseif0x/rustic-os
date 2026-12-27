@@ -738,6 +738,10 @@ fn execute_stage(
             Ok(false)
         }
         name @ ("wasm" | "run") => {
+            if name == "run" && crate::run_cmds::is_run_service_subcommand(args) {
+                crate::run_cmds::cmd_run_service(args, rbus, out)?;
+                return Ok(false);
+            }
             if !is_single || stage.stdin_file.is_some() || stage.stdout_file.is_some() {
                 return Err(format!(
                     "{name}: pipelines and redirections are not supported"
@@ -829,6 +833,7 @@ fn execute_stage(
 
 fn write_help(out: &mut Vec<u8>) {
     crate::m58_cmds::write_help(out);
+    crate::run_cmds::write_help_line(out);
 }
 
 fn cmd_ps(sup: &mut impl SupervisorClient, out: &mut Vec<u8>) -> Result<(), String> {

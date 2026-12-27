@@ -157,6 +157,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     None,
                 ));
             }
+            if let Ok(r_scope) = ResourceScope::service("run") {
+                grant_ids.push(self.authority.issue_grant(
+                    spec.owner,
+                    r_scope,
+                    ActionMask::READ | ActionMask::WRITE | ActionMask::EXEC,
+                    AutonomyMode::Delegated,
+                    ConfirmationPolicy::None,
+                    tick,
+                    effective_expires_tick,
+                    None,
+                ));
+            }
         }
 
         let prev_fw = if spec.apply_fw {

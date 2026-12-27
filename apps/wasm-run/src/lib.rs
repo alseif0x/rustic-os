@@ -20,6 +20,8 @@ use rustic_wasm::{
 pub const DEFAULT_CLI_FUEL: u64 = 10_000_000;
 /// Default instruction fuel budget for interactive `WASI-UI` graphical apps.
 pub const DEFAULT_UI_FUEL: u64 = 30_000_000;
+/// Maximum bytes forwarded per `run.append_output` fallback chunk (`16 KiB`).
+pub const MAX_RUN_OUTPUT_CHUNK: usize = 16_384;
 
 /// Parsed command-line configuration passed via the bootstrap argument VMO.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -852,6 +854,37 @@ pub fn execute(config: &RunnerConfig, rbus: &mut impl RunnerRBus) -> RunReport {
     }
 }
 
+/// Forwards captured WASM stdout/stderr bytes over `RBus` `run.append_output` in chunks
+/// `<= 16 KiB`, stopping immediately on `Full`, `Denied`, `NotFound`, `Revoked`, or `Expired`.
+pub fn emit_run_output(rbus: &mut impl RunnerRBus, bytes: &[u8]) -> usize {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + MAX_RUN_OUTPUT_CHUNK).min(bytes.len());
+        let req = CallRequest {
+            service: String::from("run"),
+            action: String::from("append_output"),
+            resource: String::from("service:run"),
+            args: vec![(
+                String::from("data"),
+                Value::Bytes(bytes[offset..end].to_vec()),
+            )],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let status = match rbus.call(&req) {
+            Ok(resp) => resp.status,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = status {
+            let _ = err;
+            return offset;
+        }
+        offset = end;
+    }
+    offset
+}
+
 /// Decodes the UTF-8 invocation argument string from the bootstrap argument VMO.
 pub fn decode_arg_vmo(vmo_bytes: &[u8], arg_len: u64) -> Option<String> {
     let len = usize::try_from(arg_len).ok()?;
@@ -867,7 +900,7 @@ pub fn decode_arg_vmo(vmo_bytes: &[u8], arg_len: u64) -> Option<String> {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
-    use super::{RunnerConfig, RunnerRBus, decode_arg_vmo, execute};
+    use super::{RunnerConfig, RunnerRBus, decode_arg_vmo, emit_run_output, execute};
     use alloc::format;
     use rustic_rbus::{CallRequest, CallResponse, RBusError};
     use rustic_sdk::{ipc::Endpoint, rbus::RBusClient, runtime, time, vmo::Vmo};
@@ -936,8 +969,11 @@ mod guest {
         };
         let mut adapter = GuestRBus(client);
         let report = execute(&config, &mut adapter);
+        let out_bytes = report.output_text.as_bytes();
+        if !out_bytes.is_empty() && runtime::console_write(out_bytes).is_err() {
+            let _ = emit_run_output(&mut adapter, out_bytes);
+        }
         drop(adapter);
-        let _ = runtime::console_write(report.output_text.as_bytes());
         report.exit_code
     }
 }
@@ -1183,5 +1219,65 @@ mod tests {
         let frames = host.audio_pcm_write(2, &buf, true).unwrap();
         assert_eq!(frames, 4_100);
         assert_eq!(bus.calls, vec![(2, 16_384, false), (2, 16, true)]);
+    }
+
+    #[test]
+    fn emit_run_output_chunks_and_stops_on_full_or_denied() {
+        struct MockOutBus {
+            chunk_lens: Vec<usize>,
+            fail_after: Option<(usize, RBusError)>,
+        }
+        impl RunnerRBus for MockOutBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                assert_eq!(req.service, "run");
+                assert_eq!(req.action, "append_output");
+                let len = match req.arg("data") {
+                    Some(Value::Bytes(b)) => b.len(),
+                    _ => 0,
+                };
+                self.chunk_lens.push(len);
+                let status = if let Some((limit, err)) = self.fail_after
+                    && self.chunk_lens.len() >= limit
+                {
+                    Err(err)
+                } else {
+                    Ok(())
+                };
+                Ok(CallResponse {
+                    status,
+                    new_version: None,
+                    payload: Value::Null,
+                    audit_seq: 0,
+                })
+            }
+            fn monotonic_ns(&self) -> u64 {
+                1
+            }
+            fn wall_ns(&self) -> u64 {
+                1
+            }
+        }
+
+        let mut ok_bus = MockOutBus {
+            chunk_lens: Vec::new(),
+            fail_after: None,
+        };
+        let buf = vec![b'w'; 33_000];
+        assert_eq!(emit_run_output(&mut ok_bus, &buf), 33_000);
+        assert_eq!(ok_bus.chunk_lens, vec![16_384, 16_384, 232]);
+
+        let mut full_bus = MockOutBus {
+            chunk_lens: Vec::new(),
+            fail_after: Some((2, RBusError::Full)),
+        };
+        assert_eq!(emit_run_output(&mut full_bus, &buf), 16_384);
+        assert_eq!(full_bus.chunk_lens, vec![16_384, 16_384]);
+
+        let mut denied_bus = MockOutBus {
+            chunk_lens: Vec::new(),
+            fail_after: Some((1, RBusError::Denied)),
+        };
+        assert_eq!(emit_run_output(&mut denied_bus, b"hello"), 0);
+        assert_eq!(denied_bus.chunk_lens, vec![5]);
     }
 }

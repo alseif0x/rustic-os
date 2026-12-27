@@ -420,6 +420,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     format!("mission.merge {label}")
                 }
             }
+            ("run", "start") => {
+                let mid = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
+                let kind = req.arg("kind").and_then(Value::as_str).unwrap_or("?");
+                let entry = req.arg("entry").and_then(Value::as_str).unwrap_or("?");
+                let arg_count = match req.arg("args") {
+                    Some(Value::List(items)) => items.len(),
+                    _ => 0,
+                };
+                format!("run.start kind={kind} mission={mid} entry={entry} args={arg_count}")
+            }
             _ => format!("{}.{} {label}", req.service, req.action),
         }
     }
@@ -534,6 +544,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             if let Some(ref pinned_host) = rec.net_host
                 && req_host.as_deref() != Some(pinned_host.as_str())
             {
+                continue;
+            }
+            if req.service == "run" && rec.exact.resource != label {
                 continue;
             }
             matched_idx = Some(idx);

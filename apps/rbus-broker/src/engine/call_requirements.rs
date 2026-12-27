@@ -44,6 +44,7 @@ pub(super) struct CallAuthorization {
 pub(crate) struct CallRequirements {
     pub(crate) label: String,
     pub(crate) needed: Vec<(ResourceScope, ActionMask)>,
+    pub(crate) force_confirmation: bool,
 }
 
 impl CallRequirements {
@@ -51,6 +52,7 @@ impl CallRequirements {
         Self {
             label,
             needed: vec![(scope, required_action)],
+            force_confirmation: false,
         }
     }
 
@@ -114,6 +116,33 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 resource_label: base_label,
                 raw_path,
             });
+        }
+
+        if !caller.is_admin && self.runs.active_run_for_pid(caller.subject.pid).is_some() {
+            let permitted = matches!(
+                (req.service.as_str(), req.action.as_str()),
+                ("run", "append_output")
+                    | (
+                        "vfs",
+                        "read"
+                            | "write"
+                            | "list"
+                            | "stat"
+                            | "mkdir"
+                            | "unlink"
+                            | "rmdir"
+                            | "rename"
+                    )
+            );
+            if !permitted {
+                return Err(self.refuse_call(
+                    caller,
+                    req,
+                    &base_label,
+                    denied("run_worker_sandbox_denied"),
+                    tick,
+                ));
+            }
         }
 
         if !caller.is_admin && self.agent_sessions.is_subject_stopping(caller.subject) {
@@ -200,25 +229,30 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let base = CallRequirements {
             label: base_label.clone(),
             needed: vec![(scope.clone(), required_action)],
+            force_confirmation: false,
         };
-        let CallRequirements { label, needed } =
-            match self.call_requirements(caller, req, &raw_path, base, tick) {
-                Ok(requirements) => requirements,
-                Err(failure) => {
-                    // Only a caller holding the base right learns why its target is refused.
-                    let failure = self
-                        .authority
-                        .authorize(subject, &scope, required_action, tick, true)
-                        .map_or_else(ExecFailure::from_err, |_| failure);
-                    let label = match (req.service.as_str(), window_target_label(req)) {
-                        ("ui", Ok(target)) => target,
-                        _ => base_label,
-                    };
-                    return Err(self.refuse_call(caller, req, &label, failure, tick));
-                }
-            };
+        let CallRequirements {
+            label,
+            needed,
+            force_confirmation,
+        } = match self.call_requirements(caller, req, &raw_path, base, tick) {
+            Ok(requirements) => requirements,
+            Err(failure) => {
+                // Only a caller holding the base right learns why its target is refused.
+                let failure = self
+                    .authority
+                    .authorize(subject, &scope, required_action, tick, true)
+                    .map_or_else(ExecFailure::from_err, |_| failure);
+                let label = match (req.service.as_str(), window_target_label(req)) {
+                    ("ui", Ok(target)) => target,
+                    _ => base_label,
+                };
+                return Err(self.refuse_call(caller, req, &label, failure, tick));
+            }
+        };
 
         let mut grant_id = None;
+        let mut all_grants = Vec::new();
         let mut asking = Vec::new();
         for (scope, actions) in &needed {
             let allowed_by = |confirmed| {
@@ -232,10 +266,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 other => other,
             };
             match granted {
-                Ok(id) => grant_id = grant_id.or(Some(id)),
+                Ok(id) => {
+                    grant_id = grant_id.or(Some(id));
+                    if !all_grants.contains(&id) {
+                        all_grants.push(id);
+                    }
+                }
                 Err(err) => {
                     let failure = ExecFailure::from_err(err);
                     return Err(self.refuse_call(caller, req, &label, failure, tick));
+                }
+            }
+        }
+        if force_confirmation {
+            for id in all_grants {
+                if !asking.contains(&id) {
+                    asking.push(id);
                 }
             }
         }
@@ -579,6 +625,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "status" | "step" | "diff" | "submit" | "merge" | "refresh" | "discard" | "abandon"
                 | "suspend" | "wait",
             ) => self.mission_requirements(caller, req, base),
+            ("run", "start") => self.run_start_requirements(caller, req, base),
             ("workflow", "add_rule") => Ok(base.also_read(raw_path)),
             ("workflow", "define") => {
                 let name = require_str_arg(req, "name")?;
@@ -679,7 +726,58 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ActionMask::SNAPSHOT,
             ));
         }
-        Ok(CallRequirements { label, needed })
+        Ok(CallRequirements {
+            label,
+            needed,
+            force_confirmation: false,
+        })
+    }
+
+    /// Checks ownership, workspace read scope, and mandatory human confirmation for native `elf`
+    /// `run.start` calls.
+    fn run_start_requirements(
+        &self,
+        caller: CallerContext,
+        req: &CallRequest,
+        base: CallRequirements,
+    ) -> Result<CallRequirements, ExecFailure> {
+        let Some(mid) = req
+            .arg("mission_id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+        else {
+            return Ok(base);
+        };
+        let Some(mission) = self.missions.get(mid) else {
+            return Err(ExecFailure::with_detail(
+                RBusError::NotFound,
+                "mission_not_found",
+            ));
+        };
+        self.check_mission_ownership(caller, mission)?;
+        let kind = req
+            .arg("kind")
+            .and_then(Value::as_str)
+            .and_then(rustic_agent::RunKind::parse);
+        let Some(kind) = kind else {
+            return Ok(base.also_read(&mission.scope));
+        };
+        let entry_label = match req.arg("entry").and_then(Value::as_str) {
+            Some(raw) => rustic_agent::resolve_run_entry(kind, &mission.scope, raw)
+                .unwrap_or_else(|_| String::from(raw)),
+            None => String::from("?"),
+        };
+        let mut reqs = base
+            .labelled(format!(
+                "run:start:{} mission/{} {entry_label}",
+                kind.as_str(),
+                mission.id
+            ))
+            .also_read(&mission.scope);
+        if kind == rustic_agent::RunKind::Elf {
+            reqs.force_confirmation = true;
+        }
+        Ok(reqs)
     }
 
     /// Checks ownership and live workspace read scope for `mission.*` calls targeting a mission.
@@ -749,6 +847,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok(CallRequirements {
             label,
             needed: vec![(ResourceScope::Service(String::from("ui")), ActionMask::EXEC)],
+            force_confirmation: false,
         })
     }
 }
@@ -951,7 +1050,7 @@ pub(crate) fn resolve_scope(
             }
         },
         svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "llm" | "ai" | "keyring"
-        | "session" | "sys" | "ssh" | "agent") => Ok((
+        | "session" | "sys" | "ssh" | "agent" | "run") => Ok((
             ResourceScope::Service(String::from(svc)),
             format!("service:{svc}"),
             String::new(),
