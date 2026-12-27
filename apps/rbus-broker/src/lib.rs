@@ -14,6 +14,8 @@ pub mod approval_exec;
 pub mod approval_schema;
 pub mod archive_ops;
 pub mod audio_client;
+pub mod audit_chain;
+pub mod credential_inject;
 pub mod engine;
 pub mod index;
 pub mod js_ops;

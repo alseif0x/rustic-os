@@ -322,6 +322,14 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     "Target Ring-3 subject PID whose capabilities will be stripped",
                 )],
             },
+            ActionDesc {
+                name: String::from("verify"),
+                description: String::from(
+                    "Verify SHA-256 hash chain integrity and rollback continuity of /var/log/rbus-audit.log",
+                ),
+                required_action: ActionMask::AUDIT_READ,
+                params: Vec::new(),
+            },
         ],
     });
 
@@ -593,6 +601,18 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 param("port", ParamType::U64, true, "Target TCP port"),
                 param("path", ParamType::Str, true, "Request path (e.g. /hello)"),
                 param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+                param(
+                    "headers",
+                    ParamType::Str,
+                    false,
+                    "Optional newline-separated HTTP headers",
+                ),
+                param(
+                    "credential",
+                    ParamType::Str,
+                    false,
+                    "Optional host-bound keyring credential name",
+                ),
             ],
         },
         ActionDesc {
@@ -605,6 +625,18 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 param("path", ParamType::Str, true, "Request path (e.g. /v1/plan)"),
                 param("body", ParamType::Str, true, "Request body payload"),
                 param("ip", ParamType::Str, false, "Optional target IPv4 address"),
+                param(
+                    "headers",
+                    ParamType::Str,
+                    false,
+                    "Optional newline-separated HTTP headers",
+                ),
+                param(
+                    "credential",
+                    ParamType::Str,
+                    false,
+                    "Optional host-bound keyring credential name",
+                ),
             ],
         },
         ActionDesc {
@@ -821,6 +853,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     ParamType::Str,
                     false,
                     "Optional explicit IPv4 destination",
+                ),
+                param(
+                    "credential",
+                    ParamType::Str,
+                    false,
+                    "Optional host-bound keyring credential name",
                 ),
             ],
         },

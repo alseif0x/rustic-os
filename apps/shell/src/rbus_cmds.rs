@@ -480,15 +480,18 @@ pub fn cmd_revoke(
     Ok(())
 }
 
-/// Executes `audit [limit]` to display recent structured `RBus` audit entries.
+/// Executes `audit [limit|verify]` to display or verify structured `RBus` audit entries.
 pub fn cmd_audit(
     args: &[String],
     rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("verify") {
+        return crate::audit_cmds::cmd_audit_verify(&args[1..], rbus, out);
+    }
     require_rbus(rbus)?;
     if args.len() > 1 {
-        return Err(String::from("usage: audit [limit]"));
+        return Err(String::from("usage: audit [limit|verify]"));
     }
     let limit = match args.first() {
         Some(raw) => raw

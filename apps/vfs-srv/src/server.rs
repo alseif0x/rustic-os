@@ -14,6 +14,8 @@ use rustic_vfs::{
 pub const TMPFS_QUOTA_BYTES: usize = 4 * 1024 * 1024;
 /// Bootstrap client session identifier registered on startup.
 pub const BOOTSTRAP_CLIENT: ClientId = ClientId(1);
+/// Maximum simultaneous IPC clients served by `vfs-srv` (aligned with kernel `WAIT_SET`).
+pub const MAX_CLIENTS: usize = rustic_sdk::abi::runtime::MAX_WAIT_HANDLES;
 
 fn vmo_range(vmo_len: usize, offset: u64, len: u64) -> Result<Range<usize>, VfsError> {
     let start = usize::try_from(offset).map_err(|_| VfsError::InvalidArg)?;
@@ -491,7 +493,7 @@ mod guest {
     };
     use rustic_vfs::{Fat32Backend, RusticBlockToFat4k, RusticFsBackend, TmpFs};
 
-    const MAX_CLIENTS: usize = rt_abi::MAX_WAIT_HANDLES;
+    use super::MAX_CLIENTS;
     const POLL_TIMEOUT_TICKS: u64 = 50;
 
     struct AttachedVmo {
@@ -1430,5 +1432,26 @@ mod tests {
             validate_mount_fat32_request(BOOTSTRAP_CLIENT, 9, root_off, root_len, Some(&vmo)),
             Err(VfsError::AlreadyExists)
         );
+    }
+
+    #[test]
+    fn vfs_supports_32_concurrent_clients() {
+        assert_eq!(MAX_CLIENTS, 32);
+        let mut vfs = test_vfs();
+        let mut vmo = vec![0u8; 4096];
+        let (pref_off, pref_len) = put_bytes(&mut vmo, 0, b"/");
+        for pid in 2u64..=(MAX_CLIENTS as u64) {
+            let cid = register_dynamic_client(
+                &mut vfs,
+                BOOTSTRAP_CLIENT,
+                pid,
+                u64::from(VfsRights::READ.bits()),
+                pref_off,
+                pref_len,
+                Some(&vmo),
+            )
+            .expect("register up to 32 clients");
+            assert_eq!(cid, ClientId(pid));
+        }
     }
 }

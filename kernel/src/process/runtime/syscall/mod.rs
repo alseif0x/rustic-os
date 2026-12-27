@@ -13,6 +13,8 @@ use rustic_kernel::{
     acpi::McfgEntry, hw::HwTable, ipc::Broker, memory::vmo::VmoTable, process::abi, vm::VmTable,
 };
 
+// Carries inline `Copy` `Pending` (32 wait handles) to keep `WAIT_SET` allocation-free.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Action {
     Resume,
     Return(u64),

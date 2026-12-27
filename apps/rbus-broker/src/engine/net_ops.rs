@@ -404,8 +404,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if caller.is_admin {
             return Ok(());
         }
+        let agent_sid = self.active_agent_session_id(caller.subject);
+        let active_missions: Vec<u64> = if let Some(sid) = agent_sid {
+            self.missions
+                .all()
+                .iter()
+                .filter(|m| m.session_id == Some(sid) && m.state.is_active())
+                .map(|m| m.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.app_firewall
-            .check_egress(caller.subject.pid, proto, host, port)
+            .check_egress_for_caller(
+                caller.subject.pid,
+                agent_sid,
+                &active_missions,
+                proto,
+                host,
+                port,
+            )
             .map_err(|detail| ExecFailure::with_detail(RBusError::Denied, detail))
     }
 
@@ -431,46 +449,102 @@ impl<F: BrokerFs> BrokerEngine<F> {
             _ => return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_port")),
         };
 
-        let result = match policy {
-            "clear" => self.app_firewall.clear_target(target),
-            "bind_role" => {
-                let pid = target
-                    .parse::<u64>()
-                    .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
-                let role = role_arg
-                    .filter(|r| !r.is_empty())
-                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "missing_role"))?;
-                self.app_firewall.bind_pid_role(pid, role)
-            }
-            "deny" | "allow_web" | "allow_host" => {
-                let mode = match policy {
-                    "deny" => AppEgressMode::Deny,
-                    "allow_web" => AppEgressMode::AllowWeb,
-                    "allow_host" => {
-                        let host = host_arg.filter(|h| !h.is_empty()).ok_or_else(|| {
-                            ExecFailure::with_detail(RBusError::Invalid, "missing_host")
-                        })?;
-                        AppEgressMode::AllowHost {
-                            host: String::from(host),
-                            port: port_arg,
-                        }
-                    }
-                    _ => unreachable!(),
-                };
-                if let Ok(pid) = target.parse::<u64>() {
-                    if let Some(r) = role_arg.filter(|s| !s.is_empty()) {
-                        let _ = self.app_firewall.bind_pid_role(pid, r);
-                    }
-                    self.app_firewall.set_pid_policy(pid, mode)
-                } else {
-                    self.app_firewall.set_role_policy(target, mode)
+        let result = if let Some(raw_sid) = target.strip_prefix("session:") {
+            let sid = raw_sid
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Invalid, "invalid_session_id")
+                })?;
+            match policy {
+                "clear" | "deny" => {
+                    self.app_firewall.clear_session_egress(sid);
+                    Ok(())
+                }
+                "allow_host" => {
+                    let host = host_arg.filter(|h| !h.is_empty()).ok_or_else(|| {
+                        ExecFailure::with_detail(RBusError::Invalid, "missing_host")
+                    })?;
+                    self.app_firewall.allow_session_egress(sid, host, port_arg)
+                }
+                "allow_web" | "bind_role" => Err("agent_session_exact_host_only"),
+                _ => {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Invalid,
+                        "invalid_app_policy",
+                    ));
                 }
             }
-            _ => {
-                return Err(ExecFailure::with_detail(
-                    RBusError::Invalid,
-                    "invalid_app_policy",
-                ));
+        } else if let Some(raw_mid) = target.strip_prefix("mission:") {
+            let mid = raw_mid
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Invalid, "invalid_mission_id")
+                })?;
+            match policy {
+                "clear" | "deny" => {
+                    self.app_firewall.clear_mission_egress(mid);
+                    Ok(())
+                }
+                "allow_host" => {
+                    let host = host_arg.filter(|h| !h.is_empty()).ok_or_else(|| {
+                        ExecFailure::with_detail(RBusError::Invalid, "missing_host")
+                    })?;
+                    self.app_firewall.allow_mission_egress(mid, host, port_arg)
+                }
+                "allow_web" | "bind_role" => Err("agent_session_exact_host_only"),
+                _ => {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Invalid,
+                        "invalid_app_policy",
+                    ));
+                }
+            }
+        } else {
+            match policy {
+                "clear" => self.app_firewall.clear_target(target),
+                "bind_role" => {
+                    let pid = target
+                        .parse::<u64>()
+                        .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_pid"))?;
+                    let role = role_arg.filter(|r| !r.is_empty()).ok_or_else(|| {
+                        ExecFailure::with_detail(RBusError::Invalid, "missing_role")
+                    })?;
+                    self.app_firewall.bind_pid_role(pid, role)
+                }
+                "deny" | "allow_web" | "allow_host" => {
+                    let mode = match policy {
+                        "deny" => AppEgressMode::Deny,
+                        "allow_web" => AppEgressMode::AllowWeb,
+                        "allow_host" => {
+                            let host = host_arg.filter(|h| !h.is_empty()).ok_or_else(|| {
+                                ExecFailure::with_detail(RBusError::Invalid, "missing_host")
+                            })?;
+                            AppEgressMode::AllowHost {
+                                host: String::from(host),
+                                port: port_arg,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    if let Ok(pid) = target.parse::<u64>() {
+                        if let Some(r) = role_arg.filter(|s| !s.is_empty()) {
+                            let _ = self.app_firewall.bind_pid_role(pid, r);
+                        }
+                        self.app_firewall.set_pid_policy(pid, mode)
+                    } else {
+                        self.app_firewall.set_role_policy(target, mode)
+                    }
+                }
+                _ => {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Invalid,
+                        "invalid_app_policy",
+                    ));
+                }
             }
         };
         result.map_err(|detail| ExecFailure::with_detail(RBusError::Invalid, detail))?;
@@ -745,14 +819,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
             },
         };
+        let caller_headers = optional_str_arg(req, "headers")?.unwrap_or("");
+        let credential = optional_str_arg(req, "credential")?;
         self.check_app_egress(caller, "https", host, port)?;
+        let effective_headers =
+            self.resolve_credential_headers(host, caller_headers, credential)?;
 
         let net = self
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let (resp, transport) = perform_dual_stack_https(net, method, host, ip, port, path, body)
-            .map_err(ExecFailure::from_net)?;
+        let (resp, transport) = perform_dual_stack_https_with_headers(
+            net,
+            method,
+            host,
+            ip,
+            port,
+            path,
+            &effective_headers,
+            body,
+        )
+        .map_err(ExecFailure::from_net)?;
 
         let body_val = match String::from_utf8(resp.body) {
             Ok(text) => Value::Str(text),
@@ -974,20 +1061,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             _ => None,
         };
-        if !caller.is_admin
-            && let Err(reason) =
-                self.app_firewall
-                    .check_egress(caller.subject.pid, "https", host, port)
-        {
-            return Err(ExecFailure::with_detail(RBusError::Denied, reason));
-        }
+        let credential = optional_str_arg(req, "credential")?;
+        self.check_app_egress(caller, "https", host, port)?;
+        let effective_headers = self.resolve_credential_headers(host, headers, credential)?;
 
         let net = self
             .net
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
         let started = net
-            .https_stream_start(HttpMethod::Post, host, ip, port, path, headers, &body_bytes)
+            .https_stream_start(
+                HttpMethod::Post,
+                host,
+                ip,
+                port,
+                path,
+                &effective_headers,
+                &body_bytes,
+            )
             .map_err(ExecFailure::from_net)?;
         self.net_stream_owners
             .insert(started.stream_id, caller.subject);
@@ -1104,25 +1195,60 @@ pub(super) fn perform_dual_stack_https(
     path: &str,
     body: &[u8],
 ) -> Result<(HttpsResult, &'static str), NetCallError> {
+    perform_dual_stack_https_with_headers(net, method, host, explicit_ip, port, path, "", body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn perform_dual_stack_https_with_headers(
+    net: &mut dyn NetBackend,
+    method: HttpMethod,
+    host: &str,
+    explicit_ip: Option<TargetIp>,
+    port: u16,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> Result<(HttpsResult, &'static str), NetCallError> {
     let bare_host = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
     if let Some(TargetIp::V6(ip6)) = explicit_ip {
+        if !headers.is_empty() {
+            return Err(NetCallError::new(
+                RBusError::Unsupported,
+                "ipv6_headers_unsupported",
+            ));
+        }
         let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
         return Ok((resp, "ipv6"));
     }
     if let Some(TargetIp::V4(ip4)) = explicit_ip {
-        let resp = net.https_request(method, bare_host, Some(ip4), port, path, body)?;
+        let resp = if headers.is_empty() {
+            net.https_request(method, bare_host, Some(ip4), port, path, body)?
+        } else {
+            net.https_request_with_headers(method, bare_host, Some(ip4), port, path, headers, body)?
+        };
         return Ok((resp, "ipv4"));
     }
     if let Some(ip6) = rustic_net::parse_ipv6_literal(bare_host) {
+        if !headers.is_empty() {
+            return Err(NetCallError::new(
+                RBusError::Unsupported,
+                "ipv6_headers_unsupported",
+            ));
+        }
         let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
         return Ok((resp, "ipv6"));
     }
     // Domain name without pinned IP: try IPv4 (A record), and if DNS returns NXDOMAIN
     // fall back transparently to RFC 3596 AAAA + native TCPv6 TLS 1.3!
-    match net.https_request(method, bare_host, None, port, path, body) {
+    let v4_attempt = if headers.is_empty() {
+        net.https_request(method, bare_host, None, port, path, body)
+    } else {
+        net.https_request_with_headers(method, bare_host, None, port, path, headers, body)
+    };
+    match v4_attempt {
         Ok(resp) => Ok((resp, "ipv4")),
         Err(v4_err) if v4_err.detail == "dns_nxdomain" => {
             let dns_ip = net
@@ -1132,6 +1258,12 @@ pub(super) fn perform_dual_stack_https(
                 .filter(|&ip| ip != [0, 0, 0, 0])
                 .unwrap_or(DEFAULT_DNS_SERVER_IP);
             if let Ok(ip6) = net.dns_aaaa(bare_host, dns_ip, 53) {
+                if !headers.is_empty() {
+                    return Err(NetCallError::new(
+                        RBusError::Unsupported,
+                        "ipv6_headers_unsupported",
+                    ));
+                }
                 let resp = net.https_v6_request(method, bare_host, ip6, port, path, body)?;
                 return Ok((resp, "ipv6"));
             }

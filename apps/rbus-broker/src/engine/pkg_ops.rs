@@ -33,6 +33,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .read_file(&pkg_path)
             .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "package_not_found"))?;
 
+        self.audit_chain.flush_anchor(&mut self.fs);
         let mut pkg_fs = BrokerPkgFs(&mut self.fs);
         let receipt = self
             .pkg_manager
@@ -53,7 +54,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(super) fn exec_pkg_rollback(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let snapshot = match req.arg("snapshot").or_else(|| req.arg("name")) {
             Some(Value::Str(s)) if !s.is_empty() => s.as_str(),
@@ -64,16 +67,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ));
             }
         };
+        self.audit_chain.flush_anchor(&mut self.fs);
         let mut pkg_fs = BrokerPkgFs(&mut self.fs);
         self.pkg_manager
             .rollback_package(&mut pkg_fs, snapshot)
             .map_err(map_pkg_error)?;
+        self.audit_chain.invalidate_anchor_cache();
         self.idempotency.clear();
         self.index.clear();
+        let _ = self.reconcile_audit_after_rollback(snapshot, caller.subject, tick);
         let _ = self.missions.load_and_reconcile(
             &mut self.fs,
             crate::mission::ReconcileTrigger::SnapRollback,
-            0,
+            tick,
         );
 
         let payload = Value::Map(vec![

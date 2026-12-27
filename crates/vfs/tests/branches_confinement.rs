@@ -964,3 +964,361 @@ fn branch_wire_frames_and_vmo_payloads_round_trip_and_reject_malformed() {
         Err(WireError::InvalidValue)
     );
 }
+
+#[test]
+fn open_handle_mutation_epoch_caches_reads_writes_seeks_and_invalidates_on_mutations() {
+    use rustic_rusticfs::{
+        BranchId, BranchUsage, DiffEntry, DirEntry, FsStats, SnapshotInfo, Stat, TreeRef,
+    };
+    use rustic_vfs::VfsBackend;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CountingBackend {
+        inner: RusticFsBackend<MemoryBlockDevice>,
+        lstat_calls: Rc<Cell<usize>>,
+    }
+
+    impl VfsBackend for CountingBackend {
+        fn stat(&self, path: &str) -> Result<Stat, VfsError> {
+            self.inner.stat(path)
+        }
+        fn lstat(&self, path: &str) -> Result<Stat, VfsError> {
+            self.lstat_calls.set(self.lstat_calls.get() + 1);
+            self.inner.lstat(path)
+        }
+        fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, VfsError> {
+            self.inner.readdir(path)
+        }
+        fn mkdir(&mut self, path: &str, tick: u64) -> Result<Stat, VfsError> {
+            self.inner.mkdir(path, tick)
+        }
+        fn create_file(&mut self, path: &str, tick: u64) -> Result<Stat, VfsError> {
+            self.inner.create_file(path, tick)
+        }
+        fn read_at(&self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, VfsError> {
+            self.inner.read_at(path, offset, out)
+        }
+        fn write_at(
+            &mut self,
+            path: &str,
+            offset: u64,
+            data: &[u8],
+            tick: u64,
+        ) -> Result<usize, VfsError> {
+            self.inner.write_at(path, offset, data, tick)
+        }
+        fn truncate(&mut self, path: &str, new_size: u64, tick: u64) -> Result<(), VfsError> {
+            self.inner.truncate(path, new_size, tick)
+        }
+        fn unlink(&mut self, path: &str, tick: u64) -> Result<(), VfsError> {
+            self.inner.unlink(path, tick)
+        }
+        fn rmdir(&mut self, path: &str, tick: u64) -> Result<(), VfsError> {
+            self.inner.rmdir(path, tick)
+        }
+        fn rename(&mut self, old_path: &str, new_path: &str, tick: u64) -> Result<(), VfsError> {
+            self.inner.rename(old_path, new_path, tick)
+        }
+        fn sync(&mut self) -> Result<(), VfsError> {
+            self.inner.sync()
+        }
+        fn stats(&self) -> FsStats {
+            self.inner.stats()
+        }
+        fn snapshot_create(&mut self, name: &str, tick: u64) -> Result<SnapshotInfo, VfsError> {
+            self.inner.snapshot_create(name, tick)
+        }
+        fn snapshot_list(&self) -> Result<Vec<SnapshotInfo>, VfsError> {
+            self.inner.snapshot_list()
+        }
+        fn snapshot_rollback(&mut self, name: &str, tick: u64) -> Result<(), VfsError> {
+            self.inner.snapshot_rollback(name, tick)
+        }
+        fn snapshot_delete(&mut self, name: &str) -> Result<(), VfsError> {
+            self.inner.snapshot_delete(name)
+        }
+        fn snapshot_diff(
+            &self,
+            from_snap: Option<&str>,
+            to_snap: Option<&str>,
+        ) -> Result<Vec<DiffEntry>, VfsError> {
+            self.inner.snapshot_diff(from_snap, to_snap)
+        }
+        fn symlink(&mut self, link_path: &str, target: &str, tick: u64) -> Result<Stat, VfsError> {
+            self.inner.symlink(link_path, target, tick)
+        }
+        fn readlink(&self, path: &str) -> Result<String, VfsError> {
+            self.inner.readlink(path)
+        }
+        fn hardlink(
+            &mut self,
+            existing_path: &str,
+            new_path: &str,
+            tick: u64,
+        ) -> Result<Stat, VfsError> {
+            self.inner.hardlink(existing_path, new_path, tick)
+        }
+        fn stat_in(&self, tree: TreeRef, path: &str) -> Result<Stat, VfsError> {
+            self.inner.stat_in(tree, path)
+        }
+        fn lstat_in(&self, tree: TreeRef, path: &str) -> Result<Stat, VfsError> {
+            self.lstat_calls.set(self.lstat_calls.get() + 1);
+            self.inner.lstat_in(tree, path)
+        }
+        fn readdir_in(&self, tree: TreeRef, path: &str) -> Result<Vec<DirEntry>, VfsError> {
+            self.inner.readdir_in(tree, path)
+        }
+        fn mkdir_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<Stat, VfsError> {
+            self.inner.mkdir_in(tree, path, tick)
+        }
+        fn create_file_in(
+            &mut self,
+            tree: TreeRef,
+            path: &str,
+            tick: u64,
+        ) -> Result<Stat, VfsError> {
+            self.inner.create_file_in(tree, path, tick)
+        }
+        fn read_at_in(
+            &self,
+            tree: TreeRef,
+            path: &str,
+            offset: u64,
+            out: &mut [u8],
+        ) -> Result<usize, VfsError> {
+            self.inner.read_at_in(tree, path, offset, out)
+        }
+        fn write_at_in(
+            &mut self,
+            tree: TreeRef,
+            path: &str,
+            offset: u64,
+            data: &[u8],
+            tick: u64,
+        ) -> Result<usize, VfsError> {
+            self.inner.write_at_in(tree, path, offset, data, tick)
+        }
+        fn truncate_in(
+            &mut self,
+            tree: TreeRef,
+            path: &str,
+            new_size: u64,
+            tick: u64,
+        ) -> Result<(), VfsError> {
+            self.inner.truncate_in(tree, path, new_size, tick)
+        }
+        fn unlink_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<(), VfsError> {
+            self.inner.unlink_in(tree, path, tick)
+        }
+        fn rmdir_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<(), VfsError> {
+            self.inner.rmdir_in(tree, path, tick)
+        }
+        fn rename_in(
+            &mut self,
+            tree: TreeRef,
+            old_path: &str,
+            new_path: &str,
+            tick: u64,
+        ) -> Result<(), VfsError> {
+            self.inner.rename_in(tree, old_path, new_path, tick)
+        }
+        fn symlink_in(
+            &mut self,
+            tree: TreeRef,
+            link_path: &str,
+            target: &str,
+            tick: u64,
+        ) -> Result<Stat, VfsError> {
+            self.inner.symlink_in(tree, link_path, target, tick)
+        }
+        fn readlink_in(&self, tree: TreeRef, path: &str) -> Result<String, VfsError> {
+            self.inner.readlink_in(tree, path)
+        }
+        fn hardlink_in(
+            &mut self,
+            tree: TreeRef,
+            existing_path: &str,
+            new_path: &str,
+            tick: u64,
+        ) -> Result<Stat, VfsError> {
+            self.inner.hardlink_in(tree, existing_path, new_path, tick)
+        }
+        fn branch_create(&mut self, scope: &str, tick: u64) -> Result<BranchInfo, VfsError> {
+            self.inner.branch_create(scope, tick)
+        }
+        fn branch_ids(&self) -> Result<Vec<BranchId>, VfsError> {
+            self.inner.branch_ids()
+        }
+        fn branch_info(&self, id: BranchId) -> Result<BranchInfo, VfsError> {
+            self.inner.branch_info(id)
+        }
+        fn branch_usage(&self, id: BranchId) -> Result<BranchUsage, VfsError> {
+            self.inner.branch_usage(id)
+        }
+        fn branch_changes(&self, id: BranchId) -> Result<Vec<Change>, VfsError> {
+            self.inner.branch_changes(id)
+        }
+        fn branch_seal(&mut self, id: BranchId) -> Result<u64, VfsError> {
+            self.inner.branch_seal(id)
+        }
+        fn branch_unseal(&mut self, id: BranchId) -> Result<(), VfsError> {
+            self.inner.branch_unseal(id)
+        }
+        fn branch_merge(
+            &mut self,
+            id: BranchId,
+            expected_generation: u64,
+            tick: u64,
+        ) -> Result<MergeOutcome, VfsError> {
+            self.inner.branch_merge(id, expected_generation, tick)
+        }
+        fn branch_refresh(&mut self, id: BranchId, tick: u64) -> Result<MergeOutcome, VfsError> {
+            self.inner.branch_refresh(id, tick)
+        }
+        fn branch_undo(&mut self, id: BranchId, tick: u64) -> Result<MergeOutcome, VfsError> {
+            self.inner.branch_undo(id, tick)
+        }
+        fn branch_drop(&mut self, id: BranchId) -> Result<(), VfsError> {
+            self.inner.branch_drop(id)
+        }
+    }
+
+    let lstat_calls = Rc::new(Cell::new(0usize));
+    let mut vfs = Vfs::new();
+    let dev = MemoryBlockDevice::new(1024);
+    let fs = RusticFs::format(dev, 1024).expect("format rusticfs");
+    vfs.mount(
+        "/",
+        Box::new(CountingBackend {
+            inner: RusticFsBackend::new(fs),
+            lstat_calls: Rc::clone(&lstat_calls),
+        }),
+    )
+    .unwrap();
+    vfs.register_client(ROOT, CapabilityRoot::new("/", VfsRights::ALL).unwrap())
+        .unwrap();
+    vfs.mkdir(ROOT, "/work", 1).unwrap();
+    vfs.mkdir(ROOT, "/work/sub", 1).unwrap();
+    vfs.mkdir(ROOT, "/secret", 1).unwrap();
+    write_file(&mut vfs, ROOT, "/secret/key.txt", b"TOP-SECRET", 2);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+    write_file(&mut vfs, ROOT, "/work/sub/big.bin", &payload, 2);
+    vfs.register_client(
+        SANDBOX,
+        CapabilityRoot::new(
+            "/work",
+            VfsRights::READ | VfsRights::WRITE | VfsRights::CREATE | VfsRights::DELETE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Sequential chunked reads & SeekFrom::End hit the O(1) epoch cache with ZERO `lstat` I/O!
+    let rfd = vfs
+        .open(SANDBOX, "/work/sub/big.bin", OpenFlags::READ)
+        .unwrap();
+    lstat_calls.set(0);
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 64];
+    loop {
+        let n = vfs.read(SANDBOX, rfd, &mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(got, payload);
+    assert_eq!(vfs.seek(SANDBOX, rfd, SeekFrom::End(-64)).unwrap(), 960);
+    assert_eq!(vfs.read(SANDBOX, rfd, &mut chunk).unwrap(), 64);
+    assert_eq!(&chunk, &payload[960..]);
+    assert_eq!(
+        lstat_calls.get(),
+        0,
+        "cached sequential read + seek(End) must perform zero lstat walks"
+    );
+
+    // 2. Sequential chunked writes hit the O(1) epoch cache with ZERO `lstat` I/O!
+    let wfd = vfs
+        .open_at_tick(
+            SANDBOX,
+            "/work/sub/out.bin",
+            OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            3,
+        )
+        .unwrap();
+    lstat_calls.set(0);
+    for idx in 0..16u8 {
+        let block = [idx; 32];
+        assert_eq!(vfs.write(SANDBOX, wfd, &block, 4).unwrap(), 32);
+    }
+    assert_eq!(
+        lstat_calls.get(),
+        0,
+        "cached sequential write must perform zero lstat walks"
+    );
+
+    // 3. Namespace mutation (mount/unmount) bumps epoch and forces re-verification once,
+    //    then subsequent reads are cached again!
+    vfs.mount("/tmp", Box::new(TmpFs::new(4096))).unwrap();
+    lstat_calls.set(0);
+    assert_eq!(vfs.seek(SANDBOX, rfd, SeekFrom::Start(0)).unwrap(), 0);
+    assert_eq!(vfs.read(SANDBOX, rfd, &mut chunk).unwrap(), 64);
+    assert!(
+        lstat_calls.get() > 0,
+        "mount must invalidate handle epoch cache"
+    );
+    lstat_calls.set(0);
+    assert_eq!(vfs.read(SANDBOX, rfd, &mut chunk).unwrap(), 64);
+    assert_eq!(
+        lstat_calls.get(),
+        0,
+        "handle must re-cache after successful re-verification"
+    );
+    vfs.unmount("/tmp").unwrap();
+
+    // 4. Snapshot rollback into an escaping symlink immediately blocks open fd!
+    vfs.unlink(ROOT, "/work/sub/out.bin", 5).unwrap();
+    vfs.symlink(ROOT, "/work/sub/out.bin", "/secret/key.txt", 6)
+        .unwrap();
+    vfs.snapshot_create(ROOT, "/", "has-escape", 7).unwrap();
+    vfs.unlink(ROOT, "/work/sub/out.bin", 8).unwrap();
+    write_file(&mut vfs, ROOT, "/work/sub/out.bin", b"safe-content", 9);
+    vfs.close(SANDBOX, wfd).unwrap();
+
+    let safe_fd = vfs
+        .open(
+            SANDBOX,
+            "/work/sub/out.bin",
+            OpenFlags::READ | OpenFlags::WRITE,
+        )
+        .unwrap();
+    let mut small = [0u8; 16];
+    assert_eq!(vfs.read(SANDBOX, safe_fd, &mut small).unwrap(), 12);
+    vfs.snapshot_rollback(ROOT, "/", "has-escape", 10).unwrap();
+    assert_eq!(
+        vfs.read(SANDBOX, safe_fd, &mut small),
+        Err(VfsError::Denied)
+    );
+    assert_eq!(
+        vfs.write(SANDBOX, safe_fd, b"pwn", 11),
+        Err(VfsError::Denied)
+    );
+    assert_eq!(
+        vfs.seek(SANDBOX, safe_fd, SeekFrom::End(0)),
+        Err(VfsError::Denied)
+    );
+    vfs.close(SANDBOX, safe_fd).unwrap();
+    vfs.close(SANDBOX, rfd).unwrap();
+
+    // 5. Branch drop invalidates open branch handle epoch immediately!
+    let bid = vfs.branch_create(ROOT, "/work", 12).unwrap().id;
+    let bpath = format!("/missions/{bid}/sub/big.bin");
+    let bfd = vfs.open(ROOT, &bpath, OpenFlags::READ).unwrap();
+    lstat_calls.set(0);
+    assert_eq!(vfs.read(ROOT, bfd, &mut chunk).unwrap(), 64);
+    assert_eq!(lstat_calls.get(), 0);
+    vfs.branch_drop(ROOT, bid).unwrap();
+    assert_eq!(vfs.read(ROOT, bfd, &mut chunk), Err(VfsError::NotFound));
+    vfs.close(ROOT, bfd).unwrap();
+}

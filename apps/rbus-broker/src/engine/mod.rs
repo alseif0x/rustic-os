@@ -32,6 +32,8 @@ mod tests_core;
 #[cfg(test)]
 mod tests_delegation;
 #[cfg(test)]
+mod tests_egress_audit;
+#[cfg(test)]
 mod tests_exact_approvals;
 #[cfg(test)]
 mod tests_missions;
@@ -65,6 +67,7 @@ use rustic_sdk::vfs::{
 use self::call_requirements::CallAuthorization;
 use crate::app_firewall::AppFirewall;
 use crate::audio_client::{AudioBackend, AudioCallError};
+use crate::audit_chain::AuditChain;
 use crate::index::WorkspaceIndex;
 use crate::js_ops::JsJobQueue;
 use crate::llm_client::LlmBackend;
@@ -272,6 +275,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) schema: SchemaRegistry,
     pub(crate) authority: AuthorityTable,
     pub(super) audit: AuditLog,
+    pub(crate) audit_chain: AuditChain,
     idempotency: Vec<IdempotencyEntry>,
     pub(crate) approvals: Vec<ApprovalRecord>,
     pub(crate) next_approval_id: u64,
@@ -323,13 +327,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
             fs.mkdir(AUDIT_LOG_DIR),
             Ok(_) | Err(VfsError::AlreadyExists)
         );
+        let (audit_chain, resume_audit_seq) = AuditChain::load_from_fs(&mut fs);
+        let mut audit = AuditLog::new();
+        if resume_audit_seq > 0 {
+            audit.resume_after(resume_audit_seq);
+        }
         let mut missions = MissionRegistry::new();
         let _ = missions.load_and_reconcile(&mut fs, ReconcileTrigger::Boot, 0);
         Self {
             fs,
             schema: default_schema_registry(),
             authority: AuthorityTable::new(),
-            audit: AuditLog::new(),
+            audit,
+            audit_chain,
             idempotency: Vec::new(),
             approvals: Vec::new(),
             next_approval_id: 1,
@@ -561,21 +571,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Err((err, seq));
         }
 
-        if let Some(ref snap_name) = payload.snapshot_name
-            && let Err(vfs_err) = self.fs.snap_create("/", snap_name)
-        {
-            let err = map_vfs_error(vfs_err);
-            let seq = self.record_audit(
-                tick,
-                caller.subject,
-                None,
-                "authority",
-                "grant_issue",
-                &scope_label,
-                AuditOutcome::Error,
-                "snapshot_create_failed",
-            );
-            return Err((err, seq));
+        let has_snapshot = payload.snapshot_name.is_some();
+        if let Some(ref snap_name) = payload.snapshot_name {
+            self.audit_chain.flush_anchor(&mut self.fs);
+            if let Err(vfs_err) = self.fs.snap_create("/", snap_name) {
+                let err = map_vfs_error(vfs_err);
+                let seq = self.record_audit(
+                    tick,
+                    caller.subject,
+                    None,
+                    "authority",
+                    "grant_issue",
+                    &scope_label,
+                    AuditOutcome::Error,
+                    "snapshot_create_failed",
+                );
+                return Err((err, seq));
+            }
         }
 
         let grant_id = self.authority.issue_grant(
@@ -599,6 +611,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             AuditOutcome::Allowed,
             &detail,
         );
+        if has_snapshot {
+            self.audit_chain.flush_anchor(&mut self.fs);
+        }
         Ok((grant_id, seq))
     }
 
@@ -786,100 +801,110 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         match outcome {
             Ok((new_version, payload, canonical_resource)) => {
-                // Skip audit persistence on empty idle high-frequency polls (`ui.poll_launch`,
-                // `ui.poll_event`, `sys.poll_control`, `sys.install_status`) so interactive GUI
-                // apps and supervisor never flood `/var/audit.log` with CoW commits while idle.
-                let skip_idle_audit = match (req.service.as_str(), req.action.as_str()) {
-                    ("approval", "wait") | ("mission", "wait") => {
-                        payload.get("resolved").and_then(Value::as_bool) != Some(true)
-                    }
-                    ("ui", "poll_launch") => {
-                        payload.get("has_launch").and_then(Value::as_bool) == Some(false)
-                    }
-                    ("ui", "poll_event") => {
-                        payload.get("has_event").and_then(Value::as_bool) == Some(false)
-                    }
-                    ("pty", "read") => match payload.get("data") {
-                        Some(Value::Bytes(b)) => b.is_empty(),
-                        _ => true,
-                    },
-                    ("js", "poll_spawn") => {
-                        payload.get("job_id").and_then(Value::as_u64).unwrap_or(0) == 0
-                    }
-                    ("js", "poll_result") => {
-                        payload.get("ready").and_then(Value::as_bool) != Some(true)
-                    }
-                    ("net", "https_stream_poll") => {
-                        payload
-                            .get("chunk")
+                // Skip audit persistence on high-frequency non-security UI render/poll/telemetry
+                // calls and empty idle polls so interactive GUI apps and supervisor never flood
+                // RusticFS with CoW commits while snapshots are open. Denied, revoked,
+                // confirmation-required, error, approval-executed, and all security-relevant
+                // operations are always persisted to both `/var/audit.log` and the SHA-256 chain.
+                let skip_idle_audit = consumed_approval_id.is_none()
+                    && match (req.service.as_str(), req.action.as_str()) {
+                        ("approval", "wait") | ("mission", "wait") => {
+                            payload.get("resolved").and_then(Value::as_bool) != Some(true)
+                        }
+                        ("ui", "poll_launch") => {
+                            payload.get("has_launch").and_then(Value::as_bool) == Some(false)
+                        }
+                        ("pty", "read") => match payload.get("data") {
+                            Some(Value::Bytes(b)) => b.is_empty(),
+                            _ => true,
+                        },
+                        ("js", "poll_spawn") => {
+                            payload.get("job_id").and_then(Value::as_u64).unwrap_or(0) == 0
+                        }
+                        ("js", "poll_result") => {
+                            payload.get("ready").and_then(Value::as_bool) != Some(true)
+                        }
+                        ("net", "https_stream_poll") => {
+                            payload
+                                .get("chunk")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                                && payload.get("done").and_then(Value::as_bool) != Some(true)
+                        }
+                        ("net", "tcp_accept") => {
+                            payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
+                        }
+                        ("net", "tcp_io") => {
+                            payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
+                                && payload
+                                    .get("tx_accepted")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    == 0
+                                && payload
+                                    .get("state_code")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(3)
+                                    == 0
+                        }
+                        ("ssh", "poll_control") => payload
+                            .get("action")
                             .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                            && payload.get("done").and_then(Value::as_bool) != Some(true)
-                    }
-                    ("net", "tcp_accept") => {
-                        payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
-                    }
-                    ("net", "tcp_io") => {
-                        payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
-                            && payload
-                                .get("tx_accepted")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                                == 0
-                            && payload
-                                .get("state_code")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(3)
-                                == 0
-                    }
-                    ("ssh", "poll_control") => payload
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .is_empty(),
-                    ("sys", "poll_control") => {
-                        payload.get("has_install").and_then(Value::as_bool) == Some(false)
-                            && payload
-                                .get("power_action")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload
-                                .get("power_mode")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload
-                                .get("session_event")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload
-                                .get("open_path")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
-                            && payload.get("kill_pid").and_then(Value::as_u64).unwrap_or(0) == 0
-                            && payload
-                                .get("pty_spawn_id")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                                == 0
-                    }
-                    ("sys", "install_status")
-                    | ("sys", "telemetry")
-                    | ("sys", "set_telemetry")
-                    | ("sys", "power_info")
-                    | ("sys", "set_power_info")
-                    | ("sys", "tpm_info")
-                    | ("sys", "set_tpm_info")
-                    | ("sys", "set_diag")
-                    | ("ssh", "set_runtime")
-                    | ("ui", "status_bar")
-                    | ("session", "status") => true,
-                    _ => false,
-                };
+                            .unwrap_or("")
+                            .is_empty(),
+                        ("sys", "poll_control") => {
+                            payload.get("has_install").and_then(Value::as_bool) == Some(false)
+                                && payload
+                                    .get("power_action")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .is_empty()
+                                && payload
+                                    .get("power_mode")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .is_empty()
+                                && payload
+                                    .get("session_event")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .is_empty()
+                                && payload
+                                    .get("open_path")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .is_empty()
+                                && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
+                                && payload.get("kill_pid").and_then(Value::as_u64).unwrap_or(0) == 0
+                                && payload
+                                    .get("pty_spawn_id")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    == 0
+                        }
+                        ("sys", "install_status")
+                        | ("sys", "telemetry")
+                        | ("sys", "set_telemetry")
+                        | ("sys", "power_info")
+                        | ("sys", "set_power_info")
+                        | ("sys", "tpm_info")
+                        | ("sys", "set_tpm_info")
+                        | ("sys", "set_diag")
+                        | ("ssh", "set_runtime")
+                        | ("ui", "set_scene")
+                        | ("ui", "present_surface")
+                        | ("ui", "poll_event")
+                        | ("ui", "set_telemetry")
+                        | ("ui", "windows")
+                        | ("ui", "tree")
+                        | ("ui", "shell_config")
+                        | ("ui", "cursor")
+                        | ("ui", "info")
+                        | ("ui", "a11y_status")
+                        | ("ui", "status_bar")
+                        | ("session", "status") => true,
+                        _ => false,
+                    };
                 let audit_detail = match consumed_approval_id {
                     Some(id) => format!("approved_id={id}"),
                     None => String::from("ok"),
@@ -962,13 +987,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("snap", "create") => self.exec_snap_create(raw_path, req),
             ("snap", "list") => self.exec_snap_list(raw_path),
             ("snap", "diff") => self.exec_snap_diff(raw_path, req),
-            ("snap", "rollback") => self.exec_snap_rollback(raw_path, req, tick),
+            ("snap", "rollback") => self.exec_snap_rollback(caller, raw_path, req, tick),
             ("snap", "delete") => self.exec_snap_delete(raw_path, req),
             ("audit", "tail") => self.exec_audit_tail(req),
             ("audit", "grants") => self.exec_audit_grants(caller),
             ("audit", "revoke_pid") => self.exec_audit_revoke_pid(caller, req, tick),
+            ("audit", "verify") => self.exec_audit_verify(),
             ("pkg", "install") => self.exec_pkg_install(req, tick),
-            ("pkg", "rollback") => self.exec_pkg_rollback(req),
+            ("pkg", "rollback") => self.exec_pkg_rollback(caller, req, tick),
             ("pkg", "list") => self.exec_pkg_list(),
             ("pkg", "repo_list") => self.exec_pkg_repo_list(caller, req),
             ("pkg", "fetch") => self.exec_pkg_fetch(caller, req),
@@ -1047,10 +1073,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "set_telemetry") => self.exec_ui_set_telemetry(req),
             ("ui", "shell_overlay") => self.exec_ui_shell_overlay(req),
             ("ui", "tiling") => self.exec_ui_tiling(req),
-            ("keyring", "set") => self.exec_keyring_set(req),
-            ("keyring", "get") => self.exec_keyring_get(req),
+            ("keyring", "set") => self.exec_keyring_set(caller, req),
+            ("keyring", "get") => self.exec_keyring_get(caller, req),
             ("keyring", "list") => self.exec_keyring_list(req),
-            ("keyring", "delete") => self.exec_keyring_delete(req),
+            ("keyring", "delete") => self.exec_keyring_delete(caller, req),
             ("session", "status") => self.exec_session_status(),
             ("session", "lock") => self.exec_session_lock(),
             ("session", "unlock") => self.exec_session_unlock(req),
@@ -1235,10 +1261,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let seq = self.audit.record(
             tick, subject, grant_id, service, action, resource, outcome, detail,
         );
-        if let Some(entry) = self.audit.entries().last() {
+        if let Some(entry) = self.audit.entries().last().cloned() {
             let mut line = entry.to_json_line();
             line.push('\n');
             self.persist_audit_line(line.as_bytes());
+            self.audit_chain.append_entry(&mut self.fs, &entry);
         }
         seq
     }

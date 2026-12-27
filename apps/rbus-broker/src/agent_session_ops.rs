@@ -329,6 +329,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let expired = self.agent_sessions.expire_due(tick);
         for (session_id, subject) in expired {
             let revoked_grants = self.authority.revoke_subject(subject, tick) as u64;
+            self.app_firewall.clear_session_egress(session_id);
             self.close_approvals(|ticket| {
                 ticket.subject() == subject || ticket.session_id() == Some(session_id)
             });
@@ -361,6 +362,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let revoked_grants = self.authority.revoke_subject(subject, tick) as u64;
         for session_id in ended {
+            self.app_firewall.clear_session_egress(session_id);
             self.close_approvals(|ticket| {
                 ticket.subject() == subject || ticket.session_id() == Some(session_id)
             });
@@ -695,13 +697,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Ok((None, payload, format!("session:{sid}")));
         }
 
+        // Flush audit anchor before stopping the session (and again when `agent.session_stop` is logged).
+        self.audit_chain.flush_anchor(&mut self.fs);
+
         // Stage 0 -> Stopping (records active + extra pending run IDs).
         self.agent_sessions
             .begin_stop(sid, &extra_runs, tick)
             .map_err(|e| ExecFailure::with_detail(map_session_error(e), e.as_str()))?;
 
-        // Stage 1: immediately revoke ALL grants, close pending approvals, clear workflows.
+        // Stage 1: immediately revoke ALL grants, close pending approvals, clear workflows & egress.
         let revoked_grants = self.authority.revoke_subject(subject, tick) as u64;
+        self.app_firewall.clear_session_egress(sid);
         self.close_approvals(|ticket| {
             ticket.subject() == subject || ticket.session_id() == Some(sid)
         });
