@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host unit tests for `tools/secure_boot.py` (Custom UEFI Secure Boot keygen,
-UEFI EFI Signature List encoding/validation, and real `sbsign`/`sbverify` PE signing)."""
+"""Host unit and live OVMF Secure Boot tamper tests for `tools/secure_boot.py`:
+- UEFI EFI Signature List (`.esl`) encoding/validation
+- Offline `0o600` `PK`/`KEK`/`db` key generation and boot manifests
+- Limine BLAKE2b-512 `limine.conf` sealing & `++CONFIG_B2SUM_SIGNATURE++` enrollment
+- Real `sbsign`/`sbverify` PE signing and tamper rejection
+- End-to-end 4-case OVMF UEFI Secure Boot negative tamper suite (rejects unsigned EFI,
+  boots authentic sealed chain, rejects tampered `kernel.elf`, rejects tampered `limine.conf`)."""
 from pathlib import Path
 import shutil
 import stat
@@ -16,6 +21,17 @@ sys.path.insert(0, str(ROOT / "tools"))
 import secure_boot  # noqa: E402
 
 
+def _find_built_kernel() -> Path | None:
+    candidates = [
+        ROOT / "target/x86_64-unknown-none/release/rustic-os",
+        *sorted((ROOT / "artifacts/images").glob("*/kernel.elf")),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 class SecureBootTests(unittest.TestCase):
     def test_esl_roundtrip_and_corruption_rejection(self):
         cert = b"\x30\x82\x01\x0a" + bytes(range(64))
@@ -24,7 +40,6 @@ class SecureBootTests(unittest.TestCase):
         parsed = secure_boot.parse_x509_esl(esl)
         self.assertEqual(parsed, [(owner, cert)])
 
-        # Truncated, empty, and wrong-GUID ESL blobs MUST be rejected.
         with self.assertRaises(ValueError):
             secure_boot.parse_x509_esl(b"")
         with self.assertRaises(ValueError):
@@ -33,6 +48,64 @@ class SecureBootTests(unittest.TestCase):
         wrong_guid[0] ^= 0xFF
         with self.assertRaises(ValueError):
             secure_boot.parse_x509_esl(bytes(wrong_guid))
+
+    def test_seal_limine_config_pins_all_paths_and_rejects_unverifiable_uris(self):
+        with tempfile.TemporaryDirectory(prefix="rustic-sb-conf-") as tmp:
+            esp = Path(tmp)
+            (esp / "boot/slot-a").mkdir(parents=True)
+            (esp / "boot/slot-b").mkdir(parents=True)
+            (esp / "boot/slot-a/kernel.elf").write_bytes(b"KERNEL-SLOT-A")
+            (esp / "boot/slot-b/kernel.elf").write_bytes(b"KERNEL-SLOT-B")
+            (esp / "boot/initrd.img").write_bytes(b"INITRD-PAYLOAD")
+
+            raw_conf = (
+                "timeout: 0\n"
+                "/RusticOS Slot A\n"
+                "    protocol: limine\n"
+                "    path: boot():/boot/slot-a/kernel.elf\n"
+                "    module_path: boot():/boot/initrd.img\n"
+                "/RusticOS Slot B\n"
+                "    protocol: limine\n"
+                "    path: boot():/boot/slot-b/kernel.elf#0000\n"
+            )
+            sealed, assets = secure_boot.seal_limine_config(raw_conf, esp)
+            h_a = secure_boot.blake2b512_bytes(b"KERNEL-SLOT-A")
+            h_b = secure_boot.blake2b512_bytes(b"KERNEL-SLOT-B")
+            h_m = secure_boot.blake2b512_bytes(b"INITRD-PAYLOAD")
+            self.assertIn(f"    path: boot():/boot/slot-a/kernel.elf#{h_a}", sealed)
+            self.assertIn(f"    module_path: boot():/boot/initrd.img#{h_m}", sealed)
+            self.assertIn(f"    path: boot():/boot/slot-b/kernel.elf#{h_b}", sealed)
+            self.assertEqual(len(assets), 3)
+
+            # Traversal, missing assets, external URIs, and empty configs MUST fail closed.
+            with self.assertRaises(ValueError):
+                secure_boot.seal_limine_config("    path: boot():/../../etc/passwd\n", esp)
+            with self.assertRaises(ValueError):
+                secure_boot.seal_limine_config("    path: tftp://10.0.0.1/kernel.elf\n", esp)
+            with self.assertRaises(FileNotFoundError):
+                secure_boot.seal_limine_config("    path: boot():/boot/missing.elf\n", esp)
+            with self.assertRaises(ValueError):
+                secure_boot.seal_limine_config("timeout: 0\nserial: yes\n", esp)
+
+    def test_enroll_limine_config_patches_exact_signature_slot_and_rejects_zeros(self):
+        with tempfile.TemporaryDirectory(prefix="rustic-sb-enroll-") as tmp:
+            p = Path(tmp)
+            fake_efi = p / "BOOTX64.EFI"
+            fake_efi.write_bytes(
+                b"\x4d\x5a" + b"\x00" * 32 + secure_boot.LIMINE_CONFIG_B2SUM_SIGNATURE + b"0" * 128 + b"END"
+            )
+            digest = secure_boot.blake2b512_bytes(b"sealed-config")
+            out_efi = p / "BOOTX64.enrolled.EFI"
+            res = secure_boot.enroll_limine_config(fake_efi, out_efi, digest)
+            self.assertEqual(res["enrolled_config_blake2b"], digest)
+            self.assertEqual(secure_boot.read_enrolled_config_hash(out_efi), digest)
+
+            # All-zero reset hash MUST be refused by default.
+            with self.assertRaises(ValueError):
+                secure_boot.enroll_limine_config(fake_efi, out_efi, "0" * 128)
+            # Wrong length or non-hex MUST fail.
+            with self.assertRaises(ValueError):
+                secure_boot.enroll_limine_config(fake_efi, out_efi, "ab" * 32)
 
     def test_keygen_creates_0600_keys_valid_esls_and_boot_manifest(self):
         if not shutil.which("openssl"):
@@ -55,10 +128,11 @@ class SecureBootTests(unittest.TestCase):
                 [Path(summary["keys"]["db"]["crt"]), Path(summary["keys"]["db"]["esl"])],
                 manifest_path,
             )
-            self.assertEqual(manifest["schema"], "rustic-boot-manifest-v1")
+            self.assertEqual(manifest["schema"], "rustic-boot-manifest-v2")
             self.assertEqual(len(manifest["artifacts"]), 2)
+            self.assertEqual(len(manifest["artifacts"][0]["blake2b512"]), 128)
 
-    def test_sign_and_verify_real_limine_bootx64_efi_when_sbsign_available(self):
+    def test_seal_esp_enrolls_config_and_signs_real_limine_bootx64_efi(self):
         limine_tar = ROOT / ".cache/limine-12.8.0-binary.tar.gz"
         if not (shutil.which("openssl") and shutil.which("sbsign") and shutil.which("sbverify")):
             self.skipTest("openssl/sbsign/sbverify not all installed")
@@ -70,35 +144,78 @@ class SecureBootTests(unittest.TestCase):
             keys_a = secure_boot.generate_secure_boot_keys(tmp_path / "keys-a", cn_prefix="RusticA")
             keys_b = secure_boot.generate_secure_boot_keys(tmp_path / "keys-b", cn_prefix="RusticB")
 
-            efi_in = tmp_path / "BOOTX64.EFI"
+            esp = tmp_path / "esp"
+            (esp / "EFI/BOOT").mkdir(parents=True)
             with tarfile.open(limine_tar, "r:gz") as tar:
                 member = next(m for m in tar.getmembers() if m.name.endswith("/BOOTX64.EFI"))
-                efi_in.write_bytes(tar.extractfile(member).read())
+                (esp / "EFI/BOOT/BOOTX64.EFI").write_bytes(tar.extractfile(member).read())
+            (esp / "kernel.elf").write_bytes(b"\x7fELFdummy-kernel-payload")
+            (esp / "limine.conf").write_text(
+                "timeout: 0\n/RusticOS\n    protocol: limine\n    path: boot():/kernel.elf\n",
+                encoding="utf-8",
+            )
 
-            efi_signed = tmp_path / "BOOTX64.signed.EFI"
-            res = secure_boot.sign_efi(
+            manifest_path = tmp_path / "boot-manifest.json"
+            res = secure_boot.seal_and_sign_esp(
                 Path(keys_a["keys"]["db"]["key"]),
                 Path(keys_a["keys"]["db"]["crt"]),
-                efi_in,
-                efi_signed,
+                esp,
+                out_manifest=manifest_path,
             )
-            self.assertTrue(res["verified"])
-            self.assertNotEqual(res["input_sha256"], res["signed_sha256"])
+            efi_signed = esp / "EFI/BOOT/BOOTX64.EFI"
+            self.assertEqual(
+                secure_boot.read_enrolled_config_hash(efi_signed),
+                res["config_blake2b"],
+            )
+            self.assertEqual(
+                res["config_blake2b"],
+                secure_boot.blake2b512_file(esp / "limine.conf"),
+            )
+            self.assertTrue(secure_boot.verify_efi(Path(keys_a["keys"]["db"]["crt"]), efi_signed))
+            self.assertFalse(secure_boot.verify_efi(Path(keys_b["keys"]["db"]["crt"]), efi_signed))
 
-            # Valid cert verifies; wrong cert fails; tampered signed EFI fails!
-            self.assertTrue(
-                secure_boot.verify_efi(Path(keys_a["keys"]["db"]["crt"]), efi_signed)
-            )
-            self.assertFalse(
-                secure_boot.verify_efi(Path(keys_b["keys"]["db"]["crt"]), efi_signed)
-            )
             tampered = tmp_path / "BOOTX64.tampered.EFI"
             raw = bytearray(efi_signed.read_bytes())
             raw[1024] ^= 0xFF
             tampered.write_bytes(bytes(raw))
-            self.assertFalse(
-                secure_boot.verify_efi(Path(keys_a["keys"]["db"]["crt"]), tampered)
+            self.assertFalse(secure_boot.verify_efi(Path(keys_a["keys"]["db"]["crt"]), tampered))
+
+    def test_ovmf_secure_boot_rejects_unsigned_tampered_kernel_and_tampered_config(self):
+        limine_tar = ROOT / ".cache/limine-12.8.0-binary.tar.gz"
+        kernel_elf = _find_built_kernel()
+        ovmf_code = Path("/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd")
+        ovmf_vars = Path("/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd")
+        snake_key = Path("/usr/share/ovmf/PkKek-1-snakeoil.key")
+        snake_cert = Path("/usr/share/ovmf/PkKek-1-snakeoil.pem")
+
+        required_tools = ("qemu-system-x86_64", "sbsign", "sbverify", "mformat", "mmd", "mcopy")
+        if any(not shutil.which(t) for t in required_tools):
+            self.skipTest("QEMU/sbsigntool/mtools not all installed")
+        if not all(p.is_file() for p in (limine_tar, ovmf_code, ovmf_vars, snake_key, snake_cert)):
+            self.skipTest("OVMF snakeoil Secure Boot firmware/keys or Limine tarball absent")
+        if kernel_elf is None:
+            self.skipTest("built kernel.elf not present yet")
+
+        with tempfile.TemporaryDirectory(prefix="rustic-sb-ovmf-test-") as tmp:
+            limine_efi = Path(tmp) / "BOOTX64.EFI"
+            with tarfile.open(limine_tar, "r:gz") as tar:
+                member = next(m for m in tar.getmembers() if m.name.endswith("/BOOTX64.EFI"))
+                limine_efi.write_bytes(tar.extractfile(member).read())
+
+            report = secure_boot.verify_ovmf_secure_boot_chain(
+                kernel_elf,
+                limine_efi,
+                snake_key,
+                snake_cert,
+                ovmf_code=ovmf_code,
+                ovmf_vars=ovmf_vars,
+                timeout_s=10.0,
             )
+            self.assertTrue(report["unsigned_efi_rejected"], report)
+            self.assertTrue(report["signed_authentic_kernel_boots"], report)
+            self.assertTrue(report["tampered_kernel_rejected"], report)
+            self.assertTrue(report["tampered_config_rejected"], report)
+            self.assertTrue(report["ok"], report)
 
 
 if __name__ == "__main__":

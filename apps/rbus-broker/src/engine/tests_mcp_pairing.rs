@@ -622,3 +622,105 @@ fn approval_request_queues_pollable_ticket_with_untrusted_reason_and_quota() {
     );
     assert_eq!(ninth.status, Err(RBusError::Full));
 }
+
+#[test]
+fn ui_trusted_prompt_poll_exposes_pairing_metadata_only_for_active_pairing() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/tienda/app.js", b"ok\n");
+    let mut engine = BrokerEngine::new(fs);
+    let (mock_ui, handles) = PairingMockUi::new();
+    let next_poll = handles.next_poll;
+    engine.attach_ui(Box::new(mock_ui));
+
+    // Non-pairing prompt shown directly via ui.trusted_prompt_show omits pairing metadata.
+    let shown = engine.handle_call(
+        ADMIN,
+        &call(
+            "ui",
+            "trusted_prompt_show",
+            &[
+                ("kind", Value::Str(String::from("approval"))),
+                ("title", Value::Str(String::from("Confirm Write"))),
+                ("actor", Value::Str(String::from("agent:1"))),
+                ("action_summary", Value::Str(String::from("Write file"))),
+            ],
+        ),
+        10,
+    );
+    assert_eq!(shown.status, Ok(()));
+    let non_pair_poll = engine.handle_call(ADMIN, &call("ui", "trusted_prompt_poll", &[]), 11);
+    assert_eq!(non_pair_poll.status, Ok(()));
+    assert_eq!(
+        non_pair_poll.payload.get("active").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(non_pair_poll.payload.get("pairing_client").is_none());
+    assert!(non_pair_poll.payload.get("pairing_scope").is_none());
+
+    // Dismiss and open an actual external agent pairing prompt.
+    let _ = engine.handle_call(ADMIN, &call("ui", "trusted_prompt_dismiss", &[]), 12);
+    let pair = engine.handle_call(
+        AGENT,
+        &call(
+            "agent",
+            "pair_request",
+            &[
+                ("client_name", Value::Str(String::from("Claude Code"))),
+                ("scope", Value::Str(String::from("/work/tienda"))),
+                ("pairing_code", Value::Str(String::from("AB12CD"))),
+                ("ttl_ms", Value::U64(60_000)),
+            ],
+        ),
+        15,
+    );
+    assert_eq!(pair.status, Ok(()));
+    let prompt_id = pair
+        .payload
+        .get("prompt_id")
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    // Active matching pairing prompt exposes pairing_client and pairing_scope.
+    let pair_poll = engine.handle_call(ADMIN, &call("ui", "trusted_prompt_poll", &[]), 16);
+    assert_eq!(pair_poll.status, Ok(()));
+    assert_eq!(
+        pair_poll.payload.get("active").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        pair_poll
+            .payload
+            .get("active_prompt_id")
+            .and_then(Value::as_u64),
+        Some(prompt_id)
+    );
+    assert_eq!(
+        pair_poll
+            .payload
+            .get("pairing_client")
+            .and_then(Value::as_str),
+        Some("Claude Code")
+    );
+    assert_eq!(
+        pair_poll
+            .payload
+            .get("pairing_scope")
+            .and_then(Value::as_str),
+        Some("/work/tienda")
+    );
+
+    // Mismatched prompt_id or inactive prompt omits pairing metadata.
+    next_poll.borrow_mut().active_prompt_id = prompt_id + 99;
+    let mismatch_poll = engine.handle_call(ADMIN, &call("ui", "trusted_prompt_poll", &[]), 17);
+    assert!(mismatch_poll.payload.get("pairing_client").is_none());
+    assert!(mismatch_poll.payload.get("pairing_scope").is_none());
+
+    {
+        let mut p = next_poll.borrow_mut();
+        p.active = false;
+        p.active_prompt_id = prompt_id;
+    }
+    let inactive_poll = engine.handle_call(ADMIN, &call("ui", "trusted_prompt_poll", &[]), 18);
+    assert!(inactive_poll.payload.get("pairing_client").is_none());
+    assert!(inactive_poll.payload.get("pairing_scope").is_none());
+}

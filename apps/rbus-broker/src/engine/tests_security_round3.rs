@@ -515,3 +515,65 @@ fn r3_p2_net_approval_preview_and_full_content_expose_caller_headers() {
         "net full_content must expose destination, forced IP, credential name, ALL headers, and body: {full}"
     );
 }
+
+#[test]
+fn r3_p3_run_start_approval_show_preserves_spaces_and_escapes_control_chars() {
+    let mut fs = MockFs::new();
+    fs.seed_file("/work/tool.elf", b"\x7fELF-tool");
+    fs.seed_file("/work/tienda/app.js", b"ok\n");
+    let mut engine = BrokerEngine::new(fs);
+    engine.attach_ui(Box::new(AutoApproveUi::new()));
+    pair_agent(&mut engine, AGENT, "/work/tienda", 60_000, 10);
+
+    let m = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "open",
+            "service:mission",
+            &[("name", s("space-args")), ("scope", s("/work/tienda"))],
+        ),
+        12,
+    );
+    let mid = m.payload.get("mission_id").and_then(Value::as_u64).unwrap();
+    let pend = engine.handle_call(
+        AGENT,
+        &call(
+            "run",
+            "start",
+            "service:run",
+            &[
+                ("mission_id", Value::U64(mid)),
+                ("kind", s("elf")),
+                ("entry", s("/work/tool.elf")),
+                (
+                    "args",
+                    Value::List(alloc::vec![s("a  b"), s(" lead "), s("hi\n\x1b[31m")]),
+                ),
+            ],
+        ),
+        15,
+    );
+    assert_eq!(pend.status, Err(RBusError::ConfirmationRequired));
+    let aid = approval_id(&pend);
+    let shown = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "show",
+            "service:approval",
+            &[("id", Value::U64(aid))],
+        ),
+        16,
+    );
+    assert_eq!(shown.status, Ok(()));
+    let full = shown
+        .payload
+        .get("full_content")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        full.contains("args=[\"a  b\", \" lead \", \"hi\\n\\x1b[31m\"]"),
+        "approval.show full_content must preserve spaces and escape control chars: {full}"
+    );
+}

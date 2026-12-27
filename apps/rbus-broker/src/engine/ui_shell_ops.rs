@@ -539,7 +539,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
         let st = ui.trusted_prompt_poll().map_err(ExecFailure::from_ui)?;
-        let payload = Value::Map(vec![
+        let mut fields = vec![
             (String::from("active"), Value::Bool(st.active)),
             (
                 String::from("active_prompt_id"),
@@ -559,8 +559,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("decision"),
                 Value::Str(String::from(st.decision_str())),
             ),
-        ]);
-        Ok((None, payload, String::from("service:ui")))
+        ];
+        if st.active
+            && let Some(p) = self
+                .pending_pairing
+                .as_ref()
+                .filter(|p| p.prompt_id == st.active_prompt_id)
+        {
+            fields.push((
+                String::from("pairing_client"),
+                Value::Str(p.client_name.clone()),
+            ));
+            fields.push((String::from("pairing_scope"), Value::Str(p.scope.clone())));
+        }
+        Ok((None, Value::Map(fields), String::from("service:ui")))
     }
 
     pub(super) fn exec_ui_trusted_prompt_dismiss(

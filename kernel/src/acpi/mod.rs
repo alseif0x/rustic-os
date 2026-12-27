@@ -12,6 +12,7 @@ mod ivrs;
 mod madt;
 mod mcfg;
 mod power;
+mod reserved_dma;
 mod rsdp;
 mod tables;
 mod tpm2;
@@ -50,6 +51,11 @@ pub use power::{
     POWER_FLAG_HAS_S3, POWER_FLAG_HAS_S5, POWER_FLAG_HWP_SUPPORTED, POWER_FLAG_TEMP_HW_DTS,
     POWER_MODE_BALANCED, POWER_MODE_PERFORMANCE, POWER_MODE_POWERSAVE, parse_ecdt, pm_profile_name,
     power_mode_name, scan_aml_power_devices, scan_sdt_power_devices,
+};
+pub use reserved_dma::{
+    IvmdRegion, MAX_IVMD_ENTRIES, MAX_IVMD_PAGES, MAX_RMRR_ENTRIES, MAX_RMRR_PAGES,
+    MAX_RMRR_SCOPES, MappedRunLog, ReservedDmaError, RmrrRegion, plan_ivmd_regions,
+    plan_rmrr_regions,
 };
 pub use rsdp::{RSDP_V1_LEN, RSDP_V2_LEN, Rsdp, parse_rsdp};
 pub use tables::{

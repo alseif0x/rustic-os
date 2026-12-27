@@ -24,9 +24,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 
 use rustic_kernel::{
-    acpi::{
-        DMAR_SCOPE_PCI_ENDPOINT, DMAR_SCOPE_PCI_SUB_HIERARCHY, DeviceScope, Dmar, Ivrs, RmrrEntry,
-    },
+    acpi::{Dmar, Ivrs, MAX_RMRR_ENTRIES, MappedRunLog, RmrrRegion, plan_rmrr_regions},
     memory::PAGE_SIZE,
 };
 
@@ -68,12 +66,6 @@ const DRIVER_DOMAIN_BASE: u64 = 2;
 const VM_DOMAIN_OFFSET: u64 = 32;
 /// Maximum PCIe buses with split per-bus Context Tables.
 const MAX_PER_BUS_CONTEXTS: usize = 16;
-/// Maximum bounded ACPI `DMAR` RMRR regions tracked for pre-enable and per-driver mapping.
-const MAX_RMRR_ENTRIES: usize = 16;
-/// Maximum PCI device scopes stored inline per bounded RMRR entry.
-const MAX_RMRR_SCOPES: usize = 8;
-/// Maximum pages per RMRR region (`16 MiB` safety cap).
-const MAX_RMRR_PAGES: u64 = 4096;
 
 const DEVFN_HOST: u8 = 0;
 const DEVFN_VM: u8 = 0xFF;
@@ -116,73 +108,6 @@ impl DrhdState {
             segment: 0,
             includes_all: false,
         }
-    }
-}
-
-const EMPTY_SCOPE: DeviceScope = DeviceScope {
-    scope_type: 0,
-    enum_id: 0,
-    start_bus: 0,
-    device: 0,
-    function: 0,
-};
-
-#[derive(Clone, Copy)]
-struct RmrrRegion {
-    segment: u16,
-    base_page: u64,
-    pages: u64,
-    scopes: [DeviceScope; MAX_RMRR_SCOPES],
-    scope_count: usize,
-    truncated_scopes: bool,
-}
-
-impl RmrrRegion {
-    const EMPTY: Self = Self {
-        segment: 0,
-        base_page: 0,
-        pages: 0,
-        scopes: [EMPTY_SCOPE; MAX_RMRR_SCOPES],
-        scope_count: 0,
-        truncated_scopes: false,
-    };
-
-    fn from_entry(entry: &RmrrEntry, max_iova: u64) -> Option<Self> {
-        let (base_page, pages) = entry.page_range()?;
-        let end = pages
-            .checked_mul(PAGE_SIZE)
-            .and_then(|bytes| base_page.checked_add(bytes))?;
-        if pages == 0 || pages > MAX_RMRR_PAGES || end > max_iova {
-            return None;
-        }
-        let mut scopes = [EMPTY_SCOPE; MAX_RMRR_SCOPES];
-        let scope_count = entry.scopes.len().min(MAX_RMRR_SCOPES);
-        scopes[..scope_count].copy_from_slice(&entry.scopes[..scope_count]);
-        Some(Self {
-            segment: entry.segment,
-            base_page,
-            pages,
-            scopes,
-            scope_count,
-            truncated_scopes: entry.scopes.len() > MAX_RMRR_SCOPES,
-        })
-    }
-
-    fn applies_to(&self, bus: u8, device: u8, function: u8) -> bool {
-        if self.pages == 0 {
-            return false;
-        }
-        if self.scope_count == 0 || self.truncated_scopes {
-            return true;
-        }
-        self.scopes[..self.scope_count].iter().any(|s| {
-            matches!(
-                s.scope_type,
-                DMAR_SCOPE_PCI_ENDPOINT | DMAR_SCOPE_PCI_SUB_HIERARCHY
-            ) && s.start_bus == bus
-                && s.device == device
-                && s.function == function
-        })
     }
 }
 
@@ -720,34 +645,38 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
     };
 
     let max_iova = 1u64 << (12 + u32::from(levels) * 9);
-    let mut rmrrs = [RmrrRegion::EMPTY; MAX_RMRR_ENTRIES];
-    let mut rmrr_count = 0usize;
-    for entry in &dmar.rmrr_entries {
-        if rmrr_count >= MAX_RMRR_ENTRIES {
-            break;
-        }
-        if let Some(region) = RmrrRegion::from_entry(entry, max_iova) {
-            rmrrs[rmrr_count] = region;
-            rmrr_count += 1;
-        }
-    }
+    let Ok((rmrrs, rmrr_count)) = plan_rmrr_regions(&dmar.rmrr_entries, max_iova) else {
+        return status();
+    };
 
     let Ok(host_slpt_root_phys) = memory.alloc_zeroed_frame() else {
         return status();
     };
     let hhdm = memory.hhdm();
 
-    // Identity-map all firmware RMRR ranges into the host SLPT BEFORE enabling GCMD_TE
-    // on any DRHD unit so real-silicon USB/IGD/BMC DMA never faults during VT-d enable.
+    // Identity-map ALL firmware RMRR ranges into the host SLPT BEFORE enabling GCMD_TE
+    // on any DRHD unit; fail closed with zero leaked frames if any region fails to map
+    // so real-silicon USB/IGD/BMC DMA never faults under translation.
+    let mut mapped_any = false;
     for region in &rmrrs[..rmrr_count] {
-        let _ = map_range_in_slpt(
+        match map_range_in_slpt(
             memory,
             hhdm,
             host_slpt_root_phys,
             levels,
             region.base_page,
             region.pages,
-        );
+        ) {
+            Ok(added) => {
+                if added > 0 {
+                    mapped_any = true;
+                }
+            }
+            Err(()) => {
+                free_driver_slpt_root(memory, hhdm, host_slpt_root_phys, levels, mapped_any);
+                return status();
+            }
+        }
     }
     fence(Ordering::SeqCst);
 
@@ -781,7 +710,7 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
     }
 
     if active_count == 0 {
-        free_driver_slpt_root(memory, hhdm, host_slpt_root_phys, levels, rmrr_count > 0);
+        free_driver_slpt_root(memory, hhdm, host_slpt_root_phys, levels, mapped_any);
         return status();
     }
 
@@ -902,28 +831,43 @@ pub(crate) fn bind_owner_device(
 
         // Identity-map all matching firmware RMRRs into this driver's isolated SLPT
         // BEFORE switching the PCIe device's Context Entry.
+        let mut log = MappedRunLog::<MAX_RMRR_ENTRIES>::EMPTY;
         let prep = (|| -> Result<usize, ()> {
             for i in 0..state.rmrr_count {
                 let r = state.rmrrs[i];
                 if (has_seg0 && r.segment != 0) || !r.applies_to(bus, device, function) {
                     continue;
                 }
-                let added =
-                    map_range_in_slpt(memory, hhdm, slpt_root, levels, r.base_page, r.pages)?;
-                state.driver_domains[dom_idx].reserved_pages = state.driver_domains[dom_idx]
-                    .reserved_pages
-                    .saturating_add(added);
+                map_rmrr_in_slpt(memory, hhdm, slpt_root, levels, r, &mut log)?;
             }
             fence(Ordering::SeqCst);
             state.get_or_create_bus_context(memory, hhdm, bus)
         })();
         let bus_idx = match prep {
-            Ok(idx) => idx,
+            Ok(idx) => {
+                state.driver_domains[dom_idx].reserved_pages = state.driver_domains[dom_idx]
+                    .reserved_pages
+                    .saturating_add(log.total_pages());
+                idx
+            }
             Err(()) => {
-                if created_domain
-                    && let Some((slpt, has_res)) = state.maybe_reclaim_driver_domain(dom_idx)
-                {
-                    free_driver_slpt_root(memory, hhdm, slpt, levels, has_res);
+                let total_added = log.total_pages();
+                if created_domain {
+                    if let Some((slpt, _)) = state.maybe_reclaim_driver_domain(dom_idx) {
+                        free_driver_slpt_root(memory, hhdm, slpt, levels, total_added > 0);
+                    }
+                } else if total_added > 0 {
+                    let mut removed = 0u64;
+                    for &(base, pages) in log.runs().iter().rev() {
+                        removed = removed.saturating_add(unmap_range_in_slpt(
+                            memory, hhdm, slpt_root, levels, base, pages,
+                        ));
+                    }
+                    let leftover = total_added.saturating_sub(removed);
+                    state.driver_domains[dom_idx].reserved_pages = state.driver_domains[dom_idx]
+                        .reserved_pages
+                        .saturating_add(leftover);
+                    state.flush_all_iotlb();
                 }
                 return Err(());
             }
@@ -1281,6 +1225,23 @@ fn free_driver_slpt_root(
         }
     }
     memory.free_frame(root_phys);
+}
+
+fn map_rmrr_in_slpt(
+    memory: &mut Memory,
+    hhdm: u64,
+    root_phys: u64,
+    levels: u8,
+    region: RmrrRegion,
+    log: &mut MappedRunLog<MAX_RMRR_ENTRIES>,
+) -> Result<(), ()> {
+    for idx in 0..region.pages {
+        let addr = region.base_page + idx * PAGE_SIZE;
+        if map_single_page(memory, hhdm, root_phys, levels, addr)? {
+            log.record_page(addr);
+        }
+    }
+    Ok(())
 }
 
 fn map_range_in_slpt(
