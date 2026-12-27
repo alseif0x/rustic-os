@@ -32,6 +32,8 @@ pub mod open_file_ops;
 pub mod power_ops;
 pub mod profiles;
 pub mod pty;
+pub mod run_ops;
+mod run_schema;
 pub mod server;
 pub mod sys_ops;
 pub mod tpm_ops;

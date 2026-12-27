@@ -34,6 +34,31 @@ impl<F: BrokerFs> BrokerEngine<F> {
         tick: u64,
     ) -> Result<(String, String, bool), ExecFailure> {
         let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        if let Some((_run_id, mission_id, branch_id, mission_scope)) =
+            self.runs.active_run_for_pid(caller.subject.pid)
+        {
+            let m = self.missions.get(mission_id).ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::NotFound, "mission_not_found")
+            })?;
+            if mutating {
+                if !matches!(m.state, MissionState::Open) {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Invalid,
+                        "mission_not_open",
+                    ));
+                }
+                if m.is_expired(tick) {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Expired,
+                        "mission_expired",
+                    ));
+                }
+            }
+            let branch_path = mission_vfs_path(branch_id, &mission_scope, &norm).map_err(|_| {
+                ExecFailure::with_detail(RBusError::Denied, "path_outside_mission_scope")
+            })?;
+            return Ok((branch_path, norm, true));
+        }
         if let Some(mid) = req
             .arg("mission_id")
             .and_then(Value::as_u64)

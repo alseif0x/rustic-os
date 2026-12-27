@@ -14,6 +14,7 @@ pub mod limits;
 pub mod mission;
 pub mod policy;
 pub mod reconcile;
+pub mod run;
 pub mod session;
 pub mod stop;
 pub mod store;
@@ -48,6 +49,15 @@ pub use policy::{
 pub use reconcile::{
     MismatchKind, MissionMismatch, OrphanBranch, ReconcileReport, ReconcileTrigger,
     reconcile_missions,
+};
+pub use run::{
+    AppendOutputOutcome, CancelRunOutcome, DEFAULT_RUN_OUTPUT_SLICE_BYTES, DEFAULT_RUN_TIMEOUT_S,
+    MAX_CONCURRENT_RUNS_GLOBAL, MAX_CONCURRENT_RUNS_PER_MISSION, MAX_FLOOD_WRITES_AFTER_CAP,
+    MAX_RETAINED_RUNS, MAX_RUN_ARG_LEN, MAX_RUN_ARGS, MAX_RUN_DETAIL_LEN, MAX_RUN_ENTRY_LEN,
+    MAX_RUN_OUTPUT_BYTES, MAX_RUN_OUTPUT_SLICE_BYTES, MAX_RUN_TIMEOUT_S, NewRunParams, PendingKill,
+    RUN_TICKS_PER_SEC, RUN_WAIT_MAX_WAIT_S, RUN_WAIT_RECOMMENDED_POLL_MS, RunError, RunId,
+    RunKillReason, RunKind, RunRecord, RunState, RunTable, resolve_run_entry, sanitize_run_detail,
+    validate_run_args, validate_run_timeout_s,
 };
 pub use session::{
     AgentKind, AgentSession, AgentSessionId, AgentSessionState, DEFAULT_AGENT_SESSION_TTL_MS,

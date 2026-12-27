@@ -388,10 +388,10 @@ pub(crate) mod c_abi {
         }
         // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes.
         let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-        match rustic_sdk::runtime::console_write(bytes) {
+        match ui::guest_console_write(bytes) {
             Ok(()) => len as ssize_t,
-            Err(_) => {
-                set_errno(EACCES);
+            Err(err) => {
+                set_errno(err);
                 -1
             }
         }
@@ -896,10 +896,10 @@ pub(crate) mod c_abi {
             if src.is_empty() {
                 return 0;
             }
-            return match rustic_sdk::runtime::console_write(src) {
+            return match ui::guest_console_write(src) {
                 Ok(()) => count as ssize_t,
-                Err(_) => {
-                    set_errno(EACCES);
+                Err(err) => {
+                    set_errno(err);
                     -1
                 }
             };
@@ -1007,7 +1007,7 @@ pub(crate) mod c_abi {
         let src = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), total) };
         if let Some(fd) = stdio_fd_from_stream(stream) {
             if fd == 1 || fd == 2 {
-                return match rustic_sdk::runtime::console_write(src) {
+                return match ui::guest_console_write(src) {
                     Ok(()) => nmemb,
                     Err(_) => 0,
                 };

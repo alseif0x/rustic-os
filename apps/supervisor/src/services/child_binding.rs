@@ -12,6 +12,7 @@ use super::RBusStack;
 pub(super) enum ChildBinding {
     JsWorker { job_id: u64 },
     PtySlave { pty_id: u64 },
+    RunWorker { run_id: u64 },
 }
 
 impl ChildBinding {
@@ -20,6 +21,7 @@ impl ChildBinding {
         let (service, action, key, id) = match self {
             Self::JsWorker { job_id } => ("js", "bind_worker", "job_id", job_id),
             Self::PtySlave { pty_id } => ("pty", "bind_slave", "pty_id", pty_id),
+            Self::RunWorker { run_id } => ("run", "bind_worker", "run_id", run_id),
         };
         let req = CallRequest {
             service: String::from(service),

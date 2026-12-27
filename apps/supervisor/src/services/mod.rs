@@ -10,6 +10,7 @@ mod driver_vm;
 mod drivers;
 mod dyn_elf;
 mod launchers;
+mod runs;
 mod ssh_ctl;
 mod telemetry;
 
@@ -23,6 +24,7 @@ use drivers::{
     start_net_stack, start_rbus_broker, start_usb_storage_driver, start_vfs_stack,
 };
 use launchers::reap_launcher_jobs;
+use runs::{RunSupervisorState, poll_agent_runs};
 use ssh_ctl::{SshDaemonState, maybe_autostart_sshd, poll_ssh_control};
 use telemetry::{
     parse_requested_disk_driver, poll_driver_watchdog, publish_kernel_diag, publish_live_telemetry,
@@ -51,7 +53,7 @@ pub(super) const SHUTDOWN_GRACE_TICKS: u64 = 200;
 pub(super) const VFS_SHUTDOWN_GRACE_TICKS: u64 = 400;
 pub(super) const PROBE_TIMEOUT_TICKS: u64 = 200;
 pub(super) const USB_HOTPLUG_POLL_TICKS: u64 = 100;
-pub(super) const MAX_JOBS: usize = 12;
+pub(super) const MAX_JOBS: usize = 16;
 
 /// 64-byte IPC wire opcodes used for startup probing of optional drivers.
 pub(super) const BLK_OP_GEOMETRY: u64 = 1;
@@ -189,6 +191,7 @@ pub(super) struct RuntimeControl<'a> {
     pub(super) jobs: &'a mut Vec<TrackedJob>,
     pub(super) pending_rbus: &'a mut Vec<PendingRBusChild>,
     pub(super) ssh_state: &'a mut SshDaemonState,
+    pub(super) run_state: &'a mut RunSupervisorState,
     pub(super) shell_dead: bool,
 }
 
@@ -246,6 +249,13 @@ impl RuntimeControl<'_> {
                             self.jobs,
                             self.pending_rbus,
                             self.ssh_state,
+                        );
+                        poll_agent_runs(
+                            self.me,
+                            vfs_stack,
+                            rbus_stack,
+                            self.pending_rbus,
+                            self.run_state,
                         );
                     }
                     if matches!(
@@ -886,6 +896,7 @@ pub fn run() -> u64 {
     let mut jobs = Vec::new();
     let mut pending_rbus = Vec::new();
     let mut ssh_state = SshDaemonState::default();
+    let mut run_state = RunSupervisorState::default();
     let mut desktop_session = DesktopSessionState {
         nic_driver_label: net.as_ref().map_or("none", |n| n.net_drv_label),
         ac_online: true,
@@ -959,6 +970,7 @@ pub fn run() -> u64 {
         &mut pending_rbus,
         &mut desktop_session,
         &mut ssh_state,
+        &mut run_state,
     );
     shutdown(
         me,
@@ -977,6 +989,7 @@ pub fn run() -> u64 {
         jobs,
         pending_rbus,
         ssh_state,
+        run_state,
         shutdown_action,
     );
     0
@@ -1039,6 +1052,7 @@ fn serve(
     pending_rbus: &mut Vec<PendingRBusChild>,
     desktop_session: &mut DesktopSessionState,
     ssh_state: &mut SshDaemonState,
+    run_state: &mut RunSupervisorState,
 ) -> ShutdownAction {
     loop {
         match channel.receive() {
@@ -1084,6 +1098,7 @@ fn serve(
                             jobs,
                             pending_rbus,
                             ssh_state,
+                            run_state,
                             shell_dead: false,
                         };
                         let resp = control::handle(words, &mut ctrl);
@@ -1165,6 +1180,7 @@ fn serve(
                         return power_action;
                     }
                     publish_power_telemetry(rbus_stack, desktop_session, false);
+                    poll_agent_runs(me, vfs_stack, rbus_stack, pending_rbus, run_state);
                     if services.compositor_pid != 0 {
                         update_taskbar_status(rbus_stack, desktop_session, false);
                         publish_live_telemetry(rbus_stack, jobs, desktop_session, false);
@@ -1180,7 +1196,13 @@ fn serve(
                         false,
                     );
                 }
-                let wait_ticks = if gui_input_live { 10 } else { 20 };
+                let wait_ticks = if run_state.has_active() {
+                    5
+                } else if gui_input_live {
+                    10
+                } else {
+                    20
+                };
                 if matches!(
                     runtime::wait_set(&[channel.token()], wait_ticks),
                     Err(abi::Error::Closed)
@@ -1211,6 +1233,7 @@ pub(super) fn shutdown(
     mut jobs: Vec<TrackedJob>,
     mut pending_rbus: Vec<PendingRBusChild>,
     ssh_state: SshDaemonState,
+    mut run_state: RunSupervisorState,
     action: ShutdownAction,
 ) {
     let deadline = runtime::clock().saturating_add(SHUTDOWN_GRACE_TICKS);
@@ -1230,7 +1253,8 @@ pub(super) fn shutdown(
     let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
     let _ = channel.close();
 
-    // Reap all remaining pending or background jobs (including sshd) before shutting down services.
+    // Reap all remaining pending or background jobs (including sshd and isolated runs) before shutting down services.
+    run_state.shutdown_all();
     if let Some(sshd_pid) = ssh_state.pid {
         kill_and_reap(sshd_pid);
         jobs.retain(|job| job.pid != sshd_pid);

@@ -62,6 +62,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
         vec![
             "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "index", "llm",
             "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh", "agent",
+            "run",
         ]
     );
 

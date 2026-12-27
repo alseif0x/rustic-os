@@ -40,6 +40,8 @@ mod tests_missions;
 #[cfg(test)]
 mod tests_net;
 #[cfg(test)]
+mod tests_runs;
+#[cfg(test)]
 mod tests_ui;
 
 pub(crate) use call_requirements::sandbox_scope_arg;
@@ -308,6 +310,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) pty: PtyManager,
     pub(crate) js: JsJobQueue,
     pub(crate) missions: MissionRegistry,
+    pub(crate) runs: rustic_agent::RunTable,
     pub(crate) agent_sessions: rustic_agent::SessionTable,
     pub(crate) agent_policy: crate::agent_session_ops::AgentPolicyState,
     pub(crate) last_tick: u64,
@@ -371,6 +374,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             pty: PtyManager::new(),
             js: JsJobQueue::new(),
             missions,
+            runs: rustic_agent::RunTable::new(),
             agent_sessions: rustic_agent::SessionTable::new(),
             agent_policy: crate::agent_session_ops::AgentPolicyState::Missing,
             last_tick: 0,
@@ -827,6 +831,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         ("js", "poll_result") => {
                             payload.get("ready").and_then(Value::as_bool) != Some(true)
                         }
+                        ("run", "append_output") => true,
+                        ("run", "poll_spawn") => {
+                            payload.get("run_id").and_then(Value::as_u64).unwrap_or(0) == 0
+                        }
+                        ("run", "poll_kills") => match payload.get("kills") {
+                            Some(Value::List(items)) => items.is_empty(),
+                            _ => true,
+                        },
+                        ("run", "wait") => {
+                            payload.get("done").and_then(Value::as_bool) != Some(true)
+                        }
                         ("net", "https_stream_poll") => {
                             payload
                                 .get("chunk")
@@ -1200,6 +1215,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             ("agent", "policy_show") => self.exec_agent_policy_show(caller),
             ("agent", "policy_reload") => self.exec_agent_policy_reload(caller),
+            ("run", _) => self.exec_run_action(caller, req, tick),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         }
     }

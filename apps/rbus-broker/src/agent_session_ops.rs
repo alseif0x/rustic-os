@@ -334,6 +334,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ticket.subject() == subject || ticket.session_id() == Some(session_id)
             });
             self.workflows.forget_owner(subject);
+            let _ = self.runs.request_kill_for_session(session_id, tick);
             let suspended =
                 self.suspend_session_missions(session_id, "agent_session_expired", tick);
             let detail = format!(
@@ -366,6 +367,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.close_approvals(|ticket| {
                 ticket.subject() == subject || ticket.session_id() == Some(session_id)
             });
+            let _ = self.runs.request_kill_for_session(session_id, tick);
             let suspended =
                 self.suspend_session_missions(session_id, "agent_session_disconnected", tick);
             let detail = format!(
@@ -700,18 +702,31 @@ impl<F: BrokerFs> BrokerEngine<F> {
         // Flush audit anchor before stopping the session (and again when `agent.session_stop` is logged).
         self.audit_chain.flush_anchor(&mut self.fs);
 
+        // Include every active run tracked by `RunTable` for this session before staged stop begins.
+        for run_id in self.runs.active_run_ids_for_session(sid) {
+            if !extra_runs.contains(&run_id) {
+                extra_runs.push(run_id);
+            }
+        }
+
         // Stage 0 -> Stopping (records active + extra pending run IDs).
         self.agent_sessions
             .begin_stop(sid, &extra_runs, tick)
             .map_err(|e| ExecFailure::with_detail(map_session_error(e), e.as_str()))?;
 
-        // Stage 1: immediately revoke ALL grants, close pending approvals, clear workflows & egress.
+        // Stage 1: immediately revoke ALL grants, close pending approvals, clear workflows & egress,
+        // and request immediate termination of all runs owned by this session.
         let revoked_grants = self.authority.revoke_subject(subject, tick) as u64;
         self.app_firewall.clear_session_egress(sid);
         self.close_approvals(|ticket| {
             ticket.subject() == subject || ticket.session_id() == Some(sid)
         });
         self.workflows.forget_owner(subject);
+        let cancelled_queued = self.runs.request_kill_for_session(sid, tick);
+        for run_id in cancelled_queued {
+            let _ = self.agent_sessions.confirm_run_stopped(sid, run_id, tick);
+            self.agent_sessions.finish_run(sid, run_id);
+        }
 
         // Stage 2: suspend all active missions of this session (branches untouched!).
         let suspended_missions = self.suspend_session_missions(sid, reason, tick);

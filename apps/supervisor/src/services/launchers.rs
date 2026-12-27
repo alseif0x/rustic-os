@@ -343,6 +343,11 @@ pub(super) fn launch_assistant_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("run")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::EXEC,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Service(String::from("sys")),
             ActionMask::READ,
             ConfirmationPolicy::None,

@@ -715,7 +715,7 @@ mod c_exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn putchar(c: c_int) -> c_int {
         let byte = c as u8;
-        match rustic_sdk::runtime::console_write(&[byte]) {
+        match crate::ui::guest_console_write(&[byte]) {
             Ok(()) => c_int::from(byte),
             Err(_) => -1,
         }
@@ -745,8 +745,8 @@ mod c_exports {
         let len = unsafe { rustic_strlen(s) };
         // SAFETY: Readable for `len` bytes.
         let slice = unsafe { core::slice::from_raw_parts(s.cast::<u8>(), len) };
-        if (!slice.is_empty() && rustic_sdk::runtime::console_write(slice).is_err())
-            || rustic_sdk::runtime::console_write(b"\n").is_err()
+        if (!slice.is_empty() && crate::ui::guest_console_write(slice).is_err())
+            || crate::ui::guest_console_write(b"\n").is_err()
         {
             return -1;
         }
