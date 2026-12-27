@@ -1380,39 +1380,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         actions: ui_actions,
     });
 
-    registry.register(ServiceDesc {
-        name: String::from("approval"),
-        version: String::from("0.1.0"),
-        description: String::from(
-            "Human-in-the-loop ADR-0002 confirmation queue for ConfirmationPolicy::Required grants",
-        ),
-        actions: vec![
-            ActionDesc {
-                name: String::from("list"),
-                description: String::from(
-                    "List pending and decided human approval tickets (admin only)",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("approve"),
-                description: String::from(
-                    "Approve one pending ticket for single-use execution (admin only)",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![param("id", ParamType::U64, true, "Approval ticket ID")],
-            },
-            ActionDesc {
-                name: String::from("deny"),
-                description: String::from(
-                    "Deny one pending or approved ticket permanently (admin only)",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![param("id", ParamType::U64, true, "Approval ticket ID")],
-            },
-        ],
-    });
+    crate::approval_exec::register_approval_schema(&mut registry);
 
     registry.register(super::audio_capture_ops::audio_service_desc());
 

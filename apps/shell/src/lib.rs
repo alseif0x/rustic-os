@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod agent_cmds;
+pub mod approval_cmds;
 pub mod audio_cmds;
 pub mod bt_cmds;
 pub mod commands;

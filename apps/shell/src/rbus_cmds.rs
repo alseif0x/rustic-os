@@ -539,86 +539,21 @@ pub fn cmd_approvals(
     rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    require_rbus(rbus)?;
-    if !args.is_empty() {
-        return Err(String::from("usage: approvals"));
-    }
-    let req = CallRequest {
-        service: String::from("approval"),
-        action: String::from("list"),
-        resource: String::from("service:approval"),
-        args: Vec::new(),
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
-    let resp = rbus.call(&req).map_err(|e| format!("approvals: {e}"))?;
-    if let Err(err) = resp.status {
-        return Err(format!("approvals: {err}"));
-    }
-    let mut text = String::new();
-    let entries = resp
-        .payload
-        .get("entries")
-        .and_then(Value::as_list)
-        .unwrap_or(&[]);
-    if entries.is_empty() {
-        let _ = writeln!(text, "(no approvals)");
-    } else {
-        let _ = writeln!(text, "ID   PID   STATE     CALL             RESOURCE");
-        for item in entries {
-            let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let pid = item.get("pid").and_then(Value::as_u64).unwrap_or(0);
-            let state = item.get("state").and_then(Value::as_str).unwrap_or("?");
-            let svc = item.get("service").and_then(Value::as_str).unwrap_or("?");
-            let act = item.get("action").and_then(Value::as_str).unwrap_or("?");
-            let res = item.get("resource").and_then(Value::as_str).unwrap_or("?");
-            let call = format!("{svc}.{act}");
-            let _ = writeln!(text, "{id:<4} {pid:<5} {state:<9} {call:<16} {res}");
-        }
-    }
-    out.extend_from_slice(text.as_bytes());
-    Ok(())
+    crate::approval_cmds::cmd_approvals(args, rbus, out)
 }
 
-/// Executes `approve <id>` or `deny <id>` for a queued human confirmation ticket.
+/// Executes `approve <id> ...` or `deny <id> ...` for a queued human confirmation ticket.
 pub fn cmd_approval_decide(
     approve: bool,
     args: &[String],
     rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    require_rbus(rbus)?;
-    let verb = if approve { "approve" } else { "deny" };
-    if args.len() != 1 {
-        return Err(format!("usage: {verb} <approval_id>"));
+    if approve {
+        crate::approval_cmds::cmd_approve(args, rbus, out)
+    } else {
+        crate::approval_cmds::cmd_deny(args, rbus, out)
     }
-    let id = args[0]
-        .parse::<u64>()
-        .ok()
-        .filter(|&v| v > 0)
-        .ok_or_else(|| format!("{verb}: invalid approval id '{}'", args[0]))?;
-    let req = CallRequest {
-        service: String::from("approval"),
-        action: String::from(verb),
-        resource: String::from("service:approval"),
-        args: vec![(String::from("id"), Value::U64(id))],
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
-    let resp = rbus.call(&req).map_err(|e| format!("{verb}: {e}"))?;
-    if let Err(err) = resp.status {
-        return Err(format!("{verb}: {err}"));
-    }
-    let state = resp
-        .payload
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or(verb);
-    let line = format!("approval {id} {state}\n");
-    out.extend_from_slice(line.as_bytes());
-    Ok(())
 }
 
 #[cfg(test)]

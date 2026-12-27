@@ -288,6 +288,14 @@ pub(crate) fn register_mission_schema(registry: &mut SchemaRegistry) {
                 required_action: ActionMask::ADMIN,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("wait"),
+                description: String::from(
+                    "Return an immediate non-blocking review wait snapshot for a mission (pollable within 45s timeout)",
+                ),
+                required_action: ActionMask::READ,
+                params: mission_target_params(),
+            },
         ],
     });
 }

@@ -167,7 +167,12 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
 
     let approval = reg.describe("approval").unwrap();
     let approval_actions: Vec<&str> = approval.actions.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(approval_actions, vec!["list", "approve", "deny"]);
+    assert_eq!(
+        approval_actions,
+        vec![
+            "list", "show", "approve", "deny", "decide", "execute", "wait"
+        ]
+    );
 
     let ui = reg.describe("ui").unwrap();
     let ui_actions: Vec<&str> = ui.actions.iter().map(|a| a.name.as_str()).collect();

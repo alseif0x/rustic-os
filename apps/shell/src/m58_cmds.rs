@@ -970,7 +970,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  jobs / kill <pid> / wait <pid> List, terminate, or wait on background jobs\n",
         "  rbus <list|describe|read|write>  Interact with typed RBus services\n",
         "  grant / grants / revoke      Manage scoped ADR-0002 capability grants\n",
-        "  approvals / approve / deny   Review and decide ConfirmationPolicy::Required tickets\n",
+        "  approvals / approval show <id> / approve / deny  Exact-content confirmation review\n",
         "  mission <create|list|step|diff|merge|rollback>  CoW mission sandboxes & budgets\n",
         "  workflow <define|defs|run|runs|add-rule|list|events>  Deterministic offline workflows\n",
         "  inspector                    Launch Live RBus Inspector GUI app\n",

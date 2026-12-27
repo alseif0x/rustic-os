@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod approval;
 pub mod diff;
 pub mod limits;
 pub mod mission;
@@ -16,6 +17,13 @@ pub mod reconcile;
 pub mod session;
 pub mod stop;
 pub mod store;
+
+pub use approval::{
+    APPROVAL_WAIT_MAX_WAIT_S, APPROVAL_WAIT_RECOMMENDED_POLL_MS, ApprovalDecisionKind,
+    ApprovalError, ApprovalPrecondition, ApprovalStatus, ExactApprovalRecord, MAX_AGENT_REASON_LEN,
+    MAX_APPROVAL_PREVIEW_LEN, MAX_DECISION_COMMENT_LEN, NewExactApprovalParams, SHORT_CODE_LEN,
+    compute_short_code, hex_encode_digest, sanitize_approval_text,
+};
 
 pub use diff::{
     MAX_DIFF_LINE_LEN, MAX_DIFF_LINES, SideBySideDiff, SideBySideRow, compute_side_by_side_diff,
