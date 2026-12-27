@@ -89,6 +89,27 @@ def build_parser():
         help="output path for standalone UEFI GPT live USB/disk image in `iso` action",
     )
     parser.add_argument(
+        "--wifi-domain",
+        default=None,
+        help=(
+            "optional directory from `tools/build_wifi_driver_domain.py` containing local "
+            "`bzImage` + `initramfs.cpio.gz` to embed into `/var/pkg/` of the Live ISO"
+        ),
+    )
+    parser.add_argument(
+        "--secure-boot-keys",
+        default=None,
+        help=(
+            "optional Secure Boot key directory from `tools/secure_boot.py keygen` (`db.key`, "
+            "`db.crt`, `db.der`) to seal & sign the Live ISO with Microsoft-signed `shim` + MOK"
+        ),
+    )
+    parser.add_argument(
+        "--shim-dir",
+        default="/usr/lib/shim",
+        help="directory containing host Microsoft-signed `shimx64.efi.signed` and `mmx64.efi` (default: /usr/lib/shim)",
+    )
+    parser.add_argument(
         "--display",
         choices=["auto", "gtk", "sdl", "vnc"],
         default="auto",
@@ -217,9 +238,19 @@ if __name__ == "__main__":
         )
     elif args.action == "iso":
         if args.format == "img":
+            if args.wifi_domain is not None or args.secure_boot_keys is not None:
+                parser.error("--wifi-domain and --secure-boot-keys are only supported with `--format iso`")
             print(iso_builder.build_live_image(mode=effective_mode, output_path=args.output))
         else:
-            print(iso_builder.build_bootable_iso(mode=effective_mode, output_path=args.output))
+            print(
+                iso_builder.build_bootable_iso(
+                    mode=effective_mode,
+                    output_path=args.output,
+                    wifi_domain_dir=args.wifi_domain,
+                    secure_boot_keys_dir=args.secure_boot_keys,
+                    shim_dir=args.shim_dir,
+                )
+            )
     elif args.action == "release":
         result = iso_builder.build_release_kit(
             version=args.version,

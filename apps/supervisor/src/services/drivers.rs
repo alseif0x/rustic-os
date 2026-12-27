@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ring-3 driver probing, VFS/RBus/MCP/Net/Input/GPU/Audio bring-up, and USB hotplug.
 
-use alloc::{format, string::String, vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 use rustic_sdk::{
     abi::{block as block_abi, ipc, runtime as abi},
@@ -737,92 +737,90 @@ pub(super) fn start_net_stack(
     })
 }
 
-pub(super) fn start_input_driver(me: u64) -> Option<InputDriverProbe> {
-    for driver_id in [
-        abi::VIRTIO_INPUT_DRV,
-        abi::XHCI_DRV,
-        abi::I2C_HID_DRV,
-        abi::PS2_DRV,
-    ] {
-        let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
-            continue;
-        };
-        let input_pid = spawned[0];
-        let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
-            kill_and_reap(input_pid);
-            continue;
-        };
-        let (sup_ep, drv_ep) = (pair[0], pair[1]);
-
-        let (sup_blk_ep, drv_blk_ep, sup_net_ep, drv_net_ep, sup_audio_ep, drv_audio_ep) =
-            if driver_id == abi::XHCI_DRV {
-                let (sb, db) = match runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0])
-                {
-                    Ok(bpair) => (Some(bpair[0]), bpair[1]),
-                    Err(_) => (None, 0),
-                };
-                let (sn, dn) = match runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0])
-                {
-                    Ok(npair) => (Some(npair[0]), npair[1]),
-                    Err(_) => (None, 0),
-                };
-                let (sa, da) = match runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0])
-                {
-                    Ok(apair) => (Some(apair[0]), apair[1]),
-                    Err(_) => (None, 0),
-                };
-                (sb, db, sn, dn, sa, da)
-            } else {
-                (None, 0, None, 0, None, 0)
-            };
-        let packed_aux = ((drv_audio_ep & 0xFFFF) << 48)
-            | ((drv_net_ep & 0xFFFF) << 32)
-            | (drv_blk_ep & 0xFFFF_FFFF);
-
-        // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
-        // the private endpoint exclusively to `compositor`.
-        if runtime::control([abi::START, input_pid, drv_ep, 0, packed_aux, 0, 0, 0]).is_err() {
-            let _ = Endpoint::from_bootstrap(sup_ep).close();
-            if let Some(bep) = sup_blk_ep {
-                let _ = Endpoint::from_bootstrap(bep).close();
-            }
-            if let Some(nep) = sup_net_ep {
-                let _ = Endpoint::from_bootstrap(nep).close();
-            }
-            if let Some(aep) = sup_audio_ep {
-                let _ = Endpoint::from_bootstrap(aep).close();
-            }
-            kill_and_reap(input_pid);
-            continue;
-        }
-
-        let probe_ep = Endpoint::from_bootstrap(sup_ep);
-        if let Some(words) = probe_driver_info_words(&probe_ep, input_pid)
-            && words[1] > 0
-        {
-            return Some(InputDriverProbe {
-                pid: input_pid,
-                driver_id,
-                sup_ep,
-                usb_block_ep: sup_blk_ep,
-                usb_net_ep: sup_net_ep,
-                usb_audio_ep: sup_audio_ep,
-            });
-        }
-        send_driver_exit(&probe_ep, INPUT_OP_EXIT);
-        let _ = probe_ep.close();
-        if let Some(bep) = sup_blk_ep {
-            let _ = Endpoint::from_bootstrap(bep).close();
-        }
-        if let Some(nep) = sup_net_ep {
-            let _ = Endpoint::from_bootstrap(nep).close();
-        }
-        if let Some(aep) = sup_audio_ep {
-            let _ = Endpoint::from_bootstrap(aep).close();
-        }
-        reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
+fn close_opt_ep(ep: Option<u64>) {
+    if let Some(h) = ep {
+        let _ = Endpoint::from_bootstrap(h).close();
     }
+}
+
+fn probe_one_input_driver(
+    me: u64,
+    driver_id: u64,
+    allow_zero_devices: bool,
+) -> Option<InputDriverProbe> {
+    let input_pid = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
+        kill_and_reap(input_pid);
+        return None;
+    };
+    let (sup_ep, drv_ep) = (pair[0], pair[1]);
+
+    let (sup_blk_ep, drv_blk_ep, sup_net_ep, drv_net_ep, sup_audio_ep, drv_audio_ep) =
+        if driver_id == abi::XHCI_DRV {
+            let (sb, db) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0])
+                .map_or((None, 0), |p| (Some(p[0]), p[1]));
+            let (sn, dn) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0])
+                .map_or((None, 0), |p| (Some(p[0]), p[1]));
+            let (sa, da) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0])
+                .map_or((None, 0), |p| (Some(p[0]), p[1]));
+            (sb, db, sn, dn, sa, da)
+        } else {
+            (None, 0, None, 0, None, 0)
+        };
+    let packed_aux = ((drv_audio_ep & 0xFFFF) << 48)
+        | ((drv_net_ep & 0xFFFF) << 32)
+        | (drv_blk_ep & 0xFFFF_FFFF);
+
+    // Start with `client_pid = 0` so supervisor can probe `DRIVER_OP_INFO` and then move
+    // the private endpoint exclusively to `compositor`.
+    if runtime::control([abi::START, input_pid, drv_ep, 0, packed_aux, 0, 0, 0]).is_err() {
+        let _ = Endpoint::from_bootstrap(sup_ep).close();
+        close_opt_ep(sup_blk_ep);
+        close_opt_ep(sup_net_ep);
+        close_opt_ep(sup_audio_ep);
+        kill_and_reap(input_pid);
+        return None;
+    }
+
+    let probe_ep = Endpoint::from_bootstrap(sup_ep);
+    if let Some(words) = probe_driver_info_words(&probe_ep, input_pid)
+        && (allow_zero_devices || words[1] > 0)
+    {
+        return Some(InputDriverProbe {
+            pid: input_pid,
+            driver_id,
+            sup_ep,
+            usb_block_ep: sup_blk_ep,
+            usb_net_ep: sup_net_ep,
+            usb_audio_ep: sup_audio_ep,
+        });
+    }
+    send_driver_exit(&probe_ep, INPUT_OP_EXIT);
+    let _ = probe_ep.close();
+    close_opt_ep(sup_blk_ep);
+    close_opt_ep(sup_net_ep);
+    close_opt_ep(sup_audio_ep);
+    reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
     None
+}
+
+pub(super) fn start_input_drivers(me: u64) -> Vec<InputDriverProbe> {
+    // Prefer paravirtualized VirtIO input exclusively when present (QEMU/VM CI fast path).
+    if let Some(virtio) = probe_one_input_driver(me, abi::VIRTIO_INPUT_DRV, false) {
+        return vec![virtio];
+    }
+    // Bare-metal PC/laptop: collect every working input driver concurrently (up to 3).
+    let mut probes = Vec::with_capacity(3);
+    for (driver_id, allow_zero) in [
+        (abi::XHCI_DRV, true),
+        (abi::I2C_HID_DRV, false),
+        (abi::PS2_DRV, false),
+    ] {
+        if let Some(probe) = probe_one_input_driver(me, driver_id, allow_zero) {
+            probes.push(probe);
+        }
+    }
+    probes
 }
 
 pub(super) fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
@@ -1009,11 +1007,11 @@ pub(super) fn teardown_gpu_probe(gpu_pid: u64, sup_ep: u64) {
 pub(super) fn start_compositor(
     me: u64,
     rbus: &mut RBusStack,
-    input_drv: Option<InputDriverProbe>,
+    input_drvs: Vec<InputDriverProbe>,
     gpu_drv: Option<(u64, u64)>,
-) -> Option<(u64, Option<u64>, Option<u64>)> {
+) -> Option<CompositorStack> {
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::COMPOSITOR, 0, 0, 0, 0, 0, 0]) else {
-        if let Some(probe) = input_drv {
+        for probe in input_drvs {
             teardown_input_probe(probe);
         }
         if let Some((gpu_pid, sup_ep)) = gpu_drv {
@@ -1023,7 +1021,7 @@ pub(super) fn start_compositor(
     };
     let comp_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, comp_pid, 0, 0, 0, 0, 0]) else {
-        if let Some(probe) = input_drv {
+        for probe in input_drvs {
             teardown_input_probe(probe);
         }
         if let Some((gpu_pid, sup_ep)) = gpu_drv {
@@ -1034,8 +1032,14 @@ pub(super) fn start_compositor(
     };
     let (rbus_ui_ep, comp_ep) = (pair[0], pair[1]);
 
-    let (comp_input_ep, input_drv_pid) = match input_drv {
-        Some(probe) => match runtime::control([
+    let mut comp_input_eps = [0u64; 3];
+    let mut input_drivers: Vec<ActiveInputDriver> = Vec::new();
+    for probe in input_drvs {
+        if input_drivers.len() >= 3 {
+            teardown_input_probe(probe);
+            continue;
+        }
+        match runtime::control([
             abi::MOVE_ENDPOINT,
             me,
             probe.sup_ep,
@@ -1045,14 +1049,16 @@ pub(super) fn start_compositor(
             0,
             0,
         ]) {
-            Ok(moved) => (moved[0], Some(probe.pid)),
-            Err(_) => {
-                teardown_input_probe(probe);
-                (0, None)
+            Ok(moved) => {
+                comp_input_eps[input_drivers.len()] = moved[0];
+                input_drivers.push(ActiveInputDriver {
+                    pid: probe.pid,
+                    driver_id: probe.driver_id,
+                });
             }
-        },
-        None => (0, None),
-    };
+            Err(_) => teardown_input_probe(probe),
+        }
+    }
 
     let (comp_gpu_ep, gpu_drv_pid) = match gpu_drv {
         Some((gpu_pid, sup_ep)) => match runtime::control([
@@ -1074,7 +1080,10 @@ pub(super) fn start_compositor(
         None => (0, None),
     };
 
-    let packed_driver_eps = (comp_gpu_ep << 32) | (comp_input_ep & 0xFFFF_FFFF);
+    let packed_driver_eps = (comp_input_eps[0] & 0xFFFF)
+        | ((comp_input_eps[1] & 0xFFFF) << 16)
+        | ((comp_gpu_ep & 0xFFFF) << 32)
+        | ((comp_input_eps[2] & 0xFFFF) << 48);
 
     if runtime::control([
         abi::START,
@@ -1102,8 +1111,8 @@ pub(super) fn start_compositor(
         if let Some(gpu_pid) = gpu_drv_pid {
             reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
         }
-        if let Some(inp_pid) = input_drv_pid {
-            reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
+        for inp in input_drivers {
+            reap_with_grace(inp.pid, SHUTDOWN_GRACE_TICKS);
         }
         return None;
     }
@@ -1139,13 +1148,17 @@ pub(super) fn start_compositor(
         if let Some(gpu_pid) = gpu_drv_pid {
             reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
         }
-        if let Some(inp_pid) = input_drv_pid {
-            reap_with_grace(inp_pid, SHUTDOWN_GRACE_TICKS);
+        for inp in input_drivers {
+            reap_with_grace(inp.pid, SHUTDOWN_GRACE_TICKS);
         }
         return None;
     }
 
-    Some((comp_pid, input_drv_pid, gpu_drv_pid))
+    Some(CompositorStack {
+        compositor_pid: comp_pid,
+        input_drivers,
+        gpu_drv_pid,
+    })
 }
 
 fn attach_audio_endpoint_to_rbus(
@@ -1272,7 +1285,7 @@ pub(super) fn publish_live_hardware_inventory(
     rbus: &mut RBusStack,
     net_drv_id: Option<u64>,
     audio_drv_id: Option<u64>,
-    input_drv_id: Option<u64>,
+    input_drv_ids: &[u64],
 ) {
     let mut disks_csv = String::new();
     let mut disk_gpt_csv = String::new();
@@ -1305,16 +1318,27 @@ pub(super) fn publish_live_hardware_inventory(
             ));
         }
     }
+    let mut input_csv = String::new();
+    for (idx, &id) in input_drv_ids.iter().enumerate() {
+        if idx > 0 {
+            input_csv.push(',');
+        }
+        input_csv.push_str(driver_short_name(id));
+    }
+    let input_label = if input_csv.is_empty() {
+        "none"
+    } else {
+        input_csv.as_str()
+    };
     let summary = format!(
         "live=1\n\
          disks={disks_csv}\n\
          disk_gpt={disk_gpt_csv}\n\
          net_drv={}\n\
          audio_drv={}\n\
-         input_drv={}\n",
+         input_drv={input_label}\n",
         net_drv_id.map_or("none", driver_short_name),
         audio_drv_id.map_or("none", driver_short_name),
-        input_drv_id.map_or("none", driver_short_name),
     );
     let req = CallRequest {
         service: String::from("sys"),

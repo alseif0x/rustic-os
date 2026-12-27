@@ -22,7 +22,7 @@ use desktop::{
 };
 use drivers::{
     poll_usb_hotplug, publish_live_hardware_inventory, send_driver_exit, start_audio_driver,
-    start_compositor, start_gpu_driver, start_input_driver, start_llm_bridge, start_mcp_stack,
+    start_compositor, start_gpu_driver, start_input_drivers, start_llm_bridge, start_mcp_stack,
     start_net_stack, start_rbus_broker, start_usb_storage_driver, start_vfs_stack,
 };
 use launchers::reap_launcher_jobs;
@@ -30,8 +30,8 @@ use runs::{RunSupervisorState, poll_agent_runs};
 use ssh_ctl::{SshDaemonState, maybe_autostart_sshd, poll_ssh_control};
 use telemetry::{
     parse_requested_disk_driver, poll_driver_watchdog, publish_kernel_diag, publish_live_telemetry,
-    publish_power_telemetry, run_installer_process, shutdown_rbus_mcp_and_net, shutdown_vfs_stack,
-    update_taskbar_status,
+    publish_power_telemetry, reap_dead_input_drivers, run_installer_process,
+    shutdown_rbus_mcp_and_net, shutdown_vfs_stack, update_taskbar_status,
 };
 
 use alloc::{string::String, vec::Vec};
@@ -77,6 +77,24 @@ pub(super) struct InputDriverProbe {
     pub(super) usb_block_ep: Option<u64>,
     pub(super) usb_net_ep: Option<u64>,
     pub(super) usb_audio_ep: Option<u64>,
+}
+
+pub(super) struct ActiveInputDriver {
+    pub(super) pid: u64,
+    pub(super) driver_id: u64,
+}
+
+pub(super) struct CompositorStack {
+    pub(super) compositor_pid: u64,
+    pub(super) input_drivers: Vec<ActiveInputDriver>,
+    pub(super) gpu_drv_pid: Option<u64>,
+}
+
+struct XhciAuxEndpoints {
+    pid: u64,
+    block_ep: Option<u64>,
+    net_ep: Option<u64>,
+    audio_ep: Option<u64>,
 }
 
 pub(super) struct UsbStorageHandle {
@@ -185,7 +203,7 @@ pub(super) struct RuntimeControl<'a> {
     pub(super) vfs: &'a mut Option<VfsStack>,
     pub(super) rbus: &'a mut Option<RBusStack>,
     pub(super) net_pids: Option<(u64, u64, u64)>,
-    pub(super) input_drv_pid: Option<u64>,
+    pub(super) input_drv_pids: [Option<u64>; 3],
     pub(super) gpu_drv_pid: Option<u64>,
     pub(super) usb_drv_pid: Option<u64>,
     pub(super) audio_drv_pid: Option<u64>,
@@ -219,7 +237,7 @@ impl RuntimeControl<'_> {
             net_srv_pid: self.net_pids.map(|p| p.2),
             compositor_pid: (self.services.compositor_pid != 0)
                 .then_some(self.services.compositor_pid),
-            input_drv_pid: self.input_drv_pid,
+            input_drv_pids: self.input_drv_pids,
             gpu_drv_pid: self.gpu_drv_pid,
             audio_drv_pid: self.audio_drv_pid,
             llm_drv_pid: self.llm_drv_pid,
@@ -710,66 +728,63 @@ pub fn run() -> u64 {
     let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
     let mut usb_storage: Option<UsbStorageHandle> = None;
     let comp_stack = rbus.as_mut().and_then(|broker| {
-        let mut input_drv = start_input_driver(me);
-        let input_drv_id = input_drv.as_ref().map(|p| p.driver_id);
-        let input_usb_ep = input_drv.as_mut().and_then(|p| p.usb_block_ep.take());
-        let input_usb_net_ep = input_drv.as_mut().and_then(|p| p.usb_net_ep.take());
-        let input_usb_audio_ep = input_drv.as_mut().and_then(|p| p.usb_audio_ep.take());
+        let mut input_drvs = start_input_drivers(me);
+        let mut xhci_aux: Option<XhciAuxEndpoints> = None;
+        for probe in &mut input_drvs {
+            if probe.driver_id == abi::XHCI_DRV {
+                xhci_aux = Some(XhciAuxEndpoints {
+                    pid: probe.pid,
+                    block_ep: probe.usb_block_ep.take(),
+                    net_ep: probe.usb_net_ep.take(),
+                    audio_ep: probe.usb_audio_ep.take(),
+                });
+                break;
+            }
+        }
         let gpu_drv = start_gpu_driver(me);
-        match start_compositor(me, broker, input_drv, gpu_drv) {
-            Some((c, inp, gpu)) => {
-                if let (Some(inp_pid), Some(blk_ep)) = (inp, input_usb_ep) {
-                    usb_storage = Some(UsbStorageHandle {
-                        pid: inp_pid,
-                        ctrl_ep: None,
-                        block_ep: Some(blk_ep),
-                        net_ep: input_usb_net_ep,
-                        audio_ep: input_usb_audio_ep,
-                        last_poll_tick: 0,
-                    });
-                } else {
-                    if let Some(blk_ep) = input_usb_ep {
-                        let ep = Endpoint::from_bootstrap(blk_ep);
-                        send_driver_exit(&ep, BLK_OP_EXIT);
-                        let _ = ep.close();
-                    }
-                    if let Some(nep) = input_usb_net_ep {
-                        let ep = Endpoint::from_bootstrap(nep);
-                        send_driver_exit(&ep, NET_OP_EXIT);
-                        let _ = ep.close();
-                    }
-                    if let Some(aep) = input_usb_audio_ep {
-                        let ep = Endpoint::from_bootstrap(aep);
-                        send_driver_exit(&ep, SND_OP_EXIT);
-                        let _ = ep.close();
+        match start_compositor(me, broker, input_drvs, gpu_drv) {
+            Some(stack) => {
+                if let Some(aux) = xhci_aux {
+                    let xhci_live = stack.input_drivers.iter().any(|d| d.pid == aux.pid);
+                    if let (true, Some(bep)) = (xhci_live, aux.block_ep) {
+                        usb_storage = Some(UsbStorageHandle {
+                            pid: aux.pid,
+                            ctrl_ep: None,
+                            block_ep: Some(bep),
+                            net_ep: aux.net_ep,
+                            audio_ep: aux.audio_ep,
+                            last_poll_tick: 0,
+                        });
+                    } else {
+                        close_unused_usb_aux(aux);
                     }
                 }
-                Some((c, inp, gpu, input_drv_id))
+                Some(stack)
             }
             None => {
-                if let Some(blk_ep) = input_usb_ep {
-                    let ep = Endpoint::from_bootstrap(blk_ep);
-                    send_driver_exit(&ep, BLK_OP_EXIT);
-                    let _ = ep.close();
-                }
-                if let Some(nep) = input_usb_net_ep {
-                    let ep = Endpoint::from_bootstrap(nep);
-                    send_driver_exit(&ep, NET_OP_EXIT);
-                    let _ = ep.close();
-                }
-                if let Some(aep) = input_usb_audio_ep {
-                    let ep = Endpoint::from_bootstrap(aep);
-                    send_driver_exit(&ep, SND_OP_EXIT);
-                    let _ = ep.close();
+                if let Some(aux) = xhci_aux {
+                    close_unused_usb_aux(aux);
                 }
                 None
             }
         }
     });
-    let compositor_pid = comp_stack.map(|(comp, _, _, _)| comp);
-    let input_drv_pid = comp_stack.and_then(|(_, inp, _, _)| inp);
-    let gpu_drv_pid = comp_stack.and_then(|(_, _, gpu, _)| gpu);
-    let input_drv_id = comp_stack.and_then(|(_, _, _, id)| id);
+    let (compositor_pid, mut input_drv_pids, input_drv_ids, gpu_drv_pid) = match comp_stack {
+        Some(stack) => {
+            let pids = stack
+                .input_drivers
+                .iter()
+                .map(|d| d.pid)
+                .collect::<Vec<_>>();
+            let ids = stack
+                .input_drivers
+                .iter()
+                .map(|d| d.driver_id)
+                .collect::<Vec<_>>();
+            (Some(stack.compositor_pid), pids, ids, stack.gpu_drv_pid)
+        }
+        None => (None, Vec::new(), Vec::new(), None),
+    };
     if usb_storage.is_none() && vfs.is_some() && rbus.is_some() {
         usb_storage = start_usb_storage_driver(me);
     }
@@ -800,7 +815,7 @@ pub fn run() -> u64 {
             rbus_stack,
             net_drv_id,
             audio_drv_id,
-            input_drv_id,
+            &input_drv_ids,
         );
     }
 
@@ -815,7 +830,7 @@ pub fn run() -> u64 {
             mcp,
             net,
             compositor_pid,
-            input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            &input_drv_pids,
             shared_usb_pid,
             gpu_drv_pid,
             audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
@@ -833,7 +848,7 @@ pub fn run() -> u64 {
             mcp,
             net,
             compositor_pid,
-            input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            &input_drv_pids,
             shared_usb_pid,
             gpu_drv_pid,
             audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
@@ -886,7 +901,7 @@ pub fn run() -> u64 {
             mcp,
             net,
             compositor_pid,
-            input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            &input_drv_pids,
             shared_usb_pid,
             gpu_drv_pid,
             audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
@@ -962,7 +977,7 @@ pub fn run() -> u64 {
         &mut vfs,
         &mut rbus,
         &mut net,
-        input_drv_pid,
+        &mut input_drv_pids,
         gpu_drv_pid,
         &mut usb_storage,
         &mut audio_drv_pid,
@@ -983,7 +998,7 @@ pub fn run() -> u64 {
         mcp,
         net,
         compositor_pid,
-        input_drv_pid,
+        &input_drv_pids,
         gpu_drv_pid,
         usb_storage,
         audio_drv_pid,
@@ -996,6 +1011,32 @@ pub fn run() -> u64 {
         shutdown_action,
     );
     0
+}
+
+fn close_unused_usb_aux(aux: XhciAuxEndpoints) {
+    if let Some(ep) = aux.block_ep {
+        let e = Endpoint::from_bootstrap(ep);
+        send_driver_exit(&e, BLK_OP_EXIT);
+        let _ = e.close();
+    }
+    if let Some(ep) = aux.net_ep {
+        let e = Endpoint::from_bootstrap(ep);
+        send_driver_exit(&e, NET_OP_EXIT);
+        let _ = e.close();
+    }
+    if let Some(ep) = aux.audio_ep {
+        let e = Endpoint::from_bootstrap(ep);
+        send_driver_exit(&e, SND_OP_EXIT);
+        let _ = e.close();
+    }
+}
+
+fn input_pids_array(pids: &[u64]) -> [Option<u64>; 3] {
+    [
+        pids.first().copied(),
+        pids.get(1).copied(),
+        pids.get(2).copied(),
+    ]
 }
 
 fn connect_shell_vfs(stack: &mut VfsStack, shell_pid: u64) -> u64 {
@@ -1044,7 +1085,7 @@ fn serve(
     vfs: &mut Option<VfsStack>,
     rbus: &mut Option<RBusStack>,
     net: &mut Option<NetStack>,
-    input_drv_pid: Option<u64>,
+    input_drv_pids: &mut Vec<u64>,
     gpu_drv_pid: Option<u64>,
     usb_storage: &mut Option<UsbStorageHandle>,
     audio_drv_pid: &mut Option<u64>,
@@ -1092,7 +1133,7 @@ fn serve(
                             vfs,
                             rbus,
                             net_pids,
-                            input_drv_pid,
+                            input_drv_pids: input_pids_array(input_drv_pids),
                             gpu_drv_pid,
                             usb_drv_pid: usb_storage.as_ref().map(|u| u.pid),
                             audio_drv_pid: *audio_drv_pid,
@@ -1130,6 +1171,7 @@ fn serve(
                     return ShutdownAction::Exit;
                 }
                 reap_launcher_jobs(jobs, rbus);
+                reap_dead_input_drivers(input_drv_pids, usb_storage);
                 poll_driver_watchdog(
                     me,
                     vfs.as_mut(),
@@ -1143,7 +1185,7 @@ fn serve(
                     desktop_session,
                     services.compositor_pid != 0,
                 );
-                let gui_input_live = services.compositor_pid != 0 && input_drv_pid.is_some();
+                let gui_input_live = services.compositor_pid != 0 && !input_drv_pids.is_empty();
                 if gui_input_live
                     && let Some(vfs_stack) = vfs.as_mut()
                     && let Some(rbus_stack) = rbus.as_mut()
@@ -1227,7 +1269,7 @@ pub(super) fn shutdown(
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
-    input_drv_pid: Option<u64>,
+    input_drv_pids: &[u64],
     gpu_drv_pid: Option<u64>,
     usb_storage: Option<UsbStorageHandle>,
     audio_drv_pid: Option<u64>,
@@ -1275,7 +1317,7 @@ pub(super) fn shutdown(
         mcp,
         net,
         compositor_pid,
-        input_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+        input_drv_pids,
         shared_usb_pid,
         gpu_drv_pid,
         audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),

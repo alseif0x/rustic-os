@@ -115,8 +115,16 @@ pub(super) fn mp_response() -> Option<&'static limine::response::MpResponse> {
     MP.get_response()
 }
 
-pub(super) fn framebuffer(hhdm: u64) -> Option<rustic_kernel::hw::FramebufferDesc> {
-    let fb = FRAMEBUFFER.get_response()?.framebuffers().next()?;
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EarlyFramebuffer {
+    pub(super) virt_base: usize,
+    pub(super) desc: rustic_kernel::hw::FramebufferDesc,
+}
+
+fn parse_framebuffer(
+    fb: &limine::framebuffer::Framebuffer<'_>,
+    hhdm: Option<u64>,
+) -> Option<(usize, rustic_kernel::hw::FramebufferDesc)> {
     let bpp = u8::try_from(fb.bpp()).ok()?;
     if bpp != 32 && bpp != 24 {
         return None;
@@ -127,43 +135,76 @@ pub(super) fn framebuffer(hhdm: u64) -> Option<rustic_kernel::hw::FramebufferDes
         return None;
     }
     let pitch = u32::try_from(fb.pitch()).ok()?;
-    let min_pitch = width.checked_mul(u32::from(bpp / 8))?;
-    if pitch < min_pitch {
+    let min_pitch = u64::from(width).checked_mul(u64::from(bpp / 8))?;
+    if u64::from(pitch) < min_pitch {
         return None;
     }
     let size_bytes = u64::from(pitch).checked_mul(u64::from(height))?;
     if size_bytes == 0 || size_bytes > 64 * 1024 * 1024 {
         return None;
     }
-    let raw = fb.addr() as u64;
-    let phys_base = if raw >= hhdm { raw - hhdm } else { raw };
-    if phys_base == 0 || !phys_base.is_multiple_of(4096) {
+    let virt_base = fb.addr() as usize;
+    let size_usize = usize::try_from(size_bytes).ok()?;
+    if virt_base == 0 || virt_base.checked_add(size_usize).is_none() {
         return None;
     }
+    let raw = virt_base as u64;
+    let phys_base = match hhdm {
+        Some(offset) => {
+            let phys = if raw >= offset { raw - offset } else { raw };
+            if phys == 0 || !phys.is_multiple_of(4096) {
+                return None;
+            }
+            phys
+        }
+        None => HHDM
+            .get_response()
+            .map(|h| {
+                let offset = h.offset();
+                if raw >= offset { raw - offset } else { raw }
+            })
+            .unwrap_or(0),
+    };
     let red_shift = fb.red_mask_shift();
     let green_shift = fb.green_mask_shift();
     let blue_shift = fb.blue_mask_shift();
     if red_shift >= 32 || green_shift >= 32 || blue_shift >= 32 {
         return None;
     }
-    Some(rustic_kernel::hw::FramebufferDesc {
-        phys_base,
-        width,
-        height,
-        pitch,
-        bpp,
-        red_shift,
-        green_shift,
-        blue_shift,
-        size_bytes,
-    })
+    Some((
+        virt_base,
+        rustic_kernel::hw::FramebufferDesc {
+            phys_base,
+            width,
+            height,
+            pitch,
+            bpp,
+            red_shift,
+            green_shift,
+            blue_shift,
+            size_bytes,
+        },
+    ))
+}
+
+/// Returns the Limine-mapped HHDM UEFI GOP framebuffer metadata before
+/// `Memory::initialize()` runs so line-1 boot and exception diagnostics work.
+pub(super) fn framebuffer_early() -> Option<EarlyFramebuffer> {
+    let fb = FRAMEBUFFER.get_response()?.framebuffers().next()?;
+    let (virt_base, desc) = parse_framebuffer(&fb, None)?;
+    Some(EarlyFramebuffer { virt_base, desc })
+}
+
+pub(super) fn framebuffer(hhdm: u64) -> Option<rustic_kernel::hw::FramebufferDesc> {
+    let fb = FRAMEBUFFER.get_response()?.framebuffers().next()?;
+    parse_framebuffer(&fb, Some(hhdm)).map(|(_, desc)| desc)
 }
 
 /// Returns `(phys_base, sectors)` of an optional Limine-loaded Live `rootfs.rfs`
 /// module (`BOOTLOADER_RECLAIMABLE` RAM, disjoint from the kernel frame pool).
 pub(super) fn live_rootfs(hhdm: u64) -> Option<(u64, u64)> {
     const MIN_BYTES: u64 = 4096;
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
     let modules = MODULE.get_response()?.modules();
     let chosen = modules
         .iter()

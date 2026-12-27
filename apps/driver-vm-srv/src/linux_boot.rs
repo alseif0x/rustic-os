@@ -21,6 +21,9 @@ pub const KERNEL_LOAD_GPA: u64 = 0x10_0000;
 pub const GUEST_STACK_GPA: u64 = 0x0F_F000;
 /// Minimum guest RAM size required to load a Linux `bzImage` (`2 MiB`).
 pub const MIN_GUEST_RAM_BYTES: usize = 2 * 1024 * 1024;
+/// Guest RAM threshold (`16 MiB`) at or above which `initramfs` is placed at top-of-RAM
+/// to prevent collisions while a compressed Linux `bzImage` decompresses above `1 MiB`.
+pub const HIGH_RAM_INITRD_THRESHOLD: usize = 16 * 1024 * 1024;
 
 /// Linux setup header signature (`"HdrS"` little-endian).
 pub const BOOT_HDR_MAGIC: u32 = 0x5372_6448;
@@ -116,6 +119,84 @@ pub fn parse_bzimage_header(image: &[u8]) -> Result<BzImageHeader, BootError> {
     })
 }
 
+/// Safe view over one or more contiguous guest-RAM backing slices (e.g. multiple 4 MiB VMOs).
+struct ChunkedRam<'a, 'b>(&'a mut [&'b mut [u8]]);
+
+impl ChunkedRam<'_, '_> {
+    fn total_len(&self) -> Option<usize> {
+        self.0
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.len()))
+    }
+
+    fn fill_zero(&mut self, start: usize, len: usize) {
+        let mut rem_off = start;
+        let mut rem_len = len;
+        for chunk in self.0.iter_mut() {
+            if rem_len == 0 {
+                break;
+            }
+            if rem_off >= chunk.len() {
+                rem_off -= chunk.len();
+                continue;
+            }
+            let take = rem_len.min(chunk.len() - rem_off);
+            chunk[rem_off..rem_off + take].fill(0);
+            rem_off = 0;
+            rem_len -= take;
+        }
+    }
+
+    fn write_slice(&mut self, start: usize, data: &[u8]) {
+        let mut rem_off = start;
+        let mut src_pos = 0usize;
+        for chunk in self.0.iter_mut() {
+            if src_pos >= data.len() {
+                break;
+            }
+            if rem_off >= chunk.len() {
+                rem_off -= chunk.len();
+                continue;
+            }
+            let take = (data.len() - src_pos).min(chunk.len() - rem_off);
+            chunk[rem_off..rem_off + take].copy_from_slice(&data[src_pos..src_pos + take]);
+            rem_off = 0;
+            src_pos += take;
+        }
+    }
+
+    fn write_u8(&mut self, off: usize, val: u8) {
+        self.write_slice(off, &[val]);
+    }
+
+    fn or_u8(&mut self, off: usize, mask: u8) {
+        let mut rem_off = off;
+        for chunk in self.0.iter_mut() {
+            if rem_off < chunk.len() {
+                chunk[rem_off] |= mask;
+                return;
+            }
+            rem_off -= chunk.len();
+        }
+    }
+
+    fn write_u16(&mut self, off: usize, val: u16) {
+        self.write_slice(off, &val.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, off: usize, val: u32) {
+        self.write_slice(off, &val.to_le_bytes());
+    }
+
+    fn write_e820(&mut self, off: usize, addr: u64, size: u64, entry_type: u32) {
+        let mut entry = [0u8; 20];
+        entry[0..8].copy_from_slice(&addr.to_le_bytes());
+        entry[8..16].copy_from_slice(&size.to_le_bytes());
+        entry[16..20].copy_from_slice(&entry_type.to_le_bytes());
+        self.write_slice(off, &entry);
+    }
+}
+
 /// Loads a Linux `bzImage`, optional `initramfs`, `boot_params` zero page, E820 map,
 /// command line, and flat 32-bit GDT into `ram`, returning the ready-to-run protected-mode
 /// [`VmVcpuState`] and parsed [`BzImageHeader`].
@@ -125,7 +206,24 @@ pub fn load_linux_bzimage(
     initramfs: Option<&[u8]>,
     cmdline: &str,
 ) -> Result<(VmVcpuState, BzImageHeader), BootError> {
-    if ram.len() < MIN_GUEST_RAM_BYTES {
+    load_linux_bzimage_chunks(&mut [ram], bzimage, initramfs, cmdline)
+}
+
+/// Like [`load_linux_bzimage`], but loads across one or more contiguous guest-RAM backing
+/// chunks (allowing up to 64 MiB guest RAM across 4 MiB VMOs with zero `unsafe`).
+///
+/// When total guest RAM is at least [`HIGH_RAM_INITRD_THRESHOLD`] (`16 MiB`), any non-empty
+/// `initramfs` is placed page-aligned at the top of guest RAM (`(ram_len - initrd.len()) & !0xFFF`)
+/// so a real compressed Linux kernel decompressing above `1 MiB` cannot overwrite it.
+pub fn load_linux_bzimage_chunks(
+    ram_chunks: &mut [&mut [u8]],
+    bzimage: &[u8],
+    initramfs: Option<&[u8]>,
+    cmdline: &str,
+) -> Result<(VmVcpuState, BzImageHeader), BootError> {
+    let mut ram = ChunkedRam(ram_chunks);
+    let total_ram = ram.total_len().ok_or(BootError::RamTooSmall)?;
+    if total_ram < MIN_GUEST_RAM_BYTES {
         return Err(BootError::RamTooSmall);
     }
     if cmdline.len() >= MAX_CMDLINE_BUF {
@@ -137,67 +235,85 @@ pub fn load_linux_bzimage(
     let kernel_end = kernel_start
         .checked_add(hdr.payload_len)
         .ok_or(BootError::RamTooSmall)?;
-    if kernel_end > ram.len() || (hdr.code32_start as usize) >= ram.len() {
+    if kernel_end > total_ram || (hdr.code32_start as usize) >= total_ram {
         return Err(BootError::RamTooSmall);
     }
 
     let initrd_placement = match initramfs {
         Some(initrd) if !initrd.is_empty() => {
-            let aligned = (kernel_end + 0xFFF) & !0xFFF;
+            let min_start = kernel_end
+                .checked_add(0xFFF)
+                .ok_or(BootError::RamTooSmall)?
+                & !0xFFF;
+            let aligned = if total_ram >= HIGH_RAM_INITRD_THRESHOLD {
+                let top_start = total_ram
+                    .checked_sub(initrd.len())
+                    .ok_or(BootError::RamTooSmall)?
+                    & !0xFFF;
+                if top_start < min_start {
+                    return Err(BootError::RamTooSmall);
+                }
+                top_start
+            } else {
+                min_start
+            };
             let end = aligned
                 .checked_add(initrd.len())
                 .ok_or(BootError::RamTooSmall)?;
-            if end > ram.len() {
+            if end > total_ram {
                 return Err(BootError::RamTooSmall);
             }
             let addr_u32 = u32::try_from(aligned).map_err(|_| BootError::RamTooSmall)?;
             let size_u32 = u32::try_from(initrd.len()).map_err(|_| BootError::RamTooSmall)?;
-            Some((aligned, end, addr_u32, size_u32, initrd))
+            Some((aligned, addr_u32, size_u32, initrd))
         }
         _ => None,
     };
 
     // 1. Initialize 4 KiB Linux boot_params zero page at ZERO_PAGE_GPA.
     let zp = ZERO_PAGE_GPA as usize;
-    ram[zp..zp + ZERO_PAGE_LEN].fill(0);
-    ram[zp + OFF_SETUP_SECTS..zp + OFF_SETUP_HDR_END]
-        .copy_from_slice(&bzimage[OFF_SETUP_SECTS..OFF_SETUP_HDR_END]);
+    ram.fill_zero(zp, ZERO_PAGE_LEN);
+    ram.write_slice(
+        zp + OFF_SETUP_SECTS,
+        &bzimage[OFF_SETUP_SECTS..OFF_SETUP_HDR_END],
+    );
 
-    ram[zp + OFF_TYPE_OF_LOADER] = 0xFF;
-    ram[zp + OFF_LOADFLAGS] |= LOADFLAG_LOADED_HIGH | LOADFLAG_CAN_USE_HEAP;
-    write_u16(ram, zp + OFF_HEAP_END_PTR, 0xFE00);
-    write_u32(ram, zp + OFF_CMD_LINE_PTR, CMDLINE_GPA as u32);
-    write_u32(ram, zp + OFF_CMDLINE_SIZE, cmdline.len() as u32);
+    ram.write_u8(zp + OFF_TYPE_OF_LOADER, 0xFF);
+    ram.or_u8(
+        zp + OFF_LOADFLAGS,
+        LOADFLAG_LOADED_HIGH | LOADFLAG_CAN_USE_HEAP,
+    );
+    ram.write_u16(zp + OFF_HEAP_END_PTR, 0xFE00);
+    ram.write_u32(zp + OFF_CMD_LINE_PTR, CMDLINE_GPA as u32);
+    ram.write_u32(zp + OFF_CMDLINE_SIZE, cmdline.len() as u32);
 
     // 2. Write NUL-terminated kernel command line at CMDLINE_GPA.
     let cmd_off = CMDLINE_GPA as usize;
-    ram[cmd_off..cmd_off + cmdline.len()].copy_from_slice(cmdline.as_bytes());
-    ram[cmd_off + cmdline.len()] = 0;
+    ram.write_slice(cmd_off, cmdline.as_bytes());
+    ram.write_u8(cmd_off + cmdline.len(), 0);
 
     // 3. Populate 3-entry E820 memory map.
-    ram[zp + OFF_E820_ENTRIES] = 3;
-    write_e820(ram, zp + OFF_E820_TABLE, 0, LOW_RAM_END, E820_RAM);
-    write_e820(
-        ram,
+    ram.write_u8(zp + OFF_E820_ENTRIES, 3);
+    ram.write_e820(zp + OFF_E820_TABLE, 0, LOW_RAM_END, E820_RAM);
+    ram.write_e820(
         zp + OFF_E820_TABLE + 20,
         LOW_RAM_END,
         KERNEL_LOAD_GPA - LOW_RAM_END,
         E820_RESERVED,
     );
-    write_e820(
-        ram,
+    ram.write_e820(
         zp + OFF_E820_TABLE + 40,
         KERNEL_LOAD_GPA,
-        (ram.len() as u64) - KERNEL_LOAD_GPA,
+        (total_ram as u64) - KERNEL_LOAD_GPA,
         E820_RAM,
     );
 
     // 4. Copy protected-mode kernel payload and optional page-aligned initramfs.
-    ram[kernel_start..kernel_end].copy_from_slice(&bzimage[hdr.payload_offset..]);
-    if let Some((start, end, addr_u32, size_u32, initrd)) = initrd_placement {
-        ram[start..end].copy_from_slice(initrd);
-        write_u32(ram, zp + OFF_RAMDISK_IMAGE, addr_u32);
-        write_u32(ram, zp + OFF_RAMDISK_SIZE, size_u32);
+    ram.write_slice(kernel_start, &bzimage[hdr.payload_offset..]);
+    if let Some((start, addr_u32, size_u32, initrd)) = initrd_placement {
+        ram.write_slice(start, initrd);
+        ram.write_u32(zp + OFF_RAMDISK_IMAGE, addr_u32);
+        ram.write_u32(zp + OFF_RAMDISK_SIZE, size_u32);
     }
 
     // 5. Write flat 32-bit/64-bit GDT at GDT_GPA (0x10 = Linux BOOT_CS, 0x18 = Linux BOOT_DS).
@@ -211,7 +327,7 @@ pub fn load_linux_bzimage(
     .iter()
     .enumerate()
     {
-        ram[gdt + idx * 8..gdt + idx * 8 + 8].copy_from_slice(&desc.to_le_bytes());
+        ram.write_slice(gdt + idx * 8, &desc.to_le_bytes());
     }
 
     // 6. Build 32-bit Protected Mode Unrestricted Guest vCPU state.
@@ -461,12 +577,6 @@ impl Asm32 {
     }
 }
 
-fn write_e820(ram: &mut [u8], off: usize, addr: u64, size: u64, entry_type: u32) {
-    ram[off..off + 8].copy_from_slice(&addr.to_le_bytes());
-    ram[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
-    ram[off + 16..off + 20].copy_from_slice(&entry_type.to_le_bytes());
-}
-
 fn read_u16(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
@@ -604,6 +714,52 @@ mod tests {
         assert_eq!(
             load_linux_bzimage(&mut ram, &bz, None, &"a".repeat(MAX_CMDLINE_BUF)),
             Err(BootError::CmdlineTooLong)
+        );
+    }
+
+    #[test]
+    fn high_ram_places_initrd_at_top_of_ram_across_vmo_chunks_without_kernel_collision() {
+        let bz = build_bzimage_virtio_microguest();
+        // 4 x 4 MiB = 16 MiB guest RAM matching multi-VMO layout, with an initrd spanning > 1 page.
+        let mut c0 = vec![0u8; 4 * 1024 * 1024];
+        let mut c1 = vec![0u8; 4 * 1024 * 1024];
+        let mut c2 = vec![0u8; 4 * 1024 * 1024];
+        let mut c3 = vec![0u8; 4 * 1024 * 1024];
+        let mut initrd = vec![0u8; 6000];
+        for (i, b) in initrd.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+
+        let mut chunks: [&mut [u8]; 4] = [&mut c0, &mut c1, &mut c2, &mut c3];
+        let (_vcpu, _hdr) =
+            load_linux_bzimage_chunks(&mut chunks, &bz, Some(&initrd), DEFAULT_CMDLINE)
+                .expect("16 MiB chunked load succeeds");
+
+        let zp = ZERO_PAGE_GPA as usize;
+        let rd_addr = read_u32(&c0, zp + OFF_RAMDISK_IMAGE) as usize;
+        let rd_size = read_u32(&c0, zp + OFF_RAMDISK_SIZE) as usize;
+        let total_ram = 16 * 1024 * 1024;
+        assert_eq!(rd_addr, (total_ram - initrd.len()) & !0xFFF);
+        assert_eq!(rd_addr & 0xFFF, 0);
+        assert_eq!(rd_size, initrd.len());
+
+        // E820 high RAM entry reflects the full 16 MiB across all 4 chunks.
+        let e2 = zp + OFF_E820_TABLE + 40;
+        assert_eq!(
+            u64::from_le_bytes(c0[e2 + 8..e2 + 16].try_into().unwrap()),
+            (total_ram as u64) - KERNEL_LOAD_GPA
+        );
+
+        // Verify initrd bytes landed cleanly at top of chunk 3 (12 MiB..16 MiB).
+        let in_c3 = rd_addr - 12 * 1024 * 1024;
+        assert_eq!(&c3[in_c3..in_c3 + rd_size], initrd.as_slice());
+
+        // An initrd too large to fit above the kernel in 16 MiB is rejected cleanly.
+        let oversized = vec![0xAAu8; 15 * 1024 * 1024];
+        let mut chunks: [&mut [u8]; 4] = [&mut c0, &mut c1, &mut c2, &mut c3];
+        assert_eq!(
+            load_linux_bzimage_chunks(&mut chunks, &bz, Some(&oversized), DEFAULT_CMDLINE),
+            Err(BootError::RamTooSmall)
         );
     }
 }

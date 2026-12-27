@@ -337,6 +337,54 @@ def verify_bootable_iso(iso_path):
 
 
 LIVE_ROOTFS_SIZE_MIB = 16
+MAX_LIVE_ROOTFS_SIZE_MIB = 120
+WIFI_DOMAIN_STAGE_FILES = (
+    "bzImage",
+    "initramfs.cpio.gz",
+    "driver-domain.rpkg",
+    "manifest.json",
+)
+
+
+def _compute_live_rootfs_size_mib(staging_dir):
+    """Compute RusticFS volume size in MiB for `live/rootfs.rfs` (16..=120 MiB)."""
+    total_bytes = sum(
+        p.stat().st_size for p in Path(staging_dir).rglob("*") if p.is_file()
+    )
+    # Reserve ~25% + 8 MiB headroom for CoW B+Tree metadata, snapshots, and runtime writes.
+    needed_bytes = int(total_bytes * 1.25) + 8 * 1024 * 1024
+    size_mib = max(LIVE_ROOTFS_SIZE_MIB, (needed_bytes + (1024 * 1024 - 1)) // (1024 * 1024))
+    if size_mib > MAX_LIVE_ROOTFS_SIZE_MIB:
+        raise ValueError(
+            f"staged live rootfs ({total_bytes} bytes -> {size_mib} MiB) exceeds "
+            f"{MAX_LIVE_ROOTFS_SIZE_MIB} MiB kernel live_rootfs ceiling"
+        )
+    return size_mib
+
+
+def _stage_wifi_domain_bundle(wifi_domain_dir, staging_dir):
+    """Copy a locally assembled Wi-Fi Driver-Domain bundle into `staging_dir/var/pkg/`."""
+    src_dir = Path(wifi_domain_dir).resolve()
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"Wi-Fi driver domain directory not found: {src_dir}")
+    bz_src = src_dir / "bzImage"
+    if not bz_src.is_file():
+        raise FileNotFoundError(
+            f"missing required bzImage in Wi-Fi driver domain directory: {bz_src}"
+        )
+    pkg_dir = Path(staging_dir) / "var/pkg"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    staged = {}
+    for name in WIFI_DOMAIN_STAGE_FILES:
+        src = src_dir / name
+        if src.is_file():
+            dst = pkg_dir / name
+            shutil.copyfile(src, dst)
+            staged[name] = {
+                "bytes": dst.stat().st_size,
+                "sha256": sha256_file(dst),
+            }
+    return staged
 
 LIVE_AUTOSTART_CFG = (
     "mode=live\n"
@@ -410,7 +458,13 @@ def _extract_limine_files(dest_dir):
     return extracted
 
 
-def build_bootable_iso(mode="desktop", output_path=None):
+def build_bootable_iso(
+    mode="desktop",
+    output_path=None,
+    wifi_domain_dir=None,
+    secure_boot_keys_dir=None,
+    shim_dir="/usr/lib/shim",
+):
     """Build a real UEFI bootable ISO-9660 + El Torito Live & Installer CD/USB image (`rustic-os.iso`)."""
     xorriso = shutil.which("xorriso")
     if xorriso is None:
@@ -472,9 +526,14 @@ def build_bootable_iso(mode="desktop", output_path=None):
         shutil.copyfile(ROOT / "LICENSE", install_lic_dir / "RUSTIC.txt")
         shutil.copyfile(limine_files["LIMINE.txt"], install_lic_dir / "LIMINE.txt")
 
+        staged_wifi_domain = None
+        if wifi_domain_dir is not None:
+            staged_wifi_domain = _stage_wifi_domain_bundle(wifi_domain_dir, staging)
+
+        rootfs_size_mib = _compute_live_rootfs_size_mib(staging)
         live_rootfs_img = tmp_root / "rootfs.rfs"
         subprocess.run(
-            [str(mkfs_bin), "format", str(live_rootfs_img), "--size-mib", str(LIVE_ROOTFS_SIZE_MIB)],
+            [str(mkfs_bin), "format", str(live_rootfs_img), "--size-mib", str(rootfs_size_mib)],
             check=True,
             capture_output=True,
         )
@@ -515,6 +574,19 @@ def build_bootable_iso(mode="desktop", output_path=None):
         (iso_root / "limine.conf").write_text(live_limine_conf, encoding="utf-8")
         (iso_root / "boot/limine/limine.conf").write_text(live_limine_conf, encoding="utf-8")
 
+        efi_boot_rel = "boot/limine/limine-uefi-cd.bin"
+        secure_boot_meta = None
+        if secure_boot_keys_dir is not None:
+            import secure_boot as sb_mod
+
+            secure_boot_meta = sb_mod.seal_iso_with_shim_mok(
+                iso_root,
+                Path(secure_boot_keys_dir),
+                shim_dir=Path(shim_dir),
+                efi_boot_img_rel="boot/limine/efi-boot.img",
+            )
+            efi_boot_rel = secure_boot_meta["efi_boot_image"]
+
         if output_path.exists():
             output_path.unlink()
         subprocess.run(
@@ -528,7 +600,7 @@ def build_bootable_iso(mode="desktop", output_path=None):
                 "-V",
                 "RUSTICOS_LIVE",
                 "--efi-boot",
-                "boot/limine/limine-uefi-cd.bin",
+                efi_boot_rel,
                 "-efi-boot-part",
                 "--efi-boot-image",
                 "--protective-msdos-label",
@@ -546,7 +618,10 @@ def build_bootable_iso(mode="desktop", output_path=None):
         "format": "iso",
         "path": str(output_path),
         "sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
+        "live_rootfs_mib": rootfs_size_mib,
         "apps": sorted(standalone_bins.keys()),
+        **({"wifi_domain": staged_wifi_domain} if staged_wifi_domain is not None else {}),
+        **({"secure_boot": secure_boot_meta} if secure_boot_meta is not None else {}),
         **info,
     }
     output_path.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")

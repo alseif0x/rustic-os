@@ -553,6 +553,226 @@ def seal_and_sign_esp(
     return res
 
 
+DEFAULT_LIMINE_SBAT_CSV = (
+    b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\n"
+    b"limine,1,Limine,limine,12.8.0,https://limine-bootloader.org\n"
+)
+
+
+def append_sbat_pe32plus(pe_bytes: bytes, sbat_csv: bytes = DEFAULT_LIMINE_SBAT_CSV) -> bytes:
+    """Append a spec-compliant `.sbat` section to a PE32+ UEFI binary (required by shim 15.7+).
+
+    Preserves every existing section's virtual/raw layout (including BSS `VirtualSize`),
+    placing `.sbat` cleanly at page-aligned `SizeOfImage`. Idempotent if `.sbat` already exists.
+    """
+    if len(pe_bytes) < 0x100 or pe_bytes[:2] != b"MZ":
+        raise ValueError("input is not a valid PE/COFF image (missing MZ header)")
+    if not sbat_csv:
+        raise ValueError("SBAT CSV payload must not be empty")
+
+    buf = bytearray(pe_bytes)
+    pe_off = struct.unpack_from("<I", buf, 0x3C)[0]
+    if pe_off + 24 > len(buf) or buf[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise ValueError("input is missing PE\\0\\0 signature")
+
+    coff = pe_off + 4
+    num_sections = struct.unpack_from("<H", buf, coff + 2)[0]
+    opt_size = struct.unpack_from("<H", buf, coff + 16)[0]
+    opt = coff + 20
+    if opt + 68 > len(buf) or struct.unpack_from("<H", buf, opt)[0] != 0x20B:
+        raise ValueError("only PE32+ (x86_64 UEFI) binaries are supported")
+
+    sec_align = struct.unpack_from("<I", buf, opt + 32)[0]
+    file_align = struct.unpack_from("<I", buf, opt + 36)[0]
+    size_of_image = struct.unpack_from("<I", buf, opt + 56)[0]
+    size_of_headers = struct.unpack_from("<I", buf, opt + 60)[0]
+    if sec_align == 0 or file_align == 0 or (sec_align & (sec_align - 1)) != 0 or (file_align & (file_align - 1)) != 0:
+        raise ValueError("invalid PE section or file alignment")
+
+    sec_table = opt + opt_size
+    for idx in range(num_sections):
+        name = bytes(buf[sec_table + idx * 40 : sec_table + idx * 40 + 8]).rstrip(b"\x00")
+        if name == b".sbat":
+            return bytes(buf)
+
+    new_sec_off = sec_table + num_sections * 40
+    if new_sec_off + 40 > size_of_headers:
+        raise ValueError("PE header lacks 40 bytes of slack to append .sbat section header")
+
+    rem = len(buf) % file_align
+    if rem:
+        buf.extend(b"\x00" * (file_align - rem))
+    raw_ptr = len(buf)
+    virt_size = len(sbat_csv)
+    raw_size = (virt_size + file_align - 1) & ~(file_align - 1)
+    virt_addr = (size_of_image + sec_align - 1) & ~(sec_align - 1)
+    new_image_size = (virt_addr + virt_size + sec_align - 1) & ~(sec_align - 1)
+    buf.extend(sbat_csv.ljust(raw_size, b"\x00"))
+
+    # IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+    struct.pack_into(
+        "<8sIIIIIIHHI",
+        buf,
+        new_sec_off,
+        b".sbat\x00\x00\x00",
+        virt_size,
+        virt_addr,
+        raw_size,
+        raw_ptr,
+        0,
+        0,
+        0,
+        0,
+        0x4000_0040,
+    )
+    struct.pack_into("<H", buf, coff + 2, num_sections + 1)
+    struct.pack_into("<I", buf, opt + 56, new_image_size)
+    struct.pack_into("<I", buf, opt + 64, 0)
+    return bytes(buf)
+
+
+def build_efi_boot_fat_image(
+    out_img: Path,
+    files: dict[str, Path],
+    *,
+    size_mib: int = 4,
+    volume_label: str = "RUSTICEFI",
+) -> Path:
+    """Create a bootable FAT16 El-Torito EFI boot partition image containing `files`."""
+    mformat = _require_tool("mformat")
+    mmd = _require_tool("mmd")
+    mcopy = _require_tool("mcopy")
+    if size_mib < 2 or size_mib > 32:
+        raise ValueError(f"EFI boot FAT image size must be 2..32 MiB, got {size_mib}")
+
+    out_path = Path(out_img).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        out_path.unlink()
+    total_sectors = (size_mib * 1024 * 1024) // 512
+    subprocess.run(
+        [
+            mformat,
+            "-i",
+            str(out_path),
+            "-C",
+            "-T",
+            str(total_sectors),
+            "-N",
+            "0x52555354",
+            "-v",
+            volume_label[:11],
+            "::",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    created_dirs: set[str] = set()
+    for rel_dest, src_path in sorted(files.items()):
+        clean = rel_dest.strip("/")
+        parts = clean.split("/")
+        for depth in range(1, len(parts)):
+            d = "/".join(parts[:depth])
+            if d not in created_dirs:
+                subprocess.run(
+                    [mmd, "-i", str(out_path), f"::/{d}"],
+                    check=True,
+                    capture_output=True,
+                )
+                created_dirs.add(d)
+        subprocess.run(
+            [mcopy, "-o", "-i", str(out_path), str(Path(src_path).resolve()), f"::/{clean}"],
+            check=True,
+            capture_output=True,
+        )
+    return out_path
+
+
+def seal_iso_with_shim_mok(
+    iso_root: Path,
+    keys_dir: Path,
+    *,
+    shim_dir: Path = Path("/usr/lib/shim"),
+    efi_boot_img_rel: str = "boot/limine/efi-boot.img",
+) -> dict:
+    """Seal an ISO-9660 staging tree for real-PC UEFI Secure Boot via Microsoft-signed `shim` + MOK.
+
+    Chain of trust:
+    1. UEFI Firmware (Microsoft UEFI CA 2011/2023) -> `/EFI/BOOT/BOOTX64.EFI` (`shimx64.efi.signed`)
+    2. `shim` (+ `/EFI/BOOT/mmx64.efi` for 1-time enrollment of `/RUSTICOS-MOK.cer`)
+       -> `/EFI/BOOT/grubx64.efi` (SBAT-patched, config-enrolled, MOK-signed Limine)
+    3. Limine -> BLAKE2b-512 sealed `/limine.conf` -> `#<blake2b-512>` `/boot/kernel.elf` & `/live/rootfs.rfs`
+    """
+    iso_resolved = Path(iso_root).resolve()
+    kdir = Path(keys_dir).resolve()
+    key_path = kdir / "db.key"
+    cert_path = kdir / "db.crt"
+    der_path = kdir / "db.der"
+    for req in (key_path, cert_path, der_path):
+        if not req.is_file():
+            raise FileNotFoundError(
+                f"missing Secure Boot MOK file {req}; generate keys first with:\n"
+                f"  python3 tools/secure_boot.py keygen --out-dir {kdir}"
+            )
+
+    sdir = Path(shim_dir).resolve()
+    shim_src = sdir / "shimx64.efi.signed"
+    if not shim_src.is_file():
+        shim_src = sdir / "shimx64.efi.dualsigned"
+    mm_src = sdir / "mmx64.efi"
+    if not shim_src.is_file() or not mm_src.is_file():
+        raise FileNotFoundError(
+            f"Microsoft-signed shim (`shimx64.efi.signed`) and `mmx64.efi` not found in {sdir}; "
+            "install `shim-signed` or pass `--shim-dir`"
+        )
+
+    raw_limine = iso_resolved / "EFI/BOOT/BOOTX64.EFI"
+    if not raw_limine.is_file():
+        raise FileNotFoundError(f"Limine BOOTX64.EFI missing from ISO staging tree: {raw_limine}")
+
+    # Inject `.sbat` required by shim 15.7+, place as `grubx64.efi`, seal `limine.conf`, enroll & sign.
+    grub_path = iso_resolved / "EFI/BOOT/grubx64.efi"
+    grub_path.write_bytes(append_sbat_pe32plus(raw_limine.read_bytes()))
+    seal_info = seal_and_sign_esp(
+        key_path,
+        cert_path,
+        iso_resolved,
+        conf_rel_path="limine.conf",
+        efi_rel_paths=("EFI/BOOT/grubx64.efi",),
+    )
+
+    # Install Microsoft-signed shim as BOOTX64.EFI, MokManager, and public MOK certificate (.cer).
+    shutil.copyfile(shim_src, raw_limine)
+    shutil.copyfile(mm_src, iso_resolved / "EFI/BOOT/mmx64.efi")
+    mok_cer = iso_resolved / "RUSTICOS-MOK.cer"
+    shutil.copyfile(der_path, mok_cer)
+
+    efi_boot_img = iso_resolved / efi_boot_img_rel
+    build_efi_boot_fat_image(
+        efi_boot_img,
+        {
+            "EFI/BOOT/BOOTX64.EFI": raw_limine,
+            "EFI/BOOT/mmx64.efi": iso_resolved / "EFI/BOOT/mmx64.efi",
+            "EFI/BOOT/grubx64.efi": grub_path,
+            "RUSTICOS-MOK.cer": mok_cer,
+        },
+        size_mib=4,
+    )
+
+    return {
+        "mode": "shim-mok",
+        "shim_source": str(shim_src.resolve()),
+        "shim_sha256": sha256_file(raw_limine),
+        "mmx64_sha256": sha256_file(iso_resolved / "EFI/BOOT/mmx64.efi"),
+        "grubx64_limine_sha256": sha256_file(grub_path),
+        "mok_cert": "RUSTICOS-MOK.cer",
+        "mok_cert_sha256": sha256_file(mok_cer),
+        "efi_boot_image": efi_boot_img_rel,
+        "config_blake2b": seal_info["config_blake2b"],
+        "sealed_assets": seal_info["sealed_assets"],
+    }
+
+
 def _build_fat32_esp_image(esp_dir: Path, img_path: Path) -> None:
     mformat = _require_tool("mformat")
     mmd = _require_tool("mmd")

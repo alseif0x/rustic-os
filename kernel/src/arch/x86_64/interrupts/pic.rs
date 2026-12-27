@@ -31,6 +31,24 @@ pub(super) fn mask_timer_for_test() {
     write(0x21, 0xff);
 }
 
+/// Mask a single 8259 PIC IRQ line (`0..=15`) in the master (`0x21`) or slave (`0xA1`) IMR.
+/// Caller executes at ring 0 with IF=0.
+pub(super) fn mask_irq(irq: u8) {
+    if irq < 8 {
+        let mask = read(0x21);
+        write(0x21, mask | (1u8 << irq));
+    } else if irq < 16 {
+        let mask = read(0xa1);
+        write(0xa1, mask | (1u8 << (irq - 8)));
+    }
+}
+
+/// Mask legacy 8259 PIC IRQ0 (PIT timer) once the BSP Local APIC periodic timer owns ticks.
+/// Caller executes at ring 0 with IF=0.
+pub(super) fn mask_timer() {
+    mask_irq(0);
+}
+
 /// False for spurious IRQ7/15. A spurious slave IRQ still requires master EOI.
 pub(super) fn acknowledge(vector: u64) -> bool {
     if vector == 39 || vector == 47 {

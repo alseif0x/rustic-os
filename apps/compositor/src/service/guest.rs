@@ -541,15 +541,23 @@ fn send_reply(
 /// Bootstrap arguments:
 /// - `client_ep`: IPC endpoint connected to `rbus-broker`
 /// - `expected_pid`: kernel PID of `rbus-broker` (`0` disables sender pinning)
-/// - `packed_driver_eps`: low 32 bits = optional private IPC endpoint connected to input driver
-///   (`0` if absent); high 32 bits = optional private IPC endpoint connected to `virtio-gpu-drv`
-///   (`0` to use UEFI GOP / headless)
+/// - `packed_driver_eps`: up to 3 concurrent 16-bit input driver endpoints + 1 GPU endpoint:
+///   - bits `0..16`: optional input driver endpoint 0 (`0` if absent)
+///   - bits `16..32`: optional input driver endpoint 1 (`0` if absent)
+///   - bits `32..48`: optional `virtio-gpu-drv` endpoint (`0` to use UEFI GOP / headless)
+///   - bits `48..64`: optional input driver endpoint 2 (`0` if absent)
 pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
-    let input_ep = packed_driver_eps & 0xFFFF_FFFF;
-    let gpu_ep = packed_driver_eps >> 32;
+    let input_eps = [
+        packed_driver_eps & 0xFFFF,
+        (packed_driver_eps >> 16) & 0xFFFF,
+        (packed_driver_eps >> 48) & 0xFFFF,
+    ];
+    let gpu_ep = (packed_driver_eps >> 32) & 0xFFFF;
     if client_ep == 0 {
-        if input_ep != 0 {
-            let _ = Endpoint::from_bootstrap(input_ep).close();
+        for ep in input_eps {
+            if ep != 0 {
+                let _ = Endpoint::from_bootstrap(ep).close();
+            }
         }
         if gpu_ep != 0 {
             let _ = Endpoint::from_bootstrap(gpu_ep).close();
@@ -580,30 +588,36 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
     };
 
     let mut service = CompositorService::new(width, height, sink);
-    let mut input_client = if input_ep != 0 {
-        let mut drv = InputClient::new(Endpoint::from_bootstrap(input_ep));
+    let mut input_clients: Vec<InputClient> = Vec::with_capacity(input_eps.len());
+    let mut total_dev_count: u64 = 0;
+    for ep in input_eps {
+        if ep == 0 {
+            continue;
+        }
+        let mut drv = InputClient::new(Endpoint::from_bootstrap(ep));
         if let Some(dev_count) = drv.info() {
-            service.set_input_devices(dev_count);
-            Some(drv)
+            total_dev_count = total_dev_count.saturating_add(dev_count);
+            input_clients.push(drv);
         } else {
             let _ = drv.endpoint.close();
-            None
         }
-    } else {
-        None
-    };
+    }
+    if !input_clients.is_empty() {
+        service.set_input_devices(total_dev_count);
+    }
     let mut vmo_state: Option<AttachedVmo> = None;
     let mut pending_input_blit = false;
     let mut last_blit_tick = sdk_runtime::clock();
     let mut last_anim_tick = last_blit_tick;
 
     loop {
-        let mut input_dead = false;
         let mut got_input = false;
         let mut discrete_input = false;
-        if let Some(ref mut input) = input_client {
+        let mut idx = 0usize;
+        while idx < input_clients.len() {
+            let mut input_dead = false;
             for _ in 0..8 {
-                match input.poll() {
+                match input_clients[idx].poll() {
                     Ok((0, _)) => break,
                     Ok((count, packed)) => {
                         got_input = true;
@@ -625,6 +639,12 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                         break;
                     }
                 }
+            }
+            if input_dead {
+                let dead = input_clients.remove(idx);
+                let _ = dead.endpoint.close();
+            } else {
+                idx += 1;
             }
         }
         if got_input {
@@ -652,16 +672,13 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         } else {
             last_anim_tick = now_tick;
         }
-        if input_dead && let Some(dead) = input_client.take() {
-            let _ = dead.endpoint.close();
-        }
 
         let msg = match client.receive() {
             Ok(message) => message,
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
                 let wait_ticks = if service.has_active_animations() {
                     ANIM_WAIT_TICKS
-                } else if input_client.is_some() {
+                } else if !input_clients.is_empty() {
                     INPUT_WAIT_TICKS
                 } else {
                     IDLE_WAIT_TICKS
@@ -700,7 +717,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                 }
             }
             Request::Exit => {
-                if let Some(input) = input_client.take() {
+                for input in input_clients.drain(..) {
                     input.shutdown();
                 }
                 service.shutdown_sink();
@@ -718,7 +735,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         }
     }
 
-    if let Some(input) = input_client.take() {
+    for input in input_clients.drain(..) {
         input.shutdown();
     }
     service.shutdown_sink();

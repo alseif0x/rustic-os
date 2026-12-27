@@ -258,7 +258,7 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
-    input_drv_pid: Option<u64>,
+    input_drv_pids: &[u64],
     shared_usb_pid: Option<u64>,
     gpu_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
@@ -267,9 +267,9 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     // Drop supervisor's primary admin `RBusClient` first so `rbus-broker` closes every
     // client endpoint (signaling `mcp-adapter` to send `OP_EXIT` to `virtio-vsock-drv`),
     // sends `OP_EXIT` to `net-srv` (cascading to `virtio-net-drv` & `virtio-rng-drv`),
-    // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` and `GPU_OP_EXIT`
-    // and releasing its GOP framebuffer cleanly), sends `SND_OP_EXIT` to `virtio-snd-drv`,
-    // sends `OP_EXIT` to the dedicated `virtio-vsock-drv` LLM bridge,
+    // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` to all input drivers
+    // and `GPU_OP_EXIT`, releasing its GOP framebuffer cleanly), sends `SND_OP_EXIT` to
+    // `virtio-snd-drv`, sends `OP_EXIT` to the dedicated `virtio-vsock-drv` LLM bridge,
     // drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
     if let Some(RBusStack { rbus_pid, client }) = rbus {
         drop(client);
@@ -278,7 +278,9 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     if let Some(llm_pid) = llm_drv_pid {
         reap_with_grace(llm_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
-    if let Some(snd_pid) = audio_drv_pid {
+    if let Some(snd_pid) = audio_drv_pid
+        && Some(snd_pid) != shared_usb_pid
+    {
         reap_with_grace(snd_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
     if let Some(comp_pid) = compositor_pid {
@@ -287,8 +289,10 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     if let Some(gpu_pid) = gpu_drv_pid {
         reap_with_grace(gpu_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
-    if let Some(inp_pid) = input_drv_pid {
-        reap_with_grace(inp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    for &inp_pid in input_drv_pids {
+        if Some(inp_pid) != shared_usb_pid {
+            reap_with_grace(inp_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        }
     }
     if let Some(McpStack { vsock_pid, mcp_pid }) = mcp {
         reap_with_grace(mcp_pid, VFS_SHUTDOWN_GRACE_TICKS);
@@ -367,6 +371,14 @@ pub(super) fn shutdown_vfs_stack(vfs: Option<VfsStack>, usb_storage: Option<UsbS
         }
         reap_with_grace(usb.pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
+}
+
+pub(super) fn reap_dead_input_drivers(
+    input_drv_pids: &mut Vec<u64>,
+    usb_storage: &Option<UsbStorageHandle>,
+) {
+    let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
+    input_drv_pids.retain(|&pid| Some(pid) == shared_usb_pid || !try_reap(pid));
 }
 
 #[allow(clippy::too_many_arguments)]

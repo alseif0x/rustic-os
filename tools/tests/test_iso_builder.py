@@ -119,6 +119,43 @@ class IsoBuilderTests(unittest.TestCase):
         self.assertIn("ide-cd,drive=cd0,bus=ide.0,bootindex=1", cd_args)
         self.assertIn("apps=install-gui", iso_builder.LIVE_AUTOSTART_CFG)
 
+    def test_wifi_domain_staging_and_dynamic_live_rootfs_sizing(self):
+        import boot
+
+        parser = boot.build_parser()
+        parsed = parser.parse_args(["iso", "--wifi-domain", "/tmp/wifi-bundle"])
+        self.assertEqual(parsed.wifi_domain, "/tmp/wifi-bundle")
+
+        with tempfile.TemporaryDirectory(prefix="rustic-wifi-stage-") as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "bzImage").write_bytes(b"B" * (2 * 1024 * 1024))
+            (bundle / "initramfs.cpio.gz").write_bytes(b"I" * (1 * 1024 * 1024))
+            (bundle / "driver-domain.rpkg").write_text('{"package":"driver-domain"}\n', encoding="utf-8")
+
+            staging = root / "staging"
+            staging.mkdir()
+            staged = iso_builder._stage_wifi_domain_bundle(bundle, staging)
+            self.assertIn("bzImage", staged)
+            self.assertIn("initramfs.cpio.gz", staged)
+            self.assertIn("driver-domain.rpkg", staged)
+            self.assertTrue((staging / "var/pkg/bzImage").is_file())
+            self.assertTrue((staging / "var/pkg/initramfs.cpio.gz").is_file())
+
+            # Small staged tree stays at 16 MiB default; larger payload grows smoothly up to 120 MiB.
+            self.assertEqual(iso_builder._compute_live_rootfs_size_mib(staging), 16)
+            (staging / "var/pkg/bzImage").write_bytes(b"Z" * (24 * 1024 * 1024))
+            sized = iso_builder._compute_live_rootfs_size_mib(staging)
+            self.assertGreaterEqual(sized, 38)
+            self.assertLessEqual(sized, iso_builder.MAX_LIVE_ROOTFS_SIZE_MIB)
+
+            # Missing bzImage must fail fast.
+            empty_bundle = root / "empty"
+            empty_bundle.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                iso_builder._stage_wifi_domain_bundle(empty_bundle, staging)
+
 
 if __name__ == "__main__":
     unittest.main()
