@@ -322,6 +322,131 @@ fn cmd_stop(rest: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> Re
     Ok(())
 }
 
+/// Parsed optional `session=<name>`, `ttl=<ms>`, and `allow_host=<host>:<port>` options
+/// stripped from `agent <elf> [args...]` before forwarding remaining args to the child.
+pub(crate) struct ChildSessionSpec<'a> {
+    pub name: Option<&'a str>,
+    pub ttl_ms: u64,
+    pub allow_hosts: Vec<(&'a str, u16)>,
+    pub fw_policy: Option<&'a str>,
+    pub forwarded: Vec<&'a str>,
+}
+
+pub(crate) fn parse_child_session_args<'a>(
+    args: &'a [String],
+    default_ttl_ms: u64,
+) -> Result<ChildSessionSpec<'a>, String> {
+    let mut spec = ChildSessionSpec {
+        name: None,
+        ttl_ms: default_ttl_ms,
+        allow_hosts: Vec::new(),
+        fw_policy: None,
+        forwarded: Vec::with_capacity(args.len()),
+    };
+    for tok in args {
+        if let Some(pol) = tok.strip_prefix("fw_policy=") {
+            spec.fw_policy = Some(pol);
+        } else if let Some(name) = tok.strip_prefix("session=") {
+            spec.name = Some(name);
+        } else if let Some(raw_ttl) = tok.strip_prefix("ttl=") {
+            spec.ttl_ms = raw_ttl
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("agent: invalid ttl '{raw_ttl}'"))?;
+        } else if let Some(hp) = tok.strip_prefix("allow_host=") {
+            let Some((h, p)) = hp.rsplit_once(':') else {
+                return Err(format!(
+                    "agent: invalid allow_host '{hp}' (expected host:port)"
+                ));
+            };
+            let port = p
+                .parse::<u16>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("agent allow_host: invalid port '{p}'"))?;
+            spec.allow_hosts.push((h, port));
+        } else {
+            spec.forwarded.push(tok.as_str());
+        }
+    }
+    Ok(spec)
+}
+
+/// Opens a finite-TTL `AgentSession` for a freshly spawned dormant Ring-3 child PID,
+/// optionally adding explicit `session:<id>` egress host allow rules before execution starts.
+pub(crate) fn open_child_session(
+    spec: &ChildSessionSpec<'_>,
+    pid: u64,
+    rbus: &mut impl ShellRBus,
+) -> Result<Option<u64>, String> {
+    let Some(name) = spec.name else {
+        return Ok(None);
+    };
+    let resp = rbus
+        .call(&agent_call(
+            "session_open",
+            vec![
+                (String::from("name"), Value::Str(String::from(name))),
+                (String::from("kind"), Value::Str(String::from("custom"))),
+                (String::from("subject_pid"), Value::U64(pid)),
+                (String::from("ttl_ms"), Value::U64(spec.ttl_ms)),
+            ],
+        ))
+        .map_err(|e| format!("agent: session_open failed: {e}"))?;
+    if let Err(err) = resp.status {
+        return Err(format!(
+            "agent: session_open failed: {}",
+            call_error_detail(&resp, err)
+        ));
+    }
+    let sid = resp
+        .payload
+        .get("session_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .ok_or_else(|| String::from("agent: session_open returned invalid session_id"))?;
+    for &(host, port) in &spec.allow_hosts {
+        let fw = rbus
+            .call(&CallRequest {
+                service: String::from("net"),
+                action: String::from("set_app_policy"),
+                resource: String::from("service:net"),
+                args: vec![
+                    (String::from("target"), Value::Str(format!("session:{sid}"))),
+                    (
+                        String::from("policy"),
+                        Value::Str(String::from("allow_host")),
+                    ),
+                    (String::from("host"), Value::Str(String::from(host))),
+                    (String::from("port"), Value::U64(u64::from(port))),
+                ],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            })
+            .map_err(|e| format!("agent: allow_host {host}:{port} failed: {e}"))?;
+        if let Err(err) = fw.status {
+            stop_child_session(Some(sid), rbus);
+            return Err(format!(
+                "agent: allow_host {host}:{port} failed: {}",
+                call_error_detail(&fw, err)
+            ));
+        }
+    }
+    Ok(Some(sid))
+}
+
+/// Stops a child's `AgentSession` cleanly after the foreground process exits.
+pub(crate) fn stop_child_session(session_id: Option<u64>, rbus: &mut impl ShellRBus) {
+    if let Some(sid) = session_id {
+        let _ = rbus.call(&agent_call(
+            "session_stop",
+            vec![(String::from("session_id"), Value::U64(sid))],
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

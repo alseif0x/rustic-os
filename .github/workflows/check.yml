@@ -64,3 +64,26 @@ jobs:
           path: artifacts/boot/
           if-no-files-found: error
           retention-days: 14
+  agents:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none --target wasm32-wasip1
+      - name: Install reference VM tools
+        run: python3 tools/environment.py install
+      - name: Verify live Agent System demo and reboot persistence
+        run: python3 tools/boot.py run --mode agent --timeout 180
+      - name: Verify live Agent System 16-attack redteam suite
+        run: python3 tools/boot.py run --mode agent-redteam --timeout 180
+      - name: Preserve agent evidence and images
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: agent-evidence
+          path: artifacts/boot/
+          if-no-files-found: error
+          retention-days: 14

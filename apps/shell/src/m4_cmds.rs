@@ -1408,16 +1408,8 @@ pub fn cmd_agent(
     };
 
     let elf_path = resolve_path(cwd, elf_raw).map_err(|e| format!("agent: {elf_raw}: {e}"))?;
-    let mut fw_policy_opt: Option<&str> = None;
-    let mut forwarded_args: Vec<&str> = Vec::with_capacity(agent_args.len());
-    for tok in agent_args {
-        if let Some(pol) = tok.strip_prefix("fw_policy=") {
-            fw_policy_opt = Some(pol);
-        } else {
-            forwarded_args.push(tok.as_str());
-        }
-    }
-    let arg_str = forwarded_args.join(" ");
+    let spec = crate::agent_cmds::parse_child_session_args(agent_args, AGENT_GRANT_TTL_TICKS)?;
+    let arg_str = spec.forwarded.join(" ");
     let arg_bytes = (!arg_str.is_empty()).then_some(arg_str.as_bytes());
     let bundle = vfs
         .prepare_exec_vmos(&elf_path, arg_bytes)
@@ -1429,12 +1421,21 @@ pub fn cmd_agent(
         .map_err(|_| format!("agent: supervisor refused to spawn {elf_path}"))?;
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
 
+    let opened_session_id = match crate::agent_cmds::open_child_session(&spec, child_pid, rbus) {
+        Ok(sid) => sid,
+        Err(err) => {
+            let _ = sup.kill_child(child_pid);
+            return Err(err);
+        }
+    };
+
     // 2. Issue explicit scoped ADR-0002 grants BEFORE the child executes its first instruction.
     if let Some(ref ws) = workspace_opt {
         let expires = Some(rbus.clock_ticks().saturating_add(AGENT_GRANT_TTL_TICKS));
         let ws_scope = match ResourceScope::workspace(ws) {
             Ok(scope) => scope,
             Err(e) => {
+                crate::agent_cmds::stop_child_session(opened_session_id, rbus);
                 let _ = sup.kill_child(child_pid);
                 return Err(format!("agent: invalid workspace scope '{ws}': {e}"));
             }
@@ -1463,6 +1464,7 @@ pub fn cmd_agent(
             .grant_issue(&ws_grant)
             .and_then(|_| rbus.grant_issue(&net_grant))
         {
+            crate::agent_cmds::stop_child_session(opened_session_id, rbus);
             let _ = rbus.revoke_subject(subject);
             let _ = sup.kill_child(child_pid);
             return Err(format!("agent: failed to issue scoped grants: {err}"));
@@ -1470,7 +1472,7 @@ pub fn cmd_agent(
     }
 
     // Optional zero-race per-app network egress firewall profile before starting the child.
-    if let Some(pol) = fw_policy_opt {
+    if let Some(pol) = spec.fw_policy {
         let fw_req = CallRequest {
             service: String::from("net"),
             action: String::from("set_app_policy"),
@@ -1486,6 +1488,7 @@ pub fn cmd_agent(
         if let Ok(resp) = rbus.call(&fw_req)
             && resp.status.is_err()
         {
+            crate::agent_cmds::stop_child_session(opened_session_id, rbus);
             let _ = rbus.revoke_subject(subject);
             let _ = sup.kill_child(child_pid);
             return Err(format!("agent: invalid fw_policy '{pol}'"));
@@ -1497,13 +1500,15 @@ pub fn cmd_agent(
     let outcome = match sup.start_wait(child_pid, flags) {
         Ok(outcome) => outcome,
         Err(_) => {
+            crate::agent_cmds::stop_child_session(opened_session_id, rbus);
             let _ = rbus.revoke_subject(subject);
             let _ = sup.kill_child(child_pid);
             return Err(format!("agent: failed to start pid={child_pid}"));
         }
     };
 
-    // 4. Revoke subject grants immediately on completion so zero standing grants linger.
+    // 4. Stop any child session and revoke subject grants immediately on completion.
+    crate::agent_cmds::stop_child_session(opened_session_id, rbus);
     let _ = rbus.revoke_subject(subject);
 
     let line = format!(

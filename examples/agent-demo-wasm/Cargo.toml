@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "agent-demo-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Self-contained wasm32-wasip1 test & sandbox probe for RusticOS Agent System demo and redteam runs"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

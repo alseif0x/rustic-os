@@ -630,20 +630,46 @@ pub fn cmd_keyring(
     match sub {
         "set" => {
             if rest.len() < 3 {
-                return Err(String::from("usage: keyring set <app> <key> <val>"));
+                return Err(String::from(
+                    "usage: keyring set <app> <key> <val> [hosts=<csv>] [header=<fmt>]",
+                ));
             }
             let app = rest[0].clone();
             let key = rest[1].clone();
-            let val = rest[2..].join(" ");
+            let mut value_parts: Vec<&str> = Vec::new();
+            let mut allowed_hosts: Option<String> = None;
+            let mut header_format: Option<String> = None;
+            for tok in &rest[2..] {
+                if let Some(h) = tok.strip_prefix("hosts=") {
+                    allowed_hosts = Some(String::from(h));
+                } else if let Some(hdr) = tok.strip_prefix("header=") {
+                    header_format = Some(String::from(hdr));
+                } else {
+                    value_parts.push(tok.as_str());
+                }
+            }
+            if value_parts.is_empty() {
+                return Err(String::from(
+                    "usage: keyring set <app> <key> <val> [hosts=<csv>] [header=<fmt>]",
+                ));
+            }
+            let val = value_parts.join(" ");
+            let mut call_args = vec![
+                (String::from("app"), Value::Str(app.clone())),
+                (String::from("key"), Value::Str(key.clone())),
+                (String::from("value"), Value::Str(val)),
+            ];
+            if let Some(hosts) = allowed_hosts {
+                call_args.push((String::from("allowed_hosts"), Value::Str(hosts)));
+            }
+            if let Some(header) = header_format {
+                call_args.push((String::from("header_format"), Value::Str(header)));
+            }
             let req = CallRequest {
                 service: String::from("keyring"),
                 action: String::from("set"),
                 resource: String::from("service:keyring"),
-                args: vec![
-                    (String::from("app"), Value::Str(app.clone())),
-                    (String::from("key"), Value::Str(key.clone())),
-                    (String::from("value"), Value::Str(val)),
-                ],
+                args: call_args,
                 expected_version: None,
                 idempotency_key: None,
                 confirmed: false,
@@ -931,5 +957,80 @@ mod tests {
         assert!(bus.ejected);
         let text = core::str::from_utf8(&out).unwrap();
         assert!(text.contains("eject requested path=/mnt/usb"));
+    }
+
+    #[test]
+    fn keyring_set_forwards_host_bound_credential_options() {
+        struct CaptureKeyringBus {
+            last_req: Option<CallRequest>,
+        }
+        impl ShellRBus for CaptureKeyringBus {
+            fn available(&self) -> bool {
+                true
+            }
+            fn mcp_pid(&self) -> u64 {
+                0
+            }
+            fn clock_ticks(&self) -> u64 {
+                10
+            }
+            fn list(&mut self) -> Result<Vec<String>, RBusError> {
+                Ok(Vec::new())
+            }
+            fn describe(&mut self, _: &str) -> Result<ServiceDesc, RBusError> {
+                Err(RBusError::NotFound)
+            }
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                self.last_req = Some(req.clone());
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("count"), Value::U64(1))]),
+                    audit_seq: 1,
+                })
+            }
+            fn grant_issue(&mut self, _: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+                Ok(GrantId(1))
+            }
+            fn grant_revoke(&mut self, _: GrantId) -> Result<(), RBusError> {
+                Ok(())
+            }
+            fn revoke_subject(&mut self, _: SubjectId) -> Result<u64, RBusError> {
+                Ok(0)
+            }
+            fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+                Ok(Vec::new())
+            }
+            fn audit_tail(&mut self, _: usize) -> Result<Vec<AuditEntry>, RBusError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut bus = CaptureKeyringBus { last_req: None };
+        let mut out = Vec::new();
+        cmd_keyring(
+            &[
+                String::from("set"),
+                String::from("credentials"),
+                String::from("openai"),
+                String::from("sk-secret-123"),
+                String::from("hosts=api.openai.com"),
+                String::from("header=Authorization: Bearer <secret>"),
+            ],
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        let req = bus.last_req.unwrap();
+        assert_eq!(req.service, "keyring");
+        assert_eq!(req.action, "set");
+        assert_eq!(
+            req.arg("allowed_hosts").and_then(Value::as_str),
+            Some("api.openai.com")
+        );
+        assert_eq!(
+            req.arg("header_format").and_then(Value::as_str),
+            Some("Authorization: Bearer <secret>")
+        );
     }
 }

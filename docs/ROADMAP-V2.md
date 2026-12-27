@@ -2,8 +2,8 @@
 
 # RusticOS Master Roadmap (`v1.4` → `v2.0`, Milestones `M47`–`M64`)
 
-Status: **Completed (`v1.4` → `v2.0`, Milestones `M47`–`M64`, 2026-12-25)** following the published `v1.3` baseline (`d5f8e20`, `M0`–`M46`). All five releases (`v1.4`, `v1.5`, `v1.6`, `v1.7`, and **`v2.0`**) have passed full local, live `-smp 2` UEFI QEMU + VNC visual QA, 26/26 boot scenarios, 7/7 installer wizard, and 2/2 CI gates.
-Traceability: Extends [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md), preserves [ADR-0002](architecture/ADR-0002-authority-and-delegation.md), [ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md), [ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md), and [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md), and keeps Stage 2 Servo gated by [SERVO-READINESS.md](SERVO-READINESS.md).
+Status: **Completed (`v1.4` → `v2.0`, Milestones `M47`–`M64`, 2026-12-25)** following the published `v1.3` baseline (`d5f8e20`, `M0`–`M46`). Superseded as the active milestone track by **`v3.0`** ([ROADMAP-V3.md](ROADMAP-V3.md)), **`v4.0`/`v5.0`** ([ROADMAP-V4.md](ROADMAP-V4.md)), and the **Agent System** ([ADR-0007](architecture/ADR-0007-agent-system.md), [AGENT-SYSTEM.md](AGENT-SYSTEM.md)). All five `v1.4`–`v2.0` releases passed full local, live `-smp 2` UEFI QEMU + VNC visual QA, 26/26 boot scenarios, 7/7 installer wizard, and CI gates.
+Traceability: Extends [ARCHITECTURE-V2.md](ARCHITECTURE-V2.md), preserves [ADR-0002](architecture/ADR-0002-authority-and-delegation.md), [ADR-0004](architecture/ADR-0004-capability-microkernel-and-smp.md), [ADR-0005](architecture/ADR-0005-vfs-and-rusticfs-cow.md), [ADR-0006](architecture/ADR-0006-rbus-semantic-ui-and-web.md), and [ADR-0007](architecture/ADR-0007-agent-system.md), and keeps Stage 2 Servo gated by [SERVO-READINESS.md](SERVO-READINESS.md).
 
 ## 1. Honest Baseline Audit (`v1.3` @ `d5f8e20`)
 

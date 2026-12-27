@@ -12,7 +12,7 @@ from . import harness_report
 from .image import OUTPUT, build, memory_supported
 from .scenarios import EXPECTED, reached
 
-MODE_FLOOR = {"desktop": 120, "net": 60}
+MODE_FLOOR = {"desktop": 120, "net": 60, "agent": 180, "agent-redteam": 180}
 SMP_CPUS = 2
 
 
@@ -44,6 +44,8 @@ def guest_memory(metadata):
 
 def run(image, timeout, memory=None):
     from . import (
+        agent_redteam_runner,
+        agent_runner,
         block_runner,
         desktop_runner,
         hardware_runner,
@@ -61,6 +63,14 @@ def run(image, timeout, memory=None):
     ):
         raise RuntimeError(f"{metadata['mode']} cannot run the {memory} MiB profile")
     timeout = max(timeout, MODE_FLOOR.get(metadata["mode"], 0))
+    if metadata["mode"] == "agent":
+        return agent_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
+    if metadata["mode"] == "agent-redteam":
+        return agent_redteam_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
     if metadata["mode"] == "desktop":
         return desktop_runner.run(
             image, timeout, classify=classify, guest_memory=guest_memory, memory=memory

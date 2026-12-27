@@ -166,9 +166,10 @@ def package(kernel, mode, build_id, provenance):
                 with bundle.extractfile(member) as source:
                     (stage / destination).write_bytes(source.read())
         shutil.copyfile(kernel, stage / "kernel.elf")
+        cmdline_mode = "desktop" if mode in ("agent", "agent-redteam") else mode
         (stage / "limine.conf").write_text(
             "timeout: 0\nserial: yes\n/RusticOS\n    protocol: limine\n"
-            f"    path: boot():/kernel.elf\n    cmdline: mode={mode}\n"
+            f"    path: boot():/kernel.elf\n    cmdline: mode={cmdline_mode}\n"
         )
         for name in (
             "limine-rust-MIT.txt",

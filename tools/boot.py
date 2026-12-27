@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build and test the RusticOS UEFI image from the repository root."""
 import argparse
-from boot_support import gui_launcher, iso_builder, vm_installer
+from boot_support import agent_demo, gui_launcher, iso_builder, vm_installer
 from boot_support.image import DEFAULT_MEMORY_MIB, MAX_MEMORY_MIB, build, memory_supported
 from boot_support.runner import run, suite
 from boot_support.scenarios import MODES
@@ -17,12 +17,25 @@ def build_parser():
             "run",
             "test",
             "gui",
+            "demo",
             "iso",
             "release",
             "vm-install",
             "vm-boot",
             "vm-live",
         ],
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        choices=["agents"],
+        default=None,
+        help="optional target for `demo` action (e.g. `boot.py demo agents [--scripted]`)",
+    )
+    parser.add_argument(
+        "--scripted",
+        action="store_true",
+        help="run the full offline 11-step scripted Agent System demo in QEMU (`demo agents --scripted`)",
     )
     parser.add_argument("--mode", choices=MODES, default="ok")
     parser.add_argument(
@@ -137,13 +150,13 @@ def build_parser():
 if __name__ == "__main__":
     parser = build_parser()
     args = parser.parse_args()
-    if not 1 <= args.timeout <= 120:
-        parser.error("timeout must be between 1 and 120 seconds")
-    if args.action in ("gui", "vm-boot", "vm-live") and not 5900 <= args.vnc_port <= 65535:
+    if not 1 <= args.timeout <= 300:
+        parser.error("timeout must be between 1 and 300 seconds")
+    if args.action in ("gui", "demo", "vm-boot", "vm-live") and not 5900 <= args.vnc_port <= 65535:
         parser.error("--vnc-port must be between 5900 and 65535")
     effective_mode = (
         "desktop"
-        if args.action in ("gui", "iso", "release", "vm-install", "vm-boot", "vm-live")
+        if args.action in ("gui", "demo", "iso", "release", "vm-install", "vm-boot", "vm-live")
         and args.mode == "ok"
         else args.mode
     )
@@ -179,6 +192,27 @@ if __name__ == "__main__":
                 llm_url=args.llm_url,
                 agents=args.agents,
                 mcp_socket=args.mcp_socket,
+            )
+        )
+    elif args.action == "demo":
+        if args.target not in (None, "agents"):
+            parser.error(f"unsupported demo target: {args.target!r} (expected 'agents')")
+        if args.scripted:
+            raise SystemExit(
+                agent_demo.run_scripted_demo(
+                    timeout=args.timeout if args.timeout != 30 else 180.0,
+                    memory=args.memory,
+                )
+            )
+        raise SystemExit(
+            agent_demo.run_interactive_demo(
+                display=args.display,
+                vnc_port=args.vnc_port,
+                memory=args.memory,
+                disk=args.disk,
+                mcp_socket=args.mcp_socket,
+                public_web=args.public_web,
+                llm_url=args.llm_url,
             )
         )
     elif args.action == "iso":

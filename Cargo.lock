@@ -407,6 +407,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-redteam-probe"
+version = "5.0.0"
+dependencies = [
+ "rustic-rbus",
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-rtl8169-drv"
 version = "5.0.0"
 dependencies = [
