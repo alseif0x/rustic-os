@@ -50,6 +50,7 @@ pub(crate) fn ensure_branch_parent_dirs<F: BrokerFs>(fs: &mut F, branch_vfs_path
 pub(crate) struct OpenMissionSpec {
     pub(crate) name: String,
     pub(crate) owner: SubjectId,
+    pub(crate) session_id: Option<u64>,
     pub(crate) scope: String,
     pub(crate) max_steps: u64,
     pub(crate) expires_tick: Option<u64>,
@@ -106,6 +107,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let branch_id = branch_info.id;
         let id = self.missions.alloc_id();
 
+        // Refuse opening a mission for a subject whose agent session is stopping.
+        if self.agent_sessions.is_subject_stopping(spec.owner) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Revoked,
+                "agent_session_stopping",
+            ));
+        }
+
+        // If the target subject belongs to an active AgentSession, bind session_id and
+        // enforce mandatory finite TTL capped at session.expires_tick on mission & grants.
+        let active_session = self.agent_sessions.active_for_subject(spec.owner).cloned();
+        let bound_session_id = spec
+            .session_id
+            .or_else(|| active_session.as_ref().map(|s| s.id));
+        let effective_expires_tick = match (&active_session, spec.expires_tick) {
+            (Some(sess), None) => Some(sess.expires_tick),
+            (Some(sess), Some(exp)) => Some(exp.min(sess.expires_tick)),
+            (None, exp) => exp,
+        };
+
         let mut grant_ids = Vec::new();
         if spec.mint_grants {
             let mut ws_actions = ActionMask::READ | ActionMask::SNAPSHOT;
@@ -120,7 +141,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     AutonomyMode::Delegated,
                     ConfirmationPolicy::None,
                     tick,
-                    spec.expires_tick,
+                    effective_expires_tick,
                     None,
                 ));
             }
@@ -132,7 +153,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     AutonomyMode::Delegated,
                     ConfirmationPolicy::None,
                     tick,
-                    spec.expires_tick,
+                    effective_expires_tick,
                     None,
                 ));
             }
@@ -164,8 +185,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             name,
             scope: scope.clone(),
             owner: spec.owner,
+            session_id: bound_session_id,
             created_tick: tick,
-            expires_tick: spec.expires_tick,
+            expires_tick: effective_expires_tick,
             max_steps: spec.max_steps,
             egress_policy: spec.egress_policy,
             egress_applied,
@@ -217,6 +239,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Err(ExecFailure::from_err(err));
         }
 
+        if let Some(sid) = bound_session_id {
+            let _ = self.agent_sessions.set_active_mission(sid, Some(record.id));
+        }
+
         Ok(record)
     }
 
@@ -238,7 +264,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
     }
 
-    fn revoke_mission_authority(&mut self, mission: &MissionRecord, tick: u64) -> u64 {
+    pub(crate) fn revoke_mission_authority(&mut self, mission: &MissionRecord, tick: u64) -> u64 {
         let mut revoked = 0u64;
         for &gid in &mission.grant_ids {
             if self.revoke_grant(gid, tick).is_ok() {
@@ -258,16 +284,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         caller: CallerContext,
         req: &CallRequest,
     ) -> Result<MissionRecord, ExecFailure> {
+        let caller_sid = self.active_agent_session_id(caller.subject);
         let m = self
             .missions
-            .resolve_request_target(req, caller.subject, caller.is_admin)
+            .resolve_request_target_for_session(req, caller.subject, caller_sid, caller.is_admin)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "mission_not_found"))?;
-        if !caller.is_admin && m.owner() != caller.subject {
-            return Err(ExecFailure::with_detail(
-                RBusError::Denied,
-                "mission_subject_mismatch",
-            ));
-        }
+        self.check_mission_ownership(caller, m)?;
         Ok(m.clone())
     }
 
@@ -353,10 +375,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map(sanitize_mission_comment)
             .unwrap_or_default();
 
+        let target_session_id = self.active_agent_session_id(target_subject);
         let rec = self.open_persistent_mission(
             OpenMissionSpec {
                 name: String::from(raw_name),
                 owner: target_subject,
+                session_id: target_session_id,
                 scope: scope.clone(),
                 max_steps,
                 expires_tick,
@@ -398,6 +422,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Value::Str(display_branch.clone()),
             ),
             (String::from("subject_pid"), Value::U64(rec.owner_pid)),
+            (
+                String::from("session_id"),
+                rec.session_id.map_or(Value::Null, Value::U64),
+            ),
             (String::from("scope"), Value::Str(rec.scope.clone())),
             (String::from("state"), Value::Str(String::from("open"))),
             (String::from("max_steps"), Value::U64(rec.max_steps)),
@@ -456,7 +484,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .missions
             .all()
             .iter()
-            .filter(|m| caller.is_admin || m.owner() == caller.subject)
+            .filter(|m| self.caller_owns_mission(caller, m))
             .cloned()
             .collect();
         let mut items = Vec::with_capacity(visible.len());
@@ -527,8 +555,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Ok((None, payload, norm));
         }
 
+        let caller_sid = self.active_agent_session_id(caller.subject);
         self.missions
-            .check_step_budget(mission.id, caller.subject, caller.is_admin, tick)
+            .check_step_budget(
+                mission.id,
+                caller.subject,
+                caller_sid,
+                caller.is_admin,
+                tick,
+            )
             .map_err(|(err, detail)| ExecFailure::with_detail(err, detail))?;
 
         let summary = match op {
@@ -747,6 +782,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     m.mark_merged(Some(digest.clone()), tick)
                         .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
                 }
+                self.clear_session_active_mission(mission.session_id, mission.id);
                 self.persist_mission_record(mission.id)?;
 
                 let display_branch = mission.display_branch();
@@ -1011,6 +1047,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             m.discard(tick)
                 .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
         }
+        self.clear_session_active_mission(mission.session_id, mission.id);
         self.persist_mission_record(mission.id)?;
         let display_branch = mission.display_branch();
         self.workflows.push_event(
@@ -1052,6 +1089,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             m.suspend(comment, tick)
                 .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
         }
+        self.clear_session_active_mission(mission.session_id, mission.id);
         self.persist_mission_record(mission.id)?;
         let display_branch = mission.display_branch();
         let payload = Value::Map(vec![
@@ -1105,9 +1143,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .and_then(Value::as_u64)
             .filter(|&pid| pid > 0)
             .map(|pid| SubjectId::new(BOOT_GEN, pid));
+        let effective_owner = new_owner.unwrap_or_else(|| mission.owner());
+        let new_session_id = self.active_agent_session_id(effective_owner);
         if let Some(m) = self.missions.get_mut(mission.id) {
             m.resume(new_owner, tick)
                 .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
+            m.session_id = new_session_id;
+        }
+        if let Some(sid) = new_session_id {
+            let _ = self
+                .agent_sessions
+                .set_active_mission(sid, Some(mission.id));
         }
         self.persist_mission_record(mission.id)?;
         let display_branch = mission.display_branch();
@@ -1197,6 +1243,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     }
                 }
             }
+        }
+    }
+
+    fn clear_session_active_mission(&mut self, session_id: Option<u64>, mission_id: MissionId) {
+        if let Some(sid) = session_id
+            && let Some(sess) = self.agent_sessions.get_mut(sid)
+            && sess.active_mission_id == Some(mission_id)
+        {
+            sess.active_mission_id = None;
         }
     }
 

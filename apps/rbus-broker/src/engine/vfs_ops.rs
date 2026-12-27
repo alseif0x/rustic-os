@@ -42,12 +42,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             let m = self.missions.get(mid).ok_or_else(|| {
                 ExecFailure::with_detail(RBusError::NotFound, "mission_not_found")
             })?;
-            if !caller.is_admin && m.owner() != caller.subject {
-                return Err(ExecFailure::with_detail(
-                    RBusError::Denied,
-                    "mission_subject_mismatch",
-                ));
-            }
+            self.check_mission_ownership(caller, m)?;
             if mutating {
                 if !matches!(m.state, MissionState::Open) {
                     return Err(ExecFailure::with_detail(
@@ -71,12 +66,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             if let Some(branch_id) = parse_branch_id_from_vfs_path(&norm) {
                 match self.missions.find_by_branch_id(branch_id) {
                     Some(m) => {
-                        if !caller.is_admin && m.owner() != caller.subject {
-                            return Err(ExecFailure::with_detail(
-                                RBusError::Denied,
-                                "mission_subject_mismatch",
-                            ));
-                        }
+                        self.check_mission_ownership(caller, m)?;
                         if mutating {
                             if !matches!(m.state, MissionState::Open) {
                                 return Err(ExecFailure::with_detail(

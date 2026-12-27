@@ -174,9 +174,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             if matches!(rule.action, TriggerAction::StageSummary)
                 && let Some(branch_name) = rule.target_branch
             {
+                let owner_sid = self.active_agent_session_id(owner);
                 let target = if let Some(m) = self.missions.find_open_by_name_and_scope(
                     &branch_name,
                     owner,
+                    owner_sid,
                     &rule.path_prefix,
                 ) {
                     Some((m.id, m.branch_id))
@@ -185,6 +187,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         OpenMissionSpec {
                             name: branch_name.clone(),
                             owner,
+                            session_id: owner_sid,
                             scope: rule.path_prefix.clone(),
                             max_steps: MAX_MISSION_STEPS,
                             expires_tick: None,
@@ -543,17 +546,21 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
         let steps = parse_request_plan_steps(req, max_steps)?;
 
-        // Reuse an open persistent mission for `(branch_name, caller, scope)` or open a fresh one.
-        let (mission_id, branch_id) = if let Some(m) =
-            self.missions
-                .find_open_by_name_and_scope(branch_name, caller.subject, &scope)
-        {
+        // Reuse an open persistent mission for `(branch_name, caller, session, scope)` or open a fresh one.
+        let caller_sid = self.active_agent_session_id(caller.subject);
+        let (mission_id, branch_id) = if let Some(m) = self.missions.find_open_by_name_and_scope(
+            branch_name,
+            caller.subject,
+            caller_sid,
+            &scope,
+        ) {
             (m.id, m.branch_id)
         } else {
             let rec = self.open_persistent_mission(
                 OpenMissionSpec {
                     name: String::from(branch_name),
                     owner: caller.subject,
+                    session_id: caller_sid,
                     scope: scope.clone(),
                     max_steps: MAX_MISSION_STEPS,
                     expires_tick: None,

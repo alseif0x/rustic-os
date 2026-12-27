@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` persistent mission state machine, quotas, atomic `/var/agents/missions`
-//! metadata store, boot/rollback reconciliation, and side-by-side visual diff helpers.
+//! metadata store, boot/rollback reconciliation, side-by-side visual diff helpers, and
+//! agent session identity, mandatory TTL, `/etc/agents/policy`, and staged stop primitives.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -10,7 +11,10 @@ extern crate alloc;
 pub mod diff;
 pub mod limits;
 pub mod mission;
+pub mod policy;
 pub mod reconcile;
+pub mod session;
+pub mod stop;
 pub mod store;
 
 pub use diff::{
@@ -28,10 +32,22 @@ pub use mission::{
     mission_branch_root, mission_vfs_path, path_within_scope, sanitize_mission_comment,
     sanitize_mission_name, validate_mission_scope,
 };
+pub use policy::{
+    AGENT_POLICY_FORMAT, AGENT_POLICY_PATH, AgentPolicy, MAX_POLICY_BYTES, MAX_POLICY_RULES,
+    PolicyError, PolicyRule, PolicyScope, format_action_mask, parse_policy, parse_policy_bytes,
+    render_policy,
+};
 pub use reconcile::{
     MismatchKind, MissionMismatch, OrphanBranch, ReconcileReport, ReconcileTrigger,
     reconcile_missions,
 };
+pub use session::{
+    AgentKind, AgentSession, AgentSessionId, AgentSessionState, DEFAULT_AGENT_SESSION_TTL_MS,
+    MAX_ACTIVE_AGENT_SESSIONS, MAX_AGENT_NAME_LEN, MAX_AGENT_TTL, MAX_PAIRING_CODE_LEN,
+    MAX_RETAINED_AGENT_SESSIONS, NewSessionParams, PairingInfo, SessionError, SessionTable,
+    validate_agent_grant_ttl, validate_agent_name, validate_agent_ttl,
+};
+pub use stop::{StagedStop, StopStage};
 pub use store::{
     LoadReport, MISSION_FORMAT_VERSION, MissionStoreFs, StoreError, load_all_missions, meta_path,
     parse_meta_filename, parse_mission, save_mission, serialize_mission, tmp_meta_path,

@@ -109,6 +109,50 @@ impl<F: BrokerFs> BrokerEngine<F> {
             });
         }
 
+        if !caller.is_admin && self.agent_sessions.is_subject_stopping(caller.subject) {
+            return Err(self.refuse_call(
+                caller,
+                req,
+                &base_label,
+                ExecFailure::with_detail(RBusError::Revoked, "agent_session_stopping"),
+                tick,
+            ));
+        }
+        if !caller.is_admin
+            && req.service == "agent"
+            && matches!(
+                req.action.as_str(),
+                "session_info" | "session_list" | "session_stop"
+            )
+            && let Some(active_sid) = self.active_agent_session_id(caller.subject)
+        {
+            if let Some(req_sid) = req
+                .arg("session_id")
+                .and_then(Value::as_u64)
+                .filter(|&id| id > 0)
+                && req_sid != active_sid
+            {
+                return Err(self.refuse_call(
+                    caller,
+                    req,
+                    &base_label,
+                    denied("agent_session_mismatch"),
+                    tick,
+                ));
+            }
+            let idempotent_replay = req
+                .idempotency_key
+                .zip(call_hash)
+                .and_then(|(key, hash)| self.lookup_idempotency(caller.subject, key, hash));
+            return Ok(CallAuthorization {
+                grant_id: None,
+                consumed_approval_id: None,
+                idempotent_replay,
+                resource_label: base_label,
+                raw_path,
+            });
+        }
+
         let subject = caller.subject;
         let base = CallRequirements {
             label: base_label.clone(),
@@ -499,12 +543,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 };
                 let steps = parse_request_plan_steps(req, max_steps)?;
                 let reqs = plan_snap_requirements(&steps, base.also_read(raw_path))?;
-                if let Some(m) = self.missions.find_by_name(name, None)
+                let caller_sid = self.active_agent_session_id(caller.subject);
+                if let Some(m) =
+                    self.missions
+                        .find_by_name_for_session(name, caller.subject, caller_sid)
                     && matches!(m.state, MissionState::Open)
                 {
-                    if m.owner() != caller.subject {
-                        return Err(denied("mission_subject_mismatch"));
-                    }
+                    self.check_mission_ownership(caller, m)?;
                     return Ok(reqs.also_read(&m.scope));
                 }
                 Ok(reqs)
@@ -536,9 +581,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let Some(mission) = mission else {
             return Err(denied("mission_not_found"));
         };
-        if mission.owner() != caller.subject {
-            return Err(denied("mission_subject_mismatch"));
-        }
+        self.check_mission_ownership(caller, mission)?;
         let svc_act = if mutating {
             ActionMask::SNAPSHOT
         } else {
@@ -569,15 +612,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
         base: CallRequirements,
     ) -> Result<CallRequirements, ExecFailure> {
-        let Some(mission) = self
-            .missions
-            .resolve_request_target(req, caller.subject, true)
-        else {
+        let caller_sid = self.active_agent_session_id(caller.subject);
+        let Some(mission) = self.missions.resolve_request_target_for_session(
+            req,
+            caller.subject,
+            caller_sid,
+            false,
+        ) else {
             return Ok(base);
         };
-        if mission.owner() != caller.subject {
-            return Err(denied("mission_subject_mismatch"));
-        }
+        self.check_mission_ownership(caller, mission)?;
         let mut label = format!("mission/{}@{}", mission.id, mission.scope);
         if req.action == "step" {
             let op = require_str_arg(req, "op")?;
@@ -830,7 +874,7 @@ fn resolve_scope(
             }
         },
         svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "llm" | "ai" | "keyring"
-        | "session" | "sys" | "ssh") => Ok((
+        | "session" | "sys" | "ssh" | "agent") => Ok((
             ResourceScope::Service(String::from(svc)),
             format!("service:{svc}"),
             String::new(),

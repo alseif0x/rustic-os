@@ -125,6 +125,14 @@ pub fn serialize_mission(record: &MissionRecord) -> String {
     let _ = writeln!(out, "scope={}", escape_value(&record.scope));
     let _ = writeln!(out, "owner_boot_gen={}", record.owner_boot_gen);
     let _ = writeln!(out, "owner_pid={}", record.owner_pid);
+    match record.session_id {
+        Some(sid) => {
+            let _ = writeln!(out, "session_id={sid}");
+        }
+        None => {
+            let _ = writeln!(out, "session_id=none");
+        }
+    }
     let _ = writeln!(out, "state={}", record.state.as_str());
     let _ = writeln!(out, "frozen_branch_generation={frozen_gen}");
     let _ = writeln!(out, "undo_available={undo_avail}");
@@ -176,6 +184,7 @@ pub fn parse_mission(raw: &str) -> Result<MissionRecord, StoreError> {
     let mut scope: Option<String> = None;
     let mut owner_boot_gen: Option<u64> = None;
     let mut owner_pid: Option<u64> = None;
+    let mut session_id: Option<u64> = None;
     let mut state_str: Option<String> = None;
     let mut frozen_gen: u64 = 0;
     let mut undo_available = false;
@@ -232,6 +241,17 @@ pub fn parse_mission(raw: &str) -> Result<MissionRecord, StoreError> {
             }
             "owner_pid" => {
                 owner_pid = Some(val.parse::<u64>().map_err(|_| StoreError::InvalidField)?);
+            }
+            "session_id" => {
+                session_id = if val == "none" || val.is_empty() {
+                    None
+                } else {
+                    let parsed = val.parse::<u64>().map_err(|_| StoreError::InvalidField)?;
+                    if parsed == 0 {
+                        return Err(StoreError::InvalidField);
+                    }
+                    Some(parsed)
+                };
             }
             "state" => state_str = Some(String::from(val)),
             "frozen_branch_generation" => {
@@ -346,6 +366,7 @@ pub fn parse_mission(raw: &str) -> Result<MissionRecord, StoreError> {
         scope,
         owner_boot_gen,
         owner_pid,
+        session_id,
         state,
         created_tick,
         updated_tick,
@@ -507,6 +528,7 @@ mod tests {
             name: String::from("Patch net\\tls = v1.3"),
             scope: String::from("/work/net"),
             owner: SubjectId::new(1, 55),
+            session_id: Some(7),
             created_tick: 100,
             expires_tick: Some(9000),
             max_steps: 24,
@@ -532,6 +554,7 @@ mod tests {
         assert_eq!(parsed.name, rec.name);
         assert_eq!(parsed.scope, "/work/net");
         assert_eq!(parsed.owner(), SubjectId::new(1, 55));
+        assert_eq!(parsed.session_id, Some(7));
         assert_eq!(
             parsed.state,
             MissionState::Submitted {
@@ -564,6 +587,7 @@ mod tests {
             name: String::from("Docs"),
             scope: String::from("/work"),
             owner: SubjectId::new(1, 7),
+            session_id: None,
             created_tick: 10,
             expires_tick: None,
             max_steps: 16,
@@ -592,5 +616,36 @@ mod tests {
         assert_eq!(loaded.parse_errors[0].0, meta_path(99));
         // Corrupt file must remain untouched on disk for operator inspection.
         assert!(store.files.contains_key(&meta_path(99)));
+    }
+
+    #[test]
+    fn legacy_meta_without_session_id_parses_backward_compatibly_as_none() {
+        let legacy = "\
+format=rustic-mission-v1
+id=12
+branch_id=34
+name=Legacy Mission
+scope=/work/legacy
+owner_boot_gen=1
+owner_pid=9
+state=open
+frozen_branch_generation=0
+undo_available=0
+created_tick=10
+updated_tick=20
+expires_tick=none
+max_steps=16
+steps_used=2
+review_digest=none
+comment=
+reconcile_status=ok
+reconcile_note=
+egress_policy=deny
+egress_host=
+egress_port=0
+";
+        let parsed = parse_mission(legacy).unwrap();
+        assert_eq!(parsed.id, 12);
+        assert_eq!(parsed.session_id, None);
     }
 }

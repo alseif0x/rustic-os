@@ -63,7 +63,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     /// Ends everything bound to `subject` once its last `RBus` connection is gone.
     pub fn client_disconnected(&mut self, subject: SubjectId) {
+        let tick = self.last_tick;
         self.admin_pids.remove(&subject.pid);
+        self.end_agent_session_on_disconnect(subject, tick);
         self.end_unfinished_work_of(subject);
         self.js.client_gone(subject.pid);
         self.pty.client_gone(subject.pid);

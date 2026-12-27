@@ -49,12 +49,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
         grants: &[GrantId],
         tick: u64,
     ) -> Option<usize> {
+        let caller_session_id = self.active_agent_session_id(subject);
         let mut approved = self
             .approvals
             .iter()
             .enumerate()
             .filter(|(_, rec)| rec.state == ApprovalState::Approved && rec.is_live(tick))
-            .filter(|(_, rec)| rec.subject == subject && rec.resource == label)
+            .filter(|(_, rec)| {
+                rec.subject == subject
+                    && rec.session_id == caller_session_id
+                    && rec.resource == label
+            })
             .filter(|(_, rec)| rec.grants == grants)
             .peekable();
         approved.peek()?;
@@ -83,10 +88,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "label_too_long_to_approve",
             ));
         }
+        let caller_session = self.agent_sessions.active_for_subject(subject);
+        let caller_session_id = caller_session.map(|s| s.id);
+        let session_expires_cap = caller_session.map(|s| s.expires_tick);
         let mut live_subject: Vec<&mut ApprovalRecord> = self
             .approvals
             .iter_mut()
-            .filter(|rec| rec.subject == subject && rec.is_live(tick))
+            .filter(|rec| {
+                rec.subject == subject && rec.session_id == caller_session_id && rec.is_live(tick)
+            })
             .collect();
         if let Some(existing) = live_subject.iter_mut().find(|rec| {
             rec.state == ApprovalState::Pending && rec.resource == label && rec.call == call
@@ -111,9 +121,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let id = self.next_approval_id;
         self.next_approval_id = self.next_approval_id.saturating_add(1);
+        let default_exp = tick.saturating_add(DEFAULT_APPROVAL_TTL_TICKS);
+        let expires_tick = session_expires_cap.map_or(default_exp, |cap| default_exp.min(cap));
         self.approvals.push(ApprovalRecord {
             id,
             subject,
+            session_id: caller_session_id,
             service: req.service.clone(),
             action: req.action.clone(),
             resource: String::from(label),
@@ -121,13 +134,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             grants,
             state: ApprovalState::Pending,
             created_tick: tick,
-            expires_tick: tick.saturating_add(DEFAULT_APPROVAL_TTL_TICKS),
+            expires_tick,
         });
         Ok(id)
     }
 
     /// Closes the unfinished tickets that `ended` selects.
-    pub(super) fn close_approvals(&mut self, ended: impl Fn(&ApprovalRecord) -> bool) {
+    pub(crate) fn close_approvals(&mut self, ended: impl Fn(&ApprovalRecord) -> bool) {
         for rec in &mut self.approvals {
             if matches!(rec.state, ApprovalState::Pending | ApprovalState::Approved) && ended(rec) {
                 rec.finish(ApprovalState::Closed);
@@ -158,6 +171,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Value::Map(vec![
                     (String::from("id"), Value::U64(rec.id)),
                     (String::from("pid"), Value::U64(rec.subject.pid)),
+                    (
+                        String::from("session_id"),
+                        rec.session_id.map_or(Value::Null, Value::U64),
+                    ),
                     (String::from("service"), Value::Str(rec.service.clone())),
                     (String::from("action"), Value::Str(rec.action.clone())),
                     (String::from("resource"), Value::Str(rec.resource.clone())),
@@ -185,17 +202,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
             Some(Value::U64(v)) if *v > 0 => *v,
             _ => return Err(ExecFailure::simple(RBusError::Invalid, "missing_id")),
         };
-        let Some(rec) = self.approvals.iter_mut().find(|r| r.id == id) else {
-            return Err(ExecFailure::simple(
-                RBusError::NotFound,
-                "approval_not_found",
-            ));
-        };
+        let rec_idx = self
+            .approvals
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| ExecFailure::simple(RBusError::NotFound, "approval_not_found"))?;
         if approve {
+            let session_inactive = self.approvals[rec_idx]
+                .session_id
+                .is_some_and(|sid| self.agent_sessions.get(sid).is_none_or(|s| !s.is_active()));
+            let rec = &mut self.approvals[rec_idx];
             if rec.state != ApprovalState::Pending {
                 return Err(ExecFailure::simple(
                     RBusError::Invalid,
                     "approval_not_pending",
+                ));
+            }
+            if session_inactive {
+                rec.finish(ApprovalState::Closed);
+                return Err(ExecFailure::simple(
+                    RBusError::Revoked,
+                    "agent_session_inactive",
                 ));
             }
             if tick >= rec.expires_tick {
@@ -203,6 +230,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             rec.state = ApprovalState::Approved;
         } else {
+            let rec = &mut self.approvals[rec_idx];
             if !matches!(rec.state, ApprovalState::Pending | ApprovalState::Approved) {
                 return Err(ExecFailure::simple(
                     RBusError::Invalid,
@@ -211,9 +239,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             rec.finish(ApprovalState::Denied);
         }
+        let rec = &self.approvals[rec_idx];
         let payload = Value::Map(vec![
             (String::from("id"), Value::U64(rec.id)),
             (String::from("pid"), Value::U64(rec.subject.pid)),
+            (
+                String::from("session_id"),
+                rec.session_id.map_or(Value::Null, Value::U64),
+            ),
             (String::from("service"), Value::Str(rec.service.clone())),
             (String::from("action"), Value::Str(rec.action.clone())),
             (String::from("resource"), Value::Str(rec.resource.clone())),

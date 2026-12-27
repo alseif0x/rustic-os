@@ -24,6 +24,8 @@ mod wifi_ops;
 #[cfg(test)]
 pub(crate) mod mock_fs;
 #[cfg(test)]
+mod tests_agent_sessions;
+#[cfg(test)]
 mod tests_authority;
 #[cfg(test)]
 mod tests_core;
@@ -203,6 +205,7 @@ pub const fn map_vfs_error(err: VfsError) -> RBusError {
 
 struct IdempotencyEntry {
     pub(super) subject: SubjectId,
+    pub(super) session_id: Option<rustic_agent::AgentSessionId>,
     pub(super) key: u64,
     pub(super) call_hash: [u8; 32],
     pub(super) response: CallResponse,
@@ -230,9 +233,10 @@ impl ApprovalState {
     }
 }
 
-pub(super) struct ApprovalRecord {
+pub(crate) struct ApprovalRecord {
     pub(super) id: u64,
-    pub(super) subject: SubjectId,
+    pub(crate) subject: SubjectId,
+    pub(crate) session_id: Option<rustic_agent::AgentSessionId>,
     pub(super) service: String,
     pub(super) action: String,
     pub(super) resource: String,
@@ -299,6 +303,9 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) pty: PtyManager,
     pub(crate) js: JsJobQueue,
     pub(crate) missions: MissionRegistry,
+    pub(crate) agent_sessions: rustic_agent::SessionTable,
+    pub(crate) agent_policy: crate::agent_session_ops::AgentPolicyState,
+    pub(crate) last_tick: u64,
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
     pub(crate) bt: bt_ops::BtDomainState,
@@ -353,6 +360,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             pty: PtyManager::new(),
             js: JsJobQueue::new(),
             missions,
+            agent_sessions: rustic_agent::SessionTable::new(),
+            agent_policy: crate::agent_session_ops::AgentPolicyState::Missing,
+            last_tick: 0,
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
             bt: bt_ops::BtDomainState::new(),
@@ -505,6 +515,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
         payload: GrantIssuePayload,
         tick: u64,
     ) -> Result<(GrantId, u64), (RBusError, u64)> {
+        self.last_tick = tick;
+        self.sweep_expired_agent_sessions(tick);
         let scope_label = format_scope(&payload.scope);
         if !caller.is_admin {
             let seq = self.record_audit(
@@ -531,6 +543,21 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_grant_payload",
             );
             return Err((RBusError::Invalid, seq));
+        }
+        if let Err((err, detail)) =
+            self.validate_grant_for_agent_session(payload.subject, payload.expires_tick, tick)
+        {
+            let seq = self.record_audit(
+                tick,
+                caller.subject,
+                None,
+                "authority",
+                "grant_issue",
+                &scope_label,
+                AuditOutcome::from_error(err),
+                detail,
+            );
+            return Err((err, seq));
         }
 
         if let Some(ref snap_name) = payload.snapshot_name
@@ -695,6 +722,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
         tick: u64,
     ) -> CallResponse {
+        self.last_tick = tick;
+        self.sweep_expired_agent_sessions(tick);
         let Some(action_desc) = self.schema.find_action(&req.service, &req.action) else {
             let audit_seq = self.record_audit(
                 tick,
@@ -955,6 +984,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("mission", "suspend") => self.exec_mission_suspend(caller, req, tick),
             ("mission", "resume") => self.exec_mission_resume(caller, req, tick),
             ("mission", "reconcile") => self.exec_mission_reconcile(caller, tick),
+            ("agent", "session_open") => self.exec_agent_session_open(caller, req, tick),
+            ("agent", "session_info") => self.exec_agent_session_info(caller, req, tick),
+            ("agent", "session_list") => self.exec_agent_session_list(caller, tick),
+            ("agent", "session_stop") => self.exec_agent_session_stop(caller, req, tick),
+            ("agent", "session_confirm_run_stopped") => {
+                self.exec_agent_confirm_run_stopped(caller, req, tick)
+            }
+            ("agent", "policy_show") => self.exec_agent_policy_show(caller),
+            ("agent", "policy_reload") => self.exec_agent_policy_reload(caller),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         };
 
@@ -1107,11 +1145,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         key: u64,
         call_hash: [u8; 32],
     ) -> Option<CallResponse> {
+        let session_id = self.active_agent_session_id(subject);
         self.idempotency
             .iter()
             .rev()
             .find(|entry| {
-                entry.subject == subject && entry.key == key && entry.call_hash == call_hash
+                entry.subject == subject
+                    && entry.session_id == session_id
+                    && entry.key == key
+                    && entry.call_hash == call_hash
             })
             .map(|entry| entry.response.clone())
     }
@@ -1123,8 +1165,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         call_hash: [u8; 32],
         response: CallResponse,
     ) {
+        let session_id = self.active_agent_session_id(subject);
         if let Some(existing) = self.idempotency.iter_mut().find(|entry| {
-            entry.subject == subject && entry.key == key && entry.call_hash == call_hash
+            entry.subject == subject
+                && entry.session_id == session_id
+                && entry.key == key
+                && entry.call_hash == call_hash
         }) {
             existing.response = response;
             return;
@@ -1134,6 +1180,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         self.idempotency.push(IdempotencyEntry {
             subject,
+            session_id,
             key,
             call_hash,
             response,
@@ -1141,7 +1188,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_audit(
+    pub(crate) fn record_audit(
         &mut self,
         tick: u64,
         subject: SubjectId,
