@@ -10,8 +10,8 @@ use crate::error::RBusError;
 pub const MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Maximum number of items in a single encoded list, map, schema, or audit batch.
 pub const MAX_COLLECTION_ITEMS: usize = 4096;
-/// Maximum UTF-8 byte length of a single encoded string field (64 KiB).
-pub const MAX_STRING_BYTES: usize = 65_536;
+/// Maximum UTF-8 byte length of a single encoded string field (128 KiB).
+pub const MAX_STRING_BYTES: usize = 131_072;
 /// Maximum raw byte length of a single [`crate::wire::Value::Bytes`] field (256 KiB).
 pub const MAX_BYTES_LEN: usize = 262_144;
 /// Maximum structural nesting depth permitted for recursive [`crate::wire::Value`] trees.

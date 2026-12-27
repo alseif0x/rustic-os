@@ -284,6 +284,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     /// Sends clean shutdown to both underlying Ring-3 driver transports.
     pub fn shutdown(&mut self) {
         let now = self.clock.now_ticks();
+        self.teardown_all_streams();
         self.pool.clear(now, &mut self.stack);
         self.clear_closing_tcp(now);
         let _ = self.flush_tx();
@@ -848,6 +849,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                         u64::from(started.status),
                         started.stream_id,
                         started.is_h2,
+                        started.headers_ready,
                     ),
                     Err(status) => Reply::error(status),
                 }
@@ -868,7 +870,13 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 match self.https_stream_poll(stream_id, out_len_cap) {
                     Ok(chunk) => {
                         buf[out_start..out_start + chunk.data.len()].copy_from_slice(&chunk.data);
-                        Reply::https_stream_chunk(chunk.data.len() as u64, chunk.done)
+                        Reply::https_stream_chunk(
+                            chunk.data.len() as u64,
+                            chunk.done,
+                            u64::from(chunk.status),
+                            chunk.headers_ready,
+                            chunk.is_h2,
+                        )
                     }
                     Err(status) => Reply::error(status),
                 }

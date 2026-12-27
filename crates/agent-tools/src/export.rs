@@ -95,3 +95,27 @@ pub fn tools_to_anthropic_json(tools: &[&ToolSpec]) -> JsonValue {
             .collect(),
     )
 }
+
+/// Renders one [`ToolSpec`] in Gemini `functionDeclarations` format:
+/// `{ "name", "description", "parameters" }`.
+pub fn tool_to_gemini_json(tool: &ToolSpec) -> JsonValue {
+    JsonValue::Object(vec![
+        (
+            String::from("name"),
+            JsonValue::Str(String::from(tool.name)),
+        ),
+        (
+            String::from("description"),
+            JsonValue::Str(String::from(tool.description)),
+        ),
+        (String::from("parameters"), tool.input_schema()),
+    ])
+}
+
+/// Renders a slice of [`ToolSpec`]s as a Gemini `tools` JSON array wrapping `functionDeclarations`.
+pub fn tools_to_gemini_json(tools: &[&ToolSpec]) -> JsonValue {
+    JsonValue::Array(vec![JsonValue::Object(vec![(
+        String::from("functionDeclarations"),
+        JsonValue::Array(tools.iter().map(|tool| tool_to_gemini_json(tool)).collect()),
+    )])])
+}

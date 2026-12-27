@@ -184,7 +184,9 @@ pub(super) fn fetch_https_bytes_streaming(
             &[],
         ) {
             Ok(started) => {
-                if !(200..300).contains(&started.status) {
+                let mut http_status = started.status;
+                let mut headers_ready = started.headers_ready || started.status != 0;
+                if headers_ready && !(200..300).contains(&http_status) {
                     return Err(ExecFailure::with_detail(
                         RBusError::NotFound,
                         "pkg_http_error",
@@ -199,6 +201,16 @@ pub(super) fn fetch_https_bytes_streaming(
                     let chunk = net
                         .https_stream_poll(started.stream_id)
                         .map_err(ExecFailure::from_net)?;
+                    if !headers_ready && (chunk.headers_ready || chunk.status != 0) {
+                        headers_ready = true;
+                        http_status = chunk.status;
+                        if !(200..300).contains(&http_status) {
+                            return Err(ExecFailure::with_detail(
+                                RBusError::NotFound,
+                                "pkg_http_error",
+                            ));
+                        }
+                    }
                     if !chunk.data.is_empty() {
                         empty_polls = 0;
                         let new_len =
@@ -219,6 +231,12 @@ pub(super) fn fetch_https_bytes_streaming(
                         }
                     }
                     if chunk.done {
+                        if !headers_ready || !(200..300).contains(&http_status) {
+                            return Err(ExecFailure::with_detail(
+                                RBusError::NotFound,
+                                "pkg_http_error",
+                            ));
+                        }
                         return Ok(body);
                     }
                 }
@@ -857,6 +875,7 @@ mod tests {
                     status: 404,
                     stream_id: 0,
                     is_h2: false,
+                    headers_ready: true,
                 });
             };
             let id = self.next_stream_id;
@@ -866,6 +885,7 @@ mod tests {
                 status: 200,
                 stream_id: id,
                 is_h2: false,
+                headers_ready: true,
             })
         }
         fn https_stream_poll(
@@ -882,7 +902,13 @@ mod tests {
             if done {
                 self.active_streams.remove(&stream_id);
             }
-            Ok(HttpsStreamChunkResult { data, done })
+            Ok(HttpsStreamChunkResult {
+                status: 200,
+                headers_ready: true,
+                is_h2: false,
+                data,
+                done,
+            })
         }
     }
 

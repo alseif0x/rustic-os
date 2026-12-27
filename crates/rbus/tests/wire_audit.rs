@@ -545,3 +545,16 @@ fn audit_log_monotonic_tail_binary_codec_and_jsonl() {
     );
     assert_eq!(AuditEntry::to_json_line(&log.entries()[2]), lines[2]);
 }
+
+#[test]
+fn wire_string_limit_supports_128k_streaming_payloads() {
+    assert_eq!(rustic_rbus::WIRE_MAX_STRING_BYTES, 131_072);
+    assert_eq!(rustic_rbus::MAX_JSON_STRING_BYTES, 131_072);
+    let body = "a".repeat(131_072);
+    let val = Value::Str(body.clone());
+    let encoded = val.encode().expect("128 KiB string must encode");
+    assert_eq!(Value::decode(&encoded), Ok(val));
+
+    let too_big = Value::Str("b".repeat(131_073));
+    assert_eq!(too_big.encode(), Err(RBusError::TooLarge));
+}

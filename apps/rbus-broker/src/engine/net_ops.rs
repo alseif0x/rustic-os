@@ -1083,16 +1083,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.net_stream_owners
             .insert(started.stream_id, caller.subject);
 
+        let proto = if !started.headers_ready {
+            "pending"
+        } else if started.is_h2 {
+            "h2"
+        } else {
+            "http/1.1"
+        };
         let payload = Value::Map(vec![
             (
                 String::from("status"),
                 Value::U64(u64::from(started.status)),
             ),
-            (String::from("stream_id"), Value::U64(started.stream_id)),
             (
-                String::from("proto"),
-                Value::Str(String::from(if started.is_h2 { "h2" } else { "http/1.1" })),
+                String::from("headers_ready"),
+                Value::Bool(started.headers_ready),
             ),
+            (String::from("stream_id"), Value::U64(started.stream_id)),
+            (String::from("proto"), Value::Str(String::from(proto))),
         ]);
         Ok((None, payload, format!("https://{host}:{port}{path}")))
     }
@@ -1133,9 +1141,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if chunk.done {
             self.net_stream_owners.remove(&stream_id);
         }
+        let proto = if !chunk.headers_ready {
+            "pending"
+        } else if chunk.is_h2 {
+            "h2"
+        } else {
+            "http/1.1"
+        };
         let chunk_str = String::from_utf8_lossy(&chunk.data).into_owned();
         let payload = Value::Map(vec![
             (String::from("stream_id"), Value::U64(stream_id)),
+            (String::from("status"), Value::U64(u64::from(chunk.status))),
+            (
+                String::from("headers_ready"),
+                Value::Bool(chunk.headers_ready),
+            ),
+            (String::from("proto"), Value::Str(String::from(proto))),
             (String::from("bytes"), Value::U64(chunk.data.len() as u64)),
             (String::from("chunk"), Value::Str(chunk_str)),
             (String::from("done"), Value::Bool(chunk.done)),

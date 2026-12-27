@@ -285,109 +285,6 @@ pub(super) fn launch_browser_app(
     }
 }
 
-pub(super) fn launch_assistant_app(
-    me: u64,
-    vfs: &mut VfsStack,
-    rbus: &mut RBusStack,
-    jobs: &mut Vec<TrackedJob>,
-    pending_rbus: &[PendingRBusChild],
-) {
-    let url = vfs
-        .client
-        .read_to_vec("/etc/assistant/endpoint.txt")
-        .ok()
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .and_then(|text| {
-            text.lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| String::from("https://fixture.rustic.test:443/v1/chat/completions"));
-    let ip_part = if url.contains(".rustic.test") || url.contains("10.0.2.2") {
-        " ip=10.0.2.2"
-    } else {
-        ""
-    };
-    let args = format!("win_x=64 win_y=52 win_w=680 win_h=460{ip_part} url={url}");
-    let grants = [
-        (
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            // Acting in another application's window always needs a human-approved ticket.
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::EXEC,
-            ConfirmationPolicy::Required,
-        ),
-        (
-            ResourceScope::Service(String::from("net")),
-            ActionMask::READ | ActionMask::WRITE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("llm")),
-            ActionMask::READ | ActionMask::WRITE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("ai")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("mission")),
-            ActionMask::READ | ActionMask::SNAPSHOT,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("run")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::EXEC,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("sys")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("pkg")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("keyring")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Workspace(String::from("/work")),
-            ActionMask::READ | ActionMask::SNAPSHOT,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Workspace(String::from("/work")),
-            ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::Required,
-        ),
-    ];
-    spawn_launcher_elf(
-        me,
-        vfs,
-        rbus,
-        jobs,
-        pending_rbus,
-        LauncherSpec {
-            elf_path: "/bin/assistant.elf",
-            args: &args,
-            grants: &grants,
-            admin_rbus: false,
-        },
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn notes_node(
     id: u64,
@@ -1466,7 +1363,7 @@ pub(super) fn dispatch_desktop_app_launch(
                 );
             }
         }
-        "ai" => launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
+        "ai" => super::assistant_launch::launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
         "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
         "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
         "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),

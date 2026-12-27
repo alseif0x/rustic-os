@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod app;
 pub mod client;
+pub mod engine;
 pub mod providers;
 pub mod render;
 pub mod tools;
