@@ -293,6 +293,159 @@ fn r3_p2_run_start_16_long_args_never_hidden_with_truncated_false() {
 }
 
 #[test]
+fn r3_p2_run_start_15_quote_escaped_args_plus_long_path_triggers_truncated_and_exposes_arg16() {
+    let long_entry = alloc::format!("/work/{}/tool.elf", "d".repeat(400));
+    let mut fs = MockFs::new();
+    fs.seed_file(&long_entry, b"\x7fELF-tool");
+    fs.seed_file("/work/tienda/app.js", b"ok\n");
+    let mut engine = BrokerEngine::new(fs);
+    engine.attach_ui(Box::new(AutoApproveUi::new()));
+    pair_agent(&mut engine, AGENT, "/work/tienda", 60_000, 10);
+
+    let m = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "open",
+            "service:mission",
+            &[
+                ("name", s("quote-heavy-args")),
+                ("scope", s("/work/tienda")),
+            ],
+        ),
+        12,
+    );
+    let mid = m.payload.get("mission_id").and_then(Value::as_u64).unwrap();
+
+    // 15 args of 256 `"` quotes (escaped to 512 bytes each = 7,710+ bytes) + ~415-byte entry path
+    // pushes the 16th arg `--HIDDEN-wipe` beyond the 8 KiB `ExactApprovalRecord.preview` cap.
+    let mut args: Vec<Value> = Vec::with_capacity(16);
+    for _ in 0..15 {
+        args.push(Value::Str("\"".repeat(256)));
+    }
+    args.push(s("--HIDDEN-wipe"));
+
+    let pend = engine.handle_call(
+        AGENT,
+        &call(
+            "run",
+            "start",
+            "service:run",
+            &[
+                ("mission_id", Value::U64(mid)),
+                ("kind", s("elf")),
+                ("entry", Value::Str(long_entry.clone())),
+                ("args", Value::List(args)),
+                ("timeout_s", Value::U64(45)),
+            ],
+        ),
+        15,
+    );
+    assert_eq!(pend.status, Err(RBusError::ConfirmationRequired));
+    let aid = approval_id(&pend);
+
+    let page1 = engine.handle_call(
+        ADMIN,
+        &call(
+            "approval",
+            "show",
+            "service:approval",
+            &[("id", Value::U64(aid))],
+        ),
+        16,
+    );
+    assert_eq!(page1.status, Ok(()));
+    assert_eq!(
+        page1.payload.get("truncated").and_then(Value::as_bool),
+        Some(true),
+        "quote-heavy >8 KiB run.start payload must honestly report truncated=true on page 1"
+    );
+    let content_bytes = page1
+        .payload
+        .get("content_bytes")
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert!(
+        content_bytes > rustic_agent::DEFAULT_APPROVAL_SHOW_MAX_BYTES as u64,
+        "full_content must exceed 8 KiB preview cap (got {content_bytes}B)"
+    );
+    let preview = page1
+        .payload
+        .get("preview")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        !preview.contains("... (+"),
+        "preview must never silently collapse args into `... (+`: {preview}"
+    );
+
+    let mut reassembled = alloc::string::String::from(
+        page1
+            .payload
+            .get("full_content")
+            .and_then(Value::as_str)
+            .unwrap(),
+    );
+    let mut next_offset = page1
+        .payload
+        .get("next_offset")
+        .and_then(Value::as_u64)
+        .unwrap();
+    let mut truncated = true;
+    for tick in 17..25 {
+        if !truncated {
+            break;
+        }
+        let page = engine.handle_call(
+            ADMIN,
+            &call(
+                "approval",
+                "show",
+                "service:approval",
+                &[("id", Value::U64(aid)), ("offset", Value::U64(next_offset))],
+            ),
+            tick,
+        );
+        assert_eq!(page.status, Ok(()));
+        let chunk = page
+            .payload
+            .get("full_content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(!chunk.is_empty(), "pagination must make forward progress");
+        reassembled.push_str(chunk);
+        next_offset = page
+            .payload
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .unwrap();
+        truncated = page
+            .payload
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap();
+    }
+    assert!(!truncated, "pagination must reach end of full_content");
+    assert_eq!(reassembled.len() as u64, content_bytes);
+    assert!(
+        !reassembled.contains("... (+"),
+        "reassembled full_content must contain zero `... (+` truncation"
+    );
+    assert!(
+        reassembled.contains(&alloc::format!("entry={long_entry} gen=1")),
+        "reassembled full_content must preserve resolved entry and generation"
+    );
+    assert!(
+        reassembled.contains("\"--HIDDEN-wipe\""),
+        "paginating approval.show must reveal 16th arg `--HIDDEN-wipe` verbatim"
+    );
+    assert!(
+        reassembled.contains("timeout_s=45"),
+        "reassembled full_content must include extra non-duplicated args like timeout_s"
+    );
+}
+
+#[test]
 fn r3_p2_net_approval_preview_and_full_content_expose_caller_headers() {
     let mut engine = seeded_engine();
     engine.authority.issue_grant(

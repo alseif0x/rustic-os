@@ -10,7 +10,7 @@ use core::fmt::Write as _;
 use rustic_agent::{
     AGENT_TICK_MS, ApprovalDecisionKind, ApprovalError, DEFAULT_APPROVAL_SHOW_MAX_BYTES,
     MAX_AGENT_TTL, MAX_AGENT_TTL_TICKS, MAX_APPROVAL_SHOW_MAX_BYTES, SessionError,
-    format_duration_ms, ms_to_ticks,
+    format_duration_ms, ms_to_ticks, sanitize_approval_text,
 };
 use rustic_rbus::{
     ActionMask, AuditOutcome, AutonomyMode, CallRequest, ConfirmationPolicy, RBusError,
@@ -22,7 +22,8 @@ use crate::app_firewall::{
     AppEgressMode, canonicalize_ip_literal, is_valid_exact_egress_host, strip_host_brackets,
 };
 use crate::approval_preview::{
-    format_binary_preview, format_net_approval_full_content, format_value_full,
+    format_binary_preview, format_net_approval_full_content, format_run_args_preview,
+    format_value_full,
 };
 use crate::approval_schema::{encode_exact_summary, map_approval_error};
 use crate::engine::{
@@ -688,6 +689,30 @@ pub(crate) fn is_live_vfs_mutation(rec: &ApprovalRecord) -> bool {
         && !is_mission_branch_path(&rec.exact.resource)
 }
 
+fn append_formatted_arg(extra: &mut String, k: &str, v: &Value) {
+    if !extra.is_empty() {
+        extra.push_str(", ");
+    }
+    match v {
+        Value::Str(s) => {
+            let _ = write!(extra, "{k}={s}");
+        }
+        Value::U64(n) => {
+            let _ = write!(extra, "{k}={n}");
+        }
+        Value::Bool(b) => {
+            let _ = write!(extra, "{k}={b}");
+        }
+        Value::Bytes(b) => {
+            let _ = write!(extra, "{k}={}", format_binary_preview(b, 64));
+        }
+        other => {
+            let formatted = format_value_full(other, 0);
+            let _ = write!(extra, "{k}={formatted}");
+        }
+    }
+}
+
 /// Extracts the full exact non-secret payload of an approval ticket for human inspection.
 pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
     if record_is_secret_bearing(rec) {
@@ -706,40 +731,56 @@ pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
             _ => rec.exact.preview.clone(),
         },
         ("net", action) => format_net_approval_full_content(action, req),
+        ("run", "start") => {
+            let args_str = format_run_args_preview(req.arg("args"));
+            let prefix = rec
+                .exact
+                .preview
+                .match_indices(" args=[")
+                .find_map(|(idx, _)| {
+                    let tail = &rec.exact.preview[idx + " args=".len()..];
+                    args_str
+                        .starts_with(tail)
+                        .then(|| String::from(&rec.exact.preview[..idx]))
+                })
+                .or_else(|| {
+                    rec.exact
+                        .preview
+                        .find(" args=[")
+                        .map(|idx| String::from(&rec.exact.preview[..idx]))
+                })
+                .unwrap_or_else(|| {
+                    let mid = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
+                    let kind = req.arg("kind").and_then(Value::as_str).unwrap_or("?");
+                    let entry = req.arg("entry").and_then(Value::as_str).unwrap_or("?");
+                    let clean_kind = sanitize_approval_text(kind, kind.len());
+                    let clean_entry = sanitize_approval_text(entry, entry.len());
+                    format!("run.start kind={clean_kind} mission={mid} entry={clean_entry}")
+                });
+            let mut out = format!("{prefix} args={args_str}");
+            let mut extra = String::new();
+            for (k, v) in &req.args {
+                if matches!(
+                    k.as_str(),
+                    "reason" | "agent_reason" | "args" | "mission_id" | "kind" | "entry"
+                ) {
+                    continue;
+                }
+                append_formatted_arg(&mut extra, k, v);
+            }
+            if !extra.is_empty() && !out.contains(&extra) {
+                let _ = write!(out, "\nargs: {extra}");
+            }
+            out
+        }
         _ => {
             let mut out = rec.exact.preview.clone();
             let mut extra = String::new();
-            let is_run_start = req.service == "run" && req.action == "start";
             for (k, v) in &req.args {
                 if matches!(k.as_str(), "reason" | "agent_reason") {
                     continue;
                 }
-                // `run.start` preview already includes the complete `args=[...]` list; skip
-                // repeating it unless the preview itself omitted it.
-                if is_run_start && k == "args" && out.contains("args=[") {
-                    continue;
-                }
-                if !extra.is_empty() {
-                    extra.push_str(", ");
-                }
-                match v {
-                    Value::Str(s) => {
-                        let _ = write!(extra, "{k}={s}");
-                    }
-                    Value::U64(n) => {
-                        let _ = write!(extra, "{k}={n}");
-                    }
-                    Value::Bool(b) => {
-                        let _ = write!(extra, "{k}={b}");
-                    }
-                    Value::Bytes(b) => {
-                        let _ = write!(extra, "{k}={}", format_binary_preview(b, 64));
-                    }
-                    other => {
-                        let formatted = format_value_full(other, 0);
-                        let _ = write!(extra, "{k}={formatted}");
-                    }
-                }
+                append_formatted_arg(&mut extra, k, v);
             }
             if !extra.is_empty() && !out.contains(&extra) {
                 let _ = write!(out, "\nargs: {extra}");

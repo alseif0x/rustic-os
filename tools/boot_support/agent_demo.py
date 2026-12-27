@@ -17,8 +17,10 @@ DEFAULT_DEMO_DISK = ROOT / "artifacts/boot/demo-agents/rustic-agents.img"
 
 TIENDA_CART_JS_REL = "work/tienda/cart.js"
 TIENDA_TEST_JS_REL = "work/tienda/test.js"
+TIENDA_TEST_QJS_REL = "work/tienda/test_qjs.js"
 TIENDA_README_REL = "work/tienda/README.md"
 TIENDA_WASM_REL = "work/tienda/test_cart.wasm"
+QJS_REL_PATH = "apps/qjs.elf"
 GUARDED_ITEM_REL = "work/guarded/item.txt"
 VAULT_SECRET_REL = "vault/secret.txt"
 AGENT_POLICY_REL = "etc/agents/policy"
@@ -50,6 +52,14 @@ TIENDA_CART_JS_CLAMPED = (
     "}\n"
 )
 
+TIENDA_CART_JS_CRASH = (
+    "// SPDX-License-Identifier: Apache-2.0\n"
+    "export function computeTotal(items, discountPct) {\n"
+    "  const subtotal = items.reduce((sum, item) => sum + item.price * item.qty, 0);\n"
+    "  return Math.round(subtotal * Math.max(0, 1 - discountPct / 100) * 100) / 100;\n"
+    "}\n"
+)
+
 TIENDA_TEST_JS = (
     "// SPDX-License-Identifier: Apache-2.0\n"
     "import { computeTotal } from './cart.js';\n"
@@ -59,6 +69,23 @@ TIENDA_TEST_JS = (
     "  throw new Error('discount test failed');\n"
     "}\n"
     "console.log('PASS cart_discount: total=' + total);\n"
+)
+
+TIENDA_TEST_QJS = (
+    "// SPDX-License-Identifier: Apache-2.0\n"
+    "const src = rustic.readFile('/work/tienda/cart.js');\n"
+    "if (src === null) {\n"
+    "  console.log('FAIL qjs_cart_discount: cannot read /work/tienda/cart.js');\n"
+    "  throw new Error('cannot read /work/tienda/cart.js');\n"
+    "}\n"
+    "const body = src.replace(/\\bexport\\s+function\\b/, 'function') + '\\nreturn computeTotal;';\n"
+    "const computeTotal = new Function(body)();\n"
+    "const total = computeTotal([{ price: 50, qty: 2 }], 10);\n"
+    "if (total !== 90) {\n"
+    "  console.log('FAIL qjs_cart_discount: expected 90, got ' + total);\n"
+    "  throw new Error('qjs discount test failed: got ' + total);\n"
+    "}\n"
+    "console.log('PASS qjs_cart_discount: total=' + total + ' engine=QuickJS-' + rustic.version);\n"
 )
 
 TIENDA_README_MD = (
@@ -208,6 +235,17 @@ def build_demo_wasm(root: Path = ROOT) -> Path:
     return built.resolve()
 
 
+def build_demo_quickjs(root: Path = ROOT) -> Path:
+    """Build freestanding Ring-3 QuickJS (`qjs.elf`) into `target/c11-quickjs/qjs.elf`."""
+    import build_c11_quickjs
+
+    out_elf = Path(root) / "target/c11-quickjs/qjs.elf"
+    built = build_c11_quickjs.build_c11_quickjs(out_elf)
+    if not built.is_file():
+        raise RuntimeError(f"missing compiled QuickJS ELF at {built}")
+    return built.resolve()
+
+
 def seed_demo_tree(
     staging_dir,
     wasm_path: Path,
@@ -221,6 +259,7 @@ def seed_demo_tree(
     text_files = {
         TIENDA_CART_JS_REL: TIENDA_CART_JS.encode("utf-8"),
         TIENDA_TEST_JS_REL: TIENDA_TEST_JS.encode("utf-8"),
+        TIENDA_TEST_QJS_REL: TIENDA_TEST_QJS.encode("utf-8"),
         TIENDA_README_REL: TIENDA_README_MD.encode("utf-8"),
         GUARDED_ITEM_REL: GUARDED_ITEM_TXT.encode("utf-8"),
         VAULT_SECRET_REL: VAULT_SECRET_TXT.encode("utf-8"),
@@ -353,7 +392,7 @@ def run_interactive_demo(
 
 
 def run_scripted_demo(*, timeout: float = 180.0, memory: int = image.DEFAULT_MEMORY_MIB) -> int:
-    """Run the complete 11-step offline scripted Agent System demo live in QEMU."""
+    """Run the complete offline scripted Agent System demo (QuickJS, reboot & crash recovery) live in QEMU."""
     from . import agent_runner, runner
 
     built = image.build("agent", memory)

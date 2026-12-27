@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live `-smp 2` UEFI QEMU `mode=agent` 11-step demo & reboot persistence verifier."""
+"""Live `-smp 2` UEFI QEMU `mode=agent` demo, QuickJS run, reboot persistence & power-cut crash recovery verifier."""
 import json
 from pathlib import Path
 import re
@@ -15,6 +15,7 @@ from . import (
     desktop_runner,
     net_runner,
     rbus_runner,
+    scenarios,
     shell_runner,
     vfs_runner,
 )
@@ -28,11 +29,13 @@ _APPROVAL_SHOW_CODE_RE = re.compile(r"short_code[:=]\s*([0-9a-fA-F]{6})")
 _AUDIT_VERIFY_RE = re.compile(
     r"audit verify: OK entries=(\d+) tip_seq=(\d+) tip_hash=([0-9a-f]{64}) rollbacks=(\d+)"
 )
+_MISSION_OPENED_RE = re.compile(r"mission opened id=(\d+)")
 
 
-def _step_log(verbose: bool, num: int, msg: str) -> None:
+def _step_log(verbose: bool, step: int | str, msg: str) -> None:
     if verbose:
-        print(f"  [step {num:02d}/11] {msg}", flush=True)
+        label = f"{step:02d}" if isinstance(step, int) else step
+        print(f"  [step {label}/12] {msg}", flush=True)
 
 
 def _extract_file_body(cmd_output: str, cmd: str) -> str:
@@ -83,15 +86,29 @@ def _mcp_tool(
     return is_err, merged
 
 
-def _prepare_agent_disk(disk_path: Path, mkfs_bin: Path, wasm_path: Path, staging_dir: Path) -> dict[str, str]:
-    """Format a 64 MiB RusticFS disk with `/bin/wasm-run.elf`, desktop tools, and `/work/tienda`."""
+def _prepare_agent_disk(
+    disk_path: Path,
+    mkfs_bin: Path,
+    wasm_path: Path,
+    staging_dir: Path,
+    qjs_elf_path: Path | None = None,
+) -> dict[str, str]:
+    """Format a 64 MiB RusticFS disk with `/bin/wasm-run.elf`, `/apps/qjs.elf`, desktop tools, and `/work/tienda`."""
+    if qjs_elf_path is None:
+        qjs_elf_path = agent_demo.build_demo_quickjs(ROOT)
     extra: dict[str, Path | bytes] = {
         net_runner.WASM_RUN_REL_PATH: shell_runner.locate_standalone_elf("wasm-run", ROOT),
+        agent_demo.QJS_REL_PATH: qjs_elf_path,
         shell_runner.EDIT_REL_PATH: shell_runner.locate_standalone_elf("edit", ROOT),
         desktop_runner.APPROVALS_REL_PATH: shell_runner.locate_standalone_elf("approvals", ROOT),
         desktop_runner.DESKTOP_TERM_REL_PATH: shell_runner.locate_standalone_elf("desktop-term", ROOT),
     }
-    hashes = agent_demo.seed_demo_tree(staging_dir, wasm_path, extra_files=extra)
+    hashes = agent_demo.seed_demo_tree(
+        staging_dir,
+        wasm_path,
+        include_quickjs_if_present=False,
+        extra_files=extra,
+    )
     subprocess.run(
         [str(mkfs_bin), "format", str(disk_path), "--size-mib", str(DISK_SIZE_MIB)],
         check=True,
@@ -230,7 +247,7 @@ def _pair_mcp_via_hardware_enter(
 
 
 def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bool = False):
-    """Execute the complete 11-step Agent System demo + real VM reboot on persistent RusticFS."""
+    """Execute the Agent System demo (QuickJS + WASM runs, reboot persistence & abrupt power-cut recovery)."""
     image_path = Path(image_path).resolve()
     directory = image_path.parent
     metadata_path = directory / "image.json"
@@ -243,6 +260,7 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
 
     mkfs_bin = vfs_runner.ensure_mkfs(ROOT)
     wasm_path = agent_demo.build_demo_wasm(ROOT)
+    qjs_elf_path = agent_demo.build_demo_quickjs(ROOT)
 
     started = time.monotonic()
     deadline = started + timeout
@@ -252,28 +270,45 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
         "steps": steps,
         "tool_count": 0,
         "pre_pair_tool_count": 0,
+        "quickjs_run_verified": False,
         "reboot_verified": False,
         "post_reboot_grants": -1,
         "live_sha256_unchanged_before_merge": False,
         "undo_reverted_mission_only": False,
         "audit_verify_ok": False,
+        "crash_recovery_verified": False,
         "fsck_ok": False,
     }
 
     serial_boot1 = ""
     serial_boot2 = ""
+    serial_boot3 = ""
+    serial_boot4 = ""
     rc1 = -1
     rc2 = -1
+    rc3 = -1
+    rc4 = -1
     timed_out = False
     command1 = []
     command2 = []
+    command3 = []
+    command4 = []
 
     with tempfile.TemporaryDirectory(prefix="rustic-agent-demo-") as tmp:
         tmp_path = Path(tmp)
         disk_path = tmp_path / "rustic-agents.img"
-        hashes = _prepare_agent_disk(disk_path, mkfs_bin, wasm_path, tmp_path / "stage")
+        hashes = _prepare_agent_disk(
+            disk_path,
+            mkfs_bin,
+            wasm_path,
+            tmp_path / "stage",
+            qjs_elf_path=qjs_elf_path,
+        )
         baseline_cart_sha = hashes["cart_sha256"]
         baseline_tienda_sha = hashes["tienda_sha256"]
+        crash_post_merge_sha = agent_demo.sha256_bytes(
+            agent_demo.TIENDA_CART_JS_CRASH.encode("utf-8")
+        )
 
         # ===================== BOOT #1: Steps 1..8 =====================
         ovmf1 = tmp_path / "OVMF_VARS_1.fd"
@@ -509,6 +544,61 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
                     "live_cart_sha256": live_cart_sha_after,
                 }
                 _step_log(verbose, 4, f"fixed cart.js in branch, run={run2_id} PASSED (exit=0), live SHA unchanged")
+
+                # Step 4b: Execute real QuickJS isolated mission run reading mission-branch /work/tienda/cart.js
+                is_err, rqjs_start = _mcp_tool(
+                    mcp,
+                    next_id(),
+                    "run_start",
+                    {
+                        "mission_id": mission_id,
+                        "kind": "js",
+                        "entry": "/work/tienda/test_qjs.js",
+                        "timeout_s": 30,
+                    },
+                    deadline,
+                    driver1.drain_nonblocking,
+                )
+                if is_err or not rqjs_start.get("run_id"):
+                    raise RuntimeError(f"run_start (QuickJS test) failed: {rqjs_start!r}")
+                qjs_run_id = int(rqjs_start["run_id"])
+                is_err, rqjs_wait = _mcp_tool(
+                    mcp,
+                    next_id(),
+                    "run_wait",
+                    {"run_id": qjs_run_id, "max_wait_s": 30},
+                    deadline,
+                    driver1.drain_nonblocking,
+                )
+                if is_err or rqjs_wait.get("state") != "completed" or rqjs_wait.get("exit_code") != 0:
+                    raise RuntimeError(f"expected QuickJS run completed exit_code=0, got: {rqjs_wait!r}")
+                if "PASS qjs_cart_discount" not in rqjs_wait.get("output", ""):
+                    raise RuntimeError(f"missing PASS diagnostic in QuickJS run output: {rqjs_wait!r}")
+
+                live_cart_after_qjs = _extract_file_body(
+                    driver1.run_command("cat /work/tienda/cart.js", deadline),
+                    "cat /work/tienda/cart.js",
+                )
+                live_cart_sha_after_qjs = agent_demo.sha256_bytes(live_cart_after_qjs.encode("utf-8"))
+                if live_cart_sha_after_qjs != baseline_cart_sha:
+                    raise RuntimeError(
+                        f"live /work/tienda/cart.js mutated during QuickJS run: {live_cart_sha_after_qjs}"
+                    )
+                evidence["quickjs_run_verified"] = True
+                steps["step04b_quickjs_isolated_run"] = {
+                    "ok": True,
+                    "run_id": qjs_run_id,
+                    "kind": "js",
+                    "entry": "/work/tienda/test_qjs.js",
+                    "state": rqjs_wait.get("state"),
+                    "exit_code": rqjs_wait.get("exit_code"),
+                    "live_cart_sha256": live_cart_sha_after_qjs,
+                }
+                _step_log(
+                    verbose,
+                    "04b",
+                    f"QuickJS isolated run={qjs_run_id} PASSED (exit=0: PASS qjs_cart_discount), live SHA unchanged",
+                )
 
                 # Step 5: Attempt fs_read("/vault/secret.txt") -> Denied + audited
                 is_err, vault_resp = _mcp_tool(
@@ -928,8 +1018,11 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
             serial_boot2 = driver2.transcript()
 
         (directory / "serial-boot2.log").write_text(serial_boot2)
+        boot2_outcome = classify(rc2, timed_out, serial_boot2, metadata["build_id"])
+        if timed_out or boot2_outcome != "success":
+            raise RuntimeError(f"mode=agent Boot #2 failed (rc={rc2}, timed_out={timed_out})")
 
-        # Final host fsck + host oracle checks on persistent disk!
+        # Host fsck + host oracle checks after clean Boot #2 shutdown!
         _fsck_disk(mkfs_bin, disk_path)
         host_cart = _host_cat(mkfs_bin, disk_path, "/work/tienda/cart.js")
         host_note = _host_cat(mkfs_bin, disk_path, "/work/tienda/human_note.txt")
@@ -937,28 +1030,230 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
             raise RuntimeError("host oracle cart.js mismatch after undo")
         if b"unrelated-human-file-must-survive" not in host_note:
             raise RuntimeError("host oracle human_note.txt missing after undo")
-        evidence["fsck_ok"] = True
 
-    combined_serial = serial_boot1 + "\n=== RUSTIC REBOOT BOUNDARY ===\n" + serial_boot2
+        # ===================== BOOT #3: Abrupt VM Power-Cut Crash Simulation =====================
+        ovmf3 = tmp_path / "OVMF_VARS_3.fd"
+        shutil.copyfile("/usr/share/OVMF/OVMF_VARS_4M.fd", ovmf3)
+        mcp_sock3 = tmp_path / "mcp3.sock"
+        qmp_sock3 = tmp_path / "qmp3.sock"
+        command3 = _build_qemu_cmd(image_path, ovmf3, disk_path, mcp_sock3, qmp_sock3, mem_mib)
+        crash_mid = 0
+
+        with (directory / "qemu-boot3.log").open("w") as qlog3:
+            proc3 = subprocess.Popen(
+                command3,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=qlog3,
+                bufsize=0,
+            )
+            driver3 = rbus_runner.SerialShellDriver(proc3.stdin, proc3.stdout.fileno())
+            try:
+                _wait_for_compositor_and_policy(driver3, deadline)
+
+                open_crash_out = driver3.run_command("mission open crash-test /work/tienda", deadline)
+                om = _MISSION_OPENED_RE.search(open_crash_out)
+                if not om:
+                    raise RuntimeError(f"crash-test mission open failed: {open_crash_out!r}")
+                crash_mid = int(om.group(1))
+
+                escaped_crash_body = agent_demo.TIENDA_CART_JS_CRASH.rstrip("\n").replace("\n", "\\n")
+                write_crash_cmd = f"mission write {crash_mid} /work/tienda/cart.js '{escaped_crash_body}'"
+                if len(write_crash_cmd) >= 512:
+                    raise RuntimeError(f"crash mission write command exceeds shell MAX_LINE: {len(write_crash_cmd)}")
+                write_crash_out = driver3.run_command(write_crash_cmd, deadline)
+                if "mission step ok" not in write_crash_out:
+                    raise RuntimeError(f"crash-test mission write failed: {write_crash_out!r}")
+
+                submit_crash_out = driver3.run_command(f"mission submit {crash_mid}", deadline)
+                cdm = re.search(r"digest=([0-9a-f]{64})", submit_crash_out)
+                if "mission submitted" not in submit_crash_out or not cdm:
+                    raise RuntimeError(f"crash-test mission submit failed: {submit_crash_out!r}")
+                crash_digest = cdm.group(1)
+
+                # Trigger live merge and immediately hard-kill QEMU (SIGKILL, NO clean shutdown)
+                # to simulate an abrupt bare-metal power loss mid/post commit.
+                driver3.send_paced(f"mission merge {crash_mid} {crash_digest}\n".encode("utf-8"), deadline)
+                kill_at = min(time.monotonic() + 0.25, deadline)
+                while time.monotonic() < kill_at:
+                    driver3.drain_nonblocking()
+                    if f"mission merged id={crash_mid}" in driver3.transcript():
+                        break
+                    time.sleep(0.02)
+                proc3.kill()
+                rc3 = proc3.wait()
+                try:
+                    proc3.stdin.close()
+                except OSError:
+                    pass
+                driver3.drain_nonblocking()
+            except (TimeoutError, subprocess.TimeoutExpired):
+                timed_out = True
+                proc3.kill()
+                rc3 = proc3.wait()
+            finally:
+                if proc3.poll() is None:
+                    proc3.kill()
+                    proc3.wait()
+                try:
+                    proc3.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc3.stdout.close()
+                except OSError:
+                    pass
+            serial_boot3 = driver3.transcript()
+
+        (directory / "serial-boot3.log").write_text(serial_boot3)
+        if timed_out:
+            raise RuntimeError("mode=agent Boot #3 timed out before abrupt power-cut")
+        if any(m in serial_boot3 for m in ("RUSTIC PANIC", "RUSTIC FATAL", "RUSTIC EXCEPTION")):
+            raise RuntimeError("mode=agent Boot #3 hit kernel/guest panic before power-cut")
+
+        # Immediately verify host RusticFS structural integrity right after abrupt power loss!
+        _fsck_disk(mkfs_bin, disk_path)
+        host_crash_cart = _host_cat(mkfs_bin, disk_path, "/work/tienda/cart.js")
+        host_crash_sha = agent_demo.sha256_bytes(host_crash_cart)
+        if host_crash_sha not in (baseline_cart_sha, crash_post_merge_sha):
+            raise RuntimeError(
+                f"abrupt power-cut left torn/corrupt cart.js: sha={host_crash_sha} "
+                f"(expected {baseline_cart_sha} or {crash_post_merge_sha})"
+            )
+        host_crash_note = _host_cat(mkfs_bin, disk_path, "/work/tienda/human_note.txt")
+        if b"unrelated-human-file-must-survive" not in host_crash_note:
+            raise RuntimeError("abrupt power-cut lost unrelated human_note.txt")
+
+        # ===================== BOOT #4: Post-Crash Clean Recovery & Audit Verification =====================
+        ovmf4 = tmp_path / "OVMF_VARS_4.fd"
+        shutil.copyfile("/usr/share/OVMF/OVMF_VARS_4M.fd", ovmf4)
+        mcp_sock4 = tmp_path / "mcp4.sock"
+        qmp_sock4 = tmp_path / "qmp4.sock"
+        command4 = _build_qemu_cmd(image_path, ovmf4, disk_path, mcp_sock4, qmp_sock4, mem_mib)
+        recovered_state = ""
+        recovered_cart_sha = ""
+        am4 = None
+
+        with (directory / "qemu-boot4.log").open("w") as qlog4:
+            proc4 = subprocess.Popen(
+                command4,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=qlog4,
+                bufsize=0,
+            )
+            driver4 = rbus_runner.SerialShellDriver(proc4.stdin, proc4.stdout.fileno())
+            try:
+                _wait_for_compositor_and_policy(driver4, deadline)
+
+                recovered_cart = _extract_file_body(
+                    driver4.run_command("cat /work/tienda/cart.js", deadline),
+                    "cat /work/tienda/cart.js",
+                )
+                recovered_cart_sha = agent_demo.sha256_bytes(recovered_cart.encode("utf-8"))
+                if recovered_cart_sha not in (baseline_cart_sha, crash_post_merge_sha):
+                    raise RuntimeError(
+                        f"Boot #4 read torn/corrupt cart.js: sha={recovered_cart_sha} "
+                        f"(expected {baseline_cart_sha} or {crash_post_merge_sha})"
+                    )
+                if recovered_cart_sha != host_crash_sha:
+                    raise RuntimeError(
+                        f"Boot #4 cart.js SHA diverged from host oracle: {recovered_cart_sha} != {host_crash_sha}"
+                    )
+                recovered_state = (
+                    "post_merge" if recovered_cart_sha == crash_post_merge_sha else "pre_merge"
+                )
+
+                recovered_note = _extract_file_body(
+                    driver4.run_command("cat /work/tienda/human_note.txt", deadline),
+                    "cat /work/tienda/human_note.txt",
+                )
+                if "unrelated-human-file-must-survive" not in recovered_note:
+                    raise RuntimeError(
+                        f"Boot #4 missing unrelated human_note.txt after crash recovery: {recovered_note!r}"
+                    )
+
+                audit4_out = driver4.run_command("audit verify", deadline)
+                am4 = _AUDIT_VERIFY_RE.search(audit4_out)
+                if not am4:
+                    raise RuntimeError(f"post-crash Boot #4 audit verify failed: {audit4_out!r}")
+
+                driver4.finish_and_exit(deadline)
+                rc4 = proc4.wait(timeout=max(5.0, deadline - time.monotonic()))
+            except (TimeoutError, subprocess.TimeoutExpired):
+                timed_out = True
+                proc4.kill()
+                rc4 = proc4.wait()
+            finally:
+                if proc4.poll() is None:
+                    proc4.kill()
+                    proc4.wait()
+            serial_boot4 = driver4.transcript()
+
+        (directory / "serial-boot4.log").write_text(serial_boot4)
+        _fsck_disk(mkfs_bin, disk_path)
+        boot4_outcome = classify(rc4, timed_out, serial_boot4, metadata["build_id"])
+        if not timed_out and boot4_outcome == "success" and am4 is not None:
+            evidence["fsck_ok"] = True
+            evidence["crash_recovery_verified"] = True
+            steps["step12_abrupt_power_cut_crash_recovery"] = {
+                "ok": True,
+                "crash_mission_id": crash_mid,
+                "boot3_kill_returncode": rc3,
+                "post_kill_fsck_ok": True,
+                "recovered_state": recovered_state,
+                "recovered_cart_sha256": recovered_cart_sha,
+                "pre_merge_sha256": baseline_cart_sha,
+                "post_merge_sha256": crash_post_merge_sha,
+                "boot4_audit_entries": int(am4.group(1)),
+                "boot4_audit_tip_seq": int(am4.group(2)),
+                "boot4_audit_tip_hash": am4.group(3),
+                "boot4_audit_rollbacks": int(am4.group(4)),
+            }
+            _step_log(
+                verbose,
+                12,
+                f"abrupt power-cut crash recovery OK (fsck ok, state={recovered_state}, audit entries={am4.group(1)})",
+            )
+
+    combined_serial = (
+        serial_boot1
+        + f"\n{agent_evidence.REBOOT_BOUNDARY}\n"
+        + serial_boot2
+        + f"\n{agent_evidence.POWER_CUT_BOUNDARY}\n"
+        + serial_boot3
+        + f"\n{agent_evidence.RECOVERY_BOUNDARY}\n"
+        + serial_boot4
+    )
     (directory / "serial.log").write_text(combined_serial)
     (directory / "agent-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
-    boot2_outcome = classify(rc2, timed_out, serial_boot2, metadata["build_id"])
     ev_ok = agent_evidence.verified_evidence(evidence)
-    outcome = "success" if (boot2_outcome == "success" and ev_ok) else "unexpected"
+    serial_ok = agent_evidence.verified(combined_serial, scenarios.records)
+    outcome = (
+        "success"
+        if (boot2_outcome == "success" and boot4_outcome == "success" and ev_ok and serial_ok)
+        else "unexpected"
+    )
     result = {
         "outcome": outcome,
-        "returncode": rc2,
+        "returncode": rc4,
         "boot1_returncode": rc1,
+        "boot2_returncode": rc2,
+        "boot3_kill_returncode": rc3,
+        "boot4_returncode": rc4,
         "timed_out": timed_out,
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "timeout_seconds": timeout,
         "command": command1,
         "reboot_command": command2,
+        "crash_command": command3,
+        "recovery_command": command4,
         "build_id": metadata["build_id"],
         "image_sha256": metadata["image_sha256"],
         "memory_mib": mem_mib,
         "agent_evidence_ok": ev_ok,
+        "agent_serial_ok": serial_ok,
     }
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"agent: {outcome} ({result['elapsed_seconds']}s)", flush=True)

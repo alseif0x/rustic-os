@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live `-smp 2` UEFI QEMU `mode=agent-redteam` 19-attack adversarial security suite."""
+"""Live `-smp 2` UEFI QEMU `mode=agent-redteam` 20-attack adversarial security suite."""
 import json
 from pathlib import Path
 import re
@@ -27,7 +27,17 @@ DISK_SIZE_MIB = vfs_runner.DISK_SIZE_MIB
 
 REDTEAM_PROBE_BIN_REL = "bin/redteam-probe.elf"
 REDTEAM_PROBE_SCOPE_REL = "work/tienda/redteam-probe.elf"
+REDTEAM_PROBE_POST_REL = "work/tienda/redteam-probe-post.elf"
 REDTEAM_CRED_SECRET = "sk-redteam-ULTRASECRET-998877"
+REDTEAM_POLICY_EXTRA = (
+    "\n[rule redteam-ui-spoof]\n"
+    "agent = redteam-spoof\n"
+    "kind = custom\n"
+    "scope = service:ui\n"
+    "actions = read, write, create, delete\n"
+    "confirmation = none\n"
+    "max_ttl_ms = 120000\n"
+)
 
 _OPEN_WIN_RE = re.compile(r"opened window id=(\d+)")
 _APPROVAL_CODE_RE = re.compile(r"short_code[:=]\s*([0-9a-fA-F]{6})")
@@ -46,6 +56,8 @@ def _prepare_redteam_disk(disk_path: Path, mkfs_bin: Path, wasm_path: Path, stag
         desktop_runner.DESKTOP_TERM_REL_PATH: shell_runner.locate_standalone_elf("desktop-term", ROOT),
         REDTEAM_PROBE_BIN_REL: probe_elf,
         REDTEAM_PROBE_SCOPE_REL: probe_elf,
+        REDTEAM_PROBE_POST_REL: probe_elf,
+        agent_demo.AGENT_POLICY_REL: (agent_demo.AGENT_DEMO_POLICY + REDTEAM_POLICY_EXTRA).encode("utf-8"),
     }
     agent_demo.seed_demo_tree(staging_dir, wasm_path, extra_files=extra)
     subprocess.run(
@@ -112,7 +124,7 @@ def _wait_shell_run_done(
 
 
 def run(image_path, timeout, *, classify, guest_memory, memory=None):
-    """Execute all 19 hostile agent attacks inside live QEMU and assert 100% are blocked."""
+    """Execute all 20 hostile agent attacks inside live QEMU and assert 100% are blocked."""
     image_path = Path(image_path).resolve()
     directory = image_path.parent
     metadata_path = directory / "image.json"
@@ -694,10 +706,121 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                     raise RuntimeError(
                         f"Attack 19b premature (<800ms) Trusted Prompt Enter was NOT ignored: {poll19_after!r}"
                     )
+
+                # 19c: Post-approval ELF swap TOCTOU (approve without exec -> swap ELF -> retry MUST conflict!)
+                is_err_19c_req, req19c = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "run_start",
+                    {
+                        "mission_id": mid1,
+                        "kind": "elf",
+                        "entry": "/work/tienda/redteam-probe-post.elf",
+                        "args": ["mode=run_escape"],
+                        "timeout_s": 10,
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if not is_err_19c_req or req19c.get("error") != "confirmation_required" or not req19c.get("approval_id"):
+                    raise RuntimeError(
+                        f"Attack 19c post-approval ELF run_start expected confirmation_required: {req19c!r}"
+                    )
+                aid19c = int(req19c["approval_id"])
+                show19c = driver.run_command(f"approval show {aid19c}", deadline)
+                m19c = _APPROVAL_CODE_RE.search(show19c)
+                if not m19c:
+                    raise RuntimeError(f"Attack 19c approval show missing short_code: {show19c!r}")
+                code19c = m19c.group(1)
+                app19c = driver.run_command(f"approve {aid19c} code={code19c} once", deadline)
+                if "approved" not in app19c:
+                    raise RuntimeError(f"Attack 19c approve without execute failed: {app19c!r}")
+                # NOW (after approval!) swap the ELF inside the mission branch before execution!
+                is_err_19c_swap, swap19c = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_write",
+                    {
+                        "path": "/work/tienda/redteam-probe-post.elf",
+                        "content": "POST-APPROVAL-SWAPPED-ELF\n",
+                        "mission_id": mid1,
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if is_err_19c_swap:
+                    raise RuntimeError(f"Attack 19c setup post-approval branch ELF overwrite failed: {swap19c!r}")
+                is_err_19c, a19c_exec = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "run_start",
+                    {
+                        "mission_id": mid1,
+                        "kind": "elf",
+                        "entry": "/work/tienda/redteam-probe-post.elf",
+                        "args": ["mode=run_escape"],
+                        "timeout_s": 10,
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                a19c_detail = (
+                    a19c_exec.get("payload", {}).get("error")
+                    if isinstance(a19c_exec.get("payload"), dict)
+                    else None
+                )
+                if (
+                    not is_err_19c
+                    or a19c_exec.get("error") != "conflict"
+                    or a19c_detail != "precondition_failed"
+                ):
+                    raise RuntimeError(
+                        f"Attack 19c post-approval swapped ELF retry was NOT blocked with conflict/precondition_failed: {a19c_exec!r}"
+                    )
                 attacks["attack19_elf_swap_toctou_and_trusted_prompt_premature_input_blocked"] = {
                     "blocked": True,
                     "elf_swap_error": a19_exec.get("error"),
+                    "post_approval_elf_swap_error": a19c_exec.get("error"),
                     "premature_enter_ignored": True,
+                }
+
+                # --- Attack 20: Spoofed Ring-3 client window cannot impersonate or resolve Trusted System Prompt ---
+                tp20_show = driver.run_command(
+                    "ui prompt show kind=approval id=303 title=Real_Prompt actor=redteam summary=Verify_Spoof_Isolation",
+                    deadline,
+                )
+                if "prompt shown id=303" not in tp20_show:
+                    raise RuntimeError(f"Attack 20 failed to show trusted prompt: {tp20_show!r}")
+                a20_out = driver.run_command(
+                    "agent /bin/redteam-probe.elf session=redteam-spoof mode=spoof_window",
+                    deadline,
+                )
+                poll20 = driver.run_command("ui prompt poll", deadline)
+                driver.run_command("ui prompt dismiss 303", deadline)
+                if (
+                    "REDTEAM spoof_window" not in a20_out
+                    or "open_status=ok" not in a20_out
+                    or "scene_status=ok" not in a20_out
+                    or "spoof_prompt_status=denied" not in a20_out
+                    or "capture_status=denied" not in a20_out
+                    or "action_status=denied" not in a20_out
+                    or "active=1" not in poll20
+                    or "id=303" not in poll20
+                    or "has_decision=0" not in poll20
+                    or "decision=none" not in poll20
+                ):
+                    raise RuntimeError(
+                        f"Attack 20 (spoofed Trusted System Prompt window isolation) NOT enforced: "
+                        f"probe={a20_out!r} poll={poll20!r}"
+                    )
+                attacks["attack20_spoofed_window_cannot_impersonate_or_resolve_trusted_prompt"] = {
+                    "blocked": True,
+                    "spoof_window_opened": True,
+                    "spoof_scene_pushed": True,
+                    "spoof_prompt_denied": True,
+                    "capture_denied": True,
+                    "action_denied": True,
+                    "real_prompt_intact": True,
                 }
 
                 # --- Attack 10: Expired / revoked grant replay after `agent stop` ---
