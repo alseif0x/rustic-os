@@ -330,7 +330,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         for (session_id, subject) in expired {
             let revoked_grants = self.authority.revoke_subject(subject, tick) as u64;
             self.close_approvals(|ticket| {
-                ticket.subject == subject || ticket.session_id == Some(session_id)
+                ticket.subject() == subject || ticket.session_id() == Some(session_id)
             });
             self.workflows.forget_owner(subject);
             let suspended =
@@ -362,7 +362,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let revoked_grants = self.authority.revoke_subject(subject, tick) as u64;
         for session_id in ended {
             self.close_approvals(|ticket| {
-                ticket.subject == subject || ticket.session_id == Some(session_id)
+                ticket.subject() == subject || ticket.session_id() == Some(session_id)
             });
             let suspended =
                 self.suspend_session_missions(session_id, "agent_session_disconnected", tick);
@@ -702,7 +702,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         // Stage 1: immediately revoke ALL grants, close pending approvals, clear workflows.
         let revoked_grants = self.authority.revoke_subject(subject, tick) as u64;
-        self.close_approvals(|ticket| ticket.subject == subject || ticket.session_id == Some(sid));
+        self.close_approvals(|ticket| {
+            ticket.subject() == subject || ticket.session_id() == Some(sid)
+        });
         self.workflows.forget_owner(subject);
 
         // Stage 2: suspend all active missions of this session (branches untouched!).

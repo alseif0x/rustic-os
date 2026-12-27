@@ -673,6 +673,34 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, display_branch))
     }
 
+    /// Reopens a `Submitted` mission back to `Open`, unsealing its branch and recording `comment`.
+    pub(crate) fn reopen_submitted_mission_with_comment(
+        &mut self,
+        mission_id: MissionId,
+        comment: Option<&str>,
+        tick: u64,
+    ) -> Result<MissionRecord, ExecFailure> {
+        let mission =
+            self.missions.get(mission_id).cloned().ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::NotFound, "mission_not_found")
+            })?;
+        if !matches!(mission.state, MissionState::Submitted { .. }) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "mission_not_submitted",
+            ));
+        }
+        self.fs
+            .branch_unseal(mission.branch_id)
+            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
+        if let Some(m) = self.missions.get_mut(mission.id) {
+            m.reopen_from_submitted(comment, tick)
+                .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
+        }
+        self.persist_mission_record(mission.id)?;
+        Ok(self.missions.get(mission.id).cloned().unwrap_or(mission))
+    }
+
     pub(crate) fn exec_mission_request_changes(
         &mut self,
         caller: CallerContext,
@@ -686,26 +714,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ));
         }
         let mission = self.require_target_mission(caller, req)?;
-        if !matches!(mission.state, MissionState::Submitted { .. }) {
-            return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "mission_not_submitted",
-            ));
-        }
-        self.fs
-            .branch_unseal(mission.branch_id)
-            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
         let comment = optional_str_arg(req, "comment")?;
-        if let Some(m) = self.missions.get_mut(mission.id) {
-            m.reopen_from_submitted(comment, tick)
-                .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
-        }
-        self.persist_mission_record(mission.id)?;
-        let display_branch = mission.display_branch();
+        let reopened = self.reopen_submitted_mission_with_comment(mission.id, comment, tick)?;
+        self.resolve_merge_approvals_request_changes(mission.id, tick, comment);
+        let display_branch = reopened.display_branch();
         let payload = Value::Map(vec![
-            (String::from("mission_id"), Value::U64(mission.id)),
-            (String::from("branch_id"), Value::U64(mission.branch_id)),
+            (String::from("mission_id"), Value::U64(reopened.id)),
+            (String::from("branch_id"), Value::U64(reopened.branch_id)),
             (String::from("state"), Value::Str(String::from("open"))),
+            (
+                String::from("comment"),
+                if reopened.comment.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Str(reopened.comment)
+                },
+            ),
         ]);
         Ok((None, payload, display_branch))
     }
@@ -716,7 +740,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
-        if !caller.is_admin {
+        self.exec_mission_merge_inner(caller, req, tick, false)
+    }
+
+    pub(crate) fn exec_mission_merge_inner(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+        admin_approved: bool,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin && !admin_approved {
             return Err(ExecFailure::with_detail(
                 RBusError::Denied,
                 "admin_required",
@@ -776,6 +810,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             MergeOutcome::Applied { generation, .. } => {
                 self.refresh_index_after_merge(&changes);
                 let revoked_grants = self.revoke_mission_authority(&mission, tick);
+                self.close_approvals_for_mission(mission.id);
                 if let Some(m) = self.missions.get_mut(mission.id) {
                     m.grant_ids.clear();
                     m.egress_applied = false;
@@ -949,6 +984,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     MergeOutcome::Applied { generation, .. } => {
                         let _ = self.rebuild_index_under(&mission.scope);
                         let revoked = self.revoke_mission_authority(&mission, tick);
+                        self.close_approvals_for_mission(mission.id);
                         if let Some(m) = self.missions.get_mut(mission.id) {
                             m.grant_ids.clear();
                             m.egress_applied = false;
@@ -1043,6 +1079,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             Err(err) => return Err(ExecFailure::from_err(map_vfs_error(err))),
         }
         let revoked = self.revoke_mission_authority(mission, tick);
+        self.close_approvals_for_mission(mission.id);
         if let Some(m) = self.missions.get_mut(mission.id) {
             m.discard(tick)
                 .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
@@ -1084,6 +1121,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ));
         }
         let revoked = self.revoke_mission_authority(&mission, tick);
+        self.close_approvals_for_mission(mission.id);
         let comment = optional_str_arg(req, "comment")?;
         if let Some(m) = self.missions.get_mut(mission.id) {
             m.suspend(comment, tick)
@@ -1223,6 +1261,66 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("parse_errors"), Value::List(parse_errors)),
         ]);
         Ok((None, payload, String::from("service:mission")))
+    }
+
+    /// Returns an immediate non-blocking review wait snapshot for `mission.wait` so an MCP
+    /// client can poll cleanly within its 45s timeout without blocking the single-threaded broker.
+    pub(crate) fn exec_mission_wait(
+        &self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let mission = self.require_target_mission(caller, req)?;
+        let (resolved, decision) = match &mission.state {
+            MissionState::Submitted { .. } => (false, None),
+            MissionState::Open => {
+                if mission.review_digest.is_some() {
+                    (true, Some("request_changes"))
+                } else {
+                    (true, None)
+                }
+            }
+            MissionState::Merged { .. } => (true, Some("merged")),
+            MissionState::Discarded => (true, Some("discarded")),
+            MissionState::Suspended => (true, Some("suspended")),
+            MissionState::Undone => (true, Some("undone")),
+        };
+        let poll_ms = if resolved {
+            0
+        } else {
+            rustic_agent::APPROVAL_WAIT_RECOMMENDED_POLL_MS
+        };
+        let state_str = mission.state.as_str();
+        let display_branch = mission.display_branch();
+        let payload = Value::Map(vec![
+            (String::from("mission_id"), Value::U64(mission.id)),
+            (String::from("branch_id"), Value::U64(mission.branch_id)),
+            (String::from("state"), Value::Str(String::from(state_str))),
+            (String::from("status"), Value::Str(String::from(state_str))),
+            (String::from("resolved"), Value::Bool(resolved)),
+            (
+                String::from("decision"),
+                decision.map_or(Value::Null, |d| Value::Str(String::from(d))),
+            ),
+            (
+                String::from("comment"),
+                if mission.comment.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Str(mission.comment)
+                },
+            ),
+            (
+                String::from("review_digest"),
+                mission.review_digest.map_or(Value::Null, Value::Str),
+            ),
+            (String::from("recommended_poll_ms"), Value::U64(poll_ms)),
+            (
+                String::from("max_wait_s"),
+                Value::U64(rustic_agent::APPROVAL_WAIT_MAX_WAIT_S),
+            ),
+        ]);
+        Ok((None, payload, display_branch))
     }
 
     fn refresh_index_after_merge(&mut self, changes: &[Change]) {

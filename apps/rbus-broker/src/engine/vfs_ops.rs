@@ -25,7 +25,7 @@ use crate::mission_ops::ensure_branch_parent_dirs;
 
 impl<F: BrokerFs> BrokerEngine<F> {
     /// Resolves a `vfs.*` target path into `(actual_fs_path, display_path, in_mission)`.
-    fn resolve_vfs_mission_target(
+    pub(crate) fn resolve_vfs_mission_target(
         &self,
         caller: CallerContext,
         raw_path: &str,

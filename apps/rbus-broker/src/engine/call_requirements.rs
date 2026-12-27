@@ -41,12 +41,19 @@ pub(super) struct CallAuthorization {
 }
 
 /// Every right a call needs plus the resource label used for its ticket and audit records.
-struct CallRequirements {
-    label: String,
-    needed: Vec<(ResourceScope, ActionMask)>,
+pub(crate) struct CallRequirements {
+    pub(crate) label: String,
+    pub(crate) needed: Vec<(ResourceScope, ActionMask)>,
 }
 
 impl CallRequirements {
+    pub(crate) fn new(label: String, scope: ResourceScope, required_action: ActionMask) -> Self {
+        Self {
+            label,
+            needed: vec![(scope, required_action)],
+        }
+    }
+
     /// The caller must hold `actions` over the workspace path `scope`.
     fn also(mut self, scope: &str, actions: ActionMask) -> Self {
         self.needed
@@ -153,6 +160,42 @@ impl<F: BrokerFs> BrokerEngine<F> {
             });
         }
 
+        if !caller.is_admin && req.service == "approval" && req.action == "wait" {
+            let idempotent_replay = req
+                .idempotency_key
+                .zip(call_hash)
+                .and_then(|(key, hash)| self.lookup_idempotency(caller.subject, key, hash));
+            return Ok(CallAuthorization {
+                grant_id: None,
+                consumed_approval_id: None,
+                idempotent_replay,
+                resource_label: base_label,
+                raw_path,
+            });
+        }
+        if !caller.is_admin && req.service == "mission" && req.action == "wait" {
+            let caller_sid = self.active_agent_session_id(caller.subject);
+            if let Some(m) = self.missions.resolve_request_target_for_session(
+                req,
+                caller.subject,
+                caller_sid,
+                false,
+            ) && self.caller_owns_mission(caller, m)
+            {
+                let idempotent_replay = req
+                    .idempotency_key
+                    .zip(call_hash)
+                    .and_then(|(key, hash)| self.lookup_idempotency(caller.subject, key, hash));
+                return Ok(CallAuthorization {
+                    grant_id: None,
+                    consumed_approval_id: None,
+                    idempotent_replay,
+                    resource_label: format!("mission/{}@{}", m.id, m.scope),
+                    raw_path,
+                });
+            }
+        }
+
         let subject = caller.subject;
         let base = CallRequirements {
             label: base_label.clone(),
@@ -209,13 +252,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 raw_path,
             });
         }
-        let ticket = self.find_approved_ticket(subject, req, &label, &asking, tick);
+        let ticket = match self
+            .find_approved_ticket_checked(caller, req, &label, &raw_path, &asking, tick)
+        {
+            Ok(found) => found,
+            Err(failure) => return Err(self.refuse_call(caller, req, &label, failure, tick)),
+        };
         if ticket.is_none() && !asking.is_empty() {
-            return Err(self.request_confirmation(caller, req, &label, asking, tick));
+            return Err(self.request_confirmation(caller, req, &label, &raw_path, asking, tick));
         }
-        let consumed_approval_id = ticket.map(|idx| {
-            self.approvals[idx].finish(ApprovalState::Consumed);
-            self.approvals[idx].id
+        let consumed_approval_id = ticket.map(|(idx, is_once)| {
+            let id = self.approvals[idx].exact.id;
+            if is_once {
+                let _ = self.approvals[idx].exact.mark_executed(0, tick);
+                self.approvals[idx].exact.executed_audit_seq = None;
+                self.approvals[idx].drop_secret_payload();
+            }
+            id
         });
         Ok(CallAuthorization {
             grant_id,
@@ -258,14 +311,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
         caller: CallerContext,
         req: &CallRequest,
         label: &str,
+        raw_path: &str,
         asking: Vec<GrantId>,
         tick: u64,
     ) -> CallResponse {
-        let queued = self.enqueue_pending_approval(caller.subject, req, label, asking, tick);
+        let queued = self.enqueue_pending_approval(caller, req, label, raw_path, asking, tick);
         let approval_id = match queued {
             Ok(id) => id,
             Err(failure) => return self.refuse_call(caller, req, label, failure, tick),
         };
+        let (digest, expires_tick, precondition) = self
+            .approvals
+            .iter()
+            .find(|r| r.exact.id == approval_id)
+            .map(|r| {
+                (
+                    r.exact.request_digest_hex.clone(),
+                    r.exact.expires_tick,
+                    crate::approval_exec::encode_precondition(r.exact.precondition.as_ref()),
+                )
+            })
+            .unwrap_or_else(|| (String::new(), tick, Value::Null));
         let audit_seq = self.record_audit(
             tick,
             caller.subject,
@@ -282,6 +348,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             payload: Value::Map(vec![
                 (String::from("approval_id"), Value::U64(approval_id)),
                 (String::from("state"), Value::Str(String::from("pending"))),
+                (String::from("status"), Value::Str(String::from("pending"))),
+                (String::from("request_digest"), Value::Str(digest)),
+                (String::from("expires_tick"), Value::U64(expires_tick)),
+                (String::from("precondition"), precondition),
             ]),
             audit_seq,
         }
@@ -289,7 +359,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     /// Extends `base` with the rights implied by the target a non-administrator names.
     /// Targets that do not exist add nothing; their handler reports the error.
-    fn call_requirements(
+    pub(crate) fn call_requirements(
         &mut self,
         caller: CallerContext,
         req: &CallRequest,
@@ -499,8 +569,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             (
                 "mission",
-                "status" | "step" | "diff" | "submit" | "refresh" | "discard" | "abandon"
-                | "suspend",
+                "status" | "step" | "diff" | "submit" | "merge" | "refresh" | "discard" | "abandon"
+                | "suspend" | "wait",
             ) => self.mission_requirements(caller, req, base),
             ("workflow", "add_rule") => Ok(base.also_read(raw_path)),
             ("workflow", "define") => {
@@ -788,7 +858,7 @@ fn workspace_target(raw: String) -> (ResourceScope, String, String) {
     (ResourceScope::Workspace(raw.clone()), label, raw)
 }
 
-fn resolve_scope(
+pub(crate) fn resolve_scope(
     caller: CallerContext,
     req: &CallRequest,
 ) -> Result<(ResourceScope, String, String), RBusError> {

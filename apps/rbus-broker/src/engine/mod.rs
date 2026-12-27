@@ -6,7 +6,7 @@
 mod audio_approval_ops;
 mod audio_capture_ops;
 mod bt_ops;
-mod call_requirements;
+pub(crate) mod call_requirements;
 mod clients;
 pub(crate) mod diag_ops;
 mod local_ai_ops;
@@ -31,6 +31,8 @@ mod tests_authority;
 mod tests_core;
 #[cfg(test)]
 mod tests_delegation;
+#[cfg(test)]
+mod tests_exact_approvals;
 #[cfg(test)]
 mod tests_missions;
 #[cfg(test)]
@@ -211,56 +213,55 @@ struct IdempotencyEntry {
     pub(super) response: CallResponse,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ApprovalState {
-    Pending,
-    Approved,
-    Denied,
-    Consumed,
-    /// The subject disconnected or was revoked before the ticket was used.
-    Closed,
-}
-
-impl ApprovalState {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Approved => "approved",
-            Self::Denied => "denied",
-            Self::Consumed => "consumed",
-            Self::Closed => "closed",
-        }
-    }
-}
-
 pub(crate) struct ApprovalRecord {
-    pub(super) id: u64,
-    pub(crate) subject: SubjectId,
-    pub(crate) session_id: Option<rustic_agent::AgentSessionId>,
-    pub(super) service: String,
-    pub(super) action: String,
-    pub(super) resource: String,
-    /// The approved call itself, see [`BrokerEngine::find_approved_ticket`]. May hold secrets:
-    /// it is never listed or audited, and is dropped as soon as the ticket is finished.
-    pub(super) call: Vec<u8>,
-    /// The grants that asked for this confirmation. It is worth nothing under any other.
-    pub(super) grants: Vec<GrantId>,
-    pub(super) state: ApprovalState,
-    pub(super) created_tick: u64,
-    pub(super) expires_tick: u64,
+    pub(crate) exact: rustic_agent::ExactApprovalRecord,
+    /// Canonical encoded call bytes bound to this ticket. May hold secrets:
+    /// never listed or audited, and wiped as soon as the ticket finishes.
+    pub(crate) call: Vec<u8>,
+    /// Complete canonicalized request kept for single-shot direct execution on approval.
+    pub(crate) stored_request: Option<CallRequest>,
+    /// The grants that asked for this confirmation. Worth nothing under any other.
+    pub(crate) grants: Vec<GrantId>,
+    pub(crate) orig_idempotency_key: Option<u64>,
+    pub(crate) net_host: Option<String>,
 }
 
 impl ApprovalRecord {
     /// `true` while the ticket can still be decided or used.
-    pub(super) fn is_live(&self, tick: u64) -> bool {
-        matches!(self.state, ApprovalState::Pending | ApprovalState::Approved)
-            && tick < self.expires_tick
+    pub(crate) fn is_live(&self, tick: u64) -> bool {
+        self.exact.is_live(tick)
     }
 
-    /// Ends the ticket and forgets the call it was created for.
-    pub(super) fn finish(&mut self, state: ApprovalState) {
-        self.state = state;
+    pub(crate) const fn subject(&self) -> SubjectId {
+        self.exact.subject
+    }
+
+    pub(crate) const fn session_id(&self) -> Option<rustic_agent::AgentSessionId> {
+        self.exact.session_id
+    }
+
+    /// Wipes sensitive call bytes and stored request payload.
+    pub(crate) fn drop_secret_payload(&mut self) {
         self.call = Vec::new();
+        self.stored_request = None;
+    }
+
+    /// Marks the ticket `PreconditionFailed` and drops its stored request payload.
+    pub(crate) fn mark_precondition_failed(&mut self, tick: u64, detail: Option<&str>) {
+        self.exact.mark_precondition_failed(tick, detail);
+        self.drop_secret_payload();
+    }
+
+    /// Marks the ticket `Expired` at `tick` and drops its stored request payload.
+    pub(crate) fn expire(&mut self, tick: u64) {
+        self.exact.expire(tick);
+        self.drop_secret_payload();
+    }
+
+    /// Marks the ticket `Closed` and drops its stored request payload.
+    pub(crate) fn close(&mut self) {
+        self.exact.close();
+        self.drop_secret_payload();
     }
 }
 
@@ -268,12 +269,12 @@ impl ApprovalRecord {
 /// file versions, bounded idempotency cache, human approval queue, and append-only audit persistence.
 pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) fs: F,
-    pub(super) schema: SchemaRegistry,
+    pub(crate) schema: SchemaRegistry,
     pub(crate) authority: AuthorityTable,
     pub(super) audit: AuditLog,
     idempotency: Vec<IdempotencyEntry>,
-    pub(super) approvals: Vec<ApprovalRecord>,
-    pub(super) next_approval_id: u64,
+    pub(crate) approvals: Vec<ApprovalRecord>,
+    pub(crate) next_approval_id: u64,
     /// PIDs of connected administrator clients; their windows are off limits to other clients.
     pub(super) admin_pids: BTreeSet<u64>,
     pub(super) audit_dir_ready: bool,
@@ -748,7 +749,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         // check idempotency replay BEFORE consuming an approved single-use ticket.
         let call_hash = req
             .idempotency_key
-            .and_then(|_| audio_approval_ops::canonical_call_hash(req));
+            .and_then(|_| crate::approval_exec::canonical_call_hash(req));
         let CallAuthorization {
             grant_id,
             consumed_approval_id,
@@ -774,26 +775,195 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return cached;
         }
 
-        let outcome = match (req.service.as_str(), req.action.as_str()) {
-            ("vfs", "read") => self.exec_vfs_read(caller, &raw_path, req),
-            ("vfs", "write") => self.exec_vfs_write(caller, &raw_path, req, tick),
-            ("vfs", "list") => self.exec_vfs_list(caller, &raw_path, req),
-            ("vfs", "stat") => self.exec_vfs_stat(caller, &raw_path, req),
-            ("vfs", "mkdir") => self.exec_vfs_mkdir(caller, &raw_path, req, tick),
-            ("vfs", "unlink") => self.exec_vfs_unlink(caller, &raw_path, req, tick),
-            ("vfs", "rmdir") => self.exec_vfs_rmdir(caller, &raw_path, req, tick),
-            ("vfs", "rename") => self.exec_vfs_rename(caller, &raw_path, req, tick),
+        let outcome = if consumed_approval_id.is_some()
+            && req.service == "mission"
+            && req.action == "merge"
+        {
+            self.exec_mission_merge_inner(caller, req, tick, true)
+        } else {
+            self.dispatch_call_action(caller, req, &raw_path, tick)
+        };
+
+        match outcome {
+            Ok((new_version, payload, canonical_resource)) => {
+                // Skip audit persistence on empty idle high-frequency polls (`ui.poll_launch`,
+                // `ui.poll_event`, `sys.poll_control`, `sys.install_status`) so interactive GUI
+                // apps and supervisor never flood `/var/audit.log` with CoW commits while idle.
+                let skip_idle_audit = match (req.service.as_str(), req.action.as_str()) {
+                    ("approval", "wait") | ("mission", "wait") => {
+                        payload.get("resolved").and_then(Value::as_bool) != Some(true)
+                    }
+                    ("ui", "poll_launch") => {
+                        payload.get("has_launch").and_then(Value::as_bool) == Some(false)
+                    }
+                    ("ui", "poll_event") => {
+                        payload.get("has_event").and_then(Value::as_bool) == Some(false)
+                    }
+                    ("pty", "read") => match payload.get("data") {
+                        Some(Value::Bytes(b)) => b.is_empty(),
+                        _ => true,
+                    },
+                    ("js", "poll_spawn") => {
+                        payload.get("job_id").and_then(Value::as_u64).unwrap_or(0) == 0
+                    }
+                    ("js", "poll_result") => {
+                        payload.get("ready").and_then(Value::as_bool) != Some(true)
+                    }
+                    ("net", "https_stream_poll") => {
+                        payload
+                            .get("chunk")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                            && payload.get("done").and_then(Value::as_bool) != Some(true)
+                    }
+                    ("net", "tcp_accept") => {
+                        payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
+                    }
+                    ("net", "tcp_io") => {
+                        payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
+                            && payload
+                                .get("tx_accepted")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                == 0
+                            && payload
+                                .get("state_code")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(3)
+                                == 0
+                    }
+                    ("ssh", "poll_control") => payload
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty(),
+                    ("sys", "poll_control") => {
+                        payload.get("has_install").and_then(Value::as_bool) == Some(false)
+                            && payload
+                                .get("power_action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                            && payload
+                                .get("power_mode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                            && payload
+                                .get("session_event")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                            && payload
+                                .get("open_path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                            && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
+                            && payload.get("kill_pid").and_then(Value::as_u64).unwrap_or(0) == 0
+                            && payload
+                                .get("pty_spawn_id")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                == 0
+                    }
+                    ("sys", "install_status")
+                    | ("sys", "telemetry")
+                    | ("sys", "set_telemetry")
+                    | ("sys", "power_info")
+                    | ("sys", "set_power_info")
+                    | ("sys", "tpm_info")
+                    | ("sys", "set_tpm_info")
+                    | ("sys", "set_diag")
+                    | ("ssh", "set_runtime")
+                    | ("ui", "status_bar")
+                    | ("session", "status") => true,
+                    _ => false,
+                };
+                let audit_detail = match consumed_approval_id {
+                    Some(id) => format!("approved_id={id}"),
+                    None => String::from("ok"),
+                };
+                let audit_seq = if skip_idle_audit {
+                    0
+                } else {
+                    self.record_audit(
+                        tick,
+                        caller.subject,
+                        grant_id,
+                        &req.service,
+                        &req.action,
+                        &canonical_resource,
+                        AuditOutcome::Allowed,
+                        &audit_detail,
+                    )
+                };
+                if let Some(aid) = consumed_approval_id {
+                    self.mark_approval_executed_audit(aid, audit_seq);
+                }
+                let resp = CallResponse {
+                    status: Ok(()),
+                    new_version,
+                    payload,
+                    audit_seq,
+                };
+                if let (Some(key), Some(hash)) = (req.idempotency_key, call_hash) {
+                    self.store_idempotency(caller.subject, key, hash, resp.clone());
+                }
+                resp
+            }
+            Err(failure) => {
+                let audit_seq = self.record_audit(
+                    tick,
+                    caller.subject,
+                    grant_id,
+                    &req.service,
+                    &req.action,
+                    &resource_label,
+                    AuditOutcome::from_error(failure.error),
+                    failure.detail,
+                );
+                if let Some(aid) = consumed_approval_id {
+                    self.mark_approval_executed_audit(aid, audit_seq);
+                }
+                CallResponse {
+                    status: Err(failure.error),
+                    new_version: failure.new_version,
+                    payload: failure.payload,
+                    audit_seq,
+                }
+            }
+        }
+    }
+
+    /// Dispatches an authorized service call to its concrete handler.
+    pub(crate) fn dispatch_call_action(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        raw_path: &str,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        match (req.service.as_str(), req.action.as_str()) {
+            ("vfs", "read") => self.exec_vfs_read(caller, raw_path, req),
+            ("vfs", "write") => self.exec_vfs_write(caller, raw_path, req, tick),
+            ("vfs", "list") => self.exec_vfs_list(caller, raw_path, req),
+            ("vfs", "stat") => self.exec_vfs_stat(caller, raw_path, req),
+            ("vfs", "mkdir") => self.exec_vfs_mkdir(caller, raw_path, req, tick),
+            ("vfs", "unlink") => self.exec_vfs_unlink(caller, raw_path, req, tick),
+            ("vfs", "rmdir") => self.exec_vfs_rmdir(caller, raw_path, req, tick),
+            ("vfs", "rename") => self.exec_vfs_rename(caller, raw_path, req, tick),
             ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
             ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
             ("vfs", "vault_status") => self.exec_vfs_vault_status(),
-            ("vfs", "tar_create") => self.exec_vfs_tar_create(&raw_path, req),
-            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(&raw_path, req),
-            ("vfs", "tar_list") => self.exec_vfs_tar_list(&raw_path),
-            ("snap", "create") => self.exec_snap_create(&raw_path, req),
-            ("snap", "list") => self.exec_snap_list(&raw_path),
-            ("snap", "diff") => self.exec_snap_diff(&raw_path, req),
-            ("snap", "rollback") => self.exec_snap_rollback(&raw_path, req, tick),
-            ("snap", "delete") => self.exec_snap_delete(&raw_path, req),
+            ("vfs", "tar_create") => self.exec_vfs_tar_create(raw_path, req),
+            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(raw_path, req),
+            ("vfs", "tar_list") => self.exec_vfs_tar_list(raw_path),
+            ("snap", "create") => self.exec_snap_create(raw_path, req),
+            ("snap", "list") => self.exec_snap_list(raw_path),
+            ("snap", "diff") => self.exec_snap_diff(raw_path, req),
+            ("snap", "rollback") => self.exec_snap_rollback(raw_path, req, tick),
+            ("snap", "delete") => self.exec_snap_delete(raw_path, req),
             ("audit", "tail") => self.exec_audit_tail(req),
             ("audit", "grants") => self.exec_audit_grants(caller),
             ("audit", "revoke_pid") => self.exec_audit_revoke_pid(caller, req, tick),
@@ -950,21 +1120,25 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("js", "claim_job") => self.exec_js_claim_job(caller, req),
             ("js", "complete_job") => self.exec_js_complete_job(caller, req),
             ("approval", "list") => self.exec_approval_list(caller, tick),
-            ("approval", "approve") => self.exec_approval_decide(caller, req, true, tick),
-            ("approval", "deny") => self.exec_approval_decide(caller, req, false, tick),
-            ("index", "rebuild") => self.exec_index_rebuild(&raw_path),
-            ("index", "search") => self.exec_index_search(&raw_path, req),
+            ("approval", "show") => self.exec_approval_show(caller, req, tick),
+            ("approval", "approve") => self.exec_approval_approve(caller, req, tick),
+            ("approval", "deny") => self.exec_approval_deny(caller, req, tick),
+            ("approval", "decide") => self.exec_approval_decide_exact(caller, req, tick),
+            ("approval", "execute") => self.exec_approval_execute(caller, req, tick),
+            ("approval", "wait") => self.exec_approval_wait(caller, req, tick),
+            ("index", "rebuild") => self.exec_index_rebuild(raw_path),
+            ("index", "search") => self.exec_index_search(raw_path, req),
             ("index", "stats") => self.exec_index_stats(),
             ("llm", "info") => self.exec_llm_info(),
             ("llm", "complete") => self.exec_llm_complete(req),
             ("ai", "info") => self.exec_ai_info(),
             ("ai", "infer") => self.exec_ai_infer(req),
             ("ai", "plan_mission") => self.exec_ai_plan_mission(req),
-            ("workflow", "add_rule") => self.exec_workflow_add_rule(caller, &raw_path, req),
+            ("workflow", "add_rule") => self.exec_workflow_add_rule(caller, raw_path, req),
             ("workflow", "del_rule") => self.exec_workflow_del_rule(caller, req),
             ("workflow", "list") => self.exec_workflow_list(caller),
             ("workflow", "events") => self.exec_workflow_events(caller),
-            ("workflow", "run_plan") => self.exec_workflow_run_plan(caller, &raw_path, req, tick),
+            ("workflow", "run_plan") => self.exec_workflow_run_plan(caller, raw_path, req, tick),
             ("workflow", "define") => self.exec_workflow_define(caller, req, tick),
             ("workflow", "defs") => self.exec_workflow_defs(caller),
             ("workflow", "run") => self.exec_workflow_run(caller, req, tick),
@@ -984,6 +1158,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("mission", "suspend") => self.exec_mission_suspend(caller, req, tick),
             ("mission", "resume") => self.exec_mission_resume(caller, req, tick),
             ("mission", "reconcile") => self.exec_mission_reconcile(caller, tick),
+            ("mission", "wait") => self.exec_mission_wait(caller, req),
             ("agent", "session_open") => self.exec_agent_session_open(caller, req, tick),
             ("agent", "session_info") => self.exec_agent_session_info(caller, req, tick),
             ("agent", "session_list") => self.exec_agent_session_list(caller, tick),
@@ -994,148 +1169,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("agent", "policy_show") => self.exec_agent_policy_show(caller),
             ("agent", "policy_reload") => self.exec_agent_policy_reload(caller),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
-        };
-
-        match outcome {
-            Ok((new_version, payload, canonical_resource)) => {
-                // Skip audit persistence on empty idle high-frequency polls (`ui.poll_launch`,
-                // `ui.poll_event`, `sys.poll_control`, `sys.install_status`) so interactive GUI
-                // apps and supervisor never flood `/var/audit.log` with CoW commits while idle.
-                let skip_idle_audit = match (req.service.as_str(), req.action.as_str()) {
-                    ("ui", "poll_launch") => {
-                        payload.get("has_launch").and_then(Value::as_bool) == Some(false)
-                    }
-                    ("ui", "poll_event") => {
-                        payload.get("has_event").and_then(Value::as_bool) == Some(false)
-                    }
-                    ("pty", "read") => match payload.get("data") {
-                        Some(Value::Bytes(b)) => b.is_empty(),
-                        _ => true,
-                    },
-                    ("js", "poll_spawn") => {
-                        payload.get("job_id").and_then(Value::as_u64).unwrap_or(0) == 0
-                    }
-                    ("js", "poll_result") => {
-                        payload.get("ready").and_then(Value::as_bool) != Some(true)
-                    }
-                    ("net", "https_stream_poll") => {
-                        payload
-                            .get("chunk")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                            && payload.get("done").and_then(Value::as_bool) != Some(true)
-                    }
-                    ("net", "tcp_accept") => {
-                        payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
-                    }
-                    ("net", "tcp_io") => {
-                        payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
-                            && payload
-                                .get("tx_accepted")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                                == 0
-                            && payload
-                                .get("state_code")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(3)
-                                == 0
-                    }
-                    ("ssh", "poll_control") => payload
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .is_empty(),
-                    ("sys", "poll_control") => {
-                        payload.get("has_install").and_then(Value::as_bool) == Some(false)
-                            && payload
-                                .get("power_action")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload
-                                .get("power_mode")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload
-                                .get("session_event")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload
-                                .get("open_path")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                            && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
-                            && payload.get("kill_pid").and_then(Value::as_u64).unwrap_or(0) == 0
-                            && payload
-                                .get("pty_spawn_id")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                                == 0
-                    }
-                    ("sys", "install_status")
-                    | ("sys", "telemetry")
-                    | ("sys", "set_telemetry")
-                    | ("sys", "power_info")
-                    | ("sys", "set_power_info")
-                    | ("sys", "tpm_info")
-                    | ("sys", "set_tpm_info")
-                    | ("sys", "set_diag")
-                    | ("ssh", "set_runtime")
-                    | ("ui", "status_bar")
-                    | ("session", "status") => true,
-                    _ => false,
-                };
-                let audit_detail = match consumed_approval_id {
-                    Some(id) => format!("approved_id={id}"),
-                    None => String::from("ok"),
-                };
-                let audit_seq = if skip_idle_audit {
-                    0
-                } else {
-                    self.record_audit(
-                        tick,
-                        caller.subject,
-                        grant_id,
-                        &req.service,
-                        &req.action,
-                        &canonical_resource,
-                        AuditOutcome::Allowed,
-                        &audit_detail,
-                    )
-                };
-                let resp = CallResponse {
-                    status: Ok(()),
-                    new_version,
-                    payload,
-                    audit_seq,
-                };
-                if let (Some(key), Some(hash)) = (req.idempotency_key, call_hash) {
-                    self.store_idempotency(caller.subject, key, hash, resp.clone());
-                }
-                resp
-            }
-            Err(failure) => {
-                let audit_seq = self.record_audit(
-                    tick,
-                    caller.subject,
-                    grant_id,
-                    &req.service,
-                    &req.action,
-                    &resource_label,
-                    AuditOutcome::from_error(failure.error),
-                    failure.detail,
-                );
-                CallResponse {
-                    status: Err(failure.error),
-                    new_version: failure.new_version,
-                    payload: failure.payload,
-                    audit_seq,
-                }
-            }
         }
     }
 
@@ -1158,7 +1191,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map(|entry| entry.response.clone())
     }
 
-    pub(super) fn store_idempotency(
+    pub(crate) fn store_idempotency(
         &mut self,
         subject: SubjectId,
         key: u64,

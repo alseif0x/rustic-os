@@ -582,16 +582,16 @@ fn execute_stage(
             rbus_cmds::cmd_audit(args, rbus, out)?;
             Ok(false)
         }
-        "approvals" => {
-            rbus_cmds::cmd_approvals(args, rbus, out)?;
+        "approvals" | "approval" => {
+            crate::approval_cmds::cmd_approvals_or_show(cmd, args, rbus, out)?;
             Ok(false)
         }
         "approve" => {
-            rbus_cmds::cmd_approval_decide(true, args, rbus, out)?;
+            crate::approval_cmds::cmd_approve(args, rbus, out)?;
             Ok(false)
         }
         "deny" => {
-            rbus_cmds::cmd_approval_decide(false, args, rbus, out)?;
+            crate::approval_cmds::cmd_deny(args, rbus, out)?;
             Ok(false)
         }
         "mission" => {

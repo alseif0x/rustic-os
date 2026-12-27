@@ -756,7 +756,8 @@ fn same_pid_second_session_cannot_access_first_sessions_missions_or_approvals() 
     let aid1 = approval_id(&pend1);
     assert_eq!(approve(&mut engine, aid1, 113).status, Ok(()));
     let saved_call = engine.approvals[0].call.clone();
-    let saved_resource = engine.approvals[0].resource.clone();
+    let saved_resource = engine.approvals[0].exact.resource.clone();
+    let saved_digest = engine.approvals[0].exact.request_digest_hex.clone();
     assert!(!saved_call.is_empty());
 
     // Stop Session #1 (cleanly closes ticket #1 and suspends Mission #1).
@@ -891,18 +892,30 @@ fn same_pid_second_session_cannot_access_first_sessions_missions_or_approvals() 
             true,
         )
         .unwrap();
+    let mut forged_exact =
+        rustic_agent::ExactApprovalRecord::new(rustic_agent::NewExactApprovalParams {
+            id: 999,
+            session_id: Some(sid1),
+            subject: AGENT.subject,
+            service: String::from("vfs"),
+            action: String::from("write"),
+            resource: saved_resource,
+            request_digest: rustic_crypto::sha256(&saved_call),
+            preview: String::from("forged"),
+            agent_reason: None,
+            precondition: None,
+            created_tick: 130,
+            expires_tick: 50_000,
+        });
+    forged_exact.request_digest_hex = saved_digest;
+    forged_exact.approve_once(131, None).unwrap();
     engine.approvals.push(ApprovalRecord {
-        id: 999,
-        subject: AGENT.subject,
-        session_id: Some(sid1),
-        service: String::from("vfs"),
-        action: String::from("write"),
-        resource: saved_resource,
+        exact: forged_exact,
         call: saved_call,
+        stored_request: Some(guarded_req.clone()),
         grants: vec![grant_for_guarded],
-        state: ApprovalState::Approved,
-        created_tick: 130,
-        expires_tick: 50_000,
+        orig_idempotency_key: None,
+        net_host: None,
     });
     assert_eq!(
         engine.handle_call(AGENT, &guarded_req, 137).status,
