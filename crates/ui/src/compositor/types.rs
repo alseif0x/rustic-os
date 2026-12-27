@@ -549,7 +549,10 @@ impl WindowChrome {
             (&["files", "file manager"], IconId::Files),
             (&["store", "package"], IconId::Store),
             (&["settings", "preferences"], IconId::Settings),
-            (&["guard", "approval", "security"], IconId::ShieldCheck),
+            (
+                &["agent", "guard", "approval", "security"],
+                IconId::ShieldCheck,
+            ),
             (&["copilot", "assistant", "ai "], IconId::Copilot),
             (&["editor", "notes", "code"], IconId::Editor),
             (&["sysmon", "system monitor", "monitor"], IconId::SysMon),

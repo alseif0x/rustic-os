@@ -1335,11 +1335,11 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     _click_dock_launcher(qmp, fb_w, fb_h, 6, deadline=deadline, pump=pump)
     guard_wins, _ = _wait_for_windows(
         shell,
-        lambda wins: any(w["title"] == "Agent Guard" for w in wins),
+        lambda wins: any(w["title"] in ("Agents", "Agent Guard") for w in wins),
         "M10 taskbar [Guard] click spawning /bin/approvals.elf",
         deadline,
     )
-    guard_win = next(w for w in guard_wins if w["title"] == "Agent Guard")
+    guard_win = next(w for w in guard_wins if w["title"] in ("Agents", "Agent Guard"))
     _wait_for_tree(
         shell,
         guard_win["id"],
@@ -1673,20 +1673,30 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if "Welcome to RusticOS Interactive Desktop!" not in before_approve:
         raise RuntimeError(f"M14 unapproved write mutated welcome.txt prematurely:\n{before_approve}")
 
-    # Open Agent Guard via Floating Dock [Guard] (tile 6), approve ticket #1, apply in Copilot, then Diff & Rollback!
+    # Open Agents (/bin/approvals.elf) via Floating Dock (tile 6), approve ticket #1, apply in Copilot, then Diff & Rollback!
     _click_dock_launcher(qmp, fb_w, fb_h, 6, deadline=deadline, pump=pump)
     guard2_wins, _ = _wait_for_windows(
         shell,
-        lambda wins: any(w["title"] == "Agent Guard" for w in wins),
-        "M14 Agent Guard spawn for ticket #1",
+        lambda wins: any(w["title"] in ("Agents", "Agent Guard") for w in wins),
+        "M14 Agents spawn for ticket #1",
         deadline,
     )
-    guard2_win = next(w for w in guard2_wins if w["title"] == "Agent Guard")
+    guard2_win = next(w for w in guard2_wins if w["title"] in ("Agents", "Agent Guard"))
+    guard2_init, _ = _wait_for_tree(
+        shell,
+        guard2_win["id"],
+        lambda nodes: any(n["name"] in ("tab_permissions", "approve_1") for n in nodes),
+        "M14 Agents initial semantic tree",
+        deadline,
+    )
+    if not any(n["name"] == "approve_1" for n in guard2_init):
+        perm_tab = next(n for n in guard2_init if n["name"] == "tab_permissions")
+        shell.run_command(f"ui action {guard2_win['id']} {perm_tab['id']} click", deadline)
     guard2_nodes, _ = _wait_for_tree(
         shell,
         guard2_win["id"],
         lambda nodes: any(n["name"] == "approve_1" for n in nodes),
-        "M14 Agent Guard pending ticket #1",
+        "M14 Agents pending ticket #1",
         deadline,
     )
     approve1_btn = next(n for n in guard2_nodes if n["name"] == "approve_1")
@@ -1697,7 +1707,7 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         lambda nodes: any(
             n["name"] == "status" and "Ticket #1 approved" in n["text"] for n in nodes
         ),
-        "M14 Agent Guard ticket #1 approved",
+        "M14 Agents ticket #1 approved",
         deadline,
     )
 
@@ -1718,7 +1728,10 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         raise RuntimeError(f"M14 approved write did not persist to welcome.txt:\n{after_approve}")
     checks["m14_ai_copilot_ok"] = True
 
-    # Refresh Agent Guard, click [Diff] on ai-pre-1, verify modified path, then 1-click [Rollback].
+    # Open History tab (or refresh legacy layout), click [Diff] on ai-pre-1, verify modified path, then 1-click [Rollback].
+    hist_tab = next((n for n in guard2_nodes if n["name"] == "tab_history"), None)
+    if hist_tab is not None:
+        shell.run_command(f"ui action {guard2_win['id']} {hist_tab['id']} click", deadline)
     refresh_btn = next(n for n in guard2_nodes if n["name"] == "refresh")
     shell.run_command(f"ui action {guard2_win['id']} {refresh_btn['id']} click", deadline)
     guard_snap_nodes, _ = _wait_for_tree(
@@ -2067,38 +2080,47 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if "conflict" not in br_conf_merge.lower():
         raise RuntimeError(f"M19 mission merge did not refuse conflicted mission:\n{br_conf_merge}")
 
-    # Open Agent Guard via Floating Dock [Guard] (tile 6), inspect diff & 1-click Merge ai-draft, and Discard ai-conflict.
+    # Open Agents (/bin/approvals.elf) via Floating Dock (tile 6), inspect diff & 1-click Merge ai-draft, and Abandon ai-conflict.
     _click_dock_launcher(qmp, fb_w, fb_h, 6, deadline=deadline, pump=pump)
     m19_guard_wins, _ = _wait_for_windows(
         shell,
-        lambda wins: any(w["title"] == "Agent Guard" for w in wins),
-        "M19 Agent Guard spawn for persistent CoW missions",
+        lambda wins: any(w["title"] in ("Agents", "Agent Guard") for w in wins),
+        "M19 Agents spawn for persistent CoW missions",
         deadline,
     )
-    m19_guard_win = next(w for w in m19_guard_wins if w["title"] == "Agent Guard")
+    m19_guard_win = next(w for w in m19_guard_wins if w["title"] in ("Agents", "Agent Guard"))
     m19_guard_nodes, _ = _wait_for_tree(
         shell,
         m19_guard_win["id"],
         lambda nodes: (
-            any(n["name"] == "mission_card_diff_ai-draft" for n in nodes)
-            and any(n["name"] == "mission_card_merge_ai-draft" for n in nodes)
-            and any(n["name"] == "mission_card_discard_ai-conflict" for n in nodes)
+            any(n["name"].startswith("mission_select_") and "ai-draft" in n["text"] for n in nodes)
+            and any(
+                n["name"].startswith("mission_select_") and "ai-conflict" in n["text"]
+                for n in nodes
+            )
         ),
-        "M19 Agent Guard persistent CoW mission buttons",
+        "M19 Agents persistent CoW mission rail entries",
         deadline,
     )
-    br_diff_btn = next(n for n in m19_guard_nodes if n["name"] == "mission_card_diff_ai-draft")
-    shell.run_command(f"ui action {m19_guard_win['id']} {br_diff_btn['id']} click", deadline)
-    _wait_for_tree(
+    draft_sel = next(
+        n
+        for n in m19_guard_nodes
+        if n["name"].startswith("mission_select_") and "ai-draft" in n["text"]
+    )
+    shell.run_command(f"ui action {m19_guard_win['id']} {draft_sel['id']} click", deadline)
+    m19_draft_nodes, _ = _wait_for_tree(
         shell,
         m19_guard_win["id"],
         lambda nodes: any(
-            n["name"] == "diff_summary" and "/work/draft_m19.txt" in n["text"] for n in nodes
-        ),
-        "M19 Agent Guard mission diff summary",
+            n["name"] in ("diff_summary", "diff_view_summary")
+            and "/work/draft_m19.txt" in n["text"]
+            for n in nodes
+        )
+        and any(n["name"] == "mission_merge_active" for n in nodes),
+        "M19 Agents mission diff summary",
         deadline,
     )
-    br_merge_btn = next(n for n in m19_guard_nodes if n["name"] == "mission_card_merge_ai-draft")
+    br_merge_btn = next(n for n in m19_draft_nodes if n["name"] == "mission_merge_active")
     shell.run_command(f"ui action {m19_guard_win['id']} {br_merge_btn['id']} click", deadline)
     m19_after_merge, _ = _wait_for_tree(
         shell,
@@ -2106,7 +2128,7 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         lambda nodes: any(
             n["name"] == "status" and "Merged mission ai-draft" in n["text"] for n in nodes
         ),
-        "M19 Agent Guard 1-click Merge ai-draft",
+        "M19 Agents 1-click Merge ai-draft",
         deadline,
     )
     live_after = shell.run_command("cat /work/draft_m19.txt", deadline)
@@ -2116,15 +2138,33 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if "/work/draft_m19.txt" not in idx_after:
         raise RuntimeError(f"M19 live index did not incrementally index merged file:\n{idx_after}")
 
-    br_disc_btn = next(n for n in m19_after_merge if n["name"] == "mission_card_discard_ai-conflict")
+    conf_sel = next(
+        n
+        for n in m19_after_merge
+        if n["name"].startswith("mission_select_") and "ai-conflict" in n["text"]
+    )
+    shell.run_command(f"ui action {m19_guard_win['id']} {conf_sel['id']} click", deadline)
+    m19_conf_nodes, _ = _wait_for_tree(
+        shell,
+        m19_guard_win["id"],
+        lambda nodes: any(n["name"] == "mission_abandon_active" for n in nodes),
+        "M19 Agents ai-conflict abandon button",
+        deadline,
+    )
+    br_disc_btn = next(n for n in m19_conf_nodes if n["name"] == "mission_abandon_active")
     shell.run_command(f"ui action {m19_guard_win['id']} {br_disc_btn['id']} click", deadline)
     _wait_for_tree(
         shell,
         m19_guard_win["id"],
         lambda nodes: any(
-            n["name"] == "status" and "Discarded mission ai-conflict" in n["text"] for n in nodes
+            n["name"] == "status"
+            and (
+                "Abandoned mission ai-conflict" in n["text"]
+                or "Discarded mission ai-conflict" in n["text"]
+            )
+            for n in nodes
         ),
-        "M19 Agent Guard 1-click Discard ai-conflict",
+        "M19 Agents 1-click Abandon ai-conflict",
         deadline,
     )
     shell.run_command(f"ui action {m19_guard_win['id']} 0 close", deadline)

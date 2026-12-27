@@ -71,8 +71,8 @@ const BUILTIN_APPS: &[BuiltinApp] = &[
     },
     BuiltinApp {
         id: "guard",
-        title: "Agent Guard",
-        keywords: "guard security approvals audit permissions",
+        title: "Agents",
+        keywords: "agents guard security approvals audit permissions missions runs",
     },
     BuiltinApp {
         id: "hwdiag",

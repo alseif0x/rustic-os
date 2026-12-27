@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Side-by-Side Visual Diff model, `mission.diff` response parser, and Aurora Forge v5
-//! split-pane monospace renderer for Agent Guard's `Branches` review panel (M61/M93).
+//! Full scrollable side-by-side diff model, `mission.diff` response parser, and
+//! Aurora Forge v5 split-pane monospace renderer for the Agents `Changes` tab.
 
 use alloc::format;
 use alloc::string::String;
@@ -12,29 +12,14 @@ use rustic_sdk::ui_kit::{
     WEIGHT_MEDIUM, WEIGHT_REGULAR,
 };
 
+use super::render::clip_chars;
 use super::{
-    NODE_DIFF_MERGE_ACTIVE, NODE_DIFF_NEXT_FILE, NODE_DIFF_PREV_FILE, NODE_DIFF_ROLLBACK_ACTIVE,
-    NODE_DIFF_VIEW_LABEL,
+    NODE_DIFF_NEXT_FILE, NODE_DIFF_PAGE_DOWN, NODE_DIFF_PAGE_UP, NODE_DIFF_PREV_FILE,
+    NODE_DIFF_SCROLL_DOWN, NODE_DIFF_SCROLL_UP, NODE_DIFF_VIEW_LABEL,
 };
 
-const MAX_DIFF_ROWS: usize = 9;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MissionItem {
-    pub(super) id: u64,
-    pub(super) title: String,
-    pub(super) display_branch: String,
-    pub(super) subject_pid: u64,
-    pub(super) state: String,
-    pub(super) steps_used: u64,
-    pub(super) max_steps: u64,
-    pub(super) changes: u64,
-    pub(super) conflicts: u64,
-    pub(super) egress_policy: String,
-    pub(super) active_grants: u64,
-    pub(super) reconcile_status: String,
-    pub(super) undo_available: bool,
-}
+const DIFF_ROW_H: u64 = 18;
+const DIFF_HEADER_CHROME_H: u64 = 90;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DiffLineRow {
@@ -61,9 +46,11 @@ pub(super) struct ActiveDiffView {
     pub(super) display_branch: String,
     pub(super) title: String,
     pub(super) state: String,
+    pub(super) review_digest: String,
     pub(super) conflicts: u64,
     pub(super) files: Vec<DiffFileView>,
     pub(super) selected_file: usize,
+    pub(super) scroll_offset: usize,
 }
 
 impl ActiveDiffView {
@@ -77,17 +64,23 @@ impl ActiveDiffView {
             .and_then(Value::as_str)
             .unwrap_or("branch");
         let title = payload
-            .get("title")
+            .get("name")
+            .or_else(|| payload.get("title"))
             .and_then(Value::as_str)
             .unwrap_or(display_branch);
         let state = payload
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("open");
+        let review_digest = payload
+            .get("review_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let conflicts = payload
             .get("conflicts")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+
         let mut files = Vec::new();
         if let Some(list) = payload.get("files").and_then(Value::as_list) {
             for f in list {
@@ -127,10 +120,54 @@ impl ActiveDiffView {
             display_branch: String::from(display_branch),
             title: String::from(title),
             state: String::from(state),
+            review_digest: String::from(review_digest),
             conflicts,
             files,
             selected_file: 0,
+            scroll_offset: 0,
         }
+    }
+
+    pub(super) fn current_file(&self) -> Option<&DiffFileView> {
+        self.files.get(self.selected_file)
+    }
+
+    pub(super) fn current_row_count(&self) -> usize {
+        self.current_file().map_or(0, |f| f.rows.len())
+    }
+
+    pub(super) fn clamp_scroll(&mut self, visible_rows: usize) {
+        let total = self.current_row_count();
+        let max_off = total.saturating_sub(visible_rows.max(1));
+        if self.scroll_offset > max_off {
+            self.scroll_offset = max_off;
+        }
+    }
+
+    pub(super) fn scroll_by(&mut self, delta: isize, visible_rows: usize) {
+        let total = self.current_row_count();
+        let max_off = total.saturating_sub(visible_rows.max(1));
+        let next = (self.scroll_offset as isize + delta).clamp(0, max_off as isize);
+        self.scroll_offset = next as usize;
+    }
+
+    pub(super) fn scroll_to_top(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    pub(super) fn scroll_to_bottom(&mut self, visible_rows: usize) {
+        let total = self.current_row_count();
+        self.scroll_offset = total.saturating_sub(visible_rows.max(1));
+    }
+
+    pub(super) fn step_file(&mut self, delta: isize) {
+        if self.files.is_empty() {
+            return;
+        }
+        let len = self.files.len() as isize;
+        let next = (self.selected_file as isize + delta).rem_euclid(len) as usize;
+        self.selected_file = next;
+        self.scroll_offset = 0;
     }
 
     pub(super) fn summary_text(&self) -> String {
@@ -144,15 +181,25 @@ impl ActiveDiffView {
             .map(|r| format!(" | -{} => +{}", r.left.trim(), r.right.trim()))
             .unwrap_or_default();
         format!(
-            "{} {} [{}] +{} -{}{}",
+            "{} {} [{}] +{} -{} (row {}/{}){}",
             self.display_branch,
             file.path,
             file.kind,
             file.added_lines,
             file.removed_lines,
+            self.scroll_offset.saturating_add(1).min(file.rows.len()),
+            file.rows.len(),
             first_chg
         )
     }
+}
+
+/// Computes how many monospace diff rows fit vertically inside a diff panel of height `panel_h`.
+/// Capped at 14 rows so maximized windows (e.g. 1920x1080) always stay well within `RBus`
+/// `CALL_IN_CAP` (32 KiB) while allowing full scrolling across diffs of arbitrary length.
+pub(super) fn visible_diff_rows_for_height(panel_h: u64) -> usize {
+    let body_h = panel_h.saturating_sub(DIFF_HEADER_CHROME_H);
+    (body_h / DIFF_ROW_H).clamp(1, 14) as usize
 }
 
 /// Returns adaptive `(del_bg, del_fg, add_bg, add_fg)` tailored for Dark and Light mode.
@@ -164,9 +211,9 @@ pub(super) const fn diff_line_colors(pal: &ThemePalette) -> (u32, u32, u32, u32)
     }
 }
 
-/// Renders the elevated Side-by-Side Monospace Diff Viewer card inside the `Branches` tab.
+/// Renders the elevated scrollable Side-by-Side Monospace Diff Viewer card inside `Changes`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_side_by_side_panel(
+pub(super) fn render_scrollable_diff_panel(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     active: Option<&ActiveDiffView>,
@@ -176,7 +223,7 @@ pub(super) fn render_side_by_side_panel(
     bottom_y: u64,
 ) {
     let panel_h = bottom_y.saturating_sub(panel_y);
-    if panel_h < 68 {
+    if panel_h < 72 || card_w < 160 {
         return;
     }
 
@@ -189,7 +236,7 @@ pub(super) fn render_side_by_side_panel(
             WEIGHT_BOLD,
             FAMILY_SANS,
             pal.text_primary,
-            "Side-by-Side Visual Diff",
+            "Mission Diff Viewer",
         );
         sb.divider(pal, x + 1, panel_y + 32, card_w.saturating_sub(2));
         sb.text_px(
@@ -199,7 +246,7 @@ pub(super) fn render_side_by_side_panel(
             WEIGHT_REGULAR,
             FAMILY_SANS,
             pal.text_muted,
-            "Select [Diff] on any branch or mission to inspect BASE vs STAGED changes.",
+            "Select a mission in the left rail to inspect its full scrollable branch diff.",
         );
         sb.push_node(
             NODE_DIFF_VIEW_LABEL,
@@ -214,49 +261,8 @@ pub(super) fn render_side_by_side_panel(
         return;
     };
 
-    // Right-aligned controls in the diff card header.
+    // Header row 1: File path + file switcher (< 1/N >).
     let mut right_cursor = x + card_w.saturating_sub(10);
-    let can_merge = diff.state == "open" || diff.state == "submitted";
-    let can_rollback = can_merge || diff.state == "merged" || diff.state == "suspended";
-    if diff.mission_id > 0 && can_rollback {
-        let rb_w = 72u64;
-        right_cursor = right_cursor.saturating_sub(rb_w);
-        let rb_label = if diff.state == "merged" {
-            "Undo"
-        } else {
-            "Rollback"
-        };
-        sb.button(
-            NODE_DIFF_ROLLBACK_ACTIVE,
-            "diff_rollback_active",
-            rb_label,
-            ButtonStyle::Secondary,
-            right_cursor,
-            panel_y + 5,
-            rb_w,
-            24,
-            pal,
-        );
-        right_cursor = right_cursor.saturating_sub(6);
-
-        if can_merge {
-            let mg_w = 60u64;
-            right_cursor = right_cursor.saturating_sub(mg_w);
-            sb.button(
-                NODE_DIFF_MERGE_ACTIVE,
-                "diff_merge_active",
-                "Merge",
-                ButtonStyle::Primary,
-                right_cursor,
-                panel_y + 5,
-                mg_w,
-                24,
-                pal,
-            );
-            right_cursor = right_cursor.saturating_sub(8);
-        }
-    }
-
     if diff.files.len() > 1 {
         right_cursor = right_cursor.saturating_sub(24);
         sb.button(
@@ -265,9 +271,9 @@ pub(super) fn render_side_by_side_panel(
             ">",
             ButtonStyle::Secondary,
             right_cursor,
-            panel_y + 5,
+            panel_y + 6,
             24,
-            24,
+            22,
             pal,
         );
         let counter = format!("{}/{}", diff.selected_file + 1, diff.files.len());
@@ -289,9 +295,9 @@ pub(super) fn render_side_by_side_panel(
             "<",
             ButtonStyle::Secondary,
             right_cursor,
-            panel_y + 5,
+            panel_y + 6,
             24,
-            24,
+            22,
             pal,
         );
         right_cursor = right_cursor.saturating_sub(8);
@@ -311,7 +317,7 @@ pub(super) fn render_side_by_side_panel(
     );
 
     let Some(file) = diff.files.get(diff.selected_file) else {
-        let hdr = format!("Diff {}: clean (0 staged files)", diff.display_branch);
+        let hdr = format!("Diff {}: clean (0 changed files)", diff.display_branch);
         sb.text_px(
             x + 12,
             panel_y + 10,
@@ -319,17 +325,40 @@ pub(super) fn render_side_by_side_panel(
             WEIGHT_BOLD,
             FAMILY_SANS,
             pal.text_primary,
-            &hdr,
+            &clip_chars(&hdr, (hdr_w / 7).max(12) as usize),
+        );
+        sb.divider(pal, x + 1, panel_y + 34, card_w.saturating_sub(2));
+        sb.text_px(
+            x + 12,
+            panel_y + 46,
+            12,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_muted,
+            "No file modifications recorded in this mission branch yet.",
         );
         return;
     };
 
+    if file.conflict && hdr_w > 130 {
+        right_cursor = right_cursor.saturating_sub(68);
+        sb.badge(
+            "Conflict",
+            BadgeTone::Warning,
+            right_cursor,
+            panel_y + 7,
+            64,
+            20,
+            pal,
+        );
+        right_cursor = right_cursor.saturating_sub(6);
+    }
+
+    let path_w = right_cursor.saturating_sub(x + 14).max(50);
     let hdr = format!(
-        "{}: {} (+{} -{})",
-        diff.display_branch, file.path, file.added_lines, file.removed_lines
+        "{} [{}] +{} -{}",
+        file.path, file.kind, file.added_lines, file.removed_lines
     );
-    let hdr_chars = (hdr_w / 7).max(12) as usize;
-    let hdr_clip: String = hdr.chars().take(hdr_chars).collect();
     sb.text_px(
         x + 12,
         panel_y + 10,
@@ -341,29 +370,74 @@ pub(super) fn render_side_by_side_panel(
         } else {
             pal.accent
         },
-        &hdr_clip,
+        &clip_chars(&hdr, (path_w / 7).max(10) as usize),
     );
-    if file.conflict && hdr_w > 120 {
-        sb.badge(
-            "Conflict",
-            BadgeTone::Warning,
-            right_cursor.saturating_sub(68),
-            panel_y + 7,
-            64,
+    sb.divider(pal, x + 1, panel_y + 33, card_w.saturating_sub(2));
+
+    // Header row 2: Scroll range indicator + Up/Down/PgUp/PgDn controls.
+    let visible_rows = visible_diff_rows_for_height(panel_h);
+    let total_rows = file.rows.len();
+    let max_off = total_rows.saturating_sub(visible_rows);
+    let start_idx = diff.scroll_offset.min(max_off);
+    let end_idx = (start_idx + visible_rows).min(total_rows);
+
+    let nav_y = panel_y + 38;
+    let mut nav_right = x + card_w.saturating_sub(10);
+    let nav_btns = [
+        (NODE_DIFF_PAGE_DOWN, "diff_page_down", "PgDn", 44u64),
+        (NODE_DIFF_SCROLL_DOWN, "diff_scroll_down", "Down", 46u64),
+        (NODE_DIFF_SCROLL_UP, "diff_scroll_up", "Up", 34u64),
+        (NODE_DIFF_PAGE_UP, "diff_page_up", "PgUp", 44u64),
+    ];
+    for (nid, name, label, bw) in nav_btns {
+        if nav_right < x + bw + 90 {
+            break;
+        }
+        nav_right = nav_right.saturating_sub(bw);
+        sb.button(
+            nid,
+            name,
+            label,
+            ButtonStyle::Secondary,
+            nav_right,
+            nav_y,
+            bw,
             20,
             pal,
         );
+        nav_right = nav_right.saturating_sub(5);
     }
-    sb.divider(pal, x + 1, panel_y + 34, card_w.saturating_sub(2));
 
+    let range_txt = if total_rows == 0 {
+        String::from("0 lines")
+    } else {
+        format!(
+            "Lines {}-{} / {} (wheel / Up / Down / PgUp / PgDn)",
+            start_idx + 1,
+            end_idx,
+            total_rows
+        )
+    };
+    let range_w = nav_right.saturating_sub(x + 14).max(40);
+    sb.text_px(
+        x + 12,
+        nav_y + 4,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_MONO,
+        pal.text_muted,
+        &clip_chars(&range_txt, (range_w / 7).max(8) as usize),
+    );
+
+    // Split pane headers.
     let (del_bg, del_fg, add_bg, add_fg) = diff_line_colors(pal);
-    let pane_top = panel_y + 40;
-    let inner_w = card_w.saturating_sub(20);
+    let pane_top = panel_y + 63;
+    let track_w = if total_rows > visible_rows { 8u64 } else { 0 };
+    let inner_w = card_w.saturating_sub(20 + track_w);
     let half_w = inner_w.saturating_sub(6) / 2;
     let left_x = x + 10;
     let right_x = left_x + half_w + 6;
 
-    // Split pane headers.
     sb.rounded_rect(left_x, pane_top, half_w, 20, 6, del_bg);
     sb.text_px(
         left_x + 8,
@@ -382,17 +456,16 @@ pub(super) fn render_side_by_side_panel(
         WEIGHT_BOLD,
         FAMILY_SANS,
         add_fg,
-        "STAGED (SANDBOX)",
+        "STAGED (BRANCH)",
     );
 
     let rows_y = pane_top + 24;
-    let row_h = 18u64;
-    let max_chars = (half_w.saturating_sub(36) / 7).max(8) as usize;
+    let max_chars = (half_w.saturating_sub(42) / 7).max(8) as usize;
     let row_limit_y = panel_y + panel_h.saturating_sub(6);
 
-    for (idx, row) in file.rows.iter().take(MAX_DIFF_ROWS).enumerate() {
-        let ry = rows_y + (idx as u64) * row_h;
-        if ry + row_h > row_limit_y {
+    for (slot, row) in file.rows[start_idx..end_idx].iter().enumerate() {
+        let ry = rows_y + (slot as u64) * DIFF_ROW_H;
+        if ry + DIFF_ROW_H > row_limit_y {
             break;
         }
         let (l_bg, l_fg, l_sig) = match row.kind.as_str() {
@@ -407,21 +480,21 @@ pub(super) fn render_side_by_side_panel(
         };
 
         if l_bg != pal.bg_surface {
-            sb.fill_rect(left_x, ry, half_w, row_h, l_bg);
+            sb.fill_rect(left_x, ry, half_w, DIFF_ROW_H, l_bg);
         }
         if r_bg != pal.bg_surface {
-            sb.fill_rect(right_x, ry, half_w, row_h, r_bg);
+            sb.fill_rect(right_x, ry, half_w, DIFF_ROW_H, r_bg);
         }
 
         if row.left_no > 0 || !row.left.is_empty() {
             let line = format!(
-                "{:>2}{} {}",
+                "{:>3}{} {}",
                 if row.left_no > 0 { row.left_no } else { 0 },
                 l_sig,
-                row.left.chars().take(max_chars).collect::<String>()
+                clip_chars(&row.left, max_chars)
             );
             sb.text_px(
-                left_x + 6,
+                left_x + 5,
                 ry + 3,
                 11,
                 WEIGHT_REGULAR,
@@ -432,13 +505,13 @@ pub(super) fn render_side_by_side_panel(
         }
         if row.right_no > 0 || !row.right.is_empty() {
             let line = format!(
-                "{:>2}{} {}",
+                "{:>3}{} {}",
                 if row.right_no > 0 { row.right_no } else { 0 },
                 r_sig,
-                row.right.chars().take(max_chars).collect::<String>()
+                clip_chars(&row.right, max_chars)
             );
             sb.text_px(
-                right_x + 6,
+                right_x + 5,
                 ry + 3,
                 11,
                 WEIGHT_REGULAR,
@@ -446,6 +519,24 @@ pub(super) fn render_side_by_side_panel(
                 r_fg,
                 &line,
             );
+        }
+    }
+
+    // Visual vertical scrollbar when diff exceeds the viewport.
+    if total_rows > visible_rows {
+        let track_x = x + card_w.saturating_sub(13);
+        let track_h = row_limit_y.saturating_sub(rows_y);
+        if track_h >= 24 {
+            sb.rounded_rect(track_x, rows_y, 5, track_h, 2, pal.bg_elevated);
+            let thumb_h =
+                ((track_h * (visible_rows as u64)) / (total_rows as u64)).clamp(16, track_h);
+            let travel = track_h.saturating_sub(thumb_h);
+            let thumb_y = if max_off == 0 {
+                rows_y
+            } else {
+                rows_y + (travel * (start_idx as u64)) / (max_off as u64)
+            };
+            sb.rounded_rect(track_x, thumb_y, 5, thumb_h, 2, pal.accent);
         }
     }
 }

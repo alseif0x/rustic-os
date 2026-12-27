@@ -453,6 +453,7 @@ fn resize_edges_all_eight_zones_cursor_shapes_and_app_icons() {
         ("Settings", IconId::Settings),
         ("AI Copilot", IconId::Copilot),
         ("AI", IconId::Copilot),
+        ("Agents", IconId::ShieldCheck),
         ("Agent Guard", IconId::ShieldCheck),
         ("Editor", IconId::Editor),
         ("SysMon", IconId::SysMon),
