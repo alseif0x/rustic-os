@@ -8,12 +8,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
-use rustic_rusticfs::{DiffEntry, DirEntry, FileKind, FsStats, SnapshotInfo, Stat};
+use rustic_rusticfs::{
+    BranchId, BranchState, DiffEntry, DirEntry, FileKind, FsStats, SnapshotInfo, Stat, TreeRef,
+};
 
 use crate::backend::VfsBackend;
 use crate::cap::{CapabilityRoot, VfsRights};
 use crate::error::VfsError;
 use crate::path::{is_within_prefix, normalize_path, split_parent_name, validate_path_chars};
+use crate::resolve::{
+    MISSIONS_PREFIX, ResolveMode, ResolvedTarget, parse_canonical_branch_id, split_mission_path,
+};
 
 /// Authenticated client session identifier (assigned by the supervisor/VFS service).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,9 +107,21 @@ pub enum SeekFrom {
     End(i64),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HandleTarget {
+    Mount {
+        mount_point: String,
+        rel_path: String,
+    },
+    Branch {
+        id: BranchId,
+        branch_path: String,
+    },
+}
+
 struct OpenHandle {
-    mount_point: String,
-    rel_path: String,
+    target: HandleTarget,
+    vfs_path: String,
     flags: OpenFlags,
     offset: u64,
 }
@@ -157,12 +174,17 @@ impl Vfs {
     }
 
     /// Mounts `backend` at canonical `mount_point` (e.g. `"/"`, `"/tmp"`, `"/fat"`).
+    ///
+    /// Mounting on or inside the reserved virtual `"/missions"` namespace is rejected.
     pub fn mount(
         &mut self,
         mount_point: &str,
         backend: Box<dyn VfsBackend>,
     ) -> Result<(), VfsError> {
         let norm = normalize_path(mount_point)?;
+        if is_within_prefix(&norm, MISSIONS_PREFIX) {
+            return Err(VfsError::InvalidArg);
+        }
         if self.mounts.contains_key(&norm) {
             return Err(VfsError::AlreadyExists);
         }
@@ -177,7 +199,10 @@ impl Vfs {
             return Err(VfsError::NotFound);
         }
         for session in self.clients.values() {
-            if session.handles.values().any(|h| h.mount_point == norm) {
+            if session.handles.values().any(|h| match &h.target {
+                HandleTarget::Mount { mount_point, .. } => mount_point == &norm,
+                HandleTarget::Branch { .. } => norm == "/",
+            }) {
                 return Err(VfsError::Busy);
             }
         }
@@ -285,43 +310,77 @@ impl Vfs {
             required |= VfsRights::CREATE;
         }
 
-        let abs_path = self.authorize_path(client, path, required)?;
-        let (mount_point, rel_path) = self.resolve_mount(&abs_path)?;
-        self.check_symlink_confinement(client, &mount_point, &rel_path)?;
-        let backend = self
-            .mounts
-            .get_mut(&mount_point)
-            .ok_or(VfsError::NotFound)?;
+        if flags.contains(OpenFlags::CREATE) {
+            self.reject_direct_missions_mutation(client, path, required)?;
+        }
 
-        match backend.stat(&rel_path) {
-            Ok(stat) => {
-                if stat.kind == FileKind::Directory {
+        let exclusive_create =
+            flags.contains(OpenFlags::CREATE) && flags.contains(OpenFlags::EXCLUSIVE);
+        let mode = if exclusive_create {
+            ResolveMode::NoFollowFinal
+        } else if flags.contains(OpenFlags::CREATE) {
+            ResolveMode::FollowAllowMissing
+        } else {
+            ResolveMode::FollowExisting
+        };
+        let resolved = self.resolve_path(client, path, required, mode)?;
+        let wants_write = flags.contains(OpenFlags::WRITE)
+            || flags.contains(OpenFlags::CREATE)
+            || flags.contains(OpenFlags::TRUNCATE);
+
+        let (target, vfs_path) = match resolved {
+            ResolvedTarget::MissionsRoot => return Err(VfsError::IsDirectory),
+            ResolvedTarget::Branch {
+                id,
+                scope,
+                branch_path,
+                vfs_path,
+            } => {
+                if branch_path == scope {
                     return Err(VfsError::IsDirectory);
                 }
-                if flags.contains(OpenFlags::CREATE) && flags.contains(OpenFlags::EXCLUSIVE) {
-                    return Err(VfsError::AlreadyExists);
+                let root = self.root_backend_mut().ok_or(VfsError::NotFound)?;
+                if wants_write && root.branch_info(id)?.state != BranchState::Open {
+                    return Err(VfsError::ReadOnly);
                 }
-                if flags.contains(OpenFlags::TRUNCATE) {
-                    backend.truncate(&rel_path, 0, tick)?;
-                }
+                let tree = TreeRef::Branch(id);
+                Self::prepare_open_target(root, tree, &branch_path, flags, exclusive_create, tick)?;
+                (HandleTarget::Branch { id, branch_path }, vfs_path)
             }
-            Err(VfsError::NotFound) => {
-                if flags.contains(OpenFlags::CREATE) {
-                    backend.create_file(&rel_path, tick)?;
-                } else {
-                    return Err(VfsError::NotFound);
-                }
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                vfs_path,
+            } => {
+                let backend = self
+                    .mounts
+                    .get_mut(&mount_point)
+                    .ok_or(VfsError::NotFound)?;
+                Self::prepare_open_target(
+                    &mut **backend,
+                    TreeRef::Live,
+                    &rel_path,
+                    flags,
+                    exclusive_create,
+                    tick,
+                )?;
+                (
+                    HandleTarget::Mount {
+                        mount_point,
+                        rel_path,
+                    },
+                    vfs_path,
+                )
             }
-            Err(err) => return Err(err),
-        }
+        };
 
         let session = self.clients.get_mut(&client).ok_or(VfsError::Denied)?;
         let fd = session.alloc_fd()?;
         session.handles.insert(
             fd,
             OpenHandle {
-                mount_point,
-                rel_path,
+                target,
+                vfs_path,
                 flags,
                 offset: 0,
             },
@@ -329,9 +388,50 @@ impl Vfs {
         Ok(fd)
     }
 
+    fn prepare_open_target(
+        backend: &mut dyn VfsBackend,
+        tree: TreeRef,
+        path: &str,
+        flags: OpenFlags,
+        exclusive_create: bool,
+        tick: u64,
+    ) -> Result<(), VfsError> {
+        if exclusive_create {
+            return match backend.lstat_in(tree, path) {
+                Ok(stat) if stat.kind == FileKind::Directory => Err(VfsError::IsDirectory),
+                Ok(_) => Err(VfsError::AlreadyExists),
+                Err(VfsError::NotFound) => {
+                    backend.create_file_in(tree, path, tick)?;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            };
+        }
+        match backend.stat_in(tree, path) {
+            Ok(stat) => {
+                if stat.kind == FileKind::Directory {
+                    return Err(VfsError::IsDirectory);
+                }
+                if flags.contains(OpenFlags::TRUNCATE) {
+                    backend.truncate_in(tree, path, 0, tick)?;
+                }
+                Ok(())
+            }
+            Err(VfsError::NotFound) => {
+                if flags.contains(OpenFlags::CREATE) {
+                    backend.create_file_in(tree, path, tick)?;
+                    Ok(())
+                } else {
+                    Err(VfsError::NotFound)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Reads bytes from open file `fd` into `out`, advancing the handle offset.
     pub fn read(&mut self, client: ClientId, fd: Fd, out: &mut [u8]) -> Result<usize, VfsError> {
-        let (mount_point, rel_path, offset) = {
+        let (root, vfs_path, offset) = {
             let session = self.clients.get(&client).ok_or(VfsError::Denied)?;
             if !session.root.rights.contains(VfsRights::READ) {
                 return Err(VfsError::Denied);
@@ -340,15 +440,31 @@ impl Vfs {
             if !handle.flags.contains(OpenFlags::READ) {
                 return Err(VfsError::Denied);
             }
-            (
-                handle.mount_point.clone(),
-                handle.rel_path.clone(),
-                handle.offset,
-            )
+            (session.root.clone(), handle.vfs_path.clone(), handle.offset)
         };
 
-        let backend = self.mounts.get(&mount_point).ok_or(VfsError::NotFound)?;
-        let read_bytes = backend.read_at(&rel_path, offset, out)?;
+        let resolved =
+            self.resolve_abs_for_root(&root, &vfs_path, ResolveMode::FollowExisting, 0)?;
+        let read_bytes = match resolved {
+            ResolvedTarget::MissionsRoot => return Err(VfsError::IsDirectory),
+            ResolvedTarget::Branch {
+                id, branch_path, ..
+            } => self.root_backend().ok_or(VfsError::NotFound)?.read_at_in(
+                TreeRef::Branch(id),
+                &branch_path,
+                offset,
+                out,
+            )?,
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => self
+                .mounts
+                .get(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .read_at(&rel_path, offset, out)?,
+        };
 
         if let Some(session) = self.clients.get_mut(&client)
             && let Some(handle) = session.handles.get_mut(&fd)
@@ -366,7 +482,7 @@ impl Vfs {
         data: &[u8],
         tick: u64,
     ) -> Result<usize, VfsError> {
-        let (mount_point, rel_path, offset, append) = {
+        let (root, vfs_path, offset, append) = {
             let session = self.clients.get(&client).ok_or(VfsError::Denied)?;
             if !session.root.rights.contains(VfsRights::WRITE) {
                 return Err(VfsError::Denied);
@@ -376,23 +492,48 @@ impl Vfs {
                 return Err(VfsError::Denied);
             }
             (
-                handle.mount_point.clone(),
-                handle.rel_path.clone(),
+                session.root.clone(),
+                handle.vfs_path.clone(),
                 handle.offset,
                 handle.flags.contains(OpenFlags::APPEND),
             )
         };
 
-        let backend = self
-            .mounts
-            .get_mut(&mount_point)
-            .ok_or(VfsError::NotFound)?;
-        let write_offset = if append {
-            backend.stat(&rel_path)?.size
-        } else {
-            offset
+        let resolved =
+            self.resolve_abs_for_root(&root, &vfs_path, ResolveMode::FollowExisting, 0)?;
+        let (write_offset, written) = match resolved {
+            ResolvedTarget::MissionsRoot => return Err(VfsError::IsDirectory),
+            ResolvedTarget::Branch {
+                id, branch_path, ..
+            } => {
+                let tree = TreeRef::Branch(id);
+                let backend = self.root_backend_mut().ok_or(VfsError::NotFound)?;
+                let off = if append {
+                    backend.stat_in(tree, &branch_path)?.size
+                } else {
+                    offset
+                };
+                let n = backend.write_at_in(tree, &branch_path, off, data, tick)?;
+                (off, n)
+            }
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => {
+                let backend = self
+                    .mounts
+                    .get_mut(&mount_point)
+                    .ok_or(VfsError::NotFound)?;
+                let off = if append {
+                    backend.stat(&rel_path)?.size
+                } else {
+                    offset
+                };
+                let n = backend.write_at(&rel_path, off, data, tick)?;
+                (off, n)
+            }
         };
-        let written = backend.write_at(&rel_path, write_offset, data, tick)?;
 
         if let Some(session) = self.clients.get_mut(&client)
             && let Some(handle) = session.handles.get_mut(&fd)
@@ -404,25 +545,43 @@ impl Vfs {
 
     /// Repositions the offset of open file `fd` and returns the new absolute offset.
     pub fn seek(&mut self, client: ClientId, fd: Fd, pos: SeekFrom) -> Result<u64, VfsError> {
-        let (mount_point, rel_path, current_offset) = {
+        let (root, vfs_path, current_offset) = {
             let session = self.clients.get(&client).ok_or(VfsError::Denied)?;
             let handle = session.handles.get(&fd).ok_or(VfsError::BadHandle)?;
             if !handle_has_live_access(session.root.rights, handle.flags) {
                 return Err(VfsError::Denied);
             }
-            (
-                handle.mount_point.clone(),
-                handle.rel_path.clone(),
-                handle.offset,
-            )
+            (session.root.clone(), handle.vfs_path.clone(), handle.offset)
         };
 
         let new_offset = match pos {
             SeekFrom::Start(off) => off,
             SeekFrom::Current(delta) => apply_signed_offset(current_offset, delta)?,
             SeekFrom::End(delta) => {
-                let backend = self.mounts.get(&mount_point).ok_or(VfsError::NotFound)?;
-                let size = backend.stat(&rel_path)?.size;
+                let resolved =
+                    self.resolve_abs_for_root(&root, &vfs_path, ResolveMode::FollowExisting, 0)?;
+                let size = match resolved {
+                    ResolvedTarget::MissionsRoot => return Err(VfsError::IsDirectory),
+                    ResolvedTarget::Branch {
+                        id, branch_path, ..
+                    } => {
+                        self.root_backend()
+                            .ok_or(VfsError::NotFound)?
+                            .stat_in(TreeRef::Branch(id), &branch_path)?
+                            .size
+                    }
+                    ResolvedTarget::Mount {
+                        mount_point,
+                        rel_path,
+                        ..
+                    } => {
+                        self.mounts
+                            .get(&mount_point)
+                            .ok_or(VfsError::NotFound)?
+                            .stat(&rel_path)?
+                            .size
+                    }
+                };
                 apply_signed_offset(size, delta)?
             }
         };
@@ -444,17 +603,46 @@ impl Vfs {
 
     /// Queries metadata for `path` (following symbolic links).
     pub fn stat(&self, client: ClientId, path: &str) -> Result<Stat, VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::READ)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        self.check_symlink_confinement(client, &mp, &rel)?;
-        self.mounts.get(&mp).ok_or(VfsError::NotFound)?.stat(&rel)
+        match self.resolve_path(client, path, VfsRights::READ, ResolveMode::FollowExisting)? {
+            ResolvedTarget::MissionsRoot => self.missions_root_stat(),
+            ResolvedTarget::Branch {
+                id, branch_path, ..
+            } => self
+                .root_backend()
+                .ok_or(VfsError::NotFound)?
+                .stat_in(TreeRef::Branch(id), &branch_path),
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => self
+                .mounts
+                .get(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .stat(&rel_path),
+        }
     }
 
     /// Queries metadata for `path` without following the final component if it is a symlink.
     pub fn lstat(&self, client: ClientId, path: &str) -> Result<Stat, VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::READ)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        self.mounts.get(&mp).ok_or(VfsError::NotFound)?.lstat(&rel)
+        match self.resolve_path(client, path, VfsRights::READ, ResolveMode::NoFollowFinal)? {
+            ResolvedTarget::MissionsRoot => self.missions_root_stat(),
+            ResolvedTarget::Branch {
+                id, branch_path, ..
+            } => self
+                .root_backend()
+                .ok_or(VfsError::NotFound)?
+                .lstat_in(TreeRef::Branch(id), &branch_path),
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => self
+                .mounts
+                .get(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .lstat(&rel_path),
+        }
     }
 
     /// Creates a symbolic link at `link_path` pointing to `target`.
@@ -465,44 +653,89 @@ impl Vfs {
         target: &str,
         tick: u64,
     ) -> Result<Stat, VfsError> {
-        let abs_link = self.authorize_path(client, link_path, VfsRights::CREATE)?;
         validate_path_chars(target)?;
-        if let Some(root) = self.client_root(client)
-            && root.prefix != "/"
-        {
-            let eff_target = if target.starts_with('/') {
-                String::from(target)
-            } else {
-                let (parent, _) = split_parent_name(&abs_link)?;
-                if parent == "/" {
-                    format!("/{target}")
+        self.reject_direct_missions_mutation(client, link_path, VfsRights::CREATE)?;
+        let resolved = self.resolve_path(
+            client,
+            link_path,
+            VfsRights::CREATE,
+            ResolveMode::NoFollowFinal,
+        )?;
+        let root = self.client_root(client).ok_or(VfsError::Denied)?.clone();
+
+        let check_restricted_target = |resolved_vfs_path: &str| -> Result<(), VfsError> {
+            if root.prefix != "/" {
+                let eff_target = if target.starts_with('/') {
+                    String::from(target)
                 } else {
-                    format!("{parent}/{target}")
+                    let (parent, _) = split_parent_name(resolved_vfs_path)?;
+                    if parent == "/" {
+                        format!("/{target}")
+                    } else {
+                        format!("{parent}/{target}")
+                    }
+                };
+                root.resolve_and_check(&eff_target, VfsRights::NONE)?;
+            }
+            Ok(())
+        };
+
+        match resolved {
+            ResolvedTarget::MissionsRoot => Err(VfsError::AlreadyExists),
+            ResolvedTarget::Branch {
+                id,
+                scope,
+                branch_path,
+                vfs_path,
+            } => {
+                if branch_path == scope {
+                    return Err(VfsError::AlreadyExists);
                 }
-            };
-            root.resolve_and_check(&eff_target, VfsRights::NONE)?;
+                check_restricted_target(&vfs_path)?;
+                self.root_backend_mut()
+                    .ok_or(VfsError::NotFound)?
+                    .symlink_in(TreeRef::Branch(id), &branch_path, target, tick)
+            }
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                vfs_path,
+            } => {
+                if rel_path == "/" {
+                    return Err(VfsError::AlreadyExists);
+                }
+                check_restricted_target(&vfs_path)?;
+                self.mounts
+                    .get_mut(&mount_point)
+                    .ok_or(VfsError::NotFound)?
+                    .symlink(&rel_path, target, tick)
+            }
         }
-        let (mp, rel) = self.resolve_mount(&abs_link)?;
-        if rel == "/" {
-            return Err(VfsError::AlreadyExists);
-        }
-        self.mounts
-            .get_mut(&mp)
-            .ok_or(VfsError::NotFound)?
-            .symlink(&rel, target, tick)
     }
 
     /// Reads the raw UTF-8 target string of the symbolic link at `path`.
     pub fn readlink(&self, client: ClientId, path: &str) -> Result<String, VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::READ)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        self.mounts
-            .get(&mp)
-            .ok_or(VfsError::NotFound)?
-            .readlink(&rel)
+        match self.resolve_path(client, path, VfsRights::READ, ResolveMode::NoFollowFinal)? {
+            ResolvedTarget::MissionsRoot => Err(VfsError::InvalidArg),
+            ResolvedTarget::Branch {
+                id, branch_path, ..
+            } => self
+                .root_backend()
+                .ok_or(VfsError::NotFound)?
+                .readlink_in(TreeRef::Branch(id), &branch_path),
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => self
+                .mounts
+                .get(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .readlink(&rel_path),
+        }
     }
 
-    /// Creates a hard link at `new_path` pointing to `existing_path` within the same mount.
+    /// Creates a hard link at `new_path` pointing to `existing_path` within the same mount/branch.
     pub fn hardlink(
         &mut self,
         client: ClientId,
@@ -510,51 +743,144 @@ impl Vfs {
         new_path: &str,
         tick: u64,
     ) -> Result<Stat, VfsError> {
-        let abs_existing = self.authorize_path(client, existing_path, VfsRights::READ)?;
-        let abs_new = self.authorize_path(client, new_path, VfsRights::CREATE)?;
-        let (mp_old, rel_old) = self.resolve_mount(&abs_existing)?;
-        let (mp_new, rel_new) = self.resolve_mount(&abs_new)?;
-        if mp_old != mp_new {
-            return Err(VfsError::CrossMount);
+        let old = self.resolve_path(
+            client,
+            existing_path,
+            VfsRights::READ,
+            ResolveMode::NoFollowFinal,
+        )?;
+        self.reject_direct_missions_mutation(client, new_path, VfsRights::CREATE)?;
+        let new = self.resolve_path(
+            client,
+            new_path,
+            VfsRights::CREATE,
+            ResolveMode::NoFollowFinal,
+        )?;
+
+        match (old, new) {
+            (
+                ResolvedTarget::Branch {
+                    id: id_old,
+                    scope: scope_old,
+                    branch_path: p_old,
+                    ..
+                },
+                ResolvedTarget::Branch {
+                    id: id_new,
+                    scope: scope_new,
+                    branch_path: p_new,
+                    ..
+                },
+            ) => {
+                if id_old != id_new {
+                    return Err(VfsError::CrossMount);
+                }
+                if p_old == scope_old {
+                    return Err(VfsError::IsDirectory);
+                }
+                if p_new == scope_new {
+                    return Err(VfsError::AlreadyExists);
+                }
+                self.root_backend_mut()
+                    .ok_or(VfsError::NotFound)?
+                    .hardlink_in(TreeRef::Branch(id_old), &p_old, &p_new, tick)
+            }
+            (
+                ResolvedTarget::Mount {
+                    mount_point: mp_old,
+                    rel_path: rel_old,
+                    ..
+                },
+                ResolvedTarget::Mount {
+                    mount_point: mp_new,
+                    rel_path: rel_new,
+                    ..
+                },
+            ) => {
+                if mp_old != mp_new {
+                    return Err(VfsError::CrossMount);
+                }
+                if rel_old == "/" {
+                    return Err(VfsError::IsDirectory);
+                }
+                if rel_new == "/" {
+                    return Err(VfsError::AlreadyExists);
+                }
+                self.mounts
+                    .get_mut(&mp_old)
+                    .ok_or(VfsError::NotFound)?
+                    .hardlink(&rel_old, &rel_new, tick)
+            }
+            _ => Err(VfsError::CrossMount),
         }
-        if rel_old == "/" {
-            return Err(VfsError::IsDirectory);
-        }
-        if rel_new == "/" {
-            return Err(VfsError::AlreadyExists);
-        }
-        self.mounts
-            .get_mut(&mp_old)
-            .ok_or(VfsError::NotFound)?
-            .hardlink(&rel_old, &rel_new, tick)
     }
 
     /// Discards unallocated free blocks on the mount covering `path`, returning blocks trimmed.
     pub fn trim(&mut self, client: ClientId, path: &str) -> Result<u64, VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::WRITE)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
-        self.mounts.get_mut(&mp).ok_or(VfsError::NotFound)?.trim()
+        match self.resolve_path(client, path, VfsRights::WRITE, ResolveMode::FollowExisting)? {
+            ResolvedTarget::MissionsRoot | ResolvedTarget::Branch { .. } => {
+                Err(VfsError::Unsupported)
+            }
+            ResolvedTarget::Mount { mount_point, .. } => self
+                .mounts
+                .get_mut(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .trim(),
+        }
     }
 
     /// Lists directory entries at `path`.
     pub fn readdir(&self, client: ClientId, path: &str) -> Result<Vec<DirEntry>, VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::READ)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        self.check_symlink_confinement(client, &mp, &rel)?;
-        self.mounts
-            .get(&mp)
-            .ok_or(VfsError::NotFound)?
-            .readdir(&rel)
+        match self.resolve_path(client, path, VfsRights::READ, ResolveMode::FollowExisting)? {
+            ResolvedTarget::MissionsRoot => self.missions_root_readdir(),
+            ResolvedTarget::Branch {
+                id, branch_path, ..
+            } => self
+                .root_backend()
+                .ok_or(VfsError::NotFound)?
+                .readdir_in(TreeRef::Branch(id), &branch_path),
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => self
+                .mounts
+                .get(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .readdir(&rel_path),
+        }
     }
 
     /// Creates a new directory at `path`.
     pub fn mkdir(&mut self, client: ClientId, path: &str, tick: u64) -> Result<Stat, VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::CREATE)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        self.mounts
-            .get_mut(&mp)
-            .ok_or(VfsError::NotFound)?
-            .mkdir(&rel, tick)
+        self.reject_direct_missions_mutation(client, path, VfsRights::CREATE)?;
+        match self.resolve_path(client, path, VfsRights::CREATE, ResolveMode::NoFollowFinal)? {
+            ResolvedTarget::MissionsRoot => Err(VfsError::AlreadyExists),
+            ResolvedTarget::Branch {
+                id,
+                scope,
+                branch_path,
+                ..
+            } => {
+                if branch_path == scope {
+                    return Err(VfsError::AlreadyExists);
+                }
+                self.root_backend_mut().ok_or(VfsError::NotFound)?.mkdir_in(
+                    TreeRef::Branch(id),
+                    &branch_path,
+                    tick,
+                )
+            }
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => self
+                .mounts
+                .get_mut(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .mkdir(&rel_path, tick),
+        }
     }
 
     /// Resizes an existing regular file at `path`.
@@ -565,42 +891,102 @@ impl Vfs {
         new_size: u64,
         tick: u64,
     ) -> Result<(), VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::WRITE)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        self.check_symlink_confinement(client, &mp, &rel)?;
-        self.mounts
-            .get_mut(&mp)
-            .ok_or(VfsError::NotFound)?
-            .truncate(&rel, new_size, tick)
+        match self.resolve_path(client, path, VfsRights::WRITE, ResolveMode::FollowExisting)? {
+            ResolvedTarget::MissionsRoot => Err(VfsError::IsDirectory),
+            ResolvedTarget::Branch {
+                id,
+                scope,
+                branch_path,
+                ..
+            } => {
+                if branch_path == scope {
+                    return Err(VfsError::IsDirectory);
+                }
+                self.root_backend_mut()
+                    .ok_or(VfsError::NotFound)?
+                    .truncate_in(TreeRef::Branch(id), &branch_path, new_size, tick)
+            }
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => self
+                .mounts
+                .get_mut(&mount_point)
+                .ok_or(VfsError::NotFound)?
+                .truncate(&rel_path, new_size, tick),
+        }
     }
 
-    /// Deletes a regular file at `path`.
+    /// Deletes a regular file or symbolic link at `path`.
     pub fn unlink(&mut self, client: ClientId, path: &str, tick: u64) -> Result<(), VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::DELETE)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        if rel == "/" {
-            return Err(VfsError::IsDirectory);
+        match self.resolve_path(client, path, VfsRights::DELETE, ResolveMode::NoFollowFinal)? {
+            ResolvedTarget::MissionsRoot => Err(VfsError::IsDirectory),
+            ResolvedTarget::Branch {
+                id,
+                scope,
+                branch_path,
+                ..
+            } => {
+                if branch_path == scope {
+                    return Err(VfsError::IsDirectory);
+                }
+                self.root_backend_mut()
+                    .ok_or(VfsError::NotFound)?
+                    .unlink_in(TreeRef::Branch(id), &branch_path, tick)
+            }
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => {
+                if rel_path == "/" {
+                    return Err(VfsError::IsDirectory);
+                }
+                self.mounts
+                    .get_mut(&mount_point)
+                    .ok_or(VfsError::NotFound)?
+                    .unlink(&rel_path, tick)
+            }
         }
-        self.mounts
-            .get_mut(&mp)
-            .ok_or(VfsError::NotFound)?
-            .unlink(&rel, tick)
     }
 
     /// Deletes an empty directory at `path`.
     pub fn rmdir(&mut self, client: ClientId, path: &str, tick: u64) -> Result<(), VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::DELETE)?;
-        let (mp, rel) = self.resolve_mount(&abs)?;
-        if rel == "/" {
-            return Err(VfsError::Busy);
+        match self.resolve_path(client, path, VfsRights::DELETE, ResolveMode::NoFollowFinal)? {
+            ResolvedTarget::MissionsRoot => Err(VfsError::ReadOnly),
+            ResolvedTarget::Branch {
+                id,
+                scope,
+                branch_path,
+                ..
+            } => {
+                if branch_path == scope {
+                    return Err(VfsError::Denied);
+                }
+                self.root_backend_mut().ok_or(VfsError::NotFound)?.rmdir_in(
+                    TreeRef::Branch(id),
+                    &branch_path,
+                    tick,
+                )
+            }
+            ResolvedTarget::Mount {
+                mount_point,
+                rel_path,
+                ..
+            } => {
+                if rel_path == "/" {
+                    return Err(VfsError::Busy);
+                }
+                self.mounts
+                    .get_mut(&mount_point)
+                    .ok_or(VfsError::NotFound)?
+                    .rmdir(&rel_path, tick)
+            }
         }
-        self.mounts
-            .get_mut(&mp)
-            .ok_or(VfsError::NotFound)?
-            .rmdir(&rel, tick)
     }
 
-    /// Renames or moves `old_path` to `new_path` within the same mount.
+    /// Renames or moves `old_path` to `new_path` within the same mount or branch.
     pub fn rename(
         &mut self,
         client: ClientId,
@@ -609,20 +995,59 @@ impl Vfs {
         tick: u64,
     ) -> Result<(), VfsError> {
         let required = VfsRights::WRITE | VfsRights::DELETE;
-        let abs_old = self.authorize_path(client, old_path, required)?;
-        let abs_new = self.authorize_path(client, new_path, required)?;
-        let (mp_old, rel_old) = self.resolve_mount(&abs_old)?;
-        let (mp_new, rel_new) = self.resolve_mount(&abs_new)?;
-        if mp_old != mp_new {
-            return Err(VfsError::CrossMount);
+        let old = self.resolve_path(client, old_path, required, ResolveMode::NoFollowFinal)?;
+        let new = self.resolve_path(client, new_path, required, ResolveMode::NoFollowFinal)?;
+
+        match (old, new) {
+            (
+                ResolvedTarget::Branch {
+                    id: id_old,
+                    scope: scope_old,
+                    branch_path: p_old,
+                    ..
+                },
+                ResolvedTarget::Branch {
+                    id: id_new,
+                    scope: scope_new,
+                    branch_path: p_new,
+                    ..
+                },
+            ) => {
+                if id_old != id_new {
+                    return Err(VfsError::CrossMount);
+                }
+                if p_old == scope_old || p_new == scope_new {
+                    return Err(VfsError::InvalidArg);
+                }
+                self.root_backend_mut()
+                    .ok_or(VfsError::NotFound)?
+                    .rename_in(TreeRef::Branch(id_old), &p_old, &p_new, tick)
+            }
+            (
+                ResolvedTarget::Mount {
+                    mount_point: mp_old,
+                    rel_path: rel_old,
+                    ..
+                },
+                ResolvedTarget::Mount {
+                    mount_point: mp_new,
+                    rel_path: rel_new,
+                    ..
+                },
+            ) => {
+                if mp_old != mp_new {
+                    return Err(VfsError::CrossMount);
+                }
+                if rel_old == "/" || rel_new == "/" {
+                    return Err(VfsError::InvalidArg);
+                }
+                self.mounts
+                    .get_mut(&mp_old)
+                    .ok_or(VfsError::NotFound)?
+                    .rename(&rel_old, &rel_new, tick)
+            }
+            _ => Err(VfsError::CrossMount),
         }
-        if rel_old == "/" || rel_new == "/" {
-            return Err(VfsError::InvalidArg);
-        }
-        self.mounts
-            .get_mut(&mp_old)
-            .ok_or(VfsError::NotFound)?
-            .rename(&rel_old, &rel_new, tick)
     }
 
     /// Flushes the mount backing open descriptor `fd`.
@@ -633,7 +1058,10 @@ impl Vfs {
             if !handle_has_live_access(session.root.rights, handle.flags) {
                 return Err(VfsError::Denied);
             }
-            handle.mount_point.clone()
+            match &handle.target {
+                HandleTarget::Mount { mount_point, .. } => mount_point.clone(),
+                HandleTarget::Branch { .. } => String::from("/"),
+            }
         };
         self.mounts
             .get_mut(&mount_point)
@@ -643,8 +1071,11 @@ impl Vfs {
 
     /// Flushes the mount covering `path`.
     pub fn sync_path(&mut self, client: ClientId, path: &str) -> Result<(), VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::WRITE)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
+        let mp =
+            match self.resolve_path(client, path, VfsRights::WRITE, ResolveMode::FollowExisting)? {
+                ResolvedTarget::MissionsRoot | ResolvedTarget::Branch { .. } => String::from("/"),
+                ResolvedTarget::Mount { mount_point, .. } => mount_point,
+            };
         self.mounts.get_mut(&mp).ok_or(VfsError::NotFound)?.sync()?;
         if mp == crate::vault::VAULT_MOUNT_PATH {
             self.persist_vault_if_mounted(0)?;
@@ -654,8 +1085,11 @@ impl Vfs {
 
     /// Queries filesystem statistics for the mount covering `path`.
     pub fn statfs(&self, client: ClientId, path: &str) -> Result<FsStats, VfsError> {
-        let abs = self.authorize_path(client, path, VfsRights::READ)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
+        let mp =
+            match self.resolve_path(client, path, VfsRights::READ, ResolveMode::FollowExisting)? {
+                ResolvedTarget::MissionsRoot | ResolvedTarget::Branch { .. } => String::from("/"),
+                ResolvedTarget::Mount { mount_point, .. } => mount_point,
+            };
         Ok(self.mounts.get(&mp).ok_or(VfsError::NotFound)?.stats())
     }
 
@@ -667,8 +1101,7 @@ impl Vfs {
         name: &str,
         tick: u64,
     ) -> Result<SnapshotInfo, VfsError> {
-        let abs = self.authorize_path(client, mount_path, VfsRights::SNAPSHOT)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
+        let mp = self.resolve_snapshot_mount(client, mount_path)?;
         self.mounts
             .get_mut(&mp)
             .ok_or(VfsError::NotFound)?
@@ -681,8 +1114,7 @@ impl Vfs {
         client: ClientId,
         mount_path: &str,
     ) -> Result<Vec<SnapshotInfo>, VfsError> {
-        let abs = self.authorize_path(client, mount_path, VfsRights::SNAPSHOT)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
+        let mp = self.resolve_snapshot_mount(client, mount_path)?;
         self.mounts
             .get(&mp)
             .ok_or(VfsError::NotFound)?
@@ -697,8 +1129,7 @@ impl Vfs {
         name: &str,
         tick: u64,
     ) -> Result<(), VfsError> {
-        let abs = self.authorize_path(client, mount_path, VfsRights::SNAPSHOT)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
+        let mp = self.resolve_snapshot_mount(client, mount_path)?;
         self.mounts
             .get_mut(&mp)
             .ok_or(VfsError::NotFound)?
@@ -712,8 +1143,7 @@ impl Vfs {
         mount_path: &str,
         name: &str,
     ) -> Result<(), VfsError> {
-        let abs = self.authorize_path(client, mount_path, VfsRights::SNAPSHOT)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
+        let mp = self.resolve_snapshot_mount(client, mount_path)?;
         self.mounts
             .get_mut(&mp)
             .ok_or(VfsError::NotFound)?
@@ -728,76 +1158,55 @@ impl Vfs {
         from_snap: Option<&str>,
         to_snap: Option<&str>,
     ) -> Result<Vec<DiffEntry>, VfsError> {
-        let abs = self.authorize_path(client, mount_path, VfsRights::SNAPSHOT)?;
-        let (mp, _) = self.resolve_mount(&abs)?;
+        let mp = self.resolve_snapshot_mount(client, mount_path)?;
         self.mounts
             .get(&mp)
             .ok_or(VfsError::NotFound)?
             .snapshot_diff(from_snap, to_snap)
     }
 
-    fn authorize_path(
+    fn resolve_snapshot_mount(
         &self,
         client: ClientId,
-        path: &str,
-        required: VfsRights,
+        mount_path: &str,
     ) -> Result<String, VfsError> {
-        let session = self.clients.get(&client).ok_or(VfsError::Denied)?;
-        session.root.resolve_and_check(path, required)
+        match self.resolve_path(
+            client,
+            mount_path,
+            VfsRights::SNAPSHOT,
+            ResolveMode::FollowExisting,
+        )? {
+            ResolvedTarget::MissionsRoot | ResolvedTarget::Branch { .. } => {
+                Err(VfsError::Unsupported)
+            }
+            ResolvedTarget::Mount { mount_point, .. } => Ok(mount_point),
+        }
     }
 
-    /// Ensures a restricted client (`prefix != "/"`) cannot traverse a symlink escaping its
-    /// ADR-0002 capability root.
-    fn check_symlink_confinement(
+    /// Rejects creating entries directly inside the virtual `/missions` directory (e.g.,
+    /// `mkdir("/missions/foo")` or `open("/missions/999", CREATE)`).
+    fn reject_direct_missions_mutation(
         &self,
         client: ClientId,
-        mount_point: &str,
-        rel_path: &str,
+        raw_path: &str,
+        required: VfsRights,
     ) -> Result<(), VfsError> {
-        let Some(root) = self.client_root(client) else {
-            return Err(VfsError::Denied);
-        };
-        if root.prefix == "/" {
-            return Ok(());
-        }
-        let Some(backend) = self.mounts.get(mount_point) else {
-            return Ok(());
-        };
-        let mut cur_rel = String::from(rel_path);
-        for _ in 0..=rustic_rusticfs::MAX_SYMLINK_DEPTH {
-            match backend.lstat(&cur_rel) {
-                Ok(st) if st.kind == FileKind::Symlink => {
-                    let target = backend.readlink(&cur_rel)?;
-                    let next_rel = if target.starts_with('/') {
-                        normalize_path(&target)?
-                    } else {
-                        let parent = split_parent_name(&cur_rel).map_or("/", |(p, _)| p);
-                        if parent == "/" {
-                            normalize_path(&format!("/{target}"))?
-                        } else {
-                            normalize_path(&format!("{parent}/{target}"))?
-                        }
-                    };
-                    let next_abs = if mount_point == "/" {
-                        next_rel.clone()
-                    } else if next_rel == "/" {
-                        String::from(mount_point)
-                    } else {
-                        format!("{mount_point}{next_rel}")
-                    };
-                    if !is_within_prefix(&next_abs, &root.prefix) {
-                        return Err(VfsError::Denied);
-                    }
-                    cur_rel = next_rel;
-                }
-                Ok(_) | Err(VfsError::NotFound) => return Ok(()),
-                Err(err) => return Err(err),
+        let root = self.client_root(client).ok_or(VfsError::Denied)?;
+        let abs = root.resolve_and_check(raw_path, required)?;
+        if let Some(Some((id_seg, tail))) = split_mission_path(&abs)
+            && tail.is_empty()
+        {
+            let exists = parse_canonical_branch_id(id_seg)
+                .and_then(|id| self.root_backend()?.branch_info(id).ok())
+                .is_some();
+            if !exists {
+                return Err(VfsError::ReadOnly);
             }
         }
-        Err(VfsError::Loop)
+        Ok(())
     }
 
-    fn resolve_mount(&self, abs_path: &str) -> Result<(String, String), VfsError> {
+    pub(crate) fn resolve_mount(&self, abs_path: &str) -> Result<(String, String), VfsError> {
         let mut best: Option<&str> = None;
         for mount_point in self.mounts.keys() {
             if is_within_prefix(abs_path, mount_point)

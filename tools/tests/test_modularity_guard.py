@@ -28,7 +28,6 @@ LEGACY_FILE_CEILINGS = {
     "crates/web/src/layout.rs": 1950,
     "crates/net/src/stack.rs": 1792,
     "crates/ui/tests/ui_compositor.rs": 1724,
-    "apps/vfs-srv/src/server.rs": 1521,
 }
 
 M47_REFACTORED_DIRS = (
