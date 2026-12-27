@@ -104,6 +104,16 @@ pub enum VfsOp {
     Hardlink = 29,
     Lstat = 30,
     Trim = 31,
+    BranchCreate = 32,
+    BranchList = 33,
+    BranchInfo = 34,
+    BranchChanges = 35,
+    BranchSeal = 36,
+    BranchUnseal = 37,
+    BranchMerge = 38,
+    BranchRefresh = 39,
+    BranchUndo = 40,
+    BranchDrop = 41,
 }
 
 impl VfsOp {
@@ -141,6 +151,16 @@ impl VfsOp {
             29 => Some(Self::Hardlink),
             30 => Some(Self::Lstat),
             31 => Some(Self::Trim),
+            32 => Some(Self::BranchCreate),
+            33 => Some(Self::BranchList),
+            34 => Some(Self::BranchInfo),
+            35 => Some(Self::BranchChanges),
+            36 => Some(Self::BranchSeal),
+            37 => Some(Self::BranchUnseal),
+            38 => Some(Self::BranchMerge),
+            39 => Some(Self::BranchRefresh),
+            40 => Some(Self::BranchUndo),
+            41 => Some(Self::BranchDrop),
             _ => None,
         }
     }
@@ -341,6 +361,55 @@ pub enum RequestPayload {
         path_offset: u64,
         path_len: u64,
     },
+    BranchCreate {
+        scope_offset: u64,
+        scope_len: u64,
+        tick: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    BranchList {
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    BranchInfo {
+        branch_id: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    BranchChanges {
+        branch_id: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    BranchSeal {
+        branch_id: u64,
+    },
+    BranchUnseal {
+        branch_id: u64,
+    },
+    BranchMerge {
+        branch_id: u64,
+        expected_generation: u64,
+        tick: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    BranchRefresh {
+        branch_id: u64,
+        tick: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    BranchUndo {
+        branch_id: u64,
+        tick: u64,
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    BranchDrop {
+        branch_id: u64,
+    },
 }
 
 impl RequestPayload {
@@ -378,6 +447,16 @@ impl RequestPayload {
             Self::Hardlink { .. } => VfsOp::Hardlink,
             Self::Lstat { .. } => VfsOp::Lstat,
             Self::Trim { .. } => VfsOp::Trim,
+            Self::BranchCreate { .. } => VfsOp::BranchCreate,
+            Self::BranchList { .. } => VfsOp::BranchList,
+            Self::BranchInfo { .. } => VfsOp::BranchInfo,
+            Self::BranchChanges { .. } => VfsOp::BranchChanges,
+            Self::BranchSeal { .. } => VfsOp::BranchSeal,
+            Self::BranchUnseal { .. } => VfsOp::BranchUnseal,
+            Self::BranchMerge { .. } => VfsOp::BranchMerge,
+            Self::BranchRefresh { .. } => VfsOp::BranchRefresh,
+            Self::BranchUndo { .. } => VfsOp::BranchUndo,
+            Self::BranchDrop { .. } => VfsOp::BranchDrop,
         }
     }
 }
@@ -587,6 +666,18 @@ impl VfsRequest {
                 out_offset,
                 out_capacity,
             } => (0, path_offset, path_len, out_offset, out_capacity, 0, 0),
+            RequestPayload::BranchCreate { .. }
+            | RequestPayload::BranchList { .. }
+            | RequestPayload::BranchInfo { .. }
+            | RequestPayload::BranchChanges { .. }
+            | RequestPayload::BranchSeal { .. }
+            | RequestPayload::BranchUnseal { .. }
+            | RequestPayload::BranchMerge { .. }
+            | RequestPayload::BranchRefresh { .. }
+            | RequestPayload::BranchUndo { .. }
+            | RequestPayload::BranchDrop { .. } => {
+                crate::wire_branch::encode_branch_args(self.payload)
+            }
         };
         let header = (VFS_WIRE_VERSION as u64) | (op << 16) | ((flags as u64) << 32);
         [header, self.request_id, a0, a1, a2, a3, a4, a5]
@@ -951,6 +1042,16 @@ impl VfsRequest {
                 2,
                 false,
             ),
+            VfsOp::BranchCreate
+            | VfsOp::BranchList
+            | VfsOp::BranchInfo
+            | VfsOp::BranchChanges
+            | VfsOp::BranchSeal
+            | VfsOp::BranchUnseal
+            | VfsOp::BranchMerge
+            | VfsOp::BranchRefresh
+            | VfsOp::BranchUndo
+            | VfsOp::BranchDrop => crate::wire_branch::decode_branch_args(op, words)?,
         };
 
         if !allow_flags && flags != 0 {
@@ -1318,7 +1419,7 @@ fn decode_fd(word: u64) -> Result<Fd, WireError> {
     Ok(Fd(raw))
 }
 
-const fn decode_file_kind(raw: u8) -> Result<FileKind, WireError> {
+pub(crate) const fn decode_file_kind(raw: u8) -> Result<FileKind, WireError> {
     match raw {
         1 => Ok(FileKind::File),
         2 => Ok(FileKind::Directory),
@@ -1355,15 +1456,15 @@ fn bytes_to_words(bytes: &[u8]) -> Result<[u64; 8], WireError> {
     Ok(words)
 }
 
-fn read_u16(bytes: &[u8], off: usize) -> u16 {
+pub(crate) fn read_u16(bytes: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([bytes[off], bytes[off + 1]])
 }
 
-fn read_u32(bytes: &[u8], off: usize) -> u32 {
+pub(crate) fn read_u32(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
-fn read_u64(bytes: &[u8], off: usize) -> u64 {
+pub(crate) fn read_u64(bytes: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
         bytes[off],
         bytes[off + 1],

@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustic_crypto::{ed25519_public_from_seed, sha256};
 use rustic_pkg::{Package, PkgFile, RepoEntry, RepoIndex};
 use rustic_rusticfs::{
-    BLOCK_SIZE, BlockDevice, EncryptedBlockDevice, FileKind, FsStats, FsckReport, RusticFs,
-    SnapshotInfo,
+    BLOCK_SIZE, BlockDevice, BranchId, BranchInfo, BranchState, BranchUsage, EncryptedBlockDevice,
+    FileKind, FsStats, FsckReport, RusticFs, SnapshotInfo, TreePath, TreeRef,
 };
 
 use crate::device::FileBlockDevice;
@@ -417,6 +417,46 @@ fn copy_dir_recursive<D: BlockDevice>(
     Ok(())
 }
 
+/// Lists all writable/sealed/merged branches recorded in `image` (id, state, scope, inode,
+/// generation, and CoW block usage) and prints a summary to `out`.
+pub fn list_branches(
+    image: &Path,
+    encrypt_key_hex: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<Vec<(BranchInfo, BranchUsage)>, MkfsError> {
+    let dev = open_volume(image, false, encrypt_key_hex)?;
+    let fs = RusticFs::mount(dev)?;
+    let ids = fs.branch_ids();
+    writeln!(out, "Branches ({}):", ids.len())?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in ids {
+        let info = fs.branch_info(id)?;
+        let usage = fs.branch_usage(id)?;
+        let scope_ino = fs
+            .stat(TreePath::new(TreeRef::Branch(id), &info.scope))
+            .map_or(0, |s| s.ino);
+        let state_str = match info.state {
+            BranchState::Open => "open",
+            BranchState::Sealed => "sealed",
+            BranchState::Merged => "merged",
+        };
+        writeln!(
+            out,
+            "  id={} state={} scope={} scope_ino={} gen={} started_tick={} own_blocks={} reclaimable_blocks={}",
+            info.id,
+            state_str,
+            info.scope,
+            scope_ino,
+            info.generation,
+            info.started_tick,
+            usage.own_blocks,
+            usage.reclaimable_blocks
+        )?;
+        rows.push((info, usage));
+    }
+    Ok(rows)
+}
+
 /// Reads the regular file at `path` inside `image` and writes its exact contents to `out`.
 pub fn cat_file(
     image: &Path,
@@ -424,9 +464,26 @@ pub fn cat_file(
     encrypt_key_hex: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<u64, MkfsError> {
+    cat_file_in_branch(image, path, None, encrypt_key_hex, out)
+}
+
+/// Reads the regular file at `path` from either the live tree (`branch == None`) or branch
+/// `id` (`branch == Some(id)`, strictly scoped to that branch) and writes its bytes to `out`.
+pub fn cat_file_in_branch(
+    image: &Path,
+    path: &str,
+    branch: Option<BranchId>,
+    encrypt_key_hex: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<u64, MkfsError> {
     let dev = open_volume(image, false, encrypt_key_hex)?;
     let fs = RusticFs::mount(dev)?;
-    let stat = fs.stat(path)?;
+    let tree = match branch {
+        Some(id) => TreeRef::Branch(id),
+        None => TreeRef::Live,
+    };
+    let target = TreePath::new(tree, path);
+    let stat = fs.stat(target)?;
     if stat.kind != FileKind::File {
         return Err(MkfsError::Fs(rustic_rusticfs::Error::IsDirectory));
     }
@@ -434,7 +491,7 @@ pub fn cat_file(
     let mut buf = vec![0u8; IO_CHUNK_BYTES];
     let mut offset = 0u64;
     while offset < stat.size {
-        let read = fs.read_at(path, offset, &mut buf)?;
+        let read = fs.read_at(target, offset, &mut buf)?;
         if read == 0 {
             break;
         }

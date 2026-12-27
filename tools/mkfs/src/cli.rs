@@ -14,8 +14,9 @@ Usage:
   rustic-mkfs format <image> --size-mib <N> [--encrypt-key-hex <64hex> [--encrypt-salt-hex <64hex>]]
   rustic-mkfs fsck <image> [--encrypt-key-hex <64hex>]
   rustic-mkfs inspect <image> [--encrypt-key-hex <64hex>]
+  rustic-mkfs branches <image> [--encrypt-key-hex <64hex>]
   rustic-mkfs populate <image> --src <host-dir> [--dest /] [--encrypt-key-hex <64hex>]
-  rustic-mkfs cat <image> <path> [--encrypt-key-hex <64hex>]
+  rustic-mkfs cat <image> [--branch <id>] <path> [--encrypt-key-hex <64hex>]
   rustic-mkfs snap-create <image> <name> [--encrypt-key-hex <64hex>]
   rustic-mkfs pubkey --seed-hex <64hex> --out <path>
   rustic-mkfs pkg-sign <out.rpkg> --seed-hex <64hex> --name <name> --version <ver> --file <guest>=<host> [--exec-file <guest>=<host>]...
@@ -44,6 +45,10 @@ pub enum Command {
         image: PathBuf,
         encrypt_key_hex: Option<String>,
     },
+    Branches {
+        image: PathBuf,
+        encrypt_key_hex: Option<String>,
+    },
     Populate {
         image: PathBuf,
         src: PathBuf,
@@ -53,6 +58,7 @@ pub enum Command {
     Cat {
         image: PathBuf,
         path: String,
+        branch: Option<u64>,
         encrypt_key_hex: Option<String>,
     },
     SnapCreate {
@@ -118,14 +124,14 @@ where
                 encrypt_key_hex,
             })
         }
-        "populate" => parse_populate(&rest),
-        "cat" => {
-            parse_two_positional("cat", &rest).map(|(image, path, encrypt_key_hex)| Command::Cat {
-                image: PathBuf::from(image),
-                path,
+        "branches" => parse_single_image("branches", &rest).map(|(image, encrypt_key_hex)| {
+            Command::Branches {
+                image,
                 encrypt_key_hex,
-            })
-        }
+            }
+        }),
+        "populate" => parse_populate(&rest),
+        "cat" => parse_cat(&rest),
         "snap-create" => {
             parse_two_positional("snap-create", &rest).map(|(image, name, encrypt_key_hex)| {
                 Command::SnapCreate {
@@ -223,6 +229,63 @@ fn parse_two_positional(
         )));
     }
     Ok((pos[0].clone(), pos[1].clone(), encrypt_key_hex))
+}
+
+fn parse_cat(args: &[String]) -> Result<Command, MkfsError> {
+    let mut pos: Vec<String> = Vec::new();
+    let mut branch: Option<u64> = None;
+    let mut encrypt_key_hex: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--branch" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--branch requires a branch id")))?;
+            let id = parse_u64_flag("--branch", val)?;
+            if id == 0 {
+                return Err(MkfsError::Usage(String::from(
+                    "--branch id must be a positive integer",
+                )));
+            }
+            branch = Some(id);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--branch=") {
+            let id = parse_u64_flag("--branch", val)?;
+            if id == 0 {
+                return Err(MkfsError::Usage(String::from(
+                    "--branch id must be a positive integer",
+                )));
+            }
+            branch = Some(id);
+            idx += 1;
+        } else if arg == "--encrypt-key-hex" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                MkfsError::Usage(String::from("--encrypt-key-hex requires a value"))
+            })?;
+            encrypt_key_hex = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--encrypt-key-hex=") {
+            encrypt_key_hex = Some(String::from(val));
+            idx += 1;
+        } else if (arg.starts_with('-') && pos.is_empty()) || arg.starts_with("--") {
+            return Err(MkfsError::Usage(format!("unknown flag '{arg}' for cat")));
+        } else {
+            pos.push(arg.clone());
+            idx += 1;
+        }
+    }
+    if pos.len() != 2 {
+        return Err(MkfsError::Usage(String::from(
+            "cat expects <image> and <path>",
+        )));
+    }
+    Ok(Command::Cat {
+        image: PathBuf::from(&pos[0]),
+        path: pos[1].clone(),
+        branch,
+        encrypt_key_hex,
+    })
 }
 
 fn parse_format(args: &[String]) -> Result<Command, MkfsError> {
@@ -696,6 +759,10 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
             image,
             encrypt_key_hex,
         } => ops::inspect_image(&image, encrypt_key_hex.as_deref(), out),
+        Command::Branches {
+            image,
+            encrypt_key_hex,
+        } => ops::list_branches(&image, encrypt_key_hex.as_deref(), out).map(|_| ()),
         Command::Populate {
             image,
             src,
@@ -717,9 +784,10 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
         Command::Cat {
             image,
             path,
+            branch,
             encrypt_key_hex,
         } => {
-            ops::cat_file(&image, &path, encrypt_key_hex.as_deref(), out)?;
+            ops::cat_file_in_branch(&image, &path, branch, encrypt_key_hex.as_deref(), out)?;
             Ok(())
         }
         Command::SnapCreate {

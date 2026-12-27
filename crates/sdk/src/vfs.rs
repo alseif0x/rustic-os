@@ -7,8 +7,10 @@
 //! [`VfsClient`] exists on the guest target (`x86_64-unknown-none`).
 
 pub use rustic_vfs::{
-    ClientId, DiffEntry, DiffKind, DirEntry, Fd, FileKind, FsStats, OpenFlags, SeekFrom,
-    SnapshotInfo, Stat, VfsError, VfsRights, normalize_path,
+    BranchId, BranchInfo, BranchLimits, BranchState, BranchStatus, BranchUsage, Change, ChangeKind,
+    ClientId, Conflict, ConflictReason, DiffEntry, DiffKind, DirEntry, Fd, FileKind, FsStats,
+    MergeOutcome, OpenFlags, SeekFrom, SnapshotInfo, Stat, Version, VfsError, VfsRights,
+    normalize_path,
 };
 
 /// Error type returned by [`VfsClient`] operations.
@@ -88,8 +90,9 @@ mod guest {
     use rustic_abi::ipc as ipc_abi;
     use rustic_vfs::{
         FS_STATS_ENCODED_LEN, RequestPayload, STAT_ENCODED_LEN, VfsReply, VfsRequest, VmoSlice32,
-        decode_diff_entries, decode_dir_entries, decode_fs_stats, decode_snapshot_list,
-        decode_stat,
+        decode_branch_changes, decode_branch_info, decode_branch_list, decode_branch_status,
+        decode_diff_entries, decode_dir_entries, decode_fs_stats, decode_merge_outcome,
+        decode_snapshot_list, decode_stat,
     };
 
     use crate::{
@@ -701,6 +704,141 @@ mod guest {
         pub fn vault_status(&mut self) -> Result<(bool, bool, u64), VfsError> {
             let (flags, blocks) = self.rpc(RequestPayload::VaultStatus)?;
             Ok(((flags & 1) != 0, (flags & 2) != 0, blocks))
+        }
+
+        /// Creates a writable CoW folder branch scoped to `scope` on the root RusticFS volume.
+        pub fn branch_create(&mut self, scope: &str) -> Result<BranchInfo, VfsError> {
+            let (scope_offset, scope_len) =
+                self.write_slot(INPUT_A_OFF, scope, VfsError::InvalidPath)?;
+            let tick = runtime::clock();
+            let (written, _) = self.rpc(RequestPayload::BranchCreate {
+                scope_offset,
+                scope_len,
+                tick,
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_branch_info(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Lists all branches on the root RusticFS volume.
+        pub fn branch_list(&mut self) -> Result<Vec<BranchInfo>, VfsError> {
+            let (written, _) = self.rpc(RequestPayload::BranchList {
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_branch_list(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Returns metadata and CoW block usage for branch `branch_id`.
+        pub fn branch_info(&mut self, branch_id: BranchId) -> Result<BranchStatus, VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            let (written, _) = self.rpc(RequestPayload::BranchInfo {
+                branch_id,
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_branch_status(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Lists all changes made by branch `branch_id` relative to its base tree.
+        pub fn branch_changes(&mut self, branch_id: BranchId) -> Result<Vec<Change>, VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            let (written, _) = self.rpc(RequestPayload::BranchChanges {
+                branch_id,
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_branch_changes(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Freezes open branch `branch_id`, returning its sealed content generation.
+        pub fn branch_seal(&mut self, branch_id: BranchId) -> Result<u64, VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            let (generation, _) = self.rpc(RequestPayload::BranchSeal { branch_id })?;
+            Ok(generation)
+        }
+
+        /// Unfreezes sealed branch `branch_id` so it can accept writes again.
+        pub fn branch_unseal(&mut self, branch_id: BranchId) -> Result<(), VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            self.rpc(RequestPayload::BranchUnseal { branch_id })?;
+            Ok(())
+        }
+
+        /// Atomically merges branch `branch_id` into the live tree when its head generation
+        /// matches `expected_generation` and there are no conflicts.
+        pub fn branch_merge(
+            &mut self,
+            branch_id: BranchId,
+            expected_generation: u64,
+        ) -> Result<MergeOutcome, VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            let tick = runtime::clock();
+            let (written, _) = self.rpc(RequestPayload::BranchMerge {
+                branch_id,
+                expected_generation,
+                tick,
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_merge_outcome(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Rebuilds open branch `branch_id` on top of the current live tree.
+        pub fn branch_refresh(&mut self, branch_id: BranchId) -> Result<MergeOutcome, VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            let tick = runtime::clock();
+            let (written, _) = self.rpc(RequestPayload::BranchRefresh {
+                branch_id,
+                tick,
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_merge_outcome(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Atomically reverts a previously merged branch `branch_id` from the live tree.
+        pub fn branch_undo(&mut self, branch_id: BranchId) -> Result<MergeOutcome, VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            let tick = runtime::clock();
+            let (written, _) = self.rpc(RequestPayload::BranchUndo {
+                branch_id,
+                tick,
+                out_offset: OUT_OFF as u64,
+                out_capacity: OUT_CAP as u64,
+            })?;
+            let raw = read_out_slice(self.vmo_slice()?, written)?;
+            decode_merge_outcome(raw).map_err(|_| VfsError::Io)
+        }
+
+        /// Drops branch `branch_id` and reclaims its unshared CoW blocks.
+        pub fn branch_drop(&mut self, branch_id: BranchId) -> Result<(), VfsError> {
+            if branch_id == 0 {
+                return Err(VfsError::InvalidArg);
+            }
+            self.rpc(RequestPayload::BranchDrop { branch_id })?;
+            Ok(())
         }
 
         fn read_into_transfer(&mut self, fd: Fd, want: usize) -> Result<usize, VfsError> {

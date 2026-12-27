@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod blk_client;
+pub mod branch_ops;
 pub mod ext_ops;
 pub mod server;
 

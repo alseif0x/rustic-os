@@ -333,4 +333,101 @@ mod tests {
         assert_eq!(trim_r.status, Ok(()));
         assert!(trim_r.value0 > 200);
     }
+
+    #[test]
+    fn unmount_request_enforces_bootstrap_non_root_and_busy_guards() {
+        let dev = MemoryBlockDevice::new(256);
+        let fs = RusticFs::format(dev, 256).unwrap();
+        let mut vfs = Vfs::new();
+        vfs.mount("/", Box::new(RusticFsBackend::new(fs))).unwrap();
+        vfs.mount("/tmp", Box::new(TmpFs::new(TMPFS_QUOTA_BYTES)))
+            .unwrap();
+        vfs.register_client(
+            BOOTSTRAP_CLIENT,
+            CapabilityRoot::new("/", VfsRights::ALL).unwrap(),
+        )
+        .unwrap();
+        vfs.mount("/mnt/usb", Box::new(TmpFs::new(TMPFS_QUOTA_BYTES)))
+            .unwrap();
+        let mut vmo = vec![0u8; 4096];
+
+        // Non-bootstrap clients cannot unmount removable mounts.
+        let (usb_off, usb_len) = put(&mut vmo, 0, b"/mnt/usb");
+        let denied = dispatch_request(
+            &mut vfs,
+            ClientId(2),
+            VfsRequest {
+                request_id: 1,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(denied, VfsReply::err(1, VfsError::Denied));
+
+        // Core mounts (`/`, `/tmp`, `/vault`) cannot be unmounted via Unmount.
+        for protected in [b"/" as &[u8], b"/tmp", b"/vault"] {
+            let (off, len) = put(&mut vmo, 64, protected);
+            assert_eq!(
+                handle_unmount_request(&mut vfs, BOOTSTRAP_CLIENT, off, len, Some(&vmo)),
+                Err(VfsError::Denied)
+            );
+        }
+
+        // Open handle inside `/mnt/usb` must block unmount with `Busy`.
+        let fd = vfs
+            .open(
+                BOOTSTRAP_CLIENT,
+                "/mnt/usb/hello.txt",
+                OpenFlags::WRITE | OpenFlags::CREATE,
+            )
+            .unwrap();
+        let busy = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 2,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(busy, VfsReply::err(2, VfsError::Busy));
+
+        // After closing the open file handle, safe unmount flushes and detaches `/mnt/usb`.
+        vfs.close(BOOTSTRAP_CLIENT, fd).unwrap();
+        let ok = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 3,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(ok.status, Ok(()));
+        assert!(!vfs.mount_points().iter().any(|m| m == "/mnt/usb"));
+
+        // Second unmount returns `NotFound`.
+        let again = dispatch_request(
+            &mut vfs,
+            BOOTSTRAP_CLIENT,
+            VfsRequest {
+                request_id: 4,
+                payload: RequestPayload::Unmount {
+                    path_offset: usb_off,
+                    path_len: usb_len,
+                },
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(again, VfsReply::err(4, VfsError::NotFound));
+    }
 }

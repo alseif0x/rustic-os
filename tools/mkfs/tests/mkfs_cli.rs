@@ -398,3 +398,232 @@ fn cli_encrypted_volume_format_populate_cat_fsck_and_tamper_rejection() {
         .unwrap();
     assert!(!bad_key.status.success());
 }
+
+#[test]
+fn cli_branches_and_cat_branch_inspect_plain_and_encrypted_images() {
+    use rustic_rusticfs::{EncryptedBlockDevice, RusticFs, TreePath, TreeRef};
+
+    let tmp = TempDir::new("branches_cli");
+    let img = tmp.path().join("branches.img");
+
+    // 1. Format a 4 MiB plain image via CLI.
+    let fmt = Command::new(mkfs_bin())
+        .args(["format", img.to_str().unwrap(), "--size-mib", "4"])
+        .output()
+        .unwrap();
+    assert!(fmt.status.success());
+
+    // 2. Populate live files and create two branches (open + sealed) directly via RusticFs.
+    let (b_open, b_sealed) = {
+        let dev = rustic_mkfs::FileBlockDevice::open(&img, true).unwrap();
+        let mut fs = RusticFs::mount(dev).unwrap();
+        fs.mkdir("/work", 1).unwrap();
+        fs.mkdir("/secret", 1).unwrap();
+        fs.create_file("/work/notes.txt", 1).unwrap();
+        fs.write_at("/work/notes.txt", 0, b"live-notes\n", 1)
+            .unwrap();
+        fs.create_file("/secret/key.txt", 1).unwrap();
+        fs.write_at("/secret/key.txt", 0, b"SECRET\n", 1).unwrap();
+
+        let b1 = fs.branch_create("/work", 2).unwrap().id;
+        fs.write_at(
+            TreePath::new(TreeRef::Branch(b1), "/work/notes.txt"),
+            0,
+            b"branch1-open-content\n",
+            3,
+        )
+        .unwrap();
+        fs.create_file(TreePath::new(TreeRef::Branch(b1), "/work/only_b1.txt"), 4)
+            .unwrap();
+        fs.write_at(
+            TreePath::new(TreeRef::Branch(b1), "/work/only_b1.txt"),
+            0,
+            b"exclusive-to-b1",
+            4,
+        )
+        .unwrap();
+
+        let b2 = fs.branch_create("/work", 5).unwrap().id;
+        fs.write_at(
+            TreePath::new(TreeRef::Branch(b2), "/work/notes.txt"),
+            0,
+            b"branch2-sealed\n",
+            6,
+        )
+        .unwrap();
+        fs.branch_seal(b2).unwrap();
+        fs.sync().unwrap();
+        (b1, b2)
+    };
+
+    // 3. `rustic-mkfs branches <image>` lists both branches with state, scope, inode, and own_blocks.
+    let br_out = Command::new(mkfs_bin())
+        .args(["branches", img.to_str().unwrap()])
+        .output()
+        .expect("run branches");
+    assert!(
+        br_out.status.success(),
+        "branches failed: {}",
+        String::from_utf8_lossy(&br_out.stderr)
+    );
+    let br_text = String::from_utf8(br_out.stdout).unwrap();
+    assert!(br_text.contains("Branches (2):"), "{br_text}");
+    assert!(
+        br_text.contains(&format!("id={b_open} state=open scope=/work scope_ino=")),
+        "{br_text}"
+    );
+    assert!(
+        br_text.contains(&format!(
+            "id={b_sealed} state=sealed scope=/work scope_ino="
+        )),
+        "{br_text}"
+    );
+    assert!(br_text.contains("own_blocks="), "{br_text}");
+
+    // 4. `cat` without `--branch` reads live tree; `cat --branch <id>` reads each branch cleanly.
+    let live_cat = Command::new(mkfs_bin())
+        .args(["cat", img.to_str().unwrap(), "/work/notes.txt"])
+        .output()
+        .unwrap();
+    assert!(live_cat.status.success());
+    assert_eq!(live_cat.stdout, b"live-notes\n");
+
+    let b1_cat = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            img.to_str().unwrap(),
+            "--branch",
+            &b_open.to_string(),
+            "/work/notes.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(b1_cat.status.success());
+    assert_eq!(b1_cat.stdout, b"branch1-open-content\n");
+
+    let b1_only = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            img.to_str().unwrap(),
+            "/work/only_b1.txt",
+            &format!("--branch={b_open}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(b1_only.status.success());
+    assert_eq!(b1_only.stdout, b"exclusive-to-b1");
+
+    let b2_cat = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            img.to_str().unwrap(),
+            "--branch",
+            &b_sealed.to_string(),
+            "/work/notes.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(b2_cat.status.success());
+    assert_eq!(b2_cat.stdout, b"branch2-sealed\n");
+
+    // 5. Out-of-scope file, missing branch, and `--branch 0` all fail non-zero.
+    let out_of_scope = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            img.to_str().unwrap(),
+            "--branch",
+            &b_open.to_string(),
+            "/secret/key.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_of_scope.status.success());
+
+    let missing_branch = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            img.to_str().unwrap(),
+            "--branch",
+            "999",
+            "/work/notes.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_branch.status.success());
+
+    let zero_branch = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            img.to_str().unwrap(),
+            "--branch",
+            "0",
+            "/work/notes.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(!zero_branch.status.success());
+
+    // 6. Verify both commands on an encrypted volume with `--encrypt-key-hex`.
+    let enc_img = tmp.path().join("branches_enc.img");
+    let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let fmt_enc = Command::new(mkfs_bin())
+        .args([
+            "format",
+            enc_img.to_str().unwrap(),
+            "--size-mib",
+            "4",
+            "--encrypt-key-hex",
+            key_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(fmt_enc.status.success());
+
+    let enc_branch = {
+        let raw = rustic_mkfs::FileBlockDevice::open(&enc_img, true).unwrap();
+        let key = rustic_mkfs::ops::parse_hex_32("--encrypt-key-hex", key_hex).unwrap();
+        let enc = EncryptedBlockDevice::open(raw, &key).unwrap();
+        let mut fs = RusticFs::mount(enc).unwrap();
+        fs.mkdir("/proj", 1).unwrap();
+        fs.create_file("/proj/data.txt", 1).unwrap();
+        fs.write_at("/proj/data.txt", 0, b"enc-live", 1).unwrap();
+        let bid = fs.branch_create("/proj", 2).unwrap().id;
+        fs.write_at(
+            TreePath::new(TreeRef::Branch(bid), "/proj/data.txt"),
+            0,
+            b"enc-branch-data",
+            3,
+        )
+        .unwrap();
+        fs.sync().unwrap();
+        bid
+    };
+
+    let enc_br = Command::new(mkfs_bin())
+        .args([
+            "branches",
+            enc_img.to_str().unwrap(),
+            "--encrypt-key-hex",
+            key_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(enc_br.status.success());
+    let enc_br_text = String::from_utf8(enc_br.stdout).unwrap();
+    assert!(enc_br_text.contains(&format!("id={enc_branch} state=open scope=/proj")));
+
+    let enc_cat = Command::new(mkfs_bin())
+        .args([
+            "cat",
+            enc_img.to_str().unwrap(),
+            "--branch",
+            &enc_branch.to_string(),
+            "/proj/data.txt",
+            "--encrypt-key-hex",
+            key_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(enc_cat.status.success());
+    assert_eq!(enc_cat.stdout, b"enc-branch-data");
+}

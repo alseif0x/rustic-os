@@ -7,7 +7,8 @@ use core::fmt;
 
 use rustic_fat32::{BLOCK_4K_SIZE, Block4kDevice, Fat32, SectorDevice};
 use rustic_rusticfs::{
-    BlockDevice, DiffEntry, DirEntry, FileKind, FsStats, RusticFs, SnapshotInfo, Stat,
+    BlockDevice, BranchId, BranchInfo, BranchUsage, Change, DiffEntry, DirEntry, FileKind, FsStats,
+    MergeOutcome, RusticFs, SnapshotInfo, Stat, TreePath, TreeRef,
 };
 
 use crate::error::VfsError;
@@ -96,6 +97,194 @@ pub trait VfsBackend {
 
     /// Scans free blocks and issues coalesced TRIM/DISCARD commands, returning blocks trimmed.
     fn trim(&mut self) -> Result<u64, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    // ---- Tree-aware path operations (`TreeRef::Live`, `Branch`, `BranchBase`) ----
+
+    fn stat_in(&self, tree: TreeRef, path: &str) -> Result<Stat, VfsError> {
+        match tree {
+            TreeRef::Live => self.stat(path),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn lstat_in(&self, tree: TreeRef, path: &str) -> Result<Stat, VfsError> {
+        match tree {
+            TreeRef::Live => self.lstat(path),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn readdir_in(&self, tree: TreeRef, path: &str) -> Result<Vec<DirEntry>, VfsError> {
+        match tree {
+            TreeRef::Live => self.readdir(path),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn mkdir_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<Stat, VfsError> {
+        match tree {
+            TreeRef::Live => self.mkdir(path, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn create_file_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<Stat, VfsError> {
+        match tree {
+            TreeRef::Live => self.create_file(path, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn read_at_in(
+        &self,
+        tree: TreeRef,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        match tree {
+            TreeRef::Live => self.read_at(path, offset, out),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn write_at_in(
+        &mut self,
+        tree: TreeRef,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        tick: u64,
+    ) -> Result<usize, VfsError> {
+        match tree {
+            TreeRef::Live => self.write_at(path, offset, data, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn truncate_in(
+        &mut self,
+        tree: TreeRef,
+        path: &str,
+        new_size: u64,
+        tick: u64,
+    ) -> Result<(), VfsError> {
+        match tree {
+            TreeRef::Live => self.truncate(path, new_size, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn unlink_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<(), VfsError> {
+        match tree {
+            TreeRef::Live => self.unlink(path, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn rmdir_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<(), VfsError> {
+        match tree {
+            TreeRef::Live => self.rmdir(path, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn rename_in(
+        &mut self,
+        tree: TreeRef,
+        old_path: &str,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<(), VfsError> {
+        match tree {
+            TreeRef::Live => self.rename(old_path, new_path, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn symlink_in(
+        &mut self,
+        tree: TreeRef,
+        link_path: &str,
+        target: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        match tree {
+            TreeRef::Live => self.symlink(link_path, target, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn readlink_in(&self, tree: TreeRef, path: &str) -> Result<String, VfsError> {
+        match tree {
+            TreeRef::Live => self.readlink(path),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    fn hardlink_in(
+        &mut self,
+        tree: TreeRef,
+        existing_path: &str,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        match tree {
+            TreeRef::Live => self.hardlink(existing_path, new_path, tick),
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
+    // ---- Writable CoW folder branch lifecycle (RusticFS only) ----
+
+    fn branch_create(&mut self, _scope: &str, _tick: u64) -> Result<BranchInfo, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_ids(&self) -> Result<Vec<BranchId>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_info(&self, _id: BranchId) -> Result<BranchInfo, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_usage(&self, _id: BranchId) -> Result<BranchUsage, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_changes(&self, _id: BranchId) -> Result<Vec<Change>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_seal(&mut self, _id: BranchId) -> Result<u64, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_unseal(&mut self, _id: BranchId) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_merge(
+        &mut self,
+        _id: BranchId,
+        _expected_generation: u64,
+        _tick: u64,
+    ) -> Result<MergeOutcome, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_refresh(&mut self, _id: BranchId, _tick: u64) -> Result<MergeOutcome, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_undo(&mut self, _id: BranchId, _tick: u64) -> Result<MergeOutcome, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn branch_drop(&mut self, _id: BranchId) -> Result<(), VfsError> {
         Err(VfsError::Unsupported)
     }
 }
@@ -235,6 +424,158 @@ impl<D: BlockDevice> VfsBackend for RusticFsBackend<D> {
 
     fn trim(&mut self) -> Result<u64, VfsError> {
         Ok(self.inner.trim()?)
+    }
+
+    fn stat_in(&self, tree: TreeRef, path: &str) -> Result<Stat, VfsError> {
+        Ok(self.inner.stat(TreePath::new(tree, path))?)
+    }
+
+    fn lstat_in(&self, tree: TreeRef, path: &str) -> Result<Stat, VfsError> {
+        Ok(self.inner.lstat(TreePath::new(tree, path))?)
+    }
+
+    fn readdir_in(&self, tree: TreeRef, path: &str) -> Result<Vec<DirEntry>, VfsError> {
+        Ok(self.inner.readdir(TreePath::new(tree, path))?)
+    }
+
+    fn mkdir_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<Stat, VfsError> {
+        Ok(self.inner.mkdir(TreePath::new(tree, path), tick)?)
+    }
+
+    fn create_file_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<Stat, VfsError> {
+        Ok(self.inner.create_file(TreePath::new(tree, path), tick)?)
+    }
+
+    fn read_at_in(
+        &self,
+        tree: TreeRef,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        Ok(self.inner.read_at(TreePath::new(tree, path), offset, out)?)
+    }
+
+    fn write_at_in(
+        &mut self,
+        tree: TreeRef,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        tick: u64,
+    ) -> Result<usize, VfsError> {
+        Ok(self
+            .inner
+            .write_at(TreePath::new(tree, path), offset, data, tick)?)
+    }
+
+    fn truncate_in(
+        &mut self,
+        tree: TreeRef,
+        path: &str,
+        new_size: u64,
+        tick: u64,
+    ) -> Result<(), VfsError> {
+        Ok(self
+            .inner
+            .truncate(TreePath::new(tree, path), new_size, tick)?)
+    }
+
+    fn unlink_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<(), VfsError> {
+        Ok(self.inner.unlink(TreePath::new(tree, path), tick)?)
+    }
+
+    fn rmdir_in(&mut self, tree: TreeRef, path: &str, tick: u64) -> Result<(), VfsError> {
+        Ok(self.inner.rmdir(TreePath::new(tree, path), tick)?)
+    }
+
+    fn rename_in(
+        &mut self,
+        tree: TreeRef,
+        old_path: &str,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<(), VfsError> {
+        Ok(self
+            .inner
+            .rename(TreePath::new(tree, old_path), new_path, tick)?)
+    }
+
+    fn symlink_in(
+        &mut self,
+        tree: TreeRef,
+        link_path: &str,
+        target: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        Ok(self
+            .inner
+            .symlink(TreePath::new(tree, link_path), target, tick)?)
+    }
+
+    fn readlink_in(&self, tree: TreeRef, path: &str) -> Result<String, VfsError> {
+        Ok(self.inner.readlink(TreePath::new(tree, path))?)
+    }
+
+    fn hardlink_in(
+        &mut self,
+        tree: TreeRef,
+        existing_path: &str,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<Stat, VfsError> {
+        Ok(self
+            .inner
+            .hardlink(TreePath::new(tree, existing_path), new_path, tick)?)
+    }
+
+    fn branch_create(&mut self, scope: &str, tick: u64) -> Result<BranchInfo, VfsError> {
+        Ok(self.inner.branch_create(scope, tick)?)
+    }
+
+    fn branch_ids(&self) -> Result<Vec<BranchId>, VfsError> {
+        Ok(self.inner.branch_ids())
+    }
+
+    fn branch_info(&self, id: BranchId) -> Result<BranchInfo, VfsError> {
+        Ok(self.inner.branch_info(id)?)
+    }
+
+    fn branch_usage(&self, id: BranchId) -> Result<BranchUsage, VfsError> {
+        Ok(self.inner.branch_usage(id)?)
+    }
+
+    fn branch_changes(&self, id: BranchId) -> Result<Vec<Change>, VfsError> {
+        Ok(self.inner.branch_changes(id)?)
+    }
+
+    fn branch_seal(&mut self, id: BranchId) -> Result<u64, VfsError> {
+        Ok(self.inner.branch_seal(id)?)
+    }
+
+    fn branch_unseal(&mut self, id: BranchId) -> Result<(), VfsError> {
+        Ok(self.inner.branch_unseal(id)?)
+    }
+
+    fn branch_merge(
+        &mut self,
+        id: BranchId,
+        expected_generation: u64,
+        tick: u64,
+    ) -> Result<MergeOutcome, VfsError> {
+        Ok(self.inner.branch_merge(id, expected_generation, tick)?)
+    }
+
+    fn branch_refresh(&mut self, id: BranchId, tick: u64) -> Result<MergeOutcome, VfsError> {
+        Ok(self.inner.branch_refresh(id, tick)?)
+    }
+
+    fn branch_undo(&mut self, id: BranchId, tick: u64) -> Result<MergeOutcome, VfsError> {
+        Ok(self.inner.branch_undo(id, tick)?)
+    }
+
+    fn branch_drop(&mut self, id: BranchId) -> Result<(), VfsError> {
+        Ok(self.inner.branch_drop(id)?)
     }
 }
 
