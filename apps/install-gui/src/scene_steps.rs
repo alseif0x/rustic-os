@@ -997,7 +997,11 @@ pub(crate) fn render_step_disk_account(
         tr(lang, "Clave login/vault:", "Login & /vault:"),
     );
     let masked = if state.vault_pass.is_empty() {
-        String::from(tr(lang, "(vacio = auto-login)", "(empty = auto-login)"))
+        String::from(tr(
+            lang,
+            "(obligatorio: clave admin/vault)",
+            "(required: admin & /vault password)",
+        ))
     } else {
         "*".repeat(state.vault_pass.len().min(24))
     };

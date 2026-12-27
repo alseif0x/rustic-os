@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pointer lifetimes end at each syscall. Waits retain only copied integer tokens.
 use crate::arch;
+pub use crate::entropy::getrandom;
 pub use rustic_abi::runtime::{self as abi, Error};
 pub fn clock() -> u64 {
     // SAFETY: Integer-only query/yield with no retained memory.

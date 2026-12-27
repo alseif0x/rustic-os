@@ -10,6 +10,7 @@ mod arch;
 pub mod block;
 #[forbid(unsafe_code)]
 pub mod cpuid;
+pub mod entropy;
 pub mod error;
 pub mod hw;
 pub mod ipc;

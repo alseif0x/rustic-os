@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -25,8 +26,11 @@ DISK_SIZE_BYTES = vfs_runner.DISK_SIZE_BYTES
 # strictly inside `-days 3650` valid certs and strictly past `-days 1` expired certs on
 # both OpenSSL 3.0 (Ubuntu 24.04 CI) and OpenSSL 3.5+.
 TEST_EPOCH_OFFSET_SECS = 30 * 86400
-# Deterministic 32-byte Ed25519 test signing seed (test fixture only; never production).
-PKG_SIGNING_SEED_HEX = "11223344556677889900aabbccddeeff102030405060708090a0b0c0d0e0f001"
+
+
+def generate_ephemeral_signing_seed() -> str:
+    """Generate a fresh per-run 32-byte CSPRNG Ed25519 signing seed (never a known dev key)."""
+    return secrets.token_hex(32)
 
 HELLO_BODY = "hello from rustic tls13 fixture\n"
 ECDSA_BODY = "ecdsa-p256 tls13 ok\n"
@@ -687,8 +691,9 @@ class LocalNtpServer:
         self._thread.join(timeout=2.0)
 
 
-def _build_repo_fixtures(mkfs_bin, work_dir):
+def _build_repo_fixtures(mkfs_bin, work_dir, *, seed_hex=None):
     """Build Ed25519-signed `sys-update.rpkg`, signed `index.sig`, and tampered `tampered.sig`."""
+    signing_seed = seed_hex or generate_ephemeral_signing_seed()
     work = Path(work_dir)
     rel_src = work / "release.txt"
     rel_src.write_bytes(b"RusticOS 0.2.0-slotB\n")
@@ -699,7 +704,7 @@ def _build_repo_fixtures(mkfs_bin, work_dir):
             "pkg-sign",
             str(sys_rpkg),
             "--seed-hex",
-            PKG_SIGNING_SEED_HEX,
+            signing_seed,
             "--name",
             "sys-update",
             "--version",
@@ -716,7 +721,7 @@ def _build_repo_fixtures(mkfs_bin, work_dir):
             "repo-sign",
             str(repo_index),
             "--seed-hex",
-            PKG_SIGNING_SEED_HEX,
+            signing_seed,
             "--channel",
             "stable",
             "--entry",
@@ -945,8 +950,10 @@ def prepare_net_disk(
     work_dir,
     ca_bundle_pem_path=None,
     wasm_run_elf=None,
+    seed_hex=None,
 ):
     """Build signed & tampered packages, seed trust + guest-agent + wasm-run + workspace, and format disk."""
+    signing_seed = seed_hex or generate_ephemeral_signing_seed()
     staging = Path(staging_dir)
     work = Path(work_dir)
     for rel in (
@@ -977,7 +984,7 @@ def prepare_net_disk(
             str(mkfs_bin),
             "pubkey",
             "--seed-hex",
-            PKG_SIGNING_SEED_HEX,
+            signing_seed,
             "--out",
             str(staging / "etc/pkg/trusted.pub"),
         ],
@@ -992,7 +999,7 @@ def prepare_net_disk(
             "pkg-sign",
             str(demo_rpkg),
             "--seed-hex",
-            PKG_SIGNING_SEED_HEX,
+            signing_seed,
             "--name",
             "demo",
             "--version",
@@ -1013,7 +1020,7 @@ def prepare_net_disk(
             "pkg-sign",
             str(wasm_rpkg),
             "--seed-hex",
-            PKG_SIGNING_SEED_HEX,
+            signing_seed,
             "--name",
             "wasm-demo",
             "--version",
@@ -1442,7 +1449,8 @@ def run(
         )
         pkg_work = temp_root / "pkg-work"
         pkg_work.mkdir(parents=True, exist_ok=True)
-        repo_fixtures = _build_repo_fixtures(mkfs_path, pkg_work)
+        signing_seed_hex = generate_ephemeral_signing_seed()
+        repo_fixtures = _build_repo_fixtures(mkfs_path, pkg_work, seed_hex=signing_seed_hex)
 
         ntp_srv = LocalNtpServer(pki["epoch_secs"])
         valid_srv = LocalHttpsServer(
@@ -1498,6 +1506,7 @@ def run(
                 pkg_work,
                 ca_bundle_pem_path=pki["ca_bundle_pem"],
                 wasm_run_elf=wasm_run_path,
+                seed_hex=signing_seed_hex,
             )
 
             command = (

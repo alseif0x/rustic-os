@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use rustic_crypto::{ShadowEntry, UserRole, encode_shadow_file, parse_shadow_file};
 use rustic_rbus::{
@@ -33,6 +34,27 @@ pub const SHADOW_CFG_PATH: &str = "/etc/shadow.cfg";
 pub const MAX_SHADOW_USERS: usize = 32;
 /// Maximum total secrets stored in `/vault/keyring.dat`.
 pub const MAX_KEYRING_SECRETS: usize = 128;
+
+static SHADOW_SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn generate_shadow_salt_seed(username: &str, domain: &str, tick: u64) -> [u8; 32] {
+    let mut hw = [0u8; 32];
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    rustic_sdk::runtime::getrandom(&mut hw);
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    rustic_sdk::entropy::getrandom(&mut hw);
+
+    let seq = SHADOW_SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut material = Vec::with_capacity(72 + domain.len() + username.len());
+    material.extend_from_slice(b"rusticos-shadow-salt-csprng-v2:");
+    material.extend_from_slice(&hw);
+    material.extend_from_slice(&tick.to_le_bytes());
+    material.extend_from_slice(&seq.to_le_bytes());
+    material.extend_from_slice(domain.as_bytes());
+    material.push(0);
+    material.extend_from_slice(username.as_bytes());
+    rustic_crypto::sha256(&material)
+}
 
 fn p(name: &str, kind: ParamType, required: bool, description: &str) -> ParamDesc {
     ParamDesc {
@@ -341,6 +363,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
     }
 
+    pub(crate) fn is_shadow_uninitialized(&mut self) -> bool {
+        self.load_shadow_entries().is_empty()
+    }
+
     fn read_system_meta(&mut self) -> (String, String, String, i64) {
         let hostname = self
             .fs
@@ -387,10 +413,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     fn resolve_user_role(&self, entries: &[ShadowEntry], username: &str) -> UserRole {
-        entries
-            .iter()
-            .find(|e| e.username == username)
-            .map_or(UserRole::Admin, |e| e.role)
+        if let Some(entry) = entries.iter().find(|e| e.username == username) {
+            entry.role
+        } else if entries.is_empty() {
+            UserRole::Admin
+        } else {
+            UserRole::Standard
+        }
     }
 
     pub(crate) fn persist_settings_kv(&mut self, key: &str, value: &str) {
@@ -429,6 +458,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
         let home = format!("/home/{user}");
         let shadow = self.load_shadow_entries();
+        let shadow_configured = !shadow.is_empty();
         let has_password = shadow.iter().any(|e| e.username == user);
         let role = self.resolve_user_role(&shadow, &user);
         let (hostname, lang, timezone, tz_offset_min) = self.read_system_meta();
@@ -442,6 +472,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("is_admin"), Value::Bool(role.is_admin())),
             (String::from("home"), Value::Str(home)),
             (String::from("has_password"), Value::Bool(has_password)),
+            (
+                String::from("shadow_configured"),
+                Value::Bool(shadow_configured),
+            ),
             (String::from("vault_unlocked"), Value::Bool(vault_unlocked)),
             (String::from("vault_exists"), Value::Bool(vault_exists)),
             (String::from("theme"), Value::Str(self.theme.clone())),
@@ -523,37 +557,47 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let username = require_str_arg(req, "username")?.trim();
-        let password = require_str_arg(req, "password")?;
+        let password = match req.arg("password") {
+            Some(Value::Str(s)) => s.as_str(),
+            None | Some(Value::Null) => "",
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_password",
+                ));
+            }
+        };
         if !valid_ident(username) || username.len() > 32 {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_username",
             ));
         }
+        if password.trim().is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "empty_password_denied",
+            ));
+        }
 
         let shadow = self.load_shadow_entries();
-        if let Some(entry) = shadow.iter().find(|e| e.username == username) {
-            if !entry.verify(password) {
-                return Err(ExecFailure::with_detail(
-                    RBusError::Denied,
-                    "invalid_credentials",
-                ));
-            }
-        } else if !shadow.is_empty() {
-            // Shadow database exists, so unknown users are strictly denied.
+        if shadow.is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "shadow_not_configured",
+            ));
+        }
+        let Some(entry) = shadow.iter().find(|e| e.username == username) else {
             return Err(ExecFailure::with_detail(
                 RBusError::Denied,
                 "invalid_credentials",
             ));
-        } else {
-            // No `/etc/shadow.cfg` configured: allow only the configured default account.
-            let default_user = self.configured_default_user();
-            if username != default_user {
-                return Err(ExecFailure::with_detail(
-                    RBusError::Denied,
-                    "invalid_credentials",
-                ));
-            }
+        };
+        if !entry.verify(password) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "invalid_credentials",
+            ));
         }
 
         self.session_locked = false;
@@ -617,8 +661,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .arg("old_password")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let new_password = require_str_arg(req, "new_password")?;
-        if !valid_ident(username) || username.len() > 32 || new_password.is_empty() {
+        let new_password = match req.arg("new_password") {
+            Some(Value::Str(s)) => s.as_str(),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_password_update",
+                ));
+            }
+        };
+        if !valid_ident(username) || username.len() > 32 || new_password.trim().is_empty() {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_password_update",
@@ -640,12 +692,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ));
             }
             existing.role
-        } else {
+        } else if entries.is_empty() {
             UserRole::Admin
+        } else {
+            UserRole::Standard
         };
-        let seed = format!("shadow:{username}:{tick}:{}", new_password.len());
+        let seed = generate_shadow_salt_seed(username, "set_password", tick);
         let Some(new_entry) =
-            ShadowEntry::create_with_role(username, new_password, preserved_role, seed.as_bytes())
+            ShadowEntry::create_with_role(username, new_password, preserved_role, &seed)
         else {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
@@ -682,12 +736,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let username = require_str_arg(req, "username")?.trim();
-        let password = require_str_arg(req, "password")?;
+        let password = match req.arg("password") {
+            Some(Value::Str(s)) => s.as_str(),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_user_spec",
+                ));
+            }
+        };
         let role_raw = optional_str_arg(req, "role")?.unwrap_or("standard");
         let Some(role) = UserRole::parse(role_raw) else {
             return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_role"));
         };
-        if !valid_ident(username) || username.len() > 32 || password.is_empty() {
+        if !valid_ident(username) || username.len() > 32 || password.trim().is_empty() {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_user_spec",
@@ -703,13 +765,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if entries.len() >= MAX_SHADOW_USERS {
             return Err(ExecFailure::with_detail(RBusError::Full, "too_many_users"));
         }
-        let seed = format!(
-            "shadow:create:{username}:{}:{tick}:{}",
-            role.as_str(),
-            password.len()
-        );
-        let Some(entry) = ShadowEntry::create_with_role(username, password, role, seed.as_bytes())
-        else {
+        let seed = generate_shadow_salt_seed(username, role.as_str(), tick);
+        let Some(entry) = ShadowEntry::create_with_role(username, password, role, &seed) else {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_user_spec",
@@ -852,7 +909,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map(|u| {
                 let entry = shadow.iter().find(|e| &e.username == u);
                 let has_pw = entry.is_some();
-                let role = entry.map_or(UserRole::Admin, |e| e.role);
+                let role = self.resolve_user_role(&shadow, u);
                 Value::Map(vec![
                     (String::from("username"), Value::Str(u.clone())),
                     (

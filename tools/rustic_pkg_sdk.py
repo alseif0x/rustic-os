@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -354,10 +355,46 @@ def cmd_build(project_dir: Path) -> Path:
             os.environ["RUSTUP_TOOLCHAIN"] = prev_tc
 
 
+def _validate_seed_hex(seed_hex: str) -> str:
+    cleaned = seed_hex.strip().lower()
+    if len(cleaned) != 64:
+        raise ValueError("seed_hex must be exactly 64 hexadecimal characters")
+    int(cleaned, 16)
+    return cleaned
+
+
+def _write_private_seed(path: Path, seed_hex: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{seed_hex}\n".encode("ascii"))
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)
+    return path
+
+
+def _resolve_signing_seed(
+    seed_hex: str | None,
+    seed_file: Path | str | None,
+    ephemeral_path: Path,
+) -> tuple[str, Path | None]:
+    if seed_hex is not None and seed_file is not None:
+        raise ValueError("specify either --seed-hex or --seed-file, not both")
+    if seed_file is not None:
+        return _validate_seed_hex(Path(seed_file).resolve().read_text(encoding="utf-8")), None
+    if seed_hex is not None:
+        return _validate_seed_hex(seed_hex), None
+    fresh = secrets.token_hex(32)
+    seed_path = _write_private_seed(ephemeral_path, fresh)
+    return fresh, seed_path
+
+
 def cmd_pack(
     project_dir: Path,
     *,
-    seed_hex: str,
+    seed_hex: str | None = None,
+    seed_file: Path | str | None = None,
     out_path: Path,
     version: str | None = None,
     pubkey_out: Path | None = None,
@@ -370,11 +407,22 @@ def cmd_pack(
 
     out = Path(out_path).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
+    resolved_seed, generated_seed_path = _resolve_signing_seed(
+        seed_hex, seed_file, out.parent / f".{out.stem}-signing.key"
+    )
+    if generated_seed_path is not None and pubkey_out is None:
+        pubkey_out = out.parent / f"{out.stem}.pub"
+    if generated_seed_path is not None:
+        print(
+            f"[rustic-pkg-sdk] generated ephemeral Ed25519 signing seed: "
+            f"{generated_seed_path} (mode 0600, pubkey={pubkey_out})",
+            file=sys.stderr,
+        )
     if pubkey_out is not None:
         pub = Path(pubkey_out).resolve()
         pub.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            [str(mkfs), "pubkey", "--seed-hex", seed_hex, "--out", str(pub)],
+            [str(mkfs), "pubkey", "--seed-hex", resolved_seed, "--out", str(pub)],
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -398,7 +446,7 @@ def cmd_pack(
                 "pkg-sign",
                 str(out),
                 "--seed-hex",
-                seed_hex,
+                resolved_seed,
                 "--name",
                 meta["name"],
                 "--version",
@@ -468,7 +516,8 @@ def inspect_rpkg(pkg_path: Path) -> dict:
 def cmd_repo_index(
     repo_dir: Path,
     *,
-    seed_hex: str,
+    seed_hex: str | None = None,
+    seed_file: Path | str | None = None,
     channel: str = "stable",
     url_prefix: str = "/repo",
     out_index: Path | None = None,
@@ -483,6 +532,17 @@ def cmd_repo_index(
     mkfs = vfs_runner.ensure_mkfs(ROOT, env=_cargo_env())
     index_path = Path(out_index).resolve() if out_index else (rdir / "index.sig")
     index_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_seed, generated_seed_path = _resolve_signing_seed(
+        seed_hex, seed_file, rdir / ".repo-signing.key"
+    )
+    if generated_seed_path is not None and pubkey_out is None:
+        pubkey_out = rdir / "trusted.pub"
+    if generated_seed_path is not None:
+        print(
+            f"[rustic-pkg-sdk] generated ephemeral Ed25519 repo signing seed: "
+            f"{generated_seed_path} (mode 0600, pubkey={pubkey_out})",
+            file=sys.stderr,
+        )
     prefix = "/" + url_prefix.strip("/") if url_prefix.strip("/") else ""
 
     cmd = [
@@ -490,7 +550,7 @@ def cmd_repo_index(
         "repo-sign",
         str(index_path),
         "--seed-hex",
-        seed_hex,
+        resolved_seed,
         "--channel",
         channel,
     ]
@@ -516,7 +576,7 @@ def cmd_repo_index(
         pub = Path(pubkey_out).resolve()
         pub.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            [str(mkfs), "pubkey", "--seed-hex", seed_hex, "--out", str(pub)],
+            [str(mkfs), "pubkey", "--seed-hex", resolved_seed, "--out", str(pub)],
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -702,7 +762,17 @@ def main(argv: list[str] | None = None) -> int:
     p_pack = sub.add_parser("pack", help="Build, generate .app manifest, and Ed25519-sign .rpkg")
     p_pack.add_argument("--project", required=True, type=Path, help="Project directory")
     p_pack.add_argument("--version", default=None, help="Override package version")
-    p_pack.add_argument("--seed-hex", required=True, help="64-hex Ed25519 signing seed")
+    p_pack.add_argument(
+        "--seed-hex",
+        default=None,
+        help="64-hex Ed25519 signing seed (omit to generate a fresh CSPRNG keypair)",
+    )
+    p_pack.add_argument(
+        "--seed-file",
+        type=Path,
+        default=None,
+        help="Path to file containing 64-hex Ed25519 signing seed",
+    )
     p_pack.add_argument("--out", required=True, type=Path, help="Output .rpkg archive path")
     p_pack.add_argument("--pubkey-out", type=Path, default=None, help="Optional 32B pubkey output")
 
@@ -719,7 +789,17 @@ def main(argv: list[str] | None = None) -> int:
 
     p_repo = sub.add_parser("repo-index", help="Sign a self-hosted remote package catalog index")
     p_repo.add_argument("--dir", required=True, type=Path, help="Directory holding *.rpkg files")
-    p_repo.add_argument("--seed-hex", required=True, help="64-hex Ed25519 repository signing seed")
+    p_repo.add_argument(
+        "--seed-hex",
+        default=None,
+        help="64-hex Ed25519 repository signing seed (omit to generate a fresh CSPRNG keypair)",
+    )
+    p_repo.add_argument(
+        "--seed-file",
+        type=Path,
+        default=None,
+        help="Path to file containing 64-hex Ed25519 repository signing seed",
+    )
     p_repo.add_argument("--channel", default="stable", help="Repository channel name")
     p_repo.add_argument("--url-prefix", default="/repo", help="URL path prefix for .rpkg downloads")
     p_repo.add_argument("--out", type=Path, default=None, help="Output signed index path")
@@ -754,6 +834,7 @@ def main(argv: list[str] | None = None) -> int:
             cmd_pack(
                 args.project,
                 seed_hex=args.seed_hex,
+                seed_file=args.seed_file,
                 out_path=args.out,
                 version=args.version,
                 pubkey_out=args.pubkey_out,
@@ -776,6 +857,7 @@ def main(argv: list[str] | None = None) -> int:
             cmd_repo_index(
                 args.dir,
                 seed_hex=args.seed_hex,
+                seed_file=args.seed_file,
                 channel=args.channel,
                 url_prefix=args.url_prefix,
                 out_index=args.out,

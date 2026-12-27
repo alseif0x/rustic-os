@@ -321,6 +321,12 @@ impl InstallPlan {
         )
     }
 
+    /// Returns whether the install plan carries a non-empty, non-whitespace password
+    /// suitable for initializing `/etc/shadow.cfg` and ChaCha20-Poly1305 `/vault`.
+    pub fn has_valid_password(&self) -> bool {
+        !self.vault_passphrase.trim().is_empty()
+    }
+
     /// Returns whether a `/bin/<name>` binary should be copied into the installed system.
     pub fn should_install_bin(&self, filename: &str) -> bool {
         if filename == "install-gui.elf" {
@@ -652,14 +658,24 @@ fn copy_dir_recursive<D: rustic_rusticfs::BlockDevice, S: LiveSource>(
     Ok(())
 }
 
+fn generate_installer_entropy(domain: &[u8], context: &str) -> [u8; 32] {
+    let mut hw = [0u8; 32];
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    rustic_sdk::runtime::getrandom(&mut hw);
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    rustic_sdk::entropy::getrandom(&mut hw);
+
+    let mut material = Vec::with_capacity(48 + domain.len() + context.len());
+    material.extend_from_slice(domain);
+    material.push(0);
+    material.extend_from_slice(&hw);
+    material.extend_from_slice(context.as_bytes());
+    rustic_crypto::sha256(&material)
+}
+
 fn build_encrypted_vault_image(passphrase: &str, hostname: &str) -> Result<Vec<u8>, InstallError> {
     let mem = MemoryBlockDevice::new(VAULT_PHYS_BLOCKS);
-    let mut seed = [0u8; 24];
-    let h_bytes = hostname.as_bytes();
-    let take = h_bytes.len().min(8);
-    seed[0..take].copy_from_slice(&h_bytes[..take]);
-    seed[8..16].copy_from_slice(&(passphrase.len() as u64).to_le_bytes());
-    seed[16..24].copy_from_slice(b"RVLT0001");
+    let seed = generate_installer_entropy(b"RVLT0002", hostname);
     let salt = derive_vault_salt(&seed);
     let master_key = derive_passphrase_key(passphrase, &salt, DEFAULT_PASSPHRASE_ROUNDS);
     let enc = EncryptedBlockDevice::format(mem, &master_key, salt)
@@ -802,23 +818,15 @@ pub(crate) fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
 
     let mut vault_initialized = false;
     let mut shadow_initialized = false;
-    if !plan.vault_passphrase.is_empty() {
+    if plan.has_valid_password() {
         let vault_ciphertext = build_encrypted_vault_image(&plan.vault_passphrase, &plan.hostname)?;
         rfs_write_file(&mut rfs, "/var/vault.rfsenc", &vault_ciphertext, &mut tick)?;
         copied_files += 1;
         vault_initialized = true;
 
-        // Derive an independent per-account salted HKDF-SHA256 hash for `/etc/shadow.cfg`
+        // Derive an independent per-account CSPRNG-salted HKDF-SHA256 hash for `/etc/shadow.cfg`
         // (never storing plaintext credentials anywhere on disk).
-        let mut shadow_seed = [0u8; 32];
-        let h_bytes = plan.hostname.as_bytes();
-        let u_bytes = plan.username.as_bytes();
-        let h_take = h_bytes.len().min(8);
-        let u_take = u_bytes.len().min(8);
-        shadow_seed[0..h_take].copy_from_slice(&h_bytes[..h_take]);
-        shadow_seed[8..8 + u_take].copy_from_slice(&u_bytes[..u_take]);
-        shadow_seed[16..24].copy_from_slice(&(plan.vault_passphrase.len() as u64).to_le_bytes());
-        shadow_seed[24..32].copy_from_slice(b"RSHDW001");
+        let shadow_seed = generate_installer_entropy(b"RSHDW002", &plan.username);
         let entry = ShadowEntry::create(&plan.username, &plan.vault_passphrase, &shadow_seed)
             .ok_or(InstallError::CopyFailed)?;
         let shadow_cfg = encode_shadow_file(&[entry]);
@@ -1348,5 +1356,24 @@ vault_pass=mi-clave-segura!
         assert_eq!(parsed.username, "aliceai_policyoff");
         assert_eq!(parsed.ai_policy, "confirm");
         assert_eq!(parsed.vault_passphrase, " keep outer spaces lang=en");
+        assert!(parsed.has_valid_password());
+        assert!(!InstallPlan::default().has_valid_password());
+        assert!(
+            !InstallPlan {
+                vault_passphrase: String::from("   \t "),
+                ..InstallPlan::default()
+            }
+            .has_valid_password()
+        );
+    }
+
+    #[test]
+    fn installer_entropy_produces_distinct_vault_and_shadow_salts() {
+        let s1 = generate_installer_entropy(b"RSHDW002", "joe");
+        let s2 = generate_installer_entropy(b"RSHDW002", "joe");
+        assert_ne!(s1, s2);
+        let e1 = ShadowEntry::create("joe", "mi-clave-segura!", &s1).unwrap();
+        let e2 = ShadowEntry::create("joe", "mi-clave-segura!", &s2).unwrap();
+        assert_ne!(e1.salt, e2.salt);
     }
 }

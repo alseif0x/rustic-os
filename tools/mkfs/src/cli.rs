@@ -18,6 +18,7 @@ Usage:
   rustic-mkfs populate <image> --src <host-dir> [--dest /] [--encrypt-key-hex <64hex>]
   rustic-mkfs cat <image> [--branch <id>] <path> [--encrypt-key-hex <64hex>]
   rustic-mkfs snap-create <image> <name> [--encrypt-key-hex <64hex>]
+  rustic-mkfs pkg-keygen --seed-out <path> --pubkey-out <path>
   rustic-mkfs pubkey --seed-hex <64hex> --out <path>
   rustic-mkfs pkg-sign <out.rpkg> --seed-hex <64hex> --name <name> --version <ver> --file <guest>=<host> [--exec-file <guest>=<host>]...
   rustic-mkfs pkg-verify <in.rpkg> --pubkey <path>
@@ -65,6 +66,10 @@ pub enum Command {
         image: PathBuf,
         name: String,
         encrypt_key_hex: Option<String>,
+    },
+    PkgKeygen {
+        seed_out: PathBuf,
+        pubkey_out: PathBuf,
     },
     Pubkey {
         seed_hex: String,
@@ -141,6 +146,7 @@ where
                 }
             })
         }
+        "pkg-keygen" => parse_pkg_keygen(&rest),
         "pubkey" => parse_pubkey(&rest),
         "pkg-sign" => parse_pkg_sign(&rest),
         "pkg-verify" => parse_pkg_verify(&rest),
@@ -416,6 +422,48 @@ fn parse_populate(args: &[String]) -> Result<Command, MkfsError> {
 fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, MkfsError> {
     val.parse::<u64>()
         .map_err(|_| MkfsError::Usage(format!("invalid integer for {flag}: '{val}'")))
+}
+
+fn parse_pkg_keygen(args: &[String]) -> Result<Command, MkfsError> {
+    let mut seed_out: Option<PathBuf> = None;
+    let mut pubkey_out: Option<PathBuf> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--seed-out" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--seed-out requires a path")))?;
+            seed_out = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--seed-out=") {
+            seed_out = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--pubkey-out" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| MkfsError::Usage(String::from("--pubkey-out requires a path")))?;
+            pubkey_out = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--pubkey-out=") {
+            pubkey_out = Some(PathBuf::from(val));
+            idx += 1;
+        } else {
+            return Err(MkfsError::Usage(format!(
+                "unexpected argument '{arg}' for pkg-keygen"
+            )));
+        }
+    }
+
+    let seed_out = seed_out
+        .ok_or_else(|| MkfsError::Usage(String::from("pkg-keygen requires --seed-out <path>")))?;
+    let pubkey_out = pubkey_out
+        .ok_or_else(|| MkfsError::Usage(String::from("pkg-keygen requires --pubkey-out <path>")))?;
+    Ok(Command::PkgKeygen {
+        seed_out,
+        pubkey_out,
+    })
 }
 
 fn parse_pubkey(args: &[String]) -> Result<Command, MkfsError> {
@@ -800,6 +848,20 @@ pub fn execute(cmd: Command, out: &mut dyn Write) -> Result<(), MkfsError> {
                 out,
                 "snapshot created: id={} name={} gen={} root_block={}",
                 snap.id, snap.name, snap.generation, snap.root_tree_block
+            )?;
+            Ok(())
+        }
+        Command::PkgKeygen {
+            seed_out,
+            pubkey_out,
+        } => {
+            let report = ops::generate_pkg_keypair(&seed_out, &pubkey_out)?;
+            writeln!(
+                out,
+                "pkg keypair generated: seed_out={} pubkey_out={} pubkey={}",
+                seed_out.display(),
+                pubkey_out.display(),
+                ops::encode_hex(&report.pubkey)
             )?;
             Ok(())
         }

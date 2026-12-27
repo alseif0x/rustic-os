@@ -720,7 +720,16 @@ fn handle_event(
             state.step -= 1;
         }
         (NODE_BTN_NEXT, "click") if state.step < 6 && state.install_state != "running" => {
-            state.step += 1;
+            if state.step == 5 && state.vault_pass.trim().is_empty() {
+                state.focused_input = NODE_INPUT_VAULT;
+                state.status_line = String::from(tr(
+                    state.lang,
+                    "Contrasena obligatoria: introduce una clave de admin y /vault",
+                    "Password required: enter an admin & /vault password to continue",
+                ));
+            } else {
+                state.step += 1;
+            }
         }
         (NODE_BTN_LANG_ES, "click") => {
             state.lang = Lang::Es;
@@ -981,6 +990,16 @@ fn handle_event(
         (NODE_BTN_INSTALL, "click")
             if state.install_state == "idle" || state.install_state == "failed" =>
         {
+            if state.vault_pass.trim().is_empty() {
+                state.step = 5;
+                state.focused_input = NODE_INPUT_VAULT;
+                state.status_line = String::from(tr(
+                    state.lang,
+                    "Contrasena obligatoria: introduce una clave de admin y /vault",
+                    "Password required: enter an admin & /vault password to continue",
+                ));
+                return;
+            }
             let plan_text = state.build_install_plan().encode();
             match bus.call(&rbus_req(
                 "sys",
@@ -1286,5 +1305,94 @@ mod tests {
         assert_eq!(state.install_mode, "dualboot");
         let (nodes, cmds) = build_scene(&state, 860, 560);
         assert!(!nodes.is_empty() && !cmds.is_empty());
+    }
+
+    #[test]
+    fn account_step_requires_non_empty_password_before_proceeding_to_install() {
+        let mut bus = MockWizardBus::new(Vec::new());
+        let mut state = WizardState {
+            step: 5,
+            lang: Lang::En,
+            ..WizardState::default()
+        };
+        let (mut w, mut h) = (860, 560);
+
+        // Blank password blocks Next from Step 5 -> Step 6.
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_NEXT,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.step, 5);
+        assert_eq!(state.focused_input, NODE_INPUT_VAULT);
+        assert!(state.status_line.contains("Password required"));
+
+        // Whitespace-only password also blocks Next and direct Install.
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_INPUT_VAULT,
+            "set_value",
+            "   ",
+            &mut w,
+            &mut h,
+        );
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_NEXT,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.step, 5);
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_INSTALL,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert!(bus.queued_plan.is_none());
+        assert_eq!(state.step, 5);
+
+        // Non-empty password unlocks Step 6 and permits install_start.
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_INPUT_VAULT,
+            "set_value",
+            "secret123",
+            &mut w,
+            &mut h,
+        );
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_NEXT,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.step, 6);
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_INSTALL,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        let plan = InstallPlan::parse(bus.queued_plan.as_deref().expect("install plan queued"));
+        assert_eq!(plan.vault_passphrase, "secret123");
     }
 }

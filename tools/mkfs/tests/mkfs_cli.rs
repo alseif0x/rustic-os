@@ -627,3 +627,124 @@ fn cli_branches_and_cat_branch_inspect_plain_and_encrypted_images() {
     assert!(enc_cat.status.success());
     assert_eq!(enc_cat.stdout, b"enc-branch-data");
 }
+
+#[test]
+fn cli_pkg_keygen_generates_distinct_csprng_keypairs_with_0600_seed_permissions() {
+    let tmp = TempDir::new("pkg_keygen");
+    let seed1_path = tmp.path().join("keys/release1.seed");
+    let pub1_path = tmp.path().join("keys/release1.pub");
+    let seed2_path = tmp.path().join("keys/release2.seed");
+    let pub2_path = tmp.path().join("keys/release2.pub");
+
+    let out1 = Command::new(mkfs_bin())
+        .args([
+            "pkg-keygen",
+            "--seed-out",
+            seed1_path.to_str().unwrap(),
+            "--pubkey-out",
+            pub1_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run pkg-keygen #1");
+    assert!(
+        out1.status.success(),
+        "pkg-keygen #1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let stdout1 = String::from_utf8(out1.stdout).unwrap();
+    assert!(stdout1.contains("pkg keypair generated:"), "{stdout1}");
+
+    let seed1_hex = fs::read_to_string(&seed1_path).unwrap().trim().to_string();
+    assert_eq!(seed1_hex.len(), 64);
+    assert!(
+        !stdout1.contains(&seed1_hex),
+        "pkg-keygen stdout must never leak private seed"
+    );
+    let seed1 = rustic_mkfs::parse_seed_hex(&seed1_hex).unwrap();
+    let pub1 = fs::read(&pub1_path).unwrap();
+    assert_eq!(pub1.len(), 32);
+    assert_eq!(
+        pub1.as_slice(),
+        &rustic_crypto::ed25519_public_from_seed(&seed1)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&seed1_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private seed file must be mode 0600");
+    }
+
+    // Second invocation must produce a completely distinct OS-CSPRNG keypair.
+    let out2 = Command::new(mkfs_bin())
+        .args([
+            "pkg-keygen",
+            &format!("--seed-out={}", seed2_path.display()),
+            &format!("--pubkey-out={}", pub2_path.display()),
+        ])
+        .output()
+        .expect("run pkg-keygen #2");
+    assert!(out2.status.success());
+    let seed2_hex = fs::read_to_string(&seed2_path).unwrap().trim().to_string();
+    let pub2 = fs::read(&pub2_path).unwrap();
+    assert_ne!(seed1_hex, seed2_hex);
+    assert_ne!(pub1, pub2);
+
+    // Generated keypair signs and verifies a real package cleanly.
+    let payload = tmp.path().join("hello.txt");
+    fs::write(&payload, b"signed-with-csprng-key\n").unwrap();
+    let rpkg = tmp.path().join("csprng-demo.rpkg");
+    let sign = Command::new(mkfs_bin())
+        .args([
+            "pkg-sign",
+            rpkg.to_str().unwrap(),
+            "--seed-hex",
+            &seed1_hex,
+            "--name",
+            "csprng-demo",
+            "--version",
+            "1.0.0",
+            "--file",
+            &format!("/work/hello.txt={}", payload.display()),
+        ])
+        .output()
+        .expect("sign with generated key");
+    assert!(
+        sign.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    let verify = Command::new(mkfs_bin())
+        .args([
+            "pkg-verify",
+            rpkg.to_str().unwrap(),
+            "--pubkey",
+            pub1_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("verify with generated pubkey");
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // Missing required flags or identical paths fail non-zero.
+    let missing = Command::new(mkfs_bin())
+        .args(["pkg-keygen", "--seed-out", seed1_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+
+    let same_path = Command::new(mkfs_bin())
+        .args([
+            "pkg-keygen",
+            "--seed-out",
+            seed1_path.to_str().unwrap(),
+            "--pubkey-out",
+            seed1_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!same_path.status.success());
+}

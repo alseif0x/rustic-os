@@ -558,6 +558,86 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Summary returned by [`generate_pkg_keypair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PkgKeygenReport {
+    pub pubkey: [u8; 32],
+}
+
+fn read_os_csprng_32() -> Result<[u8; 32], MkfsError> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut file = fs::File::open("/dev/urandom")?;
+        let mut seed = [0u8; 32];
+        file.read_exact(&mut seed)?;
+        if seed.iter().all(|&b| b == 0) {
+            return Err(MkfsError::Message(String::from(
+                "OS CSPRNG returned all-zero Ed25519 seed",
+            )));
+        }
+        Ok(seed)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(MkfsError::Message(String::from(
+            "OS CSPRNG pkg-keygen requires a Unix /dev/urandom source",
+        )))
+    }
+}
+
+fn write_private_seed_file(path: &Path, seed_hex: &str) -> Result<(), MkfsError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let content = format!("{seed_hex}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Generates a fresh 32-byte OS-CSPRNG Ed25519 package-signing keypair, writing the
+/// 64-hex private seed to `seed_out` (mode `0600` on Unix) and the raw 32-byte public
+/// key to `pubkey_out`.
+pub fn generate_pkg_keypair(
+    seed_out: &Path,
+    pubkey_out: &Path,
+) -> Result<PkgKeygenReport, MkfsError> {
+    if seed_out == pubkey_out {
+        return Err(MkfsError::Usage(String::from(
+            "pkg-keygen --seed-out and --pubkey-out must be distinct paths",
+        )));
+    }
+    let seed = read_os_csprng_32()?;
+    let pubkey = ed25519_public_from_seed(&seed);
+    let seed_hex = encode_hex(&seed);
+    write_private_seed_file(seed_out, &seed_hex)?;
+    if let Some(parent) = pubkey_out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(pubkey_out, pubkey)?;
+    Ok(PkgKeygenReport { pubkey })
+}
+
 /// Derives the 32-byte Ed25519 public key from `seed_hex` and writes the raw bytes to `out_path`.
 pub fn write_pubkey(seed_hex: &str, out_path: &Path) -> Result<[u8; 32], MkfsError> {
     let seed = parse_seed_hex(seed_hex)?;

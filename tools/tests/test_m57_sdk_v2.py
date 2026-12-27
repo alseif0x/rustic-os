@@ -4,6 +4,7 @@ scaffolding, building, `.app` manifest generation, Ed25519 signing, tamper rejec
 and signed self-hosted remote catalog (`repo-index`) for `wasm-rust`, `c11`, and `c11-gui`
 completely outside the RusticOS monorepo."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -140,6 +141,24 @@ class M57ExternalSdkV2Tests(unittest.TestCase):
                 description="bad",
                 keywords="bad",
             )
+
+    def test_ephemeral_csprng_seed_and_seed_file_resolution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustic-sdk-seed-") as tmp:
+            root = Path(tmp)
+            s1, p1 = rustic_pkg_sdk._resolve_signing_seed(None, None, root / ".a.key")
+            s2, p2 = rustic_pkg_sdk._resolve_signing_seed(None, None, root / ".b.key")
+            self.assertEqual(len(s1), 64)
+            self.assertNotEqual(s1, s2)
+            assert p1 is not None and p2 is not None
+            self.assertEqual(os.stat(p1).st_mode & 0o777, 0o600)
+            self.assertEqual(p1.read_text(encoding="utf-8").strip(), s1)
+
+            loaded, gen = rustic_pkg_sdk._resolve_signing_seed(None, p1, root / ".unused.key")
+            self.assertEqual(loaded, s1)
+            self.assertIsNone(gen)
+
+            with self.assertRaises(ValueError):
+                rustic_pkg_sdk._resolve_signing_seed(s1, p1, root / ".both.key")
 
 
 if __name__ == "__main__":
