@@ -114,6 +114,8 @@
     je .Lport\@
     cmp r13, 13
     je .Lhalt\@
+    cmp r13, 14
+    je .Lfast_stack\@
     jmp .Lfail\@
 .Lworker\@:
     mov eax, 2
@@ -268,6 +270,16 @@
     mov eax, 1
     syscall
     ud2
+// Zero-argument GET_PID is served by the lock-free fast path, so an unusable
+// stack pointer must be refused there and not only by the ordinary syscall path.
+.Lfast_stack\@:
+    xor edi, edi
+    xor esi, esi
+    xor edx, edx
+    mov rsp, r14
+    mov eax, 3
+    syscall
+    jmp .Lfail\@
 .Lport\@:
     mov dx, 0x80
     out dx, al

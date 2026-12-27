@@ -359,9 +359,16 @@ fn ap_worker(cpu_id: usize) {
 }
 
 /// Handle stateless read-only syscalls completely lock-free on the calling CPU.
+///
+/// The caller re-enters Ring 3 with this same frame, so a frame that can no longer be
+/// resumed is left to `complete_slice`, which terminates only the offending process.
 #[inline]
 fn try_fast_syscall(slice: &mut CheckedOutSlice, event: &UserEvent) -> bool {
-    if slice.syscall_trap_armed || event.vector != 128 || slice.frame.arguments() != [0; 3] {
+    if slice.syscall_trap_armed
+        || event.vector != 128
+        || slice.frame.arguments() != [0; 3]
+        || !slice.frame.valid_user()
+    {
         return false;
     }
     let (sysno, _) = slice.frame.call();

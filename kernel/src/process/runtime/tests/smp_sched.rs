@@ -80,6 +80,8 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
         assert_eq!(manager.wait(memory, pid).unwrap(), Some(Exit::Code(0)));
     }
 
+    verify_unusable_stack_on_fast_path(manager, memory);
+
     let bsp_slices = p1.bsp_slices + p2.bsp_slices;
     let ap_slices = p1.ap_slices + p2.ap_slices;
     let max_concurrent_user = p1.max_concurrent_user.max(p2.max_concurrent_user);
@@ -132,4 +134,39 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     )
     .unwrap();
     serial.flush();
+}
+
+/// A zero-argument syscall issued with a stack pointer that can never be resumed must
+/// terminate its own process. Re-entering Ring 3 with that frame trips the entry
+/// assertion in `arch::interrupts::user::run`, which would take the whole kernel down.
+fn verify_unusable_stack_on_fast_path(manager: &mut Manager, memory: &mut Memory) {
+    for stack in [0, 4095, 1 << 47, u64::MAX] {
+        let offender = manager
+            .create(memory, super::image(false), [14, stack, 333])
+            .unwrap();
+        let bystander = manager
+            .create(memory, super::image(true), [1, 0, 444])
+            .unwrap();
+
+        let _stats = smp_sched::run_until(manager, memory, |mgr| {
+            matches!(mgr.state(offender), Ok(State::Exited(_)))
+                && mgr.process(bystander).is_ok_and(|p| p.preemptions >= 1)
+        });
+
+        assert_eq!(
+            manager.wait(memory, offender).unwrap(),
+            Some(Exit::Fault {
+                vector: 13,
+                error: 0,
+                address: 0
+            }),
+            "stack {stack:#x} must fault only its own process"
+        );
+        assert!(
+            !matches!(manager.state(bystander).unwrap(), State::Exited(_)),
+            "an unrelated process must keep running"
+        );
+        manager.kill(bystander).unwrap();
+        assert_eq!(manager.wait(memory, bystander).unwrap(), Some(Exit::Killed));
+    }
 }
