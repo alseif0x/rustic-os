@@ -770,13 +770,42 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ));
         }
         let mission = self.require_target_mission(caller, req)?;
-        if !matches!(
-            mission.state,
-            MissionState::Open | MissionState::Submitted { .. }
-        ) {
+        let (expected_gen, digest) = match &mission.state {
+            MissionState::Submitted {
+                digest,
+                frozen_branch_generation,
+            } => (*frozen_branch_generation, digest.clone()),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "mission_not_submitted",
+                ));
+            }
+        };
+
+        let req_review_digest = optional_str_arg(req, "expected_review_digest")?;
+        let req_legacy_digest = optional_str_arg(req, "expected_digest")?;
+        let provided_digest = match (req_review_digest, req_legacy_digest) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Conflict,
+                    "review_digest_mismatch",
+                ));
+            }
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(req_digest) = provided_digest.filter(|s| !s.trim().is_empty()) else {
             return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "mission_not_mergeable",
+                RBusError::Conflict,
+                "review_digest_mismatch",
+            ));
+        };
+        if req_digest != digest {
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "review_digest_mismatch",
             ));
         }
 
@@ -786,33 +815,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
         let _summary = check_review_limits(&changes)
             .map_err(|e| ExecFailure::with_detail(map_quota_error(e), e.as_str()))?;
-
-        let (expected_gen, digest, was_submitted) = match &mission.state {
-            MissionState::Submitted {
-                digest,
-                frozen_branch_generation,
-            } => (*frozen_branch_generation, digest.clone(), true),
-            MissionState::Open => {
-                let st = self
-                    .fs
-                    .branch_info(mission.branch_id)
-                    .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
-                let branch_gen = st.info.generation;
-                let dig =
-                    compute_review_digest(mission.branch_id, &mission.scope, branch_gen, &changes);
-                (branch_gen, dig, false)
-            }
-            _ => unreachable!(),
-        };
-
-        if let Some(req_digest) = optional_str_arg(req, "expected_digest")?
-            && req_digest != digest
-        {
-            return Err(ExecFailure::with_detail(
-                RBusError::Conflict,
-                "review_digest_mismatch",
-            ));
-        }
 
         let outcome = self
             .fs
@@ -857,13 +859,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Ok((None, payload, display_branch))
             }
             MergeOutcome::Conflicts(conflicts) => {
-                if was_submitted {
-                    let _ = self.fs.branch_unseal(mission.branch_id);
-                    if let Some(m) = self.missions.get_mut(mission.id) {
-                        let _ = m.reopen_from_submitted(Some("merge conflict detected"), tick);
-                    }
-                    let _ = self.persist_mission_record(mission.id);
+                let _ = self.fs.branch_unseal(mission.branch_id);
+                if let Some(m) = self.missions.get_mut(mission.id) {
+                    let _ = m.reopen_from_submitted(Some("merge conflict detected"), tick);
                 }
+                let _ = self.persist_mission_record(mission.id);
                 Err(ExecFailure {
                     error: RBusError::Conflict,
                     detail: "mission_merge_conflict",
@@ -879,13 +879,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 })
             }
             MergeOutcome::HeadMoved { generation } => {
-                if was_submitted {
-                    let _ = self.fs.branch_unseal(mission.branch_id);
-                    if let Some(m) = self.missions.get_mut(mission.id) {
-                        let _ = m.reopen_from_submitted(Some("branch head moved"), tick);
-                    }
-                    let _ = self.persist_mission_record(mission.id);
+                let _ = self.fs.branch_unseal(mission.branch_id);
+                if let Some(m) = self.missions.get_mut(mission.id) {
+                    let _ = m.reopen_from_submitted(Some("branch head moved"), tick);
                 }
+                let _ = self.persist_mission_record(mission.id);
                 Err(ExecFailure {
                     error: RBusError::Conflict,
                     detail: "branch_head_moved",

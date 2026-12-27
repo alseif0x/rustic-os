@@ -616,12 +616,44 @@ fn cmd_mission_merge(
 ) -> Result<(), String> {
     if rest.is_empty() || rest.len() > 2 {
         return Err(String::from(
-            "usage: mission merge <id|name> [expected_digest]",
+            "usage: mission merge <id|name> [expected_review_digest]",
         ));
     }
     let mut args = vec![target_arg(&rest[0])];
-    if let Some(dig) = rest.get(1) {
-        args.push((String::from("expected_digest"), Value::Str(dig.clone())));
+    let digest = if let Some(dig) = rest.get(1) {
+        Some(dig.clone())
+    } else {
+        let st_resp = rbus
+            .call(&mission_call("status", vec![target_arg(&rest[0])]))
+            .map_err(|e| format!("mission merge: {e}"))?;
+        if let Err(err) = st_resp.status {
+            return Err(format!(
+                "mission merge: {}",
+                call_error_detail(&st_resp, err)
+            ));
+        }
+        let state = st_resp
+            .payload
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let review_digest = st_resp
+            .payload
+            .get("review_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if state == "submitted" && !review_digest.is_empty() {
+            Some(String::from(review_digest))
+        } else {
+            None
+        }
+    };
+    if let Some(dig) = digest {
+        args.push((
+            String::from("expected_review_digest"),
+            Value::Str(dig.clone()),
+        ));
+        args.push((String::from("expected_digest"), Value::Str(dig)));
     }
     let resp = rbus
         .call(&mission_call("merge", args))

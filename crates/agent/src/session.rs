@@ -17,10 +17,26 @@ use crate::stop::StagedStop;
 /// Monotonic per-boot identifier assigned to an [`AgentSession`] (`1..`).
 pub type AgentSessionId = u64;
 
-/// Default and maximum mandatory TTL for any agent session or agent-session grant (8 hours).
+/// Default and maximum mandatory TTL for any agent session or agent-session grant (8 hours, in ms).
 pub const DEFAULT_AGENT_SESSION_TTL_MS: u64 = 8 * 60 * 60 * 1000;
-/// Hard upper bound on any agent session or agent-session grant TTL (8 hours).
+/// Hard upper bound on any agent session or agent-session grant TTL in milliseconds (8 hours).
 pub const MAX_AGENT_TTL: u64 = DEFAULT_AGENT_SESSION_TTL_MS;
+/// Milliseconds per monotonic broker/kernel clock tick (100 Hz = 10 ms per tick).
+pub const AGENT_TICK_MS: u64 = 10;
+
+/// Converts a millisecond duration to 100 Hz monotonic broker ticks (10 ms/tick),
+/// rounding up so any non-zero millisecond duration produces at least 1 tick.
+pub const fn ms_to_ticks(ms: u64) -> u64 {
+    if ms == 0 {
+        0
+    } else {
+        ms.div_ceil(AGENT_TICK_MS)
+    }
+}
+
+/// Hard upper bound on any agent session or agent-session grant TTL in 100 Hz ticks
+/// (`8 * 3600 * 100 = 2_880_000` ticks = 8 hours).
+pub const MAX_AGENT_TTL_TICKS: u64 = ms_to_ticks(MAX_AGENT_TTL);
 /// Maximum UTF-8 byte length of an agent session name or pairing client name.
 pub const MAX_AGENT_NAME_LEN: usize = 64;
 /// Maximum UTF-8 byte length of a pairing code label.
@@ -227,7 +243,7 @@ fn normalize_session_scope(raw: &str) -> Result<String, SessionError> {
 /// Enforces mandatory finite TTL for an agent session or agent-session grant.
 ///
 /// Rejects `None` (indefinite), `<= now` (already expired or zero-length), and any
-/// deadline exceeding `now + MAX_AGENT_TTL` (8 hours).
+/// deadline exceeding `now + MAX_AGENT_TTL_TICKS` (8 hours at 100 Hz = `2_880_000` ticks).
 pub fn validate_agent_ttl(now: u64, expires_tick: Option<u64>) -> Result<u64, SessionError> {
     let Some(exp) = expires_tick else {
         return Err(SessionError::IndefiniteTtlForbidden);
@@ -235,7 +251,7 @@ pub fn validate_agent_ttl(now: u64, expires_tick: Option<u64>) -> Result<u64, Se
     if exp <= now {
         return Err(SessionError::ExpiredTtl);
     }
-    if exp.saturating_sub(now) > MAX_AGENT_TTL {
+    if exp.saturating_sub(now) > MAX_AGENT_TTL_TICKS {
         return Err(SessionError::TtlExceedsMax);
     }
     Ok(exp)
@@ -243,7 +259,7 @@ pub fn validate_agent_ttl(now: u64, expires_tick: Option<u64>) -> Result<u64, Se
 
 /// Enforces mandatory finite TTL for a grant issued to an active agent session.
 ///
-/// Requires `now < expires_tick <= min(now + MAX_AGENT_TTL, session_expires_tick)`.
+/// Requires `now < expires_tick <= min(now + MAX_AGENT_TTL_TICKS, session_expires_tick)`.
 pub fn validate_agent_grant_ttl(
     now: u64,
     expires_tick: Option<u64>,
@@ -570,12 +586,24 @@ mod tests {
             Err(SessionError::ExpiredTtl)
         );
         assert_eq!(
-            validate_agent_ttl(100, Some(100 + MAX_AGENT_TTL + 1)),
+            validate_agent_ttl(100, Some(100 + MAX_AGENT_TTL_TICKS + 1)),
             Err(SessionError::TtlExceedsMax)
         );
         assert_eq!(
-            validate_agent_ttl(100, Some(100 + MAX_AGENT_TTL)),
-            Ok(100 + MAX_AGENT_TTL)
+            validate_agent_ttl(100, Some(100 + MAX_AGENT_TTL_TICKS)),
+            Ok(100 + MAX_AGENT_TTL_TICKS)
+        );
+        // 8 hours in ms (28_800_000) equals 2_880_000 ticks at 100 Hz, NOT 28_800_000 ticks (80h)!
+        assert_eq!(ms_to_ticks(0), 0);
+        assert_eq!(ms_to_ticks(1), 1);
+        assert_eq!(ms_to_ticks(10), 1);
+        assert_eq!(ms_to_ticks(11), 2);
+        assert_eq!(ms_to_ticks(28_800_000), 2_880_000);
+        assert_eq!(MAX_AGENT_TTL_TICKS, 2_880_000);
+        // Explicitly passing 80h worth of ticks (28_800_000) must be rejected as TtlExceedsMax.
+        assert_eq!(
+            validate_agent_ttl(100, Some(100 + 28_800_000)),
+            Err(SessionError::TtlExceedsMax)
         );
 
         assert_eq!(

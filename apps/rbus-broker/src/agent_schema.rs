@@ -58,7 +58,7 @@ pub(crate) fn register_agent_schema(registry: &mut SchemaRegistry) {
                         "ttl_ms",
                         ParamType::U64,
                         false,
-                        "Finite session TTL in ms/ticks (1..=28800000, capped by policy max_ttl_ms)",
+                        "Finite session TTL in ms (1..=28800000, converted to 100 Hz ticks, capped by policy max_ttl_ms)",
                     ),
                     p(
                         "expires_tick",

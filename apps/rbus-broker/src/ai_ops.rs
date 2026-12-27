@@ -824,14 +824,38 @@ mod tests {
         );
         assert_eq!(agent_merge.status, Err(RBusError::Denied));
 
-        // Admin merges atomically and live index immediately discovers "nebula".
+        // Admin submits then merges atomically and live index immediately discovers "nebula".
+        let admin_submit = engine.handle_call(
+            ADMIN,
+            &CallRequest {
+                service: String::from("mission"),
+                action: String::from("submit"),
+                resource: String::from("service:mission"),
+                args: vec![(String::from("name"), Value::Str(String::from("ai-draft")))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+            17,
+        );
+        assert_eq!(admin_submit.status, Ok(()));
+        let digest = String::from(
+            admin_submit
+                .payload
+                .get("review_digest")
+                .and_then(Value::as_str)
+                .unwrap(),
+        );
         let admin_merge = engine.handle_call(
             ADMIN,
             &CallRequest {
                 service: String::from("mission"),
                 action: String::from("merge"),
                 resource: String::from("service:mission"),
-                args: vec![(String::from("name"), Value::Str(String::from("ai-draft")))],
+                args: vec![
+                    (String::from("name"), Value::Str(String::from("ai-draft"))),
+                    (String::from("expected_review_digest"), Value::Str(digest)),
+                ],
                 expected_version: None,
                 idempotency_key: None,
                 confirmed: false,

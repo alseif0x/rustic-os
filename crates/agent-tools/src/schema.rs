@@ -472,8 +472,8 @@ pub(crate) fn permission_request_schema() -> JsonValue {
             (
                 "kind",
                 enum_prop(
-                    &["workspace", "egress", "action"],
-                    "Permission category requested: workspace, egress, or action",
+                    &["workspace", "service", "egress", "action"],
+                    "Permission category requested: workspace, service, egress, or action",
                 ),
             ),
             (
@@ -487,7 +487,7 @@ pub(crate) fn permission_request_schema() -> JsonValue {
                 "action",
                 prop(
                     "string",
-                    "Requested concrete action (e.g. read, write, https_get, mission.merge)",
+                    "Requested concrete action (e.g. read, write, https_get, read,write)",
                 ),
             ),
             (
@@ -500,6 +500,24 @@ pub(crate) fn permission_request_schema() -> JsonValue {
             (
                 "mission_id",
                 prop("integer", "Optional associated open mission ID"),
+            ),
+            (
+                "ttl_ms",
+                prop(
+                    "integer",
+                    "Optional finite permission lifetime in milliseconds (bounded by session TTL)",
+                ),
+            ),
+            (
+                "host",
+                prop("string", "Optional destination host for kind=egress"),
+            ),
+            (
+                "port",
+                prop(
+                    "integer",
+                    "Optional destination port for kind=egress (1..=65535)",
+                ),
             ),
             (
                 "args",

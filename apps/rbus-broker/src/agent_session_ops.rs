@@ -9,10 +9,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_agent::{
-    AGENT_POLICY_PATH, AgentKind, AgentPolicy, AgentSessionId, AgentSessionState,
-    DEFAULT_AGENT_SESSION_TTL_MS, MAX_AGENT_TTL, MissionRecord, NewSessionParams, PairingInfo,
-    PolicyRule, PolicyScope, SessionError, parse_policy_bytes, path_within_scope, render_policy,
-    validate_agent_grant_ttl, validate_agent_name, validate_agent_ttl,
+    AGENT_POLICY_PATH, AGENT_TICK_MS, AgentKind, AgentPolicy, AgentSessionId, AgentSessionState,
+    DEFAULT_AGENT_SESSION_TTL_MS, MAX_AGENT_TTL, MAX_AGENT_TTL_TICKS, MissionRecord,
+    NewSessionParams, PairingInfo, PolicyRule, PolicyScope, SessionError, ms_to_ticks,
+    parse_policy_bytes, path_within_scope, render_policy, validate_agent_grant_ttl,
+    validate_agent_name, validate_agent_ttl,
 };
 use rustic_rbus::{
     AuditOutcome, AutonomyMode, CallRequest, RBusError, ResourceScope, SubjectId, Value,
@@ -161,7 +162,7 @@ fn select_policy_grants<'a>(
     Ok(grants)
 }
 
-fn parse_requested_ttl_ms(req: &CallRequest, tick: u64) -> Result<Option<u64>, ExecFailure> {
+fn parse_requested_ttl_ticks(req: &CallRequest, tick: u64) -> Result<Option<u64>, ExecFailure> {
     if let Some(val) = req.arg("expires_tick") {
         let exp = match val {
             Value::U64(v) => Some(*v),
@@ -178,25 +179,38 @@ fn parse_requested_ttl_ms(req: &CallRequest, tick: u64) -> Result<Option<u64>, E
         return Ok(Some(valid_exp - tick));
     }
 
-    let raw_ttl = req.arg("ttl_ms").or_else(|| req.arg("ttl_ticks"));
-    match raw_ttl {
+    if let Some(val) = req.arg("ttl_ms") {
+        return match val {
+            Value::Null | Value::U64(0) => Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                SessionError::IndefiniteTtlForbidden.as_str(),
+            )),
+            Value::U64(ms) if *ms > MAX_AGENT_TTL => Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                SessionError::TtlExceedsMax.as_str(),
+            )),
+            Value::U64(ms) => Ok(Some(ms_to_ticks(*ms))),
+            _ => Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_ttl_ms",
+            )),
+        };
+    }
+
+    match req.arg("ttl_ticks") {
         None => Ok(None),
-        Some(Value::Null) => Err(ExecFailure::with_detail(
+        Some(Value::Null | Value::U64(0)) => Err(ExecFailure::with_detail(
             RBusError::Invalid,
             SessionError::IndefiniteTtlForbidden.as_str(),
         )),
-        Some(Value::U64(0)) => Err(ExecFailure::with_detail(
-            RBusError::Invalid,
-            SessionError::IndefiniteTtlForbidden.as_str(),
-        )),
-        Some(Value::U64(ms)) if *ms > MAX_AGENT_TTL => Err(ExecFailure::with_detail(
+        Some(Value::U64(ticks)) if *ticks > MAX_AGENT_TTL_TICKS => Err(ExecFailure::with_detail(
             RBusError::Invalid,
             SessionError::TtlExceedsMax.as_str(),
         )),
-        Some(Value::U64(ms)) => Ok(Some(*ms)),
+        Some(Value::U64(ticks)) => Ok(Some(*ticks)),
         Some(_) => Err(ExecFailure::with_detail(
             RBusError::Invalid,
-            "invalid_ttl_ms",
+            "invalid_ttl_ticks",
         )),
     }
 }
@@ -471,7 +485,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
 
         let requested_scopes = parse_requested_scopes(req)?;
-        let requested_ttl_opt = parse_requested_ttl_ms(req, tick)?;
+        let requested_ttl_ticks_opt = parse_requested_ttl_ticks(req, tick)?;
 
         // Fail-closed: load & validate `/etc/agents/policy` BEFORE opening any agent session!
         let (policy, policy_loaded) = match self.load_agent_policy() {
@@ -496,15 +510,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let matched_rules = policy.matching_rules(&name, kind);
         let selected_grants = select_policy_grants(&matched_rules, requested_scopes.as_deref())?;
 
-        let policy_max_ttl = selected_grants
+        let policy_max_ttl_ms = selected_grants
             .iter()
             .map(|(_, _, r)| r.max_ttl_ms)
             .max()
             .unwrap_or(DEFAULT_AGENT_SESSION_TTL_MS);
-        let requested_ttl = requested_ttl_opt.unwrap_or(DEFAULT_AGENT_SESSION_TTL_MS);
-        let effective_ttl = requested_ttl.min(policy_max_ttl).min(MAX_AGENT_TTL);
+        let policy_max_ttl_ticks = ms_to_ticks(policy_max_ttl_ms);
+        let requested_ttl_ticks =
+            requested_ttl_ticks_opt.unwrap_or(ms_to_ticks(DEFAULT_AGENT_SESSION_TTL_MS));
+        let effective_ttl_ticks = requested_ttl_ticks
+            .min(policy_max_ttl_ticks)
+            .min(MAX_AGENT_TTL_TICKS);
         let session_expires_tick = tick
-            .checked_add(effective_ttl)
+            .checked_add(effective_ttl_ticks)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "ttl_overflow"))?;
 
         let allowed_scopes: Vec<String> = selected_grants
@@ -529,8 +547,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
         // Issue policy-permitted concrete scoped grants with mandatory finite TTL <= session expiry.
         let mut grant_ids = Vec::with_capacity(selected_grants.len());
         for (scope, _, rule) in &selected_grants {
-            let grant_ttl = effective_ttl.min(rule.max_ttl_ms);
-            let grant_expires = tick.saturating_add(grant_ttl).min(session.expires_tick);
+            let grant_ttl_ticks = effective_ttl_ticks.min(ms_to_ticks(rule.max_ttl_ms));
+            let grant_expires = tick
+                .saturating_add(grant_ttl_ticks)
+                .min(session.expires_tick);
             let gid = self.authority.issue_grant(
                 target_subject,
                 scope.clone(),
@@ -548,7 +568,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let Value::Map(mut fields) = encode_session(&session, active_grants) else {
             unreachable!();
         };
-        fields.push((String::from("ttl_ms"), Value::U64(effective_ttl)));
+        fields.push((
+            String::from("ttl_ms"),
+            Value::U64(effective_ttl_ticks.saturating_mul(AGENT_TICK_MS)),
+        ));
+        fields.push((String::from("ttl_ticks"), Value::U64(effective_ttl_ticks)));
         fields.push((
             String::from("grant_ids"),
             Value::List(grant_ids.into_iter().map(Value::U64).collect()),

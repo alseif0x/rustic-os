@@ -825,8 +825,34 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
                 }
                 _step_log(verbose, 9, f"rebooted VM: mission={mission_id} survived suspended with 0 grants -> resumed cleanly")
 
-                # Step 10: Approve atomic merge -> create unrelated human file -> mission undo reverts ONLY mission files
-                merge_out = driver2.run_command(f"mission merge {mission_id}", deadline)
+                # Step 10: Verify open/wrong-digest merge is refused -> submit with exact digest ->
+                # atomic merge -> create unrelated human file -> mission undo reverts ONLY mission files
+                open_merge_out = driver2.run_command(f"mission merge {mission_id}", deadline)
+                if "merged" in open_merge_out.lower() and "error" not in open_merge_out.lower():
+                    raise RuntimeError(
+                        f"expected open mission merge to be refused before submit, got: {open_merge_out!r}"
+                    )
+
+                submit_post_reboot = driver2.run_command(f"mission submit {mission_id}", deadline)
+                dm = re.search(r"digest=([0-9a-f]{64})", submit_post_reboot)
+                if "mission submitted" not in submit_post_reboot or not dm:
+                    raise RuntimeError(
+                        f"post-reboot mission submit {mission_id} failed: {submit_post_reboot!r}"
+                    )
+                review_digest = dm.group(1)
+
+                bad_digest = "0" * 64 if review_digest != "0" * 64 else "f" * 64
+                bad_merge_out = driver2.run_command(
+                    f"mission merge {mission_id} {bad_digest}", deadline
+                )
+                if "merged" in bad_merge_out.lower() and "error" not in bad_merge_out.lower():
+                    raise RuntimeError(
+                        f"expected wrong-digest merge to be refused, got: {bad_merge_out!r}"
+                    )
+
+                merge_out = driver2.run_command(
+                    f"mission merge {mission_id} {review_digest}", deadline
+                )
                 if "merged" not in merge_out:
                     raise RuntimeError(f"atomic mission merge failed: {merge_out!r}")
 
@@ -854,6 +880,9 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None, verbose: bo
                 steps["step10_atomic_merge_and_targeted_undo"] = {
                     "ok": True,
                     "mission_id": mission_id,
+                    "open_merge_refused": True,
+                    "wrong_digest_refused": True,
+                    "review_digest": review_digest,
                     "human_note_preserved": True,
                 }
                 _step_log(verbose, 10, "atomic merge verified -> post-merge human file preserved across mission undo")

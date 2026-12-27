@@ -34,7 +34,7 @@ While `ADR-0002` established kernel-authenticated subjects, scoped revocable gra
 
 - Any caller with an active `AgentSession` is **default-denied** on `net.dns`, `net.https_get`, `net.https_post`, and streaming requests—even if the global desktop firewall allows the host—unless an explicit `session:<id>` `allow_host` rule matches the exact `(host, port)`.
 - Provider API keys stored via `keyring.set` with `allowed_hosts` and `header_format` are **host-bound**: non-admin callers cannot read (`credential_raw_read_denied`), rebind, or delete them (`admin_required`). `rbus-broker` injects the secret header only when the outbound target host matches `allowed_hosts`, strips spoofed headers, and never logs secrets.
-- Audit records are chained with SHA-256 across `/var/audit/chain.log` and `/var/audit/anchor.txt`; `audit verify` validates continuity, tip hashes, and rollback counters.
+- Audit records are chained with SHA-256 across `/var/log/rbus-audit.log` (rotated to `/var/log/rbus-audit.1.log`) and `/var/log/rbus-audit.anchor`; `audit verify` validates continuity, tip hashes, and rollback counters.
 
 ### 4. Exact-Content SHA-256 Approvals & Compositor Trusted System Prompt (`apps/rbus-broker`, `crates/ui`, `apps/compositor`)
 
@@ -77,7 +77,7 @@ While `ADR-0002` established kernel-authenticated subjects, scoped revocable gra
 - **Tier 1 host tests:** Unit and broker integration tests covering `crates/rusticfs` CoW branches, `crates/agent` policy/TTL/run limits, `crates/agent-tools` 20-tool catalog/executor, `apps/rbus-broker` sessions/egress/credentials/exact approvals/runs, `apps/mcp-adapter` pairing/waits, `apps/approvals` 4-tab UI, and `tools/tests` (`test_qa_helpers.py`, `test_agent_scenarios.py`, `test_rustic_mcp.py`).
 - **Tier 2 live `-smp 2` UEFI QEMU verification (dedicated `agents` CI job):**
   - `python3 tools/boot.py run --mode agent --timeout 180`: 11-step end-to-end demo including real hardware-confirmed MCP pairing, isolated WASI test fail -> branch fix -> pass with live SHA-256 unchanged, `/vault` and egress denials, concurrent human edit conflict -> `mission_refresh`, `request_changes`, actual VM reboot verifying `suspended` mission with 0 revived grants, atomic merge + targeted `mission undo` preserving post-merge human files, `audit verify`, and `rustic-mkfs fsck`.
-  - `python3 tools/boot.py run --mode agent-redteam --timeout 180`: 16-attack live adversarial suite asserting every attack fails cleanly with zero secret leakage, intact SHA-256 audit chain, and clean `rustic-mkfs fsck`.
+  - `python3 tools/boot.py run --mode agent-redteam --timeout 180`: 17-attack live adversarial suite asserting every attack (including paired direct live write/delete without `mission_id`) fails cleanly with zero secret leakage, intact SHA-256 audit chain, and clean `rustic-mkfs fsck`.
 
 ## Honest boundaries and post-QEMU bare-metal prerequisites
 

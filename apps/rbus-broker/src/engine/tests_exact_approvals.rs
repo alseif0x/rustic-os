@@ -679,12 +679,19 @@ max_ttl_ms = 60000
         b"one\n"
     );
 
-    // While M1 is open, subsequent writes inside /work/alpha succeed automatically!
-    let w2 = vfs_write_req("/work/alpha/b.txt", "two\n", None, None);
-    assert_eq!(engine.handle_call(AGENT, &w2, 112).status, Ok(()));
+    // While M1 is open, subsequent writes to the SAME pinned file /work/alpha/a.txt succeed!
+    let w2_same = vfs_write_req("/work/alpha/a.txt", "two\n", None, None);
+    assert_eq!(engine.handle_call(AGENT, &w2_same, 112).status, Ok(()));
     assert_eq!(
-        engine.fs().files.get("/work/alpha/b.txt").unwrap(),
+        engine.fs().files.get("/work/alpha/a.txt").unwrap(),
         b"two\n"
+    );
+
+    // Writes to a DIFFERENT file (/work/alpha/b.txt) are NOT covered by a.txt's for_mission approval!
+    let w2_other = vfs_write_req("/work/alpha/b.txt", "other\n", None, None);
+    assert_eq!(
+        engine.handle_call(AGENT, &w2_other, 112).status,
+        Err(RBusError::ConfirmationRequired)
     );
 
     // Writes OUTSIDE M1's scope (/work/beta) are NOT covered by M1's for_mission approval!
@@ -717,7 +724,7 @@ max_ttl_ms = 60000
             .and_then(Value::as_str),
         Some("closed")
     );
-    let w3 = vfs_write_req("/work/alpha/c.txt", "after-discard\n", None, None);
+    let w3 = vfs_write_req("/work/alpha/a.txt", "after-discard\n", None, None);
     assert_eq!(
         engine.handle_call(AGENT, &w3, 116).status,
         Err(RBusError::ConfirmationRequired)
@@ -987,12 +994,15 @@ fn deny_with_comment_and_request_changes_reopen_submitted_mission_and_wait_snaps
     );
     assert_eq!(engine.audit_log().entries().len(), audit_m_before);
 
-    // Agent requests mission.merge -> queues approval ticket with MissionReviewDigest precondition!
+    // Agent requests mission.merge with mandatory review digest -> queues approval ticket!
     let merge_req = call(
         "mission",
         "merge",
         "service:mission",
-        &[("mission_id", Value::U64(mid))],
+        &[
+            ("mission_id", Value::U64(mid)),
+            ("expected_review_digest", s(&digest1)),
+        ],
     );
     let merge_pend = engine.handle_call(AGENT, &merge_req, 25);
     assert_eq!(merge_pend.status, Err(RBusError::ConfirmationRequired));
@@ -1081,22 +1091,33 @@ fn deny_with_comment_and_request_changes_reopen_submitted_mission_and_wait_snaps
             .status,
         Ok(())
     );
-    assert_eq!(
-        engine
-            .handle_call(
-                AGENT,
-                &call(
-                    "mission",
-                    "submit",
-                    "service:mission",
-                    &[("mission_id", Value::U64(mid))],
-                ),
-                30,
-            )
-            .status,
-        Ok(())
+    let sub2 = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "submit",
+            "service:mission",
+            &[("mission_id", Value::U64(mid))],
+        ),
+        30,
     );
-    let merge_aid2 = approval_id(&engine.handle_call(AGENT, &merge_req, 31));
+    assert_eq!(sub2.status, Ok(()));
+    let digest2 = String::from(
+        sub2.payload
+            .get("review_digest")
+            .and_then(Value::as_str)
+            .unwrap(),
+    );
+    let merge_req2 = call(
+        "mission",
+        "merge",
+        "service:mission",
+        &[
+            ("mission_id", Value::U64(mid)),
+            ("expected_review_digest", s(&digest2)),
+        ],
+    );
+    let merge_aid2 = approval_id(&engine.handle_call(AGENT, &merge_req2, 31));
     let merged = engine.handle_call(
         ADMIN,
         &call(
@@ -1182,7 +1203,7 @@ fn mission_merge_precondition_detects_branch_mutation_and_net_preview_shows_dest
         None,
     );
 
-    // 1. Open mission, stage v1, request mission.merge (captures live review_digest precondition).
+    // 1. Open mission, stage v1, submit -> request mission.merge (captures frozen review_digest).
     let m_open = engine.handle_call(
         AGENT,
         &call(
@@ -1218,15 +1239,64 @@ fn mission_merge_precondition_detects_branch_mutation_and_net_preview_shows_dest
             .status,
         Ok(())
     );
+    // Attempting mission.merge on an Open (unsubmitted) mission is refused!
+    let unsubmitted = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "merge",
+            "service:mission",
+            &[("mission_id", Value::U64(mid))],
+        ),
+        11,
+    );
+    assert_eq!(unsubmitted.status, Err(RBusError::Invalid));
+    assert_eq!(detail(&unsubmitted), Some("mission_not_submitted"));
+
+    let sub1 = engine.handle_call(
+        AGENT,
+        &call(
+            "mission",
+            "submit",
+            "service:mission",
+            &[("mission_id", Value::U64(mid))],
+        ),
+        11,
+    );
+    assert_eq!(sub1.status, Ok(()));
+    let digest1 = String::from(
+        sub1.payload
+            .get("review_digest")
+            .and_then(Value::as_str)
+            .unwrap(),
+    );
     let merge_req = call(
         "mission",
         "merge",
         "service:mission",
-        &[("mission_id", Value::U64(mid))],
+        &[
+            ("mission_id", Value::U64(mid)),
+            ("expected_review_digest", s(&digest1)),
+        ],
     );
     let merge_aid = approval_id(&engine.handle_call(AGENT, &merge_req, 12));
 
-    // Agent mutates the open branch AFTER requesting merge -> review digest changes!
+    // Mission is reopened (via refresh) and mutated, then resubmitted -> review digest changes!
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call(
+                    "mission",
+                    "refresh",
+                    "service:mission",
+                    &[("mission_id", Value::U64(mid))],
+                ),
+                13,
+            )
+            .status,
+        Ok(())
+    );
     assert_eq!(
         engine
             .handle_call(
@@ -1241,6 +1311,21 @@ fn mission_merge_precondition_detects_branch_mutation_and_net_preview_shows_dest
                         ("path", s("/work/alpha/doc.txt")),
                         ("content", s("sneaky-draft-2\n")),
                     ],
+                ),
+                13,
+            )
+            .status,
+        Ok(())
+    );
+    assert_eq!(
+        engine
+            .handle_call(
+                AGENT,
+                &call(
+                    "mission",
+                    "submit",
+                    "service:mission",
+                    &[("mission_id", Value::U64(mid))],
                 ),
                 13,
             )

@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 use rustic_agent::{
     APPROVAL_WAIT_MAX_WAIT_S, APPROVAL_WAIT_RECOMMENDED_POLL_MS, ApprovalDecisionKind,
     ApprovalError, ApprovalPrecondition, ApprovalStatus, ExactApprovalRecord,
-    NewExactApprovalParams, compute_review_digest, path_within_scope, sanitize_approval_text,
+    MAX_APPROVAL_PREVIEW_LEN, NewExactApprovalParams, RunKind, path_within_scope,
+    resolve_run_entry, sanitize_approval_text,
 };
 use rustic_rbus::{
     AuditOutcome, CallRequest, CallResponse, GrantId, RBusError, Value, normalize_workspace_path,
@@ -22,19 +23,23 @@ pub(crate) use crate::approval_schema::{
     canonical_call_hash, encode_precondition, register_approval_schema,
 };
 use crate::approval_schema::{
-    encode_exact_summary, map_approval_error, optional_code_arg, optional_execute_arg,
-    require_approval_id, ticket_call_bundle,
+    encode_exact_summary, encode_list_summary, map_approval_error, optional_code_arg,
+    optional_execute_arg, require_approval_id, ticket_call_bundle,
 };
 use crate::engine::{
     ApprovalRecord, BrokerEngine, BrokerFs, CallerContext, DEFAULT_APPROVAL_TTL_TICKS, ExecFailure,
     ExecSuccess, MAX_APPROVAL_ENTRIES, MAX_PENDING_APPROVALS_PER_SUBJECT, optional_str_arg,
 };
-use crate::mission::MissionState;
+use crate::mission::{MissionState, mission_vfs_path};
+use crate::permission_ops::{
+    compute_pinned_resource, extract_approval_full_content, parse_approval_show_window,
+    slice_utf8_window,
+};
 
 /// Longest resource label a ticket carries for the approver.
 const MAX_TICKET_LABEL_BYTES: usize = 1024;
-/// Maximum UTF-8 bytes of a non-secret file payload preview snippet.
-const MAX_PREVIEW_CONTENT_SNIPPET: usize = 120;
+/// Maximum UTF-8 bytes of a non-secret file payload preview snippet stored on the ticket.
+const MAX_PREVIEW_CONTENT_SNIPPET: usize = MAX_APPROVAL_PREVIEW_LEN;
 
 fn is_secret_bearing_call(req: &CallRequest, raw_path: &str) -> bool {
     if req.service == "keyring" {
@@ -107,6 +112,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
         normalize_workspace_path(raw_path).ok()
     }
 
+    fn resolve_elf_run_target(&self, req: &CallRequest) -> Option<(String, String)> {
+        if req.service != "run" || req.action != "start" {
+            return None;
+        }
+        if req.arg("kind").and_then(Value::as_str) != Some("elf") {
+            return None;
+        }
+        let mid = req.arg("mission_id").and_then(Value::as_u64)?;
+        let mission = self.missions.get(mid)?;
+        let raw_entry = req.arg("entry").and_then(Value::as_str)?;
+        let resolved_entry = resolve_run_entry(RunKind::Elf, &mission.scope, raw_entry).ok()?;
+        let vfs_path = if path_within_scope(&resolved_entry, &mission.scope) {
+            mission_vfs_path(mission.branch_id, &mission.scope, &resolved_entry)
+                .unwrap_or_else(|_| resolved_entry.clone())
+        } else {
+            resolved_entry.clone()
+        };
+        Some((resolved_entry, vfs_path))
+    }
+
     /// Captures the request-time state precondition (`Stat.generation` or mission
     /// `review_digest`) that must still match when the ticket is approved or executed.
     fn capture_precondition(
@@ -139,6 +164,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     dest_generation,
                 })
             }
+            ("run", "start") => {
+                let (_, elf_vfs_path) = self.resolve_elf_run_target(req)?;
+                let expected_generation = self.stat_generation_or_zero(&elf_vfs_path);
+                Some(ApprovalPrecondition::FileGeneration {
+                    path: elf_vfs_path,
+                    expected_generation,
+                })
+            }
             ("mission", "merge") => {
                 let caller_sid = self.active_agent_session_id(caller.subject);
                 let mission = self
@@ -159,21 +192,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         review_digest: digest.clone(),
                         frozen_generation: Some(*frozen_branch_generation),
                     }),
-                    MissionState::Open => {
-                        let st = self.fs.branch_info(mission.branch_id).ok()?;
-                        let changes = self.fs.branch_changes(mission.branch_id).ok()?;
-                        let digest = compute_review_digest(
-                            mission.branch_id,
-                            &mission.scope,
-                            st.info.generation,
-                            &changes,
-                        );
-                        Some(ApprovalPrecondition::MissionReviewDigest {
-                            mission_id: mission.id,
-                            review_digest: digest,
-                            frozen_generation: Some(st.info.generation),
-                        })
-                    }
                     _ => None,
                 }
             }
@@ -250,34 +268,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         }
                         Ok(())
                     }
-                    MissionState::Open => {
-                        let Ok(st) = self.fs.branch_info(mission.branch_id) else {
-                            return Err(format!("mission {mission_id} branch unavailable"));
-                        };
-                        let Ok(changes) = self.fs.branch_changes(mission.branch_id) else {
-                            return Err(format!("mission {mission_id} changes unavailable"));
-                        };
-                        let live_digest = compute_review_digest(
-                            mission.branch_id,
-                            &mission.scope,
-                            st.info.generation,
-                            &changes,
-                        );
-                        if live_digest != *review_digest {
-                            return Err(format!("mission {mission_id} live review digest changed"));
-                        }
-                        if let Some(exp_gen) = frozen_generation
-                            && st.info.generation != *exp_gen
-                        {
-                            return Err(format!(
-                                "mission {mission_id} generation changed {exp_gen} -> {}",
-                                st.info.generation
-                            ));
-                        }
-                        Ok(())
-                    }
                     other => Err(format!(
-                        "mission {mission_id} is no longer mergeable (state={})",
+                        "mission {mission_id} is not submitted (state={})",
                         other.as_str()
                     )),
                 }
@@ -383,16 +375,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 let host = req.arg("host").and_then(Value::as_str).unwrap_or("-");
                 let port = req.arg("port").and_then(Value::as_u64).unwrap_or(443);
                 let path = req.arg("path").and_then(Value::as_str).unwrap_or("/");
+                let forced_ip = req
+                    .arg("ip")
+                    .or_else(|| req.arg("ip6"))
+                    .or_else(|| req.arg("server_ip"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let body_len = match req.arg("body").or_else(|| req.arg("message")) {
                     Some(Value::Str(s)) => s.len(),
                     Some(Value::Bytes(b)) => b.len(),
                     _ => 0,
                 };
-                if body_len > 0 {
-                    format!("net.{action} dest={host}:{port}{path} body={body_len}B")
-                } else {
-                    format!("net.{action} dest={host}:{port}{path}")
+                let mut out = format!("net.{action} dest={host}:{port}{path}");
+                if let Some(ip) = forced_ip {
+                    out.push_str(&format!(" ip={ip}"));
                 }
+                if body_len > 0 {
+                    out.push_str(&format!(" body={body_len}B"));
+                }
+                out
             }
             ("mission", "merge") => {
                 let caller_sid = self.active_agent_session_id(caller.subject);
@@ -428,7 +430,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     Some(Value::List(items)) => items.len(),
                     _ => 0,
                 };
-                format!("run.start kind={kind} mission={mid} entry={entry} args={arg_count}")
+                if let Some((resolved_entry, elf_vfs_path)) = self.resolve_elf_run_target(req) {
+                    let file_gen = self.stat_generation_or_zero(&elf_vfs_path);
+                    format!(
+                        "run.start kind={kind} mission={mid} entry={resolved_entry} gen={file_gen} args={arg_count}"
+                    )
+                } else {
+                    format!("run.start kind={kind} mission={mid} entry={entry} args={arg_count}")
+                }
             }
             _ => format!("{}.{} {label}", req.service, req.action),
         }
@@ -490,6 +499,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         // 2. Check standing `ApprovedForMission { mission_id }` tickets.
         let req_host = extract_net_host(req);
+        let req_pinned = compute_pinned_resource(req, label, raw_path);
         let req_mission_arg = req
             .arg("mission_id")
             .and_then(Value::as_u64)
@@ -515,6 +525,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 || rec.exact.service != req.service
                 || rec.exact.action != req.action
                 || rec.grants != grants
+                || rec.pinned_resource != req_pinned
             {
                 continue;
             }
@@ -554,6 +565,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         for idx in stale_indices {
             self.approvals[idx].close();
+        }
+        if let Some(idx) = matched_idx
+            && req.service == "run"
+            && let Some(pre) = self.approvals[idx].exact.precondition.clone()
+            && let Err(reason) = self.verify_precondition(&pre)
+        {
+            self.approvals[idx].mark_precondition_failed(tick, Some(&reason));
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "precondition_failed",
+            ));
         }
         Ok(matched_idx.map(|idx| (idx, false)))
     }
@@ -634,6 +656,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let preview = self.build_approval_preview(caller, req, label, raw_path, tick);
         let agent_reason = extract_agent_reason(req);
         let net_host = extract_net_host(req);
+        let pinned_resource = compute_pinned_resource(req, label, raw_path);
 
         let id = self.next_approval_id;
         self.next_approval_id = self.next_approval_id.saturating_add(1);
@@ -661,6 +684,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             grants,
             orig_idempotency_key: req.idempotency_key,
             net_host,
+            pinned_resource,
+            permission_spec: None,
         });
         Ok(id)
     }
@@ -731,7 +756,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let entries = self
             .approvals
             .iter()
-            .map(|rec| encode_exact_summary(&rec.exact, tick))
+            .map(|rec| encode_list_summary(&rec.exact, tick))
             .collect();
         let payload = Value::Map(vec![(String::from("entries"), Value::List(entries))]);
         Ok((None, payload, String::from("service:approval")))
@@ -747,13 +772,31 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Err(ExecFailure::simple(RBusError::Denied, "admin_required"));
         }
         let id = require_approval_id(req)?;
+        let (offset, max_bytes) = parse_approval_show_window(req)?;
         let rec = self
             .approvals
             .iter()
             .find(|r| r.exact.id == id)
             .ok_or_else(|| ExecFailure::simple(RBusError::NotFound, "approval_not_found"))?;
-        let payload = encode_exact_summary(&rec.exact, tick);
-        Ok((None, payload, format!("approval:{id}")))
+        let full = extract_approval_full_content(rec);
+        let content_bytes = full.len() as u64;
+        let (slice, next_offset, truncated) = slice_utf8_window(&full, offset, max_bytes);
+        let Value::Map(mut fields) = encode_exact_summary(&rec.exact, tick) else {
+            unreachable!();
+        };
+        fields.push((
+            String::from("content_preview"),
+            Value::Str(String::from(slice)),
+        ));
+        fields.push((
+            String::from("full_content"),
+            Value::Str(String::from(slice)),
+        ));
+        fields.push((String::from("content_bytes"), Value::U64(content_bytes)));
+        fields.push((String::from("offset"), Value::U64(offset as u64)));
+        fields.push((String::from("next_offset"), Value::U64(next_offset as u64)));
+        fields.push((String::from("truncated"), Value::Bool(truncated)));
+        Ok((None, Value::Map(fields), format!("approval:{id}")))
     }
 
     pub(crate) fn exec_approval_wait(
@@ -1142,6 +1185,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     _ => unreachable!(),
                 }
 
+                if self.approvals[rec_idx].permission_spec.is_some() {
+                    return self.execute_permission_grant_ticket(rec_idx, decision, tick);
+                }
+
                 if execute {
                     return self.execute_stored_ticket(rec_idx, tick);
                 }
@@ -1246,6 +1293,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 RBusError::Revoked,
                 "agent_session_inactive",
             ));
+        }
+
+        if self.approvals[rec_idx].permission_spec.is_some() {
+            let decision = self.approvals[rec_idx]
+                .exact
+                .decision_kind
+                .unwrap_or(ApprovalDecisionKind::Once);
+            return self.execute_permission_grant_ticket(rec_idx, decision, tick);
         }
 
         let stored_req = self.approvals[rec_idx]

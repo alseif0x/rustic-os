@@ -6,7 +6,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_agent::{ApprovalError, ApprovalPrecondition, ExactApprovalRecord};
+use rustic_agent::{
+    ApprovalError, ApprovalPrecondition, ExactApprovalRecord, MAX_APPROVAL_LIST_PREVIEW_LEN,
+};
 use rustic_rbus::{
     ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, SchemaRegistry,
     ServiceDesc, Value,
@@ -44,10 +46,24 @@ pub(crate) fn register_approval_schema(registry: &mut SchemaRegistry) {
             ActionDesc {
                 name: String::from("show"),
                 description: String::from(
-                    "Inspect full exact-content details, preview, precondition, and short code for one ticket (admin only)",
+                    "Inspect full exact-content details, full payload slice, preview, precondition, and short code for one ticket (admin only)",
                 ),
                 required_action: ActionMask::ADMIN,
-                params: vec![p("id", ParamType::U64, true, "Approval ticket ID")],
+                params: vec![
+                    p("id", ParamType::U64, true, "Approval ticket ID"),
+                    p(
+                        "offset",
+                        ParamType::U64,
+                        false,
+                        "Optional byte offset into exact inspectable content (default 0)",
+                    ),
+                    p(
+                        "max_bytes",
+                        ParamType::U64,
+                        false,
+                        "Optional maximum UTF-8 content bytes to return (default 8192, cap 32768)",
+                    ),
+                ],
             },
             ActionDesc {
                 name: String::from("approve"),
@@ -176,7 +192,7 @@ pub(crate) fn register_approval_schema(registry: &mut SchemaRegistry) {
             ActionDesc {
                 name: String::from("request"),
                 description: String::from(
-                    "Submit an explicit confirmation-required permission request (workspace, egress, or action) and return its ticket ID",
+                    "Submit an explicit confirmation-required permission request (workspace, service, egress, or action) and return its ticket ID",
                 ),
                 required_action: ActionMask::CREATE,
                 params: vec![
@@ -184,7 +200,7 @@ pub(crate) fn register_approval_schema(registry: &mut SchemaRegistry) {
                         "kind",
                         ParamType::Str,
                         true,
-                        "Permission kind: workspace, egress, or action",
+                        "Permission kind: workspace, service, egress, or action",
                     ),
                     p(
                         "resource",
@@ -204,6 +220,24 @@ pub(crate) fn register_approval_schema(registry: &mut SchemaRegistry) {
                         ParamType::U64,
                         false,
                         "Optional associated open mission ID",
+                    ),
+                    p(
+                        "ttl_ms",
+                        ParamType::U64,
+                        false,
+                        "Optional finite grant TTL in ms (bounded by session TTL and 8h cap)",
+                    ),
+                    p(
+                        "host",
+                        ParamType::Str,
+                        false,
+                        "Optional destination host for kind=egress",
+                    ),
+                    p(
+                        "port",
+                        ParamType::U64,
+                        false,
+                        "Optional destination port for kind=egress (1..=65535)",
                     ),
                     p(
                         "args",
@@ -332,7 +366,33 @@ pub(crate) fn encode_precondition(pre: Option<&ApprovalPrecondition>) -> Value {
     }
 }
 
+fn concise_preview_text(raw: &str) -> String {
+    if raw.len() <= MAX_APPROVAL_LIST_PREVIEW_LEN {
+        return String::from(raw);
+    }
+    let mut end = MAX_APPROVAL_LIST_PREVIEW_LEN.saturating_sub(3);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&raw[..end]);
+    out.push_str("...");
+    out
+}
+
 pub(crate) fn encode_exact_summary(rec: &ExactApprovalRecord, tick: u64) -> Value {
+    encode_exact_summary_with_preview(rec, tick, rec.preview.clone())
+}
+
+pub(crate) fn encode_list_summary(rec: &ExactApprovalRecord, tick: u64) -> Value {
+    encode_exact_summary_with_preview(rec, tick, concise_preview_text(&rec.preview))
+}
+
+fn encode_exact_summary_with_preview(
+    rec: &ExactApprovalRecord,
+    tick: u64,
+    preview: String,
+) -> Value {
     let eff = rec.effective_status(tick);
     Value::Map(vec![
         (String::from("id"), Value::U64(rec.id)),
@@ -360,7 +420,7 @@ pub(crate) fn encode_exact_summary(rec: &ExactApprovalRecord, tick: u64) -> Valu
             String::from("request_digest"),
             Value::Str(rec.request_digest_hex.clone()),
         ),
-        (String::from("preview"), Value::Str(rec.preview.clone())),
+        (String::from("preview"), Value::Str(preview)),
         (
             String::from("agent_reason"),
             rec.agent_reason

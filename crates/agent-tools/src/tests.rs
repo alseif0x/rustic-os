@@ -723,12 +723,12 @@ fn translates_all_remaining_canonical_tools_and_decodes_self_grants() {
     assert_eq!(decoded.now_tick, 200);
     assert_eq!(query_self_grants(&mut exec).unwrap().grants.len(), 1);
 
-    // permission_request -> approval.request
+    // permission_request -> approval.request (including kind=service and ttl_ms/host/port)
     let perm = execute_tool(
         &mut exec,
         "permission_request",
         &parse_json(
-            r#"{"kind":"egress","resource":"api.example.com:443","action":"https_get","reason":"fetch docs","mission_id":2}"#,
+            r#"{"kind":"egress","resource":"api.example.com:443","action":"https_get","reason":"fetch docs","mission_id":2,"ttl_ms":60000,"host":"api.example.com","port":443}"#,
         )
         .unwrap(),
     )
@@ -741,6 +741,31 @@ fn translates_all_remaining_canonical_tools_and_decodes_self_grants() {
     let last = exec.calls.last().unwrap();
     assert_eq!(last.service, "approval");
     assert_eq!(last.action, "request");
+    assert_eq!(last.arg("ttl_ms").and_then(Value::as_u64), Some(60_000));
+    assert_eq!(
+        last.arg("host").and_then(Value::as_str),
+        Some("api.example.com")
+    );
+    assert_eq!(last.arg("port").and_then(Value::as_u64), Some(443));
+
+    let svc_perm = execute_tool(
+        &mut exec,
+        "permission_request",
+        &parse_json(
+            r#"{"kind":"service","resource":"service:index","action":"read","reason":"search workspace"}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(svc_perm.status, Ok(()));
+    assert_eq!(
+        exec.calls
+            .last()
+            .unwrap()
+            .arg("kind")
+            .and_then(Value::as_str),
+        Some("service")
+    );
 
     // Unknown tool fails cleanly with UnknownTool.
     assert_eq!(

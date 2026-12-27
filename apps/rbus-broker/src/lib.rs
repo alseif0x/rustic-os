@@ -30,6 +30,7 @@ mod mission_schema;
 pub mod mixer;
 pub mod net_client;
 pub mod open_file_ops;
+pub mod permission_ops;
 pub mod power_ops;
 pub mod profiles;
 pub mod pty;

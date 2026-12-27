@@ -21,9 +21,11 @@ pub mod store;
 
 pub use approval::{
     APPROVAL_WAIT_MAX_WAIT_S, APPROVAL_WAIT_RECOMMENDED_POLL_MS, ApprovalDecisionKind,
-    ApprovalError, ApprovalPrecondition, ApprovalStatus, ExactApprovalRecord, MAX_AGENT_REASON_LEN,
-    MAX_APPROVAL_PREVIEW_LEN, MAX_DECISION_COMMENT_LEN, NewExactApprovalParams, SHORT_CODE_LEN,
-    compute_short_code, hex_encode_digest, sanitize_approval_text,
+    ApprovalError, ApprovalPrecondition, ApprovalStatus, DEFAULT_APPROVAL_SHOW_MAX_BYTES,
+    ExactApprovalRecord, MAX_AGENT_REASON_LEN, MAX_APPROVAL_LIST_PREVIEW_LEN,
+    MAX_APPROVAL_PREVIEW_LEN, MAX_APPROVAL_SHOW_MAX_BYTES, MAX_DECISION_COMMENT_LEN,
+    NewExactApprovalParams, SHORT_CODE_LEN, compute_short_code, hex_encode_digest,
+    sanitize_approval_text,
 };
 
 pub use diff::{
@@ -60,10 +62,11 @@ pub use run::{
     validate_run_args, validate_run_timeout_s,
 };
 pub use session::{
-    AgentKind, AgentSession, AgentSessionId, AgentSessionState, DEFAULT_AGENT_SESSION_TTL_MS,
-    MAX_ACTIVE_AGENT_SESSIONS, MAX_AGENT_NAME_LEN, MAX_AGENT_TTL, MAX_PAIRING_CODE_LEN,
-    MAX_RETAINED_AGENT_SESSIONS, NewSessionParams, PairingInfo, SessionError, SessionTable,
-    validate_agent_grant_ttl, validate_agent_name, validate_agent_ttl,
+    AGENT_TICK_MS, AgentKind, AgentSession, AgentSessionId, AgentSessionState,
+    DEFAULT_AGENT_SESSION_TTL_MS, MAX_ACTIVE_AGENT_SESSIONS, MAX_AGENT_NAME_LEN, MAX_AGENT_TTL,
+    MAX_AGENT_TTL_TICKS, MAX_PAIRING_CODE_LEN, MAX_RETAINED_AGENT_SESSIONS, NewSessionParams,
+    PairingInfo, SessionError, SessionTable, ms_to_ticks, validate_agent_grant_ttl,
+    validate_agent_name, validate_agent_ttl,
 };
 pub use stop::{StagedStop, StopStage};
 pub use store::{
