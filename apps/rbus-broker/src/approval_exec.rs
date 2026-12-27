@@ -51,7 +51,7 @@ fn is_secret_bearing_call(req: &CallRequest, raw_path: &str) -> bool {
     if req.service == "session"
         && matches!(
             req.action.as_str(),
-            "login" | "unlock" | "set_password" | "create_user" | "verify_admin"
+            "login" | "unlock" | "set_password" | "create_user" | "verify_admin" | "verify_user"
         )
     {
         return true;

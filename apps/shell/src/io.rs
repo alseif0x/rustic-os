@@ -8,6 +8,16 @@ use core::fmt::Write;
 pub const MAX_LINE: usize = 512;
 /// Maximum retained command history entries.
 pub const MAX_HISTORY: usize = 64;
+/// Maximum login/password prompt line length in bytes.
+pub const MAX_PROMPT_LINE: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptEvent {
+    Ignore,
+    Echo(u8),
+    Backspace,
+    Submit,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEvent {
@@ -289,13 +299,18 @@ impl LineEditor {
 
     fn record_current_in_history(&mut self) {
         let entry = String::from(self.as_str().trim());
-        if entry.is_empty() {
+        if entry.is_empty() || should_omit_from_history(&entry) {
             return;
         }
         if self.history.len() == MAX_HISTORY {
             self.history.pop_front();
         }
         self.history.push_back(entry);
+    }
+
+    /// Synchronizes CRLF trailing-LF suppression after a separate prompt reader completes.
+    pub fn set_prev_cr(&mut self, prev_cr: bool) {
+        self.prev_cr = prev_cr;
     }
 
     /// Returns the current buffer contents as a UTF-8 slice.
@@ -325,6 +340,124 @@ impl LineEditor {
 
 const fn is_utf8_cont(byte: u8) -> bool {
     (byte & 0xc0) == 0x80
+}
+
+fn should_omit_from_history(entry: &str) -> bool {
+    entry
+        .strip_prefix("install-os")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// Minimal no-history serial prompt reader for interactive login username (`echo=true`)
+/// and silent password entry (`echo=false`).
+pub struct PromptLineReader {
+    buf: Vec<u8>,
+    echo: bool,
+    prev_cr: bool,
+    esc: EscState,
+}
+
+impl PromptLineReader {
+    pub fn new(echo: bool, prev_cr: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            echo,
+            prev_cr,
+            esc: EscState::Normal,
+        }
+    }
+
+    pub fn feed(&mut self, byte: u8) -> PromptEvent {
+        if self.esc != EscState::Normal {
+            self.prev_cr = false;
+            self.consume_escape(byte);
+            return PromptEvent::Ignore;
+        }
+        if byte == b'\n' && self.prev_cr {
+            self.prev_cr = false;
+            return PromptEvent::Ignore;
+        }
+        self.prev_cr = byte == b'\r';
+
+        match byte {
+            0x1b => {
+                self.esc = EscState::Esc;
+                PromptEvent::Ignore
+            }
+            b'\r' | b'\n' => PromptEvent::Submit,
+            0x08 | 0x7f => self.backspace(),
+            0x20..=0x7e | 0x80..=0xbf | 0xc2..=0xf4 => {
+                if self.buf.len() >= MAX_PROMPT_LINE {
+                    return PromptEvent::Ignore;
+                }
+                self.buf.push(byte);
+                if self.echo {
+                    PromptEvent::Echo(byte)
+                } else {
+                    PromptEvent::Ignore
+                }
+            }
+            _ => PromptEvent::Ignore,
+        }
+    }
+
+    fn consume_escape(&mut self, byte: u8) {
+        match self.esc {
+            EscState::Normal => {}
+            EscState::Esc => match byte {
+                b'[' => {
+                    self.esc = EscState::Csi {
+                        param: 0,
+                        has_param: false,
+                    };
+                }
+                b'O' => {
+                    self.esc = EscState::Ss3;
+                }
+                _ => {
+                    self.esc = EscState::Normal;
+                }
+            },
+            EscState::Ss3 => {
+                self.esc = EscState::Normal;
+            }
+            EscState::Csi { .. } => match byte {
+                b'0'..=b'9' | b';' => {}
+                _ => {
+                    self.esc = EscState::Normal;
+                }
+            },
+        }
+    }
+
+    fn backspace(&mut self) -> PromptEvent {
+        if self.buf.is_empty() {
+            return PromptEvent::Ignore;
+        }
+        let mut start = self.buf.len() - 1;
+        while start > 0 && is_utf8_cont(self.buf[start]) {
+            start -= 1;
+        }
+        self.buf.truncate(start);
+        if self.echo {
+            PromptEvent::Backspace
+        } else {
+            PromptEvent::Ignore
+        }
+    }
+
+    pub const fn prev_cr(&self) -> bool {
+        self.prev_cr
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf).unwrap_or("")
+    }
+
+    pub fn into_string(self) -> String {
+        String::from_utf8(self.buf)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+    }
 }
 
 fn load_into(buf: &mut Vec<u8>, cursor: &mut usize, bytes: &[u8]) {
@@ -582,5 +715,57 @@ mod tests {
         assert_eq!(editor.as_str(), "ñ");
         assert_eq!(editor.feed(0x7f), LineEvent::Redraw);
         assert_eq!(editor.as_str(), "");
+    }
+
+    #[test]
+    fn skips_install_os_password_lines_from_history() {
+        let mut editor = LineEditor::new();
+        for cmd in [
+            "help",
+            "install-os SecretPass2026!",
+            "  install-os   AnotherSecret!  ",
+            "install-other foo",
+            "echo install-os",
+            "ps",
+        ] {
+            feed_bytes(&mut editor, cmd.as_bytes());
+            assert_eq!(editor.feed(b'\n'), LineEvent::Submit);
+            editor.clear();
+        }
+        assert_eq!(
+            editor.history(),
+            vec!["help", "install-other foo", "echo install-os", "ps"]
+        );
+    }
+
+    #[test]
+    fn prompt_line_reader_echoes_username_and_suppresses_password_echo() {
+        let mut user_reader = PromptLineReader::new(true, false);
+        assert_eq!(user_reader.feed(b'j'), PromptEvent::Echo(b'j'));
+        assert_eq!(user_reader.feed(b'x'), PromptEvent::Echo(b'x'));
+        assert_eq!(user_reader.feed(0x7f), PromptEvent::Backspace);
+        assert_eq!(user_reader.feed(b'o'), PromptEvent::Echo(b'o'));
+        assert_eq!(user_reader.feed(b'e'), PromptEvent::Echo(b'e'));
+        assert_eq!(user_reader.feed(b'\r'), PromptEvent::Submit);
+        assert!(user_reader.prev_cr());
+        let prev_cr = user_reader.prev_cr();
+        assert_eq!(user_reader.into_string(), "joe");
+
+        // Password reader swallows trailing LF from CRLF, suppresses ALL echo & backspace output,
+        // ignores ANSI escape sequences, and preserves exact characters.
+        let mut pass_reader = PromptLineReader::new(false, prev_cr);
+        assert_eq!(pass_reader.feed(b'\n'), PromptEvent::Ignore);
+        for &b in b"s3cX\x08r\x1b[Aet!" {
+            assert_eq!(pass_reader.feed(b), PromptEvent::Ignore);
+        }
+        assert_eq!(pass_reader.feed(b'\r'), PromptEvent::Submit);
+        let next_prev_cr = pass_reader.prev_cr();
+        assert_eq!(pass_reader.into_string(), "s3cret!");
+
+        // Passing `prev_cr` to `LineEditor` suppresses the trailing LF after login.
+        let mut editor = LineEditor::new();
+        editor.set_prev_cr(next_prev_cr);
+        assert_eq!(editor.feed(b'\n'), LineEvent::Ignore);
+        assert_eq!(editor.feed(b'p'), LineEvent::Echo(b'p'));
     }
 }

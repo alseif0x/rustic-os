@@ -55,7 +55,8 @@ mod session {
             self, ChildStatus, ClientError, ExecOutcome, ServiceInfo, ShellState, SupervisorClient,
         },
         fs_cmds::{ExecVmoBundle, ShellVfs},
-        io::{self, LineEditor, LineEvent, SerialConsole},
+        io::{self, LineEditor, LineEvent, PromptEvent, PromptLineReader, SerialConsole},
+        m22_cmds,
         rbus_cmds::ShellRBus,
     };
 
@@ -538,6 +539,57 @@ mod session {
         }
     }
 
+    fn read_serial_prompt(
+        console: &mut SerialConsole,
+        prev_cr: &mut bool,
+        echo: bool,
+    ) -> Option<String> {
+        let mut reader = PromptLineReader::new(echo, *prev_cr);
+        loop {
+            let byte = console.read_byte()?;
+            match reader.feed(byte) {
+                PromptEvent::Ignore => {}
+                PromptEvent::Echo(ch) => console.write_bytes(&[ch]),
+                PromptEvent::Backspace => console.write_bytes(b"\x08 \x08"),
+                PromptEvent::Submit => {
+                    console.write_bytes(b"\r\n");
+                    *prev_cr = reader.prev_cr();
+                    return Some(reader.into_string());
+                }
+            }
+        }
+    }
+
+    fn authenticate_serial_console(
+        console: &mut SerialConsole,
+        rbus: &mut GuestRBus,
+        prev_cr: &mut bool,
+    ) -> bool {
+        loop {
+            console.write_bytes(b"RusticOS login: ");
+            let Some(raw_user) = read_serial_prompt(console, prev_cr, true) else {
+                return false;
+            };
+            let user = raw_user.trim();
+            if user.is_empty() {
+                continue;
+            }
+            console.write_bytes(b"Password: ");
+            let Some(pass) = read_serial_prompt(console, prev_cr, false) else {
+                return false;
+            };
+            match m22_cmds::verify_serial_credentials(rbus, user, &pass) {
+                Ok((authed_user, role)) => {
+                    let _ = writeln!(console, "Authenticated as {authed_user} ({role}).");
+                    return true;
+                }
+                Err(_) => {
+                    console.write_bytes(b"Login incorrect\r\n");
+                }
+            }
+        }
+    }
+
     pub fn run(control: u64, supervisor_pid: u64, vfs_ep: u64) -> u64 {
         let mut console = SerialConsole::new();
         let mut sup = RpcSupervisor {
@@ -548,6 +600,16 @@ mod session {
         let mut rbus = GuestRBus::new(svc.rbus_ep, svc.mcp_pid);
         let mut state = ShellState::new();
         let mut editor = LineEditor::new();
+        if m22_cmds::serial_login_required(&mut vfs) {
+            let mut prev_cr = false;
+            if !authenticate_serial_console(&mut console, &mut rbus, &mut prev_cr) {
+                drop(rbus);
+                drop(vfs);
+                sup.close();
+                return 1;
+            }
+            editor.set_prev_cr(prev_cr);
+        }
         let _ = write!(console, "{BANNER}{PROMPT}");
 
         loop {

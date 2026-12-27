@@ -37,6 +37,8 @@ pub const USER_CFG_PATH: &str = "/etc/user.cfg";
 pub const HOSTNAME_PATH: &str = "/etc/hostname";
 /// Constant-time KDF password shadow file on `RusticFS` (never stores plaintext passwords).
 pub const SHADOW_CFG_PATH: &str = "/etc/shadow.cfg";
+/// Marker persisted by the installer on permanently installed root filesystems.
+pub const INSTALLED_MARKER_PATH: &str = "/etc/sys/installed.txt";
 /// Maximum total user accounts persisted in `/etc/shadow.cfg`.
 pub const MAX_SHADOW_USERS: usize = 32;
 /// Maximum total secrets stored in `/vault/keyring.dat`.
@@ -273,6 +275,17 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                 ],
             },
             ActionDesc {
+                name: String::from("verify_user"),
+                description: String::from(
+                    "Verify user credentials against /etc/shadow.cfg in constant time without modifying session lock or /vault state",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![
+                    p("username", ParamType::Str, true, "Account username"),
+                    p("password", ParamType::Str, true, "User account password"),
+                ],
+            },
+            ActionDesc {
                 name: String::from("get_profile"),
                 description: String::from("Read the active user's persistent desktop profile & vault stats"),
                 required_action: ActionMask::READ,
@@ -363,7 +376,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     fn load_shadow_state(&mut self) -> ShadowLoad {
         match self.fs.read_file(SHADOW_CFG_PATH) {
-            Err(VfsError::NotFound) => ShadowLoad::Missing,
+            Err(VfsError::NotFound) => {
+                if self.fs.stat(INSTALLED_MARKER_PATH).is_ok() {
+                    ShadowLoad::Corrupt
+                } else {
+                    ShadowLoad::Missing
+                }
+            }
             Err(_) => ShadowLoad::Corrupt,
             Ok(raw) => {
                 let Ok(text) = core::str::from_utf8(&raw) else {
@@ -965,6 +984,85 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("verified"), Value::Bool(true)),
             (String::from("admin_user"), Value::Str(admin_user)),
+        ]);
+        Ok((None, payload, String::from("service:session")))
+    }
+
+    pub(crate) fn exec_session_verify_user(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let username = match req.arg("username") {
+            Some(Value::Str(s)) => s.trim(),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_username",
+                ));
+            }
+        };
+        let password = match req.arg("password") {
+            Some(Value::Str(s)) => s.as_str(),
+            None | Some(Value::Null) => "",
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_password",
+                ));
+            }
+        };
+        if !valid_ident(username) || username.len() > 32 {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_username",
+            ));
+        }
+        if password.trim().is_empty() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "empty_password_denied",
+            ));
+        }
+
+        let shadow = match self.load_shadow_state() {
+            ShadowLoad::Loaded(entries) => entries,
+            ShadowLoad::Missing => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "shadow_not_configured",
+                ));
+            }
+            ShadowLoad::Corrupt => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "shadow_corrupt",
+                ));
+            }
+        };
+        let Some(entry) = shadow.iter().find(|e| e.username == username) else {
+            if let Some(dummy) = shadow.first() {
+                let _ = dummy.verify(password);
+            }
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "invalid_credentials",
+            ));
+        };
+        if !entry.verify(password) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "invalid_credentials",
+            ));
+        }
+
+        let payload = Value::Map(vec![
+            (String::from("verified"), Value::Bool(true)),
+            (String::from("user"), Value::Str(String::from(username))),
+            (
+                String::from("role"),
+                Value::Str(String::from(entry.role.as_str())),
+            ),
+            (String::from("is_admin"), Value::Bool(entry.role.is_admin())),
         ]);
         Ok((None, payload, String::from("service:session")))
     }

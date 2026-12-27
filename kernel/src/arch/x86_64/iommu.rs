@@ -24,7 +24,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 
 use rustic_kernel::{
-    acpi::{Dmar, Ivrs},
+    acpi::{
+        DMAR_SCOPE_PCI_ENDPOINT, DMAR_SCOPE_PCI_SUB_HIERARCHY, DeviceScope, Dmar, Ivrs, RmrrEntry,
+    },
     memory::PAGE_SIZE,
 };
 
@@ -66,6 +68,12 @@ const DRIVER_DOMAIN_BASE: u64 = 2;
 const VM_DOMAIN_OFFSET: u64 = 32;
 /// Maximum PCIe buses with split per-bus Context Tables.
 const MAX_PER_BUS_CONTEXTS: usize = 16;
+/// Maximum bounded ACPI `DMAR` RMRR regions tracked for pre-enable and per-driver mapping.
+const MAX_RMRR_ENTRIES: usize = 16;
+/// Maximum PCI device scopes stored inline per bounded RMRR entry.
+const MAX_RMRR_SCOPES: usize = 8;
+/// Maximum pages per RMRR region (`16 MiB` safety cap).
+const MAX_RMRR_PAGES: u64 = 4096;
 
 const DEVFN_HOST: u8 = 0;
 const DEVFN_VM: u8 = 0xFF;
@@ -111,6 +119,73 @@ impl DrhdState {
     }
 }
 
+const EMPTY_SCOPE: DeviceScope = DeviceScope {
+    scope_type: 0,
+    enum_id: 0,
+    start_bus: 0,
+    device: 0,
+    function: 0,
+};
+
+#[derive(Clone, Copy)]
+struct RmrrRegion {
+    segment: u16,
+    base_page: u64,
+    pages: u64,
+    scopes: [DeviceScope; MAX_RMRR_SCOPES],
+    scope_count: usize,
+    truncated_scopes: bool,
+}
+
+impl RmrrRegion {
+    const EMPTY: Self = Self {
+        segment: 0,
+        base_page: 0,
+        pages: 0,
+        scopes: [EMPTY_SCOPE; MAX_RMRR_SCOPES],
+        scope_count: 0,
+        truncated_scopes: false,
+    };
+
+    fn from_entry(entry: &RmrrEntry, max_iova: u64) -> Option<Self> {
+        let (base_page, pages) = entry.page_range()?;
+        let end = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|bytes| base_page.checked_add(bytes))?;
+        if pages == 0 || pages > MAX_RMRR_PAGES || end > max_iova {
+            return None;
+        }
+        let mut scopes = [EMPTY_SCOPE; MAX_RMRR_SCOPES];
+        let scope_count = entry.scopes.len().min(MAX_RMRR_SCOPES);
+        scopes[..scope_count].copy_from_slice(&entry.scopes[..scope_count]);
+        Some(Self {
+            segment: entry.segment,
+            base_page,
+            pages,
+            scopes,
+            scope_count,
+            truncated_scopes: entry.scopes.len() > MAX_RMRR_SCOPES,
+        })
+    }
+
+    fn applies_to(&self, bus: u8, device: u8, function: u8) -> bool {
+        if self.pages == 0 {
+            return false;
+        }
+        if self.scope_count == 0 || self.truncated_scopes {
+            return true;
+        }
+        self.scopes[..self.scope_count].iter().any(|s| {
+            matches!(
+                s.scope_type,
+                DMAR_SCOPE_PCI_ENDPOINT | DMAR_SCOPE_PCI_SUB_HIERARCHY
+            ) && s.start_bus == bus
+                && s.device == device
+                && s.function == function
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DriverDomain {
     in_use: bool,
@@ -119,6 +194,7 @@ struct DriverDomain {
     slpt_root_phys: u64,
     bound_devices: u32,
     mapped_pages: u64,
+    reserved_pages: u64,
 }
 
 impl DriverDomain {
@@ -130,6 +206,7 @@ impl DriverDomain {
             slpt_root_phys: 0,
             bound_devices: 0,
             mapped_pages: 0,
+            reserved_pages: 0,
         }
     }
 }
@@ -163,6 +240,8 @@ struct IommuState {
     units: [DrhdState; MAX_DRHD_UNITS],
     active_units: usize,
     host_slpt_root_phys: u64,
+    rmrrs: [RmrrRegion; MAX_RMRR_ENTRIES],
+    rmrr_count: usize,
     driver_domains: [DriverDomain; MAX_DRIVER_DOMAINS],
     bus_contexts: [BusContextSlot; MAX_PER_BUS_CONTEXTS],
 }
@@ -173,25 +252,25 @@ impl IommuState {
             units: [DrhdState::empty(); MAX_DRHD_UNITS],
             active_units: 0,
             host_slpt_root_phys: 0,
+            rmrrs: [RmrrRegion::EMPTY; MAX_RMRR_ENTRIES],
+            rmrr_count: 0,
             driver_domains: [DriverDomain::empty(); MAX_DRIVER_DOMAINS],
             bus_contexts: [BusContextSlot::empty(); MAX_PER_BUS_CONTEXTS],
         }
     }
 
+    fn has_seg0(&self) -> bool {
+        self.units[..self.active_units]
+            .iter()
+            .any(|u| u.active && u.segment == 0)
+    }
+
     fn levels(&self) -> u8 {
-        if self.active_units > 0 {
-            self.units[0].levels
-        } else {
-            0
-        }
+        self.units[0].levels * u8::from(self.active_units > 0)
     }
 
     fn aw_code(&self) -> u64 {
-        if self.active_units > 0 {
-            self.units[0].aw_code
-        } else {
-            0
-        }
+        self.units[0].aw_code * u64::from(self.active_units > 0)
     }
 
     fn flush_all_iotlb(&self) {
@@ -217,21 +296,15 @@ impl IommuState {
     /// segment 0 (or catch-all `INCLUDE_PCI_ALL` / all active units when no segment-0
     /// unit is present).
     fn set_bus_root_entry(&self, hhdm: u64, bus: u8, custom_ctx: Option<u64>) {
-        let has_seg0 = self.units[..self.active_units]
-            .iter()
-            .any(|u| u.active && u.segment == 0);
+        let has_seg0 = self.has_seg0();
         let has_any_all = self.units[..self.active_units]
             .iter()
             .any(|u| u.active && u.includes_all);
         for unit in &self.units[..self.active_units] {
-            if !unit.active {
-                continue;
-            }
-            if has_seg0 {
-                if unit.segment != 0 {
-                    continue;
-                }
-            } else if has_any_all && !unit.includes_all {
+            if !unit.active
+                || (has_seg0 && unit.segment != 0)
+                || (!has_seg0 && has_any_all && !unit.includes_all)
+            {
                 continue;
             }
             let target_ctx = custom_ctx.unwrap_or(unit.shared_ctx_phys);
@@ -271,20 +344,22 @@ impl IommuState {
             slpt_root_phys,
             bound_devices: 0,
             mapped_pages: 0,
+            reserved_pages: 0,
         };
         IOMMU_DRIVER_DOMAINS.fetch_add(1, Ordering::Relaxed);
         Ok((idx, true))
     }
 
-    /// Reclaims `driver_domains[idx]` if it has zero bound devices and zero mapped pages,
-    /// returning its SLPT root frame for the caller to free AFTER hardware invalidation.
-    fn maybe_reclaim_driver_domain(&mut self, idx: usize) -> Option<u64> {
+    /// Reclaims `driver_domains[idx]` if it has zero bound devices and zero mapped DMA
+    /// pages, returning `(slpt_root, has_reserved_pages)` to free AFTER hardware flush.
+    fn maybe_reclaim_driver_domain(&mut self, idx: usize) -> Option<(u64, bool)> {
         let dom = &mut self.driver_domains[idx];
         if dom.in_use && dom.bound_devices == 0 && dom.mapped_pages == 0 {
             let slpt = dom.slpt_root_phys;
+            let has_reserved = dom.reserved_pages > 0;
             *dom = DriverDomain::empty();
             IOMMU_DRIVER_DOMAINS.fetch_sub(1, Ordering::Relaxed);
-            Some(slpt)
+            Some((slpt, has_reserved))
         } else {
             None
         }
@@ -311,13 +386,7 @@ impl IommuState {
             .position(|slot| !slot.in_use)
             .ok_or(())?;
         let new_ctx = memory.alloc_zeroed_frame().map_err(|_| ())?;
-        let host_lo = (self.host_slpt_root_phys & SLPT_ADDR_MASK) | 1;
-        let host_hi = (DOMAIN_ID << 8) | self.aw_code();
-        for devfn in 0..256usize {
-            write_table_u64(hhdm, new_ctx, devfn * 2, host_lo);
-            write_table_u64(hhdm, new_ctx, devfn * 2 + 1, host_hi);
-        }
-        fence(Ordering::SeqCst);
+        fill_host_ctx_table(hhdm, new_ctx, self.host_slpt_root_phys, self.aw_code());
         self.bus_contexts[idx] = BusContextSlot {
             in_use: true,
             bus,
@@ -329,9 +398,9 @@ impl IommuState {
     }
 
     /// Releases any prior non-host ownership on `prev_tag` before reassigning `(bus, devfn)`,
-    /// returning a driver SLPT root frame to free after invalidation if the prior driver
-    /// domain became empty.
-    fn release_devfn_tag(&mut self, prev_tag: u8) -> Option<u64> {
+    /// returning a driver `(slpt_root, has_reserved)` pair to free after invalidation if
+    /// the prior driver domain became empty.
+    fn release_devfn_tag(&mut self, prev_tag: u8) -> Option<(u64, bool)> {
         if prev_tag == DEVFN_VM {
             IOMMU_PASSTHROUGH_DEVS.fetch_sub(1, Ordering::Relaxed);
             None
@@ -440,13 +509,39 @@ fn write_table_u64(hhdm: u64, table_phys: u64, index: usize, value: u64) {
     }
 }
 
-fn table_is_empty(hhdm: u64, table_phys: u64) -> bool {
-    for idx in 0..512 {
-        if read_table_u64(hhdm, table_phys, idx) != 0 {
-            return false;
-        }
+fn write_ctx_entry(
+    hhdm: u64,
+    ctx_phys: u64,
+    devfn: usize,
+    slpt_root: u64,
+    domain_id: u64,
+    aw_code: u64,
+) {
+    write_table_u64(hhdm, ctx_phys, devfn * 2, (slpt_root & SLPT_ADDR_MASK) | 1);
+    write_table_u64(hhdm, ctx_phys, devfn * 2 + 1, (domain_id << 8) | aw_code);
+}
+
+fn fill_host_ctx_table(hhdm: u64, ctx_phys: u64, host_slpt_root: u64, aw_code: u64) {
+    for devfn in 0..256usize {
+        write_ctx_entry(hhdm, ctx_phys, devfn, host_slpt_root, DOMAIN_ID, aw_code);
     }
-    true
+    fence(Ordering::SeqCst);
+}
+
+fn set_gcmd_and_wait(va: u64, bit: u32) -> bool {
+    let gsts = read32(va, GSTS_REG);
+    write32(va, GCMD_REG, (gsts & GCMD_PRESERVE_MASK) | bit);
+    for _ in 0..POLL_BUDGET {
+        if read32(va, GSTS_REG) & bit != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+fn table_is_empty(hhdm: u64, table_phys: u64) -> bool {
+    (0..512).all(|idx| read_table_u64(hhdm, table_phys, idx) == 0)
 }
 
 fn flush_context_global(va: u64) -> bool {
@@ -501,49 +596,16 @@ fn program_drhd_unit(
     }
 
     // Populate all 256 (device, function) slots in shared Context Table with TT = 00
-    // (SLPT translated) and host DOMAIN_ID = 1 pointing to the initially empty host SLPT.
-    let ctx_lo = (host_slpt_root_phys & SLPT_ADDR_MASK) | 1;
-    let ctx_hi = (DOMAIN_ID << 8) | aw_code;
-    for devfn in 0..256usize {
-        write_table_u64(hhdm, shared_ctx_phys, devfn * 2, ctx_lo);
-        write_table_u64(hhdm, shared_ctx_phys, devfn * 2 + 1, ctx_hi);
-    }
-    fence(Ordering::SeqCst);
+    // (SLPT translated) and host DOMAIN_ID = 1 pointing to the host SLPT (with RMRRs).
+    fill_host_ctx_table(hhdm, shared_ctx_phys, host_slpt_root_phys, aw_code);
 
-    // Program RTADDR and assert SRTP (Set Root Table Pointer).
+    // Program RTADDR, assert SRTP, flush caches, and enable VT-d DMA Translation (TE = 1).
     write64(va, RTADDR_REG, root_phys & SLPT_ADDR_MASK);
-    let gsts = read32(va, GSTS_REG);
-    write32(va, GCMD_REG, (gsts & GCMD_PRESERVE_MASK) | GCMD_SRTP);
-    let mut srtp_ok = false;
-    for _ in 0..POLL_BUDGET {
-        if read32(va, GSTS_REG) & GCMD_SRTP != 0 {
-            srtp_ok = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !srtp_ok || !flush_context_global(va) || !flush_iotlb_global(va, iotlb_off) {
-        memory.free_frame(shared_ctx_phys);
-        memory.free_frame(root_phys);
-        return None;
-    }
-
-    // Enable hardware VT-d DMA Translation (TE = 1).
-    let gsts_after_srtp = read32(va, GSTS_REG);
-    write32(
-        va,
-        GCMD_REG,
-        (gsts_after_srtp & GCMD_PRESERVE_MASK) | GCMD_TE,
-    );
-    let mut te_ok = false;
-    for _ in 0..POLL_BUDGET {
-        if read32(va, GSTS_REG) & GCMD_TE != 0 {
-            te_ok = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !te_ok {
+    let enabled = set_gcmd_and_wait(va, GCMD_SRTP)
+        && flush_context_global(va)
+        && flush_iotlb_global(va, iotlb_off)
+        && set_gcmd_and_wait(va, GCMD_TE);
+    if !enabled {
         memory.free_frame(shared_ctx_phys);
         memory.free_frame(root_phys);
         return None;
@@ -657,10 +719,37 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
         (4, 0b010, 1 << 2)
     };
 
+    let max_iova = 1u64 << (12 + u32::from(levels) * 9);
+    let mut rmrrs = [RmrrRegion::EMPTY; MAX_RMRR_ENTRIES];
+    let mut rmrr_count = 0usize;
+    for entry in &dmar.rmrr_entries {
+        if rmrr_count >= MAX_RMRR_ENTRIES {
+            break;
+        }
+        if let Some(region) = RmrrRegion::from_entry(entry, max_iova) {
+            rmrrs[rmrr_count] = region;
+            rmrr_count += 1;
+        }
+    }
+
     let Ok(host_slpt_root_phys) = memory.alloc_zeroed_frame() else {
         return status();
     };
     let hhdm = memory.hhdm();
+
+    // Identity-map all firmware RMRR ranges into the host SLPT BEFORE enabling GCMD_TE
+    // on any DRHD unit so real-silicon USB/IGD/BMC DMA never faults during VT-d enable.
+    for region in &rmrrs[..rmrr_count] {
+        let _ = map_range_in_slpt(
+            memory,
+            hhdm,
+            host_slpt_root_phys,
+            levels,
+            region.base_page,
+            region.pages,
+        );
+    }
+    fence(Ordering::SeqCst);
 
     let mut activated = [DrhdState::empty(); MAX_DRHD_UNITS];
     let mut active_count = 0usize;
@@ -692,7 +781,7 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
     }
 
     if active_count == 0 {
-        memory.free_frame(host_slpt_root_phys);
+        free_driver_slpt_root(memory, hhdm, host_slpt_root_phys, levels, rmrr_count > 0);
         return status();
     }
 
@@ -700,24 +789,13 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
         state.units = activated;
         state.active_units = active_count;
         state.host_slpt_root_phys = host_slpt_root_phys;
+        state.rmrrs = rmrrs;
+        state.rmrr_count = rmrr_count;
     });
 
     IOMMU_ACTIVE_UNITS.store(active_count as u64, Ordering::Release);
     IOMMU_LEVELS.store(levels, Ordering::Release);
     IOMMU_ENABLED.store(true, Ordering::Release);
-
-    // Map any firmware-declared RMRR ranges into the host domain if present.
-    for rmrr in &dmar.rmrr_entries {
-        if rmrr.limit_addr >= rmrr.base_addr {
-            let start = rmrr.base_addr & !(PAGE_SIZE - 1);
-            let end = (rmrr.limit_addr | (PAGE_SIZE - 1)).saturating_add(1);
-            let pages = (end - start) / PAGE_SIZE;
-            if pages > 0 && pages <= 256 {
-                let _ = map_dma_range(memory, start, pages);
-            }
-        }
-    }
-
     status()
 }
 
@@ -766,26 +844,9 @@ pub(crate) fn map_dma_range(memory: &mut Memory, phys_base: u64, pages: u64) -> 
     with_iommu_lock(|state| {
         let levels = state.levels();
         let root_phys = state.host_slpt_root_phys;
-        let mut mapped = 0u64;
-        while mapped < pages {
-            let addr = phys_base + mapped * PAGE_SIZE;
-            if map_single_page(memory, hhdm, root_phys, levels, addr).is_err() {
-                for idx in 0..mapped {
-                    let _ = unmap_single_page(
-                        memory,
-                        hhdm,
-                        root_phys,
-                        levels,
-                        phys_base + idx * PAGE_SIZE,
-                    );
-                }
-                state.flush_all_iotlb();
-                return Err(());
-            }
-            mapped += 1;
-        }
+        let res = map_range_in_slpt(memory, hhdm, root_phys, levels, phys_base, pages);
         state.flush_all_iotlb();
-        Ok(())
+        res.map(|_| ())
     })
 }
 
@@ -802,11 +863,14 @@ pub(crate) fn unmap_dma_range(memory: &mut Memory, phys_base: u64, pages: u64) {
     }
     let hhdm = memory.hhdm();
     with_iommu_lock(|state| {
-        let levels = state.levels();
-        let root_phys = state.host_slpt_root_phys;
-        for idx in 0..pages {
-            let _ = unmap_single_page(memory, hhdm, root_phys, levels, phys_base + idx * PAGE_SIZE);
-        }
+        let _ = unmap_range_in_slpt(
+            memory,
+            hhdm,
+            state.host_slpt_root_phys,
+            state.levels(),
+            phys_base,
+            pages,
+        );
         state.flush_all_iotlb();
     });
 }
@@ -832,11 +896,34 @@ pub(crate) fn bind_owner_device(
 
     with_iommu_lock(|state| {
         let (dom_idx, created_domain) = state.get_or_create_driver_domain(memory, owner)?;
-        let bus_idx = match state.get_or_create_bus_context(memory, hhdm, bus) {
+        let levels = state.levels();
+        let slpt_root = state.driver_domains[dom_idx].slpt_root_phys;
+        let has_seg0 = state.has_seg0();
+
+        // Identity-map all matching firmware RMRRs into this driver's isolated SLPT
+        // BEFORE switching the PCIe device's Context Entry.
+        let prep = (|| -> Result<usize, ()> {
+            for i in 0..state.rmrr_count {
+                let r = state.rmrrs[i];
+                if (has_seg0 && r.segment != 0) || !r.applies_to(bus, device, function) {
+                    continue;
+                }
+                let added =
+                    map_range_in_slpt(memory, hhdm, slpt_root, levels, r.base_page, r.pages)?;
+                state.driver_domains[dom_idx].reserved_pages = state.driver_domains[dom_idx]
+                    .reserved_pages
+                    .saturating_add(added);
+            }
+            fence(Ordering::SeqCst);
+            state.get_or_create_bus_context(memory, hhdm, bus)
+        })();
+        let bus_idx = match prep {
             Ok(idx) => idx,
             Err(()) => {
-                if created_domain && let Some(slpt) = state.maybe_reclaim_driver_domain(dom_idx) {
-                    memory.free_frame(slpt);
+                if created_domain
+                    && let Some((slpt, has_res)) = state.maybe_reclaim_driver_domain(dom_idx)
+                {
+                    free_driver_slpt_root(memory, hhdm, slpt, levels, has_res);
                 }
                 return Err(());
             }
@@ -854,16 +941,12 @@ pub(crate) fn bind_owner_device(
         }
 
         let ctx_phys = state.bus_contexts[bus_idx].ctx_phys;
-        let slpt_root = state.driver_domains[dom_idx].slpt_root_phys;
         let domain_id = state.driver_domains[dom_idx].domain_id;
-        let ctx_lo = (slpt_root & SLPT_ADDR_MASK) | 1; // P=1, TT=00 (SLPT translated)
-        let ctx_hi = (domain_id << 8) | state.aw_code();
-        write_table_u64(hhdm, ctx_phys, devfn * 2, ctx_lo);
-        write_table_u64(hhdm, ctx_phys, devfn * 2 + 1, ctx_hi);
+        write_ctx_entry(hhdm, ctx_phys, devfn, slpt_root, domain_id, state.aw_code());
 
         state.flush_all_context_and_iotlb();
-        if let Some(old_slpt) = freed_old_slpt {
-            memory.free_frame(old_slpt);
+        if let Some((old_slpt, has_res)) = freed_old_slpt {
+            free_driver_slpt_root(memory, hhdm, old_slpt, levels, has_res);
         }
         Ok(())
     })
@@ -891,42 +974,23 @@ pub(crate) fn map_owner_dma_range(
         let (dom_idx, _) = state.get_or_create_driver_domain(memory, owner)?;
         let root_phys = state.driver_domains[dom_idx].slpt_root_phys;
 
-        let mut mapped = 0u64;
-        let mut newly_added = 0u64;
-        while mapped < pages {
-            let addr = phys_base + mapped * PAGE_SIZE;
-            match map_single_page(memory, hhdm, root_phys, levels, addr) {
-                Ok(added) => {
-                    if added {
-                        newly_added += 1;
-                    }
-                    mapped += 1;
+        match map_range_in_slpt(memory, hhdm, root_phys, levels, phys_base, pages) {
+            Ok(newly_added) => {
+                state.driver_domains[dom_idx].mapped_pages = state.driver_domains[dom_idx]
+                    .mapped_pages
+                    .saturating_add(newly_added);
+                state.flush_all_iotlb();
+                Ok(())
+            }
+            Err(()) => {
+                let freed_slpt = state.maybe_reclaim_driver_domain(dom_idx);
+                state.flush_all_iotlb();
+                if let Some((slpt, has_res)) = freed_slpt {
+                    free_driver_slpt_root(memory, hhdm, slpt, levels, has_res);
                 }
-                Err(()) => {
-                    for idx in 0..mapped {
-                        let _ = unmap_single_page(
-                            memory,
-                            hhdm,
-                            root_phys,
-                            levels,
-                            phys_base + idx * PAGE_SIZE,
-                        );
-                    }
-                    let freed_slpt = state.maybe_reclaim_driver_domain(dom_idx);
-                    state.flush_all_iotlb();
-                    if let Some(slpt) = freed_slpt {
-                        memory.free_frame(slpt);
-                    }
-                    return Err(());
-                }
+                Err(())
             }
         }
-
-        state.driver_domains[dom_idx].mapped_pages = state.driver_domains[dom_idx]
-            .mapped_pages
-            .saturating_add(newly_added);
-        state.flush_all_iotlb();
-        Ok(())
     })
 }
 
@@ -949,20 +1013,14 @@ pub(crate) fn unmap_owner_dma_range(memory: &mut Memory, owner: u64, phys_base: 
         };
         let levels = state.levels();
         let root_phys = state.driver_domains[dom_idx].slpt_root_phys;
-
-        let mut removed = 0u64;
-        for idx in 0..pages {
-            if unmap_single_page(memory, hhdm, root_phys, levels, phys_base + idx * PAGE_SIZE) {
-                removed += 1;
-            }
-        }
+        let removed = unmap_range_in_slpt(memory, hhdm, root_phys, levels, phys_base, pages);
         state.driver_domains[dom_idx].mapped_pages = state.driver_domains[dom_idx]
             .mapped_pages
             .saturating_sub(removed);
         let freed_slpt = state.maybe_reclaim_driver_domain(dom_idx);
         state.flush_all_iotlb();
-        if let Some(slpt) = freed_slpt {
-            memory.free_frame(slpt);
+        if let Some((slpt, has_res)) = freed_slpt {
+            free_driver_slpt_root(memory, hhdm, slpt, levels, has_res);
         }
     });
 }
@@ -1000,17 +1058,13 @@ pub(crate) fn unbind_owner_device(
             && state.bus_contexts[bus_idx].devfn_state[devfn] == expected_tag
         {
             let ctx_phys = state.bus_contexts[bus_idx].ctx_phys;
-            write_table_u64(
+            write_ctx_entry(
                 hhdm,
                 ctx_phys,
-                devfn * 2,
-                (state.host_slpt_root_phys & SLPT_ADDR_MASK) | 1,
-            );
-            write_table_u64(
-                hhdm,
-                ctx_phys,
-                devfn * 2 + 1,
-                (DOMAIN_ID << 8) | state.aw_code(),
+                devfn,
+                state.host_slpt_root_phys,
+                DOMAIN_ID,
+                state.aw_code(),
             );
             state.bus_contexts[bus_idx].devfn_state[devfn] = DEVFN_HOST;
             state.driver_domains[dom_idx].bound_devices = state.driver_domains[dom_idx]
@@ -1025,6 +1079,7 @@ pub(crate) fn unbind_owner_device(
             }
         }
 
+        let levels = state.levels();
         let freed_slpt = state.maybe_reclaim_driver_domain(dom_idx);
         if did_unbind {
             state.flush_all_context_and_iotlb();
@@ -1034,8 +1089,8 @@ pub(crate) fn unbind_owner_device(
         if let Some(ctx_phys) = freed_ctx {
             memory.free_frame(ctx_phys);
         }
-        if let Some(slpt_phys) = freed_slpt {
-            memory.free_frame(slpt_phys);
+        if let Some((slpt_phys, has_res)) = freed_slpt {
+            free_driver_slpt_root(memory, hhdm, slpt_phys, levels, has_res);
         }
     });
 }
@@ -1058,8 +1113,8 @@ pub(crate) fn release_owner_domain(memory: &mut Memory, owner: u64) {
             return;
         };
         let expected_tag = (dom_idx as u8) + 1;
-        let host_lo = (state.host_slpt_root_phys & SLPT_ADDR_MASK) | 1;
-        let host_hi = (DOMAIN_ID << 8) | state.aw_code();
+        let host_root = state.host_slpt_root_phys;
+        let aw_code = state.aw_code();
 
         let mut freed_ctxs = [0u64; MAX_PER_BUS_CONTEXTS];
         let mut freed_ctx_count = 0usize;
@@ -1073,8 +1128,7 @@ pub(crate) fn release_owner_domain(memory: &mut Memory, owner: u64) {
             let mut touched = false;
             for devfn in 0..256usize {
                 if state.bus_contexts[bus_idx].devfn_state[devfn] == expected_tag {
-                    write_table_u64(hhdm, ctx_phys, devfn * 2, host_lo);
-                    write_table_u64(hhdm, ctx_phys, devfn * 2 + 1, host_hi);
+                    write_ctx_entry(hhdm, ctx_phys, devfn, host_root, DOMAIN_ID, aw_code);
                     state.bus_contexts[bus_idx].devfn_state[devfn] = DEVFN_HOST;
                     touched = true;
                 }
@@ -1087,22 +1141,17 @@ pub(crate) fn release_owner_domain(memory: &mut Memory, owner: u64) {
             }
         }
 
+        let levels = state.levels();
         let dom = state.driver_domains[dom_idx];
         state.driver_domains[dom_idx] = DriverDomain::empty();
         IOMMU_DRIVER_DOMAINS.fetch_sub(1, Ordering::Relaxed);
-
-        if dom.mapped_pages > 0 {
-            let leftover = free_slpt_children(memory, hhdm, dom.slpt_root_phys, state.levels());
-            if leftover > 0 {
-                IOMMU_MAPPED_PAGES.fetch_sub(leftover, Ordering::Relaxed);
-            }
-        }
 
         state.flush_all_context_and_iotlb();
         for &ctx_phys in &freed_ctxs[..freed_ctx_count] {
             memory.free_frame(ctx_phys);
         }
-        memory.free_frame(dom.slpt_root_phys);
+        let has_children = dom.mapped_pages > 0 || dom.reserved_pages > 0;
+        free_driver_slpt_root(memory, hhdm, dom.slpt_root_phys, levels, has_children);
     });
 }
 
@@ -1159,14 +1208,12 @@ pub(crate) fn assign_device_to_vm_domain(
         }
 
         let ctx_phys = state.bus_contexts[bus_idx].ctx_phys;
-        let ctx_lo = (vm_slpt_phys & SLPT_ADDR_MASK) | 1; // P=1, TT=00 (SLPT translated)
-        let ctx_hi = (hw_domain_id << 8) | aw_code;
-        write_table_u64(hhdm, ctx_phys, devfn * 2, ctx_lo);
-        write_table_u64(hhdm, ctx_phys, devfn * 2 + 1, ctx_hi);
+        write_ctx_entry(hhdm, ctx_phys, devfn, vm_slpt_phys, hw_domain_id, aw_code);
 
+        let levels = state.levels();
         state.flush_all_context_and_iotlb();
-        if let Some(slpt_phys) = freed_driver_slpt {
-            memory.free_frame(slpt_phys);
+        if let Some((slpt_phys, has_res)) = freed_driver_slpt {
+            free_driver_slpt_root(memory, hhdm, slpt_phys, levels, has_res);
         }
         Ok(())
     })
@@ -1192,17 +1239,13 @@ pub(crate) fn detach_device_to_host_domain(memory: &mut Memory, bus: u8, device:
             let prev_tag = state.bus_contexts[bus_idx].devfn_state[devfn];
             if prev_tag != DEVFN_HOST {
                 let ctx_phys = state.bus_contexts[bus_idx].ctx_phys;
-                write_table_u64(
+                write_ctx_entry(
                     hhdm,
                     ctx_phys,
-                    devfn * 2,
-                    (state.host_slpt_root_phys & SLPT_ADDR_MASK) | 1,
-                );
-                write_table_u64(
-                    hhdm,
-                    ctx_phys,
-                    devfn * 2 + 1,
-                    (DOMAIN_ID << 8) | state.aw_code(),
+                    devfn,
+                    state.host_slpt_root_phys,
+                    DOMAIN_ID,
+                    state.aw_code(),
                 );
                 state.bus_contexts[bus_idx].devfn_state[devfn] = DEVFN_HOST;
                 freed_driver_slpt = state.release_devfn_tag(prev_tag);
@@ -1213,14 +1256,82 @@ pub(crate) fn detach_device_to_host_domain(memory: &mut Memory, bus: u8, device:
                 }
             }
         }
+        let levels = state.levels();
         state.flush_all_context_and_iotlb();
         if let Some(ctx_phys) = freed_ctx {
             memory.free_frame(ctx_phys);
         }
-        if let Some(slpt_phys) = freed_driver_slpt {
-            memory.free_frame(slpt_phys);
+        if let Some((slpt_phys, has_res)) = freed_driver_slpt {
+            free_driver_slpt_root(memory, hhdm, slpt_phys, levels, has_res);
         }
     });
+}
+
+fn free_driver_slpt_root(
+    memory: &mut Memory,
+    hhdm: u64,
+    root_phys: u64,
+    levels: u8,
+    free_children: bool,
+) {
+    if free_children {
+        let leftover = free_slpt_children(memory, hhdm, root_phys, levels);
+        if leftover > 0 {
+            IOMMU_MAPPED_PAGES.fetch_sub(leftover, Ordering::Relaxed);
+        }
+    }
+    memory.free_frame(root_phys);
+}
+
+fn map_range_in_slpt(
+    memory: &mut Memory,
+    hhdm: u64,
+    root_phys: u64,
+    levels: u8,
+    phys_base: u64,
+    pages: u64,
+) -> Result<u64, ()> {
+    let (mut mapped, mut newly_added) = (0u64, 0u64);
+    while mapped < pages {
+        match map_single_page(
+            memory,
+            hhdm,
+            root_phys,
+            levels,
+            phys_base + mapped * PAGE_SIZE,
+        ) {
+            Ok(added) => {
+                newly_added += u64::from(added);
+                mapped += 1;
+            }
+            Err(()) => {
+                let _ = unmap_range_in_slpt(memory, hhdm, root_phys, levels, phys_base, mapped);
+                return Err(());
+            }
+        }
+    }
+    Ok(newly_added)
+}
+
+fn unmap_range_in_slpt(
+    memory: &mut Memory,
+    hhdm: u64,
+    root_phys: u64,
+    levels: u8,
+    phys_base: u64,
+    pages: u64,
+) -> u64 {
+    let mut removed = 0u64;
+    for idx in 0..pages {
+        removed += u64::from(unmap_single_page(
+            memory,
+            hhdm,
+            root_phys,
+            levels,
+            phys_base + idx * PAGE_SIZE,
+        ));
+    }
+    removed
 }
 
 fn slpt_index(addr: u64, level: u8) -> usize {

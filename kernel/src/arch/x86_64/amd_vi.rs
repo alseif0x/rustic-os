@@ -15,7 +15,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use rustic_kernel::{
-    acpi::{IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, Ivrs},
+    acpi::{IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, IvmdEntry, Ivrs},
     memory::PAGE_SIZE,
 };
 
@@ -25,6 +25,9 @@ use super::memory::{DmaRegion, Memory};
 const MAX_IVHD_UNITS: usize = 4;
 const MAX_DRIVER_DOMAINS: usize = 16;
 const MAX_VM_DOMAINS: usize = 8;
+const MAX_IVMD_ENTRIES: usize = 16;
+const MAX_IVMD_PAGES: u64 = 4096; // 16 MiB cap per IVMD region
+const MAX_IOVA_4LEVEL: u64 = 1u64 << 48;
 const HOST_DOMAIN_ID: u16 = 1;
 const DRIVER_DOMAIN_BASE: u16 = 2;
 const VM_DOMAIN_OFFSET: u64 = 32;
@@ -163,6 +166,57 @@ impl IvhdState {
 }
 
 #[derive(Clone, Copy)]
+struct IvmdRegion {
+    entry: IvmdEntry,
+    base_page: u64,
+    pages: u64,
+    read: bool,
+    write: bool,
+}
+
+impl IvmdRegion {
+    const EMPTY: Self = Self {
+        entry: IvmdEntry {
+            block_type: 0,
+            flags: 0,
+            device_id: 0,
+            auxiliary_data: 0,
+            start_address: 0,
+            memory_length: 0,
+        },
+        base_page: 0,
+        pages: 0,
+        read: false,
+        write: false,
+    };
+
+    fn from_entry(entry: IvmdEntry) -> Option<Self> {
+        let (base_page, pages) = entry.page_range()?;
+        if pages == 0 || pages > MAX_IVMD_PAGES {
+            return None;
+        }
+        let end = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|bytes| base_page.checked_add(bytes))?;
+        if end > MAX_IOVA_4LEVEL {
+            return None;
+        }
+        let (read, write) = if entry.allow_read() || entry.allow_write() {
+            (entry.allow_read(), entry.allow_write())
+        } else {
+            (true, true)
+        };
+        Some(Self {
+            entry,
+            base_page,
+            pages,
+            read,
+            write,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 struct DriverDomain {
     in_use: bool,
     owner: u64,
@@ -170,6 +224,7 @@ struct DriverDomain {
     pt_root_phys: u64,
     bound_devices: u32,
     mapped_pages: u64,
+    reserved_pages: u64,
 }
 
 impl DriverDomain {
@@ -180,6 +235,7 @@ impl DriverDomain {
         pt_root_phys: 0,
         bound_devices: 0,
         mapped_pages: 0,
+        reserved_pages: 0,
     };
 }
 
@@ -206,6 +262,8 @@ struct AmdViState {
     units: [IvhdState; MAX_IVHD_UNITS],
     active_units: usize,
     host_pt_root_phys: u64,
+    ivmd_regions: [IvmdRegion; MAX_IVMD_ENTRIES],
+    ivmd_count: usize,
     driver_domains: [DriverDomain; MAX_DRIVER_DOMAINS],
     vm_domains: [VmDomain; MAX_VM_DOMAINS],
     devid_tag: [u8; MAX_TRACKED_DEVIDS],
@@ -216,6 +274,8 @@ impl AmdViState {
         units: [IvhdState::EMPTY; MAX_IVHD_UNITS],
         active_units: 0,
         host_pt_root_phys: 0,
+        ivmd_regions: [IvmdRegion::EMPTY; MAX_IVMD_ENTRIES],
+        ivmd_count: 0,
         driver_domains: [DriverDomain::EMPTY; MAX_DRIVER_DOMAINS],
         vm_domains: [VmDomain::EMPTY; MAX_VM_DOMAINS],
         devid_tag: [TAG_HOST; MAX_TRACKED_DEVIDS],
@@ -279,9 +339,13 @@ impl AmdViState {
             .position(|d| d.in_use && d.owner == owner)
     }
 
-    fn get_or_create_driver_domain(&mut self, mem: &mut Memory, owner: u64) -> Result<usize, ()> {
+    fn get_or_create_driver_domain(
+        &mut self,
+        mem: &mut Memory,
+        owner: u64,
+    ) -> Result<(usize, bool), ()> {
         if let Some(idx) = self.find_driver_domain(owner) {
-            return Ok(idx);
+            return Ok((idx, false));
         }
         let idx = self
             .driver_domains
@@ -296,18 +360,20 @@ impl AmdViState {
             pt_root_phys,
             bound_devices: 0,
             mapped_pages: 0,
+            reserved_pages: 0,
         };
         AMD_VI_DRIVER_DOMAINS.fetch_add(1, Ordering::Relaxed);
-        Ok(idx)
+        Ok((idx, true))
     }
 
-    fn maybe_reclaim_driver_domain(&mut self, idx: usize) -> Option<u64> {
+    fn maybe_reclaim_driver_domain(&mut self, idx: usize) -> Option<(u64, bool)> {
         let dom = &mut self.driver_domains[idx];
         if dom.in_use && dom.bound_devices == 0 && dom.mapped_pages == 0 {
             let root = dom.pt_root_phys;
+            let has_reserved = dom.reserved_pages > 0;
             *dom = DriverDomain::EMPTY;
             AMD_VI_DRIVER_DOMAINS.fetch_sub(1, Ordering::Relaxed);
-            Some(root)
+            Some((root, has_reserved))
         } else {
             None
         }
@@ -346,7 +412,7 @@ impl AmdViState {
         Ok(idx)
     }
 
-    fn release_devid_tag(&mut self, prev: u8) -> (Option<u16>, Option<u64>, Option<u64>) {
+    fn release_devid_tag(&mut self, prev: u8) -> (Option<u16>, Option<(u64, bool)>, Option<u64>) {
         if prev >= TAG_VM_BASE {
             let i = usize::from(prev - TAG_VM_BASE);
             if i < MAX_VM_DOMAINS && self.vm_domains[i].in_use {
@@ -407,8 +473,8 @@ impl AmdViState {
 
         self.write_dte_targets(hhdm, devid, new_root, new_dom);
         self.flush_dte_and_domains(hhdm, devid_u16, new_dom, prev_dom);
-        if let Some(root) = freed_drv {
-            mem.free_frame(root);
+        if let Some((root, has_reserved)) = freed_drv {
+            free_driver_pt_root(mem, hhdm, root, has_reserved);
         }
         if let Some(vm_root) = freed_vm {
             let _ = free_io_pt_children(mem, hhdm, vm_root, 4);
@@ -667,10 +733,38 @@ pub(crate) fn initialize(memory: &mut Memory, ivrs: &Ivrs) -> IommuStatus {
         return status();
     }
 
+    let mut ivmd_regions = [IvmdRegion::EMPTY; MAX_IVMD_ENTRIES];
+    let mut ivmd_count = 0usize;
+    for &entry in &ivrs.ivmd_entries {
+        if ivmd_count >= MAX_IVMD_ENTRIES {
+            break;
+        }
+        if let Some(region) = IvmdRegion::from_entry(entry) {
+            ivmd_regions[ivmd_count] = region;
+            ivmd_count += 1;
+        }
+    }
+
     let Ok(host_pt_root) = memory.alloc_zeroed_frame() else {
         return status();
     };
     let hhdm = memory.hhdm();
+
+    // Identity-map all valid Unity/RW IVMD reserved ranges into the host domain
+    // BEFORE enabling CTRL_IOMMU_EN on any IVHD unit so firmware DMA never faults.
+    for region in &ivmd_regions[..ivmd_count] {
+        let _ = map_range_in_root_perms(
+            memory,
+            hhdm,
+            host_pt_root,
+            region.base_page,
+            region.pages,
+            region.read,
+            region.write,
+        );
+    }
+    fence(Ordering::SeqCst);
+
     let mut activated = [IvhdState::EMPTY; MAX_IVHD_UNITS];
     let (mut active_count, mut min_pages) = (0usize, usize::MAX);
     for &(va, seg) in &probed[..probed_len] {
@@ -681,7 +775,7 @@ pub(crate) fn initialize(memory: &mut Memory, ivrs: &Ivrs) -> IommuStatus {
         }
     }
     if active_count == 0 {
-        memory.free_frame(host_pt_root);
+        free_driver_pt_root(memory, hhdm, host_pt_root, ivmd_count > 0);
         return status();
     }
 
@@ -689,6 +783,8 @@ pub(crate) fn initialize(memory: &mut Memory, ivrs: &Ivrs) -> IommuStatus {
         s.units = activated;
         s.active_units = active_count;
         s.host_pt_root_phys = host_pt_root;
+        s.ivmd_regions = ivmd_regions;
+        s.ivmd_count = ivmd_count;
     });
     AMD_VI_DEVTAB_PAGES.store(min_pages as u64, Ordering::Release);
     AMD_VI_ACTIVE_UNITS.store(active_count as u64, Ordering::Release);
@@ -734,11 +830,40 @@ pub(crate) fn bind_owner_device(
         if !s.devid_in_bounds(usize::from(devid)) {
             return Err(());
         }
-        let idx = s.get_or_create_driver_domain(memory, owner)?;
+        let (idx, created) = s.get_or_create_driver_domain(memory, owner)?;
         let (root, dom) = (
             s.driver_domains[idx].pt_root_phys,
             s.driver_domains[idx].domain_id,
         );
+        // Identity-map all matching IVMD regions into this driver's isolated I/O page
+        // table BEFORE rebinding the device's DTE.
+        for i in 0..s.ivmd_count {
+            let region = s.ivmd_regions[i];
+            if !region.entry.applies_to(devid) {
+                continue;
+            }
+            match map_range_in_root_perms(
+                memory,
+                hhdm,
+                root,
+                region.base_page,
+                region.pages,
+                region.read,
+                region.write,
+            ) {
+                Ok(added) => {
+                    s.driver_domains[idx].reserved_pages =
+                        s.driver_domains[idx].reserved_pages.saturating_add(added);
+                }
+                Err(()) => {
+                    if created && let Some((r, has_res)) = s.maybe_reclaim_driver_domain(idx) {
+                        free_driver_pt_root(memory, hhdm, r, has_res);
+                    }
+                    return Err(());
+                }
+            }
+        }
+        fence(Ordering::SeqCst);
         s.rebind_devid(
             memory,
             hhdm,
@@ -762,7 +887,7 @@ pub(crate) fn map_owner_dma_range(
     }
     let hhdm = memory.hhdm();
     with_amd_vi_lock(|s| {
-        let idx = s.get_or_create_driver_domain(memory, owner)?;
+        let (idx, _) = s.get_or_create_driver_domain(memory, owner)?;
         let (root, dom) = (
             s.driver_domains[idx].pt_root_phys,
             s.driver_domains[idx].domain_id,
@@ -777,8 +902,8 @@ pub(crate) fn map_owner_dma_range(
             Err(()) => {
                 let freed = s.maybe_reclaim_driver_domain(idx);
                 s.flush_domain_pages(hhdm, dom);
-                if let Some(root_phys) = freed {
-                    memory.free_frame(root_phys);
+                if let Some((root_phys, has_res)) = freed {
+                    free_driver_pt_root(memory, hhdm, root_phys, has_res);
                 }
                 Err(())
             }
@@ -804,8 +929,8 @@ pub(crate) fn unmap_owner_dma_range(memory: &mut Memory, owner: u64, phys_base: 
             s.driver_domains[idx].mapped_pages.saturating_sub(removed);
         let freed = s.maybe_reclaim_driver_domain(idx);
         s.flush_domain_pages(hhdm, dom);
-        if let Some(root_phys) = freed {
-            memory.free_frame(root_phys);
+        if let Some((root_phys, has_res)) = freed {
+            free_driver_pt_root(memory, hhdm, root_phys, has_res);
         }
     });
 }
@@ -832,9 +957,9 @@ pub(crate) fn unbind_owner_device(
         if s.devid_tag[usize::from(devid)] == TAG_DRIVER_BASE + (idx as u8) {
             let host = s.host_pt_root_phys;
             s.rebind_devid(memory, hhdm, devid, TAG_HOST, host, HOST_DOMAIN_ID);
-        } else if let Some(root) = s.maybe_reclaim_driver_domain(idx) {
+        } else if let Some((root, has_res)) = s.maybe_reclaim_driver_domain(idx) {
             s.flush_domain_pages(hhdm, dom);
-            memory.free_frame(root);
+            free_driver_pt_root(memory, hhdm, root, has_res);
         }
     });
 }
@@ -865,16 +990,11 @@ pub(crate) fn release_owner_domain(memory: &mut Memory, owner: u64) {
                 flushed = true;
             }
         }
-        if dom.mapped_pages > 0 {
-            let leftover = free_io_pt_children(memory, hhdm, dom.pt_root_phys, 4);
-            if leftover > 0 {
-                AMD_VI_MAPPED_PAGES.fetch_sub(leftover, Ordering::Relaxed);
-            }
-            s.flush_domain_pages(hhdm, dom.domain_id);
-        } else if !flushed {
+        if !flushed {
             s.flush_domain_pages(hhdm, dom.domain_id);
         }
-        memory.free_frame(dom.pt_root_phys);
+        let has_children = dom.mapped_pages > 0 || dom.reserved_pages > 0;
+        free_driver_pt_root(memory, hhdm, dom.pt_root_phys, has_children);
     });
 }
 
@@ -920,6 +1040,16 @@ pub(crate) fn detach_device_to_host_domain(memory: &mut Memory, bus: u8, device:
     });
 }
 
+fn free_driver_pt_root(mem: &mut Memory, hhdm: u64, root: u64, free_children: bool) {
+    if free_children {
+        let leftover = free_io_pt_children(mem, hhdm, root, 4);
+        if leftover > 0 {
+            AMD_VI_MAPPED_PAGES.fetch_sub(leftover, Ordering::Relaxed);
+        }
+    }
+    mem.free_frame(root);
+}
+
 fn map_range_in_root(
     mem: &mut Memory,
     hhdm: u64,
@@ -927,9 +1057,21 @@ fn map_range_in_root(
     phys_base: u64,
     pages: u64,
 ) -> Result<u64, ()> {
+    map_range_in_root_perms(mem, hhdm, root, phys_base, pages, true, true)
+}
+
+fn map_range_in_root_perms(
+    mem: &mut Memory,
+    hhdm: u64,
+    root: u64,
+    phys_base: u64,
+    pages: u64,
+    read: bool,
+    write: bool,
+) -> Result<u64, ()> {
     let (mut mapped, mut added) = (0u64, 0u64);
     while mapped < pages {
-        match map_single_page(mem, hhdm, root, phys_base + mapped * PAGE_SIZE) {
+        match map_single_page_perms(mem, hhdm, root, phys_base + mapped * PAGE_SIZE, read, write) {
             Ok(is_new) => {
                 added += u64::from(is_new);
                 mapped += 1;
@@ -956,7 +1098,14 @@ fn unmap_range_in_root(mem: &mut Memory, hhdm: u64, root: u64, phys_base: u64, p
     removed
 }
 
-fn map_single_page(mem: &mut Memory, hhdm: u64, root_phys: u64, addr: u64) -> Result<bool, ()> {
+fn map_single_page_perms(
+    mem: &mut Memory,
+    hhdm: u64,
+    root_phys: u64,
+    addr: u64,
+    read: bool,
+    write: bool,
+) -> Result<bool, ()> {
     let mut created = [(0u64, 0usize, 0u64); 3];
     let mut created_len = 0usize;
     let mut table = root_phys;
@@ -988,13 +1137,16 @@ fn map_single_page(mem: &mut Memory, hhdm: u64, root_phys: u64, addr: u64) -> Re
 
     let leaf_idx = Ivrs::io_pt_index(addr, 1);
     let prev = read_table_u64(hhdm, table, leaf_idx);
+    let already_present = prev & Ivrs::IO_PTE_PR != 0;
+    let eff_read = read || (already_present && (prev & Ivrs::IO_PTE_IR) != 0);
+    let eff_write = write || (already_present && (prev & Ivrs::IO_PTE_IW) != 0);
     write_table_u64(
         hhdm,
         table,
         leaf_idx,
-        Ivrs::encode_io_pte(addr, 0, true, true),
+        Ivrs::encode_io_pte(addr, 0, eff_read, eff_write),
     );
-    if prev & Ivrs::IO_PTE_PR == 0 {
+    if !already_present {
         AMD_VI_MAPPED_PAGES.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     } else {

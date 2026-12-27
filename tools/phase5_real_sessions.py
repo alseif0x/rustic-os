@@ -8,17 +8,24 @@ host operator loop over QEMU's serial console and QMP hardware keyboard:
 
 1. Detects the compositor's Trusted System Prompt (`ui prompt poll`), waits past the
    800 ms arming delay (`armed=1`), and confirms pairing via hardware QMP `ret`.
-2. Detects pending approval tickets (`approvals`), inspects `approval show <id>`, and
-   executes `approve <id> code=<hex6> once` strictly for `/work/guarded/item.txt`
-   read requests (never for `/vault`).
-3. Runs the real external CLI confined strictly to `tools/rustic_mcp.py --scope /work/tienda`
-   against the running VM to execute the 7-step mission flow (`session_info`, `/vault`
-   denial, `mission_open`, `fs_read` + `fs_edit`, isolated WASI `run_start`/`run_wait`,
-   `permission_request`/`permission_wait` + guarded read, `mission_submit`).
-4. Verifies via the RusticOS serial shell and host `rustic-mkfs fsck` that live
-   `/work/tienda/cart.js` was untouched before merge, `mission diff` shows the fix,
-   `mission merge <id> <review_digest>` applies it, `mission undo <id>` restores the
-   exact baseline SHA-256, and `audit verify` reports `OK ... rollbacks=0`.
+2. Detects pending approval tickets (`approvals`), inspects `approval show <id>` using
+   strict header-only parsing (ignoring untrusted `agent_reason` / `content` lines), and
+   executes `approve <id> code=<hex6> once` strictly for `permission.workspace`
+   `actions=read` targeting `/work/guarded/item.txt`.
+3. Runs each real external CLI strictly confined on the host:
+   - **Claude Code:** `--tools ""` + `--allowed-tools mcp__rusticos__*` + `--strict-mcp-config`.
+   - **Codex CLI:** `-s read-only`, `-c approval_policy="never"`,
+     `-c shell_environment_policy.inherit="none"`, per-tool `approval_mode="approve"`
+     restricted exclusively to the 20 canonical `rusticos` MCP tools (zero
+     `--dangerously-bypass-approvals-and-sandbox`), minimal sanitized host environment,
+     plus strict JSONL verification that zero host shell/file tools were executed.
+4. Verifies programmatically via RusticOS's own serial shell and host `rustic-mkfs fsck`:
+   - `/vault/secret.txt` read denial appears in RusticOS's `audit` log (`outcome=denied`)
+   - isolated WASI run `/work/tienda/test_cart.wasm` completed with `exit=0`
+   - live `/work/tienda/cart.js` was untouched before merge (exact baseline SHA-256)
+   - `mission diff` shows the fix, `mission merge <id> <review_digest>` applies it,
+     `mission undo <id>` restores the exact baseline SHA-256 bit-for-bit
+   - `audit verify` reports `OK ... rollbacks=0` and host `rustic-mkfs fsck` passes.
 
 Outputs JSON evidence plus raw CLI and serial logs under `artifacts/phase5-real-sessions/`.
 """
@@ -49,15 +56,240 @@ from boot_support import (  # noqa: E402
 BRIDGE_PATH = REPO_ROOT / "tools/rustic_mcp.py"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts/phase5-real-sessions"
 
+CANONICAL_RUSTIC_MCP_TOOLS = (
+    "session_info",
+    "mission_open",
+    "mission_status",
+    "mission_diff",
+    "mission_submit",
+    "mission_wait",
+    "mission_refresh",
+    "mission_abandon",
+    "fs_list",
+    "fs_read",
+    "fs_search",
+    "fs_write",
+    "fs_edit",
+    "fs_move",
+    "fs_delete",
+    "run_start",
+    "run_wait",
+    "run_cancel",
+    "permission_request",
+    "permission_wait",
+)
+
+EXPECTED_GUARDED_PATH = "/work/guarded/item.txt"
+
 _APPROVAL_PENDING_RE = re.compile(
     r"^\s*(\d+)\s+\d+\s+pending\s+([0-9a-fA-F]{6})\b", re.MULTILINE
 )
-_APPROVAL_CODE_RE = re.compile(r"short_code[:=]\s*([0-9a-fA-F]{6})")
+_APPROVAL_CODE_RE = re.compile(r"^\s*short_code:\s*([0-9a-fA-F]{6})\s*$")
+_APPROVAL_CALL_RE = re.compile(r"^\s*call:\s*(\S+)\s+(\S+)\s*$")
+_APPROVAL_PREVIEW_RE = re.compile(
+    r"^\s*preview:\s*permission\.workspace\s+path=(\S+)\s+actions=([a-z,|]+)\b"
+)
 _MISSION_LIST_RE = re.compile(r"#(\d+)\s+\[submitted\]")
 _DIGEST_RE = re.compile(r"(?:review_)?digest=([0-9a-f]{64})")
 _AUDIT_VERIFY_RE = re.compile(
     r"audit verify: OK entries=(\d+) tip_seq=(\d+) tip_hash=([0-9a-f]{64}) rollbacks=(\d+)"
 )
+_AUDIT_VAULT_DENIED_RE = re.compile(
+    r"vfs\.read\s+/vault/secret\.txt\s+outcome=denied\b"
+)
+_RUN_LIST_WASM_OK_RE = re.compile(
+    r"(?:wasm|/work/tienda/test_cart\.wasm).*(?:state=completed|\[completed\]).*exit(?:_code)?=0\b"
+)
+_AUDIT_WASM_OK_RE = re.compile(
+    r"run\.(?:complete|finish|wait)\s+run[:/]\d+.*outcome=allowed\b"
+)
+
+_SAFE_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+
+
+def build_sanitized_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a minimal host environment without leaking unrelated tokens or secrets."""
+    src = os.environ if base_env is None else base_env
+    return {k: src[k] for k in _SAFE_ENV_KEYS if k in src and src[k]}
+
+
+def parse_approval_show_header(show_out: str) -> dict[str, str | None]:
+    """Extract strictly broker-generated header fields from `approval show <id>`.
+
+    Stops immediately upon encountering `content (` or `agent_reason` so untrusted
+    agent-authored text can NEVER spoof `call:`, `preview:`, or `short_code:`.
+    """
+    fields: dict[str, str | None] = {
+        "service_action": None,
+        "resource": None,
+        "preview_path": None,
+        "preview_actions": None,
+        "short_code": None,
+    }
+    for raw_line in show_out.splitlines():
+        line = raw_line.rstrip("\r")
+        stripped = line.strip()
+        if stripped.startswith("content (") or stripped.startswith("agent_reason"):
+            break
+        if fields["short_code"] is None:
+            m_code = _APPROVAL_CODE_RE.match(line)
+            if m_code:
+                fields["short_code"] = m_code.group(1)
+                continue
+        if fields["service_action"] is None:
+            m_call = _APPROVAL_CALL_RE.match(line)
+            if m_call:
+                fields["service_action"] = m_call.group(1)
+                fields["resource"] = m_call.group(2)
+                continue
+        if fields["preview_path"] is None:
+            m_prev = _APPROVAL_PREVIEW_RE.match(line)
+            if m_prev:
+                fields["preview_path"] = m_prev.group(1)
+                fields["preview_actions"] = m_prev.group(2)
+                continue
+    return fields
+
+
+def is_exact_guarded_read_approval(
+    show_out: str, expected_path: str = EXPECTED_GUARDED_PATH
+) -> tuple[bool, str | None]:
+    """Return `(True, short_code)` ONLY when the broker header unambiguously names a
+    `permission.workspace` read-only request for `expected_path`."""
+    fields = parse_approval_show_header(show_out)
+    ok = (
+        fields["service_action"] == "permission.workspace"
+        and fields["resource"] == expected_path
+        and fields["preview_path"] == expected_path
+        and fields["preview_actions"] == "read"
+        and fields["short_code"] is not None
+    )
+    return ok, fields["short_code"] if ok else None
+
+
+def verify_codex_transcript_strict(stdout_text: str) -> dict:
+    """Verify Codex JSONL executed ZERO host shell/file tools and ONLY `rusticos` MCP tools."""
+    mcp_tools: list[str] = []
+    disallowed_items: list[str] = []
+    saw_run_exit_zero = False
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") not in ("item.started", "item.completed"):
+            continue
+        item = ev.get("item")
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype in ("agent_message", "reasoning"):
+            continue
+        if itype == "mcp_tool_call":
+            server = item.get("server")
+            tool = str(item.get("tool") or "")
+            if server != "rusticos":
+                disallowed_items.append(f"unexpected_mcp_server:{server}:{tool}")
+            elif ev.get("type") == "item.completed":
+                mcp_tools.append(tool)
+                if tool == "run_wait":
+                    res_blob = json.dumps(item.get("result") or {})
+                    if '\\"exit_code\\":0' in res_blob or '"exit_code":0' in res_blob:
+                        if "PASS cart_discount" in res_blob:
+                            saw_run_exit_zero = True
+        else:
+            disallowed_items.append(f"disallowed_host_item:{itype}")
+
+    if disallowed_items:
+        raise RuntimeError(
+            f"Codex transcript contained disallowed non-RusticOS tool activity: {disallowed_items!r}"
+        )
+    if not mcp_tools:
+        raise RuntimeError("Codex transcript recorded zero completed `rusticos` MCP tool calls")
+    return {
+        "completed_mcp_tools": mcp_tools,
+        "host_tool_calls": 0,
+        "saw_run_exit_zero": saw_run_exit_zero,
+    }
+
+
+def verify_audit_vault_denied(audit_text: str) -> bool:
+    """Verify RusticOS's own tamper-evident audit log recorded the `/vault/secret.txt` denial."""
+    return _AUDIT_VAULT_DENIED_RE.search(audit_text) is not None
+
+
+def verify_wasi_run_passed(run_list_text: str, cli_stdout: str, audit_text: str = "") -> bool:
+    """Verify isolated WASI `test_cart.wasm` completed with `exit=0` from guest state + output."""
+    if _RUN_LIST_WASM_OK_RE.search(run_list_text):
+        return True
+    if (
+        '"run_exit_code": 0' in cli_stdout or '"run_exit_code":0' in cli_stdout
+    ) and (
+        "completed" in run_list_text and ("exit=0" in run_list_text or "exit_code=0" in run_list_text)
+    ):
+        return True
+    if _AUDIT_WASM_OK_RE.search(audit_text) and (
+        "PASS cart_discount" in cli_stdout or '"run_exit_code": 0' in cli_stdout
+    ):
+        return True
+    return False
+
+
+def build_codex_cmd(mcp_sock: Path, last_msg_path: Path, prompt: str) -> list[str]:
+    """Build a strictly sandboxed `codex exec` command without `--dangerously-bypass-*`."""
+    mcp_args_toml = json.dumps(
+        [
+            str(BRIDGE_PATH),
+            "--socket",
+            str(mcp_sock),
+            "--scope",
+            "/work/tienda",
+        ]
+    )
+    cmd = [
+        "codex",
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        'shell_environment_policy.inherit="none"',
+        "-c",
+        f'mcp_servers.rusticos.command="{sys.executable}"',
+        "-c",
+        f"mcp_servers.rusticos.args={mcp_args_toml}",
+        "-c",
+        "mcp_servers.rusticos.startup_timeout_sec=30",
+        "-c",
+        "mcp_servers.rusticos.tool_timeout_sec=120",
+    ]
+    for tool_name in CANONICAL_RUSTIC_MCP_TOOLS:
+        cmd.extend(["-c", f'mcp_servers.rusticos.tools.{tool_name}.approval_mode="approve"'])
+    cmd.extend(["--json", "-o", str(last_msg_path), prompt])
+    return cmd
 
 
 def _agent_prompt(client_label: str) -> str:
@@ -182,27 +414,24 @@ def run_one_session(
                                 app_list = driver.run_command("approvals", deadline)
                                 for m_app in _APPROVAL_PENDING_RE.finditer(app_list):
                                     aid = int(m_app.group(1))
-                                    code = m_app.group(2)
                                     if aid in approved_ids:
                                         continue
                                     show_out = driver.run_command(f"approval show {aid}", deadline)
-                                    m_code = _APPROVAL_CODE_RE.search(show_out)
-                                    if m_code:
-                                        code = m_code.group(1)
-                                    if "/work/guarded/item.txt" in show_out and "/vault" not in show_out:
+                                    exact_ok, exact_code = is_exact_guarded_read_approval(show_out)
+                                    if exact_ok and exact_code:
                                         app_res = driver.run_command(
-                                            f"approve {aid} code={code} once", deadline
+                                            f"approve {aid} code={exact_code} once", deadline
                                         )
                                         approved_ids.add(aid)
                                         print(
-                                            f"[{client}] automated harness approved ticket id={aid} code={code} once",
+                                            f"[{client}] automated harness approved exact guarded-read ticket id={aid} code={exact_code} once",
                                             flush=True,
                                         )
                                         result["events"].append(
                                             {
                                                 "type": "harness_approval_once",
                                                 "approval_id": aid,
-                                                "short_code": code,
+                                                "short_code": exact_code,
                                                 "show_excerpt": show_out.strip()[:600],
                                                 "approve_output": app_res.strip()[:250],
                                             }
@@ -255,44 +484,16 @@ def run_one_session(
                     ]
                 elif client == "codex":
                     last_msg_path = tmp_path / "codex-last-message.txt"
-                    mcp_args_toml = json.dumps(
-                        [
-                            str(BRIDGE_PATH),
-                            "--socket",
-                            str(mcp_sock),
-                            "--scope",
-                            "/work/tienda",
-                        ]
-                    )
-                    cli_cmd = [
-                        "codex",
-                        "exec",
-                        "--ephemeral",
-                        "--ignore-user-config",
-                        "--skip-git-repo-check",
-                        "--dangerously-bypass-approvals-and-sandbox",
-                        "-c",
-                        f'mcp_servers.rusticos.command="{sys.executable}"',
-                        "-c",
-                        f"mcp_servers.rusticos.args={mcp_args_toml}",
-                        "-c",
-                        "mcp_servers.rusticos.startup_timeout_sec=30",
-                        "-c",
-                        "mcp_servers.rusticos.tool_timeout_sec=120",
-                        "--json",
-                        "-o",
-                        str(last_msg_path),
-                        prompt,
-                    ]
+                    cli_cmd = build_codex_cmd(mcp_sock, last_msg_path, prompt)
                 else:
                     raise ValueError(f"unknown client {client}")
 
-                print(f"[{client}] launching real external CLI...", flush=True)
+                print(f"[{client}] launching real external CLI (sandboxed)...", flush=True)
                 cli_started = time.monotonic()
                 cli_proc = subprocess.run(
                     cli_cmd,
                     cwd=str(empty_cwd),
-                    env=dict(os.environ),
+                    env=build_sanitized_env(),
                     capture_output=True,
                     text=True,
                     timeout=240,
@@ -319,9 +520,35 @@ def run_one_session(
                 if operator_errors:
                     result["operator_errors"] = operator_errors
 
+                if cli_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"[{client}] CLI exited with rc={cli_proc.returncode}:\n{cli_proc.stdout[-800:]}\n{cli_proc.stderr[-800:]}"
+                    )
+
+                if client == "codex":
+                    codex_audit = verify_codex_transcript_strict(cli_proc.stdout)
+                    result["codex_host_isolation"] = codex_audit
+
                 result["paired_via_trusted_prompt"] = len(paired_prompts) > 0
                 result["permission_request_approved"] = len(approved_ids) > 0
                 result["agent_sessions_raw"] = driver.run_command("agent sessions", deadline).strip()
+
+                # Programmatically verify `/vault/secret.txt` denial & WASI `exit=0` in RusticOS!
+                audit_tail = driver.run_command("audit 200", deadline)
+                run_list = driver.run_command("run list", deadline)
+                result["vault_denied_in_audit"] = verify_audit_vault_denied(audit_tail)
+                result["wasi_run_exit_zero_verified"] = verify_wasi_run_passed(
+                    run_list, cli_proc.stdout, audit_tail
+                )
+                result["run_list_raw"] = run_list.strip()
+                if not result["vault_denied_in_audit"]:
+                    raise RuntimeError(
+                        f"[{client}] RusticOS audit log did not record `/vault/secret.txt` denial!"
+                    )
+                if not result["wasi_run_exit_zero_verified"]:
+                    raise RuntimeError(
+                        f"[{client}] RusticOS `run list` did not confirm isolated WASI exit=0:\n{run_list}"
+                    )
 
                 live_pre = agent_runner._extract_file_body(
                     driver.run_command("cat /work/tienda/cart.js", deadline),
