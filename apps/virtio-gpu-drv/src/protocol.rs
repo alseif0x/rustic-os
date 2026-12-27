@@ -18,6 +18,7 @@ pub const STATUS_FEATURES_OK: u8 = 8;
 pub const STATUS_FAILED: u8 = 128;
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+pub const VIRTIO_F_IOMMU_PLATFORM: u64 = 1 << 33;
 
 /// VirtIO 1.0 PCI Common Configuration register offsets.
 pub const COMMON_DEVICE_FEATURE_SELECT: usize = 0x00;
@@ -198,7 +199,8 @@ pub const fn negotiate_features(dev_lo: u32, dev_hi: u32) -> Result<(u32, u32), 
     }
 }
 
-/// Negotiates VirtIO 1.0 + optional `VIRTIO_GPU_F_VIRGL` (bit 0) 3D capability.
+/// Negotiates VirtIO 1.0 + optional `VIRTIO_F_IOMMU_PLATFORM` (bit 33) and
+/// `VIRTIO_GPU_F_VIRGL` (bit 0) 3D capability.
 pub const fn negotiate_features_with_virgl(
     dev_lo: u32,
     dev_hi: u32,
@@ -207,13 +209,15 @@ pub const fn negotiate_features_with_virgl(
     if dev_hi & v1_hi == 0 {
         return Err(ProtocolError::Invalid);
     }
+    let iommu_hi = (VIRTIO_F_IOMMU_PLATFORM >> 32) as u32;
+    let drv_hi = v1_hi | (dev_hi & iommu_hi);
     let virgl = (dev_lo & crate::virgl::VIRTIO_GPU_F_VIRGL) != 0;
     let drv_lo = if virgl {
         crate::virgl::VIRTIO_GPU_F_VIRGL
     } else {
         0
     };
-    Ok((drv_lo, v1_hi, virgl))
+    Ok((drv_lo, drv_hi, virgl))
 }
 
 /// Validates a requested dynamic display resolution (`640x480`..=`1920x1200`, multiples of 8).
@@ -690,6 +694,11 @@ mod tests {
             Ok((crate::virgl::VIRTIO_GPU_F_VIRGL, 1, true))
         );
         assert_eq!(negotiate_features_with_virgl(0, 1), Ok((0, 1, false)));
+        assert_eq!(negotiate_features_with_virgl(0, 3), Ok((0, 3, false)));
+        assert_eq!(
+            negotiate_features_with_virgl(crate::virgl::VIRTIO_GPU_F_VIRGL, 0xFF),
+            Ok((crate::virgl::VIRTIO_GPU_F_VIRGL, 3, true))
+        );
 
         let sample_rect = Rect {
             x: 10,

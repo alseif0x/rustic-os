@@ -18,6 +18,7 @@ pub const STATUS_FEATURES_OK: u8 = 8;
 pub const STATUS_FAILED: u8 = 128;
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+pub const VIRTIO_F_IOMMU_PLATFORM: u64 = 1 << 33;
 
 /// VirtIO 1.0 PCI Common Configuration register offsets.
 pub const COMMON_DEVICE_FEATURE_SELECT: usize = 0x00;
@@ -365,7 +366,8 @@ pub const fn negotiate_features(_dev_lo: u32, dev_hi: u32) -> Result<(u32, u32),
     if dev_hi & v1_hi == 0 {
         return Err(ProtocolError::Invalid);
     }
-    Ok((0, v1_hi))
+    let iommu_hi = (VIRTIO_F_IOMMU_PLATFORM >> 32) as u32;
+    Ok((0, v1_hi | (dev_hi & iommu_hi)))
 }
 
 pub fn notify_doorbell_offset(
@@ -1073,6 +1075,10 @@ mod tests {
             ),
             Err(ProtocolError::Invalid)
         );
+        assert_eq!(negotiate_features(0, 0), Err(ProtocolError::Invalid));
+        assert_eq!(negotiate_features(0, 1), Ok((0, 1)));
+        assert_eq!(negotiate_features(0, 3), Ok((0, 3)));
+        assert_eq!(negotiate_features(0, 0xFF), Ok((0, 3)));
         let src = [0x00, 0x40, 0x00, 0xC0]; // +16384, -16384
         let mut scaled = [0u8; 8];
         scale_pcm_s16_volume(&src, 50, &mut scaled);

@@ -630,6 +630,73 @@ pub fn verify_sudo_admin(password: &str, rbus: &mut impl ShellRBus) -> Result<St
         .into())
 }
 
+/// Returns `true` when running on a permanently installed root filesystem
+/// (`/etc/sys/installed.txt`), requiring serial console authentication before
+/// exposing the interactive shell prompt.
+pub fn serial_login_required(vfs: &mut impl ShellVfs) -> bool {
+    vfs.available() && vfs.stat("/etc/sys/installed.txt").is_ok()
+}
+
+/// Verifies serial console credentials against `/etc/shadow.cfg` via `session.verify_user`
+/// without unlocking the graphical desktop session or `/vault`.
+pub fn verify_serial_credentials(
+    rbus: &mut impl ShellRBus,
+    username: &str,
+    password: &str,
+) -> Result<(String, String), &'static str> {
+    if !rbus.available() {
+        return Err("rbus_unavailable");
+    }
+    let user = username.trim();
+    if user.is_empty() {
+        return Err("invalid_username");
+    }
+    if password.trim().is_empty() {
+        return Err("empty_password_denied");
+    }
+    let req = CallRequest {
+        service: String::from("session"),
+        action: String::from("verify_user"),
+        resource: String::from("service:session"),
+        args: vec![
+            (String::from("username"), Value::Str(String::from(user))),
+            (String::from("password"), Value::Str(String::from(password))),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = rbus.call(&req).map_err(|e| e.as_str())?;
+    if let Err(err) = resp.status {
+        let detail = match resp.payload.get("error").and_then(Value::as_str) {
+            Some("invalid_username") => "invalid_username",
+            Some("invalid_password") => "invalid_password",
+            Some("empty_password_denied") => "empty_password_denied",
+            Some("shadow_not_configured") => "shadow_not_configured",
+            Some("shadow_corrupt") => "shadow_corrupt",
+            Some("invalid_credentials") => "invalid_credentials",
+            _ => err.as_str(),
+        };
+        return Err(detail);
+    }
+    if resp.payload.get("verified").and_then(Value::as_bool) != Some(true) {
+        return Err("invalid_credentials");
+    }
+    let authed_user = resp
+        .payload
+        .get("user")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(user);
+    let role = resp
+        .payload
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("standard");
+    Ok((String::from(authed_user), String::from(role)))
+}
+
 /// Executes `eject` over `RBus` (`sys.eject_usb`) to flush and safely unmount `/mnt/usb`.
 pub fn cmd_eject(
     args: &[String],
@@ -1080,6 +1147,249 @@ mod tests {
         assert_eq!(
             req.arg("header_format").and_then(Value::as_str),
             Some("Authorization: Bearer <secret>")
+        );
+    }
+
+    #[test]
+    fn serial_login_required_only_when_installed_marker_exists() {
+        use crate::fs_cmds::ExecVmoBundle;
+        use rustic_sdk::vfs::{
+            DiffEntry, DirEntry, FileKind, FsStats, SnapshotInfo, Stat, VfsError,
+        };
+
+        struct MarkerVfs {
+            available: bool,
+            has_installed: bool,
+        }
+        impl ShellVfs for MarkerVfs {
+            fn available(&self) -> bool {
+                self.available
+            }
+            fn read_to_vec(&mut self, _: &str) -> Result<Vec<u8>, VfsError> {
+                Err(VfsError::NotFound)
+            }
+            fn write_all(&mut self, _: &str, _: &[u8], _: bool) -> Result<(), VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
+                if self.available && self.has_installed && path == "/etc/sys/installed.txt" {
+                    Ok(Stat {
+                        ino: 1,
+                        kind: FileKind::File,
+                        size: 12,
+                        blocks: 1,
+                        mode: 0o644,
+                        links: 1,
+                        generation: 1,
+                        created_tick: 0,
+                        modified_tick: 0,
+                    })
+                } else {
+                    Err(VfsError::NotFound)
+                }
+            }
+            fn readdir(&mut self, _: &str) -> Result<Vec<DirEntry>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn mkdir(&mut self, _: &str) -> Result<u64, VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn unlink(&mut self, _: &str) -> Result<(), VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn rmdir(&mut self, _: &str) -> Result<(), VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn rename(&mut self, _: &str, _: &str) -> Result<(), VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn sync_path(&mut self, _: &str) -> Result<(), VfsError> {
+                Ok(())
+            }
+            fn statfs(&mut self, _: &str) -> Result<FsStats, VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn snap_create(&mut self, _: &str, _: &str) -> Result<(u64, u64), VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn snap_list(&mut self, _: &str) -> Result<Vec<SnapshotInfo>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn snap_rollback(&mut self, _: &str, _: &str) -> Result<(), VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn snap_delete(&mut self, _: &str, _: &str) -> Result<(), VfsError> {
+                Err(VfsError::Unsupported)
+            }
+            fn snap_diff(
+                &mut self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<Vec<DiffEntry>, VfsError> {
+                Ok(Vec::new())
+            }
+            fn prepare_exec_vmos(
+                &mut self,
+                _: &str,
+                _: Option<&[u8]>,
+            ) -> Result<ExecVmoBundle, VfsError> {
+                Err(VfsError::Unsupported)
+            }
+        }
+
+        let mut no_vfs = MarkerVfs {
+            available: false,
+            has_installed: true,
+        };
+        assert!(!serial_login_required(&mut no_vfs));
+
+        let mut live_iso = MarkerVfs {
+            available: true,
+            has_installed: false,
+        };
+        assert!(!serial_login_required(&mut live_iso));
+
+        let mut installed = MarkerVfs {
+            available: true,
+            has_installed: true,
+        };
+        assert!(serial_login_required(&mut installed));
+    }
+
+    #[test]
+    fn verify_serial_credentials_calls_verify_user_and_handles_outcomes() {
+        struct MockVerifyBus {
+            available: bool,
+            calls: usize,
+            shadow_corrupt: bool,
+        }
+        impl ShellRBus for MockVerifyBus {
+            fn available(&self) -> bool {
+                self.available
+            }
+            fn mcp_pid(&self) -> u64 {
+                0
+            }
+            fn clock_ticks(&self) -> u64 {
+                10
+            }
+            fn list(&mut self) -> Result<Vec<String>, RBusError> {
+                Ok(Vec::new())
+            }
+            fn describe(&mut self, _: &str) -> Result<ServiceDesc, RBusError> {
+                Err(RBusError::NotFound)
+            }
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                self.calls += 1;
+                assert_eq!(req.service, "session");
+                assert_eq!(req.action, "verify_user");
+                if self.shadow_corrupt {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("shadow_corrupt")),
+                        )]),
+                        audit_seq: 1,
+                    });
+                }
+                let user = req.arg("username").and_then(Value::as_str).unwrap_or("");
+                let pass = req.arg("password").and_then(Value::as_str).unwrap_or("");
+                match (user, pass) {
+                    ("joe", "mi-clave-segura!") => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("verified"), Value::Bool(true)),
+                            (String::from("user"), Value::Str(String::from("joe"))),
+                            (String::from("role"), Value::Str(String::from("admin"))),
+                            (String::from("is_admin"), Value::Bool(true)),
+                        ]),
+                        audit_seq: 2,
+                    }),
+                    ("alice", "AlicePass#1") => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("verified"), Value::Bool(true)),
+                            (String::from("user"), Value::Str(String::from("alice"))),
+                            (String::from("role"), Value::Str(String::from("standard"))),
+                            (String::from("is_admin"), Value::Bool(false)),
+                        ]),
+                        audit_seq: 3,
+                    }),
+                    _ => Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("invalid_credentials")),
+                        )]),
+                        audit_seq: 4,
+                    }),
+                }
+            }
+            fn grant_issue(&mut self, _: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+                Ok(GrantId(1))
+            }
+            fn grant_revoke(&mut self, _: GrantId) -> Result<(), RBusError> {
+                Ok(())
+            }
+            fn revoke_subject(&mut self, _: SubjectId) -> Result<u64, RBusError> {
+                Ok(0)
+            }
+            fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+                Ok(Vec::new())
+            }
+            fn audit_tail(&mut self, _: usize) -> Result<Vec<AuditEntry>, RBusError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut offline = MockVerifyBus {
+            available: false,
+            calls: 0,
+            shadow_corrupt: false,
+        };
+        assert_eq!(
+            verify_serial_credentials(&mut offline, "joe", "mi-clave-segura!"),
+            Err("rbus_unavailable")
+        );
+
+        let mut bus = MockVerifyBus {
+            available: true,
+            calls: 0,
+            shadow_corrupt: false,
+        };
+        assert_eq!(
+            verify_serial_credentials(&mut bus, "   ", "mi-clave-segura!"),
+            Err("invalid_username")
+        );
+        assert_eq!(
+            verify_serial_credentials(&mut bus, "joe", "   "),
+            Err("empty_password_denied")
+        );
+        assert_eq!(bus.calls, 0);
+
+        assert_eq!(
+            verify_serial_credentials(&mut bus, "joe", "bad-serial-pass!"),
+            Err("invalid_credentials")
+        );
+        assert_eq!(
+            verify_serial_credentials(&mut bus, " joe ", "mi-clave-segura!"),
+            Ok((String::from("joe"), String::from("admin")))
+        );
+        assert_eq!(
+            verify_serial_credentials(&mut bus, "alice", "AlicePass#1"),
+            Ok((String::from("alice"), String::from("standard")))
+        );
+
+        bus.shadow_corrupt = true;
+        assert_eq!(
+            verify_serial_credentials(&mut bus, "joe", "mi-clave-segura!"),
+            Err("shadow_corrupt")
         );
     }
 }

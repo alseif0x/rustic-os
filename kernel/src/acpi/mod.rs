@@ -21,8 +21,8 @@ pub use aml::{
     AmlValue, MAX_AML_DEPTH, MAX_AML_STEPS, NoopRegionIo,
 };
 pub use dmar::{
-    DMAR_HEADER_LEN, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRHD_FLAG_INCLUDE_PCI_ALL, DeviceScope, Dmar,
-    DrhdUnit, RmrrEntry, parse_dmar,
+    DMAR_HEADER_LEN, DMAR_SCOPE_PCI_ENDPOINT, DMAR_SCOPE_PCI_SUB_HIERARCHY, DMAR_TYPE_DRHD,
+    DMAR_TYPE_RMRR, DRHD_FLAG_INCLUDE_PCI_ALL, DeviceScope, Dmar, DrhdUnit, RmrrEntry, parse_dmar,
 };
 pub use ec::{
     BST_STATE_CHARGING, BST_STATE_CRITICAL, BST_STATE_DISCHARGING, EC_CMD_READ, EC_CMD_WRITE,
@@ -36,8 +36,9 @@ pub use fadt::{
     parse_dsdt_s5, parse_fadt,
 };
 pub use ivrs::{
-    IVRS_HEADER_LEN, IVRS_TYPE_IVHD_10, IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, IvhdUnit, Ivrs,
-    parse_ivrs,
+    IVMD_FLAG_EXCLUSION_RANGE, IVMD_FLAG_IR, IVMD_FLAG_IW, IVMD_FLAG_UNITY, IVRS_HEADER_LEN,
+    IVRS_TYPE_IVHD_10, IVRS_TYPE_IVHD_11, IVRS_TYPE_IVHD_40, IVRS_TYPE_IVMD_ALL,
+    IVRS_TYPE_IVMD_RANGE, IVRS_TYPE_IVMD_SINGLE, IvhdUnit, IvmdEntry, Ivrs, parse_ivrs,
 };
 pub use madt::{IoApicEntry, IsoEntry, LocalApicEntry, LocalX2ApicEntry, Madt, parse_madt};
 pub use mcfg::{McfgEntry, parse_mcfg};

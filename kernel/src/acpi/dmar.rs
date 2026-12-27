@@ -18,6 +18,12 @@ pub const DMAR_TYPE_RMRR: u16 = 1;
 /// not explicitly claimed by another DRHD unit.
 pub const DRHD_FLAG_INCLUDE_PCI_ALL: u8 = 1 << 0;
 
+/// Intel VT-d Device Scope types for PCI endpoints and PCI-to-PCI bridges (§8.3.1).
+pub const DMAR_SCOPE_PCI_ENDPOINT: u8 = 1;
+pub const DMAR_SCOPE_PCI_SUB_HIERARCHY: u8 = 2;
+
+const RMRR_PAGE_SIZE: u64 = 4096;
+
 /// One PCI device scope entry inside a `DRHD` or `RMRR` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceScope {
@@ -45,11 +51,48 @@ impl DrhdUnit {
 }
 
 /// Reserved Memory Region Reporting structure (`RMRR`, type 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RmrrEntry {
     pub segment: u16,
     pub base_addr: u64,
     pub limit_addr: u64,
+    pub scopes: Vec<DeviceScope>,
+}
+
+impl RmrrEntry {
+    /// Aligns the inclusive `[base_addr, limit_addr]` range to 4 KiB `(base_page, pages)`
+    /// safely without overflow, returning `None` if inverted or overflowing.
+    pub const fn page_range(&self) -> Option<(u64, u64)> {
+        if self.limit_addr < self.base_addr {
+            return None;
+        }
+        let page_mask = RMRR_PAGE_SIZE - 1;
+        let start = self.base_addr & !page_mask;
+        let Some(end) = (self.limit_addr | page_mask).checked_add(1) else {
+            return None;
+        };
+        let pages = (end - start) / RMRR_PAGE_SIZE;
+        if pages == 0 {
+            return None;
+        }
+        Some((start, pages))
+    }
+
+    /// Returns `true` when this RMRR applies to PCIe `(bus, device, function)`:
+    /// either `scopes` is empty (system-wide) or a PCI scope matches `(bus, device, function)`.
+    pub fn applies_to(&self, bus: u8, device: u8, function: u8) -> bool {
+        if self.scopes.is_empty() {
+            return true;
+        }
+        self.scopes.iter().any(|s| {
+            matches!(
+                s.scope_type,
+                DMAR_SCOPE_PCI_ENDPOINT | DMAR_SCOPE_PCI_SUB_HIERARCHY
+            ) && s.start_bus == bus
+                && s.device == device
+                && s.function == function
+        })
+    }
 }
 
 /// Parsed ACPI `DMAR` table.
@@ -151,10 +194,12 @@ pub fn parse_dmar(bytes: &[u8]) -> Result<Dmar, AcpiError> {
                 let limit_addr = u64::from_le_bytes([
                     rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23],
                 ]);
+                let scopes = parse_device_scopes(&rec[24..])?;
                 rmrr_entries.push(RmrrEntry {
                     segment,
                     base_addr,
                     limit_addr,
+                    scopes,
                 });
             }
             _ => {}
@@ -219,8 +264,72 @@ mod tests {
         assert_eq!(parsed.drhd_units[0].scopes[0].device, 0x1f);
         assert_eq!(parsed.rmrr_entries.len(), 1);
         assert_eq!(parsed.rmrr_entries[0].base_addr, 0x0010_0000);
+        assert!(parsed.rmrr_entries[0].scopes.is_empty());
+        assert_eq!(
+            parsed.rmrr_entries[0].page_range(),
+            Some((0x0010_0000, 256))
+        );
+        assert!(parsed.rmrr_entries[0].applies_to(0, 0x14, 0));
 
         table[10] ^= 1;
         assert_eq!(parse_dmar(&table), Err(AcpiError::InvalidChecksum));
+    }
+
+    #[test]
+    fn parses_rmrr_device_scopes_and_validates_page_range() {
+        let mut rec = Vec::new();
+        // RMRR with 2 PCI endpoint device scopes (24 + 8 + 8 = 40 bytes).
+        rec.extend_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+        rec.extend_from_slice(&40u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes()); // segment 0
+        rec.extend_from_slice(&0x0020_0800u64.to_le_bytes()); // unaligned base
+        rec.extend_from_slice(&0x0020_1001u64.to_le_bytes()); // crosses into 2nd page
+        // Scope 1: PCI Endpoint 00:14.0
+        rec.extend_from_slice(&[DMAR_SCOPE_PCI_ENDPOINT, 8, 0, 0, 0, 0, 0x14, 0]);
+        // Scope 2: PCI Sub-hierarchy 00:1c.2
+        rec.extend_from_slice(&[DMAR_SCOPE_PCI_SUB_HIERARCHY, 8, 0, 0, 0, 0, 0x1c, 2]);
+
+        let parsed = parse_dmar(&build_dmar(&rec, 38, 0)).unwrap();
+        assert_eq!(parsed.rmrr_entries.len(), 1);
+        let rmrr = &parsed.rmrr_entries[0];
+        assert_eq!(rmrr.scopes.len(), 2);
+        assert_eq!(rmrr.page_range(), Some((0x0020_0000, 2)));
+        assert!(rmrr.applies_to(0, 0x14, 0));
+        assert!(rmrr.applies_to(0, 0x1c, 2));
+        assert!(!rmrr.applies_to(0, 0x1f, 2));
+        assert!(!rmrr.applies_to(1, 0x14, 0));
+
+        // Inverted and overflowing limits must return None safely.
+        assert_eq!(
+            RmrrEntry {
+                segment: 0,
+                base_addr: 0x3000,
+                limit_addr: 0x2000,
+                scopes: Vec::new(),
+            }
+            .page_range(),
+            None
+        );
+        assert_eq!(
+            RmrrEntry {
+                segment: 0,
+                base_addr: u64::MAX - 0x100,
+                limit_addr: u64::MAX,
+                scopes: Vec::new(),
+            }
+            .page_range(),
+            None
+        );
+
+        // Truncated RMRR scope must fail parsing.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+        bad.extend_from_slice(&28u16.to_le_bytes());
+        bad.extend_from_slice(&[0u8; 24]);
+        assert_eq!(
+            parse_dmar(&build_dmar(&bad, 38, 0)),
+            Err(AcpiError::MalformedRecord)
+        );
     }
 }

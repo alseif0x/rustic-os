@@ -19,8 +19,26 @@ pub const IVRS_TYPE_IVHD_11: u8 = 0x11;
 /// Extended `IVHD` block type with ACPI HID support (40-byte fixed header + entries).
 pub const IVRS_TYPE_IVHD_40: u8 = 0x40;
 
+/// `IVMD` block covering all devices in the system (AMD IOMMU Spec §5.2.2.2).
+pub const IVRS_TYPE_IVMD_ALL: u8 = 0x20;
+/// `IVMD` block covering a single PCI `DeviceID`.
+pub const IVRS_TYPE_IVMD_SINGLE: u8 = 0x21;
+/// `IVMD` block covering an inclusive PCI `DeviceID` range `[device_id..=auxiliary_data]`.
+pub const IVRS_TYPE_IVMD_RANGE: u8 = 0x22;
+
+/// `IVMD` flags bit 0: unity-map the memory range (`GPA == HPA`) into device I/O page tables.
+pub const IVMD_FLAG_UNITY: u8 = 1 << 0;
+/// `IVMD` flags bit 1: grant IOMMU Read (`IR`) permission for the range.
+pub const IVMD_FLAG_IR: u8 = 1 << 1;
+/// `IVMD` flags bit 2: grant IOMMU Write (`IW`) permission for the range.
+pub const IVMD_FLAG_IW: u8 = 1 << 2;
+/// `IVMD` flags bit 3: range specifies an Exclusion Range (not unity-mapped in I/O page tables).
+pub const IVMD_FLAG_EXCLUSION_RANGE: u8 = 1 << 3;
+
 const IVHD_10_MIN_LEN: usize = 24;
 const IVHD_EXT_MIN_LEN: usize = 40;
+const IVMD_MIN_LEN: usize = 32;
+const IVMD_PAGE_SIZE: u64 = 4096;
 
 /// One AMD-Vi I/O Virtualization Hardware Definition (`IVHD`) block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +59,88 @@ pub struct IvhdUnit {
     pub iommu_info: u16,
 }
 
+/// One AMD-Vi I/O Virtualization Memory Definition (`IVMD`) block (`0x20`/`0x21`/`0x22`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IvmdEntry {
+    /// Block type code (`0x20` = all devices, `0x21` = single device, `0x22` = device range).
+    pub block_type: u8,
+    /// `IVMD` flags byte (`Unity`, `IR`, `IW`, `ExclusionRange`).
+    pub flags: u8,
+    /// Target PCI `DeviceID` (`0x21`) or inclusive start `DeviceID` (`0x22`).
+    pub device_id: u16,
+    /// Auxiliary data: inclusive end `DeviceID` for `0x22` device range blocks.
+    pub auxiliary_data: u16,
+    /// Physical start address of the reserved memory region.
+    pub start_address: u64,
+    /// Length in bytes of the reserved memory region.
+    pub memory_length: u64,
+}
+
+impl IvmdEntry {
+    /// Returns `true` when `Unity` (`bit 0`) is set.
+    pub const fn is_unity(&self) -> bool {
+        (self.flags & IVMD_FLAG_UNITY) != 0
+    }
+
+    /// Returns `true` when `IR` (`bit 1`) is set.
+    pub const fn allow_read(&self) -> bool {
+        (self.flags & IVMD_FLAG_IR) != 0
+    }
+
+    /// Returns `true` when `IW` (`bit 2`) is set.
+    pub const fn allow_write(&self) -> bool {
+        (self.flags & IVMD_FLAG_IW) != 0
+    }
+
+    /// Returns `true` when `ExclusionRange` (`bit 3`) is set.
+    pub const fn is_exclusion_range(&self) -> bool {
+        (self.flags & IVMD_FLAG_EXCLUSION_RANGE) != 0
+    }
+
+    /// Returns `true` if this `IVMD` entry applies to PCI `devid` (`bus:dev.fn`).
+    pub const fn applies_to(&self, devid: u16) -> bool {
+        match self.block_type {
+            IVRS_TYPE_IVMD_ALL => true,
+            IVRS_TYPE_IVMD_SINGLE => devid == self.device_id,
+            IVRS_TYPE_IVMD_RANGE => {
+                self.device_id <= self.auxiliary_data
+                    && devid >= self.device_id
+                    && devid <= self.auxiliary_data
+            }
+            _ => false,
+        }
+    }
+
+    /// Aligns `[start_address, start_address + memory_length)` to 4 KiB `(base_page, pages)`
+    /// without arithmetic overflow, skipping zero-length, permissionless, and
+    /// `ExclusionRange`-only blocks.
+    pub const fn page_range(&self) -> Option<(u64, u64)> {
+        if self.memory_length == 0 {
+            return None;
+        }
+        if self.is_exclusion_range() && !self.is_unity() {
+            return None;
+        }
+        if !self.is_unity() && !self.allow_read() && !self.allow_write() {
+            return None;
+        }
+        let page_mask = IVMD_PAGE_SIZE - 1;
+        let start = self.start_address & !page_mask;
+        let Some(end_excl) = self.start_address.checked_add(self.memory_length) else {
+            return None;
+        };
+        let Some(end_rounded) = end_excl.checked_add(page_mask) else {
+            return None;
+        };
+        let end_aligned = end_rounded & !page_mask;
+        let pages = (end_aligned - start) / IVMD_PAGE_SIZE;
+        if pages == 0 {
+            return None;
+        }
+        Some((start, pages))
+    }
+}
+
 /// Parsed ACPI `IVRS` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ivrs {
@@ -48,6 +148,8 @@ pub struct Ivrs {
     pub iv_info: u32,
     /// Discovered AMD-Vi `IVHD` hardware units (`type 0x10`, `0x11`, `0x40`).
     pub ivhd_units: Vec<IvhdUnit>,
+    /// Discovered AMD-Vi `IVMD` reserved memory definitions (`type 0x20`, `0x21`, `0x22`).
+    pub ivmd_entries: Vec<IvmdEntry>,
 }
 
 impl Ivrs {
@@ -226,6 +328,7 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<Ivrs, AcpiError> {
     let iv_info = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
 
     let mut ivhd_units = Vec::new();
+    let mut ivmd_entries = Vec::new();
     let mut offset = IVRS_HEADER_LEN;
     while offset < total_len {
         if offset + 4 > total_len {
@@ -266,6 +369,29 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<Ivrs, AcpiError> {
                     iommu_info,
                 });
             }
+            IVRS_TYPE_IVMD_ALL | IVRS_TYPE_IVMD_SINGLE | IVRS_TYPE_IVMD_RANGE => {
+                if block_len < IVMD_MIN_LEN {
+                    return Err(AcpiError::MalformedRecord);
+                }
+                let device_id = u16::from_le_bytes([block[4], block[5]]);
+                let auxiliary_data = u16::from_le_bytes([block[6], block[7]]);
+                let start_address = u64::from_le_bytes([
+                    block[16], block[17], block[18], block[19], block[20], block[21], block[22],
+                    block[23],
+                ]);
+                let memory_length = u64::from_le_bytes([
+                    block[24], block[25], block[26], block[27], block[28], block[29], block[30],
+                    block[31],
+                ]);
+                ivmd_entries.push(IvmdEntry {
+                    block_type,
+                    flags,
+                    device_id,
+                    auxiliary_data,
+                    start_address,
+                    memory_length,
+                });
+            }
             _ => {}
         }
         offset += block_len;
@@ -274,6 +400,7 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<Ivrs, AcpiError> {
     Ok(Ivrs {
         iv_info,
         ivhd_units,
+        ivmd_entries,
     })
 }
 
@@ -310,6 +437,20 @@ mod tests {
         block
     }
 
+    fn build_ivmd_block(entry: IvmdEntry, total_len: u16) -> Vec<u8> {
+        let mut block = vec![0u8; usize::from(total_len)];
+        block[0] = entry.block_type;
+        block[1] = entry.flags;
+        block[2..4].copy_from_slice(&total_len.to_le_bytes());
+        if block.len() >= 32 {
+            block[4..6].copy_from_slice(&entry.device_id.to_le_bytes());
+            block[6..8].copy_from_slice(&entry.auxiliary_data.to_le_bytes());
+            block[16..24].copy_from_slice(&entry.start_address.to_le_bytes());
+            block[24..32].copy_from_slice(&entry.memory_length.to_le_bytes());
+        }
+        block
+    }
+
     #[test]
     fn parses_single_ivhd_and_iv_info() {
         // PA=48, VA=48, EFRSup=1
@@ -332,10 +473,11 @@ mod tests {
         assert!(parsed.efr_supported());
         assert_eq!(parsed.ivhd_units.len(), 1);
         assert_eq!(parsed.ivhd_units[0], expected);
+        assert!(parsed.ivmd_entries.is_empty());
     }
 
     #[test]
-    fn parses_multi_ivhd_types_and_skips_ivmd_blocks() {
+    fn parses_multi_ivhd_types_and_ivmd_blocks() {
         let mut blocks = Vec::new();
         blocks.extend_from_slice(&build_ivhd_block(
             IvhdUnit {
@@ -349,12 +491,15 @@ mod tests {
             },
             24,
         ));
-        // IVMD block (type 0x20, 32 bytes) must be cleanly skipped.
-        let mut ivmd = vec![0u8; 32];
-        ivmd[0] = 0x20;
-        ivmd[1] = 0x03;
-        ivmd[2..4].copy_from_slice(&32u16.to_le_bytes());
-        blocks.extend_from_slice(&ivmd);
+        let ivmd_all = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_ALL,
+            flags: IVMD_FLAG_UNITY | IVMD_FLAG_IR | IVMD_FLAG_IW,
+            device_id: 0,
+            auxiliary_data: 0,
+            start_address: 0x000E_0000,
+            memory_length: 0x2000,
+        };
+        blocks.extend_from_slice(&build_ivmd_block(ivmd_all, 32));
         blocks.extend_from_slice(&build_ivhd_block(
             IvhdUnit {
                 block_type: IVRS_TYPE_IVHD_11,
@@ -383,6 +528,7 @@ mod tests {
         let table = build_ivrs((48u32 << 15) | (48u32 << 8) | 1, &blocks);
         let parsed = parse_ivrs(&table).unwrap();
         assert_eq!(parsed.ivhd_units.len(), 3);
+        assert_eq!(parsed.ivmd_entries, vec![ivmd_all]);
         assert_eq!(parsed.ivhd_units[0].block_type, IVRS_TYPE_IVHD_10);
         assert_eq!(parsed.ivhd_units[0].base_address, 0xfeb8_0000);
         assert_eq!(parsed.ivhd_units[0].pci_segment, 0);
@@ -489,6 +635,176 @@ mod tests {
         assert_eq!(
             parse_ivrs(&build_ivrs(1, &trailing)),
             Err(AcpiError::MalformedRecord)
+        );
+
+        // Truncated IVMD blocks (length < 32 bytes) must be rejected for all IVMD types.
+        for block_type in [
+            IVRS_TYPE_IVMD_ALL,
+            IVRS_TYPE_IVMD_SINGLE,
+            IVRS_TYPE_IVMD_RANGE,
+        ] {
+            let short_ivmd = build_ivmd_block(
+                IvmdEntry {
+                    block_type,
+                    flags: IVMD_FLAG_UNITY | IVMD_FLAG_IR | IVMD_FLAG_IW,
+                    device_id: 0x00FA,
+                    auxiliary_data: 0x00FF,
+                    start_address: 0x0010_0000,
+                    memory_length: 0x1000,
+                },
+                24,
+            );
+            assert_eq!(
+                parse_ivrs(&build_ivrs(1, &short_ivmd)),
+                Err(AcpiError::MalformedRecord)
+            );
+            let off_by_one = build_ivmd_block(
+                IvmdEntry {
+                    block_type,
+                    flags: IVMD_FLAG_UNITY,
+                    device_id: 0,
+                    auxiliary_data: 0,
+                    start_address: 0,
+                    memory_length: 0,
+                },
+                31,
+            );
+            assert_eq!(
+                parse_ivrs(&build_ivrs(1, &off_by_one)),
+                Err(AcpiError::MalformedRecord)
+            );
+        }
+    }
+
+    #[test]
+    fn parses_ivmd_all_single_range_applies_to_and_page_range() {
+        let all = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_ALL,
+            flags: IVMD_FLAG_UNITY | IVMD_FLAG_IR | IVMD_FLAG_IW,
+            device_id: 0,
+            auxiliary_data: 0,
+            start_address: 0x0010_0000,
+            memory_length: 0x2000,
+        };
+        let single = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_SINGLE,
+            flags: IVMD_FLAG_UNITY | IVMD_FLAG_IR,
+            device_id: Ivrs::devid_of(0x00, 0x14, 0x0),
+            auxiliary_data: 0,
+            start_address: 0x0020_0800, // unaligned start, crosses into second page
+            memory_length: 0x1000,
+        };
+        let range = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_RANGE,
+            flags: IVMD_FLAG_UNITY | IVMD_FLAG_IR | IVMD_FLAG_IW,
+            device_id: Ivrs::devid_of(0x01, 0x00, 0x0),
+            auxiliary_data: Ivrs::devid_of(0x01, 0x02, 0x7),
+            start_address: 0x0030_0FFF, // 2 bytes crossing a 4 KiB page boundary
+            memory_length: 2,
+        };
+        let excl = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_ALL,
+            flags: IVMD_FLAG_EXCLUSION_RANGE | IVMD_FLAG_IR | IVMD_FLAG_IW,
+            device_id: 0,
+            auxiliary_data: 0,
+            start_address: 0x0040_0000,
+            memory_length: 0x4000,
+        };
+
+        let mut blocks = Vec::new();
+        blocks.extend_from_slice(&build_ivmd_block(all, 32));
+        blocks.extend_from_slice(&build_ivmd_block(single, 32));
+        blocks.extend_from_slice(&build_ivmd_block(range, 32));
+        blocks.extend_from_slice(&build_ivmd_block(excl, 32));
+
+        let parsed = parse_ivrs(&build_ivrs(1, &blocks)).unwrap();
+        assert_eq!(parsed.ivmd_entries, vec![all, single, range, excl]);
+
+        // Type 0x20: applies to all PCI DeviceIDs.
+        assert!(all.applies_to(0x0000));
+        assert!(all.applies_to(0x00FA));
+        assert!(all.applies_to(0xFFFF));
+        assert_eq!(all.page_range(), Some((0x0010_0000, 2)));
+        assert!(
+            all.is_unity() && all.allow_read() && all.allow_write() && !all.is_exclusion_range()
+        );
+
+        // Type 0x21: exact single PCI DeviceID match only.
+        let xhci_devid = Ivrs::devid_of(0x00, 0x14, 0x0);
+        assert!(single.applies_to(xhci_devid));
+        assert!(!single.applies_to(xhci_devid - 1));
+        assert!(!single.applies_to(xhci_devid + 1));
+        assert_eq!(single.page_range(), Some((0x0020_0000, 2)));
+        assert!(single.is_unity() && single.allow_read() && !single.allow_write());
+
+        // Type 0x22: inclusive range [device_id..=auxiliary_data].
+        assert!(range.applies_to(Ivrs::devid_of(0x01, 0x00, 0x0)));
+        assert!(range.applies_to(Ivrs::devid_of(0x01, 0x01, 0x3)));
+        assert!(range.applies_to(Ivrs::devid_of(0x01, 0x02, 0x7)));
+        assert!(!range.applies_to(Ivrs::devid_of(0x00, 0x1F, 0x7)));
+        assert!(!range.applies_to(Ivrs::devid_of(0x01, 0x03, 0x0)));
+        assert_eq!(range.page_range(), Some((0x0030_0000, 2)));
+
+        // Inverted range and unknown block type never match.
+        let inverted = IvmdEntry {
+            device_id: 0x0200,
+            auxiliary_data: 0x0100,
+            ..range
+        };
+        assert!(!inverted.applies_to(0x0150));
+        let unknown = IvmdEntry {
+            block_type: 0x23,
+            ..all
+        };
+        assert!(!unknown.applies_to(0x0000));
+
+        // ExclusionRange-only, zero-length, zero-flags, and u64 overflow cases return None.
+        assert!(excl.is_exclusion_range() && !excl.is_unity());
+        assert_eq!(excl.page_range(), None);
+        assert_eq!(
+            IvmdEntry {
+                flags: IVMD_FLAG_EXCLUSION_RANGE,
+                ..all
+            }
+            .page_range(),
+            None
+        );
+        assert_eq!(
+            IvmdEntry {
+                memory_length: 0,
+                ..all
+            }
+            .page_range(),
+            None
+        );
+        assert_eq!(IvmdEntry { flags: 0, ..all }.page_range(), None);
+        assert_eq!(
+            IvmdEntry {
+                start_address: u64::MAX - 0x10,
+                memory_length: 0x100,
+                ..all
+            }
+            .page_range(),
+            None
+        );
+        assert_eq!(
+            IvmdEntry {
+                start_address: u64::MAX - 0x100,
+                memory_length: 0x100,
+                ..all
+            }
+            .page_range(),
+            None
+        );
+        // Single unaligned byte fits in one 4 KiB page.
+        assert_eq!(
+            IvmdEntry {
+                start_address: 0x0050_0FFF,
+                memory_length: 1,
+                ..all
+            }
+            .page_range(),
+            Some((0x0050_0000, 1))
         );
     }
 
@@ -774,5 +1090,77 @@ mod tests {
         assert_eq!(pool.live_frames(), 1);
         assert_eq!(pool.hw_translate(dte, p2), None);
         assert!(pool.table(root).iter().all(|&e| e == 0));
+
+        // 4-level I/O page-table simulation of IVMD pre-enable + per-driver domain mapping
+        // and complete frame reclamation.
+        let ivmd_all = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_ALL,
+            flags: IVMD_FLAG_UNITY | IVMD_FLAG_IR | IVMD_FLAG_IW,
+            device_id: 0,
+            auxiliary_data: 0,
+            start_address: 0x000E_0800,
+            memory_length: 0x1800, // aligns to [0xE0000, 0xE2000) -> 2 pages
+        };
+        let dev_xhci = Ivrs::devid_of(0x00, 0x14, 0x0);
+        let dev_ahci = Ivrs::devid_of(0x00, 0x1F, 0x2);
+        let ivmd_xhci = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_SINGLE,
+            flags: IVMD_FLAG_UNITY | IVMD_FLAG_IR | IVMD_FLAG_IW,
+            device_id: dev_xhci,
+            auxiliary_data: 0,
+            start_address: 0x0050_0000,
+            memory_length: 0x2000, // 2 pages
+        };
+        let ivmd_excl = IvmdEntry {
+            block_type: IVRS_TYPE_IVMD_ALL,
+            flags: IVMD_FLAG_EXCLUSION_RANGE,
+            device_id: 0,
+            auxiliary_data: 0,
+            start_address: 0x0060_0000,
+            memory_length: 0x1000,
+        };
+        let mut raw_blocks = Vec::new();
+        raw_blocks.extend_from_slice(&build_ivmd_block(ivmd_all, 32));
+        raw_blocks.extend_from_slice(&build_ivmd_block(ivmd_xhci, 32));
+        raw_blocks.extend_from_slice(&build_ivmd_block(ivmd_excl, 32));
+        let ivrs = parse_ivrs(&build_ivrs(1, &raw_blocks)).unwrap();
+
+        let drv_root = pool.alloc();
+        let drv_dte = Ivrs::encode_dte(drv_root, 3);
+        let mut mapped_iova = Vec::new();
+        for entry in &ivrs.ivmd_entries {
+            if !entry.applies_to(dev_xhci) {
+                continue;
+            }
+            if let Some((base, pages)) = entry.page_range() {
+                for p in 0..pages {
+                    let addr = base + p * IVMD_PAGE_SIZE;
+                    assert!(pool.map(drv_root, addr, addr));
+                    mapped_iova.push(addr);
+                }
+            }
+        }
+        assert_eq!(mapped_iova.len(), 4);
+        // xHCI device sees BOTH ivmd_all and ivmd_xhci identity-mapped, but NOT ExclusionRange.
+        assert_eq!(
+            pool.hw_translate(drv_dte, 0x000E_0123),
+            Some((0x000E_0123, true, true))
+        );
+        assert_eq!(
+            pool.hw_translate(drv_dte, 0x0050_1456),
+            Some((0x0050_1456, true, true))
+        );
+        assert_eq!(pool.hw_translate(drv_dte, 0x0060_0000), None);
+        // AHCI device does NOT match ivmd_xhci.
+        assert!(!ivmd_xhci.applies_to(dev_ahci));
+        assert!(ivmd_all.applies_to(dev_ahci));
+
+        // Release driver domain: unmapping all mapped IVMD pages + freeing drv_root leaks 0 frames.
+        for addr in mapped_iova {
+            assert!(pool.unmap(drv_root, addr));
+        }
+        assert!(pool.table(drv_root).iter().all(|&e| e == 0));
+        pool.free(drv_root);
+        assert_eq!(pool.live_frames(), 1);
     }
 }

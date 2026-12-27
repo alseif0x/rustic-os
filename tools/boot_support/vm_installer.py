@@ -15,6 +15,36 @@ ROOT = environment.ROOT
 DEFAULT_DISK_MIB = 256
 DEFAULT_VM_MEMORY_MIB = 512
 SHELL_PROMPT = shell_runner.SHELL_PROMPT
+SERIAL_LOGIN_PROMPT = "RusticOS login: "
+SERIAL_PASSWORD_PROMPT = "Password: "
+
+
+def _authenticate_serial_console(shell, username, password, deadline):
+    """Verify installed-system serial login rejects bad passwords, suppresses echo, and unlocks shell."""
+    pre_login = shell.wait_for(SERIAL_LOGIN_PROMPT, deadline)
+    if SHELL_PROMPT in pre_login:
+        raise RuntimeError(f"shell prompt appeared before serial login gate:\n{pre_login}")
+
+    bad_password = "bad-serial-pass!"
+    shell.send_paced((username + "\n").encode("utf-8"), deadline)
+    shell.wait_for(SERIAL_PASSWORD_PROMPT, deadline)
+    shell.send_paced((bad_password + "\n").encode("utf-8"), deadline)
+    reject_segment = shell.wait_for(SERIAL_LOGIN_PROMPT, deadline)
+    if "Login incorrect" not in reject_segment:
+        raise RuntimeError(
+            f"expected 'Login incorrect' after wrong serial password:\n{reject_segment}"
+        )
+    if bad_password in reject_segment:
+        raise RuntimeError(f"wrong serial password leaked in serial echo:\n{reject_segment}")
+
+    shell.send_paced((username + "\n").encode("utf-8"), deadline)
+    shell.wait_for(SERIAL_PASSWORD_PROMPT, deadline)
+    shell.send_paced((password + "\n").encode("utf-8"), deadline)
+    authed_segment = shell.wait_for(SHELL_PROMPT, deadline)
+    if f"Authenticated as {username} (" not in authed_segment:
+        raise RuntimeError(f"expected serial login confirmation banner:\n{authed_segment}")
+    if password in authed_segment:
+        raise RuntimeError(f"serial password leaked in serial echo:\n{authed_segment}")
 
 
 def target_disk_qemu_args(disk_path, bus="ahci", *, bootindex=2, index=0):
@@ -263,7 +293,7 @@ def verify_installed_disk_boot(
         shell = rbus_runner.SerialShellDriver(proc.stdin, proc.stdout.fileno())
         deadline = time.monotonic() + timeout
         try:
-            shell.wait_for(SHELL_PROMPT, deadline)
+            _authenticate_serial_console(shell, "user", "RusticInstallPass2026!", deadline)
             installed = shell.run_command("cat /etc/sys/installed.txt", deadline)
             if "installed=1" not in installed:
                 raise RuntimeError(f"missing installed marker after disk boot:\n{installed}")
@@ -562,7 +592,13 @@ def verify_graphical_wizard_install(
         shell2 = rbus_runner.SerialShellDriver(proc2.stdin, proc2.stdout.fileno())
         deadline2 = time.monotonic() + 75.0
         try:
-            shell2.wait_for(SHELL_PROMPT, deadline2)
+            _authenticate_serial_console(shell2, "joe", "mi-clave-segura!", deadline2)
+            # Verify serial login did NOT unlock the graphical desktop session or /vault!
+            pre_gui_sess = shell2.run_command("session status", deadline2)
+            if "locked=1" not in pre_gui_sess or "vault_unlocked=0" not in pre_gui_sess:
+                raise RuntimeError(
+                    f"serial login must keep graphical session and /vault locked until login-gui completes:\n{pre_gui_sess}"
+                )
             host_out = shell2.run_command("hostname", deadline2)
             if "mi-rustic" not in host_out:
                 raise RuntimeError(f"hostname mismatch:\n{host_out}")

@@ -109,9 +109,12 @@ class HardwareEvidenceTests(unittest.TestCase):
             self.assertIn("qemu-xhci,id=xhci0,p2=8,p3=8", intel_args)
             self.assertIn("usb-net,bus=xhci0.0,netdev=hw_usbnet,mac=52:54:00:77:88:99", intel_args)
             self.assertIn("usb-storage,bus=xhci0.0,drive=usbstick", intel_args)
-            self.assertIn("virtio-gpu-pci,disable-legacy=on,disable-modern=off", intel_args)
             self.assertIn(
-                "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off",
+                "virtio-gpu-pci,disable-legacy=on,disable-modern=off,iommu_platform=on",
+                intel_args,
+            )
+            self.assertIn(
+                "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off,iommu_platform=on",
                 intel_args,
             )
             self.assertIn("intel-hda", intel_args)
@@ -122,6 +125,14 @@ class HardwareEvidenceTests(unittest.TestCase):
             self.assertNotIn("intel-iommu,intremap=off,aw-bits=39", amd_args)
             self.assertIn("e1000e,netdev=hw_net0,mac=52:54:00:11:22:33", amd_args)
             self.assertIn("qemu-xhci,id=xhci0,p2=8,p3=8", amd_args)
+            self.assertIn(
+                "virtio-gpu-pci,disable-legacy=on,disable-modern=off,iommu_platform=on",
+                amd_args,
+            )
+            self.assertIn(
+                "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off,iommu_platform=on",
+                amd_args,
+            )
 
             with self.assertRaises(ValueError):
                 hardware_device_args(disk, usb, iommu="unknown")

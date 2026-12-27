@@ -613,7 +613,7 @@ fn record_is_secret_bearing(rec: &ApprovalRecord) -> bool {
     if rec.exact.service == "session"
         && matches!(
             rec.exact.action.as_str(),
-            "login" | "unlock" | "set_password" | "create_user" | "verify_admin"
+            "login" | "unlock" | "set_password" | "create_user" | "verify_admin" | "verify_user"
         )
     {
         return true;

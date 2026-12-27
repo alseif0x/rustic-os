@@ -56,14 +56,14 @@ def hardware_device_args(sata_path, usb_path=None, iommu="intel"):
         "user,id=hw_usbnet",
         "-device",
         "usb-net,bus=xhci0.0,netdev=hw_usbnet,mac=52:54:00:77:88:99",
-        # Modern VirtIO 1.0 2D GPU scanout device
+        # Modern VirtIO 1.0 2D GPU scanout device (DMA routed through hardware IOMMU)
         "-device",
-        "virtio-gpu-pci,disable-legacy=on,disable-modern=off",
-        # Modern VirtIO 1.0 Sound PCM device + Intel HDA Audio Controller (deterministic headless audiodev)
+        "virtio-gpu-pci,disable-legacy=on,disable-modern=off,iommu_platform=on",
+        # Modern VirtIO 1.0 Sound PCM device (DMA routed through hardware IOMMU) + Intel HDA Audio Controller
         "-audiodev",
         "none,id=snd0",
         "-device",
-        "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off",
+        "virtio-sound-pci,audiodev=snd0,streams=2,disable-legacy=on,disable-modern=off,iommu_platform=on",
         "-device",
         "intel-hda",
         "-device",
