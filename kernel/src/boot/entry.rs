@@ -11,6 +11,22 @@ use rustic_kernel::{acpi, boot::BootMode};
 mod adapter;
 
 pub(crate) fn run() -> ! {
+    if let Some(early_fb) = adapter::framebuffer_early() {
+        let _ = crate::drivers::fb_console::init_early(
+            early_fb.virt_base,
+            early_fb.desc.width,
+            early_fb.desc.height,
+            early_fb.desc.pitch,
+            u16::from(early_fb.desc.bpp),
+            early_fb.desc.red_shift < early_fb.desc.blue_shift,
+        );
+    }
+    let uart_present = Serial::init();
+    crate::drivers::fb_console::log_line(if uart_present {
+        "[boot] 1/7 Early UEFI GOP console & COM1 UART ready"
+    } else {
+        "[boot] 1/7 Early UEFI GOP console ready (no COM1 UART)"
+    });
     {
         let Some(mut serial) = Serial::take() else {
             arch::test_exit(0x12)
@@ -22,6 +38,7 @@ pub(crate) fn run() -> ! {
         );
         serial.flush();
     }
+    crate::drivers::fb_console::log_line("[boot] 2/7 Inspecting Limine memory map & cmdline...");
     let (summary, mode) = match adapter::inspect() {
         Ok(info) => info,
         Err(reason) => diagnostic::fatal(reason),
@@ -37,10 +54,14 @@ pub(crate) fn run() -> ! {
         );
         serial.flush();
     }
+    crate::drivers::fb_console::log_line("[boot] 3/7 Initializing GDT, IDT, interrupts & RTC...");
     let Some(mut interrupts) = arch::interrupts::initialize() else {
         diagnostic::fatal("interrupts_already_initialized")
     };
     let _ = arch::rtc::initialize();
+    crate::drivers::fb_console::log_line(
+        "[boot] 4/7 Initializing physical memory & page tables...",
+    );
     let layout = adapter::memory_layout().unwrap_or_else(|reason| diagnostic::fatal(reason));
     let mut memory = arch::memory::Memory::initialize(layout, adapter::memory_regions())
         .unwrap_or_else(|error| panic!("memory initialization: {error:?}"));
@@ -63,21 +84,26 @@ pub(crate) fn run() -> ! {
             // `memory.verify()`'s 2 MiB bootstrap heap capacity assertion intact.
             const INTERACTIVE_KHEAP_GROW_PAGES: usize = 1024;
             let _ = memory.grow_kernel_heap(INTERACTIVE_KHEAP_GROW_PAGES);
-            crate::drivers::fb_console::log_line("[boot] Parsing ACPI tables & PCIe ECAM...");
+            crate::drivers::fb_console::log_line("[boot] 5/7 Parsing ACPI tables & PCIe ECAM...");
             let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
             if let Some(ref madt) = madt {
+                crate::drivers::fb_console::log_line(
+                    "[boot] 6/7 Initializing APIC, 100 Hz BSP timer & SMP...",
+                );
                 let _ = arch::apic::initialize(&mut memory, madt);
                 let _ = arch::rtc::initialize();
                 if let Some(mp) = adapter::mp_response() {
                     let _ = arch::smp::bring_up(memory.kernel_root(), mp);
-                    crate::drivers::fb_console::log_line(
-                        "[boot] APIC & SMP application processors online",
-                    );
+                    crate::drivers::fb_console::log_line(if arch::apic::is_x2apic() {
+                        "[boot] 6/7 APIC (x2APIC) & SMP application processors online"
+                    } else {
+                        "[boot] 6/7 APIC (xAPIC) & SMP application processors online"
+                    });
                 }
             }
             let live_rootfs = adapter::live_rootfs(layout.hhdm);
             crate::drivers::fb_console::log_line(
-                "[boot] Starting Ring-3 Supervisor & isolated drivers...",
+                "[boot] 7/7 Starting Ring-3 Supervisor & isolated drivers...",
             );
             crate::process::shell(&mut memory, &mut interrupts, mcfg_entries, fb, live_rootfs)
         }

@@ -26,7 +26,7 @@ pub(in super::super) fn dispatch(
     let result = match number {
         abi::MAP => map(process, owner, vmos, memory, first, second, third),
         abi::UNMAP => unmap(process, memory, first, second, third),
-        abi::QUERY => query(process, first),
+        abi::QUERY => query(process, memory, first),
         abi::PROTECT => protect(process, memory, first, second, third),
         _ => Err(Error::Invalid),
     };
@@ -55,7 +55,9 @@ fn map(
     if !abi::flags_valid(flags) {
         return Err(Error::Invalid);
     }
-    let quotas = MemoryQuotas::for_ram_bytes(memory.usable_bytes());
+    let usable_bytes = memory.usable_bytes();
+    let quotas = MemoryQuotas::for_ram_bytes(usable_bytes);
+    let heap_page_limit = heap::process_pages_for_ram(usable_bytes);
     let combined = process
         .heap
         .used()
@@ -66,7 +68,10 @@ fn map(
         return Err(Error::Full);
     }
     let requested = (address != 0).then_some(address);
-    let base = process.heap.reserve(requested, pages).map_err(classify)?;
+    let base = process
+        .heap
+        .reserve_with_limit(requested, pages, heap_page_limit)
+        .map_err(classify)?;
     match memory.map_user_pages(&mut process.space, base, pages, flags & abi::WRITE != 0) {
         Ok(()) => Ok(base),
         Err(_) => {
@@ -135,7 +140,8 @@ fn protect(
         }
     }
 
-    if pages > heap::PROCESS_PAGES {
+    let heap_page_limit = heap::process_pages_for_ram(memory.usable_bytes());
+    if pages > heap_page_limit {
         return Err(Error::Size);
     }
     if address < heap::WINDOW_BASE || end > heap::WINDOW_END {
@@ -153,10 +159,10 @@ fn protect(
 }
 
 /// Window and limits are policy the guest reads instead of assuming.
-fn query(process: &Process, selector: u64) -> Result<u64, Error> {
+fn query(process: &Process, memory: &Memory, selector: u64) -> Result<u64, Error> {
     match selector {
         abi::MAPPED_PAGES => Ok(process.heap.used()),
-        abi::PAGE_LIMIT => Ok(heap::PROCESS_PAGES),
+        abi::PAGE_LIMIT => Ok(heap::process_pages_for_ram(memory.usable_bytes())),
         abi::WINDOW_BASE => Ok(heap::WINDOW_BASE),
         abi::WINDOW_PAGES => Ok(heap::WINDOW_PAGES),
         _ => Err(Error::Invalid),

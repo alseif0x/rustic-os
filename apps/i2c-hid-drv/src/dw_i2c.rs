@@ -28,6 +28,7 @@ pub const IC_COMP_TYPE: usize = 0xFC;
 
 /// Intel LPSS PCIe private register offsets inside BAR0 (above 0x200).
 pub const LPSS_PRIV_CLOCK_PARAMS: usize = 0x200;
+pub const LPSS_CLOCK_EN: u32 = 1 << 0;
 pub const LPSS_PRIV_RESETS: usize = 0x204;
 pub const LPSS_RESETS_FUNC: u32 = 0x0000_0003;
 pub const LPSS_RESETS_IDMA: u32 = 0x0000_0004;
@@ -101,9 +102,14 @@ pub const fn is_supported_i2c_pci(vendor_id: u16, device_id: u16) -> bool {
                 | 0x43E8..=0x43EB
                 | 0x51E8..=0x51EB
                 | 0x51C5..=0x51C6
+                | 0x51D8..=0x51D9
                 | 0x54E8..=0x54EB
+                | 0x54C5..=0x54C6
                 | 0x7AE8..=0x7AEB
+                | 0x7A4C..=0x7A4F
+                | 0x7A7C..=0x7A7D
                 | 0x7E78..=0x7E7B
+                | 0x7E50..=0x7E51
         ),
         // AMD FCH / Ryzen DesignWare I2C PCIe devices
         0x1022 => matches!(device_id, 0x790B | 0x15E6 | 0x164B),
@@ -123,7 +129,7 @@ impl<M: I2cMmio> DwI2cController<M> {
         if mmio.len() < 0x100 {
             return Err(I2cError::NotFound);
         }
-        // Release Intel LPSS private function reset before touching DW registers.
+        // Release Intel LPSS private function reset and ungate LPSS clock before touching DW registers.
         if is_intel_lpss && mmio.len() >= LPSS_PRIV_RESETS + 4 {
             let cur_rst = mmio.read32(LPSS_PRIV_RESETS)?;
             if (cur_rst & LPSS_RESETS_FUNC) != LPSS_RESETS_FUNC {
@@ -131,6 +137,10 @@ impl<M: I2cMmio> DwI2cController<M> {
                     LPSS_PRIV_RESETS,
                     cur_rst | LPSS_RESETS_FUNC | LPSS_RESETS_IDMA,
                 )?;
+            }
+            let clk = mmio.read32(LPSS_PRIV_CLOCK_PARAMS)?;
+            if (clk & LPSS_CLOCK_EN) == 0 {
+                mmio.write32(LPSS_PRIV_CLOCK_PARAMS, clk | LPSS_CLOCK_EN)?;
             }
         }
 
@@ -278,6 +288,7 @@ mod tests {
         len: usize,
         enabled: RefCell<u32>,
         tar: RefCell<u32>,
+        clock_params: RefCell<u32>,
         resets: RefCell<u32>,
         writes: RefCell<Vec<u32>>,
         rx_fifo: RefCell<VecDeque<u8>>,
@@ -291,6 +302,7 @@ mod tests {
                 len: 0x300,
                 enabled: RefCell::new(0),
                 tar: RefCell::new(0),
+                clock_params: RefCell::new(0),
                 resets: RefCell::new(0),
                 writes: RefCell::new(Vec::new()),
                 rx_fifo: RefCell::new(rx_bytes.iter().copied().collect()),
@@ -308,6 +320,7 @@ mod tests {
         fn read32(&self, offset: usize) -> Result<u32, I2cError> {
             match offset {
                 IC_COMP_TYPE => Ok(DW_IC_COMP_TYPE_VALUE),
+                LPSS_PRIV_CLOCK_PARAMS => Ok(*self.clock_params.borrow()),
                 LPSS_PRIV_RESETS => Ok(*self.resets.borrow()),
                 IC_ENABLE_STATUS => Ok(*self.enabled.borrow()),
                 IC_RAW_INTR_STAT => Ok(*self.raw_intr.borrow()),
@@ -332,6 +345,7 @@ mod tests {
 
         fn write32(&self, offset: usize, value: u32) -> Result<(), I2cError> {
             match offset {
+                LPSS_PRIV_CLOCK_PARAMS => *self.clock_params.borrow_mut() = value,
                 LPSS_PRIV_RESETS => *self.resets.borrow_mut() = value,
                 IC_ENABLE => *self.enabled.borrow_mut() = value & 1,
                 IC_TAR => *self.tar.borrow_mut() = value,
@@ -359,6 +373,7 @@ mod tests {
             *ctrl.mmio.resets.borrow(),
             LPSS_RESETS_FUNC | LPSS_RESETS_IDMA
         );
+        assert_eq!(*ctrl.mmio.clock_params.borrow(), LPSS_CLOCK_EN);
 
         let mut rx = [0u8; 4];
         ctrl.transfer(0x2C, &[0x01, 0x00], &mut rx).unwrap();
@@ -368,6 +383,32 @@ mod tests {
         assert_eq!(cmds[1], 0x00);
         assert_eq!(cmds[2], IC_DATA_CMD_READ | IC_DATA_CMD_RESTART);
         assert_eq!(cmds[5], IC_DATA_CMD_READ | IC_DATA_CMD_STOP);
+    }
+
+    #[test]
+    fn dw_i2c_matches_alder_raptor_meteor_lake_ids_and_enables_lpss_clock_gate() {
+        // Intel Alder Lake-P I2C6/7 (e.g. ASUS Zenbook UX3402Z), Alder Lake-N, Raptor Lake-S/HX, Meteor Lake.
+        for dev_id in [
+            0x51D8, 0x51D9, 0x54C5, 0x54C6, 0x7A4C, 0x7A4D, 0x7A4E, 0x7A4F, 0x7A7C, 0x7A7D, 0x7E50,
+            0x7E51,
+        ] {
+            assert!(
+                is_supported_i2c_pci(0x8086, dev_id),
+                "expected Intel I2C device {dev_id:#06x} to match"
+            );
+        }
+        for dev_id in [0x51D7, 0x51DA, 0x54C4, 0x54C7, 0x7A4B, 0x7A7E, 0x7E52] {
+            assert!(
+                !is_supported_i2c_pci(0x8086, dev_id),
+                "unexpected match for {dev_id:#06x}"
+            );
+        }
+
+        // Firmware left M/N clock dividers programmed but bit 0 clock gate disabled.
+        let mock = MockDwMmio::new(&[]);
+        *mock.clock_params.borrow_mut() = 0x0002_0004;
+        let ctrl = DwI2cController::init(mock, true).unwrap();
+        assert_eq!(*ctrl.mmio.clock_params.borrow(), 0x0002_0005);
     }
 
     #[test]

@@ -256,6 +256,82 @@ class SecureBootTests(unittest.TestCase):
             self.assertTrue(report["failed_reseal_preserved_esp"], report)
             self.assertTrue(report["ok"], report)
 
+    def test_append_sbat_pe32plus_and_shim_mok_iso_sealing(self):
+        import struct
+        import boot
+
+        parser = boot.build_parser()
+        parsed = parser.parse_args(
+            ["iso", "--secure-boot-keys", "/tmp/sb-keys", "--shim-dir", "/tmp/shim"]
+        )
+        self.assertEqual(parsed.secure_boot_keys, "/tmp/sb-keys")
+        self.assertEqual(parsed.shim_dir, "/tmp/shim")
+
+        limine_tar = ROOT / ".cache/limine-12.8.0-binary.tar.gz"
+        if not limine_tar.is_file():
+            self.skipTest("Limine tarball absent")
+        with tarfile.open(limine_tar, "r:gz") as tar:
+            member = next(m for m in tar.getmembers() if m.name.endswith("/BOOTX64.EFI"))
+            raw_efi = tar.extractfile(member).read()
+
+        patched = secure_boot.append_sbat_pe32plus(raw_efi)
+        self.assertGreater(len(patched), len(raw_efi))
+        self.assertIn(b"limine,1,Limine", patched)
+        # Idempotent if `.sbat` section already exists.
+        self.assertEqual(secure_boot.append_sbat_pe32plus(patched), patched)
+
+        # Verify PE32+ SizeOfImage increased cleanly past original SizeOfImage.
+        pe_off = struct.unpack_from("<I", raw_efi, 0x3C)[0]
+        orig_sz = struct.unpack_from("<I", raw_efi, pe_off + 24 + 56)[0]
+        new_sz = struct.unpack_from("<I", patched, pe_off + 24 + 56)[0]
+        self.assertGreater(new_sz, orig_sz)
+
+        # Reject invalid non-PE inputs cleanly.
+        with self.assertRaises(ValueError):
+            secure_boot.append_sbat_pe32plus(b"not-a-pe-file")
+
+        required_tools = ("openssl", "sbsign", "sbverify", "sbattach", "mformat", "mmd", "mcopy")
+        if any(not shutil.which(t) for t in required_tools):
+            self.skipTest("openssl/sbsigntool/mtools not installed")
+
+        with tempfile.TemporaryDirectory(prefix="rustic-shim-mok-test-") as tmp:
+            root = Path(tmp)
+            keys = root / "keys"
+            secure_boot.generate_secure_boot_keys(keys, cn_prefix="RusticOS Test MOK")
+            shim_dir = root / "shim"
+            shim_dir.mkdir()
+            (shim_dir / "shimx64.efi.signed").write_bytes(b"FAKE_MS_SIGNED_SHIM")
+            (shim_dir / "mmx64.efi").write_bytes(b"FAKE_MOK_MANAGER")
+
+            iso_root = root / "iso_root"
+            for sub in ("EFI/BOOT", "boot/limine", "live"):
+                (iso_root / sub).mkdir(parents=True)
+            (iso_root / "EFI/BOOT/BOOTX64.EFI").write_bytes(raw_efi)
+            (iso_root / "boot/kernel.elf").write_bytes(b"\x7fELF" + b"\x00" * 4096)
+            (iso_root / "live/rootfs.rfs").write_bytes(b"RUSTICFS" + b"\x00" * 4096)
+            conf = (
+                "timeout: 1\nserial: yes\n\n/RusticOS Live\n"
+                "    protocol: limine\n"
+                "    path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/live/rootfs.rfs\n"
+            )
+            (iso_root / "limine.conf").write_text(conf, encoding="utf-8")
+            (iso_root / "boot/limine/limine.conf").write_text(conf, encoding="utf-8")
+
+            meta = secure_boot.seal_iso_with_shim_mok(iso_root, keys, shim_dir=shim_dir)
+            self.assertEqual(meta["mode"], "shim-mok")
+            self.assertEqual((iso_root / "EFI/BOOT/BOOTX64.EFI").read_bytes(), b"FAKE_MS_SIGNED_SHIM")
+            self.assertEqual((iso_root / "EFI/BOOT/mmx64.efi").read_bytes(), b"FAKE_MOK_MANAGER")
+            self.assertTrue((iso_root / "RUSTICOS-MOK.cer").is_file())
+            self.assertTrue((iso_root / "boot/limine/efi-boot.img").is_file())
+            self.assertTrue(secure_boot.verify_efi(keys / "db.crt", iso_root / "EFI/BOOT/grubx64.efi"))
+            self.assertEqual(
+                secure_boot.read_enrolled_config_hash(iso_root / "EFI/BOOT/grubx64.efi"),
+                meta["config_blake2b"],
+            )
+            self.assertIn("boot():/boot/kernel.elf", meta["sealed_assets"])
+            self.assertIn("boot():/live/rootfs.rfs", meta["sealed_assets"])
+
 
 if __name__ == "__main__":
     unittest.main()

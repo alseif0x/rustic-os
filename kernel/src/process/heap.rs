@@ -13,14 +13,47 @@ use alloc::vec::Vec;
 
 /// First address of the per-process heap window.
 pub const WINDOW_BASE: u64 = 0x1000_0000;
-/// Size of the window in pages (64 MiB); it bounds the addresses a process may ask for.
-pub const WINDOW_PAGES: u64 = 16_384;
-/// Pages one process may hold mapped at once (32 MiB); below `WINDOW_PAGES` on purpose,
-/// so an address can be refused for lack of a run while budget remains, while
-/// accommodating FullHD (`1920x1080`) compositor backbuffers and desktop apps.
+/// Size of the window in pages (192 MiB, `0x1000_0000..0x1C00_0000`, safely below
+/// `vmo::WINDOW_BASE = 0x2000_0000`); it bounds the addresses a process may ask for.
+pub const WINDOW_PAGES: u64 = 49_152;
+/// Baseline pages one process may hold mapped at once on `<= 1 GiB` systems (32 MiB);
+/// below `WINDOW_PAGES` on purpose, so an address can be refused for lack of a run while
+/// budget remains, while preserving small-VM OOM containment tests.
 pub const PROCESS_PAGES: u64 = 8_192;
+/// Ceiling on proportionally scaled per-process heap pages on `> 1 GiB` systems (128 MiB),
+/// accommodating HiDPI (`2880x1800` / `3840x2160`) compositor surfaces and large Ring-3 loaders.
+pub const MAX_SCALED_PROCESS_PAGES: u64 = 32_768;
+/// RAM threshold below which legacy small-VM heap limits remain active (1 GiB).
+const PROPORTIONAL_HEAP_RAM_THRESHOLD: u64 = 1 << 30;
 /// First address after the window.
 pub const WINDOW_END: u64 = WINDOW_BASE + WINDOW_PAGES * PAGE_SIZE;
+
+const _: () = assert!(PROCESS_PAGES < WINDOW_PAGES);
+const _: () = assert!(MAX_SCALED_PROCESS_PAGES < WINDOW_PAGES);
+const _: () = assert!(WINDOW_END <= crate::memory::vmo::WINDOW_BASE);
+
+/// Computes the per-process dynamic heap page limit for a machine with
+/// `usable_bytes` of usable physical RAM.
+///
+/// Systems with `<= 1 GiB` keep [`PROCESS_PAGES`] (32 MiB) so small-VM OOM
+/// containment tests remain unchanged. Larger systems scale proportionally
+/// (`total_pages / 32`, clamped to `[PROCESS_PAGES, MAX_SCALED_PROCESS_PAGES]`):
+/// `2 GiB -> 64 MiB` (`16_384` pages) and `4 GiB+ -> 128 MiB` (`32_768` pages),
+/// staying strictly within `MemoryQuotas::max_proc_memory_pages / 2`.
+pub const fn process_pages_for_ram(usable_bytes: u64) -> u64 {
+    if usable_bytes <= PROPORTIONAL_HEAP_RAM_THRESHOLD {
+        return PROCESS_PAGES;
+    }
+    let total_pages = usable_bytes / PAGE_SIZE;
+    let scaled = total_pages / 32;
+    if scaled < PROCESS_PAGES {
+        PROCESS_PAGES
+    } else if scaled > MAX_SCALED_PROCESS_PAGES {
+        MAX_SCALED_PROCESS_PAGES
+    } else {
+        scaled
+    }
+}
 
 /// Failure classification of the window itself; the syscall layer maps each
 /// variant onto the shared `rustic_abi::runtime::Error` encoding.
@@ -97,19 +130,38 @@ impl Region {
                 .is_ok_and(|index| (index..index + pages).all(|page| self.taken(page)))
     }
 
-    /// Reserve `pages` contiguous pages, either at `address` or at the lowest
-    /// free run. Nothing changes when the request is refused.
+    /// Reserve `pages` contiguous pages under the default [`PROCESS_PAGES`] limit,
+    /// either at `address` or at the lowest free run. Nothing changes when refused.
     ///
     /// Order of classification: size, address shape, budget, availability.
     pub fn reserve(&mut self, address: Option<u64>, pages: u64) -> Result<u64, Error> {
-        if pages == 0 || pages > PROCESS_PAGES {
+        self.reserve_with_limit(address, pages, PROCESS_PAGES)
+    }
+
+    /// Reserve `pages` contiguous pages under an explicit per-process `page_limit`
+    /// (capped at [`WINDOW_PAGES`]), either at `address` or at the lowest free run.
+    /// Nothing changes when the request is refused.
+    ///
+    /// Order of classification: size, address shape, budget, availability.
+    pub fn reserve_with_limit(
+        &mut self,
+        address: Option<u64>,
+        pages: u64,
+        page_limit: u64,
+    ) -> Result<u64, Error> {
+        let effective_limit = page_limit.min(WINDOW_PAGES);
+        if pages == 0 || pages > effective_limit {
             return Err(Error::Size);
         }
         let requested = match address {
             Some(address) => Some(index_of(address, pages)?),
             None => None,
         };
-        if self.used + pages > PROCESS_PAGES {
+        if self
+            .used
+            .checked_add(pages)
+            .is_none_or(|next| next > effective_limit)
+        {
             return Err(Error::Full);
         }
         let index = match requested {

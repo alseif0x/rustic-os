@@ -18,10 +18,12 @@ pub const I2C_HID_OPCODE_SET_POWER: u8 = 0x08;
 pub const I2C_HID_POWER_ON: u8 = 0x00;
 pub const I2C_HID_POWER_SLEEP: u8 = 0x01;
 
-/// Common laptop I2C-HID touchpad 7-bit target addresses (ELAN, Synaptics, ALPS, FocalTech, Goodix).
-pub const COMMON_TOUCHPAD_ADDRS: &[u8] = &[0x15, 0x2C, 0x20, 0x38, 0x10];
+/// Common laptop I2C-HID touchpad 7-bit target addresses (ASUS Zenbook `ASUE140D`,
+/// ELAN, Synaptics, Goodix, ALPS, FocalTech).
+pub const COMMON_TOUCHPAD_ADDRS: &[u8] =
+    &[0x15, 0x2C, 0x20, 0x38, 0x10, 0x16, 0x17, 0x24, 0x3A, 0x5D];
 /// Common HID descriptor register addresses defined by laptop ACPI `_DSM` methods.
-pub const COMMON_HID_DESC_REGS: &[u16] = &[0x0001, 0x0020, 0x0000];
+pub const COMMON_HID_DESC_REGS: &[u16] = &[0x0001, 0x0020, 0x0000, 0x0002];
 
 /// Unified 64-byte Input IPC wire opcodes (matching `virtio-input-drv`, `xhci-drv`, `ps2-drv`).
 pub const INPUT_OP_INFO: u64 = 2;
@@ -198,8 +200,9 @@ impl<M: I2cMmio> I2cHidDevice<M> {
         let mut sentinel = [0u8; 2];
         let _ = ctrl.transfer(addr7, &[], &mut sentinel);
 
-        // Fetch binary HID Report Descriptor.
-        let rep_len = usize::from(desc.report_desc_length).min(512);
+        // Fetch binary HID Report Descriptor (up to 2048 bytes for full Microsoft Precision
+        // Touchpad descriptors).
+        let rep_len = usize::from(desc.report_desc_length).min(2048);
         let mut rep_desc = alloc::vec![0u8; rep_len];
         if let Err(e) = ctrl.transfer(
             addr7,
@@ -230,8 +233,8 @@ impl<M: I2cMmio> I2cHidDevice<M> {
 
     /// Polls one HID input report from the device and translates it into Linux evdev events.
     pub fn poll_events(&mut self, out: &mut Vec<HidEvdevEvent>) {
-        let max_len = usize::from(self.desc.max_input_length).min(64);
-        let mut buf = [0u8; 64];
+        let max_len = usize::from(self.desc.max_input_length).min(128);
+        let mut buf = [0u8; 128];
         if self
             .ctrl
             .transfer(self.addr7, &[], &mut buf[..max_len])
@@ -470,5 +473,165 @@ mod tests {
                 HidEvdevEvent::new(EV_SYN, 0, 0),
             ]
         );
+    }
+
+    #[test]
+    fn i2c_hid_probes_precision_touchpad_descriptor_over_512_bytes_and_wide_packet() {
+        // Vendor-defined feature preamble exceeding 512 bytes (mirrors real ~600-1024B
+        // Microsoft Precision Touchpad descriptors such as ASUS UX3402Z ASUE140D).
+        let mut ptp_rep_desc = Vec::new();
+        ptp_rep_desc.extend_from_slice(&[0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01]);
+        for _ in 0..70 {
+            ptp_rep_desc.extend_from_slice(&[
+                0x09, 0x02, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x10, 0xB1, 0x02,
+            ]);
+        }
+        ptp_rep_desc.push(0xC0); // End Vendor Collection (length > 900 bytes)
+        assert!(ptp_rep_desc.len() > 512);
+
+        // Digitizer Precision Touchpad Application Collection placed AFTER byte 512:
+        // Report ID 0x01: 1b TipSwitch + 7b pad + 16b abs X (0..4095) + 16b abs Y (0..4095)
+        // + 1b Button 1 + 7b pad + 64B constant trailer => 70-byte report (+2B length = 72B packet).
+        ptp_rep_desc.extend_from_slice(&[
+            0x05, 0x0D, // Usage Page (Digitizers)
+            0x09, 0x05, // Usage (Touch Pad)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x01, //   Report ID (1)
+            0x09, 0x42, //   Usage (Tip Switch)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x25, 0x01, //   Logical Maximum (1)
+            0x75, 0x01, //   Report Size (1)
+            0x95, 0x01, //   Report Count (1)
+            0x81, 0x02, //   Input (Data,Var,Abs)
+            0x75, 0x07, //   Report Size (7)
+            0x95, 0x01, //   Report Count (1)
+            0x81, 0x03, //   Input (Const,Var,Abs)
+            0x05, 0x01, //   Usage Page (Generic Desktop)
+            0x09, 0x30, //   Usage (X)
+            0x09, 0x31, //   Usage (Y)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x26, 0xFF, 0x0F, // Logical Maximum (4095)
+            0x75, 0x10, //   Report Size (16)
+            0x95, 0x02, //   Report Count (2)
+            0x81, 0x02, //   Input (Data,Var,Abs)
+            0x05, 0x09, //   Usage Page (Button)
+            0x09, 0x01, //   Usage (Button 1)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x25, 0x01, //   Logical Maximum (1)
+            0x75, 0x01, //   Report Size (1)
+            0x95, 0x01, //   Report Count (1)
+            0x81, 0x02, //   Input (Data,Var,Abs)
+            0x75, 0x07, //   Report Size (7)
+            0x95, 0x01, //   Report Count (1)
+            0x81, 0x03, //   Input (Const,Var,Abs)
+            0x75, 0x08, //   Report Size (8)
+            0x95, 0x40, //   Report Count (64)
+            0x81, 0x03, //   Input (Const,Var,Abs)
+            0xC0, // End Collection
+        ]);
+
+        let packet_len: u16 = 73; // 2B len + 1B report_id + 1B tip + 4B XY + 1B btn + 64B trailer
+        let mut i2c_desc = [0u8; 30];
+        i2c_desc[0..2].copy_from_slice(&30u16.to_le_bytes());
+        i2c_desc[2..4].copy_from_slice(&0x0100u16.to_le_bytes());
+        i2c_desc[4..6].copy_from_slice(&(ptp_rep_desc.len() as u16).to_le_bytes());
+        i2c_desc[6..8].copy_from_slice(&0x0002u16.to_le_bytes());
+        i2c_desc[8..10].copy_from_slice(&0x0003u16.to_le_bytes());
+        i2c_desc[10..12].copy_from_slice(&packet_len.to_le_bytes());
+        i2c_desc[16..18].copy_from_slice(&0x0005u16.to_le_bytes());
+        i2c_desc[20..22].copy_from_slice(&0x04F3u16.to_le_bytes());
+
+        // Build two 73-byte (>64B) PTP input packets: initial contact, then slide + left click.
+        let mut pkt1 = [0u8; 73];
+        pkt1[0..2].copy_from_slice(&packet_len.to_le_bytes());
+        pkt1[2] = 0x01; // Report ID 1
+        pkt1[3] = 0x01; // Tip Switch down
+        pkt1[4..6].copy_from_slice(&1000u16.to_le_bytes());
+        pkt1[6..8].copy_from_slice(&1000u16.to_le_bytes());
+        pkt1[8] = 0x00;
+
+        let mut pkt2 = [0u8; 73];
+        pkt2[0..2].copy_from_slice(&packet_len.to_le_bytes());
+        pkt2[2] = 0x01; // Report ID 1
+        pkt2[3] = 0x01; // Tip Switch held
+        pkt2[4..6].copy_from_slice(&1200u16.to_le_bytes());
+        pkt2[6..8].copy_from_slice(&1100u16.to_le_bytes());
+        pkt2[8] = 0x01; // Button 1 pressed
+
+        let mut rx = VecDeque::new();
+        rx.extend(i2c_desc);
+        rx.extend([0x00u8, 0x00]); // reset sentinel
+        rx.extend(ptp_rep_desc.iter().copied());
+        rx.extend(pkt1);
+        rx.extend(pkt2);
+
+        struct WideFakeMmio {
+            enabled: RefCell<u32>,
+            rx: RefCell<VecDeque<u8>>,
+        }
+        impl I2cMmio for WideFakeMmio {
+            fn len(&self) -> usize {
+                0x200
+            }
+            fn read32(&self, offset: usize) -> Result<u32, I2cError> {
+                match offset {
+                    IC_COMP_TYPE => Ok(DW_IC_COMP_TYPE_VALUE),
+                    IC_ENABLE_STATUS => Ok(*self.enabled.borrow()),
+                    IC_RAW_INTR_STAT | IC_CLR_INTR | IC_CLR_TX_ABRT => Ok(0),
+                    IC_STATUS => {
+                        let mut s = IC_STATUS_TFNF | IC_STATUS_TFE;
+                        if !self.rx.borrow().is_empty() {
+                            s |= IC_STATUS_RFNE;
+                        }
+                        Ok(s)
+                    }
+                    IC_DATA_CMD => Ok(u32::from(self.rx.borrow_mut().pop_front().unwrap_or(0))),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&self, offset: usize, value: u32) -> Result<(), I2cError> {
+                if offset == IC_ENABLE {
+                    *self.enabled.borrow_mut() = value & 1;
+                } else if offset == IC_TAR
+                    || (offset == IC_DATA_CMD && (value & IC_DATA_CMD_READ) == 0)
+                {
+                    // ignore outgoing command bytes
+                }
+                Ok(())
+            }
+        }
+
+        let ctrl = DwI2cController::init(
+            WideFakeMmio {
+                enabled: RefCell::new(0),
+                rx: RefCell::new(rx),
+            },
+            false,
+        )
+        .unwrap();
+        let mut dev = I2cHidDevice::probe_at(ctrl, 0x15, 0x0001).ok().unwrap();
+        assert_eq!(dev.kind(), HidReportKind::Touchpad);
+        assert!(dev.descriptor().report_desc_length > 512);
+        assert_eq!(dev.descriptor().max_input_length, packet_len);
+
+        let mut events = Vec::new();
+        dev.poll_events(&mut events); // initial touch contact anchors abs position
+        dev.poll_events(&mut events); // delta + left click from 73-byte packet
+        assert!(
+            events
+                .iter()
+                .any(|e| e.ev_type == EV_REL && e.code == REL_X)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.ev_type == EV_REL && e.code == REL_Y)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.ev_type == EV_KEY && e.code == BTN_LEFT && e.value == 1)
+        );
+        assert!(events.iter().any(|e| e.ev_type == EV_SYN));
     }
 }

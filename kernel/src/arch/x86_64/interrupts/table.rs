@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn rustic_isr_default();
     fn rustic_isr_128();
     fn rustic_isr_129();
+    fn rustic_isr_250();
     fn rustic_isr_251();
     fn rustic_isr_252();
     fn rustic_isr_253();
@@ -75,6 +76,7 @@ pub(super) unsafe fn initialize() {
         syscall.flags = 0xee; // Interrupt gate DPL=3, the only user-callable gate.
         core::ptr::addr_of_mut!(IDT[128]).write(syscall);
         core::ptr::addr_of_mut!(IDT[129]).write(Gate::new(rustic_isr_129 as *const () as u64, 0));
+        core::ptr::addr_of_mut!(IDT[250]).write(Gate::new(rustic_isr_250 as *const () as u64, 0));
         core::ptr::addr_of_mut!(IDT[251]).write(Gate::new(rustic_isr_251 as *const () as u64, 0));
         core::ptr::addr_of_mut!(IDT[252]).write(Gate::new(rustic_isr_252 as *const () as u64, 0));
         core::ptr::addr_of_mut!(IDT[253]).write(Gate::new(rustic_isr_253 as *const () as u64, 0));

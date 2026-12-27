@@ -3,16 +3,22 @@
 //! deadlock-free bare-metal on-screen kernel panic renderer.
 //!
 //! Ownership & Concurrency Invariants:
-//! - `init` runs once on the BSP immediately after `Memory::initialize` before
+//! - `init_early` runs on line 1 of `boot::entry::run()` on the single-threaded BSP
+//!   against Limine's pre-mapped HHDM GOP framebuffer so early stage logs and
+//!   terminal panic/exception diagnostics work before `Memory::initialize()`.
+//! - `init` runs once on the BSP immediately after `Memory::initialize()` before
 //!   AP bring-up or Ring-3 execution, mapping `[phys_base, phys_base + pages)`
-//!   into the permanent uncached kernel MMIO window (`KERNEL_MMIO_BASE`).
+//!   into the permanent uncached kernel MMIO window (`KERNEL_MMIO_BASE`) and
+//!   seamlessly rebinding `CONSOLE` without clearing early line-1 logs when
+//!   dimensions match.
 //! - Normal early-boot logging serializes through a non-blocking atomic spin
 //!   lock and stops permanently once `release_to_userspace` is called by `FB_MAP`.
-//! - Terminal `render_panic` reads the immutable `(PANIC_VA, PANIC_DESC)` slots
-//!   published with `Release`/`Acquire` ordering without acquiring any lock or
-//!   heap memory, guaranteeing deadlock-free on-screen diagnostics on real PCs.
+//! - Terminal `render_panic` reads the `(PANIC_VA, PANIC_DESC)` slots published
+//!   with `Release`/`Acquire` ordering (updated only on single-threaded BSP with
+//!   IF=0) without acquiring any lock or heap memory, guaranteeing deadlock-free
+//!   on-screen diagnostics on real PCs.
 
-use crate::arch::memory::Memory;
+use crate::arch::{interrupts::Mask, memory::Memory};
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,8 +31,8 @@ use rustic_kernel::{
 
 struct SyncCell<T>(UnsafeCell<T>);
 // SAFETY: `CONSOLE` is mutated exclusively while `CONSOLE_LOCK` is held;
-// `PANIC_DESC` is written once in single-threaded BSP `init` before
-// `PANIC_READY.store(true, Release)` and read-only afterwards.
+// `PANIC_DESC` is written only during single-threaded BSP boot with IF=0
+// before AP bring-up and published via `PANIC_READY`/`PANIC_VA` Release stores.
 unsafe impl<T: Send> Sync for SyncCell<T> {}
 
 static CONSOLE_LOCK: AtomicBool = AtomicBool::new(false);
@@ -36,6 +42,8 @@ static CONSOLE: SyncCell<Option<(u64, BootConsole)>> = SyncCell(UnsafeCell::new(
 static PANIC_READY: AtomicBool = AtomicBool::new(false);
 static PANIC_VA: AtomicU64 = AtomicU64::new(0);
 static PANIC_DESC: SyncCell<Option<FramebufferDesc>> = SyncCell(UnsafeCell::new(None));
+
+const MAX_FB_BYTES: u64 = 64 * 1024 * 1024;
 
 struct MmioFbSink {
     va_base: u64,
@@ -50,56 +58,103 @@ impl FbPixelSink for MmioFbSink {
 
     #[inline]
     fn write_u32(&mut self, byte_offset: usize, pixel: u32) {
-        if byte_offset
+        let Some(end) = byte_offset
             .checked_add(4)
-            .is_some_and(|end| end as u64 <= self.desc.size_bytes)
+            .and_then(|end| u64::try_from(end).ok())
+        else {
+            return;
+        };
+        if end <= self.desc.size_bytes
+            && let Some(addr) = (self.va_base as usize).checked_add(byte_offset)
         {
-            let ptr = (self.va_base as usize + byte_offset) as *mut u32;
-            // SAFETY: `va_base` is a permanent uncached writable kernel MMIO mapping
-            // covering `desc.size_bytes` bytes of the UEFI GOP framebuffer; volatile
-            // scalar writes avoid creating Rust references to MMIO.
-            unsafe { ptr.write_volatile(pixel) };
+            if addr.is_multiple_of(core::mem::align_of::<u32>()) {
+                let ptr = addr as *mut u32;
+                // SAFETY: `va_base` covers `desc.size_bytes` bytes of a valid writable
+                // UEFI GOP framebuffer mapping (Limine HHDM early, permanent uncached
+                // `KERNEL_MMIO_BASE` after `init`); `addr` is 4-byte aligned and bounds-checked.
+                unsafe { ptr.write_volatile(pixel) };
+            } else {
+                for (i, &b) in pixel.to_le_bytes().iter().enumerate() {
+                    let ptr = (addr + i) as *mut u8;
+                    // SAFETY: Each byte offset lies within `[va_base, va_base + desc.size_bytes)`.
+                    unsafe { ptr.write_volatile(b) };
+                }
+            }
         }
     }
 
     #[inline]
     fn write_u8(&mut self, byte_offset: usize, byte: u8) {
-        if (byte_offset as u64) < self.desc.size_bytes {
-            let ptr = (self.va_base as usize + byte_offset) as *mut u8;
-            // SAFETY: Same permanent uncached GOP MMIO bounds invariant as `write_u32`.
+        if u64::try_from(byte_offset).is_ok_and(|off| off < self.desc.size_bytes)
+            && let Some(addr) = (self.va_base as usize).checked_add(byte_offset)
+        {
+            let ptr = addr as *mut u8;
+            // SAFETY: Same bounds-checked volatile GOP framebuffer invariant as `write_u32`.
             unsafe { ptr.write_volatile(byte) };
         }
     }
 }
 
-/// Maps the UEFI GOP framebuffer (if provided by Limine) into the kernel MMIO
-/// window and paints the early Ring-0 boot console banner.
-pub(crate) fn init(
-    memory: &mut Memory,
-    fb: Option<FramebufferDesc>,
-    build: &str,
-    usable_bytes: u64,
-) -> Option<FramebufferDesc> {
-    let desc = fb?;
-    let pages = desc.size_bytes.div_ceil(PAGE_SIZE);
-    let va_base = memory.map_mmio(desc.phys_base, pages).ok()?;
+/// Initializes the line-1 early UEFI GOP console against Limine's pre-mapped
+/// HHDM framebuffer address before `Memory::initialize()` runs, and immediately
+/// arms the lock-free bare-metal panic/exception renderer.
+pub(crate) fn init_early(
+    virt_base: usize,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u16,
+    is_rgb: bool,
+) -> bool {
+    if virt_base == 0 || width == 0 || height == 0 || (bpp != 32 && bpp != 24) {
+        return false;
+    }
+    let bpp_u8 = bpp as u8;
+    let Some(min_pitch) = u64::from(width).checked_mul(u64::from(bpp_u8 / 8)) else {
+        return false;
+    };
+    if u64::from(pitch) < min_pitch {
+        return false;
+    }
+    let Some(size_bytes) = u64::from(pitch).checked_mul(u64::from(height)) else {
+        return false;
+    };
+    if size_bytes == 0 || size_bytes > MAX_FB_BYTES {
+        return false;
+    }
+    let Ok(size_usize) = usize::try_from(size_bytes) else {
+        return false;
+    };
+    if virt_base.checked_add(size_usize).is_none() {
+        return false;
+    }
+    let (red_shift, green_shift, blue_shift) = if is_rgb { (0, 8, 16) } else { (16, 8, 0) };
+    let desc = FramebufferDesc {
+        phys_base: 0,
+        width,
+        height,
+        pitch,
+        bpp: bpp_u8,
+        red_shift,
+        green_shift,
+        blue_shift,
+        size_bytes,
+    };
+    let va_base = virt_base as u64;
 
-    // Publish lock-free panic fallback state before enabling normal logging.
-    // SAFETY: Single-threaded BSP early boot before `PANIC_READY` becomes `true`.
+    // Publish lock-free panic fallback state immediately so any crash during
+    // Limine inspection, IDT/PIC setup, or `Memory::initialize()` is visible on screen.
+    // SAFETY: Single-threaded BSP line-1 boot before interrupts are enabled or APs start.
     unsafe {
         *PANIC_DESC.0.get() = Some(desc);
     }
-    PANIC_VA.store(va_base, Ordering::Relaxed);
+    PANIC_VA.store(va_base, Ordering::Release);
     PANIC_READY.store(true, Ordering::Release);
 
     let mut console = BootConsole::new(desc);
     let mut sink = MmioFbSink { va_base, desc };
-    console.init_screen(&mut sink, "RusticOS x86_64 - Bare-Metal UEFI Boot Console");
-    console.write_str(&mut sink, "Build: ");
-    console.write_line(&mut sink, build);
-    let mut line_buf = [0u8; 96];
-    let info_line = format_boot_info(&mut line_buf, desc, usable_bytes);
-    console.write_line(&mut sink, info_line);
+    console.init_screen(&mut sink, "RusticOS early UEFI GOP console");
+    console.write_line(&mut sink, "RusticOS early UEFI GOP console");
 
     if CONSOLE_LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -111,7 +166,120 @@ pub(crate) fn init(
         }
         CONSOLE_LOCK.store(false, Ordering::Release);
     }
+    true
+}
+
+/// Maps the UEFI GOP framebuffer (if provided by Limine) into the permanent
+/// uncached kernel MMIO window (`KERNEL_MMIO_BASE`). When `init_early` already
+/// initialized the same framebuffer geometry, rebinds `va_base` seamlessly
+/// without clearing early line-1 boot logs or resetting the cursor.
+pub(crate) fn init(
+    memory: &mut Memory,
+    fb: Option<FramebufferDesc>,
+    build: &str,
+    usable_bytes: u64,
+) -> Option<FramebufferDesc> {
+    let desc = fb?;
+    let expected_size = u64::from(desc.pitch).checked_mul(u64::from(desc.height))?;
+    if desc.size_bytes == 0 || desc.size_bytes > MAX_FB_BYTES || desc.size_bytes < expected_size {
+        return None;
+    }
+    let pages = desc.size_bytes.div_ceil(PAGE_SIZE);
+    let va_base = memory.map_mmio(desc.phys_base, pages).ok()?;
+    let size_usize = usize::try_from(desc.size_bytes).ok()?;
+    (va_base as usize).checked_add(size_usize)?;
+
+    // Atomically rebind lock-free panic fallback state to permanent uncached MMIO.
+    {
+        let _guard = Mask::acquire();
+        // SAFETY: Single-threaded BSP boot before AP bring-up with IF=0.
+        unsafe {
+            *PANIC_DESC.0.get() = Some(desc);
+        }
+        PANIC_VA.store(va_base, Ordering::Release);
+        PANIC_READY.store(true, Ordering::Release);
+    }
+
+    let mut line_buf = [0u8; 96];
+    let info_line = format_boot_info(&mut line_buf, desc, usable_bytes);
+
+    if CONSOLE_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        // SAFETY: Protected by `CONSOLE_LOCK`.
+        unsafe {
+            let mut rebound = false;
+            if let Some((ref mut existing_va, ref mut console)) = *CONSOLE.0.get() {
+                let prev = console.desc();
+                if prev.width == desc.width
+                    && prev.height == desc.height
+                    && prev.pitch == desc.pitch
+                    && prev.bpp == desc.bpp
+                    && prev.red_shift == desc.red_shift
+                    && prev.green_shift == desc.green_shift
+                    && prev.blue_shift == desc.blue_shift
+                {
+                    *existing_va = va_base;
+                    let mut sink = MmioFbSink { va_base, desc };
+                    console.write_str(&mut sink, "Build: ");
+                    console.write_line(&mut sink, build);
+                    console.write_line(&mut sink, info_line);
+                    rebound = true;
+                }
+            }
+            if !rebound {
+                let mut console = BootConsole::new(desc);
+                let mut sink = MmioFbSink { va_base, desc };
+                console.init_screen(&mut sink, "RusticOS x86_64 - Bare-Metal UEFI Boot Console");
+                console.write_str(&mut sink, "Build: ");
+                console.write_line(&mut sink, build);
+                console.write_line(&mut sink, info_line);
+                *CONSOLE.0.get() = Some((va_base, console));
+            }
+        }
+        CONSOLE_LOCK.store(false, Ordering::Release);
+    }
     Some(desc)
+}
+
+/// Writes raw text bytes directly to the UEFI GOP console if still owned by Ring 0
+/// (without re-recording into `klog`, used to mirror `Serial` output on UART-less laptops).
+pub(crate) fn write_bytes(bytes: &[u8]) {
+    if bytes.is_empty() || HANDED_OFF.load(Ordering::Acquire) {
+        return;
+    }
+    if CONSOLE_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // SAFETY: Exclusively protected by `CONSOLE_LOCK`.
+    unsafe {
+        if let Some((va_base, ref mut console)) = *CONSOLE.0.get() {
+            let mut sink = MmioFbSink {
+                va_base,
+                desc: console.desc(),
+            };
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                console.write_str(&mut sink, text);
+            } else {
+                for &b in bytes {
+                    let safe = if (0x20..=0x7e).contains(&b) || matches!(b, b'\r' | b'\n' | b'\t') {
+                        b
+                    } else {
+                        b'?'
+                    };
+                    let buf = [safe];
+                    if let Ok(s) = core::str::from_utf8(&buf) {
+                        console.write_str(&mut sink, s);
+                    }
+                }
+            }
+        }
+    }
+    CONSOLE_LOCK.store(false, Ordering::Release);
 }
 
 /// Appends one early-boot status line to the UEFI GOP console if still owned by Ring 0,
@@ -155,11 +323,11 @@ pub(crate) fn render_panic(build: &str, banner: &str, message: &str) {
         return;
     }
     HANDED_OFF.store(true, Ordering::Release);
-    let va_base = PANIC_VA.load(Ordering::Relaxed);
+    let va_base = PANIC_VA.load(Ordering::Acquire);
     if va_base == 0 {
         return;
     }
-    // SAFETY: `PANIC_DESC` is immutable after `PANIC_READY` becomes `true`.
+    // SAFETY: `PANIC_DESC` was published with IF=0 before `PANIC_READY`/`PANIC_VA` Release stores.
     let Some(desc) = (unsafe { *PANIC_DESC.0.get() }) else {
         return;
     };

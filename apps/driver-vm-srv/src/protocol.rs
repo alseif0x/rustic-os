@@ -21,13 +21,16 @@ pub struct WifiPciMatch {
     pub linux_driver: &'static str,
 }
 
-/// Identifies common Intel, Realtek, MediaTek, Qualcomm, and Broadcom PCIe Wi-Fi NICs.
+/// Identifies common Intel (10th–14th Gen CNVi & PCIe), Realtek, MediaTek, Qualcomm,
+/// and Broadcom PCIe Wi-Fi NICs.
 pub const fn identify_wifi_pci(vendor_id: u16, device_id: u16) -> (&'static str, &'static str) {
     match (vendor_id, device_id) {
-        (0x8086, 0x2723) => ("Intel Wi-Fi 6 AX200", "iwlwifi"),
+        (0x8086, 0x06F0 | 0x02F0 | 0x34F0 | 0x43F0 | 0xA0F0) => ("Intel CNVi AX201", "iwlwifi"),
+        (0x8086, 0x51F0 | 0x51F1 | 0x54F0 | 0x7AF0 | 0x7A70) => ("Intel CNVi AX211", "iwlwifi"),
+        (0x8086, 0x7E40 | 0x7F70) => ("Intel CNVi BE201/AX211", "iwlwifi"),
+        (0x8086, 0x2720 | 0x2723) => ("Intel Wi-Fi 6 AX200", "iwlwifi"),
         (0x8086, 0x2725) => ("Intel Wi-Fi 6E AX210", "iwlwifi"),
         (0x8086, 0x272B) => ("Intel Wi-Fi 7 BE200", "iwlwifi"),
-        (0x8086, 0x51F0 | 0x51F1 | 0x54F0 | 0x7AF0) => ("Intel CNVi AX211", "iwlwifi"),
         (0x8086, _) => ("Intel Wireless PCIe", "iwlwifi"),
         (0x10EC, 0x8852 | 0xB852 | 0xC852) => ("Realtek Wi-Fi 6 RTL8852", "rtw89"),
         (0x10EC, 0xC821 | 0xC822 | 0xB822) => ("Realtek RTL8821/8822", "rtw88"),
@@ -120,6 +123,14 @@ mod tests {
     #[test]
     fn identifies_major_pcie_wifi_chipsets() {
         assert_eq!(
+            identify_wifi_pci(0x8086, 0x2720),
+            ("Intel Wi-Fi 6 AX200", "iwlwifi")
+        );
+        assert_eq!(
+            identify_wifi_pci(0x8086, 0x2723),
+            ("Intel Wi-Fi 6 AX200", "iwlwifi")
+        );
+        assert_eq!(
             identify_wifi_pci(0x8086, 0x2725),
             ("Intel Wi-Fi 6E AX210", "iwlwifi")
         );
@@ -138,6 +149,32 @@ mod tests {
         assert_eq!(
             identify_wifi_pci(0x17CB, 0x1103),
             ("Qualcomm WCN6855/WCN7850", "ath11k_pci")
+        );
+    }
+
+    #[test]
+    fn identifies_intel_cnvi_alder_raptor_and_meteor_lake_wifi_ids() {
+        for dev in [0x06F0, 0x02F0, 0x34F0, 0x43F0, 0xA0F0] {
+            assert_eq!(
+                identify_wifi_pci(0x8086, dev),
+                ("Intel CNVi AX201", "iwlwifi")
+            );
+        }
+        for dev in [0x51F0, 0x51F1, 0x54F0, 0x7AF0, 0x7A70] {
+            assert_eq!(
+                identify_wifi_pci(0x8086, dev),
+                ("Intel CNVi AX211", "iwlwifi")
+            );
+        }
+        for dev in [0x7E40, 0x7F70] {
+            assert_eq!(
+                identify_wifi_pci(0x8086, dev),
+                ("Intel CNVi BE201/AX211", "iwlwifi")
+            );
+        }
+        assert_eq!(
+            identify_wifi_pci(0x8086, 0x9999),
+            ("Intel Wireless PCIe", "iwlwifi")
         );
     }
 

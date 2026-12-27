@@ -163,3 +163,39 @@ reboot
 # After confirming the new slot boots cleanly (or revert in O(1) with `pkg slot-rollback`):
 pkg health-confirm
 ```
+
+---
+
+## 7. Intel 12th–14th Gen Laptops (e.g. ASUS Zenbook 14 OLED UX3402Z) & Offline Wi-Fi Driver Domain
+
+### Bare-Metal Boot & HiDPI OLED Readiness (`v5.1+`)
+- **Line-1 Early UEFI GOP Console & On-Screen Exceptions:** The kernel initializes the Limine UEFI GOP console immediately on entry before `Memory::initialize()`, prints numbered bring-up stages (`[boot] 1/7..7/7`), skips absent LPC COM1 ports via a 16550A scratch-register probe, and renders any Ring-0 CPU exception directly onto the crimson on-screen crash banner.
+- **PIC-Independent LAPIC System Clock:** On Intel Alder Lake / Raptor Lake / Meteor Lake laptops running in native `x2APIC` mode (where legacy 8259 PIC IRQ0 may not fire), LAPIC timer calibration uses CPUID `0x15`/`0x16` + `rdtsc` with polled PIT Channel 2 fallback and runs the 100 Hz system clock on BSP LAPIC (`VECTOR_BSP_TICK = 250`).
+- **HiDPI OLED / 4K User Heap Scaling:** Systems with `> 1 GiB` RAM automatically scale per-process user heap quotas up to `128 MiB` (`256 MiB` combined process RAM), giving `compositor` headroom for `2880×1800` OLED and `3840×2160` 4K framebuffers plus wallpaper caches.
+
+### Preparing a Local Wi-Fi + Bluetooth Driver-Domain & Secure-Boot-Signed Live ISO (Zero GPL/Proprietary Blobs in Git)
+RusticOS keeps its repository strictly Apache-2.0 with zero GPL kernel binaries, proprietary firmware blobs, or third-party signed EFI binaries committed to Git. Native Ring-3 drivers cover UEFI GOP (`2880×1800` / `4K`), NVMe/AHCI storage, **concurrent** I2C-HID Precision Touchpad (`apps/i2c-hid-drv`, Intel Alder/Raptor/Meteor Lake LPSS + ASUS/ELAN/Goodix), built-in PS/2 keyboard (`apps/ps2-drv`), USB xHCI (`apps/xhci-drv`), HDA audio (`apps/hda-drv`), Ethernet, ACPI AML, and TPM 2.0 simultaneously.
+
+To attach your local Linux host's `bzImage`, Intel Wi-Fi (`iwlwifi-so-a0-gf-a0*`) + Bluetooth (`intel/ibt-0040-0041*`) firmware/modules, AND sign the Live ISO with Microsoft-signed `shim` + your own MOK key (so UEFI **Secure Boot can stay ENABLED** alongside Windows 11/BitLocker):
+
+```bash
+# 1. Generate your personal offline MOK / Secure Boot signing keys (once, chmod 0600):
+python3 tools/secure_boot.py keygen --out-dir artifacts/secure-boot-keys --cn-prefix "RusticOS MOK"
+
+# 2. If /boot/vmlinuz-* is root-only (0600), copy a readable copy into /tmp first:
+sudo cp /boot/vmlinuz-$(uname -r) /tmp/rustic-vmlinuz && sudo chmod 0644 /tmp/rustic-vmlinuz
+
+# 3. Assemble the offline Wi-Fi + Bluetooth Driver-Domain bundle (bzImage + compact initramfs.cpio.gz):
+python3 tools/build_wifi_driver_domain.py \
+  --kernel /tmp/rustic-vmlinuz \
+  --profile ux3402z \
+  --out-dir artifacts/wifi-domain
+
+# 4. Build a Secure-Boot-signed UEFI Live ISO (Microsoft-signed shim + SBAT/MOK-signed Limine + BLAKE2b-512 sealed kernel & rootfs):
+python3 tools/boot.py iso \
+  --wifi-domain artifacts/wifi-domain \
+  --secure-boot-keys artifacts/secure-boot-keys
+```
+
+- **First Boot with Secure Boot ENABLED (10-second one-time MOK enrollment):** Your laptop's UEFI trusts Microsoft-signed `/EFI/BOOT/BOOTX64.EFI` (`shimx64.efi.signed`), which launches blue MokManager (`mmx64.efi`). Choose **Enroll key from disk** → select the USB drive → select **`RUSTICOS-MOK.cer`** → **Continue** → **Yes** → **Reboot**. From the second boot onward, RusticOS boots directly with Secure Boot **ON** and full cryptographic verification (`shim` → MOK-signed Limine → BLAKE2b-512 `limine.conf` → `kernel.elf` & `rootfs.rfs`). With Secure Boot OFF, `shim` chains transparently into Limine with zero prompts.
+- **BIOS Settings for ASUS UX3402Z:** Enable **Intel VT-x + Intel VT-d** (for `driver-vm-srv` PCIe `02:80` Wi-Fi isolation at virtual slot `00:02.0`, `BAR0 = 0xFE00_0000`) and disable **Intel VMD** if you plan to install onto the internal NVMe SSD. Note that full stock Linux `iwlwifi` bring-up on physical CNVi silicon and Intel SOF DSP audio (vs legacy HDA) are active bare-metal bring-up paths that may require board-specific iteration from live `HwDiag` / `dmesg` logs.

@@ -11,9 +11,65 @@ use rustic_sdk::vm::{
 use crate::{
     dataplane::{DriverControlMsg, WifiDataPlaneBridge},
     devices::PlatformDevices,
+    linux_boot::MIN_GUEST_RAM_BYTES,
     protocol::{DriverDomainReport, HC_BT_STATUS, HC_HELLO, HC_WIFI_SCAN, format_ap_line},
     virtio_mmio::{VirtioMmioBus, handle_ept_mmio_exit},
 };
+
+/// Maximum guest RAM allocated for an external Linux `bzImage` Driver Domain (`64 MiB`),
+/// matching the kernel's `MAX_SCALED_VMO_PAGES_PER_OWNER = 16_384` (16 x 4 MiB VMOs).
+pub const MAX_EXTERNAL_GUEST_RAM_BYTES: usize = 64 * 1024 * 1024;
+/// Default `drive_bzimage_guest` step ceiling (used for compact embedded microguests).
+pub const DEFAULT_BZIMAGE_MAX_STEPS: u32 = 2_048;
+/// Default `drive_bzimage_guest` external-interrupt exit ceiling.
+pub const DEFAULT_BZIMAGE_MAX_EXT_INTR: u32 = 512;
+/// Expanded step ceiling for external Linux `bzImage` kernels decompressing and booting.
+pub const EXTERNAL_BZIMAGE_MAX_STEPS: u32 = 65_536;
+/// Expanded external-interrupt exit ceiling for external Linux `bzImage` guests.
+pub const EXTERNAL_BZIMAGE_MAX_EXT_INTR: u32 = 8_192;
+/// Guest physical base address where a passthrough Wi-Fi NIC's BAR0 MMIO window is mapped.
+pub const WIFI_PASSTHROUGH_BAR0_GPA: u32 = 0xFE00_0000;
+/// Fallback BAR0 size (`16 KiB`) if firmware reports zero size for a passthrough Wi-Fi NIC.
+pub const DEFAULT_WIFI_BAR0_SIZE: u32 = 16 * 1024;
+/// Virtual PCI INTx IRQ line advertised on slot `00:02.0` for passthrough Wi-Fi.
+pub const WIFI_PASSTHROUGH_IRQ_LINE: u8 = 11;
+
+/// Returns descending guest-RAM allocation candidates (page-aligned bytes).
+///
+/// Embedded microguests stay lean at [`MIN_GUEST_RAM_BYTES`] (`2 MiB`) for fast CI/QEMU
+/// boot, while external Linux `bzImage` guests prefer [`MAX_EXTERNAL_GUEST_RAM_BYTES`]
+/// (`64 MiB`) with clean fallback to `32 MiB`, `16 MiB`, and exact `min_needed` bytes on
+/// low-RAM VMs.
+pub fn guest_ram_candidates(
+    external_bzimage: bool,
+    bzimage_len: usize,
+    initrd_len: usize,
+) -> Vec<usize> {
+    if !external_bzimage {
+        return alloc::vec![MIN_GUEST_RAM_BYTES];
+    }
+    let min_needed = MIN_GUEST_RAM_BYTES
+        .max(
+            0x14_0000usize
+                .saturating_add(bzimage_len)
+                .saturating_add(initrd_len),
+        )
+        .next_multiple_of(4096)
+        .min(MAX_EXTERNAL_GUEST_RAM_BYTES);
+
+    let mut out = Vec::with_capacity(4);
+    for candidate in [
+        MAX_EXTERNAL_GUEST_RAM_BYTES,
+        32 * 1024 * 1024,
+        16 * 1024 * 1024,
+        min_needed,
+    ] {
+        if candidate >= min_needed && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
 
 /// Abstract vCPU execution backend so the Driver-Domain VMM hypercall loop is 100%
 /// host-testable while running real Intel VT-x hardware in Ring 3.
@@ -135,9 +191,8 @@ pub fn drive_driver_domain_guest(
     false
 }
 
-/// Runs a Linux Boot Protocol (`bzImage`) guest over hardware VT-x/SVM Unrestricted Guest,
-/// servicing EPT-violation VirtIO-MMIO accesses, 16550A UART / legacy PIO, CPUID, MSRs, and
-/// `HLT` until completion or step budget exhaustion.
+/// Runs a Linux Boot Protocol (`bzImage`) guest over hardware VT-x/SVM Unrestricted Guest
+/// using the default microguest budget (`2048` steps, `512` external interrupts).
 pub fn drive_bzimage_guest(
     runner: &mut impl VcpuRunner,
     ram: &mut [u8],
@@ -146,12 +201,38 @@ pub fn drive_bzimage_guest(
     devices: &mut PlatformDevices,
     report: &mut DriverDomainReport,
 ) -> bool {
+    drive_bzimage_guest_with_budget(
+        runner,
+        ram,
+        vcpu,
+        bus,
+        devices,
+        report,
+        DEFAULT_BZIMAGE_MAX_STEPS,
+        DEFAULT_BZIMAGE_MAX_EXT_INTR,
+    )
+}
+
+/// Runs a Linux Boot Protocol (`bzImage`) guest over hardware VT-x/SVM Unrestricted Guest,
+/// servicing EPT-violation VirtIO-MMIO accesses, 16550A UART / PCI Type-1 / legacy PIO,
+/// CPUID, MSRs, and `HLT` until completion or `(max_steps, max_ext_intr)` exhaustion.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_bzimage_guest_with_budget(
+    runner: &mut impl VcpuRunner,
+    ram: &mut [u8],
+    vcpu: &mut VmVcpuState,
+    bus: &mut VirtioMmioBus,
+    devices: &mut PlatformDevices,
+    report: &mut DriverDomainReport,
+    max_steps: u32,
+    max_ext_intr: u32,
+) -> bool {
     let mut guest_steps = 0u32;
     let mut ext_intr_count = 0u32;
     let mut last_exit = 0u32;
     let mut bridge = WifiDataPlaneBridge::new();
 
-    while guest_steps < 2048 && ext_intr_count < 512 {
+    while guest_steps < max_steps && ext_intr_count < max_ext_intr {
         let Some(exit) = runner.run_slice(vcpu) else {
             return false;
         };
@@ -283,6 +364,43 @@ pub fn apply_caps(report: &mut DriverDomainReport, caps: u64) {
     report.vtd_enabled = (caps & CAP_IOMMU) != 0;
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn alloc_guest_ram_chunks(
+    total_bytes: usize,
+) -> Option<Vec<(rustic_sdk::vmo::Vmo, rustic_sdk::vmo::VmoMapping)>> {
+    use rustic_sdk::vmo::{MAX_PAGES, Vmo};
+    let total_pages = (total_bytes as u64).div_ceil(4096);
+    if total_pages == 0 {
+        return None;
+    }
+    let chunk_cap = total_pages.div_ceil(MAX_PAGES) as usize;
+    let mut chunks = Vec::with_capacity(chunk_cap);
+    let mut remaining = total_pages;
+    while remaining > 0 {
+        let pages = remaining.min(MAX_PAGES);
+        let Ok(vmo) = Vmo::create(pages) else {
+            release_guest_ram_chunks(chunks);
+            return None;
+        };
+        let Ok(mapping) = vmo.map(true) else {
+            let _ = vmo.close();
+            release_guest_ram_chunks(chunks);
+            return None;
+        };
+        chunks.push((vmo, mapping));
+        remaining -= pages;
+    }
+    Some(chunks)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn release_guest_ram_chunks(chunks: Vec<(rustic_sdk::vmo::Vmo, rustic_sdk::vmo::VmoMapping)>) {
+    for (vmo, mapping) in chunks {
+        let _ = mapping.unmap();
+        let _ = vmo.close();
+    }
+}
+
 /// Guest hardware VT-x/SVM + VT-d Driver-Domain probe and execution entry point.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn probe_and_boot_driver_domain(
@@ -290,10 +408,8 @@ pub fn probe_and_boot_driver_domain(
     driver_domain_pkg: bool,
 ) -> DriverDomainReport {
     use crate::{
-        linux_boot::{
-            DEFAULT_CMDLINE, MIN_GUEST_RAM_BYTES, build_bzimage_virtio_microguest,
-            load_linux_bzimage,
-        },
+        devices::VirtualPciWifi,
+        linux_boot::{DEFAULT_CMDLINE, build_bzimage_virtio_microguest, load_linux_bzimage_chunks},
         protocol::{
             PCI_CLASS_NETWORK, PCI_SUBCLASS_OTHER_NET, build_embedded_driver_guest_code,
             identify_wifi_pci,
@@ -302,7 +418,7 @@ pub fn probe_and_boot_driver_domain(
     use alloc::format;
     use rustic_sdk::{
         abi::hw as hw_abi,
-        hw::PciDevice,
+        hw::{PciDevice, PciDeviceInfo},
         vm::{CAP_UNRESTRICTED_GUEST, EPT_RWX, Vm, write_identity_long_mode_tables},
         vmo::Vmo,
     };
@@ -323,6 +439,7 @@ pub fn probe_and_boot_driver_domain(
 
     // Probe PCIe for any Wireless Network Controller (class 0x02, subclass 0x80 -> 0x0280).
     let mut wifi_pci: Option<PciDevice> = None;
+    let mut wifi_pci_info: Option<PciDeviceInfo> = None;
     let mut wifi_linux_drv = "bzimage-virtio-mmio";
     let wifi_class_subclass =
         (u16::from(PCI_CLASS_NETWORK) << 8) | u16::from(PCI_SUBCLASS_OTHER_NET);
@@ -335,6 +452,7 @@ pub fn probe_and_boot_driver_domain(
             info.vendor_id, info.device_id, info.bus, info.device, info.function
         );
         wifi_linux_drv = drv;
+        wifi_pci_info = Some(info);
         wifi_pci = Some(dev);
     }
 
@@ -359,6 +477,7 @@ pub fn probe_and_boot_driver_domain(
     let use_bzimage = (caps & CAP_UNRESTRICTED_GUEST) != 0;
     if use_bzimage {
         let embedded_bz;
+        let is_external = external_bzimage.is_some();
         let (bz_bytes, initrd_opt, guest_kind, auto_loopback) = match external_bzimage {
             Some((bz, initrd)) => (bz, initrd, "linux-bzimage", false),
             None => {
@@ -373,76 +492,111 @@ pub fn probe_and_boot_driver_domain(
         };
         report.guest_kind = String::from(guest_kind);
 
-        // Allocate guest RAM VMO (2 MiB baseline, expanding up to 16 MiB for real Linux bzImage).
-        let needed_bytes = MIN_GUEST_RAM_BYTES
-            .max(
-                0x14_0000usize
-                    .saturating_add(bz_bytes.len())
-                    .saturating_add(initrd_opt.map_or(0, <[u8]>::len)),
-            )
-            .min(16 * 1024 * 1024);
-        let ram_pages = (needed_bytes as u64).div_ceil(4096);
-        let Ok(vmo) = Vmo::create(ram_pages) else {
+        // Allocate guest RAM across 4 MiB VMO chunks (2 MiB for embedded microguest;
+        // targeting 64 MiB with clean fallback to 32/16/min_needed MiB for real Linux bzImage).
+        let candidates = guest_ram_candidates(
+            is_external,
+            bz_bytes.len(),
+            initrd_opt.map_or(0, <[u8]>::len),
+        );
+        let Some(mut ram_chunks) = candidates.into_iter().find_map(alloc_guest_ram_chunks) else {
             let _ = vm.destroy();
             report.backend = String::from("vm-vmo-oom");
             return report;
         };
-        let Ok(mut mapping) = vmo.map(true) else {
-            let _ = vmo.close();
-            let _ = vm.destroy();
-            return report;
-        };
-        let Some(ram) = mapping.as_mut_slice() else {
-            let _ = mapping.unmap();
-            let _ = vmo.close();
-            let _ = vm.destroy();
-            return report;
-        };
 
-        let Ok((mut vcpu, _hdr)) = load_linux_bzimage(ram, bz_bytes, initrd_opt, DEFAULT_CMDLINE)
-        else {
-            let _ = mapping.unmap();
-            let _ = vmo.close();
+        let load_res = {
+            let mut slices = Vec::with_capacity(ram_chunks.len());
+            for (_, mapping) in &mut ram_chunks {
+                let Some(slice) = mapping.as_mut_slice() else {
+                    drop(slices);
+                    release_guest_ram_chunks(ram_chunks);
+                    let _ = vm.destroy();
+                    return report;
+                };
+                slices.push(slice);
+            }
+            load_linux_bzimage_chunks(&mut slices, bz_bytes, initrd_opt, DEFAULT_CMDLINE)
+        };
+        let Ok((mut vcpu, _hdr)) = load_res else {
+            release_guest_ram_chunks(ram_chunks);
             let _ = vm.destroy();
             report.backend = String::from("bzimage-invalid");
             return report;
         };
 
-        if vm.map_ept(0x0000, &vmo, EPT_RWX).is_err() {
-            let _ = mapping.unmap();
-            let _ = vmo.close();
-            let _ = vm.destroy();
-            return report;
+        let mut gpa = 0u64;
+        for (vmo, mapping) in &ram_chunks {
+            if vm.map_ept(gpa, vmo, EPT_RWX).is_err() {
+                release_guest_ram_chunks(ram_chunks);
+                let _ = vm.destroy();
+                return report;
+            }
+            gpa = gpa.saturating_add(mapping.len() as u64);
         }
 
-        // Bind any discovered PCIe Wi-Fi NIC strictly into this VM's VT-d IOMMU domain
-        // and map its MMIO BAR0 into guest EPT at 0xFE00_0000 (UC, RW, non-exec).
+        // Bind any discovered PCIe Wi-Fi NIC strictly into this VM's VT-d IOMMU domain,
+        // map its MMIO BAR0 into guest EPT at 0xFE00_0000 (UC, RW, non-exec), and expose
+        // it on virtual bus 00:02.0 via Type-1 PCI config space.
         let mut passthrough_bound = false;
+        let mut virtual_wifi: Option<VirtualPciWifi> = None;
         if let Some(ref dev) = wifi_pci
             && report.vtd_enabled
             && vm.attach_pci(dev.handle()).is_ok()
         {
             let _ = dev.enable(hw_abi::ENABLE_MEM | hw_abi::ENABLE_BUS_MASTER);
-            let _ = vm.map_pci_bar(0xFE00_0000, 0, dev.handle());
+            let mapped_bar_bytes = vm
+                .map_pci_bar(u64::from(WIFI_PASSTHROUGH_BAR0_GPA), 0, dev.handle())
+                .ok();
             passthrough_bound = true;
+            if let (Some(mapped_bytes), Some(info)) = (mapped_bar_bytes, wifi_pci_info) {
+                let raw_size = if info.bars[0].size != 0 {
+                    info.bars[0].size
+                } else if mapped_bytes != 0 {
+                    mapped_bytes
+                } else {
+                    u64::from(DEFAULT_WIFI_BAR0_SIZE)
+                };
+                let bar0_size_clamped = u32::try_from(raw_size.clamp(4096, 16 * 1024 * 1024))
+                    .unwrap_or(DEFAULT_WIFI_BAR0_SIZE);
+                virtual_wifi = Some(VirtualPciWifi {
+                    vendor_id: info.vendor_id,
+                    device_id: info.device_id,
+                    bar0_gpa: WIFI_PASSTHROUGH_BAR0_GPA,
+                    bar0_size: bar0_size_clamped,
+                    irq_line: WIFI_PASSTHROUGH_IRQ_LINE,
+                });
+            }
         }
 
         let mut bus = VirtioMmioBus::new();
         bus.set_auto_loopback_reply(auto_loopback);
-        let mut devices = PlatformDevices::new();
+        let mut devices = PlatformDevices::with_wifi_pci(virtual_wifi);
         let mut runner = HardwareVcpu(&vm);
-        let ok = drive_bzimage_guest(
+        let (max_steps, max_ext_intr) = if is_external {
+            (EXTERNAL_BZIMAGE_MAX_STEPS, EXTERNAL_BZIMAGE_MAX_EXT_INTR)
+        } else {
+            (DEFAULT_BZIMAGE_MAX_STEPS, DEFAULT_BZIMAGE_MAX_EXT_INTR)
+        };
+        let Some(low_ram) = ram_chunks[0].1.as_mut_slice() else {
+            release_guest_ram_chunks(ram_chunks);
+            let _ = vm.destroy();
+            return report;
+        };
+        let ok = drive_bzimage_guest_with_budget(
             &mut runner,
-            ram,
+            low_ram,
             &mut vcpu,
             &mut bus,
             &mut devices,
             &mut report,
+            max_steps,
+            max_ext_intr,
         );
         report.backend = if ok {
             if passthrough_bound {
                 format!("vtd-bzimage:{wifi_linux_drv}")
-            } else if external_bzimage.is_some() {
+            } else if is_external {
                 format!("vtx-linux:{wifi_linux_drv}")
             } else {
                 String::from("vtx-virtio-mmio")
@@ -452,8 +606,7 @@ pub fn probe_and_boot_driver_domain(
         };
 
         let _ = vm.destroy();
-        let _ = mapping.unmap();
-        let _ = vmo.close();
+        release_guest_ram_chunks(ram_chunks);
         drop(wifi_pci);
         return report;
     }
@@ -648,5 +801,68 @@ mod tests {
         assert_eq!(report.bt_controller_addr, "00:00:00:00:00:00");
         assert!(report.bt_devices_encoded.is_empty());
         assert!(report.networks_encoded.is_empty());
+    }
+
+    #[test]
+    fn guest_ram_candidates_keep_microguest_lean_and_target_64mib_with_fallback_for_linux() {
+        assert_eq!(guest_ram_candidates(false, 4096, 0), [MIN_GUEST_RAM_BYTES]);
+
+        let small_linux = guest_ram_candidates(true, 100 * 1024, 64 * 1024);
+        assert_eq!(
+            small_linux,
+            [
+                64 * 1024 * 1024,
+                32 * 1024 * 1024,
+                16 * 1024 * 1024,
+                MIN_GUEST_RAM_BYTES,
+            ]
+        );
+
+        let ax211_linux = guest_ram_candidates(true, 14 * 1024 * 1024, 9 * 1024 * 1024);
+        assert_eq!(ax211_linux[0], MAX_EXTERNAL_GUEST_RAM_BYTES);
+        assert_eq!(ax211_linux[1], 32 * 1024 * 1024);
+        assert_eq!(ax211_linux.len(), 3);
+        assert!(ax211_linux[2] > 24 * 1024 * 1024 && ax211_linux[2] < 32 * 1024 * 1024);
+        assert_eq!(ax211_linux[2] % 4096, 0);
+    }
+
+    #[test]
+    fn drive_bzimage_guest_with_budget_supports_high_step_count_linux_boot() {
+        use alloc::vec;
+
+        let mut ram = vec![0u8; 0x1_0000];
+        let mut bus = VirtioMmioBus::new();
+        let mut devices = PlatformDevices::new();
+        let mut report = DriverDomainReport::default();
+
+        // Emit 2_500 COM1 bytes (exceeding the default 2_048 microguest budget) + HLT.
+        let mut steps = VecDeque::new();
+        for _ in 0..2_500 {
+            let mut s = VmVcpuState::new_protected_mode(0x1000, 0x3000);
+            s.exit_reason = EXIT_IO;
+            s.exit_instr_len = 1;
+            s.io_port = 0x3F8;
+            s.io_size = 1;
+            s.io_data = u32::from(b'.');
+            steps.push_back(s);
+        }
+        let mut hlt = VmVcpuState::new_protected_mode(0x1001, 0x3000);
+        hlt.exit_reason = EXIT_HLT;
+        steps.push_back(hlt);
+
+        let mut runner = MockVcpu { steps };
+        let mut vcpu = VmVcpuState::new_protected_mode(0x1000, 0x3000);
+        assert!(drive_bzimage_guest_with_budget(
+            &mut runner,
+            &mut ram,
+            &mut vcpu,
+            &mut bus,
+            &mut devices,
+            &mut report,
+            EXTERNAL_BZIMAGE_MAX_STEPS,
+            EXTERNAL_BZIMAGE_MAX_EXT_INTR,
+        ));
+        assert_eq!(report.guest_exits, 2_501);
+        assert_eq!(report.guest_log.len(), 2_500);
     }
 }

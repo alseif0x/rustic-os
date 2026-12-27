@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! x86_64 Local APIC (xAPIC MMIO & native x2APIC MSR), I/O APIC MMIO probe, IPIs, and PIT-calibrated TSC.
+//! x86_64 Local APIC (xAPIC MMIO & native x2APIC MSR), I/O APIC MMIO probe, IPIs,
+//! PIC-independent 3-tier TSC/LAPIC timer calibration, and 100 Hz BSP periodic clock.
 use super::{
-    interrupts::{self, Mask, PIT_DIVISOR, PIT_INPUT_HZ, dispatch::VECTOR_LAPIC_SPURIOUS},
+    interrupts::{
+        self, Mask, PIT_DIVISOR, PIT_INPUT_HZ,
+        dispatch::{self, VECTOR_BSP_TICK, VECTOR_LAPIC_SPURIOUS},
+    },
+    io,
     memory::Memory,
     msr, percpu,
 };
@@ -45,7 +50,21 @@ const IOAPIC_REG_ID: u32 = 0x00;
 const IOAPIC_REG_VER: u32 = 0x01;
 const IOAPIC_IOWIN_OFFSET: usize = 0x10;
 
-const CALIBRATION_TICKS: u64 = 2;
+const PIT_CH2_PORT: u16 = 0x42;
+const PIT_CMD_PORT: u16 = 0x43;
+const PC_SPEAKER_PORT: u16 = 0x61;
+const PIT_CH2_MODE0_LOHI: u8 = 0xb0;
+const PC_SPK_GATE2: u8 = 0x01;
+const PC_SPK_OUT2: u8 = 0x20;
+const PC_SPK_NMI_MASK: u8 = 0x0c;
+
+const MAX_TSC_CALIB_SPINS: u64 = 50_000_000;
+const MAX_PIT_POLL_ITERS: u32 = 20_000_000;
+const MIN_VALID_TSC_HZ: u64 = 10_000_000;
+const MAX_VALID_TSC_HZ: u64 = 20_000_000_000;
+const FALLBACK_TSC_HZ: u64 = 2_000_000_000;
+const FALLBACK_LAPIC_TICKS_PER_10MS: u32 = 10_000;
+const BSP_TICK_INTERVAL_MS: u32 = 10;
 
 static LAPIC_VA: AtomicU64 = AtomicU64::new(0);
 static X2APIC_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -54,7 +73,7 @@ static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
 static TSC_BASE_NS: AtomicU64 = AtomicU64::new(0);
 static MONOTONIC_FLOOR_NS: AtomicU64 = AtomicU64::new(0);
-static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
+static LAPIC_TICKS_PER_10MS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ApicInfo {
@@ -139,7 +158,8 @@ fn wait_icr_idle() {
 
 /// Map LAPIC (for xAPIC) and first I/O APIC MMIO pages from MADT, enable BSP LAPIC
 /// (activating native `x2APIC` MSR mode automatically when supported by CPUID or firmware),
-/// validate live I/O APIC registers without disturbing PIC IRQ0, and calibrate TSC.
+/// validate live I/O APIC registers, calibrate TSC/LAPIC without legacy PIC IRQ0, and
+/// migrate the 100 Hz BSP system clock to `VECTOR_BSP_TICK` (250).
 pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &'static str> {
     // SAFETY: Ring-0 BSP read of architectural `IA32_APIC_BASE` MSR (`0x1B`).
     let fw_x2apic = unsafe { (msr::read(IA32_APIC_BASE) & APIC_BASE_X2APIC) != 0 };
@@ -191,7 +211,7 @@ pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &
         return Err("invalid_ioapic_registers");
     }
 
-    let (calibrated, lapic_per_ms) = calibrate_timers();
+    let (calibrated, lapic_per_10ms) = calibrate_timers();
     if calibrated == 0 {
         return Err("tsc_calibration_failed");
     }
@@ -200,7 +220,13 @@ pub(crate) fn initialize(memory: &mut Memory, madt: &Madt) -> Result<ApicInfo, &
     TSC_BASE_NS.store(base_ns, Ordering::Release);
     BOOT_TSC.store(base_tsc, Ordering::Release);
     TSC_HZ.store(calibrated, Ordering::Release);
-    LAPIC_TICKS_PER_MS.store(lapic_per_ms, Ordering::Release);
+    LAPIC_TICKS_PER_10MS.store(lapic_per_10ms, Ordering::Release);
+
+    // Start the 100 Hz BSP Local APIC periodic clock on `VECTOR_BSP_TICK` (250)
+    // and mask legacy 8259 PIC IRQ0 so `clock::ticks()` advances exclusively via
+    // LAPIC without double-ticking (critical on modern S0ix/x2APIC laptops).
+    start_periodic_timer(VECTOR_BSP_TICK, BSP_TICK_INTERVAL_MS);
+    dispatch::mask_pic_timer();
 
     Ok(ApicInfo {
         bsp_apic_id,
@@ -340,16 +366,18 @@ pub(crate) fn read_tsc() -> u64 {
     u64::from(low) | (u64::from(high) << 32)
 }
 
-/// Start this CPU's Local APIC timer in periodic preemption mode firing `vector`
-/// every `interval_ms` milliseconds (calibrated against PIT during boot).
+/// Start this CPU's Local APIC timer in periodic mode firing `vector` every
+/// `interval_ms` milliseconds using the boot-calibrated LAPIC timer rate.
 pub(crate) fn start_periodic_timer(vector: u8, interval_ms: u32) {
     if !X2APIC_ENABLED.load(Ordering::Acquire) && LAPIC_VA.load(Ordering::Acquire) == 0 {
         return;
     }
-    let per_ms = u64::from(LAPIC_TICKS_PER_MS.load(Ordering::Acquire)).max(5_000);
-    let init = per_ms
-        .saturating_mul(u64::from(interval_ms.max(1)))
-        .clamp(10_000, u64::from(u32::MAX)) as u32;
+    let per_10ms = match LAPIC_TICKS_PER_10MS.load(Ordering::Acquire) {
+        0 => u64::from(FALLBACK_LAPIC_TICKS_PER_10MS),
+        v => u64::from(v),
+    };
+    let init = ((u128::from(per_10ms) * u128::from(interval_ms.max(1))) / 10)
+        .clamp(1_000, u128::from(u32::MAX)) as u32;
     let _guard = Mask::acquire();
     write_lapic_reg(LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
     write_lapic_reg(LAPIC_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(vector));
@@ -366,32 +394,149 @@ pub(crate) fn stop_timer() {
     write_lapic_reg(LAPIC_TIMER_INIT_COUNT, 0);
 }
 
-fn calibrate_timers() -> (u64, u32) {
+/// Tier 1 calibration: derive TSC frequency directly from `CPUID.15H` (with
+/// `CPUID.16H` base-MHz crystal inference when `15H.ECX == 0`) and measure the
+/// LAPIC timer countdown rate over a 10 ms `rdtsc` spin window. Zero PIC IRQs.
+fn calibrate_via_cpuid() -> Option<(u64, u32)> {
+    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+    if max_leaf < 0x15 {
+        return None;
+    }
+    let leaf15 = core::arch::x86_64::__cpuid(0x15);
+    let denom = u128::from(leaf15.eax);
+    let numer = u128::from(leaf15.ebx);
+    if denom == 0 || numer == 0 {
+        return None;
+    }
+    let crystal_hz = if leaf15.ecx != 0 {
+        u128::from(leaf15.ecx)
+    } else {
+        if max_leaf < 0x16 {
+            return None;
+        }
+        let leaf16 = core::arch::x86_64::__cpuid(0x16);
+        let base_mhz = u128::from(leaf16.eax & 0xffff);
+        if base_mhz == 0 {
+            return None;
+        }
+        (base_mhz * 1_000_000 * denom) / numer
+    };
+    if crystal_hz == 0 {
+        return None;
+    }
+    let tsc_hz = ((crystal_hz * numer) / denom) as u64;
+    if !(MIN_VALID_TSC_HZ..=MAX_VALID_TSC_HZ).contains(&tsc_hz) {
+        return None;
+    }
+    let tsc_window = tsc_hz / 100;
+    if tsc_window == 0 {
+        return None;
+    }
+
+    let _guard = Mask::acquire();
     write_lapic_reg(LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
     write_lapic_reg(LAPIC_LVT_TIMER, LVT_MASKED);
-    let start_tick = interrupts::wait_next_tick();
     let tsc_start = read_tsc();
     write_lapic_reg(LAPIC_TIMER_INIT_COUNT, u32::MAX);
-    let target_tick = start_tick.saturating_add(CALIBRATION_TICKS);
-    let mut end_tick = start_tick;
-    while end_tick < target_tick {
-        end_tick = interrupts::wait_next_tick();
+    let mut reached = false;
+    for _ in 0..MAX_TSC_CALIB_SPINS {
+        if read_tsc().wrapping_sub(tsc_start) >= tsc_window {
+            reached = true;
+            break;
+        }
+        core::hint::spin_loop();
     }
-    let tsc_end = read_tsc();
     let lapic_cur = read_lapic_reg(LAPIC_TIMER_CURRENT_COUNT);
+    let tsc_end = read_tsc();
     write_lapic_reg(LAPIC_TIMER_INIT_COUNT, 0);
-    let elapsed_ticks = end_tick.saturating_sub(start_tick);
-    let delta_tsc = tsc_end.saturating_sub(tsc_start);
-    if elapsed_ticks == 0 || delta_tsc == 0 {
-        return (0, 0);
+    if !reached {
+        return None;
     }
-    let numerator = u128::from(delta_tsc) * u128::from(PIT_INPUT_HZ);
-    let denominator = u128::from(elapsed_ticks) * u128::from(PIT_DIVISOR);
-    let tsc_hz = (numerator / denominator) as u64;
-    let delta_lapic = u64::from(u32::MAX - lapic_cur);
-    let lapic_hz = (u128::from(delta_lapic) * u128::from(PIT_INPUT_HZ)) / denominator;
-    let lapic_per_ms = (lapic_hz / 1_000).clamp(1_000, u128::from(u32::MAX)) as u32;
-    (tsc_hz, lapic_per_ms)
+    let delta_tsc = tsc_end.wrapping_sub(tsc_start);
+    let delta_lapic = u32::MAX - lapic_cur;
+    if delta_tsc == 0 || delta_lapic < 100 {
+        return None;
+    }
+    let lapic_per_10ms = ((u128::from(delta_lapic) * u128::from(tsc_window))
+        / u128::from(delta_tsc))
+    .clamp(1_000, u128::from(u32::MAX)) as u32;
+    Some((tsc_hz, lapic_per_10ms))
+}
+
+/// Tier 2 calibration: polled 8254 PIT Channel 2 one-shot (`0x61`/`0x42`/`0x43`)
+/// for 10 ms (`PIT_DIVISOR = 11_932` at `1_193_182 Hz`) with a bounded poll
+/// ceiling, measuring TSC and LAPIC timer simultaneously with zero PIC IRQs.
+fn calibrate_via_pit_ch2() -> Option<(u64, u32)> {
+    let _guard = Mask::acquire();
+    // SAFETY: Ring-0 BSP with IF=0 exclusively accesses legacy PIT Channel 2
+    // ports (`0x42`/`0x43`) and Port B (`0x61`) with speaker data bit 1 cleared.
+    unsafe {
+        let orig_61 = io::read_u8(PC_SPEAKER_PORT);
+        if orig_61 == 0xff {
+            return None;
+        }
+        let base_61 = orig_61 & PC_SPK_NMI_MASK;
+        io::write_u8(PC_SPEAKER_PORT, base_61);
+        io::write_u8(PIT_CMD_PORT, PIT_CH2_MODE0_LOHI);
+        io::write_u8(PIT_CH2_PORT, (PIT_DIVISOR & 0xff) as u8);
+        io::write_u8(PIT_CH2_PORT, (PIT_DIVISOR >> 8) as u8);
+        // Mode 0 holds OUT2 (bit 5) low until terminal count; reject floating/stuck ports.
+        let pre_status = io::read_u8(PC_SPEAKER_PORT);
+        if pre_status == 0xff || (pre_status & PC_SPK_OUT2) != 0 {
+            return None;
+        }
+
+        write_lapic_reg(LAPIC_TIMER_DIVIDE_CONFIG, TIMER_DIV_16);
+        write_lapic_reg(LAPIC_LVT_TIMER, LVT_MASKED);
+        let tsc_start = read_tsc();
+        write_lapic_reg(LAPIC_TIMER_INIT_COUNT, u32::MAX);
+        io::write_u8(PC_SPEAKER_PORT, base_61 | PC_SPK_GATE2);
+
+        let mut completed = false;
+        for _ in 0..MAX_PIT_POLL_ITERS {
+            if (io::read_u8(PC_SPEAKER_PORT) & PC_SPK_OUT2) != 0 {
+                completed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let lapic_cur = read_lapic_reg(LAPIC_TIMER_CURRENT_COUNT);
+        let tsc_end = read_tsc();
+        write_lapic_reg(LAPIC_TIMER_INIT_COUNT, 0);
+        io::write_u8(PC_SPEAKER_PORT, base_61);
+
+        if !completed {
+            return None;
+        }
+        let delta_tsc = tsc_end.wrapping_sub(tsc_start);
+        let delta_lapic = u32::MAX - lapic_cur;
+        if delta_tsc == 0 || delta_lapic < 100 {
+            return None;
+        }
+        let pit_hz = u128::from(PIT_INPUT_HZ);
+        let pit_div = u128::from(PIT_DIVISOR);
+        let tsc_hz = ((u128::from(delta_tsc) * pit_hz) / pit_div) as u64;
+        if !(MIN_VALID_TSC_HZ..=MAX_VALID_TSC_HZ).contains(&tsc_hz) {
+            return None;
+        }
+        let lapic_hz = (u128::from(delta_lapic) * pit_hz) / pit_div;
+        let lapic_per_10ms = (lapic_hz / 100).clamp(1_000, u128::from(u32::MAX)) as u32;
+        Some((tsc_hz, lapic_per_10ms))
+    }
+}
+
+/// 3-tier PIC-independent calibration returning `(tsc_hz, lapic_ticks_per_10ms)`:
+/// 1. `CPUID.15H`/`16H` + 10 ms TSC spin (native Intel Alder Lake & modern CPUs),
+/// 2. Polled PIT Channel 2 (`0x61`/`0x42`/`0x43`) bounded 10 ms one-shot (QEMU/legacy),
+/// 3. Deterministic conservative fallback (`2 GHz` TSC / `10_000` LAPIC ticks per 10 ms).
+fn calibrate_timers() -> (u64, u32) {
+    if let Some(calibrated) = calibrate_via_cpuid() {
+        return calibrated;
+    }
+    if let Some(calibrated) = calibrate_via_pit_ch2() {
+        return calibrated;
+    }
+    (FALLBACK_TSC_HZ, FALLBACK_LAPIC_TICKS_PER_10MS)
 }
 
 /// Return the calibrated TSC frequency in Hz (0 before `initialize`).
