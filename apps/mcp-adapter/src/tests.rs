@@ -875,6 +875,65 @@ fn pairing_prompt_interleaves_ping_shows_warning_handles_headless_and_enforces_s
             .is_empty()
     );
     assert!(!init_pair.has_active_session());
+
+    // 6. MCP 2026-07-28 `server/discover` (used by Claude Code 2.1+) with
+    // `_meta["io.rusticos/requestedScope"]` also triggers non-blocking Trusted System Prompt
+    // pairing, stays responsive to `ping`, and emits `DiscoverResult` + paired session on approval.
+    rbus.grants.clear();
+    rbus.pair_poll_count = 0;
+    rbus.pair_polls_before_decision = 1;
+    rbus.pair_decision = "approved";
+    let mut disc_pair = McpSession::new();
+    let disc_started = disc_pair.handle_line(
+        r#"{"jsonrpc":"2.0","id":"server-discover-probe-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"2.1.358"},"io.rusticos/requestedScope":"/work/tienda"}}}"#,
+        &mut rbus,
+        900,
+    );
+    assert!(disc_started.is_empty());
+    assert!(disc_pair.has_pending_work());
+    let disc_done = disc_pair.poll_pending(&mut rbus, 925);
+    assert_eq!(disc_done.len(), 1);
+    let disc_doc = parse_json(&disc_done[0]).unwrap();
+    assert_eq!(
+        disc_doc.get("id").and_then(JsonValue::as_str),
+        Some("server-discover-probe-1")
+    );
+    assert_eq!(
+        disc_doc
+            .get("result")
+            .and_then(|r| r.get("resultType"))
+            .and_then(JsonValue::as_str),
+        Some("complete")
+    );
+    assert!(disc_pair.has_active_session());
+    assert_eq!(disc_pair.active_client_name(), Some("claude-code"));
+
+    // Denied `server/discover` pairing returns a JSON-RPC error and does NOT activate a session.
+    rbus.grants.clear();
+    rbus.pair_poll_count = 0;
+    rbus.pair_polls_before_decision = 1;
+    rbus.pair_decision = "denied";
+    let mut disc_deny = McpSession::new();
+    assert!(
+        disc_deny
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":"disc-deny","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"claude-code"},"io.rusticos/requestedScope":"/work/tienda"}}}"#,
+                &mut rbus,
+                1000,
+            )
+            .is_empty()
+    );
+    let deny_done = disc_deny.poll_pending(&mut rbus, 1025);
+    assert_eq!(deny_done.len(), 1);
+    let deny_doc = parse_json(&deny_done[0]).unwrap();
+    assert_eq!(
+        deny_doc
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_REQUEST)
+    );
+    assert!(!disc_deny.has_active_session());
 }
 
 #[test]
