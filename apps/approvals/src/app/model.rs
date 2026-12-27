@@ -544,6 +544,17 @@ impl ApprovalItem {
         self.state == "pending"
     }
 
+    /// Returns `true` when this ticket mutates live workspace files (not isolated inside a
+    /// mission branch) and therefore MUST use single-use exact-content `Approve Once` (Rule 3).
+    pub(super) fn disallows_for_mission(&self) -> bool {
+        self.service == "vfs"
+            && matches!(
+                self.action.as_str(),
+                "write" | "mkdir" | "unlink" | "rmdir" | "rename" | "tar_create" | "tar_extract"
+            )
+            && !self.resource.starts_with("/missions/")
+    }
+
     pub(super) fn reached_inspection_cap(&self) -> bool {
         self.full_content.len() >= MAX_APPROVAL_CONTENT_BYTES
     }

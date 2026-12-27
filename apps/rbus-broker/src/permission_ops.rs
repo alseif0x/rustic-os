@@ -21,7 +21,9 @@ use crate::agent_pairing_ops::is_forbidden_agent_workspace;
 use crate::app_firewall::{
     AppEgressMode, canonicalize_ip_literal, is_valid_exact_egress_host, strip_host_brackets,
 };
-use crate::approval_preview::{format_binary_preview, format_value_preview};
+use crate::approval_preview::{
+    format_binary_preview, format_net_approval_full_content, format_value_full,
+};
 use crate::approval_schema::{encode_exact_summary, map_approval_error};
 use crate::engine::{
     ApprovalRecord, BrokerEngine, BrokerFs, DEFAULT_APPROVAL_TTL_TICKS, ExecFailure, ExecSuccess,
@@ -633,6 +635,59 @@ fn record_is_secret_bearing(rec: &ApprovalRecord) -> bool {
     false
 }
 
+/// Returns `true` when `action` mutates filesystem state on the `vfs` service.
+pub(crate) fn is_mutating_vfs_action(action: &str) -> bool {
+    matches!(
+        action,
+        "write" | "mkdir" | "unlink" | "rmdir" | "rename" | "tar_create" | "tar_extract"
+    )
+}
+
+fn is_mission_branch_path(raw: &str) -> bool {
+    normalize_workspace_path(raw).is_ok_and(|p| p.starts_with("/missions/"))
+}
+
+/// Returns `true` when `req` mutates live workspace files (not isolated inside a mission branch).
+///
+/// Rule 3 requires single-use exact-content approval (`mode="once"`) for every live workspace
+/// mutation; standing `mode="for_mission"` approvals are forbidden on live VFS mutations so
+/// subsequent unseen content can never overwrite real user files without re-asking.
+pub(crate) fn is_live_vfs_mutation_req(req: &CallRequest, raw_path: &str) -> bool {
+    if req.service != "vfs" || !is_mutating_vfs_action(&req.action) {
+        return false;
+    }
+    if req
+        .arg("mission_id")
+        .and_then(Value::as_u64)
+        .is_some_and(|id| id > 0)
+    {
+        return false;
+    }
+    let path_in_branch = !raw_path.is_empty() && is_mission_branch_path(raw_path);
+    let dest_in_branch = req
+        .arg("dest")
+        .and_then(Value::as_str)
+        .is_none_or(is_mission_branch_path);
+    !(path_in_branch && dest_in_branch)
+}
+
+/// Returns `true` when an [`ApprovalRecord`] gates a live workspace VFS mutation.
+pub(crate) fn is_live_vfs_mutation(rec: &ApprovalRecord) -> bool {
+    if rec.permission_spec.is_some() {
+        return false;
+    }
+    if let Some(ref req) = rec.stored_request {
+        let raw_path = req
+            .arg("path")
+            .and_then(Value::as_str)
+            .unwrap_or(&rec.exact.resource);
+        return is_live_vfs_mutation_req(req, raw_path);
+    }
+    rec.exact.service == "vfs"
+        && is_mutating_vfs_action(&rec.exact.action)
+        && !is_mission_branch_path(&rec.exact.resource)
+}
+
 /// Extracts the full exact non-secret payload of an approval ticket for human inspection.
 pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
     if record_is_secret_bearing(rec) {
@@ -650,19 +705,18 @@ pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
             },
             _ => rec.exact.preview.clone(),
         },
-        ("net", _) => match req.arg("body").or_else(|| req.arg("message")) {
-            Some(Value::Str(s)) => s.clone(),
-            Some(Value::Bytes(b)) => match core::str::from_utf8(b) {
-                Ok(text) => String::from(text),
-                Err(_) => format_binary_preview(b, 256),
-            },
-            _ => rec.exact.preview.clone(),
-        },
+        ("net", action) => format_net_approval_full_content(action, req),
         _ => {
             let mut out = rec.exact.preview.clone();
             let mut extra = String::new();
+            let is_run_start = req.service == "run" && req.action == "start";
             for (k, v) in &req.args {
                 if matches!(k.as_str(), "reason" | "agent_reason") {
+                    continue;
+                }
+                // `run.start` preview already includes the complete `args=[...]` list; skip
+                // repeating it unless the preview itself omitted it.
+                if is_run_start && k == "args" && out.contains("args=[") {
                     continue;
                 }
                 if !extra.is_empty() {
@@ -682,7 +736,7 @@ pub(crate) fn extract_approval_full_content(rec: &ApprovalRecord) -> String {
                         let _ = write!(extra, "{k}={}", format_binary_preview(b, 64));
                     }
                     other => {
-                        let formatted = format_value_preview(other, 0, 2_048);
+                        let formatted = format_value_full(other, 0);
                         let _ = write!(extra, "{k}={formatted}");
                     }
                 }

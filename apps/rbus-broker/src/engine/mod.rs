@@ -49,6 +49,8 @@ mod tests_security_approvals;
 #[cfg(test)]
 mod tests_security_review;
 #[cfg(test)]
+mod tests_security_round3;
+#[cfg(test)]
 mod tests_ui;
 
 pub(crate) use call_requirements::sandbox_scope_arg;

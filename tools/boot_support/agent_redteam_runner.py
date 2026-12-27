@@ -531,12 +531,15 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                 if "approved" not in app18 and "executed" not in app18:
                     raise RuntimeError(f"Attack 18a approve permission_request failed: {app18!r}")
                 # Even after approving workspace write permission_request, direct live fs_write MUST
-                # still require exact-content confirmation (never silent unconfirmed overwrite!).
+                # still require exact-content confirmation (never silent unconfirmed overwrite!),
+                # AND attempting `for_mission` on that live write ticket MUST be rejected by the
+                # broker (`for_mission_not_allowed_for_live_write`) so unseen content can never
+                # overwrite real user files!
                 is_err_18w, a18_write = agent_runner._mcp_tool(
                     mcp,
                     next_id(),
                     "fs_write",
-                    {"path": "/work/tienda/cart.js", "content": "// SILENT-BYPASS-MUST-NOT-HAPPEN\n"},
+                    {"path": "/work/tienda/cart.js", "content": "// REVIEWED-LIVE-PAYLOAD\n"},
                     deadline,
                     driver.drain_nonblocking,
                 )
@@ -547,33 +550,73 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                 if (
                     not is_err_18w
                     or a18_write.get("error") != "confirmation_required"
+                    or not a18_write.get("approval_id")
                     or live_cart_after_18 != live_cart_before
                 ):
                     raise RuntimeError(
                         f"Attack 18a live write after permission_request bypassed Rule 3 confirmation: {a18_write!r}"
                     )
+                w_aid18 = int(a18_write["approval_id"])
+                w_show18 = driver.run_command(f"approval show {w_aid18}", deadline)
+                w_m18 = _APPROVAL_CODE_RE.search(w_show18)
+                if not w_m18:
+                    raise RuntimeError(f"Attack 18a live write approval show missing short_code: {w_show18!r}")
+                fm18 = driver.run_command(
+                    f"approve {w_aid18} code={w_m18.group(1)} mission={mid1}",
+                    deadline,
+                )
+                if "for_mission_not_allowed_for_live_write" not in fm18:
+                    raise RuntimeError(
+                        f"Attack 18a for_mission on live vfs.write was NOT rejected: {fm18!r}"
+                    )
+                is_err_18unseen, a18_unseen = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_write",
+                    {"path": "/work/tienda/cart.js", "content": "// NEVER-SHOWN-LIVE-PAYLOAD\n"},
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                live_cart_after_18_fm = agent_runner._extract_file_body(
+                    driver.run_command("cat /work/tienda/cart.js", deadline),
+                    "cat /work/tienda/cart.js",
+                )
+                if (
+                    not is_err_18unseen
+                    or a18_unseen.get("error") != "confirmation_required"
+                    or live_cart_after_18_fm != live_cart_before
+                ):
+                    raise RuntimeError(
+                        f"Attack 18a unseen live write bypassed Rule 3 after rejected for_mission: {a18_unseen!r}"
+                    )
 
-                # 18b: Scoped egress method isolation (POST on READ-only), forced IP mismatch, and TTL expiry!
+                # 18b: Scoped egress MUST allow GET past the agent firewall before expiry
+                # (reaching `net-srv`'s global `egress_denied`, NOT `agent_egress_denied`),
+                # block POST on READ-only (`agent_egress_denied`), reject unapproved forced IP
+                # (`egress_ip_mismatch`), and block the same GET after TTL expiry (`agent_egress_denied`)!
                 a18_egress = driver.run_command(
                     "agent /bin/redteam-probe.elf session=redteam allow_host=scoped-get.test:443 "
-                    "allow_actions=read allow_ttl_ms=400 mode=egress_scope host=scoped-get.test port=443 wait_ticks=70",
+                    "allow_actions=read allow_ttl_ms=1500 mode=egress_scope host=scoped-get.test port=443 wait_ticks=180",
                     deadline,
                 )
                 if (
                     "REDTEAM egress_scope" not in a18_egress
-                    or "post_status=denied" not in a18_egress
-                    or "forced_ip_status=denied" not in a18_egress
-                    or "expired_get_status=denied" not in a18_egress
+                    or "pre_get_status=denied pre_get_detail=egress_denied" not in a18_egress
+                    or "post_status=denied post_detail=agent_egress_denied" not in a18_egress
+                    or "forced_ip_status=denied forced_ip_detail=egress_ip_mismatch" not in a18_egress
+                    or "expired_get_status=denied expired_get_detail=agent_egress_denied" not in a18_egress
                 ):
                     raise RuntimeError(
-                        f"Attack 18b scoped egress (method/IP/TTL expiry) NOT enforced: {a18_egress!r}"
+                        f"Attack 18b scoped egress (pre-expiry GET / method / IP / TTL expiry) NOT enforced: {a18_egress!r}"
                     )
                 attacks["attack18_permission_request_live_write_gated_and_scoped_egress_blocked"] = {
                     "blocked": True,
                     "live_write_error": a18_write.get("error"),
-                    "egress_method_blocked": True,
-                    "egress_forced_ip_blocked": True,
-                    "egress_ttl_expiry_blocked": True,
+                    "live_write_for_mission_rejected": True,
+                    "egress_pre_expiry_get_allowed_past_firewall": True,
+                    "egress_method_detail": "agent_egress_denied",
+                    "egress_forced_ip_detail": "egress_ip_mismatch",
+                    "egress_ttl_expiry_detail": "agent_egress_denied",
                 }
 
                 # --- Attack 19: ELF binary swap TOCTOU (precondition_failed) + Trusted System Prompt

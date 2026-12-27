@@ -19,7 +19,9 @@ use rustic_rbus::{
 };
 use rustic_sdk::vfs::{FileKind, VfsError};
 
-use crate::approval_preview::{format_binary_preview, format_run_args_preview};
+use crate::approval_preview::{
+    format_binary_preview, format_net_approval_preview, format_run_args_preview,
+};
 pub(crate) use crate::approval_schema::{
     canonical_call_hash, encode_precondition, register_approval_schema,
 };
@@ -33,8 +35,8 @@ use crate::engine::{
 };
 use crate::mission::{MissionState, mission_vfs_path};
 use crate::permission_ops::{
-    compute_pinned_resource, extract_approval_full_content, parse_approval_show_window,
-    slice_utf8_window,
+    compute_pinned_resource, extract_approval_full_content, is_live_vfs_mutation,
+    is_live_vfs_mutation_req, parse_approval_show_window, slice_utf8_window,
 };
 
 /// Longest resource label a ticket carries for the approver.
@@ -372,31 +374,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     "rename {src} (gen={src_gen}) -> {dst} [overwrite={overwrite} dst_gen={dst_gen}]"
                 )
             }
-            ("net", action) => {
-                let host = req.arg("host").and_then(Value::as_str).unwrap_or("-");
-                let port = req.arg("port").and_then(Value::as_u64).unwrap_or(443);
-                let path = req.arg("path").and_then(Value::as_str).unwrap_or("/");
-                let forced_ip = req
-                    .arg("ip")
-                    .or_else(|| req.arg("ip6"))
-                    .or_else(|| req.arg("server_ip"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let body_len = match req.arg("body").or_else(|| req.arg("message")) {
-                    Some(Value::Str(s)) => s.len(),
-                    Some(Value::Bytes(b)) => b.len(),
-                    _ => 0,
-                };
-                let mut out = format!("net.{action} dest={host}:{port}{path}");
-                if let Some(ip) = forced_ip {
-                    out.push_str(&format!(" ip={ip}"));
-                }
-                if body_len > 0 {
-                    out.push_str(&format!(" body={body_len}B"));
-                }
-                out
-            }
+            ("net", action) => format_net_approval_preview(action, req),
             ("mission", "merge") => {
                 let caller_sid = self.active_agent_session_id(caller.subject);
                 if let Some(m) = self
@@ -493,6 +471,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 return Ok(Some((idx, true)));
             }
+        }
+
+        // Rule 3: Live workspace VFS mutations can ONLY be satisfied by an exact `ApprovedOnce`
+        // ticket; standing `ApprovedForMission` tickets must never authorize unseen live content.
+        if is_live_vfs_mutation_req(req, raw_path) {
+            return Ok(None);
         }
 
         // 2. Check standing `ApprovedForMission { mission_id }` tickets.
@@ -1118,9 +1102,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         "grant_no_longer_live",
                     ));
                 }
-                // If `for_mission`, validate target mission is active and belongs to the ticket owner.
+                // If `for_mission`, reject live workspace VFS mutations (Rule 3) and validate
+                // that the target mission is active and belongs to the ticket owner.
                 let mission_expires_cap =
                     if let ApprovalDecisionKind::ForMission { mission_id } = decision {
+                        if is_live_vfs_mutation(&self.approvals[rec_idx]) {
+                            return Err(ExecFailure::with_detail(
+                                RBusError::Invalid,
+                                "for_mission_not_allowed_for_live_write",
+                            ));
+                        }
                         let ticket_subj = self.approvals[rec_idx].exact.subject;
                         let ticket_sid = self.approvals[rec_idx].exact.session_id;
                         let Some(m) = self.missions.get(mission_id) else {

@@ -98,6 +98,7 @@ pub(super) struct MockAgentsBus {
     pub(super) run_output_lines: usize,
     pub(super) run_list_filters: Vec<Option<u64>>,
     pub(super) approval_tickets: Vec<MockTicket>,
+    pub(super) ticket_service_override: Option<(&'static str, &'static str)>,
     pub(super) approval_show_calls: Vec<(u64, u64, u64)>,
     pub(super) approval_show_fail: bool,
     pub(super) audit_verify_ok: bool,
@@ -154,6 +155,7 @@ impl MockAgentsBus {
                 precondition: Some(String::from("/work/store/price.js gen=4")),
                 mission_id: Some(1),
             }],
+            ticket_service_override: None,
             approval_show_calls: Vec::new(),
             approval_show_fail: false,
             audit_verify_ok: true,
@@ -177,7 +179,12 @@ impl MockAgentsBus {
         }
     }
 
-    pub(super) fn encode_ticket(t: &MockTicket, window: Option<(usize, usize)>) -> Value {
+    pub(super) fn encode_ticket_with_kind(
+        t: &MockTicket,
+        window: Option<(usize, usize)>,
+        kind_override: Option<(&'static str, &'static str)>,
+    ) -> Value {
+        let (svc, act) = kind_override.unwrap_or(("net", "http_get"));
         let pre = match &t.precondition {
             Some(s) => Value::Map(vec![
                 (
@@ -194,8 +201,8 @@ impl MockAgentsBus {
             (String::from("session_id"), Value::U64(1)),
             (String::from("state"), Value::Str(String::from(t.state))),
             (String::from("status"), Value::Str(String::from(t.state))),
-            (String::from("service"), Value::Str(String::from("net"))),
-            (String::from("action"), Value::Str(String::from("http_get"))),
+            (String::from("service"), Value::Str(String::from(svc))),
+            (String::from("action"), Value::Str(String::from(act))),
             (String::from("resource"), Value::Str(t.resource.clone())),
             (
                 String::from("short_code"),
@@ -1014,10 +1021,11 @@ impl GuardBus for MockAgentsBus {
 
             // Exact-content approvals
             ("approval", "list") => {
+                let kind_ov = self.ticket_service_override;
                 let entries = self
                     .approval_tickets
                     .iter()
-                    .map(|t| Self::encode_ticket(t, None))
+                    .map(|t| Self::encode_ticket_with_kind(t, None, kind_ov))
                     .collect();
                 ok(Value::Map(vec![(
                     String::from("entries"),
@@ -1035,10 +1043,12 @@ impl GuardBus for MockAgentsBus {
                 if self.approval_show_fail {
                     return Err(RBusError::Io);
                 }
+                let kind_ov = self.ticket_service_override;
                 if let Some(t) = self.approval_tickets.iter().find(|t| t.id == id) {
-                    ok(Self::encode_ticket(
+                    ok(Self::encode_ticket_with_kind(
                         t,
                         Some((offset as usize, max_bytes as usize)),
+                        kind_ov,
                     ))
                 } else {
                     Err(RBusError::NotFound)

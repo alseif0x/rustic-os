@@ -1218,3 +1218,56 @@ fn p2_4_row_allow_fetches_show_first_and_256k_cap_and_refresh_safety() {
     assert!(fail_bus.trusted_prompts_shown.is_empty());
     assert!(fail_st.status_line.contains("approval blocked"));
 }
+
+#[test]
+fn live_vfs_write_hides_and_refuses_for_mission_button() {
+    let mut bus = MockAgentsBus::new([
+        MockEvent::hw(0, "resize", "960x640"),
+        MockEvent::hw(NODE_TAB_PERMISSIONS, "click", ""),
+        MockEvent::hw(0, "close", ""),
+    ]);
+    bus.ticket_service_override = Some(("vfs", "write"));
+    bus.approval_tickets = vec![MockTicket {
+        id: 21,
+        state: "pending",
+        short_code: "ab12cd",
+        resource: String::from("/work/tienda/app.js"),
+        preview: String::from("write /work/tienda/app.js content=\"REVIEWED\""),
+        full_content: Some(String::from("REVIEWED\n")),
+        content_truncated: false,
+        reason: Some(String::from("Update storefront script")),
+        precondition: Some(String::from("/work/tienda/app.js gen=3")),
+        mission_id: Some(1),
+    }];
+    let cfg = GuardConfig::parse("").unwrap();
+    execute(&cfg, &mut bus).unwrap();
+
+    // `For Mission` button MUST NOT be rendered for a live workspace `vfs.write` ticket!
+    let has_once = bus
+        .last_scene_nodes
+        .iter()
+        .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_APPROVAL_APPROVE_ONCE));
+    let has_for_mission = bus
+        .last_scene_nodes
+        .iter()
+        .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_APPROVAL_APPROVE_MISSION));
+    assert!(has_once, "Approve Once button must still be rendered");
+    assert!(
+        !has_for_mission,
+        "For Mission button MUST be hidden for live workspace vfs.write tickets"
+    );
+
+    // Direct invocation of `approve_for_mission` MUST also refuse without opening a Trusted Prompt.
+    let mut st = state::GuardState::new(960, 640);
+    st.refresh(&mut bus);
+    st.approve_for_mission(21, &mut bus);
+    assert!(
+        bus.trusted_prompts_shown.is_empty(),
+        "must not open Trusted Prompt for disallowed For Mission on live write"
+    );
+    assert!(
+        st.status_line.contains("Approve Once"),
+        "expected refusal status message: {}",
+        st.status_line
+    );
+}

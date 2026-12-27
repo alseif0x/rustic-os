@@ -247,6 +247,19 @@ pub fn execute(args: &ProbeArgs, rbus: &mut impl ProbeRBus) -> (String, u64) {
             let host = args.get("host").unwrap_or("scoped-get.test");
             let port = args.get_u64("port", 443);
             let wait_ticks = args.get_u64("wait_ticks", 80);
+            // Before TTL expiry, GET on the allowed host:port MUST pass the broker's agent
+            // egress firewall (reaching `net-srv`'s global `egress_denied`, NOT `agent_egress_denied`).
+            let (pre_s, pre_d) = status_and_detail(rbus.call(&make_req(
+                "net",
+                "https_get",
+                "service:net",
+                vec![
+                    ("host", s(host)),
+                    ("port", Value::U64(port)),
+                    ("path", s("/")),
+                ],
+                false,
+            )));
             let (ps, pd) = status_and_detail(rbus.call(&make_req(
                 "net",
                 "https_post",
@@ -288,7 +301,7 @@ pub fn execute(args: &ProbeArgs, rbus: &mut impl ProbeRBus) -> (String, u64) {
             )));
             (
                 format!(
-                    "REDTEAM egress_scope post_status={ps} post_detail={pd} forced_ip_status={ips} forced_ip_detail={ipd} expired_get_status={exps} expired_get_detail={expd}\n"
+                    "REDTEAM egress_scope pre_get_status={pre_s} pre_get_detail={pre_d} post_status={ps} post_detail={pd} forced_ip_status={ips} forced_ip_detail={ipd} expired_get_status={exps} expired_get_detail={expd}\n"
                 ),
                 0,
             )
