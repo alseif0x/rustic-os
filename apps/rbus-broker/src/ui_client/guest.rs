@@ -395,6 +395,17 @@ impl UiBackend for CompositorClient {
         action: &str,
         arg: &str,
     ) -> Result<u64, UiCallError> {
+        self.dispatch_action_with_admin(window_id, node_id, action, arg, false)
+    }
+
+    fn dispatch_action_with_admin(
+        &mut self,
+        window_id: u32,
+        node_id: u32,
+        action: &str,
+        arg: &str,
+        is_admin: bool,
+    ) -> Result<u64, UiCallError> {
         let encoded = encode_action_payload(action, arg)?;
         let (off, len) = self.write_in(&encoded)?;
         let reply = self.rpc(
@@ -404,7 +415,7 @@ impl UiBackend for CompositorClient {
                 u64::from(node_id),
                 off,
                 len,
-                0,
+                u64::from(is_admin),
                 0,
                 0,
             ],
@@ -444,12 +455,15 @@ impl UiBackend for CompositorClient {
                 node_id: 0,
                 action: String::new(),
                 arg: String::new(),
+                origin: UiInputOrigin::Hardware,
+                synthetic_admin: false,
             });
         }
         let node_id =
             u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
         let byte_len = usize::try_from(reply[3])
             .map_err(|_| UiCallError::new(RBusError::TooLarge, "bounds"))?;
+        let (origin, synthetic_admin) = decode_event_origin_flags(reply[4])?;
         let raw = self.read_out(byte_len)?;
         let (action, arg) = decode_event_payload(&raw)?;
         Ok(UiEvent {
@@ -457,6 +471,8 @@ impl UiBackend for CompositorClient {
             node_id,
             action,
             arg,
+            origin,
+            synthetic_admin,
         })
     }
 
@@ -1057,6 +1073,55 @@ impl UiBackend for CompositorClient {
             return Err(map_ui_status(reply[0]));
         }
         UiShellState::unpack(reply[1])
+    }
+
+    fn trusted_prompt_show(
+        &mut self,
+        req: &UiTrustedPromptRequest,
+    ) -> Result<UiTrustedPromptShown, UiCallError> {
+        let encoded = encode_trusted_prompt_payload(req)?;
+        let (off, len) = self.write_in(&encoded)?;
+        let reply = self.rpc(
+            [UI_OP_TRUSTED_PROMPT_SHOW, off, len, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(UiTrustedPromptShown {
+            prompt_id: reply[1],
+            created_ms: reply[2],
+            blits: reply[3],
+        })
+    }
+
+    fn trusted_prompt_poll(&mut self) -> Result<UiTrustedPromptPoll, UiCallError> {
+        let reply = self.rpc(
+            [UI_OP_TRUSTED_PROMPT_POLL, 0, 0, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        decode_trusted_prompt_poll_reply(reply)
+    }
+
+    fn trusted_prompt_dismiss(
+        &mut self,
+        prompt_id: u64,
+    ) -> Result<UiTrustedPromptDismissed, UiCallError> {
+        let reply = self.rpc(
+            [UI_OP_TRUSTED_PROMPT_DISMISS, prompt_id, 0, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(UiTrustedPromptDismissed {
+            dismissed: reply[1] != 0,
+            prompt_id: reply[2],
+            blits: reply[3],
+        })
     }
 }
 

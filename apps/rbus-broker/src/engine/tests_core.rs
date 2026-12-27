@@ -216,6 +216,9 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "set_telemetry",
             "shell_overlay",
             "tiling",
+            "trusted_prompt_show",
+            "trusted_prompt_poll",
+            "trusted_prompt_dismiss",
         ]
     );
 

@@ -814,6 +814,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         ("ui", "poll_launch") => {
                             payload.get("has_launch").and_then(Value::as_bool) == Some(false)
                         }
+                        ("ui", "trusted_prompt_poll") => {
+                            payload.get("has_decision").and_then(Value::as_bool) != Some(true)
+                        }
                         ("pty", "read") => match payload.get("data") {
                             Some(Value::Bytes(b)) => b.is_empty(),
                             _ => true,
@@ -1047,7 +1050,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "close") => self.exec_ui_close(caller, req),
             ("ui", "set_scene") => self.exec_ui_set_scene(caller, req),
             ("ui", "tree") => self.exec_ui_tree(req),
-            ("ui", "action") => self.exec_ui_action(req),
+            ("ui", "action") => self.exec_ui_action(caller, req),
             ("ui", "poll_event") => self.exec_ui_poll_event(caller, req),
             ("ui", "capture") => self.exec_ui_capture(caller, req),
             ("ui", "cursor") => self.exec_ui_cursor(),
@@ -1073,6 +1076,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "set_telemetry") => self.exec_ui_set_telemetry(req),
             ("ui", "shell_overlay") => self.exec_ui_shell_overlay(req),
             ("ui", "tiling") => self.exec_ui_tiling(req),
+            ("ui", "trusted_prompt_show") => self.exec_ui_trusted_prompt_show(caller, req),
+            ("ui", "trusted_prompt_poll") => self.exec_ui_trusted_prompt_poll(caller),
+            ("ui", "trusted_prompt_dismiss") => self.exec_ui_trusted_prompt_dismiss(caller, req),
             ("keyring", "set") => self.exec_keyring_set(caller, req),
             ("keyring", "get") => self.exec_keyring_get(caller, req),
             ("keyring", "list") => self.exec_keyring_list(req),

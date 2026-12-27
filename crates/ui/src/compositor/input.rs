@@ -7,8 +7,9 @@ use alloc::vec::Vec;
 
 use crate::icons::CursorShape;
 use crate::input::{
-    ABS_MAX, InputEvent, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT,
-    KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, MouseButton, translate_key,
+    ABS_MAX, InputEvent, InputOrigin, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT,
+    KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, MouseButton,
+    translate_key,
 };
 use crate::semantic::{NodeId, Role, SemanticTree};
 
@@ -27,6 +28,10 @@ impl Desktop {
     /// resize, taskbar interaction, and active window actions.
     /// close/taskbar chrome, semantic controls, and dirty damage, and returns all emitted outcomes.
     pub fn handle_input(&mut self, event: InputEvent) -> Vec<DesktopOutcome> {
+        if self.has_trusted_prompt() {
+            self.handle_trusted_prompt_input(event, InputOrigin::Hardware);
+            return Vec::new();
+        }
         let mut outcomes = Vec::new();
         match event {
             InputEvent::PointerMoveAbs { x_norm, y_norm } => {

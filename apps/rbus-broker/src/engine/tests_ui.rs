@@ -12,16 +12,21 @@ use alloc::vec;
 use alloc::vec::Vec;
 use rustic_rbus::{ActionMask, AutonomyMode, ConfirmationPolicy, GrantIssuePayload, ResourceScope};
 
+type MockUiEvent = (u32, String, String, crate::ui_client::UiInputOrigin, bool);
+
 pub(super) struct MockUi {
     windows: Vec<crate::ui_client::UiWindowSummary>,
     trees: BTreeMap<u32, Vec<UiNode>>,
-    events: BTreeMap<u32, Vec<(u32, String, String)>>,
+    events: BTreeMap<u32, Vec<MockUiEvent>>,
     launches: Vec<String>,
     clipboard: String,
     keymap_mode: u8,
     shell_cfg: crate::ui_client::UiShellConfig,
     shell_telemetry: crate::ui_client::UiShellTelemetry,
     shell_state: crate::ui_client::UiShellState,
+    active_trusted_prompt: Option<(u64, u64)>,
+    last_trusted_decision: Option<(u64, u8)>,
+    next_trusted_prompt_id: u64,
     next_id: u32,
     blits: u64,
 }
@@ -38,6 +43,9 @@ impl MockUi {
             shell_cfg: crate::ui_client::UiShellConfig::default(),
             shell_telemetry: crate::ui_client::UiShellTelemetry::default(),
             shell_state: crate::ui_client::UiShellState::default(),
+            active_trusted_prompt: None,
+            last_trusted_decision: None,
+            next_trusted_prompt_id: 1,
             next_id: 1,
             blits: 1,
         }
@@ -164,11 +172,31 @@ impl UiBackend for MockUi {
         action: &str,
         arg: &str,
     ) -> Result<u64, UiCallError> {
+        self.dispatch_action_with_admin(window_id, node_id, action, arg, false)
+    }
+
+    fn dispatch_action_with_admin(
+        &mut self,
+        window_id: u32,
+        node_id: u32,
+        action: &str,
+        arg: &str,
+        is_admin: bool,
+    ) -> Result<u64, UiCallError> {
+        if self.active_trusted_prompt.is_some() {
+            return Err(UiCallError::new(RBusError::Denied, "trusted_prompt_active"));
+        }
         if !self.windows.iter().any(|w| w.id == window_id) {
             return Err(UiCallError::new(RBusError::NotFound, "not_found"));
         }
         let q = self.events.entry(window_id).or_default();
-        q.push((node_id, String::from(action), String::from(arg)));
+        q.push((
+            node_id,
+            String::from(action),
+            String::from(arg),
+            crate::ui_client::UiInputOrigin::Synthetic,
+            is_admin,
+        ));
         Ok(q.len() as u64)
     }
 
@@ -189,12 +217,14 @@ impl UiBackend for MockUi {
         if let Some(q) = self.events.get_mut(&window_id)
             && !q.is_empty()
         {
-            let (node_id, action, arg) = q.remove(0);
+            let (node_id, action, arg, origin, synthetic_admin) = q.remove(0);
             return Ok(crate::ui_client::UiEvent {
                 has_event: true,
                 node_id,
                 action,
                 arg,
+                origin,
+                synthetic_admin,
             });
         }
         Ok(crate::ui_client::UiEvent {
@@ -202,6 +232,8 @@ impl UiBackend for MockUi {
             node_id: 0,
             action: String::new(),
             arg: String::new(),
+            origin: crate::ui_client::UiInputOrigin::Hardware,
+            synthetic_admin: false,
         })
     }
 
@@ -217,6 +249,9 @@ impl UiBackend for MockUi {
         w: u32,
         h: u32,
     ) -> Result<crate::ui_client::UiCapture, UiCallError> {
+        if self.active_trusted_prompt.is_some() {
+            return Err(UiCallError::new(RBusError::Denied, "trusted_prompt_active"));
+        }
         let win = self
             .windows
             .iter()
@@ -321,6 +356,9 @@ impl UiBackend for MockUi {
     }
 
     fn screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), UiCallError> {
+        if self.active_trusted_prompt.is_some() {
+            return Err(UiCallError::new(RBusError::Denied, "trusted_prompt_active"));
+        }
         Ok((640, 400, b"\x89PNG\r\n\x1a\nmock-png".to_vec()))
     }
 
@@ -370,6 +408,84 @@ impl UiBackend for MockUi {
         self.shell_state = self.shell_state.apply_control(sub_op, arg1, arg2)?;
         self.blits += 1;
         Ok(self.shell_state)
+    }
+
+    fn trusted_prompt_show(
+        &mut self,
+        req: &crate::ui_client::UiTrustedPromptRequest,
+    ) -> Result<crate::ui_client::UiTrustedPromptShown, UiCallError> {
+        let _ = crate::ui_client::encode_trusted_prompt_payload(req)?;
+        let id = if req.prompt_id == 0 {
+            let assigned = self.next_trusted_prompt_id;
+            self.next_trusted_prompt_id = assigned.saturating_add(1).max(1);
+            assigned
+        } else {
+            self.next_trusted_prompt_id = self.next_trusted_prompt_id.max(req.prompt_id + 1);
+            req.prompt_id
+        };
+        self.active_trusted_prompt = Some((id, req.created_ms));
+        self.last_trusted_decision = None;
+        self.blits += 1;
+        Ok(crate::ui_client::UiTrustedPromptShown {
+            prompt_id: id,
+            created_ms: req.created_ms,
+            blits: self.blits,
+        })
+    }
+
+    fn trusted_prompt_poll(
+        &mut self,
+    ) -> Result<crate::ui_client::UiTrustedPromptPoll, UiCallError> {
+        let (active, active_prompt_id) = match self.active_trusted_prompt {
+            Some((id, _)) => (true, id),
+            None => (false, 0),
+        };
+        let (has_decision, decision_prompt_id, decision_code) =
+            match self.last_trusted_decision.take() {
+                Some((id, code)) => (true, id, code),
+                None => (false, 0, 0),
+            };
+        Ok(crate::ui_client::UiTrustedPromptPoll {
+            active,
+            active_prompt_id,
+            armed: false,
+            remaining_arming_ms: if active {
+                crate::ui_client::TRUSTED_PROMPT_ARMING_DELAY_MS
+            } else {
+                0
+            },
+            has_decision,
+            decision_prompt_id,
+            decision_code,
+        })
+    }
+
+    fn trusted_prompt_dismiss(
+        &mut self,
+        prompt_id: u64,
+    ) -> Result<crate::ui_client::UiTrustedPromptDismissed, UiCallError> {
+        let Some((active_id, _)) = self.active_trusted_prompt else {
+            return Ok(crate::ui_client::UiTrustedPromptDismissed {
+                dismissed: false,
+                prompt_id: 0,
+                blits: self.blits,
+            });
+        };
+        if prompt_id != 0 && prompt_id != active_id {
+            return Ok(crate::ui_client::UiTrustedPromptDismissed {
+                dismissed: false,
+                prompt_id: 0,
+                blits: self.blits,
+            });
+        }
+        self.active_trusted_prompt = None;
+        self.last_trusted_decision = Some((active_id, 3));
+        self.blits += 1;
+        Ok(crate::ui_client::UiTrustedPromptDismissed {
+            dismissed: true,
+            prompt_id: active_id,
+            blits: self.blits,
+        })
     }
 }
 

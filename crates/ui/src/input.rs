@@ -217,6 +217,53 @@ pub enum KeyKind {
     PrintScreen,
 }
 
+/// Origin provenance of an input or UI semantic action event.
+///
+/// Hardware events originate from physical input devices (`virtio-input-drv`, PS/2, QMP);
+/// synthetic events originate from programmatic IPC (`ui.action` or synthetic injection).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum InputOrigin {
+    #[default]
+    Hardware = 0,
+    Synthetic = 1,
+}
+
+impl InputOrigin {
+    /// Decodes a raw `u8` wire discriminant (`0 = Hardware`, `1 = Synthetic`).
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Hardware),
+            1 => Some(Self::Synthetic),
+            _ => None,
+        }
+    }
+
+    /// Parses `"hardware"` or `"synthetic"` (ASCII case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("hardware") {
+            Some(Self::Hardware)
+        } else if raw.eq_ignore_ascii_case("synthetic") {
+            Some(Self::Synthetic)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical lowercase string label (`"hardware"` or `"synthetic"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Synthetic => "synthetic",
+        }
+    }
+
+    /// Returns `true` strictly when this event originated from physical hardware input.
+    pub const fn is_hardware(self) -> bool {
+        matches!(self, Self::Hardware)
+    }
+}
+
 /// Normalized pointer or keyboard event consumed by [`crate::Desktop::handle_input`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputEvent {

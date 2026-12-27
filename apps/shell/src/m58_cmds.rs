@@ -795,6 +795,7 @@ pub(crate) fn cmd_ui_m92(
         "overlay" => cmd_ui_overlay(rest, rbus)?,
         "tiling" => cmd_ui_tiling(rest, rbus)?,
         "telemetry" => cmd_ui_telemetry(rest, rbus)?,
+        "prompt" => cmd_ui_prompt(rest, rbus)?,
         _ => return Err(format!("ui: unknown subcommand '{sub}'")),
     };
     out.extend_from_slice(line.as_bytes());
@@ -944,6 +945,118 @@ fn cmd_ui_telemetry(rest: &[String], rbus: &mut impl ShellRBus) -> Result<String
     Ok(format!(
         "telemetry cpu={cpu} ram={ram} fps={fps} ssh={ssh} profile={prof}\n"
     ))
+}
+
+const UI_PROMPT_USAGE: &str = "usage: ui prompt <show [kind=approval|pairing|permission] [id=<n>] [title=...] [actor=...] [summary=...] [detail=...] [reason=...] [digest=...] [allow=...] [deny=...] | poll | dismiss [id]>";
+
+fn cmd_ui_prompt(rest: &[String], rbus: &mut impl ShellRBus) -> Result<String, String> {
+    let Some((sub, tail)) = rest.split_first() else {
+        return Err(String::from(UI_PROMPT_USAGE));
+    };
+    match sub.as_str() {
+        "show" => {
+            let (mut kind, mut title, mut actor, mut summary) = (
+                "approval",
+                String::from("Approve Agent Action"),
+                String::from("agent:session"),
+                String::from("Confirm privileged action"),
+            );
+            let mut extra: Vec<(String, Value)> = Vec::new();
+            let mut details: Vec<Value> = Vec::new();
+            for tok in tail {
+                let Some((k, v)) = tok.split_once('=') else {
+                    return Err(String::from(UI_PROMPT_USAGE));
+                };
+                match k {
+                    "kind" => {
+                        kind = find_ci(v, &["approval", "pairing", "permission"])
+                            .ok_or_else(|| format!("ui prompt: invalid kind '{v}'"))?;
+                    }
+                    "id" | "prompt_id" => {
+                        let id = v
+                            .parse::<u64>()
+                            .map_err(|_| format!("ui prompt: invalid id '{v}'"))?;
+                        if id != 0 {
+                            extra.push((String::from("prompt_id"), Value::U64(id)));
+                        }
+                    }
+                    "title" => title = String::from(v),
+                    "actor" => actor = String::from(v),
+                    "summary" | "action_summary" => summary = String::from(v),
+                    "detail" => details.push(Value::Str(String::from(v))),
+                    "reason" | "agent_reason" => {
+                        extra.push((String::from("agent_reason"), Value::Str(String::from(v))));
+                    }
+                    "digest" | "digest_short" => {
+                        extra.push((String::from("digest_short"), Value::Str(String::from(v))));
+                    }
+                    "allow" | "allow_label" => {
+                        extra.push((String::from("allow_label"), Value::Str(String::from(v))));
+                    }
+                    "deny" | "deny_label" => {
+                        extra.push((String::from("deny_label"), Value::Str(String::from(v))));
+                    }
+                    _ => return Err(format!("ui prompt: unknown option '{k}'")),
+                }
+            }
+            let mut args = vec![
+                (String::from("kind"), Value::Str(String::from(kind))),
+                (String::from("title"), Value::Str(title)),
+                (String::from("actor"), Value::Str(actor)),
+                (String::from("action_summary"), Value::Str(summary)),
+            ];
+            if !details.is_empty() {
+                args.push((String::from("detail_lines"), Value::List(details)));
+            }
+            args.extend(extra);
+            let p = call_ui_action(rbus, "trusted_prompt_show", "ui prompt", args)?;
+            let u = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Ok(format!(
+                "prompt shown id={} created_ms={} arming_ms={} blits={}\n",
+                u("prompt_id"),
+                u("created_ms"),
+                u("arming_delay_ms"),
+                u("blits"),
+            ))
+        }
+        "poll" if tail.is_empty() => {
+            let p = call_ui_action(rbus, "trusted_prompt_poll", "ui prompt", Vec::new())?;
+            let b = |k: &str| u8::from(p.get(k).and_then(Value::as_bool).unwrap_or(false));
+            let u = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let dec = p.get("decision").and_then(Value::as_str).unwrap_or("none");
+            Ok(format!(
+                "prompt active={} id={} armed={} remaining_ms={} has_decision={} decision_id={} decision={dec}\n",
+                b("active"),
+                u("active_prompt_id"),
+                b("armed"),
+                u("remaining_arming_ms"),
+                b("has_decision"),
+                u("decision_prompt_id"),
+            ))
+        }
+        "dismiss" if tail.len() <= 1 => {
+            let args = match tail.first() {
+                None => Vec::new(),
+                Some(raw) => {
+                    let pid = raw
+                        .strip_prefix("id=")
+                        .unwrap_or(raw.as_str())
+                        .parse::<u64>()
+                        .map_err(|_| format!("ui prompt: invalid id '{raw}'"))?;
+                    vec![(String::from("prompt_id"), Value::U64(pid))]
+                }
+            };
+            let p = call_ui_action(rbus, "trusted_prompt_dismiss", "ui prompt", args)?;
+            let dis = u8::from(p.get("dismissed").and_then(Value::as_bool).unwrap_or(false));
+            let u = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Ok(format!(
+                "prompt dismissed={dis} id={} blits={}\n",
+                u("prompt_id"),
+                u("blits"),
+            ))
+        }
+        _ => Err(String::from(UI_PROMPT_USAGE)),
+    }
 }
 
 pub(crate) fn write_help(out: &mut Vec<u8>) {

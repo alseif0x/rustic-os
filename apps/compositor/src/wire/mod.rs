@@ -3,8 +3,10 @@
 //! for `apps/compositor` (`rustic-compositor`).
 
 pub mod ext;
+pub mod trusted;
 pub mod v5_scene;
 pub use ext::*;
+pub use trusted::*;
 pub use v5_scene::*;
 
 use alloc::string::String;
@@ -49,6 +51,7 @@ pub const UI_STATUS_UNAUTHORIZED: u64 = 5;
 pub const UI_STATUS_OUT_OF_BOUNDS: u64 = 6;
 pub const UI_STATUS_FULL: u64 = 7;
 pub const UI_STATUS_UNSUPPORTED: u64 = 8;
+pub const UI_STATUS_DENIED: u64 = 9;
 
 /// Scene draw-command discriminants in the shared VMO binary payload.
 pub const CMD_FILL_RECT: u8 = 1;
@@ -156,6 +159,7 @@ pub enum Request {
         node_id: u32,
         in_offset: u64,
         in_len: u64,
+        admin_synthetic: bool,
     },
     PollEvent {
         window_id: WindowId,
@@ -311,13 +315,14 @@ impl Request {
                 node_id,
                 in_offset,
                 in_len,
+                admin_synthetic,
             } => [
                 UI_OP_DISPATCH_ACTION,
                 u64::from(window_id),
                 u64::from(node_id),
                 in_offset,
                 in_len,
-                0,
+                u64::from(admin_synthetic),
                 0,
                 0,
             ],
@@ -509,14 +514,16 @@ impl Request {
             UI_OP_DISPATCH_ACTION if words[4] != 0 => {
                 let window_id = decode_window_id(words[1])?;
                 let node_id = u32::try_from(words[2]).map_err(|_| WireError::Invalid)?;
+                let admin_synthetic = decode_bool_word(words[5])?;
                 (
                     Self::DispatchAction {
                         window_id,
                         node_id,
                         in_offset: words[3],
                         in_len: words[4],
+                        admin_synthetic,
                     },
-                    5,
+                    6,
                 )
             }
             UI_OP_POLL_EVENT if words[5] != 0 => {
@@ -884,12 +891,20 @@ impl Reply {
     }
 
     pub const fn poll_event(node_id: u32, payload_bytes: u64) -> Self {
+        Self::poll_event_with_origin(node_id, payload_bytes, 0)
+    }
+
+    pub const fn poll_event_with_origin(
+        node_id: u32,
+        payload_bytes: u64,
+        origin_flags: u64,
+    ) -> Self {
         Self {
             status: UI_STATUS_OK,
             w1: 1,
             w2: node_id as u64,
             w3: payload_bytes,
-            w4: 0,
+            w4: origin_flags,
             w5: 0,
             w6: 0,
         }
@@ -1330,24 +1345,24 @@ fn read_node(r: &mut Reader<'_>) -> Result<SemanticNode, u64> {
     })
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    const fn new(buf: &'a [u8]) -> Self {
+    pub(super) const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], u64> {
+    pub(super) fn read_exact(&mut self, len: usize) -> Result<&'a [u8], u64> {
         let end = self.pos.checked_add(len).ok_or(UI_STATUS_INVALID)?;
         let slice = self.buf.get(self.pos..end).ok_or(UI_STATUS_INVALID)?;
         self.pos = end;
         Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8, u64> {
+    pub(super) fn read_u8(&mut self) -> Result<u8, u64> {
         Ok(self.read_exact(1)?[0])
     }
 
@@ -1366,7 +1381,7 @@ impl<'a> Reader<'a> {
         Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    fn read_str(&mut self, max_len: usize) -> Result<String, u64> {
+    pub(super) fn read_str(&mut self, max_len: usize) -> Result<String, u64> {
         let len = usize::from(self.read_u16()?);
         if len > max_len {
             return Err(UI_STATUS_BOUNDS);
@@ -1376,7 +1391,7 @@ impl<'a> Reader<'a> {
         Ok(String::from(s))
     }
 
-    fn finish(self) -> Result<(), u64> {
+    pub(super) fn finish(self) -> Result<(), u64> {
         if self.pos != self.buf.len() {
             return Err(UI_STATUS_INVALID);
         }

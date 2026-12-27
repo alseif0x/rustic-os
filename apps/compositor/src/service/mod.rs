@@ -3,6 +3,7 @@
 
 mod a11y_display;
 mod scene_v5;
+mod trusted;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -11,15 +12,16 @@ use alloc::vec::Vec;
 
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
-    DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, Keymap, PixelFormat, Rect,
+    DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, PixelFormat, Rect,
     SemanticTree, Surface, UiError, WindowId, decode_evdev, scaled_px_size,
 };
 
 use crate::wire::{
-    MAX_TITLE_BYTES, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_FULL, UI_STATUS_INVALID,
-    UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_OUT_OF_BOUNDS, UI_STATUS_UNAUTHORIZED,
-    UI_STATUS_UNSUPPORTED, decode_action_payload, decode_scene, encode_action_payload, encode_tree,
-    encode_windows, validate_vmo_range,
+    MAX_TITLE_BYTES, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_DENIED, UI_STATUS_FULL,
+    UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_OUT_OF_BOUNDS,
+    UI_STATUS_UNAUTHORIZED, UI_STATUS_UNSUPPORTED, decode_action_payload, decode_scene,
+    encode_action_payload, encode_tree, encode_windows, pack_event_origin_flags,
+    validate_vmo_range,
 };
 
 /// Maximum queued semantic action events retained per open window.
@@ -101,6 +103,12 @@ impl BlitSink for HeadlessSink {
     fn write_row_bytes(&mut self, _byte_offset: usize, _bytes: &[u8]) {}
 }
 
+struct QueuedEvent {
+    event: ActionEvent,
+    origin: InputOrigin,
+    admin_synthetic: bool,
+}
+
 /// Pure `#![no_std]` multi-window compositor service owning [`Desktop`], per-window
 /// FIFO action event queues, and GOP dirty-rect blitting.
 pub struct CompositorService<S: BlitSink> {
@@ -110,10 +118,11 @@ pub struct CompositorService<S: BlitSink> {
     zero_copy_presents: u64,
     input_devices: u64,
     events_received: u64,
-    events: BTreeMap<WindowId, VecDeque<ActionEvent>>,
+    clock_ms: u64,
+    events: BTreeMap<WindowId, VecDeque<QueuedEvent>>,
     window_owners: BTreeMap<WindowId, u64>,
     window_flags: BTreeMap<WindowId, u8>,
-    closed_events: BTreeMap<WindowId, (u64, VecDeque<ActionEvent>)>,
+    closed_events: BTreeMap<WindowId, (u64, VecDeque<QueuedEvent>)>,
     launch_queue: VecDeque<String>,
     abs_x: u16,
     abs_y: u16,
@@ -134,6 +143,7 @@ impl<S: BlitSink> CompositorService<S> {
             zero_copy_presents: 0,
             input_devices: 0,
             events_received: 0,
+            clock_ms: 0,
             events: BTreeMap::new(),
             window_owners: BTreeMap::new(),
             window_flags: BTreeMap::new(),
@@ -159,24 +169,30 @@ impl<S: BlitSink> CompositorService<S> {
     /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`] and enqueues emitted
     /// semantic/close events without immediately blitting, allowing hardware input bursts to
     /// coalesce into a single dirty-rect blit pass.
-    fn handle_input_event_deferred(&mut self, event: InputEvent) {
-        let outcomes = self.desktop.handle_input(event);
+    fn handle_input_event_deferred_with_origin(&mut self, event: InputEvent, origin: InputOrigin) {
+        let outcomes = self.desktop.handle_input_with_origin(event, origin);
         for outcome in outcomes {
             match outcome {
                 DesktopOutcome::Action(ev) => {
-                    if self.desktop.window(ev.window_id).is_some() {
-                        let q = self.events.entry(ev.window_id).or_default();
+                    let queued = QueuedEvent {
+                        event: ev,
+                        origin,
+                        admin_synthetic: false,
+                    };
+                    let win_id = queued.event.window_id;
+                    if self.desktop.window(win_id).is_some() {
+                        let q = self.events.entry(win_id).or_default();
                         if q.len() >= MAX_EVENTS_PER_WINDOW {
                             let _ = q.pop_front();
                         }
-                        q.push_back(ev);
+                        q.push_back(queued);
                     } else {
                         let owner_pid = self
                             .window_owners
-                            .remove(&ev.window_id)
-                            .or_else(|| self.closed_events.get(&ev.window_id).map(|(pid, _)| *pid))
+                            .remove(&win_id)
+                            .or_else(|| self.closed_events.get(&win_id).map(|(pid, _)| *pid))
                             .unwrap_or(0);
-                        self.record_closed_event(ev.window_id, owner_pid, ev);
+                        self.record_closed_event(win_id, owner_pid, queued);
                     }
                 }
                 DesktopOutcome::WindowClosed(win_id) => {
@@ -187,11 +203,15 @@ impl<S: BlitSink> CompositorService<S> {
                         self.record_closed_event(
                             win_id,
                             owner_pid,
-                            ActionEvent {
-                                window_id: win_id,
-                                node_id: 0,
-                                action: String::from("close"),
-                                arg: String::new(),
+                            QueuedEvent {
+                                event: ActionEvent {
+                                    window_id: win_id,
+                                    node_id: 0,
+                                    action: String::from("close"),
+                                    arg: String::new(),
+                                },
+                                origin,
+                                admin_synthetic: false,
                             },
                         );
                     } else {
@@ -212,10 +232,19 @@ impl<S: BlitSink> CompositorService<S> {
         }
     }
 
-    /// Feeds one normalized [`InputEvent`] into [`Desktop::handle_input`], enqueues emitted
-    /// semantic/close events, and blits dirty regions to the output sink.
+    fn handle_input_event_deferred(&mut self, event: InputEvent) {
+        self.handle_input_event_deferred_with_origin(event, InputOrigin::Hardware);
+    }
+
+    /// Feeds one normalized hardware [`InputEvent`] into [`Desktop::handle_input`], enqueues
+    /// emitted semantic/close events, and blits dirty regions to the output sink.
     pub fn handle_input_event(&mut self, event: InputEvent) {
-        self.handle_input_event_deferred(event);
+        self.handle_input_event_with_origin(event, InputOrigin::Hardware);
+    }
+
+    /// Feeds one normalized [`InputEvent`] tagged with explicit [`InputOrigin`] provenance.
+    pub fn handle_input_event_with_origin(&mut self, event: InputEvent, origin: InputOrigin) {
+        self.handle_input_event_deferred_with_origin(event, origin);
         self.render_and_blit();
     }
 
@@ -261,7 +290,7 @@ impl<S: BlitSink> CompositorService<S> {
         self.render_and_blit();
     }
 
-    fn record_closed_event(&mut self, win_id: WindowId, owner_pid: u64, ev: ActionEvent) {
+    fn record_closed_event(&mut self, win_id: WindowId, owner_pid: u64, ev: QueuedEvent) {
         if !self.closed_events.contains_key(&win_id)
             && self.closed_events.len() >= MAX_CLOSED_EVENT_WINDOWS
         {
@@ -525,7 +554,15 @@ impl<S: BlitSink> CompositorService<S> {
                 node_id,
                 in_offset,
                 in_len,
-            } => self.handle_dispatch_action(window_id, node_id, in_offset, in_len, vmo),
+                admin_synthetic,
+            } => self.handle_dispatch_action(
+                window_id,
+                node_id,
+                in_offset,
+                in_len,
+                admin_synthetic,
+                vmo,
+            ),
             Request::PollEvent {
                 window_id,
                 caller_pid,
@@ -538,6 +575,9 @@ impl<S: BlitSink> CompositorService<S> {
                 auth_rect,
                 req_rect,
             } => {
+                if self.desktop.has_trusted_prompt() {
+                    return Reply::error(UI_STATUS_DENIED);
+                }
                 self.render_and_blit();
                 match self
                     .desktop
@@ -552,6 +592,7 @@ impl<S: BlitSink> CompositorService<S> {
                     ),
                     Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
                     Err(UiError::Unauthorized) => Reply::error(UI_STATUS_UNAUTHORIZED),
+                    Err(UiError::Denied) => Reply::error(UI_STATUS_DENIED),
                     Err(UiError::OutOfBounds) => Reply::error(UI_STATUS_OUT_OF_BOUNDS),
                     Err(_) => Reply::error(UI_STATUS_INVALID),
                 }
@@ -741,6 +782,9 @@ impl<S: BlitSink> CompositorService<S> {
                 out_offset,
                 out_cap,
             } => {
+                if self.desktop.has_trusted_prompt() {
+                    return Reply::error(UI_STATUS_DENIED);
+                }
                 let Some(buf) = vmo else {
                     return Reply::error(UI_STATUS_NO_VMO);
                 };
@@ -879,7 +923,8 @@ impl<S: BlitSink> CompositorService<S> {
             && let Some(old_win) = self.desktop.window(window_id)
         {
             let mut preserve_focus = false;
-            for ev in pending {
+            for queued in pending {
+                let ev = &queued.event;
                 if ev.action == "focus" || ev.action == "click" {
                     preserve_focus = true;
                 } else if ev.action == "set_value" {
@@ -1100,8 +1145,12 @@ impl<S: BlitSink> CompositorService<S> {
         node_id: u32,
         in_offset: u64,
         in_len: u64,
+        admin_synthetic: bool,
         vmo: Option<&mut [u8]>,
     ) -> Reply {
+        if self.desktop.has_trusted_prompt() {
+            return Reply::error(UI_STATUS_DENIED);
+        }
         if self.desktop.window(window_id).is_none() {
             return Reply::error(UI_STATUS_NOT_FOUND);
         }
@@ -1146,7 +1195,11 @@ impl<S: BlitSink> CompositorService<S> {
         };
 
         let queue = self.events.entry(window_id).or_default();
-        queue.push_back(event);
+        queue.push_back(QueuedEvent {
+            event,
+            origin: InputOrigin::Synthetic,
+            admin_synthetic,
+        });
         let queued = queue.len() as u64;
         self.render_and_blit();
         Reply::action_ok(queued)
@@ -1176,19 +1229,20 @@ impl<S: BlitSink> CompositorService<S> {
             let Some(front) = self.events.get(&window_id).and_then(VecDeque::front) else {
                 return Reply::poll_empty();
             };
-            let encoded = match encode_action_payload(&front.action, &front.arg) {
+            let encoded = match encode_action_payload(&front.event.action, &front.event.arg) {
                 Ok(bytes) => bytes,
                 Err(status) => return Reply::error(status),
             };
             if encoded.len() > cap {
                 return Reply::error(UI_STATUS_BOUNDS);
             }
-            let node_id = front.node_id;
+            let node_id = front.event.node_id;
+            let origin_flags = pack_event_origin_flags(front.origin, front.admin_synthetic);
             buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
             if let Some(queue) = self.events.get_mut(&window_id) {
                 let _ = queue.pop_front();
             }
-            return Reply::poll_event(node_id, encoded.len() as u64);
+            return Reply::poll_event_with_origin(node_id, encoded.len() as u64, origin_flags);
         }
 
         if let Some(owner_pid) = self.closed_events.get(&window_id).map(|(pid, _)| *pid) {
@@ -1210,14 +1264,15 @@ impl<S: BlitSink> CompositorService<S> {
                 self.closed_events.remove(&window_id);
                 return Reply::error(UI_STATUS_NOT_FOUND);
             };
-            let encoded = match encode_action_payload(&front.action, &front.arg) {
+            let encoded = match encode_action_payload(&front.event.action, &front.event.arg) {
                 Ok(bytes) => bytes,
                 Err(status) => return Reply::error(status),
             };
             if encoded.len() > cap {
                 return Reply::error(UI_STATUS_BOUNDS);
             }
-            let node_id = front.node_id;
+            let node_id = front.event.node_id;
+            let origin_flags = pack_event_origin_flags(front.origin, front.admin_synthetic);
             buf[out_start..out_start + encoded.len()].copy_from_slice(&encoded);
             let remove_entry = if let Some((_, queue)) = self.closed_events.get_mut(&window_id) {
                 let _ = queue.pop_front();
@@ -1228,7 +1283,7 @@ impl<S: BlitSink> CompositorService<S> {
             if remove_entry {
                 self.closed_events.remove(&window_id);
             }
-            return Reply::poll_event(node_id, encoded.len() as u64);
+            return Reply::poll_event_with_origin(node_id, encoded.len() as u64, origin_flags);
         }
 
         Reply::error(UI_STATUS_NOT_FOUND)
@@ -1241,19 +1296,23 @@ impl<S: BlitSink> CompositorService<S> {
         let q = self.events.entry(window_id).or_default();
         let arg = format!("{}x{}", client.w, client.h);
         if let Some(last) = q.back_mut()
-            && last.action == "resize"
+            && last.event.action == "resize"
         {
-            last.arg = arg;
+            last.event.arg = arg;
             return;
         }
         if q.len() >= MAX_EVENTS_PER_WINDOW {
             let _ = q.pop_front();
         }
-        q.push_back(ActionEvent {
-            window_id,
-            node_id: 0,
-            action: String::from("resize"),
-            arg,
+        q.push_back(QueuedEvent {
+            event: ActionEvent {
+                window_id,
+                node_id: 0,
+                action: String::from("resize"),
+                arg,
+            },
+            origin: InputOrigin::Hardware,
+            admin_synthetic: false,
         });
     }
 

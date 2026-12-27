@@ -205,6 +205,7 @@ fn full_compositor_lifecycle_w2_unicode_owner_isolation_events_and_capture() {
             node_id: 2,
             in_offset: 0,
             in_len: click_bytes.len() as u64,
+            admin_synthetic: false,
         },
         Some(&mut vmo),
     );
@@ -219,6 +220,7 @@ fn full_compositor_lifecycle_w2_unicode_owner_isolation_events_and_capture() {
             node_id: 0,
             in_offset: 0,
             in_len: close_bytes.len() as u64,
+            admin_synthetic: false,
         },
         Some(&mut vmo),
     );
@@ -897,6 +899,7 @@ fn set_scene_preserves_inflight_text_input_while_set_value_events_queued() {
             node_id: 11,
             in_offset: 0,
             in_len: focus_bytes.len() as u64,
+            admin_synthetic: false,
         },
         Some(&mut vmo),
     );

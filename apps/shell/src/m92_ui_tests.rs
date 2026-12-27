@@ -21,6 +21,8 @@ struct MockM92Bus {
     tel_fps: u64,
     tel_ssh: bool,
     tel_profile: String,
+    prompt_active: Option<u64>,
+    prompt_decision: Option<(u64, &'static str)>,
 }
 
 impl MockM92Bus {
@@ -37,6 +39,8 @@ impl MockM92Bus {
             tel_fps: 60,
             tel_ssh: false,
             tel_profile: String::from("balanced"),
+            prompt_active: None,
+            prompt_decision: None,
         }
     }
 }
@@ -121,6 +125,58 @@ impl ShellRBus for MockM92Bus {
                         String::from("power_profile"),
                         Value::Str(self.tel_profile.clone()),
                     ),
+                ])
+            }
+            ("ui", "trusted_prompt_show") => {
+                let id = req.arg("prompt_id").and_then(Value::as_u64).unwrap_or(7);
+                self.prompt_active = Some(id);
+                self.prompt_decision = None;
+                Value::Map(vec![
+                    (String::from("prompt_id"), Value::U64(id)),
+                    (String::from("created_ms"), Value::U64(1000)),
+                    (String::from("arming_delay_ms"), Value::U64(800)),
+                    (String::from("blits"), Value::U64(3)),
+                ])
+            }
+            ("ui", "trusted_prompt_poll") => {
+                let (active, active_id) = match self.prompt_active {
+                    Some(id) => (true, id),
+                    None => (false, 0),
+                };
+                let (has_dec, dec_id, dec_str) = match self.prompt_decision.take() {
+                    Some((id, s)) => (true, id, s),
+                    None => (false, 0, "none"),
+                };
+                Value::Map(vec![
+                    (String::from("active"), Value::Bool(active)),
+                    (String::from("active_prompt_id"), Value::U64(active_id)),
+                    (String::from("armed"), Value::Bool(false)),
+                    (
+                        String::from("remaining_arming_ms"),
+                        Value::U64(if active { 800 } else { 0 }),
+                    ),
+                    (String::from("has_decision"), Value::Bool(has_dec)),
+                    (String::from("decision_prompt_id"), Value::U64(dec_id)),
+                    (String::from("decision"), Value::Str(String::from(dec_str))),
+                ])
+            }
+            ("ui", "trusted_prompt_dismiss") => {
+                let filter = req.arg("prompt_id").and_then(Value::as_u64).unwrap_or(0);
+                let dismissed = match self.prompt_active {
+                    Some(id) if filter == 0 || filter == id => {
+                        self.prompt_active = None;
+                        self.prompt_decision = Some((id, "dismissed"));
+                        Some(id)
+                    }
+                    _ => None,
+                };
+                Value::Map(vec![
+                    (String::from("dismissed"), Value::Bool(dismissed.is_some())),
+                    (
+                        String::from("prompt_id"),
+                        Value::U64(dismissed.unwrap_or(0)),
+                    ),
+                    (String::from("blits"), Value::U64(4)),
                 ])
             }
             _ => return Err(RBusError::NotFound),
@@ -234,6 +290,69 @@ fn ui_m92_overlay_tiling_and_telemetry_commands_parse_format_and_reject_invalid(
         &["telemetry", "cpu=50", "ram=50", "ssh=maybe"][..],
         &["telemetry", "cpu=50", "ram=50", "profile=turbo"][..],
         &["telemetry", "cpu=50", "ram=50", "extra=1"][..],
+    ] {
+        assert!(
+            crate::m5_cmds::cmd_ui(&av(bad), &mut bus, &mut out).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+
+    // PR 9 `ui prompt <show|poll|dismiss>` round-trip and validation.
+    out.clear();
+    crate::m5_cmds::cmd_ui(
+        &av(&[
+            "prompt",
+            "show",
+            "kind=pairing",
+            "id=42",
+            "title=Pair Agent",
+            "actor=mcp-bridge",
+            "summary=Confirm code",
+            "detail=Code: 482-910",
+            "reason=Local IDE",
+            "digest=deadbeef1234",
+            "allow=Pair",
+            "deny=Cancel",
+        ]),
+        &mut bus,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        core::str::from_utf8(&out).unwrap(),
+        "prompt shown id=42 created_ms=1000 arming_ms=800 blits=3\n"
+    );
+
+    out.clear();
+    crate::m5_cmds::cmd_ui(&av(&["prompt", "poll"]), &mut bus, &mut out).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&out).unwrap(),
+        "prompt active=1 id=42 armed=0 remaining_ms=800 has_decision=0 decision_id=0 decision=none\n"
+    );
+
+    out.clear();
+    crate::m5_cmds::cmd_ui(&av(&["prompt", "dismiss", "42"]), &mut bus, &mut out).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&out).unwrap(),
+        "prompt dismissed=1 id=42 blits=4\n"
+    );
+
+    out.clear();
+    crate::m5_cmds::cmd_ui(&av(&["prompt", "poll"]), &mut bus, &mut out).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&out).unwrap(),
+        "prompt active=0 id=0 armed=0 remaining_ms=0 has_decision=1 decision_id=42 decision=dismissed\n"
+    );
+
+    for bad in [
+        &["prompt"][..],
+        &["prompt", "bogus"][..],
+        &["prompt", "show", "kind=unknown"][..],
+        &["prompt", "show", "id=abc"][..],
+        &["prompt", "show", "nope=1"][..],
+        &["prompt", "poll", "extra"][..],
+        &["prompt", "dismiss", "notanid"][..],
+        &["prompt", "dismiss", "1", "2"][..],
     ] {
         assert!(
             crate::m5_cmds::cmd_ui(&av(bad), &mut bus, &mut out).is_err(),
